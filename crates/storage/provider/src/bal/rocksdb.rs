@@ -2,7 +2,7 @@ use crate::providers::RocksDBProvider;
 use alloy_eip7928::BAL_RETENTION_PERIOD_SLOTS;
 use alloy_eips::NumHash;
 use alloy_primitives::{map::B256Map, BlockHash, BlockNumber, Bytes};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use reth_db_api::{
     models::{StoredBlockAccessList, StoredBlockAccessListKey},
     table::{Decode, Decompress},
@@ -389,7 +389,7 @@ mod tests {
         blocks.iter().map(|block| store.get_by_hash(block.hash).unwrap()).collect()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn flush_prunes_buffer_retention() {
         let (_dir, store) = test_store();
         let old = NumHash::new(1, B256::with_last_byte(1));
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(disk_bal(&store, old), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn flush_prunes_only_durable_cache_entries() {
         let (_dir, store) = test_store();
         let old = NumHash::new(1, B256::with_last_byte(1));
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(store.get_by_hash(old.hash).unwrap(), Some(old_bal));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn configured_buffer_retention_distance_is_used() {
         let dir = tempfile::tempdir().unwrap();
         let rocksdb = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
@@ -446,7 +446,7 @@ mod tests {
         assert!(store.buffer.read().entries.contains_key(&old.hash));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn flush_writes_only_requested_pending_bals() {
         let (_dir, store) = test_store();
         let block_1 = NumHash::new(1, B256::with_last_byte(1));
@@ -479,7 +479,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn missing_and_empty_bal_are_distinct() {
         let (_dir, store) = test_store();
         let empty_hash = B256::with_last_byte(1);
@@ -494,7 +494,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_uses_eip_retention() {
         let (_dir, store) = test_store();
         let old_hash = B256::with_last_byte(1);
@@ -517,7 +517,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_caps_retention_at_bodies_distance() {
         let (_dir, store) = test_store();
         let store = store.with_bodies_prune_mode(Some(PruneMode::Distance(10)), 100);
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(store.retention_distance, BAL_RETENTION_PERIOD_SLOTS);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stored_payload_hash_is_not_reverified() {
         let (_dir, store) = test_store();
         let block = NumHash::new(1, B256::with_last_byte(1));
@@ -579,7 +579,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn read_only_legacy_database_has_no_persisted_bals() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -620,7 +620,7 @@ mod tests {
         assert!(!rocksdb.has_table::<tables::BlockAccessListBlockNumbers>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn read_only_database_reads_persisted_bals() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");

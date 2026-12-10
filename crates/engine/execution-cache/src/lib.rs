@@ -14,6 +14,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) use reth_primitives_traits::FastInstant;
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) use reth_concurrency::sync::time::Instant as FastInstant;
+
 mod cached_state;
 pub use cached_state::*;
 
@@ -22,9 +28,8 @@ pub use txpool::*;
 
 use alloy_primitives::B256;
 use metrics::{Counter, Histogram};
-use parking_lot::Mutex;
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_metrics::Metrics;
-use reth_primitives_traits::FastInstant as Instant;
 use std::{sync::Arc, time::Duration};
 use tracing::{debug, instrument, warn};
 
@@ -67,7 +72,7 @@ impl PayloadExecutionCache {
     /// `parent_hash` before it is returned.
     #[instrument(level = "debug", target = "engine::tree::payload_processor", skip(self))]
     pub fn checkout(&self, parent_hash: B256) -> CacheCheckout {
-        let start = Instant::now();
+        let start = FastInstant::now();
         let mut cache = self.inner.lock();
 
         let elapsed = start.elapsed();
@@ -121,7 +126,7 @@ impl PayloadExecutionCache {
     ///
     /// Returns only the time spent waiting for the mutex, excluding post-unlock cleanup.
     pub fn wait_for_availability(&self) -> Duration {
-        let start = Instant::now();
+        let start = FastInstant::now();
         // Acquire lock to wait for any current holders to finish
         let _guard = self.inner.lock();
         let elapsed = start.elapsed();

@@ -8,8 +8,9 @@ pub use config::{ConnectionsConfig, PeersConfig};
 pub use reputation::{Reputation, ReputationChange, ReputationChangeKind, ReputationChangeWeights};
 
 use alloy_eip2124::ForkId;
+use reth_concurrency::sync::time::Instant;
 use reth_network_peers::{NodeRecord, PeerId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::trace;
 
 use crate::{
@@ -39,6 +40,11 @@ pub struct Peer {
     /// Counts number of times the peer was backed off due to a severe
     /// [`BackoffKind`](crate::BackoffKind).
     pub severe_backoff_counter: u8,
+    /// Counts outbound dial failures before authentication since the last established session.
+    ///
+    /// Only used to space out retries; it never affects reputation or bans. Reset once a session
+    /// is established in either direction.
+    pub unauthenticated_dial_failures: u8,
 }
 
 // === impl Peer ===
@@ -62,6 +68,7 @@ impl Peer {
     /// Marks this peer as connected.
     pub fn mark_connected(&mut self) {
         self.connected_at = Some(Instant::now());
+        self.unauthenticated_dial_failures = 0;
     }
 
     /// Clears the current connection timestamp.
@@ -87,6 +94,7 @@ impl Peer {
             kind: Default::default(),
             backed_off: false,
             severe_backoff_counter: 0,
+            unauthenticated_dial_failures: 0,
         }
     }
 
@@ -159,6 +167,14 @@ impl Peer {
     #[inline]
     pub const fn is_static(&self) -> bool {
         self.kind.is_static()
+    }
+
+    /// Returns whether this peer is only tracked until its current session ends.
+    ///
+    /// Trusted peers are never temporary, even when marked for removal after disconnecting.
+    #[inline]
+    pub const fn is_temporary(&self) -> bool {
+        self.remove_after_disconnect && !self.is_trusted()
     }
 }
 

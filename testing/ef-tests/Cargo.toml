@@ -12,6 +12,30 @@ repository.workspace = true
 workspace = true
 
 [features]
+fuzz = [
+    "reth-chain-state/fuzz",
+    "reth-db/fuzz",
+    "reth-engine-tree/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-provider/fuzz",
+    "reth-prune/fuzz",
+    "reth-rpc-engine-api/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-static-file/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-trie/fuzz",
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
+]
 ef-tests = []
 asm-keccak = [
     "alloy-primitives/asm-keccak",
@@ -21,8 +45,14 @@ asm-keccak = [
     "reth-evm/asm-keccak",
     "reth-evm-ethereum/asm-keccak",
 ]
+bn254-mcl = [
+    "reth-evm/bn254-mcl",
+    "reth-evm-ethereum/bn254-mcl",
+    "reth-node-ethereum/bn254-mcl",
+]
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-chain-state.workspace = true
 reth-chainspec.workspace = true
 reth-consensus.workspace = true
@@ -76,5 +106,5 @@ tracing.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-tracing.workspace = true
-tokio = { workspace = true, features = ["test-util"] }

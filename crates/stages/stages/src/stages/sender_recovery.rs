@@ -1,11 +1,14 @@
 use alloy_primitives::{Address, BlockNumber, TxNumber};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{channel::mpsc, rayon};
 use reth_config::config::SenderRecoveryConfig;
 use reth_consensus::ConsensusError;
 use reth_db::static_file::TransactionMask;
 use reth_db_api::{cursor::DbCursorRW, table::Value, tables, transaction::DbTxMut, RawValue};
-use reth_primitives_traits::{
-    FastInstant as Instant, GotExpected, NodePrimitives, SignedTransaction,
-};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::{GotExpected, NodePrimitives, SignedTransaction};
 use reth_provider::{
     BlockReader, DBProvider, EitherWriter, HeaderProvider, ProviderError, PruneCheckpointReader,
     PruneCheckpointWriter, StaticFileProviderFactory, StatsReader, StorageSettingsCache,
@@ -16,7 +19,7 @@ use reth_stages_api::{
     StageId, TransactionRangeOutput, UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use std::{fmt::Debug, ops::Range, sync::mpsc};
+use std::{fmt::Debug, ops::Range};
 use thiserror::Error;
 use tracing::*;
 
@@ -348,14 +351,14 @@ where
     let (tx_sender, tx_receiver) = mpsc::channel::<Vec<(Range<u64>, RecoveryResultSender)>>();
     let static_file_provider = provider.static_file_provider();
 
-    // We do not use `tokio::task::spawn_blocking` because, during a shutdown,
+    // We do not use `reth_concurrency::_async::task::spawn_blocking` because, during a shutdown,
     // there will be a timeout grace period in which Tokio does not allow spawning
     // additional blocking tasks. This would cause this function to return
     // `SenderRecoveryStageError::RecoveredSendersMismatch` at the end.
     //
     // However, using `std::thread::spawn` allows us to utilize the timeout grace
     // period to complete some work without throwing errors during the shutdown.
-    reth_tasks::spawn_os_thread("sender-recovery", move || {
+    reth_tasks::spawn_thread("sender-recovery", move || {
         while let Ok(chunks) = tx_receiver.recv() {
             for (chunk_range, recovered_senders_tx) in chunks {
                 // Read the raw value, and let the rayon worker to decompress & decode.
@@ -497,7 +500,7 @@ mod tests {
     stage_test_suite_ext!(SenderRecoveryTestRunner, sender_recovery);
 
     /// Execute a block range with a single transaction
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_single_transaction() {
         let (previous_stage, stage_progress) = (500, 100);
         let mut rng = generators::rng();
@@ -550,7 +553,7 @@ mod tests {
     /// A transaction with an unrecoverable signature that is not the last one in its block must
     /// unwind the block instead of failing with a database integrity error, and must not leave
     /// the senders appended before it in the shared static file writer.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_unrecoverable_sender_before_last_transaction() {
         let (stage_progress, target) = (0, 2);
         let mut rng = generators::rng();
@@ -608,7 +611,7 @@ mod tests {
     }
 
     /// Ensure the static file header advances to trailing empty blocks.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_advances_static_file_for_trailing_empty_blocks() {
         let (stage_progress, target) = (0, 3);
         let mut rng = generators::rng();
@@ -650,7 +653,7 @@ mod tests {
     }
 
     /// Execute the stage twice with input range that exceeds the commit threshold
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_intermediate_commit() {
         let mut rng = generators::rng();
 
@@ -725,7 +728,8 @@ mod tests {
         assert!(runner.validate_execution(first_input, result.ok()).is_ok(), "validation failed");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn stage_checkpoint_pruned() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

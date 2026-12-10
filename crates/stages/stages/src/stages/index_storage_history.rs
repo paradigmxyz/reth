@@ -301,7 +301,7 @@ mod tests {
         provider.commit().unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_to_genesis() {
         // init
         let db = TestStageDB::default();
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), vec![0])]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_to_not_empty_shard() {
         // init
         let db = TestStageDB::default();
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), vec![1, 2, 3])]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_to_full_shard() {
         // init
         let db = TestStageDB::default();
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), full_list)]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_to_fill_shard() {
         // init
         let db = TestStageDB::default();
@@ -423,7 +423,7 @@ mod tests {
         // verify initial state
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_second_half_shard() {
         // init
         let db = TestStageDB::default();
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), almost_full_list)]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_to_third_shard() {
         // init
         let db = TestStageDB::default();
@@ -508,7 +508,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn first_sync_indexes_from_lower_prune_checkpoint() {
         check_first_sync(Some(10), vec![20, 36]);
         check_first_sync(None, vec![0, 20, 36]);
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(checkpoint.block_number, block_number);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_index_with_prune_mode() {
         // init
         let db = TestStageDB::default();
@@ -811,7 +811,7 @@ mod tests {
 
         /// Test that when `storages_history_in_rocksdb` is enabled, the stage
         /// writes storage history indices to `RocksDB` instead of MDBX.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn execute_writes_to_rocksdb_when_enabled() {
             let db = TestStageDB::default();
             setup_v2_storage_data(&db, 0..=10);
@@ -838,7 +838,7 @@ mod tests {
             assert_eq!(blocks, (0..=10).collect::<Vec<_>>());
         }
 
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn prune_rebuild_retries_after_checkpoint_rollback() {
             let db = TestStageDB::default();
             setup_v2_storage_data(&db, 0..=10);
@@ -879,7 +879,7 @@ mod tests {
         }
 
         /// Test that unwind works correctly when `storages_history_in_rocksdb` is enabled.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn unwind_works_when_rocksdb_enabled() {
             let db = TestStageDB::default();
             setup_v2_storage_data(&db, 0..=10);
@@ -916,7 +916,7 @@ mod tests {
         }
 
         /// Test that unwind to block 0 keeps only block 0's history.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn unwind_to_zero_keeps_block_zero() {
             let db = TestStageDB::default();
             setup_v2_storage_data(&db, 0..=5);
@@ -947,7 +947,7 @@ mod tests {
         }
 
         /// Test incremental sync merges new data with existing shards.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn execute_incremental_sync() {
             let db = TestStageDB::default();
             setup_v2_storage_data(&db, 0..=10);
@@ -979,7 +979,7 @@ mod tests {
         }
 
         /// Test multi-shard unwind correctly handles shards that span across unwind boundary.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn unwind_multi_shard() {
             use reth_db_api::models::sharded_key::NUM_OF_INDICES_IN_SHARD;
 
@@ -987,8 +987,13 @@ mod tests {
             let num_blocks = (NUM_OF_INDICES_IN_SHARD * 2 + 100) as u64;
             setup_v2_storage_data(&db, 0..=num_blocks - 1);
 
+            // A small ETL file size makes the cache flush every few dozen blocks, so the history
+            // of the slot spans many collector entries.
             let input = ExecInput { target: Some(num_blocks - 1), ..Default::default() };
-            let mut stage = IndexStorageHistoryStage::default();
+            let mut stage = IndexStorageHistoryStage {
+                etl_config: EtlConfig::new(None, 1024),
+                ..Default::default()
+            };
             let provider = db.factory.database_provider_rw().unwrap();
             let out = stage.execute(&provider, input).unwrap();
             assert_eq!(out, ExecOutput::done(StageCheckpoint::new(num_blocks - 1)));
@@ -997,6 +1002,8 @@ mod tests {
             let rocksdb = db.factory.rocksdb_provider();
             let shards = rocksdb.storage_history_shards(ADDRESS, STORAGE_KEY).unwrap();
             assert!(shards.len() >= 2, "Should have at least 2 shards for {} blocks", num_blocks);
+            let all_blocks: Vec<u64> = shards.iter().flat_map(|(_, list)| list.iter()).collect();
+            assert_eq!(all_blocks, (0..num_blocks).collect::<Vec<_>>());
 
             let unwind_to = NUM_OF_INDICES_IN_SHARD as u64 + 50;
             let unwind_input = UnwindInput {

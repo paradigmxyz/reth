@@ -64,7 +64,7 @@ where
 struct PrecompileCache<S> {
     cache: moka::sync::Cache<Bytes, CacheEntry<S>, DefaultHashBuilder>,
     #[cfg(feature = "metrics")]
-    metrics: std::sync::OnceLock<CachedPrecompileMetrics>,
+    metrics: reth_concurrency::sync::OnceLock<CachedPrecompileMetrics>,
 }
 
 impl<S> fmt::Debug for PrecompileCache<S> {
@@ -526,6 +526,11 @@ mod tests {
         assert!(evm.precompiles().contains(&custom));
         assert!(!evm.precompiles().contains(&identity));
         assert!(!evm.precompiles().contains(&standard));
+        // The cache forwards the inner warm set, which keeps the addresses from before the move.
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(warm.is_warm(&standard));
+        assert!(!warm.is_warm(&moved));
         crate::Evm::move_precompiles(&mut evm, [(custom, identity)]).unwrap();
         assert!(!evm.precompiles().contains(&custom));
         assert!(evm.precompiles().contains(&identity));

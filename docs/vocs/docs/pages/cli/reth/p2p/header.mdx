@@ -79,7 +79,10 @@ Networking:
           [default: 200]
 
       --snap.v2
-          Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists
+          Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists. Can't be combined with custom `RLPx` subprotocols
+
+      --eth.v72
+          Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs Osaka: legacy EIP-4844 sidecars can't travel over eth/72
 
       --trusted-peers <TRUSTED_PEERS>
           Comma separated enode URLs or ENRs of trusted peers for P2P connections.
@@ -205,6 +208,13 @@ Networking:
           memory growth under sustained P2P transaction flooding.
 
           [default: 1073741824]
+
+      --tx-blob-fetch-probability <PERCENT>
+          Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling the consensus client's custody columns, at least EIP-8070's minimum of 15.
+
+          A sampled transaction can't be included in a locally built block, so block builders should set this to 100.
+
+          [default: 15]
 
       --net-if.experimental <IF_NAME>
           Name of network interface used to communicate with peers.

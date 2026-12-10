@@ -15,6 +15,10 @@ use futures::{
 };
 use itertools::Itertools;
 use jsonrpsee::{core::RpcResult, server::IdProvider};
+use reth_concurrency::{
+    _async::time,
+    sync::{parking_lot, time::Instant},
+};
 use reth_errors::ProviderError;
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_rpc_eth_api::{
@@ -24,7 +28,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{
     logs_utils::{self, append_matching_block_logs, ProviderOrBlock},
-    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider,
+    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider, LogFilterLimits,
 };
 use reth_rpc_server_types::{result::rpc_error_with_code, ToRpcResult};
 use reth_storage_api::{
@@ -40,7 +44,7 @@ use std::{
     ops::RangeInclusive,
     pin::Pin,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     sync::{
@@ -128,6 +132,8 @@ const MAX_RESPONSE_ENVELOPE_SIZE: usize = 128;
 /// `Eth` filter RPC implementation.
 ///
 /// This type handles `eth_` rpc requests related to filters (`eth_getLogs`).
+/// `eth_getLogs` and `eth_newFilter` check each address or topic set against the configured
+/// [`LogFilterLimits`] before scanning headers or installing a filter.
 pub struct EthFilter<Eth: EthApiTypes> {
     /// All nested fields bundled together
     inner: Arc<EthFilterInner<Eth>>,
@@ -180,11 +186,13 @@ where
             stale_filter_ttl,
             max_response_size,
             max_active_filters,
+            log_filter_limits,
         } = config;
         let inner = EthFilterInner {
             eth_api,
             active_filters: ActiveFilters::new(),
             max_active_filters,
+            log_filter_limits,
             pending_transaction_hashes: Arc::new(TxFeed::new()),
             full_pending_transactions: OnceLock::new(),
             id_provider: Arc::new(EthSubscriptionIdProvider::default()),
@@ -224,7 +232,7 @@ where
         // not resolve below a millisecond.
         let period = (self.inner.stale_filter_ttl / STALE_FILTER_SWEEPS_PER_TTL)
             .max(Duration::from_millis(1));
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        let mut interval = time::interval_at(time::Instant::now() + period, period);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
@@ -272,14 +280,13 @@ where
         FilterChanges<RpcTransaction<Eth::NetworkTypes>, RpcLog<Eth::NetworkTypes>>,
         EthFilterError,
     > {
-        let info = self.provider().chain_info()?;
-        let best_number = info.best_number;
+        let best_number = self.provider().chain_info()?.best_number;
 
-        // start_block is the block from which we should start fetching changes, the next block from
-        // the last time changes were polled, in other words the best block at last poll + 1
+        // start_block is the first block the filter has not delivered changes for yet
         let (start_block, kind) = {
             let mut filters = self.inner.active_filters.inner.lock().await;
-            let filter = filters.get_mut(&id).ok_or(EthFilterError::FilterNotFound(id))?;
+            let filter =
+                filters.get_mut(&id).ok_or_else(|| EthFilterError::FilterNotFound(id.clone()))?;
             filter.last_poll_timestamp = Instant::now();
 
             // Pending transactions arrive between blocks, so only block and log filters can skip a
@@ -291,13 +298,7 @@ where
                 return Ok(FilterChanges::Empty)
             }
 
-            // update filter
-            // we fetch all changes from [filter.block..best_block], so we advance the filter's
-            // block to `best_block +1`, the next from which we should start fetching changes again
-            let mut block = best_number + 1;
-            std::mem::swap(&mut filter.block, &mut block);
-
-            (block, filter.kind.clone())
+            (filter.block, filter.kind.clone())
         };
 
         match kind {
@@ -317,44 +318,117 @@ where
                     self.provider().canonical_hashes_range(start_block, end_block).map_err(
                         |_| EthApiError::HeaderRangeNotFound(start_block.into(), end_block.into()),
                     )?;
+                self.advance_filter_cursor(&id, end_block).await;
                 Ok(FilterChanges::Hashes(block_hashes))
             }
             FilterKind::Log(filter) => {
+                let mut limits = self.inner.query_limits;
+                // A poll acknowledges what it returns, so it only returns logs that fit the
+                // response size limit at their largest encoding. The scan checks a lower bound,
+                // which is at least `MIN_LOG_JSON_SIZE / MAX_LOG_JSON_SIZE` of that.
+                limits.max_response_size = limits.max_response_size.map(|max| {
+                    max.saturating_sub(MAX_RESPONSE_ENVELOPE_SIZE) / MAX_LOG_JSON_SIZE *
+                        MIN_LOG_JSON_SIZE
+                });
                 let (from_block_number, to_block_number) = match filter.block_option {
                     FilterBlockOption::Range { from_block, to_block } => {
-                        let from = from_block
-                            .map(|num| self.provider().convert_block_number(num))
-                            .transpose()?
-                            .flatten();
-                        let to = to_block
-                            .map(|num| self.provider().convert_block_number(num))
-                            .transpose()?
-                            .flatten();
-                        logs_utils::get_filter_block_range(from, to, start_block, info)?
+                        // `latest` and `pending` don't bound a poll, it covers the blocks since
+                        // the last poll
+                        let bound = |num: Option<BlockNumberOrTag>| {
+                            num.filter(|num| !num.is_latest() && !num.is_pending())
+                                .map(|num| self.provider().convert_block_number(num))
+                                .transpose()
+                                .map(Option::flatten)
+                        };
+                        let (from, to) = (bound(from_block)?, bound(to_block)?);
+                        // a filter whose own range is invalid keeps reporting that, it is not a
+                        // range the cursor has exhausted
+                        if let (Some(from), Some(to)) = (from, to) &&
+                            from > to
+                        {
+                            return Err(EthFilterError::InvalidBlockRangeParams)
+                        }
+
+                        // only the blocks since the last poll, clamped to the filter's own range
+                        (
+                            from.map_or(start_block, |from| from.max(start_block)),
+                            to.map_or(best_number, |to| to.min(best_number)),
+                        )
                     }
-                    FilterBlockOption::AtBlockHash(block_hash) => {
-                        // blockHash is equivalent to fromBlock = toBlock = the block number with
-                        // hash blockHash
-                        // get_logs_in_block_range is inclusive
-                        let block_number = self
-                            .provider()
-                            .block_number(block_hash)?
-                            .ok_or(ProviderError::HeaderNotFound(block_hash.into()))?;
-                        (block_number, block_number)
+                    FilterBlockOption::AtBlockHash(_) => {
+                        // The block is read by its hash, so a reorg cannot make the poll return the
+                        // logs of the block that replaced it. Once delivered, no later poll has
+                        // anything to return, since the block never changes.
+                        let logs = self.inner.clone().logs_for_filter(*filter, limits).await?;
+                        self.advance_filter_cursor(&id, u64::MAX).await;
+                        return Ok(FilterChanges::Logs(logs))
                     }
                 };
-                let logs = self
+                if from_block_number > to_block_number {
+                    // the filter's range contains no block since the last poll
+                    return Ok(FilterChanges::Empty)
+                }
+
+                // a poll delivers at most the configured block cap, the next poll continues from
+                // there
+                let to_block_number = limits.max_blocks_per_filter.map_or(to_block_number, |max| {
+                    to_block_number.min(from_block_number.saturating_add(max))
+                });
+                let (logs, delivered_to) = match self
                     .inner
                     .clone()
                     .get_logs_in_block_range(
-                        *filter,
+                        *filter.clone(),
                         from_block_number,
                         to_block_number,
-                        self.inner.query_limits,
+                        limits,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(logs) => (logs, to_block_number),
+                    Err(
+                        EthFilterError::QueryExceedsMaxResults { to_block, .. } |
+                        EthFilterError::QueryExceedsMaxResponseSize { to_block, .. },
+                    ) => {
+                        // deliver the prefix of blocks that fits under the log cap and the
+                        // response size, the next poll continues from there
+                        let logs = self
+                            .inner
+                            .clone()
+                            .get_logs_in_block_range(*filter, from_block_number, to_block, limits)
+                            .await?;
+                        (logs, to_block)
+                    }
+                    Err(err @ EthFilterError::ReceiptsUnavailable(_)) => {
+                        // Pruned receipts do not come back, so a retry would fail the same way on
+                        // every later poll. The error reports the gap and the next poll continues
+                        // after this poll's range.
+                        self.advance_filter_cursor(&id, to_block_number + 1).await;
+                        return Err(err)
+                    }
+                    Err(err) => return Err(err),
+                };
+                self.advance_filter_cursor(&id, delivered_to + 1).await;
                 Ok(FilterChanges::Logs(logs))
             }
+        }
+    }
+
+    /// Moves the cursor of the filter with the given id to `next`, the first block a subsequent
+    /// poll returns changes for, or `u64::MAX` once the filter has nothing left to deliver.
+    ///
+    /// This runs after the changes were fetched so that a failed poll is retried by the next one.
+    /// A poll therefore delivers its range at least once: two polls of the same filter that run
+    /// concurrently both cover the range neither of them has acknowledged yet.
+    ///
+    /// There are two exceptions. A single block whose logs alone exceed the response size limit is
+    /// returned whole, as `eth_getLogs` does for one block, so the cursor moves past it although
+    /// the transport may reject the response. A poll that fails because receipts in its range were
+    /// pruned moves the cursor past that range, since every retry would fail the same way.
+    async fn advance_filter_cursor(&self, id: &FilterId, next: u64) {
+        let mut filters = self.inner.active_filters.inner.lock().await;
+        if let Some(filter) = filters.get_mut(id) {
+            filter.block = filter.block.max(next);
         }
     }
 
@@ -401,6 +475,7 @@ where
     /// Handler for `eth_newFilter`
     async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
         trace!(target: "rpc::eth", "Serving eth_newFilter");
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         self.inner.install_filter(|| FilterKind::Log(Box::new(filter))).await
     }
 
@@ -489,6 +564,7 @@ where
     /// Handler for `eth_getLogs`
     async fn logs(&self, filter: Filter) -> RpcResult<Vec<RpcLog<Eth::NetworkTypes>>> {
         trace!(target: "rpc::eth", "Serving eth_getLogs");
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         Ok(self.logs_for_filter(filter, self.inner.query_limits).await?)
     }
 }
@@ -511,6 +587,8 @@ struct EthFilterInner<Eth: EthApiTypes> {
     active_filters: ActiveFilters<RpcTransaction<Eth::NetworkTypes>>,
     /// Maximum number of installed filters, `None` if unlimited.
     max_active_filters: Option<usize>,
+    /// Address and per-topic limits checked before public log queries or filter installation.
+    log_filter_limits: LogFilterLimits,
     /// The hashes of new pending transactions, shared by all pending transaction hash filters.
     pending_transaction_hashes: Arc<TxFeed<TxHash>>,
     /// The new pending transactions, shared by all full pending transaction filters.
@@ -773,7 +851,7 @@ where
             let _permit = permit;
             let fut = this.get_logs_in_block_range_inner(&filter, from_block, to_block, limits);
             tokio::pin!(fut);
-            let res = tokio::select! {
+            let res = reth_concurrency::_async::select! {
                 // Range scans perform blocking reads before their first yield.
                 biased;
                 _ = tx.closed() => None,
@@ -1099,7 +1177,8 @@ impl<T> ActiveFilters<T> {
 /// An installed filter
 #[derive(Debug)]
 struct ActiveFilter<T> {
-    /// At which block the filter was polled last.
+    /// The first block the next poll returns changes for, or `u64::MAX` once a log filter has
+    /// nothing left to deliver.
     block: u64,
     /// Last time this filter was polled.
     last_poll_timestamp: Instant,
@@ -1312,7 +1391,7 @@ impl<T: Clone + Send + 'static> TxFeed<T> {
         mut source: S,
     ) {
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 _ = sender.closed() => {
                     if self.stop_if_unused(&sender) {
                         break
@@ -1830,7 +1909,9 @@ mod tests {
     use alloy_consensus::TxLegacy;
     use alloy_eips::BlockId;
     use alloy_network::{Ethereum, TransactionResponse};
-    use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256};
+    use alloy_primitives::{
+        Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256, U256,
+    };
     use futures::stream;
     use jsonrpsee::{types::Id, MethodResponse, ResponsePayload};
     use rand::Rng;
@@ -1851,7 +1932,7 @@ mod tests {
     };
     use std::{collections::VecDeque, sync::Arc};
 
-    #[test]
+    #[reth_concurrency::test]
     fn receipts_unavailable_error_matches_geth() {
         let err: jsonrpsee::types::error::ErrorObject<'static> =
             EthFilterError::ReceiptsUnavailable(100).into();
@@ -1859,7 +1940,7 @@ mod tests {
         assert_eq!(err.message(), "pruned history unavailable");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_block_range_iter() {
         let mut rng = generators::rng();
 
@@ -1901,7 +1982,89 @@ mod tests {
         .build()
     }
 
-    #[tokio::test]
+    /// Adds one block per number in `blocks`, each with a single legacy transaction whose receipt
+    /// emits one log, so that a `Filter::default()` matches exactly one log per block.
+    fn add_blocks_with_log(provider: &MockEthProvider, blocks: RangeInclusive<u64>) {
+        add_blocks_with_logs(provider, blocks, 1)
+    }
+
+    /// Adds one block per number in `blocks`, each with a single legacy transaction whose receipt
+    /// emits `logs_per_block` logs that a `Filter::default()` matches.
+    ///
+    /// The block body indices assume the added blocks form a range anchored at 0, which is what
+    /// `MockEthProvider::transaction_by_id` resolves against.
+    fn add_blocks_with_logs(
+        provider: &MockEthProvider,
+        blocks: RangeInclusive<u64>,
+        logs_per_block: usize,
+    ) {
+        let tx = TransactionSigned::new_unhashed(
+            TxLegacy {
+                chain_id: Some(1),
+                gas_price: 21_000,
+                gas_limit: 21_000,
+                ..Default::default()
+            }
+            .into(),
+            Signature::test_signature(),
+        );
+        let log =
+            Log { address: Address::ZERO, data: LogData::new_unchecked(vec![], Bytes::new()) };
+        let receipt = Receipt {
+            tx_type: TxType::Legacy,
+            cumulative_gas_used: 21_000,
+            logs: vec![log; logs_per_block],
+            success: true,
+        };
+
+        let mut parent_hash = blocks
+            .start()
+            .checked_sub(1)
+            .and_then(|parent| provider.header_by_number(parent).unwrap())
+            .map(|parent| parent.hash_slow())
+            .unwrap_or_default();
+        for number in blocks {
+            let header = alloy_consensus::Header {
+                number,
+                parent_hash,
+                logs_bloom: Bloom::from([1u8; 256]),
+                ..Default::default()
+            };
+            let hash = header.hash_slow();
+            let block = Block {
+                header,
+                body: BlockBody { transactions: vec![tx.clone()], ..Default::default() },
+            };
+            provider.add_block(hash, block);
+            provider.add_receipts(number, vec![receipt.clone()]);
+            provider.add_block_body_indices(
+                number,
+                StoredBlockBodyIndices { first_tx_num: number, tx_count: 1 },
+            );
+            parent_hash = hash;
+        }
+    }
+
+    /// Polls the filter and returns the block numbers of the delivered logs.
+    async fn poll_log_blocks<Eth>(eth_filter: &EthFilter<Eth>, id: &FilterId) -> Vec<u64>
+    where
+        Eth: FullEthApiTypes<Provider: BlockReader + BlockIdReader>
+            + RpcNodeCoreExt
+            + LoadReceipt
+            + EthBlocks
+            + 'static,
+        RpcLog<Eth::NetworkTypes>: Into<alloy_rpc_types_eth::Log>,
+    {
+        match eth_filter.filter_changes(id.clone()).await.unwrap() {
+            FilterChanges::Logs(logs) => {
+                logs.into_iter().map(|log| log.into().block_number.unwrap()).collect()
+            }
+            FilterChanges::Empty => Vec::new(),
+            changes => panic!("unexpected changes: {changes:?}"),
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn test_logs_for_filter_from_block_beyond_head() {
         let provider = MockEthProvider::default();
         provider.add_header(FixedBytes::random(), alloy_consensus::Header::default());
@@ -1915,7 +2078,7 @@ mod tests {
         assert!(matches!(result, Err(EthFilterError::InvalidBlockRangeParams)), "{result:?}");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_block_mode_empty_range() {
         let provider = MockEthProvider::default();
         let eth_api = build_test_eth_api(provider);
@@ -1942,7 +2105,7 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_block_mode_queued_results_priority() {
         let provider = MockEthProvider::default();
 
@@ -2064,7 +2227,7 @@ mod tests {
         assert!(result3.is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_block_mode_single_block_missing_receipts() {
         let provider = MockEthProvider::default();
         let eth_api = build_test_eth_api(provider);
@@ -2094,7 +2257,7 @@ mod tests {
         assert!(matches!(err, EthFilterError::ReceiptsUnavailable(100)), "{err:?}");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_block_mode_provider_receipts() {
         let provider = MockEthProvider::default();
 
@@ -2209,7 +2372,7 @@ mod tests {
         assert!(result3.unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_block_mode_iterator_exhaustion() {
         let provider = MockEthProvider::default();
 
@@ -2273,7 +2436,7 @@ mod tests {
         assert!(result3.unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_mode_with_mock_receipts() {
         // create test data
         let test_hash = FixedBytes::from([42u8; 32]);
@@ -2332,7 +2495,7 @@ mod tests {
         assert!(result2.unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_mode_empty_headers() {
         let provider = MockEthProvider::default();
         let eth_api = build_test_eth_api(provider);
@@ -2407,7 +2570,7 @@ mod tests {
         provider
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_log_limit_retry_range_excludes_overflow_block() {
         let provider = provider_with_one_log_per_block(alloy_primitives::Bytes::new());
         let eth_api = build_test_eth_api(provider);
@@ -2433,7 +2596,7 @@ mod tests {
         assert_eq!(to_block, 101);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_response_size_retry_range_excludes_overflow_block() {
         // Each log is at least 300 + 2 * 1_032 and at most 436 + 2 * 1_032 bytes.
         let provider = provider_with_one_log_per_block(vec![0u8; 1_000].into());
@@ -2490,7 +2653,7 @@ mod tests {
         assert!(!transport_accepts(logs, 4_800));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_log_json_size_bounds() {
         let rpc_log = |topics, data_len, quantity, block_timestamp| alloy_rpc_types_eth::Log {
             inner: alloy_primitives::Log {
@@ -2532,7 +2695,7 @@ mod tests {
         assert!(response.into_json().len() <= max);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_non_consecutive_headers_after_bloom_filter() {
         let provider = MockEthProvider::default();
 
@@ -2633,7 +2796,7 @@ mod tests {
         assert_eq!(logs[1].block_hash, Some(expected_hashes[2])); // block 102
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_scan_waits_for_blocking_io_permit() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header::default();
@@ -2655,7 +2818,7 @@ mod tests {
         );
         tokio::pin!(scan);
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut scan).await.is_err(),
+            time::timeout(Duration::from_millis(100), &mut scan).await.is_err(),
             "scan must wait for a blocking IO permit"
         );
 
@@ -2663,7 +2826,7 @@ mod tests {
         assert!(scan.await.unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_range_scan_across_windows() {
         let provider = MockEthProvider::default();
         let tx = TransactionSigned::new_unhashed(
@@ -2756,7 +2919,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_for_filter_pending_to_block_ends_at_head() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 2, ..Default::default() };
@@ -2785,7 +2948,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_for_filter_over_pruned_receipts() {
         let provider = MockEthProvider::default();
         let mut parent_hash = FixedBytes::default();
@@ -2866,14 +3029,14 @@ mod tests {
         count: usize,
     ) -> Vec<TxHash> {
         let kind = pending_kind(filter, id).await;
-        tokio::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             let mut hashes = Vec::new();
             while hashes.len() < count {
                 match kind.drain().await {
                     FilterChanges::Hashes(new) => hashes.extend(new),
                     changes => panic!("unexpected changes {changes:?}"),
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
             hashes
         })
@@ -2883,16 +3046,16 @@ mod tests {
 
     /// Waits until the hash feed has stopped.
     async fn wait_for_feed_stop<Eth: EthApiTypes>(filter: &EthFilter<Eth>) {
-        tokio::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while hash_feed_sender(filter).is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("feed did not stop")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_hash_filters_share_a_feed() {
         let eth_api = build_test_eth_api(provider_with_head());
         let pool = eth_api.pool().clone();
@@ -2923,7 +3086,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_hash_feed_stops_with_its_last_filter() {
         let eth_api = build_test_eth_api(provider_with_head());
         let pool = eth_api.pool().clone();
@@ -2951,7 +3114,7 @@ mod tests {
         assert_eq!(drain_hashes(&eth_filter, &third, 1).await, [hash]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lagging_hash_filter_keeps_the_newest_hashes() {
         const CAPACITY: usize = 4;
 
@@ -2963,9 +3126,9 @@ mod tests {
         let receiver = PendingTransactionsReceiver::new(
             feed.subscribe(&runtime, || (stream::iter(hashes.clone()), CAPACITY)),
         );
-        tokio::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while feed.sender.lock().is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -2980,7 +3143,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn hash_feed_holds_as_many_hashes_as_the_pool_listener() {
         // More than the default listener buffer of 2048, which a fixed-size feed would cap at.
         const BUFFER: usize = 4096;
@@ -3002,9 +3165,9 @@ mod tests {
 
         // Poll only once the feed holds every hash, so the filter has to keep all of them.
         let sender = hash_feed_sender(&eth_filter).unwrap();
-        tokio::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while sender.len() < TXS {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3012,7 +3175,7 @@ mod tests {
         assert_eq!(drain_hashes(&eth_filter, &id, TXS).await, hashes);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn feeds_cap_a_huge_pool_listener_buffer() {
         // The pool's listener channels never allocate their buffer, but a feed of this capacity
         // could not be allocated.
@@ -3039,7 +3202,7 @@ mod tests {
         assert_eq!(drain_hashes(&eth_filter, &id, 1).await, [hash]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn full_pending_filters_share_a_feed() {
         let eth_api = build_test_eth_api(provider_with_head());
         let pool = eth_api.pool().clone();
@@ -3062,12 +3225,12 @@ mod tests {
 
         for id in [&first, &second] {
             let kind = pending_kind(&eth_filter, id).await;
-            let txs = tokio::time::timeout(TIMEOUT, async {
+            let txs = time::timeout(TIMEOUT, async {
                 loop {
                     match kind.drain().await {
                         FilterChanges::Transactions(txs) if !txs.is_empty() => break txs,
                         FilterChanges::Transactions(_) => {
-                            tokio::time::sleep(Duration::from_millis(5)).await
+                            time::sleep(Duration::from_millis(5)).await
                         }
                         changes => panic!("unexpected changes {changes:?}"),
                     }
@@ -3079,7 +3242,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn full_pending_filter_is_served_through_filter_changes() {
         let eth_api = build_test_eth_api(provider_with_head());
         let pool = eth_api.pool().clone();
@@ -3096,13 +3259,11 @@ mod tests {
             .hash;
 
         // The feed forwards the transaction asynchronously, so poll until it arrives.
-        let txs = tokio::time::timeout(TIMEOUT, async {
+        let txs = time::timeout(TIMEOUT, async {
             loop {
                 match eth_filter.filter_changes(id.clone()).await.unwrap() {
                     FilterChanges::Transactions(txs) if !txs.is_empty() => break txs,
-                    FilterChanges::Transactions(_) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await
-                    }
+                    FilterChanges::Transactions(_) => time::sleep(Duration::from_millis(5)).await,
                     changes => panic!("unexpected changes {changes:?}"),
                 }
             }
@@ -3112,7 +3273,7 @@ mod tests {
         assert_eq!(txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [hash]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn too_many_filters_are_rejected() {
         let eth_api = build_test_eth_api(provider_with_head());
         let config = EthFilterConfig::default().max_active_filters(Some(2));
@@ -3147,7 +3308,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unlimited_filters_when_no_maximum_is_configured() {
         let eth_api = build_test_eth_api(provider_with_head());
         let config = EthFilterConfig::default().max_active_filters(None);
@@ -3239,7 +3400,7 @@ mod tests {
         (SealedHeader::new(header, hash), receipts)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_from_provider() {
         let provider = MockEthProvider::default();
         let (header, receipts) = add_block_with_logs(&provider);
@@ -3317,7 +3478,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_rejects_replaced_block() {
         let provider = MockEthProvider::default();
         let (header, receipts) = add_block_with_logs(&provider);
@@ -3356,7 +3517,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_caches_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3385,7 +3546,7 @@ mod tests {
         assert!(logs.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_block() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3402,7 +3563,7 @@ mod tests {
         let guard = eth_api.blocking_io_task_guard().clone();
         let _permits =
             guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
-        let cached = tokio::time::timeout(
+        let cached = time::timeout(
             Duration::from_secs(5),
             eth_filter.logs_for_filter(filter, QueryLimits::default()),
         )
@@ -3412,7 +3573,7 @@ mod tests {
         assert_eq!(cached, uncached);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_waits_for_blocking_io_permit() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3423,20 +3584,23 @@ mod tests {
         let permits =
             guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
 
-        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let eth_filter =
+            EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
         let logs = eth_filter
             .logs_for_filter(Filter::new().at_block_hash(header.hash()), QueryLimits::default());
         tokio::pin!(logs);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut logs).await.is_err(),
-            "provider reads must wait for a blocking IO permit"
-        );
+        assert!(futures::poll!(&mut logs).is_pending());
+        // Cache requests are FIFO. Once this reply arrives, the log lookup can reach the permit.
+        eth_api.cache().maybe_cached_block_and_receipts(header.hash()).await.unwrap();
+        assert!(futures::poll!(&mut logs).is_pending());
 
+        let total = permits.num_permits();
         drop(permits);
+        assert_eq!(guard.available_permits(), total - 1);
         assert_eq!(logs.await.unwrap().len(), 5);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_errors() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3470,7 +3634,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_bloom_miss_skips_receipts() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3507,7 +3671,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3528,7 +3692,7 @@ mod tests {
         assert_eq!(logs, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_expired_history() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3562,7 +3726,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_reorged_out() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3589,7 +3753,281 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn test_filter_changes_only_delivers_new_logs() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=3);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+
+        // an explicit `fromBlock` bounds the filter but must not be rescanned on every poll
+        let id = eth_filter.new_filter(Filter::new().from_block(0u64)).await.unwrap();
+
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+
+        add_blocks_with_log(&provider, 4..=5);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![4, 5]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+
+        // `eth_getFilterLogs` still returns the filter's entire range
+        assert_eq!(eth_filter.filter_logs(id).await.unwrap().len(), 6);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_clamps_future_to_block() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=3);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+
+        // a `toBlock` beyond the head bounds future polls instead of failing them
+        let id = eth_filter.new_filter(Filter::new().to_block(100u64)).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3]);
+
+        add_blocks_with_log(&provider, 4..=5);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![4, 5]);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_latest_tag_covers_all_new_blocks() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=3);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+
+        // `fromBlock: latest` means from the installation onwards, not only the head at poll time
+        let id =
+            eth_filter.new_filter(Filter::new().select(BlockNumberOrTag::Latest..)).await.unwrap();
+        add_blocks_with_log(&provider, 4..=5);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3, 4, 5]);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_hash_filter_changes_delivers_once() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=3);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+
+        // a `blockHash` filter's block never changes, so it is delivered once and neither a
+        // repeated poll nor a new head brings it back
+        let hash = provider.header_by_number(1).unwrap().unwrap().hash_slow();
+        let id = eth_filter.new_filter(Filter::new().at_block_hash(hash)).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+
+        add_blocks_with_log(&provider, 4..=5);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+
+        // a block that is not canonical fails every poll instead of exhausting the filter
+        let unknown = B256::repeat_byte(0xab);
+        let id = eth_filter.new_filter(Filter::new().at_block_hash(unknown)).await.unwrap();
+        for _ in 0..2 {
+            let err = eth_filter.filter_changes(id.clone()).await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    EthFilterError::EthAPIError(EthApiError::HeaderNotFound(id))
+                        if *id == unknown.into()
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_pages_over_log_limit() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_logs_per_response(1),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // three blocks with one log each exceed the cap, so each poll delivers the prefix that
+        // fits and the next poll continues from there without losing or repeating a block
+        add_blocks_with_log(&provider, 1..=3);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![2]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_pages_over_response_size() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_response_size(Some(5_000)),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // ten logs take at least 3_000 bytes, so two such blocks exceed the limit and each poll
+        // delivers one block, without losing or repeating a block
+        add_blocks_with_logs(&provider, 1..=3, 10);
+        for block in 1..=3 {
+            assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![block; 10]);
+        }
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_fit_transport_limit() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_response_size(Some(5_000)),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // two blocks of eight logs take at least 4_800 bytes, under the limit, but up to 7_104
+        // bytes in the response, so each poll returns one block, which the transport accepts.
+        add_blocks_with_logs(&provider, 1..=2, 8);
+        for block in 1..=2 {
+            let changes = eth_filter.filter_changes(id.clone()).await.unwrap();
+            let FilterChanges::Logs(logs) = &changes else { panic!("{changes:?}") };
+            assert_eq!(
+                logs.iter().map(|log| log.block_number.unwrap()).collect::<Vec<_>>(),
+                vec![block; 8]
+            );
+            let response =
+                MethodResponse::response(Id::Number(1), ResponsePayload::success(changes), 5_000);
+            assert!(response.is_success());
+        }
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_failed_filter_poll_is_retried() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_api = build_test_eth_api(provider.clone());
+        let guard = eth_api.blocking_io_task_guard().clone();
+        // The first scan can send its result before its worker releases the permit.
+        let capacity = guard.available_permits();
+        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // a poll whose request is dropped before its scan completes does not consume the new
+        // block.
+        add_blocks_with_log(&provider, 1..=1);
+        {
+            let permits = guard.clone().acquire_many_owned(capacity as u32).await.unwrap();
+            let changes = eth_filter.filter_changes(id.clone());
+            tokio::pin!(changes);
+            assert!(futures::poll!(&mut changes).is_pending());
+            drop(permits);
+            assert_eq!(guard.available_permits(), capacity - 1);
+        }
+
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_poll_skips_pruned_receipts() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // the receipts of block 1 were pruned before the filter got to them.
+        add_blocks_with_log(&provider, 1..=2);
+        provider.receipts.lock().remove(&1);
+        let err = eth_filter.filter_changes(id.clone()).await.unwrap_err();
+        assert!(matches!(err, EthFilterError::ReceiptsUnavailable(1)), "{err:?}");
+
+        // the failed poll's range is skipped instead of failing every later poll.
+        add_blocks_with_log(&provider, 3..=3);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3]);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_delivers_oversized_block_whole() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_logs_per_response(1),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
+
+        // a block with more logs than the cap is delivered whole, as by `eth_getLogs`, instead of
+        // stalling the filter on it, and the next poll moves on
+        add_blocks_with_logs(&provider, 1..=1, 2);
+        add_blocks_with_log(&provider, 2..=2);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1, 1]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![2]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_pages_over_block_limit() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_blocks_per_filter(1),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+
+        // a backlog wider than the block limit is delivered over successive polls instead of
+        // failing them all with `QueryExceedsMaxBlocks`; the limit bounds `to - from` as in
+        // `eth_getLogs`, so a poll covers at most `max + 1` blocks
+        add_blocks_with_log(&provider, 1..=3);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0, 1]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![2, 3]);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, Vec::<u64>::new());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_filter_changes_reports_an_invalid_range() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=3);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+
+        // a filter that can never match must not look like one the cursor exhausted
+        let id =
+            eth_filter.new_filter(Filter::new().from_block(3u64).to_block(1u64)).await.unwrap();
+        let err = eth_filter.filter_changes(id).await.unwrap_err();
+        assert!(matches!(err, EthFilterError::InvalidBlockRangeParams), "{err:?}");
+    }
+
+    #[reth_concurrency::test]
     async fn test_filter_changes_without_new_block() {
         let provider = MockEthProvider::default();
         provider.add_header(FixedBytes::random(), alloy_consensus::Header::default());
@@ -3612,11 +4050,11 @@ mod tests {
         // A block filter waits for the next block, a pending transaction filter does not.
         assert_eq!(eth_filter.filter_changes(block_filter).await.unwrap(), FilterChanges::Empty);
         // The feed forwards the transaction asynchronously, so poll until it arrives.
-        let hashes = tokio::time::timeout(TIMEOUT, async {
+        let hashes = time::timeout(TIMEOUT, async {
             loop {
                 match eth_filter.filter_changes(pending_filter.clone()).await.unwrap() {
                     FilterChanges::Hashes(hashes) if !hashes.is_empty() => break hashes,
-                    FilterChanges::Hashes(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    FilterChanges::Hashes(_) => time::sleep(Duration::from_millis(5)).await,
                     changes => panic!("unexpected changes {changes:?}"),
                 }
             }
@@ -3626,7 +4064,7 @@ mod tests {
         assert_eq!(hashes, [hash]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_filter_poll_without_new_block_keeps_filter_alive() {
         let provider = MockEthProvider::default();
         provider.add_header(FixedBytes::random(), alloy_consensus::Header::default());
@@ -3657,7 +4095,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn expired_filter_frees_its_slot_at_the_next_sweep() {
         let eth_api = build_test_eth_api(provider_with_head());
         let config = EthFilterConfig::default().max_active_filters(Some(1));
@@ -3669,27 +4107,27 @@ mod tests {
             ttl;
         assert_eq!(eth_filter.new_block_filter().await.unwrap_err().code(), LIMIT_EXCEEDED_CODE);
 
-        tokio::time::sleep(ttl / STALE_FILTER_SWEEPS_PER_TTL).await;
+        time::sleep(ttl / STALE_FILTER_SWEEPS_PER_TTL).await;
         tokio::task::yield_now().await;
 
         assert!(!eth_filter.active_filters().contains(&id).await);
         eth_filter.new_block_filter().await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn tiny_stale_filter_ttl_keeps_the_sweeper_running() {
         let config = EthFilterConfig::default().stale_filter_ttl(Duration::from_nanos(3));
         let eth_filter =
             EthFilter::new(build_test_eth_api(provider_with_head()), config, Runtime::test());
 
         // A zero sweep period would panic here instead of sweeping until the timeout.
-        tokio::time::timeout(Duration::from_millis(10), eth_filter.watch_and_clear_stale_filters())
+        time::timeout(Duration::from_millis(10), eth_filter.watch_and_clear_stale_filters())
             .await
             .unwrap_err();
     }
 
     // Runs on one thread, so a poll that blocked the thread on the receiver would deadlock.
-    #[tokio::test(flavor = "current_thread")]
+    #[reth_concurrency::test(flavor = "current_thread")]
     async fn concurrent_poll_of_a_pending_filter_yields() {
         let eth_filter = EthFilter::new(
             build_test_eth_api(provider_with_head()),
@@ -3702,7 +4140,7 @@ mod tests {
         };
 
         let guard = receiver.txs_receiver.lock().await;
-        let poll = tokio::spawn({
+        let poll = reth_concurrency::_async::spawn({
             let eth_filter = eth_filter.clone();
             async move { eth_filter.filter_changes(id).await }
         });
@@ -3711,5 +4149,65 @@ mod tests {
 
         drop(guard);
         assert_eq!(poll.await.unwrap().unwrap(), FilterChanges::Hashes(Vec::new()));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn log_filter_value_limits() {
+        let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
+        let addresses = values.iter().copied().map(Address::from_word).collect::<Vec<_>>();
+        for limits in [
+            LogFilterLimits::default(),
+            LogFilterLimits { max_addresses: Some(2), max_topics: Some(3) },
+            LogFilterLimits { max_addresses: None, max_topics: Some(3) },
+            LogFilterLimits { max_addresses: Some(2), max_topics: None },
+            LogFilterLimits { max_addresses: None, max_topics: None },
+        ] {
+            let eth_filter = EthFilter::new(
+                build_test_eth_api(provider_with_head()),
+                EthFilterConfig::default().log_filter_limits(limits),
+                Runtime::test(),
+            );
+            let filter = Filter::new()
+                .address(addresses[..limits.max_addresses.unwrap_or(1_001)].to_vec())
+                .topic1(values[..limits.max_topics.unwrap_or(1_001)].to_vec())
+                .from_block(0u64)
+                .to_block(0u64);
+            assert!(EthFilterApiServer::logs(&eth_filter, filter.clone())
+                .await
+                .unwrap()
+                .is_empty());
+            let id = eth_filter.new_filter(filter.clone()).await.unwrap();
+            assert!(eth_filter.filter_logs(id.clone()).await.unwrap().is_empty());
+            assert!(eth_filter.uninstall_filter(id).await.unwrap());
+
+            for (filter, message) in [
+                limits.max_addresses.map(|max| {
+                    (
+                        filter.clone().address(addresses[..=max].to_vec()),
+                        format!("query exceeds max addresses {max}"),
+                    )
+                }),
+                limits.max_topics.map(|max| {
+                    (
+                        filter.clone().topic1(values[..=max].to_vec()),
+                        format!("query exceeds max topics per position {max}"),
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for result in [
+                    EthFilterApiServer::logs(&eth_filter, filter.clone()).await.map(|_| ()),
+                    eth_filter.new_filter(filter).await.map(|_| ()),
+                ] {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+                    assert_eq!(err.message(), message);
+                }
+                assert!(eth_filter.active_filters().is_empty().await);
+            }
+        }
     }
 }

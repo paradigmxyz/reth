@@ -8,7 +8,7 @@ use alloy_chains::Chain;
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction as _};
 use alloy_eips::eip2718::WithEncoded;
 use alloy_network::{NetworkTransactionBuilder, TransactionBuilder};
-use alloy_primitives::{keccak256, map::AddressMap, Address, Bytes, TxKind, U256};
+use alloy_primitives::{keccak256, map::AddressMap, Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimCallResult, SimulateError, SimulatedBlock},
     state::StateOverride,
@@ -27,14 +27,19 @@ use reth_primitives_traits::{
 };
 use reth_rpc_convert::{RpcBlock, RpcConvert, RpcTxReq};
 use reth_rpc_server_types::result::rpc_err;
-use reth_storage_api::{noop::NoopProvider, HashedPostStateProvider, StateProvider};
+use reth_storage_api::{
+    noop::NoopProvider, HashedPostStateProvider, StateProvider, StateRootProvider,
+};
 use reth_tasks::cancel::is_cancelled;
-use reth_trie_common::{HashedPostState, KeccakKeyHasher};
-use std::mem;
+use reth_trie_common::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher, TrieInputSorted};
+use std::{mem, sync::Arc};
 
 /// Fallback seconds added between simulated block timestamps when neither the user nor the chain
 /// hint provides a value.
 const SIMULATE_FALLBACK_TIMESTAMP_INCREMENT: u64 = 12;
+
+/// Maximum length of a block's withdrawals override in the execution-apis withdrawals schema.
+const MAX_WITHDRAWALS_PER_PAYLOAD: usize = 16;
 
 /// Error code for execution reverted in `eth_simulateV1`.
 ///
@@ -157,6 +162,8 @@ impl ToRpcError for EthSimulateError {
 /// Walks the provided block-state calls in order and:
 /// - validates that each block number and timestamp strictly increases relative to the parent and
 ///   prior simulated block;
+/// - rejects withdrawals overrides longer than the per-block limit;
+/// - rejects base fee overrides above `u64::MAX`, which a block header cannot hold;
 /// - inserts empty filler blocks for every gap in block numbers, so a request like `[block at
 ///   number N + k]` over a parent at `N` expands to `k - 1` empty blocks followed by the requested
 ///   one (per the execution-apis spec: "If the block number is increased more than `1` compared to
@@ -190,6 +197,23 @@ where
 
     for mut block in blocks {
         let overrides = block.block_overrides.get_or_insert_with(BlockOverrides::default);
+
+        if let Some(withdrawals) = &overrides.withdrawals &&
+            withdrawals.len() > MAX_WITHDRAWALS_PER_PAYLOAD
+        {
+            return Err(EthApiError::InvalidParams(format!(
+                "withdrawals count {} exceeds limit {MAX_WITHDRAWALS_PER_PAYLOAD}",
+                withdrawals.len()
+            )))
+        }
+
+        // The block header stores the base fee as `u64`, so a larger override is rejected instead
+        // of being clamped.
+        if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
+            return Err(EthApiError::InvalidParams(
+                "baseFeePerGas override exceeds u64::MAX".to_string(),
+            ))
+        }
 
         // Default block number to prev + 1 if not specified.
         let target_number = if let Some(n) = overrides.number {
@@ -273,12 +297,15 @@ pub fn apply_precompile_overrides(
     state_overrides: &StateOverride,
     evm: &mut impl RethEvm,
 ) -> Result<(), EthSimulateError> {
-    let moves: Vec<_> = state_overrides
+    let mut moves: Vec<_> = state_overrides
         .iter()
         .filter_map(|(source, account_override)| {
             account_override.move_precompile_to.map(|dest| (*source, dest))
         })
         .collect();
+    // `StateOverride` iterates in a randomly seeded order. Apply moves in ascending source order so
+    // the result is deterministic and the higher source wins at a shared destination.
+    moves.sort_unstable_by_key(|(source, _)| *source);
 
     for (source, dest) in &moves {
         if source == dest {
@@ -440,8 +467,8 @@ where
             simulation_state
                 .extend(&state_provider, &output.state)
                 .map_err(BlockExecutionError::other)?;
-            state_provider
-                .state_root_with_updates(simulation_state.hashed_state().clone())
+            simulation_state
+                .state_root_with_updates(&state_provider)
                 .map(Some)
                 .map_err(BlockExecutionError::other)
         })?
@@ -519,6 +546,10 @@ where
     T: RpcConvert<Primitives: NodePrimitives<SignedTx = Tx>>,
     F: FnMut(&Address) -> Result<Option<evm2::evm::AccountInfo>, EthApiError>,
 {
+    if tx.as_ref().has_conflicting_fee_fields() {
+        return Err(EthApiError::ConflictingFeeFieldsInRequest)
+    }
+
     // If we're missing any fields we try to fill nonce, gas and
     // gas price.
     let tx_type = tx.as_ref().output_tx_type();
@@ -559,7 +590,9 @@ where
     // Per the eth_simulateV1 spec, unspecified fee fields default to 0 (not the block base fee),
     // matching geth's `CallDefaults` behavior. This lets simulation behave like a free-gas
     // `eth_call` when validation is off, and surfaces "max fee per gas less than block base fee"
-    // errors when validation is on with a real base fee.
+    // errors when validation is on with a real base fee. `complete_4844` needs a sidecar and
+    // `maxFeePerBlobGas`, so a blob call missing either is never buildable and takes this branch.
+    // Simulate blob calls usually have no sidecar.
     let _ = block_base_fee_per_gas;
     if tx.as_ref().output_tx_type_checked().is_none() {
         if tx_type.is_legacy() || tx_type.is_eip2930() {
@@ -567,11 +600,17 @@ where
                 tx.as_mut().set_gas_price(0);
             }
         } else {
+            // A `gasPrice` can only reach this branch in an EIP-4844 or EIP-7702 request, where it
+            // sets both fee caps.
+            let fee = tx.as_ref().gas_price().unwrap_or_default();
             if tx.as_ref().max_fee_per_gas().is_none() {
-                tx.as_mut().set_max_fee_per_gas(0);
+                tx.as_mut().set_max_fee_per_gas(fee);
             }
             if tx.as_ref().max_priority_fee_per_gas().is_none() {
-                tx.as_mut().set_max_priority_fee_per_gas(0);
+                tx.as_mut().set_max_priority_fee_per_gas(fee);
+            }
+            if tx_type.is_eip4844() {
+                tx.as_mut().max_fee_per_blob_gas.get_or_insert(0);
             }
         }
     }
@@ -677,28 +716,26 @@ where
 /// every block.
 #[derive(Debug, Default)]
 pub struct SimulatedState {
-    hashed: HashedPostState,
-    /// Whether the parent storage of an account still has to be zeroed in `hashed`, by the
+    /// Accumulated sorted state and cached trie nodes, with prefix sets limited to the changes
+    /// added since the last root.
+    trie_input: TrieInputSorted,
+    /// Whether the parent storage of an account still has to be zeroed in the state, by the
     /// account's first appearance in the changes.
     parent_storage_unzeroed: AddressMap<bool>,
 }
 
 impl SimulatedState {
-    /// Returns the accumulated hashed post-state.
-    pub const fn hashed_state(&self) -> &HashedPostState {
-        &self.hashed
-    }
-
     /// Adds the changes of a block or of state overrides on top of the accumulated state.
     ///
     /// A destroyed account drops every storage value recorded so far. Its parent storage is read
-    /// from `provider` only the first time, and later wipes zero the recorded slots in place.
+    /// from `provider` only the first time, and later wipes zero the previously recorded slots.
     pub fn extend(
         &mut self,
         provider: &impl HashedPostStateProvider,
         changes: &BundleState,
     ) -> ProviderResult<()> {
         let mut parent_storage = BundleState::default();
+        let mut hashed = HashedPostState::default();
         for (address, account) in &changes.state {
             // The first change to an account starts from its parent state.
             let unzeroed = self
@@ -708,8 +745,14 @@ impl SimulatedState {
             if !account.was_destroyed() {
                 continue
             }
-            if let Some(storage) = self.hashed.storages.get_mut(&keccak256(address)) {
-                storage.storage.values_mut().for_each(|value| *value = U256::ZERO);
+            let hashed_address = keccak256(address);
+            if let Some(storage) = self.trie_input.state.storages.get(&hashed_address) {
+                hashed
+                    .storages
+                    .entry(hashed_address)
+                    .or_default()
+                    .storage
+                    .extend(storage.storage_slots.iter().map(|(slot, _)| (*slot, U256::ZERO)));
             }
             if mem::take(unzeroed) {
                 let mut account = account.clone();
@@ -719,11 +762,32 @@ impl SimulatedState {
         }
 
         if !parent_storage.state.is_empty() {
-            self.hashed.extend(provider.hashed_post_state(&parent_storage)?);
+            hashed.extend(provider.hashed_post_state(&parent_storage)?);
         }
 
-        self.hashed.extend(HashedPostState::from_bundle_state::<KeccakKeyHasher>(&changes.state));
+        hashed.extend(HashedPostState::from_bundle_state::<KeccakKeyHasher>(&changes.state));
+        self.trie_input.prefix_sets.extend(hashed.construct_prefix_sets());
+        Arc::make_mut(&mut self.trie_input.state).extend_ref_and_sort(&hashed.into_sorted());
         Ok(())
+    }
+
+    /// Computes the root after extending a block's overrides and execution changes.
+    ///
+    /// Retains the resulting trie nodes for the next block and clears the changed prefixes, so
+    /// unchanged accounts do not have to be rooted again in subsequent blocks.
+    /// An error drops the changed prefixes, so the state must not be used for another root.
+    pub fn state_root_with_updates(
+        &mut self,
+        provider: &impl StateRootProvider,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        let input = TrieInputSorted::new(
+            Arc::clone(&self.trie_input.nodes),
+            Arc::clone(&self.trie_input.state),
+            mem::take(&mut self.trie_input.prefix_sets),
+        );
+        let (root, updates) = provider.state_root_from_nodes_with_updates(input)?;
+        Arc::make_mut(&mut self.trie_input.nodes).extend_ref_and_sort(&updates.clone_into_sorted());
+        Ok((root, updates))
     }
 }
 
@@ -745,17 +809,16 @@ mod tests {
     };
     use evm2::{
         ethereum::{ethereum_tx_registry, TxEnvelope},
-        evm::{AccountInfo, CacheDB, EmptyDB, InMemoryDB},
+        evm::{AccountInfo, CacheDB, EmptyDB, InMemoryDB, PrewarmSet},
+        precompiles::PrecompileId,
         BaseEvmTypes, Evm, Precompiles, SpecId,
     };
+    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
     use reth_evm::BundleState;
     use reth_primitives_traits::SealedHeader;
     use reth_storage_api::HashedPostStateProvider;
-    use reth_trie_common::{HashedPostState, KeccakKeyHasher};
-    use std::{
-        collections::BTreeMap,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use reth_trie_common::{HashedPostState, KeccakKeyHasher, Nibbles};
+    use std::collections::BTreeMap;
 
     fn test_evm() -> Evm<'static, BaseEvmTypes> {
         Evm::new(
@@ -773,6 +836,7 @@ mod tests {
         storage: AddressMap<B256Map<U256>>,
         scans: AtomicUsize,
         reads: AtomicUsize,
+        roots: AtomicUsize,
     }
 
     impl CountingProvider {
@@ -809,6 +873,23 @@ mod tests {
                 }
             }
             Ok(hashed)
+        }
+    }
+
+    impl StateRootProvider for CountingProvider {
+        fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
+            self.state_root_with_updates(state).map(|(root, _)| root)
+        }
+
+        fn state_root_with_updates(
+            &self,
+            _state: HashedPostState,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            // Each root removes a distinct node, so a later root must still see all of them.
+            let mut updates = TrieUpdates::default();
+            let root = self.roots.fetch_add(1, Ordering::Relaxed);
+            updates.removed_nodes.insert(Nibbles::from_nibbles([root as u8 + 1]));
+            Ok((B256::ZERO, updates))
         }
     }
 
@@ -888,6 +969,34 @@ mod tests {
         let precompiles = evm.precompiles_as::<Precompiles>().unwrap().as_map();
         assert!(!precompiles.contains(&source));
         assert!(precompiles.contains(&dest));
+
+        // The fork's warm set doesn't follow the move.
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(warm.is_warm(&source));
+        assert!(!warm.is_warm(&dest));
+    }
+
+    #[test]
+    fn precompiles_moved_to_same_destination_resolve_to_higher_source() {
+        let dest = address!("0000000000000000000000000000000000001111");
+
+        // Every `StateOverride` gets a new random hasher seed, so repeat to cover both orders.
+        for _ in 0..64 {
+            let mut state_overrides = StateOverride::default();
+            for source in [Address::with_last_byte(2), Address::with_last_byte(4)] {
+                state_overrides.insert(
+                    source,
+                    AccountOverride { move_precompile_to: Some(dest), ..Default::default() },
+                );
+            }
+            let mut evm = test_evm();
+
+            apply_precompile_overrides(&state_overrides, &mut evm).unwrap();
+
+            let precompiles = evm.precompiles_as::<Precompiles>().unwrap().as_map();
+            assert_eq!(precompiles.get(&dest).unwrap().id(), &PrecompileId::Identity);
+        }
     }
 
     #[test]
@@ -1027,9 +1136,10 @@ mod tests {
     }
 
     /// Hashing each block's changes once gives the same state as hashing the cumulative bundle
-    /// again after every block, without reading the parent storage of destroyed accounts again.
+    /// again after every block, without reading the parent storage of destroyed accounts again,
+    /// and each root only invalidates the accounts changed since the previous one.
     #[reth_concurrency::test]
-    fn simulated_state_reads_parent_storage_once() {
+    fn simulated_state_accumulates_changes_incrementally() {
         let wiped = Address::with_last_byte(1);
         let emptied = Address::with_last_byte(2);
         let created = Address::with_last_byte(3);
@@ -1107,17 +1217,25 @@ mod tests {
             let scans = provider.scans.swap(0, Ordering::Relaxed);
             assert_eq!(scans, [2, 0, 0, 0, 0][index], "block {index}");
 
+            // The root clears the prefixes, so each one only covers its own block.
+            let prefixes = simulated.trie_input.prefix_sets.clone().freeze().account_prefix_set;
+            assert_eq!(prefixes.len(), changes.state.len(), "block {index}");
+            simulated.state_root_with_updates(&provider).unwrap();
+
             cumulative.extend(changes);
             let expected = provider.hashed_post_state(&cumulative).unwrap();
             provider.reads.store(0, Ordering::Relaxed);
             provider.scans.store(0, Ordering::Relaxed);
-            assert_eq!(simulated.hashed_state().accounts, expected.accounts, "block {index}");
+            let hashed = HashedPostState::from(simulated.trie_input.state.as_ref().clone());
+            assert_eq!(hashed.accounts, expected.accounts, "block {index}");
             assert_eq!(
-                provider.resulting_storage(simulated.hashed_state()),
+                provider.resulting_storage(&hashed),
                 provider.resulting_storage(&expected),
                 "block {index}"
             );
         }
+        // The trie nodes of every root are kept for the next one.
+        assert_eq!(simulated.trie_input.nodes.account_nodes_ref().len(), 5);
     }
 
     fn execute_code_override(target: Address, code: Option<Bytes>) -> Bytes {

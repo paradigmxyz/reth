@@ -16,6 +16,7 @@ use alloy_primitives::bytes::{Bytes, BytesMut};
 use alloy_rlp::{Decodable, Header};
 use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
 use reth_ethereum_forks::ForkFilter;
 use std::{
@@ -25,7 +26,6 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::timeout;
 use tokio_stream::Stream;
 use tracing::{debug, trace};
 
@@ -146,6 +146,12 @@ where
     #[inline]
     pub const fn version(&self) -> EthVersion {
         self.version
+    }
+
+    /// Returns the maximum allowed size of an incoming message.
+    #[inline]
+    pub const fn max_message_size(&self) -> usize {
+        self.max_message_size
     }
 
     /// Sets whether to reject block announcement messages (`NewBlock`, `NewBlockHashes`) before
@@ -483,11 +489,10 @@ fn response_exceeds_items(
         EthMessageID::Receipts if version >= EthVersion::Eth70 => {
             bool::decode(&mut payload)?;
         }
-        // Cells wraps the per-transaction hashes and cell lists in a struct.
+        // eth/72 places the hash and cell lists directly after the request id.
         EthMessageID::Cells => {
-            let mut cells = Header::decode_bytes(&mut payload, true)?;
-            return Ok(list_exceeds_items(&mut cells, max_items)? ||
-                list_exceeds_items(&mut cells, max_items)?)
+            return Ok(list_exceeds_items(&mut payload, max_items)? ||
+                list_exceeds_items(&mut payload, max_items)?)
         }
         _ => {}
     }
@@ -544,7 +549,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::codec::Decoder;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_handshake() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -565,7 +570,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -594,7 +599,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pass_handshake_on_low_td_bitlen() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -615,7 +620,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -644,7 +649,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fail_handshake_on_high_td_bitlen() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -665,7 +670,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -702,7 +707,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_cleartext() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
@@ -715,7 +720,7 @@ mod tests {
         );
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -736,7 +741,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_ecies() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
@@ -750,7 +755,7 @@ mod tests {
         );
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
@@ -776,7 +781,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn ethstream_over_p2p() {
         // create a p2p stream and server, then confirm that the two are authed
         // create tcpstream
@@ -808,7 +813,7 @@ mod tests {
         let status_copy = unified_status;
         let fork_filter_clone = fork_filter.clone();
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
@@ -863,7 +868,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn handshake_should_timeout() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -884,9 +889,9 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             // Delay accepting the connection for longer than the client's timeout period
-            tokio::time::sleep(Duration::from_secs(11)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(11)).await;
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -917,7 +922,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_raw_capability() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
@@ -925,7 +930,7 @@ mod tests {
         let test_msg = RawCapabilityMessage { id: 0x1234, payload: Bytes::from(vec![1, 2, 3, 4]) };
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
             let mut stream = EthStream::<_, EthNetworkPrimitives>::new(EthVersion::Eth67, stream);
@@ -952,12 +957,12 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn status_message_after_handshake_triggers_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
             let mut stream = EthStream::<_, EthNetworkPrimitives>::new(EthVersion::Eth67, stream);
@@ -1133,37 +1138,44 @@ mod tests {
 
     #[test]
     fn cells_response_bounds_hashes_and_cells() {
-        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth72);
-        let request = |request_id| {
-            EthMessage::GetCells(RequestPair {
-                request_id,
-                message: GetCells { hashes: vec![B256::ZERO], cell_mask: B128::ZERO },
-            })
-        };
-        let response = |request_id, hashes, cells| {
-            EthMessage::Cells(RequestPair {
-                request_id,
-                message: Cells {
-                    hashes: vec![B256::ZERO; hashes],
-                    cells: vec![Vec::new(); cells],
-                    cell_mask: B128::ZERO,
-                },
-            })
-        };
+        for version in [EthVersion::Eth72, EthVersion::Eth73] {
+            let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(version);
+            let request = |request_id| {
+                EthMessage::GetCells(RequestPair {
+                    request_id,
+                    message: GetCells { hashes: vec![B256::ZERO], cell_mask: B128::ZERO.into() },
+                })
+            };
+            let response = |request_id, hashes, cells| {
+                EthMessage::Cells(RequestPair {
+                    request_id,
+                    message: Cells {
+                        hashes: vec![B256::ZERO; hashes],
+                        cells: vec![Vec::new(); cells],
+                        cell_mask: B128::ZERO.into(),
+                    },
+                })
+            };
 
-        eth.encode_message(request(1)).unwrap();
-        assert_eq!(eth.decode_message(encode(response(1, 1, 1))).unwrap(), response(1, 1, 1));
+            let mut peer = EthStreamInner::<EthNetworkPrimitives>::new(version);
+            // Decode and answer through both ends so version-specific framing is exercised.
+            let wire = eth.encode_message(request(1)).unwrap();
+            assert_eq!(peer.decode_message(wire.into()).unwrap(), request(1));
+            let wire = peer.encode_message(response(1, 1, 1)).unwrap();
+            assert_eq!(eth.decode_message(wire.into()).unwrap(), response(1, 1, 1));
 
-        for (request_id, hashes, cells) in [(2, 2, 1), (3, 1, 2)] {
-            eth.encode_message(request(request_id)).unwrap();
-            assert!(matches!(
-                eth.decode_message(encode(response(request_id, hashes, cells))).unwrap_err(),
-                EthStreamError::ResponseExceedsRequest {
-                    message_id: EthMessageID::Cells,
-                    max_items: 1,
-                    ..
-                }
-            ));
+            for (request_id, hashes, cells) in [(2, 2, 1), (3, 1, 2)] {
+                eth.encode_message(request(request_id)).unwrap();
+                let wire = peer.encode_message(response(request_id, hashes, cells)).unwrap();
+                assert!(matches!(
+                    eth.decode_message(wire.into()).unwrap_err(),
+                    EthStreamError::ResponseExceedsRequest {
+                        message_id: EthMessageID::Cells,
+                        max_items: 1,
+                        ..
+                    }
+                ));
+            }
         }
     }
 }

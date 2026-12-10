@@ -9,7 +9,6 @@ use alloy_rpc_types_mev::{
 };
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
-use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
 use reth_rpc_api::MevSimApiServer;
@@ -302,17 +301,8 @@ where
         // environment of the next block, see
         // <https://github.com/flashbots/builder/blob/main/internal/ethapi/sbundle_api.go>
         let parent_header = parent.clone_sealed_header();
-        let mut evm_env = {
-            let attributes = self
-                .eth_api()
-                .pending_env_builder()
-                .pending_env_attributes(&parent_header, Some(&block_overrides))?;
-            self.eth_api()
-                .evm_config()
-                .next_evm_env(&parent_header, &attributes)
-                .map_err(RethError::other)
-                .map_err(EthApiError::from_eth_err)?
-        };
+        let mut evm_env =
+            self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
 
         let permit = self
             .eth_api()
@@ -335,7 +325,7 @@ where
                 let simulated_block_timestamp =
                     evm_env.block_env().timestamp.saturating_to::<u64>();
                 let coinbase = evm_env.block_env().beneficiary;
-                let basefee = evm_env.block_base_fee();
+                let basefee = evm_env.block_env().basefee;
 
                 let initial_coinbase_balance = db
                     .get_account(&coinbase)
@@ -446,10 +436,11 @@ where
                 // After processing all transactions, process refunds
                 for item in &flattened_bundle {
                     if let Some(refund_percent) = item.refund_percent {
-                        // Calculate payout transaction fee
-                        let payout_tx_fee = U256::from(basefee) *
-                            U256::from(SBUNDLE_PAYOUT_MAX_COST) *
-                            U256::from(item.refund_payouts);
+                        // Saturates so a huge base fee override fails the profit check instead
+                        // of wrapping.
+                        let payout_tx_fee = basefee
+                            .saturating_mul(U256::from(SBUNDLE_PAYOUT_MAX_COST))
+                            .saturating_mul(U256::from(item.refund_payouts));
 
                         // Add gas used for payout transactions
                         total_gas_used += SBUNDLE_PAYOUT_MAX_COST * item.refund_payouts as u64;
@@ -518,12 +509,12 @@ where
             .map(|d| d.min(MAX_SIM_TIMEOUT))
             .unwrap_or(DEFAULT_SIM_TIMEOUT);
 
-        let bundle_res =
-            tokio::time::timeout(timeout, Self::sim_bundle_inner(self, request, overrides, true))
-                .await
-                .map_err(|_| {
-                    EthApiError::InvalidParams(EthSimBundleError::BundleTimeout.to_string())
-                })?;
+        let bundle_res = reth_concurrency::_async::time::timeout(
+            timeout,
+            Self::sim_bundle_inner(self, request, overrides, true),
+        )
+        .await
+        .map_err(|_| EthApiError::InvalidParams(EthSimBundleError::BundleTimeout.to_string()))?;
 
         bundle_res.map_err(Into::into)
     }
@@ -607,7 +598,7 @@ mod tests {
     };
     use reth_transaction_pool::test_utils::testing_pool;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_uses_next_block_env_and_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let coinbase = Address::repeat_byte(0x11);
@@ -913,7 +904,7 @@ mod tests {
 
     /// The bundle's gas budget is capped at the RPC call gas limit, and a limit of 0 disables the
     /// cap.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_caps_gas_at_call_gas_limit() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -981,13 +972,14 @@ mod tests {
     }
 
     /// Refunds charge one payout per refund config, or a single payout to the signer without one.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_charges_payout_per_refund_config() {
         let coinbase = Address::repeat_byte(0x11);
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
-        let txs: Vec<_> =
-            [(0, coinbase, U256::from(10u128.pow(17))), (1, Address::random(), U256::ZERO)]
+        // Pays `value` to the coinbase, then sends a plain transfer.
+        let txs = |value: U256, max_fee_per_gas: u128| -> Vec<_> {
+            [(0, coinbase, value), (1, Address::random(), U256::ZERO)]
                 .into_iter()
                 .map(|(nonce, to, value)| {
                     sign_tx_with_key_pair(
@@ -996,15 +988,18 @@ mod tests {
                             chain_id: 1,
                             nonce,
                             gas_limit: 21_000,
-                            max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                            max_fee_per_gas,
                             to: TxKind::Call(to),
                             value,
                             ..Default::default()
                         }),
                     )
                 })
-                .collect();
-        let sender = txs[0].recover_signer().unwrap();
+                .collect()
+        };
+        let coinbase_payment = U256::from(10u128.pow(17));
+        let bundle_txs = txs(coinbase_payment, INITIAL_BASE_FEE as u128);
+        let sender = bundle_txs[0].recover_signer().unwrap();
 
         let genesis = Genesis::default()
             .with_gas_limit(30_000_000)
@@ -1012,7 +1007,7 @@ mod tests {
             .with_coinbase(coinbase)
             .extend_accounts([(
                 sender,
-                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+                GenesisAccount::default().with_balance(U256::from(u128::MAX)),
             )]);
         let chain_spec =
             Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
@@ -1039,7 +1034,7 @@ mod tests {
             ),
         ] {
             let mut bundle =
-                create_test_bundle(txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+                create_test_bundle(bundle_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
             bundle.validity = Some(Validity {
                 refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
                 refund_config,
@@ -1047,7 +1042,28 @@ mod tests {
 
             let response = api.sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
             assert_eq!(response.gas_used, 42_000 + SBUNDLE_PAYOUT_MAX_COST * payouts);
-            assert_eq!(response.refundable_value, U256::from(10u128.pow(17)));
+            assert_eq!(response.refundable_value, coinbase_payment);
         }
+
+        // The payout is charged at the base fee override as given: the refund covers it at
+        // `u64::MAX`, but not at this base fee.
+        let base_fee = U256::from(1u128 << 100);
+        let override_txs = txs(U256::from(10u128.pow(30)), base_fee.to::<u128>() * 2);
+        let mut bundle =
+            create_test_bundle(override_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+        bundle.validity = Some(Validity {
+            refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
+            refund_config: None,
+        });
+        let overrides = SimBundleOverrides {
+            block_overrides: BlockOverrides { base_fee: Some(base_fee), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            api.sim_bundle(bundle, overrides).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                EthSimBundleError::NegativeProfit.to_string()
+            ))
+        );
     }
 }

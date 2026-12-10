@@ -754,12 +754,14 @@ impl<R: Read> Read for SharedProgressReader<R> {
 
 /// Spawns a background task that prints aggregated download progress.
 /// Returns a handle; drop it (or call `.abort()`) to stop.
-pub(crate) fn spawn_progress_display(progress: Arc<SharedProgress>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3));
+pub(crate) fn spawn_progress_display(
+    progress: Arc<SharedProgress>,
+) -> reth_concurrency::_async::task::JoinHandle<()> {
+    reth_concurrency::_async::spawn(async move {
+        let mut interval = reth_concurrency::_async::time::interval(Duration::from_secs(3));
         interval.tick().await;
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 _ = interval.tick() => {}
                 _ = progress.done.notified() => break,
             }
@@ -837,7 +839,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    #[test]
+    #[reth_concurrency::test]
     fn shared_progress_separates_session_fetch_from_logical_progress() {
         let progress = SharedProgress::new(10, 20, 1, CancellationToken::new());
 
@@ -852,7 +854,7 @@ mod tests {
         assert_eq!(progress.archives_done.load(Ordering::Relaxed), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn archive_download_progress_rolls_back_unfinished_attempts() {
         let progress = SharedProgress::new(10, 20, 1, CancellationToken::new());
 
@@ -866,7 +868,7 @@ mod tests {
         assert_eq!(progress.active_downloads.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn extraction_phase_baseline_restarts_after_idle() {
         let progress = SharedProgress::new(10, 100, 1, CancellationToken::new());
 
@@ -883,7 +885,7 @@ mod tests {
         assert_eq!(progress.extraction_phase.lock().unwrap().as_ref().unwrap().baseline_bytes, 25);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn verification_phase_baseline_restarts_after_idle() {
         let progress = SharedProgress::new(10, 100, 1, CancellationToken::new());
 
@@ -903,7 +905,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn progress_display_exits_when_done() {
         let progress = SharedProgress::new(10, 20, 1, CancellationToken::new());
         let handle = spawn_progress_display(Arc::clone(&progress));
@@ -911,10 +913,13 @@ mod tests {
         progress.done.notify_one();
 
         // The task must exit right away instead of on its next 3s progress tick.
-        tokio::time::timeout(Duration::from_secs(1), handle).await.unwrap().unwrap();
+        reth_concurrency::_async::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn request_limiter_serves_waiters_before_a_releasing_caller() {
         let limiter = DownloadRequestLimiter::new(1);
         let token = CancellationToken::new();
@@ -939,7 +944,7 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), ["waiter", "releaser"]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn request_limiter_cancelled_waiter_leaves_the_queue() {
         let limiter = DownloadRequestLimiter::new(1);
         let token = CancellationToken::new();
@@ -967,7 +972,7 @@ mod tests {
         assert!(state.waiters.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn request_limiter_never_exceeds_its_limit() {
         let limiter = DownloadRequestLimiter::new(3);
         let token = CancellationToken::new();

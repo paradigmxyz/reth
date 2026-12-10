@@ -94,7 +94,14 @@ impl EthStreamError {
     ///
     /// These are errors caused by the remote peer sending invalid or malformed data
     /// that warrant disconnecting with [`DisconnectReason::ProtocolBreach`].
-    pub const fn is_protocol_breach(&self) -> bool {
+    pub fn is_protocol_breach(&self) -> bool {
+        // Only the eth limit is set by the protocol, other subprotocol limits are local policy.
+        if let Self::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+            capability, ..
+        }) = self
+        {
+            return capability.is_eth()
+        }
         matches!(
             self,
             Self::InvalidMessage(_) |

@@ -4,12 +4,19 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_db::{
+    mdbx::DatabaseArguments, open_db, tables::StageCheckpoints, transaction::DbTx, Database,
+};
+use reth_ethereum_cli::chainspec::chain_value_parser;
+use reth_ethereum_primitives::Block;
 use std::{fs, path::Path, process::Command};
 
 mod db;
 mod download;
 
 const RETH: &str = env!("CARGO_BIN_EXE_reth");
+const IMPORT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -98,12 +105,12 @@ fn unknown_flag() {
     assert!(stderr.contains("--no-such-flag"), "stderr: {stderr}");
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_eth_syncing() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     let _syncing = provider.syncing().await.expect("eth_syncing failed");
 }
@@ -122,6 +129,41 @@ fn init_help() {
 }
 
 #[test]
+fn init_applies_static_file_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let prune_config = "[prune.segments]\nreceipts = { distance = 16384 }\n";
+    fs::write(
+        dir.path().join("reth.toml"),
+        format!("{prune_config}[static_files.blocks_per_file]\nheaders = 16384\nreceipts = 8192\n"),
+    )
+    .unwrap();
+
+    reth_ok(&[
+        "init",
+        "--chain",
+        "sepolia",
+        "--datadir",
+        datadir,
+        "--static-files.blocks-per-file.headers",
+        "10000",
+    ]);
+
+    // Reopening with the TOML settings must preserve the ranges already on disk.
+    reth_ok(&["init", "--chain", "sepolia", "--datadir", datadir]);
+
+    let files = dir.path().join("static_files");
+    assert!(files.join("static_file_headers_0_9999").is_file());
+    assert!(files.join("static_file_receipts_0_8191").is_file());
+    assert!(files.join("static_file_transactions_0_499999").is_file());
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("reth.toml"), prune_config).unwrap();
+    reth_ok(&["init", "--chain", "sepolia", "--datadir", dir.path().to_str().unwrap()]);
+    assert!(dir.path().join("static_files/static_file_receipts_0_4095").is_file());
+}
+
+#[test]
 fn init_state_help() {
     let stdout = reth_ok(&["init-state", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
@@ -131,6 +173,156 @@ fn init_state_help() {
 fn import_help() {
     let stdout = reth_ok(&["import", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
+}
+
+#[test]
+fn import_multiple_files_after_lookup_checkpoint_rewind() {
+    let fixture = Path::new(IMPORT_FIXTURE);
+    let genesis = fixture.join("genesis.json");
+    let chain = genesis.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+
+    let blocks = fs::read(fixture.join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    let mut write_next = |name, count| {
+        let start = remaining;
+        for _ in 0..count {
+            <Block as reth_primitives_traits::Block>::decode_sealed(&mut remaining).unwrap();
+        }
+        let path = dir.path().join(name);
+        fs::write(&path, &start[..start.len() - remaining.len()]).unwrap();
+        path
+    };
+    let prefix = write_next("1-8.rlp", 8);
+    let first = write_next("9-20.rlp", 12);
+    let second = write_next("21-30.rlp", 10);
+
+    let run = |command, args: &[&str]| {
+        let mut command =
+            vec![command, "--chain", chain, "--datadir", datadir, "--db.growth-step=2MB"];
+        command.extend_from_slice(args);
+        reth_ok(&command)
+    };
+    run("import", &["--storage.v2=true", prefix.to_str().unwrap()]);
+    // The next import re-indexes the first 28 transactions, which must not count as imported.
+    run(
+        "db",
+        &["stage-checkpoints", "set", "--stage", "transaction-lookup", "--block-number", "0"],
+    );
+    let output = run(
+        "import",
+        &[
+            "--color=never",
+            "--log.stdout.filter=reth::cli=info",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    );
+    let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
+    assert_eq!(counts, "22/22 blocks, 75/75 transactions");
+}
+
+fn write_import_blocks(datadir: &Path, count: usize, mut edit: impl FnMut(&mut Block)) {
+    let blocks = fs::read(Path::new(IMPORT_FIXTURE).join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    let mut encoded = Vec::new();
+    let mut parent = None;
+    for _ in 0..count {
+        let mut block = Block::decode_sealed(&mut remaining).unwrap().into_inner();
+        if let Some(hash) = parent {
+            block.header.parent_hash = hash;
+        }
+        edit(&mut block);
+        parent = Some(block.header.hash_slow());
+        Block::rlp_encode_from_parts(&block.header, &block.body, &mut encoded);
+    }
+    fs::write(datadir.join("blocks.rlp"), encoded).unwrap();
+}
+
+fn assert_import_prefix(datadir: &Path, height: u64, bad: u64, counts: &str) {
+    let stdout = reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--color=never",
+        "--log.stdout.filter=reth::cli=info",
+        datadir.join("blocks.rlp").to_str().unwrap(),
+        // The importer must stop before opening the next file.
+        datadir.join("missing.rlp").to_str().unwrap(),
+    ]);
+    let (_, stop) = stdout.split_once("Stopped at last valid block ").unwrap();
+    assert_eq!(
+        stop.split_once(" in file: ").unwrap().0,
+        format!("{height} due to invalid block {bad}")
+    );
+    assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
+
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    let tx = db.tx().unwrap();
+    for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
+        assert_eq!(
+            tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number,
+            height,
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_execution_error() {
+    for (bad, counts) in
+        [(20, "19/21 blocks, 64/71 transactions"), (19, "18/21 blocks, 61/71 transactions")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        if bad == 19 {
+            // Execution has already committed the rejected block's parent. Finish still lags.
+            fs::write(dir.path().join("reth.toml"), "[stages.execution]\nmax_blocks = 1\n")
+                .unwrap();
+        }
+        write_import_blocks(dir.path(), 21, |block| {
+            if block.header.number == bad {
+                block.header.receipts_root[0] ^= 1;
+            }
+        });
+        assert_import_prefix(dir.path(), bad - 1, bad, counts);
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_bad_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number >= 19 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 18, 19, "18/20 blocks, 61/68 transactions");
+}
+
+#[test]
+fn import_unwind_below_current_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 19, |_| {});
+    reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        dir.path().to_str().unwrap(),
+        "--no-state",
+        dir.path().join("blocks.rlp").to_str().unwrap(),
+    ]);
+
+    // Only block 20 enters the next chunk. After unwinding to genesis, it cannot replay 1–19.
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number == 20 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 0, 20, "0/1 blocks, 0/4 transactions");
 }
 
 #[test]
@@ -298,13 +490,40 @@ fn dump_genesis_mainnet_valid_json() {
 }
 
 #[test]
-fn dump_genesis_sepolia_valid_json() {
-    let stdout = reth_ok(&["dump-genesis", "--chain", "sepolia"]);
+fn dump_genesis_sepolia_round_trip() {
+    // Logging stays enabled to check that the export is the only thing written to stdout.
+    let output = Command::new(RETH)
+        .env("RUST_LOG", "reth::cli=info")
+        .args(["dump-genesis", "--chain", "sepolia"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let restored = chain_value_parser(&stdout).unwrap();
+    let builtin = chain_value_parser("sepolia").unwrap();
 
-    let genesis: serde_json::Value = serde_json::from_str(&stdout)
-        .expect("dump-genesis --chain sepolia did not produce valid JSON");
+    assert_eq!(restored.chain, builtin.chain);
+    assert_eq!(restored.genesis_hash(), builtin.genesis_hash());
+    assert_eq!(restored.hardforks, builtin.hardforks);
+    assert_eq!(restored.paris_block_and_final_difficulty, builtin.paris_block_and_final_difficulty);
+}
 
-    assert!(genesis.get("alloc").is_some(), "missing alloc in sepolia genesis JSON");
+#[test]
+fn dump_genesis_keeps_custom_chain_fields() {
+    let mut genesis = serde_json::from_str::<serde_json::Value>(&reth_ok(&[
+        "dump-genesis",
+        "--chain",
+        "sepolia",
+    ]))
+    .unwrap();
+    genesis["config"]["chainId"] = 12345.into();
+    genesis["config"]["customFork"] = serde_json::json!({"activation": 42});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("genesis.json");
+    fs::write(&path, genesis.to_string()).unwrap();
+
+    let stdout = reth_ok(&["dump-genesis", "--chain", path.to_str().unwrap()]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap(), genesis);
 }
 
 // ── Dev node: send transaction round-trip ────────────────────────────────────
@@ -313,12 +532,12 @@ fn dump_genesis_sepolia_valid_json() {
 // receipt retrieval.  Uses the pre-funded dev account so no genesis customization
 // is required.
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_send_tx_and_mine() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     // Dev mode pre-funds the first dev account.
     let accounts = provider.get_accounts().await.expect("eth_accounts failed");

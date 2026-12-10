@@ -1,10 +1,7 @@
 //! Execution witness generation and wire types for the SSZ Engine API extension.
 
 use alloy_primitives::{Bytes, B256};
-use alloy_rpc_types_engine::{
-    ssz_engine_types::{Optional, PayloadStatus, PayloadStatusKind},
-    ExecutionData,
-};
+use alloy_rpc_types_engine::ExecutionData;
 use evm2::evm::{CacheDB, Db};
 use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
 use reth_evm::{
@@ -17,12 +14,16 @@ use reth_tasks::Runtime;
 use reth_trie_common::ExecutionWitnessMode;
 use std::{future::Future, pin::Pin};
 
-/// Re-executes validated payloads against their parent state for `/payloads/witness`.
+pub use alloy_rpc_types_engine::ssz_engine_types::{
+    BuiltPayloadWithWitness, ExecutionWitness, PayloadStatusWithWitness,
+};
+
+/// Re-executes submitted or built payloads against their parent state for the witness routes.
 ///
 /// The parent state must be available through the provider (persisted, canonical in-memory,
 /// or pending). Parents present only in the engine tree are reported as
-/// [`EngineSszWitnessError::ParentStateUnavailable`]; the route then answers with an internal
-/// error.
+/// [`EngineSszWitnessError::ParentStateUnavailable`]. Both witness routes return an internal
+/// error if witness generation fails.
 #[derive(Clone, Debug)]
 pub struct EngineSszWitnessGenerator<Provider, Evm> {
     provider: Provider,
@@ -119,7 +120,7 @@ where
 
 /// Generates an execution witness for a valid payload.
 pub trait EngineSszWitness: Send + Sync + 'static {
-    /// Generates a REST-SSZ execution witness after the submitted payload has been validated.
+    /// Generates a REST-SSZ execution witness for a validated submission or selected built payload.
     fn generate_witness(
         &self,
         payload: ExecutionData,
@@ -180,79 +181,26 @@ pub type WitnessCodeV1 = Bytes;
 /// An RLP-encoded header byte list in an [`ExecutionWitnessV1`].
 pub type WitnessHeaderV1 = Bytes;
 
-/// Canonical execution witness for `POST /payloads/witness`.
+/// Canonical execution witness for the SSZ Engine API witness routes.
 ///
 /// `state` and `codes` are produced in lexicographic ascending byte order. `headers` are
 /// RLP-encoded and ordered by ascending block number; consecutive headers must be parent-linked.
 /// These ordering rules are producer-side requirements from the execution-specs witness builder.
 ///
 /// This is a REST-SSZ wire container, not the JSON-RPC debug witness shape.
-#[derive(Clone, Debug, Default, PartialEq, Eq, ssz_derive::Encode, ssz_derive::Decode)]
-pub struct ExecutionWitnessV1 {
-    /// Hashed trie-node preimages required during execution and state-root recomputation.
-    pub state: Vec<WitnessNodeV1>,
-    /// Contract bytecode preimages required from the pre-state.
-    pub codes: Vec<WitnessCodeV1>,
-    /// RLP-encoded ancestor headers used for pre-state and `BLOCKHASH` correctness proofs.
-    pub headers: Vec<WitnessHeaderV1>,
-}
-
-/// Canonical execution witness for `POST /payloads/witness`.
-pub type ExecutionWitness = ExecutionWitnessV1;
-
-/// REST-SSZ response for `POST /payloads/witness`.
-///
-/// The witness uses the Engine REST-SSZ `Optional[T]` encoding from execution-apis and is present
-/// for every `VALID` payload status and absent for all other statuses. A failure to generate
-/// the witness is returned as an HTTP error.
-#[derive(Clone, Debug, PartialEq, Eq, ssz_derive::Encode)]
-pub struct PayloadStatusWithWitness {
-    /// Result of processing the submitted payload.
-    pub payload_status: PayloadStatus,
-    /// Execution witness produced for a valid payload.
-    pub witness: Optional<ExecutionWitnessV1>,
-}
-
-impl PayloadStatusWithWitness {
-    /// Creates a response, converting the witness into the REST-SSZ `Optional[T]` representation.
-    pub fn new(payload_status: PayloadStatus, witness: Option<ExecutionWitnessV1>) -> Self {
-        let witness = match payload_status.status {
-            PayloadStatusKind::Valid => witness.into(),
-            _ => Optional::none(),
-        };
-        Self { payload_status, witness }
-    }
-}
+pub type ExecutionWitnessV1 = ExecutionWitness;
 
 /// Backwards-compatible alias for the experimental witness response name.
 pub type NewPayloadWithWitnessResponseV1 = PayloadStatusWithWitness;
 
-impl ssz::Decode for PayloadStatusWithWitness {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
-        let mut builder = ssz::SszDecoderBuilder::new(bytes);
-        builder.register_type::<PayloadStatus>()?;
-        builder.register_type::<Optional<ExecutionWitnessV1>>()?;
-        let mut decoder = builder.build()?;
-        let response =
-            Self { payload_status: decoder.decode_next()?, witness: decoder.decode_next()? };
-        if response.witness.is_some() && response.payload_status.status != PayloadStatusKind::Valid
-        {
-            return Err(ssz::DecodeError::BytesInvalid(
-                "execution witness is only valid for VALID payload status".into(),
-            ))
-        }
-        Ok(response)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_rpc_types_engine::ssz_engine_types::{Optional, PayloadStatus, PayloadStatusKind};
+    use reth_ethereum_engine_primitives::EthBuiltPayload;
+    use reth_ethereum_primitives::Block;
     use ssz::{Decode, Encode};
+    use std::sync::Arc;
 
     fn assert_roundtrip<T>(value: &T)
     where
@@ -290,5 +238,48 @@ mod tests {
 
         assert!(response.witness.is_none());
         assert_roundtrip(&response);
+    }
+
+    #[test]
+    fn built_payload_witness_has_two_offsets_and_requires_witness() {
+        let payload = EthBuiltPayload::new(
+            Arc::new(reth_primitives_traits::Block::try_into_recovered(Block::default()).unwrap()),
+            Default::default(),
+            Some(Default::default()),
+            Some(Bytes::new()),
+        );
+        let response = BuiltPayloadWithWitness {
+            built_payload: payload.try_into_v6().unwrap().into(),
+            witness: ExecutionWitnessV1 {
+                state: vec![Bytes::from_static(&[1, 2])],
+                codes: vec![Bytes::from_static(&[3])],
+                headers: vec![Bytes::from_static(&[4])],
+            },
+        };
+        let bytes = response.as_ssz_bytes();
+        let witness_offset = 8 + response.built_payload.ssz_bytes_len();
+        assert_eq!(&bytes[..4], &8u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &(witness_offset as u32).to_le_bytes());
+        assert_roundtrip(&response);
+        assert!(BuiltPayloadWithWitness::from_ssz_bytes(&bytes[..witness_offset]).is_err());
+    }
+
+    #[test]
+    fn witness_response_requires_witness_for_valid_status() {
+        let response = PayloadStatusWithWitness::new(
+            PayloadStatus {
+                status: PayloadStatusKind::Valid,
+                latest_valid_hash: Optional::none(),
+                validation_error: Optional::none(),
+            },
+            None,
+        );
+
+        assert_eq!(
+            PayloadStatusWithWitness::from_ssz_bytes(&response.as_ssz_bytes()),
+            Err(ssz::DecodeError::BytesInvalid(
+                "VALID payload status requires an execution witness".into(),
+            )),
+        );
     }
 }

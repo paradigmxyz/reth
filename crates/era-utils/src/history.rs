@@ -6,6 +6,7 @@ use alloy_primitives::{BlockHash, BlockNumber, Bloom, U256};
 use alloy_rlp::Decodable;
 use futures_util::{FutureExt, Stream, StreamExt};
 use reth_codecs::Compact;
+use reth_concurrency::sync::mpsc;
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
     table::Value,
@@ -38,7 +39,7 @@ use reth_storage_api::{
     BlockBodyIndicesProvider, BlockHashReader, DBProvider, DatabaseProviderFactory,
     NodePrimitivesProvider, StageCheckpointReader, StageCheckpointWriter, StorageSettingsCache,
 };
-use std::{collections::Bound, error::Error, ops::RangeBounds, sync::mpsc};
+use std::{collections::Bound, error::Error, ops::RangeBounds};
 use tracing::info;
 
 /// A decoded ERA block: header, body, and optionally its receipts.
@@ -268,7 +269,7 @@ where
     let (tx, rx) = mpsc::channel();
 
     // Handle IO-bound async download in a background tokio task
-    tokio::spawn(
+    reth_concurrency::_async::spawn(
         async move {
             while let Some(file) = downloader.next().await {
                 if tx.send(Some(file)).is_err() {
@@ -714,11 +715,15 @@ where
 
 /// Checks a block's receipts against its header.
 ///
-/// The bloom is always checked, the root only when `check_root` is set, as pre-Byzantium receipts
-/// can't be recomputed here.
-fn verify_receipts<BH, R>(header: &BH, receipts: &[R], check_root: bool) -> eyre::Result<()>
+/// The bloom is always checked. Set `check_root` to also verify the receipt encodings against
+/// the header. Before Byzantium, this requires the original post-state roots.
+pub(super) fn verify_receipts<BH, R>(
+    header: &BH,
+    receipts: &[R],
+    check_root: bool,
+) -> eyre::Result<()>
 where
-    BH: FullBlockHeader,
+    BH: BlockHeader,
     R: Receipt,
 {
     let with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
@@ -876,6 +881,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{export, ExportConfig};
     use alloy_consensus::{
         Eip658Value, Header, Receipt as RlpReceipt, ReceiptWithBloom, TxLegacy, TxType,
     };
@@ -894,6 +900,7 @@ mod tests {
     use reth_provider::{
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+            MockEthProvider,
         },
         DatabaseProviderFactory, ReceiptProvider, StageCheckpointReader, StaticFileProviderFactory,
         StaticFileSegment, StaticFileWriter,
@@ -1043,7 +1050,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn import_stops_at_to_block() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1070,7 +1077,7 @@ mod tests {
         assert_eq!(height, 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn backfill_does_not_move_header_checkpoints_backwards() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1123,7 +1130,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_requires_an_executed_range() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1144,7 +1151,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_to_block_off_the_execution_checkpoint() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1169,7 +1176,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_a_completely_absent_segment() {
         // No genesis, so the Receipts segment does not exist at all.
         let pf = create_test_provider_factory();
@@ -1232,7 +1239,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_an_absent_segment_after_non_zero_genesis() {
         const GENESIS: u64 = 100;
 
@@ -1298,7 +1305,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_prune_config_that_bypasses_static_files() {
         let prune_modes = PruneModes {
             receipts_log_filter: ReceiptsLogPruneConfig(
@@ -1328,7 +1335,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_repair_starting_before_byzantium() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1353,7 +1360,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_errors_when_the_source_stops_short() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1815,5 +1822,43 @@ mod tests {
 
         // The header commits to no logs at all, so the bloom cannot match.
         assert!(verify_receipts(&Header::default(), &receipts, false).is_err());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn export_rejects_status_receipt_for_post_state_root() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let (header, body, receipt) = block_with_one_receipt(1);
+        provider.add_block(header.hash_slow(), Block { header, body });
+        provider.add_receipts(1, vec![receipt]);
+        let (mut header, body, receipt) = block_with_one_receipt(2);
+        let status_root = header.receipts_root;
+        let post_state_root =
+            calculate_receipt_root(&[era1_receipt(Eip658Value::PostState(B256::repeat_byte(1)))]);
+        header.receipts_root = post_state_root;
+        provider.add_block(header.hash_slow(), Block { header, body });
+        provider.add_receipts(2, vec![receipt]);
+
+        for write in [export::<Era1, _>, export::<Ere, _>] {
+            for max_blocks_per_file in [1, 2] {
+                let dir = tempdir().unwrap();
+                let config = ExportConfig {
+                    dir: dir.path().to_owned(),
+                    first_block_number: 1,
+                    last_block_number: 2,
+                    max_blocks_per_file,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    write(&provider, &config).unwrap_err().to_string(),
+                    format!("receipts root mismatch for block 2: computed {status_root}, header has {post_state_root}")
+                );
+                // The failing chunk is never written. A previously completed chunk is kept.
+                assert_eq!(
+                    fs::read_dir(dir.path()).unwrap().count(),
+                    usize::from(max_blocks_per_file == 1)
+                );
+            }
+        }
     }
 }

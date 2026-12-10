@@ -16,6 +16,7 @@ use evm2::{
 };
 use futures::{Stream, StreamExt};
 use reth_chain_state::CanonStateNotification;
+use reth_concurrency::_async::time::{Instant, Interval};
 use reth_errors::{ProviderError, ProviderResult};
 use reth_execution_types::{Chain, DecodedEvmBal};
 use reth_lru::LruMap;
@@ -36,7 +37,7 @@ use tokio::{
         mpsc::{unbounded_channel, UnboundedSender},
         oneshot, OwnedSemaphorePermit, Semaphore,
     },
-    time::{Instant, Interval, MissedTickBehavior},
+    time::MissedTickBehavior,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -119,7 +120,8 @@ impl<N: NodePrimitives> EthStateCache<N> {
             let _guard = action_task_spawner.handle().enter();
             // Clamp short timeouts to avoid busy polling. Expiration is best effort between ticks.
             let period = (idle_timeout / 4).clamp(Duration::from_secs(1), Duration::from_secs(60));
-            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            let mut interval =
+                reth_concurrency::_async::time::interval_at(Instant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             interval
         };
@@ -399,7 +401,7 @@ where
         match fetch {
             CacheFetch::Block(block_hash) => {
                 let mut action_sender = ActionSender::new(CacheKind::Block, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let block_sender = provider
                         .sealed_block_with_senders(
                             BlockHashOrNumber::Hash(block_hash),
@@ -413,7 +415,7 @@ where
             CacheFetch::Receipts(block_hash) => {
                 let mut action_sender =
                     ActionSender::new(CacheKind::Receipt, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let res = provider
                         .receipts_by_block(block_hash.into())
                         .map(|maybe_receipts| maybe_receipts.map(Arc::new));
@@ -423,7 +425,7 @@ where
             }
             CacheFetch::Bal(block_hash) => {
                 let mut action_sender = ActionSender::new(CacheKind::Bal, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let res = provider
                         .get_bal_by_hash(block_hash)
                         .and_then(|maybe_bal| maybe_bal.map(CachedBal::try_from_raw).transpose());
@@ -1017,14 +1019,20 @@ mod tests {
         TransactionVariant, TransactionsProvider,
     };
     use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            mpsc::{self, Receiver, SyncSender},
-            Mutex,
-        },
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Wake, Waker},
-        thread,
         time::Duration,
+    };
+
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
+    };
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use std::sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
     };
 
     #[derive(Default)]
@@ -1074,14 +1082,14 @@ mod tests {
         )
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn idle_timer_continues_waking_after_its_first_tick() {
         let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
             NoopProvider::default(),
             Runtime::test(),
             EthStateCacheConfig { idle_timeout: Duration::from_secs(10), ..Default::default() },
         );
-        tokio::time::advance(Duration::from_secs(3)).await;
+        reth_concurrency::_async::time::advance(Duration::from_secs(3)).await;
         let block = Arc::new(test_block());
         let hash = block.hash();
         let receipts = Arc::new(vec![]);
@@ -1094,16 +1102,16 @@ mod tests {
         service.on_new_bal(hash, Ok(Some(bal)), Instant::now());
         let (response_tx, response_rx) = oneshot::channel();
         service.full_block_cache.queue(hash, response_tx);
-        let service_task = tokio::spawn(service);
+        let service_task = reth_concurrency::_async::spawn(service);
         assert!(cache.get_maybe_block(hash).await.unwrap().is_some());
 
-        tokio::time::advance(Duration::from_secs(7)).await;
+        reth_concurrency::_async::time::advance(Duration::from_secs(7)).await;
         tokio::task::yield_now().await;
         assert!(retained_block.upgrade().is_some());
         assert!(retained_receipts.upgrade().is_some());
         assert!(retained_bal.upgrade().is_some());
         // No more cache actions: only a later timer tick can release these payloads.
-        tokio::time::advance(Duration::from_secs(11)).await;
+        reth_concurrency::_async::time::advance(Duration::from_secs(11)).await;
         tokio::task::yield_now().await;
         let expired = retained_block.upgrade().is_none() &&
             retained_receipts.upgrade().is_none() &&
@@ -1123,7 +1131,7 @@ mod tests {
         assert!(response.unwrap().is_some());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn idle_eviction_yields_between_batches_and_serves_requests() {
         let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
             NoopProvider::default(),
@@ -1150,7 +1158,7 @@ mod tests {
             .to_service
             .send(CacheAction::GetCachedBlock { block_hash: B256::repeat_byte(0xff), response_tx })
             .unwrap();
-        tokio::time::advance(Duration::from_secs(10)).await;
+        reth_concurrency::_async::time::advance(Duration::from_secs(10)).await;
 
         let wakes = Arc::new(WakeCounter::default());
         let waker = Waker::from(wakes.clone());
@@ -1176,7 +1184,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn disabled_idle_timeout_does_not_schedule_cleanup() {
         let (_cache, mut service) = EthStateCache::<EthPrimitives>::create(
             NoopProvider::default(),
@@ -1188,11 +1196,11 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut service).poll(&mut cx).is_pending());
 
-        tokio::time::advance(Duration::from_secs(10)).await;
+        reth_concurrency::_async::time::advance(Duration::from_secs(10)).await;
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn oversized_results_reach_queued_consumers() {
         let block = Arc::new(test_block());
         let receipts = Arc::new(vec![Receipt::default()]);
@@ -1227,7 +1235,7 @@ mod tests {
         assert!(service.bal_cache.get(&hash).is_none());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn cached_transaction_lookup_renews_idle_timeout() {
         let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
             NoopProvider::default(),
@@ -1242,7 +1250,7 @@ mod tests {
         service.on_new_receipts(hash, Ok(Some(Arc::new(vec![Receipt::default()]))), Instant::now());
 
         for delay in [6, 6, 11] {
-            tokio::time::advance(Duration::from_secs(delay)).await;
+            reth_concurrency::_async::time::advance(Duration::from_secs(delay)).await;
             let request = cache.get_transaction_by_hash(tx_hash);
             futures::pin_mut!(request);
             assert!(futures::poll!(&mut request).is_pending());
@@ -1258,7 +1266,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reorg_removes_tx_hash_index_entries_unconditionally() {
         let mut service = test_service();
         let block = test_block();
@@ -1271,7 +1279,7 @@ mod tests {
         assert!(service.tx_hash_index.get(&tx_hash).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reorg_evicts_cached_bal() {
         let mut service = test_service();
         let block_hash = B256::repeat_byte(0x44);
@@ -1284,7 +1292,7 @@ mod tests {
         assert!(service.bal_cache.get(&block_hash).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn late_provider_miss_preserves_generated_bal() {
         let mut service = test_service();
         let hash = B256::repeat_byte(0x69);
@@ -1296,7 +1304,7 @@ mod tests {
         assert!(service.bal_cache.contains_key(&hash));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cache_misses_wait_in_service_queue_for_db_slot() {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -1320,8 +1328,11 @@ mod tests {
         release_tx.send(()).unwrap();
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_cache_miss_does_not_block_unrelated_blocking_work() {
+        use std::thread;
+
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (unrelated_tx, unrelated_rx) = mpsc::sync_channel(1);
@@ -1369,7 +1380,7 @@ mod tests {
         test.join().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reorg_forwards_bal_to_queued_requests() {
         let mut service = test_service();
         let block_hash = B256::repeat_byte(0x55);
@@ -1385,7 +1396,7 @@ mod tests {
         assert!(bal.is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cached_evm_bal_size_accounts_for_nested_allocations() {
         let index = BlockAccessIndex::new(1);
         let mut account = EvmAccountBal::default();
@@ -1415,7 +1426,7 @@ mod tests {
         assert!(CachedBal::new(DecodedBal::new(Arc::new(bal), raw)).size() > previous_estimate);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_bal_only_caches_results_within_budget() {
         for (max_bals_bytes, expected_fetches) in [(usize::MAX, 1), (1, 2), (0, 2)] {
             let fetches = Arc::new(AtomicUsize::default());
@@ -1443,7 +1454,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_recovered_block_and_maybe_bal_does_not_fetch_bal() {
         let bal_fetches = Arc::new(AtomicUsize::default());
         let block = test_block();
@@ -1484,7 +1495,7 @@ mod tests {
         assert_eq!(bal_fetches.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_bal_populates_cache_without_provider_fetch() {
         let fetches = Arc::new(AtomicUsize::default());
         let provider = TestBalProvider::new(fetches.clone());
@@ -1499,7 +1510,7 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn insert_receipts_populates_cache_without_provider_fetch() {
         let cache = EthStateCache::<EthPrimitives>::spawn_with(
             TestBalProvider::default(),
@@ -1514,7 +1525,7 @@ mod tests {
         assert_eq!(cache.get_receipts(block_hash).await.unwrap(), Some(receipts));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn canonical_chain_notification_caches_prepared_bal() {
         let fetches = Arc::new(AtomicUsize::default());
         let provider = TestBalProvider::new(fetches.clone());
@@ -1536,7 +1547,7 @@ mod tests {
 
         cache_new_blocks_task(
             cache.clone(),
-            tokio_stream::iter([CanonStateNotification::Commit { new: Arc::new(chain) }]),
+            futures::stream::iter([CanonStateNotification::Commit { new: Arc::new(chain) }]),
         )
         .await;
 
@@ -1544,7 +1555,7 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn concurrent_get_bal_requests_share_fetch() {
         let fetches = Arc::new(AtomicUsize::default());
         let provider = TestBalProvider::new(fetches.clone());
@@ -1569,6 +1580,22 @@ mod tests {
         assert!(first.unwrap().is_some());
         assert!(second.unwrap().is_some());
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[reth_concurrency::test]
+    async fn panicking_fetch_reports_cache_service_unavailable() {
+        let (started_tx, _started_rx) = mpsc::sync_channel(1);
+        // The fetch unwraps a receive from this channel, so it panics once the sender is gone.
+        let (_, release_rx) = mpsc::sync_channel(1);
+        let cache = EthStateCache::<EthPrimitives>::spawn_with(
+            TestBalProvider::new_blocking(started_tx, release_rx),
+            EthStateCacheConfig { max_bals: 4, ..Default::default() },
+            Runtime::test(),
+        );
+
+        let err = cache.get_bal(B256::repeat_byte(0x78)).await.unwrap_err();
+
+        assert!(err.is_other::<CacheServiceUnavailable>());
     }
 
     #[derive(Clone, Debug, Default)]

@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 /// A restarted node reopens the chain it persisted, reinserts its pending local transactions and
 /// builds on its head, with both storage layouts.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn restart_keeps_persisted_chain() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -84,7 +84,7 @@ async fn restart_keeps_persisted_chain() -> eyre::Result<()> {
 
 /// Stopping a node persists its canonical blocks that were still in memory, and drops the blocks
 /// that are not canonical.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn stop_persists_canonical_chain_only() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -115,7 +115,7 @@ async fn stop_persists_canonical_chain_only() -> eyre::Result<()> {
 }
 
 /// Nodes are not restartable unless the setup opts in.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn stop_requires_restartable_node() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -133,7 +133,7 @@ async fn stop_requires_restartable_node() -> eyre::Result<()> {
 
 /// A provider of the node that is held across `stop` keeps its database open, which `stop`
 /// reports instead of closing the database under it.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn stop_fails_while_provider_is_held() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -161,7 +161,7 @@ async fn stop_fails_while_provider_is_held() -> eyre::Result<()> {
 
 /// A database transaction that is held across `stop` keeps the database open without a handle of
 /// it, which `stop` reports instead of leaving it to the next launch.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -183,7 +183,7 @@ async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
 }
 
 /// A restarted node reconnects to its peer and syncs the blocks it missed while it was stopped.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn restarted_node_syncs_from_peer() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -218,7 +218,7 @@ async fn restarted_node_syncs_from_peer() -> eyre::Result<()> {
 
 /// A restarted node is launched with the node factory and node builder modifiers of the setup
 /// again, here an `ExEx` that sees the blocks of the restarted node.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn restart_applies_node_factory_and_builder_modifiers() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -254,7 +254,7 @@ async fn restart_applies_node_factory_and_builder_modifiers() -> eyre::Result<()
     assert_eq!(launches.load(Ordering::Relaxed), 2);
 
     let hash = node.advance_block().await?.block().hash();
-    tokio::time::timeout(WAIT_TIMEOUT, async {
+    reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, async {
         while let Some(chain) = committed_rx.recv().await {
             if chain.tip().hash() == hash {
                 return Ok(())
@@ -268,7 +268,7 @@ async fn restart_applies_node_factory_and_builder_modifiers() -> eyre::Result<()
 }
 
 /// A restarted node serves the BALs it persisted from both Engine API V2 payload body endpoints.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn restart_serves_persisted_bals() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

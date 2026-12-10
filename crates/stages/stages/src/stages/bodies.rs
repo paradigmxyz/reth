@@ -88,8 +88,10 @@ where
 
     // Make sure Transactions static file is at the same height. If it's further, this
     // input execution was interrupted previously and we need to unwind the static file.
+    let segment = StaticFileSegment::Transactions;
+    let highest_file_block = static_file_provider.get_highest_static_file_block(segment);
     let next_static_file_tx_num = static_file_provider
-        .get_highest_static_file_tx(StaticFileSegment::Transactions)
+        .highest_transaction_for_consistency(provider.tx_ref(), highest_file_block)?
         .map(|id| id + 1)
         .unwrap_or_default();
 
@@ -107,9 +109,7 @@ where
                 .unwrap_or(checkpoint);
             // Empty blocks advance the file's height without changing its transaction count.
             if next_static_file_tx_num > next_tx_num ||
-                static_file_provider
-                    .get_highest_static_file_block(StaticFileSegment::Transactions)
-                    .is_some_and(|block| block > highest_db_block)
+                highest_file_block.is_some_and(|block| block > highest_db_block)
             {
                 let mut static_file_producer =
                     static_file_provider.latest_writer(StaticFileSegment::Transactions)?;
@@ -278,7 +278,7 @@ mod tests {
     stage_test_suite_ext!(BodyTestRunner, body);
 
     /// Checks that the stage downloads at most `batch_size` blocks.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn partial_body_download() {
         let (stage_progress, previous_stage) = (1, 200);
 
@@ -317,7 +317,7 @@ mod tests {
     }
 
     /// Same as [`partial_body_download`] except the `batch_size` is not hit.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn full_body_download() {
         let (stage_progress, previous_stage) = (1, 20);
 
@@ -356,7 +356,7 @@ mod tests {
     }
 
     /// Same as [`full_body_download`] except we have made progress before
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn sync_from_previous_progress() {
         let (stage_progress, previous_stage) = (1, 21);
 
@@ -417,7 +417,7 @@ mod tests {
     }
 
     /// Checks that the stage unwinds correctly, even if a transaction in a block is missing.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_missing_tx() {
         let (stage_progress, previous_stage) = (1, 20);
 
@@ -481,7 +481,8 @@ mod tests {
         assert_matches!(runner.validate_unwind(input), Ok(_), "unwind validation");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn ensure_consistency_heals_to_the_highest_db_block() {
         for empty in [false, true] {
             let db = TestStageDB::default();
@@ -519,7 +520,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn ensure_consistency_heals_to_the_checkpoint_without_stored_bodies() {
         const CHECKPOINT: u64 = 10;
         for empty in [false, true] {

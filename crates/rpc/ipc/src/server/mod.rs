@@ -1,4 +1,6 @@
 //! JSON-RPC IPC server implementation
+//!
+//! Socket readiness is native I/O, not a deterministic scheduler event.
 
 use crate::{
     server::connection::{IpcConn, IpcConnDriver, JsonRpcStream},
@@ -7,7 +9,7 @@ use crate::{
 use futures_util::future::Either;
 use interprocess::local_socket::{
     tokio::prelude::{LocalSocketListener, LocalSocketStream},
-    traits::tokio::{Listener, Stream},
+    traits::tokio::Listener,
     GenericFilePath, ListenerOptions, ToFsName,
 };
 use jsonrpsee::{
@@ -20,6 +22,7 @@ use jsonrpsee::{
     types::{error::reject_too_big_request, Id},
     BoundedSubscriptions, MethodResponse, MethodSink, Methods,
 };
+use reth_concurrency::_async::util::task::AbortOnDropHandle;
 use std::{
     future::Future,
     io,
@@ -31,7 +34,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
 };
-use tokio_util::task::AbortOnDropHandle;
 use tower::{layer::util::Identity, Layer, Service};
 use tracing::{instrument, trace, warn, Instrument};
 
@@ -89,7 +91,7 @@ where
     ///
     ///     // In this example we don't care about doing shutdown so let's it run forever.
     ///     // You may use the `ServerHandle` to shut it down or manage it yourself.
-    ///     let server = tokio::spawn(handle.stopped());
+    ///     let server = reth_concurrency::_async::spawn(handle.stopped());
     ///     server.await.unwrap();
     ///     Ok(())
     /// }
@@ -106,9 +108,13 @@ where
         let (tx, rx) = oneshot::channel();
 
         match self.cfg.tokio_runtime.take() {
-            Some(rt) => rt.spawn(self.start_inner(methods, stop_handle, tx)),
-            None => tokio::spawn(self.start_inner(methods, stop_handle, tx)),
-        };
+            Some(rt) => {
+                rt.spawn(self.start_inner(methods, stop_handle, tx));
+            }
+            None => {
+                reth_concurrency::_async::spawn(self.start_inner(methods, stop_handle, tx));
+            }
+        }
         rx.await.expect("channel is open")?;
 
         Ok(server_handle)
@@ -198,8 +204,7 @@ where
             match try_accept_conn(&listener, stopped).await {
                 AcceptConnection::Established { local_socket_stream, stop } => {
                     let Some(conn_permit) = connection_guard.try_acquire() else {
-                        let (_reader, mut writer) = local_socket_stream.split();
-                        let _ = writer
+                        let _ = (&local_socket_stream)
                             .write_all(b"Too many connections. Please try again later.")
                             .await;
                         stopped = stop;
@@ -341,7 +346,7 @@ where
         //
         // The connection drops its pending calls when it closes, so the call must not outlive the
         // returned future, otherwise it keeps running without anyone waiting for the response.
-        let f = AbortOnDropHandle::new(tokio::task::spawn(async move {
+        let f = AbortOnDropHandle::new(reth_concurrency::_async::task::spawn(async move {
             let rp = if request.len() > max_request_body_size as usize {
                 MethodResponse::error(Id::Null, reject_too_big_request(max_request_body_size))
             } else {
@@ -359,6 +364,8 @@ where
                 )
                 .await
             };
+            // IPC writes a response as one message, so a streamed one is buffered.
+            let rp = rp.buffer().await;
             drop(conn);
 
             (rp.is_method_call() || rp.is_batch()).then(|| rp.into_json())
@@ -430,7 +437,7 @@ where
     };
 
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
-    tokio::spawn(
+    reth_concurrency::_async::spawn(
         async {
             to_ipc_service(ipc, service, stop_handle, rx).await;
             drop(drop_on_completion)
@@ -459,7 +466,7 @@ async fn to_ipc_service<S, T>(
     };
     let stopped = stop_handle.shutdown();
 
-    tokio::select! {
+    reth_concurrency::_async::select! {
         _ = conn => {}
         _ = stopped => {}
     }
@@ -477,7 +484,7 @@ pub struct Settings {
     /// Maximum number of subscriptions per connection.
     max_subscriptions_per_connection: u32,
     /// Custom tokio runtime to run the server on.
-    tokio_runtime: Option<tokio::runtime::Handle>,
+    tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
     /// The permissions to create the IPC socket with.
     ipc_socket_permissions: Option<String>,
 }
@@ -539,10 +546,17 @@ impl<RpcMiddleware> Builder<RpcMiddleware> {
         self
     }
 
-    /// Configure a custom [`tokio::runtime::Handle`] to run the server on.
+    /// Configure a custom [`reth_concurrency::_async::runtime::Handle`] to run the server on.
     ///
-    /// Default: [`tokio::spawn`]
-    pub fn custom_tokio_runtime(mut self, rt: tokio::runtime::Handle) -> Self {
+    /// Default: [`reth_concurrency::_async::spawn`]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "replacing the native Tokio handle may run its destructor"
+        )
+    )]
+    pub fn custom_tokio_runtime(mut self, rt: reth_concurrency::_async::runtime::Handle) -> Self {
         self.settings.tokio_runtime = Some(rt);
         self
     }
@@ -617,11 +631,11 @@ pub fn dummy_name() -> String {
     format!(r"/tmp/my-uds-{num}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use futures::{future::select, StreamExt};
-    use interprocess::local_socket::tokio::{RecvHalf, SendHalf};
+    use interprocess::local_socket::traits::tokio::Stream as _;
     use jsonrpsee::{
         core::{
             middleware::{Batch, BatchEntry, Notification},
@@ -644,18 +658,20 @@ mod tests {
     use tokio_stream::wrappers::BroadcastStream;
     use tokio_util::codec::FramedRead;
 
+    #[cfg(unix)]
+    use std::{os::unix::net::UnixListener, path::Path};
+
     /// Raw JSON-RPC client that talks to the server over the IPC socket.
     struct TestClient {
-        send: SendHalf,
-        recv: FramedRead<RecvHalf, StreamCodec>,
+        recv: FramedRead<LocalSocketStream, StreamCodec>,
         next_id: u64,
     }
 
     impl TestClient {
         async fn connect(endpoint: &str) -> Self {
             let name = endpoint.to_fs_name::<GenericFilePath>().unwrap();
-            let (recv, send) = LocalSocketStream::connect(name).await.unwrap().split();
-            Self { send, recv: FramedRead::new(recv, StreamCodec::stream_incoming()), next_id: 0 }
+            let stream = LocalSocketStream::connect(name).await.unwrap();
+            Self { recv: FramedRead::new(stream, StreamCodec::stream_incoming()), next_id: 0 }
         }
 
         /// Sends a call and returns its response, or `None` if the server closed the
@@ -672,8 +688,9 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         }
 
-        async fn send(&mut self, msg: Value) -> io::Result<()> {
-            self.send.write_all(msg.to_string().as_bytes()).await
+        async fn send(&self, msg: Value) -> io::Result<()> {
+            let mut send = self.recv.get_ref();
+            send.write_all(msg.to_string().as_bytes()).await
         }
 
         /// Returns the next message from the server, or `None` if the connection is closed.
@@ -687,9 +704,6 @@ mod tests {
     fn error_code(response: &Value) -> Option<i64> {
         response.get("error").map(|err| err["code"].as_i64().unwrap())
     }
-
-    #[cfg(unix)]
-    use std::{os::unix::net::UnixListener, path::Path};
 
     #[tokio::test]
     #[cfg(unix)]

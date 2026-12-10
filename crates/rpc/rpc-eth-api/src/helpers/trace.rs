@@ -2,7 +2,7 @@
 
 use super::{Call, LoadBlock, LoadState, LoadTransaction};
 use crate::{FromEthApiError, FromEvmError};
-use alloy_consensus::{transaction::TxHashRef, BlockHeader};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
 use alloy_eip7928::{bal::DecodedBal, BlockAccessIndex};
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_eth::{BlockId, TransactionInfo};
@@ -20,7 +20,10 @@ use reth_primitives_traits::{BlockBody, BlockTy, RecoveredBlock};
 use reth_rpc_eth_types::{cache::db::attach_bal_before_tx, EthApiError, StateCacheDb};
 use reth_storage_api::ProviderBlock;
 use reth_tasks::cancel::is_cancelled;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 /// Context passed to per-transaction trace callbacks.
 pub struct TracingCtx<'a, Insp, EvmTypes: evm2::EvmTypes> {
@@ -42,6 +45,22 @@ impl<Insp, EvmTypes: evm2::EvmTypes> TracingCtx<'_, Insp, EvmTypes> {
     /// Consumes this context and returns the inspector.
     pub fn take_inspector(self) -> Insp {
         self.inspector
+    }
+}
+
+/// Transaction executed by [`Trace::inspect_transaction_in_block`].
+pub struct InspectedTx<I, Evm: ConfigureEvm> {
+    /// Inspector used while executing the transaction.
+    pub inspector: I,
+    /// Execution result and detached state changes for the transaction.
+    pub result: TxResultWithStateFor<Evm>,
+    /// EVM environment of the transaction's block.
+    pub evm_env: EvmEnvFor<Evm>,
+}
+
+impl<I, Evm: ConfigureEvm> core::fmt::Debug for InspectedTx<I, Evm> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InspectedTx").finish_non_exhaustive()
     }
 }
 
@@ -186,10 +205,10 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
             // we need to get the state of the parent block because we're essentially replaying the
             // block the transaction is included in
             self.spawn_with_state_at_block(block.parent_hash(), move |this, mut db| {
-                let (inspector, result, _) = this.inspect_transaction_in_block(
+                let InspectedTx { inspector, result, .. } = this.inspect_transaction_in_block(
                     &block,
                     &mut db,
-                    inspector,
+                    |_| inspector,
                     // index should always be available because `transaction_and_block` only
                     // returns transactions included in a block
                     tx_info.index.expect("transaction_and_block only returns block transactions")
@@ -249,16 +268,18 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     /// with [`BlockExecutor::set_block_access_index`]. Otherwise all transactions before the
     /// target transaction are replayed through the executor without inspection first.
     ///
+    /// `inspector_setup` is called right before the target runs, with the log count of the
+    /// replayed transactions (zero when a BAL is given).
+    ///
     /// Returns [`EthApiError::InvalidParams`] if the block has no transaction at that index.
-    #[expect(clippy::type_complexity)]
     fn inspect_transaction_in_block<I>(
         &self,
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         db: &mut StateCacheDb,
-        inspector: I,
+        inspector_setup: impl FnOnce(usize) -> I,
         target_tx_index: usize,
         bal: Option<&DecodedBal<Arc<EvmBal>>>,
-    ) -> Result<(I, TxResultWithStateFor<Self::Evm>, EvmEnvFor<Self::Evm>), Self::Error>
+    ) -> Result<InspectedTx<I, Self::Evm>, Self::Error>
     where
         I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
     {
@@ -290,6 +311,8 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
                 target_tx_index,
             )?;
         }
+        let inspector =
+            inspector_setup(executor.receipts().iter().map(|receipt| receipt.logs().len()).sum());
         let (inspector, result) = executor
             .inspect_transaction_without_commit(target_tx, inspector)
             .map(|(inspector, output)| (inspector, output.into_result()))
@@ -297,7 +320,7 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
         let cache = executor.evm_mut().take_state_cache();
         drop(executor);
         db.cache.merge(cache);
-        Ok((inspector, result, evm_env))
+        Ok(InspectedTx { inspector, result, evm_env })
     }
 
     /// Executes all transactions of a block up to a given index.
@@ -324,15 +347,20 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
             + 'static,
         R: Send + 'static,
     {
+        // The transactions of the block share one trace byte budget, since they share one response.
+        let budget = Arc::new(RequestTraceBudget::new(self.trace_limits()));
         self.trace_block_until_with_inspector(
             block_id,
             block,
             highest_index,
             {
-                let limits = self.trace_limits();
-                move || TracingInspector::new(config).with_limits(limits)
+                let budget = Arc::clone(&budget);
+                move || TracingInspector::new(config).with_limits(budget.limits())
             },
-            f,
+            move |tx_info, ctx| {
+                budget.charge(ctx.inspector.recorded_bytes());
+                f(tx_info, ctx)
+            },
         )
     }
 
@@ -543,9 +571,43 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
         let changes = self
             .evm_config()
             .pre_block_state_changes(&mut *db, evm_env, ctx)
-            .map_err(|err| EthApiError::EvmCustom(err.to_string()))
             .map_err(Self::Error::from_eth_err)?;
         db.commit_source(&reth_execution_types::BundleSource(&changes));
         Ok(changes)
+    }
+}
+
+/// The trace bytes a request has left for the transactions it traces after each other.
+///
+/// The trace byte limit of [`Trace::trace_limits`] applies to each traced transaction, and a
+/// tracer starts its count over for every transaction. Requests that trace several transactions
+/// into one response take each one's limits from this budget and charge what it recorded, so that
+/// together they record at most the limit.
+#[derive(Debug)]
+pub struct RequestTraceBudget {
+    limits: TraceLimits,
+    /// Bytes recorded by the transactions traced so far. They are traced one after the other, so
+    /// relaxed ordering suffices.
+    recorded: AtomicUsize,
+}
+
+impl RequestTraceBudget {
+    /// Creates the budget of a request traced with `limits`.
+    pub const fn new(limits: TraceLimits) -> Self {
+        Self { limits, recorded: AtomicUsize::new(0) }
+    }
+
+    /// Returns the limits for the next transaction: the request's, with the byte limit lowered to
+    /// the bytes left.
+    pub fn limits(&self) -> TraceLimits {
+        let recorded = self.recorded.load(Ordering::Relaxed);
+        self.limits.set_max_recorded_bytes(
+            self.limits.max_recorded_bytes.map(|max| max.saturating_sub(recorded)),
+        )
+    }
+
+    /// Takes `recorded` bytes, what a transaction traced with [`Self::limits`] recorded.
+    pub fn charge(&self, recorded: usize) {
+        self.recorded.fetch_add(recorded, Ordering::Relaxed);
     }
 }

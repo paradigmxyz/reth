@@ -79,10 +79,10 @@ pub fn apply_block_overrides<DB>(
         block.prevrandao = U256::from_be_slice(random.as_slice());
     }
     if let Some(base_fee) = base_fee {
-        block.basefee = U256::from(base_fee.saturating_to::<u64>());
+        block.basefee = base_fee;
     }
     if let Some(blob_base_fee) = blob_base_fee {
-        block.blob_basefee = U256::from(blob_base_fee.saturating_to::<u128>());
+        block.blob_basefee = blob_base_fee;
     }
 }
 

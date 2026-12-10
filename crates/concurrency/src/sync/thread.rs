@@ -5,9 +5,11 @@
 
 use std::{io, num::NonZeroUsize};
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
+use super::deterministic::{self, Waiter};
+#[cfg(all(feature = "fuzz", dst))]
 use shuttle::{sync::atomic::AtomicBool, thread};
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 use std::{
     convert::identity,
     marker::PhantomData,
@@ -20,20 +22,20 @@ use std::{
 };
 
 pub use crate::sync::time::sleep;
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use shuttle::thread::{current, panicking, park, yield_now, Result, Thread, ThreadId};
-#[cfg(not(feature = "fuzz"))]
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub use std::thread::{
     current, panicking, park, scope, spawn, yield_now, Builder, JoinHandle, Result, Scope,
     ScopedJoinHandle, Thread, ThreadId,
 };
 
 /// A logical thread builder; scoped tasks inherit their scope's stack settings.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug, Default)]
 pub struct Builder(thread::Builder);
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 impl Builder {
     /// Creates a thread builder with default settings.
     pub fn new() -> Self {
@@ -51,6 +53,11 @@ impl Builder {
         Self(self.0.stack_size(size))
     }
     /// Spawns a named logical thread in the current simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "Native storage holds results and join ownership without locking across scheduler operations."
+    )]
     pub fn spawn<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -59,12 +66,24 @@ impl Builder {
         let finished = Arc::new(AtomicBool::new(false));
         // Publish completion inside the logical task, not from a destructor during teardown.
         let completed = finished.clone();
+        // Teardown retains only a unit join; detached results must still be dropped promptly.
+        let result = Arc::new(Mutex::new(None));
+        let output = result.clone();
         let handle = self.0.spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(work));
+            let value = catch_unwind(AssertUnwindSafe(work));
+            *output.lock().unwrap_or_else(|error| error.into_inner()) = Some(value);
             completed.store(true, Ordering::Release);
-            result
         })?;
-        Ok(JoinHandle { handle, finished })
+        let thread = handle.thread().clone();
+        let completion = Arc::new(ThreadCompletion {
+            state: Mutex::new(JoinState {
+                handle: Some(handle),
+                completed: false,
+                waiters: Vec::new(),
+            }),
+        });
+        deterministic::register_thread(completion.clone());
+        Ok(JoinHandle { completion, result, thread, finished })
     }
     /// Spawns a borrowing logical thread; Shuttle does not support scoped metadata.
     ///
@@ -83,23 +102,38 @@ impl Builder {
 }
 
 /// Permission to join a logical thread and inspect whether its workload has finished.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug)]
 pub struct JoinHandle<T> {
-    handle: thread::JoinHandle<Result<T>>,
+    completion: Arc<ThreadCompletion>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Native result storage is never locked across a scheduler operation."
+    )]
+    result: Arc<Mutex<Option<Result<T>>>>,
+    thread: Thread,
     finished: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 impl<T> JoinHandle<T> {
     /// Waits for termination, including thread-local cleanup, and returns the workload's result.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "The result is read only after actual thread termination."
+    )]
     pub fn join(self) -> Result<T> {
-        self.handle.join()?
+        self.completion.wait();
+        self.result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("thread completed")
     }
 
     /// Returns the logical thread associated with this handle.
     pub fn thread(&self) -> &Thread {
-        self.handle.thread()
+        &self.thread
     }
 
     /// Returns whether the workload has returned or unwound; final thread cleanup may still run.
@@ -109,7 +143,7 @@ impl<T> JoinHandle<T> {
 }
 
 /// A borrowing scope that drains its children before propagating a panic.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug)]
 pub struct Scope<'scope, 'env> {
     // Published before children can access it and unchanged until every child has drained.
@@ -127,7 +161,7 @@ pub struct Scope<'scope, 'env> {
     lifetimes: PhantomData<&'scope mut &'scope &'env mut &'env ()>,
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 impl<'scope, 'env> Scope<'scope, 'env> {
     /// Spawns a borrowing thread; an unjoined panic propagates after the scope drains.
     #[allow(
@@ -160,7 +194,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 }
 
 /// Permission to join a borrowing logical thread and recover its workload's panic.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug)]
 pub struct ScopedJoinHandle<'scope, T> {
     handle: thread::ScopedJoinHandle<'scope, Result<T>>,
@@ -169,7 +203,7 @@ pub struct ScopedJoinHandle<'scope, T> {
     lifetime: PhantomData<&'scope mut &'scope ()>,
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 impl<T> ScopedJoinHandle<'_, T> {
     /// Waits for termination and returns `Err` if the workload panicked.
     ///
@@ -193,31 +227,31 @@ impl<T> ScopedJoinHandle<'_, T> {
 
 // SAFETY: Shuttle's handle synchronizes result access internally. Its `PhantomData<&T>` is not
 // an actual shared borrow, so the panic payload need not be Sync to move or share the handle.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 unsafe impl<T: Send> Send for ScopedJoinHandle<'_, T> {}
 
 // SAFETY: Shared access only exposes thread metadata and atomic flags; joining consumes the handle.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 unsafe impl<T: Send> Sync for ScopedJoinHandle<'_, T> {}
 
 /// Returns available native parallelism, or one logical execution thread in simulation.
 #[cfg_attr(
-    feature = "fuzz",
+    all(feature = "fuzz", dst),
     expect(clippy::missing_const_for_fn, reason = "The native implementation queries the OS.")
 )]
 pub fn available_parallelism() -> io::Result<NonZeroUsize> {
-    #[cfg(not(feature = "fuzz"))]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     {
         std::thread::available_parallelism()
     }
-    #[cfg(feature = "fuzz")]
+    #[cfg(all(feature = "fuzz", dst))]
     {
         Ok(NonZeroUsize::MIN)
     }
 }
 
 /// Spawns a logical thread in the current deterministic execution.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub fn spawn<F, T>(work: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -229,7 +263,7 @@ where
 /// Runs a borrowing scope, waiting for all children even when the callback panics.
 ///
 /// Unjoined child panics propagate after draining. A callback panic takes precedence.
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 #[allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
@@ -262,4 +296,67 @@ where
             value
         }
     }
+}
+
+/// Shared termination ownership lets explicit joins and execution teardown wait on the same thread.
+#[cfg(all(feature = "fuzz", dst))]
+#[derive(Debug)]
+pub(super) struct ThreadCompletion {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Native bookkeeping is never locked across a scheduler operation."
+    )]
+    state: Mutex<JoinState>,
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+impl ThreadCompletion {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Native bookkeeping is released before joining or notifying logical threads."
+    )]
+    pub(super) fn wait(&self) {
+        let waiter = Waiter::new();
+        let handle = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.completed {
+                return
+            }
+            if let Some(handle) = state.handle.take() {
+                Some(handle)
+            } else {
+                state.waiters.push(waiter.clone());
+                None
+            }
+        };
+        if let Some(handle) = handle {
+            handle.join().expect("logical thread cleanup failed");
+            let waiters = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.completed = true;
+                std::mem::take(&mut state.waiters)
+            };
+            for waiter in waiters {
+                waiter.notify();
+            }
+        } else {
+            waiter.wait();
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Native bookkeeping reads one flag without yielding."
+    )]
+    pub(super) fn is_complete(&self) -> bool {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).completed
+    }
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+#[derive(Debug)]
+struct JoinState {
+    handle: Option<thread::JoinHandle<()>>,
+    completed: bool,
+    waiters: Vec<Waiter>,
 }

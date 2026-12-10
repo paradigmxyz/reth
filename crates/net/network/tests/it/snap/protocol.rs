@@ -3,19 +3,26 @@
 
 use alloy_primitives::{bytes::BytesMut, B256};
 use futures::Stream;
+use reth_chainspec::MAINNET;
 use reth_eth_wire::{
-    capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
-    snap::GetAccountRangeMessage, Capability, EthVersion,
+    capability::SharedCapabilities,
+    multiplex::ProtocolConnection,
+    protocol::Protocol,
+    snap::{AccountRangeMessage, GetAccountRangeMessage},
+    Capability, EthVersion, HelloMessageWithProtocols,
 };
 use reth_network::{
+    config::rng_secret_key,
+    error::NetworkError,
     eth_requests::SOFT_RESPONSE_LIMIT,
     protocol::{ConnectionHandler, OnNotSupported, ProtocolHandler},
     test_utils::{PeerConfig, Testnet},
-    BlockDownloaderProvider,
+    BlockDownloaderProvider, NetworkConfigBuilder, NetworkManager,
 };
 use reth_network_api::{Direction, PeerId};
-use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
+use reth_network_p2p::snap::client::{SnapClient, SnapResponse};
 use reth_provider::test_utils::MockEthProvider;
+use reth_tasks::Runtime;
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -88,17 +95,31 @@ impl Stream for InertConnection {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
+#[reth_concurrency::test(flavor = "multi_thread")]
+async fn built_in_snap_rejects_other_subprotocols() {
     reth_tracing::init_test_tracing();
 
-    // Snap is only wired up for the dedicated eth+snap/2 connection; a third negotiated
-    // capability forces the satellite multiplexer instead, which does not serve snap. A snap
-    // request over such a session must fail fast with a typed error rather than hang waiting for
-    // a response that will never come.
+    // Only the dedicated eth+snap/2 stream serves snap/2, so built-in snap/2 can't be combined with
+    // another subprotocol: a session sharing all three would negotiate snap/2 without serving it.
     let les_protocol = Protocol::new(Capability::new_static("les", 1), 1);
-    let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2(), les_protocol.clone()];
+    let builder = || NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test()).with_snap(true);
 
+    // Registered before startup, the combination fails to start the network.
+    let config = builder()
+        .add_rlpx_sub_protocol(InertProtocolHandler::new(les_protocol.clone()))
+        .build_with_noop_provider(MAINNET.clone());
+    let err = NetworkManager::new(config).await.err().unwrap();
+    assert!(matches!(err, NetworkError::SnapWithSubprotocols), "{err:?}");
+
+    // So does another capability advertised in the hello message.
+    let mut hello = HelloMessageWithProtocols::builder(PeerId::random()).build();
+    hello.try_add_protocol(les_protocol.clone()).unwrap();
+    let config = builder().hello_message(hello).build_with_noop_provider(MAINNET.clone());
+    let err = NetworkManager::new(config).await.err().unwrap();
+    assert!(matches!(err, NetworkError::SnapWithSubprotocols), "{err:?}");
+
+    // Registered at runtime, the subprotocol is rejected and snap/2 keeps being served.
+    let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2()];
     let provider = Arc::new(MockEthProvider::default());
     let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
     let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
@@ -109,7 +130,7 @@ async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
     net.connect_peers().await;
     let fetch = net.peers()[0].network().fetch_client().await.unwrap();
 
-    let result = tokio::time::timeout(
+    let response = reth_concurrency::_async::time::timeout(
         Duration::from_secs(5),
         fetch.get_account_range(GetAccountRangeMessage {
             request_id: 51,
@@ -120,7 +141,14 @@ async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
         }),
     )
     .await
-    .expect("request should not hang");
-
-    assert_eq!(result.unwrap_err(), RequestError::UnsupportedCapability);
+    .expect("request should not hang")
+    .unwrap();
+    assert_eq!(
+        response.into_data(),
+        SnapResponse::AccountRange(AccountRangeMessage {
+            request_id: 51,
+            accounts: vec![],
+            proof: vec![],
+        })
+    );
 }

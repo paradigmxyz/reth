@@ -9,15 +9,14 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::{
-    hashed_cursor::{zero_destroyed_account_storage, HashedPostStateCursorFactory},
+    hashed_cursor::zero_destroyed_account_storage,
     proof::{Proof, StorageProof},
     proof_v2::MultiProofCalculator,
-    trie_cursor::InMemoryTrieCursorFactory,
     updates::TrieUpdates,
     witness::TrieWitness,
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    KeccakKeyHasher, MultiProof, MultiProofTargets, MultiProofTargetsV2, StateRoot,
-    StorageMultiProof, StorageRoot, TrieInput, TrieInputSorted,
+    KeccakKeyHasher, MultiProofTargetsV2, StateRoot, StorageMultiProof, StorageRoot,
+    TrieInputSorted,
 };
 use reth_trie_db::{DatabaseProof, DatabaseStateRoot, DatabaseStorageProof, DatabaseStorageRoot};
 
@@ -107,15 +106,6 @@ impl<Provider: DBProvider + StorageSettingsCache> StateRootProvider
         })
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        reth_trie_db::with_adapter!(self.0, |A| {
-            Ok(<DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes(
-                self.tx(),
-                TrieInputSorted::from_unsorted(input),
-            )?)
-        })
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -131,15 +121,13 @@ impl<Provider: DBProvider + StorageSettingsCache> StateRootProvider
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         reth_trie_db::with_adapter!(self.0, |A| {
-            Ok(
-                <DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
-                    self.tx(),
-                    TrieInputSorted::from_unsorted(input),
-                )?,
-            )
+            Ok(<DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
+                self.tx(),
+                input,
+            )?)
         })
     }
 }
@@ -205,29 +193,10 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
 impl<Provider: DBProvider + StorageSettingsCache> StateProofProvider
     for LatestStateProviderRef<'_, Provider>
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
         reth_trie_db::with_adapter!(self.0, |A| {
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.tx());
-            proof
-                .overlay_account_proof(TrieInputSorted::from_unsorted(input), address, slots)
-                .map_err(ProviderError::from)
-        })
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        reth_trie_db::with_adapter!(self.0, |A| {
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.tx());
-            proof
-                .overlay_multiproof(TrieInputSorted::from_unsorted(input), targets)
+            <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.tx())
+                .account_proof(address, slots)
                 .map_err(ProviderError::from)
         })
     }
@@ -253,24 +222,14 @@ impl<Provider: DBProvider + StorageSettingsCache> StateProofProvider
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
         reth_trie_db::with_adapter!(self.0, |A| {
-            let nodes_sorted = input.nodes.into_sorted();
-            let state_sorted = input.state.into_sorted();
             let witness = TrieWitness::new(
-                InMemoryTrieCursorFactory::new(
-                    reth_trie_db::DatabaseTrieCursorFactory::<_, A>::new(self.tx()),
-                    &nodes_sorted,
-                ),
-                HashedPostStateCursorFactory::new(
-                    reth_trie_db::DatabaseHashedCursorFactory::new(self.tx()),
-                    &state_sorted,
-                ),
+                reth_trie_db::DatabaseTrieCursorFactory::<_, A>::new(self.tx()),
+                reth_trie_db::DatabaseHashedCursorFactory::new(self.tx()),
             )
-            .with_prefix_sets_mut(input.prefix_sets)
             .with_execution_witness_mode(mode);
             let witness =
                 if mode.is_canonical() { witness } else { witness.always_include_root_node() };
@@ -379,7 +338,8 @@ mod tests {
         assert_state_provider::<LatestStateProvider<T>>();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_hashed_state() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -422,7 +382,8 @@ mod tests {
         assert_eq!(provider_ref.storage(plain_address, plain_slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_hashed_state_returns_none_for_missing() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -435,7 +396,8 @@ mod tests {
         assert_eq!(provider_ref.storage(address, slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_legacy() {
         let factory = create_test_provider_factory();
         assert!(!factory.provider().unwrap().cached_storage_settings().use_hashed_state());
@@ -460,7 +422,8 @@ mod tests {
         assert_eq!(provider_ref.storage(address, other_slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_legacy_does_not_read_hashed() {
         let factory = create_test_provider_factory();
         assert!(!factory.provider().unwrap().cached_storage_settings().use_hashed_state());

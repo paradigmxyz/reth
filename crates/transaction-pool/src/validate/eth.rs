@@ -2,7 +2,7 @@
 
 use super::constants::DEFAULT_MAX_TX_INPUT_BYTES;
 use crate::{
-    blobstore::{BlobStore, PooledBlobSidecar},
+    blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
     },
@@ -26,6 +26,11 @@ use alloy_eips::{
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    parking_lot::{RwLock, RwLockReadGuard},
+    time::Instant,
+};
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
     transaction::error::InvalidTransactionError, Account, BlockTy, GotExpected, HeaderTy,
@@ -36,15 +41,7 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{
-    fmt,
-    marker::PhantomData,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
-        Arc,
-    },
-    time::{Instant, SystemTime},
-};
+use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
 
 /// Additional stateless validation function signature.
 ///
@@ -832,7 +829,7 @@ where
                         ))
                     }
                 }
-                EthBlobTransactionSidecar::Present(sidecar) => {
+                EthBlobTransactionSidecar::Present(mut sidecar) => {
                     let now = Instant::now();
 
                     // EIP-7594 sidecar version handling
@@ -861,6 +858,37 @@ where
                         }
                     }
 
+                    // Fetched cells that can rebuild the blobs are validated like any full sidecar.
+                    // A sampler keeps fewer, which are checked against their proofs and kept as is.
+                    if let Some(cells) = sidecar.cells() {
+                        if cells.mask().count() == 0 {
+                            self.validation_metrics.invalid_4844.increment(1);
+                            return Err(InvalidPoolTransactionError::Eip4844(
+                                Eip4844PoolTransactionError::TooFewEip7594Cells,
+                            ))
+                        }
+                        if !cells.is_recoverable() {
+                            let hashes = transaction.blob_versioned_hashes().unwrap_or_default();
+                            if let Err(err) = cells.validate(hashes, self.kzg_settings.get()) {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                                ))
+                            }
+                            self.validation_metrics.blob_validation_duration.record(now.elapsed());
+                            return Ok(Some(sidecar))
+                        }
+                        match to_full_sidecar(cells, self.kzg_settings.get()) {
+                            Ok(full) => sidecar.set_full_sidecar(full),
+                            Err(err) => {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                                ))
+                            }
+                        }
+                    }
+
                     // validate the blob
                     if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
                         self.validation_metrics.invalid_4844.increment(1);
@@ -868,6 +896,8 @@ where
                             Eip4844PoolTransactionError::InvalidEip4844Blob(err),
                         ))
                     }
+                    // Every blob is now present, including those rebuilt from fetched cells.
+                    sidecar.availability().set_full();
                     // Record the duration of successful blob validation as histogram
                     self.validation_metrics.blob_validation_duration.record(now.elapsed());
                     // store the extracted blob
@@ -1024,6 +1054,10 @@ where
 
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         Self::on_new_head_block(self, new_tip_block.header())
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        Self::max_tx_input_bytes(self)
     }
 }
 
@@ -1492,14 +1526,14 @@ where
 
 /// Publishes a coherent gas schedule when the head crosses a fork boundary.
 #[derive(Debug)]
-struct AtomicTransactionValidationGasRules(parking_lot::RwLock<EvmTransactionValidationGasRules>);
+struct AtomicTransactionValidationGasRules(RwLock<EvmTransactionValidationGasRules>);
 
 impl AtomicTransactionValidationGasRules {
     const fn new(rules: EvmTransactionValidationGasRules) -> Self {
-        Self(parking_lot::RwLock::new(rules))
+        Self(RwLock::new(rules))
     }
 
-    fn load(&self) -> parking_lot::RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
+    fn load(&self) -> RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
         self.0.read()
     }
 
@@ -1600,21 +1634,28 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore, error::PoolErrorKind, test_utils::TransactionBuilder,
-        traits::PoolTransaction, CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
+        error::PoolErrorKind,
+        test_utils::TransactionBuilder,
+        traits::PoolTransaction,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
-    use alloy_consensus::{Header, Transaction};
+    use alloy_consensus::{
+        Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar,
+    };
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
+        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
+        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{Recovered, SignedTransaction};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
     fn test_evm_config() -> EthEvmConfig {
@@ -1780,7 +1821,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/5178>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn validate_transaction() {
         let transaction = get_transaction();
 
@@ -1812,7 +1853,8 @@ mod tests {
         assert!(tx.is_some());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn accepts_sender_with_empty_bytecode() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -1828,7 +1870,8 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_nonce_bound() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -1856,7 +1899,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_configured_chain_id() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -1886,7 +1930,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn only_recovers_authorities_for_matching_chain_id() {
         let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .build(InMemoryBlobStore::default());
@@ -1917,7 +1962,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/8550>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_limit_too_high() {
         let transaction = get_transaction();
 
@@ -1951,7 +1996,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -1988,7 +2033,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded_with_no_exemptions() {
         let sender = Address::repeat_byte(1);
         let tx = alloy_consensus::TxEip1559 {
@@ -2021,7 +2066,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_zero_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2039,7 +2084,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_normal_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2057,7 +2102,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_max_tx_gas_limit_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2089,7 +2134,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_disabled() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2107,7 +2152,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_within_limit() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2153,7 +2198,7 @@ mod tests {
         builder.build(blob_store)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_priority_fee_lower_than_configured_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2199,7 +2244,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_equal_to_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2212,7 +2257,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_above_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2228,7 +2273,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_minimum_priority_fee_disabled() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2239,7 +2284,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn priority_fee_validation_applies_to_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2264,7 +2309,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_local_config_exempts_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2327,7 +2372,7 @@ mod tests {
         (txs, provider)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_price_lower_than_configured_minimum() {
         let gas_price = 1_000_000_000;
         let minimum_priority_fee = gas_price + 1;
@@ -2356,7 +2401,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_at_or_above_minimum() {
         let gas_price = 1_000_000_000;
         let (txs, provider) = setup_gas_price_txs(gas_price);
@@ -2375,7 +2420,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_with_minimum_priority_fee_disabled() {
         let (txs, provider) = setup_gas_price_txs(1);
         let validator = create_validator_with_minimum_fee(provider, None, None);
@@ -2386,7 +2431,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_oversized_tx() {
         let mut transaction = get_transaction();
         transaction.encoded_length = DEFAULT_MAX_TX_INPUT_BYTES + 1;
@@ -2400,7 +2446,8 @@ mod tests {
         assert!(invalid.is_oversized());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_blob_tx_with_oversized_access_list() {
         let max_tx_input_bytes = 512;
         let provider = MockEthProvider::default().with_genesis_block();
@@ -2435,9 +2482,13 @@ mod tests {
         let large = blob_tx_with_access_list(64);
         assert!(large.input().is_empty());
         assert!(is_oversized(&large));
+
+        // The executor reports the limit, so eth/72 stores bodies by the same rule.
+        let (executor, _) = TransactionValidationTaskExecutor::new(validator);
+        assert_eq!(TransactionValidator::max_tx_input_bytes(&executor), max_tx_input_bytes);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_with_disabled_balance_check() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2474,7 +2525,8 @@ mod tests {
         assert!(outcome.is_valid()); // Should be valid because balance check is disabled
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn block_gas_limit_from_latest_header() {
         let gas_limit = 60_000_000;
         let validator = EthTransactionValidatorBuilder::new(
@@ -2503,5 +2555,105 @@ mod tests {
             validator.validate_stateless(TransactionOrigin::External, &transaction(gas_limit + 1)),
             Err(InvalidPoolTransactionError::ExceedsGasLimit(60_000_001, 60_000_000))
         ));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn validate_blob_tx_fetched_as_cells() {
+        let settings = EnvKzgSettings::Default.get();
+        // A non-zero blob, so its cell proofs differ.
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
+        let sidecar = |mask: BlobCellMask, cells, proofs| {
+            PooledBlobSidecar::from_cells(
+                BlobTransactionCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask)
+                    .unwrap(),
+            )
+        };
+        let data = BlobCellMask::from_bits(u64::MAX.into());
+        let body = PooledTransactionVariant::Eip4844(
+            TxEip4844WithSidecar {
+                tx: TxEip4844 {
+                    blob_versioned_hashes: all.versioned_hashes().collect(),
+                    ..Default::default()
+                },
+                sidecar: all.without_blobs().into(),
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_osaka(true)
+            .build(InMemoryBlobStore::default());
+        let validate = |cells: PooledBlobSidecar| {
+            let mut tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+                body.clone(),
+                Address::ZERO,
+            ));
+            assert!(tx.set_blob_sidecar(cells));
+            validator.validate_eip4844(&mut tx)
+        };
+
+        // A sampler's cells can't rebuild the blob, so they are only checked against their proofs
+        // and kept as they are.
+        let mask = BlobCellMask::from_bits(0b101 | 1 << 100);
+        let sampled =
+            validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(sampled.cells().unwrap().cells(), all.matching_cells(mask).unwrap());
+        assert_eq!(sampled.availability().get(), mask);
+        let mut bad = all.matching_cells(mask).unwrap();
+        bad[2] = Cell::repeat_byte(1);
+        assert!(matches!(
+            validate(sidecar(mask, bad, all.proofs().to_vec())),
+            Err(InvalidPoolTransactionError::Eip4844(
+                Eip4844PoolTransactionError::InvalidEip4844Blob(
+                    BlobTransactionValidationError::InvalidProof
+                )
+            ))
+        ));
+
+        // A bad cell rebuilds a wrong blob, whether joined from the data columns or recovered.
+        let half = BlobCellMask::from_bits(u128::MAX / 3);
+        for mask in [data, half] {
+            let mut bad = all.matching_cells(mask).unwrap();
+            bad[0] = Cell::repeat_byte(1);
+            assert!(matches!(
+                validate(sidecar(mask, bad, all.proofs().to_vec())),
+                Err(InvalidPoolTransactionError::Eip4844(
+                    Eip4844PoolTransactionError::InvalidEip4844Blob(_)
+                ))
+            ));
+        }
+
+        // Cells that can rebuild the blob, from the data columns, any other half or every column,
+        // become the full sidecar.
+        for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
+            let sidecar =
+                validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(sidecar.cells(), None);
+            assert_eq!(sidecar.as_eip7594(), Some(&full));
+            assert!(sidecar.availability().is_full());
+        }
+
+        // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
+        // only the kept columns available.
+        let mut proofs = all.proofs().to_vec();
+        proofs[CELLS_PER_EXT_BLOB - 1] = proofs[CELLS_PER_EXT_BLOB - 2];
+        let cells = sidecar(data, all.matching_cells(data).unwrap(), proofs);
+        let availability = cells.availability().clone();
+        assert!(matches!(
+            validate(cells),
+            Err(InvalidPoolTransactionError::Eip4844(
+                Eip4844PoolTransactionError::InvalidEip4844Blob(
+                    BlobTransactionValidationError::InvalidProof
+                )
+            ))
+        ));
+        assert_eq!(availability.get(), data);
     }
 }

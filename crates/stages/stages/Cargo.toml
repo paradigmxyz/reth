@@ -38,6 +38,7 @@ reth-storage-api.workspace = true
 reth-storage-errors.workspace = true
 reth-stages-api.workspace = true
 reth-static-file-types.workspace = true
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -46,12 +47,13 @@ reth-storage-overlay = { workspace = true, optional = true }
 reth-testing-utils = { workspace = true, optional = true }
 
 alloy-eip7928.workspace = true
+alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 
 # async
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 futures-util.workspace = true
 
 # observability
@@ -60,7 +62,6 @@ tracing.workspace = true
 # misc
 thiserror.workspace = true
 itertools.workspace = true
-rayon.workspace = true
 page_size.workspace = true
 num-traits.workspace = true
 tempfile = { workspace = true, optional = true }
@@ -68,6 +69,7 @@ reqwest.workspace = true
 eyre.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils", "mdbx"] }
@@ -86,20 +88,42 @@ reth-trie = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-network-peers.workspace = true
 
-alloy-genesis.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }
 assert_matches.workspace = true
 rand.workspace = true
 paste.workspace = true
 tempfile.workspace = true
 
 [features]
+fuzz = [
+    "reth-era-downloader/fuzz",
+    "reth-era-utils/fuzz",
+    "reth-exex/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-trie/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-etl/fuzz",
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-db/fuzz",
+    "reth-downloaders/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-libmdbx/fuzz",
+    "reth-static-file/fuzz",
+    "reth-prune/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
+]
 test-utils = [
+    "reth-concurrency/async",
     "reth-network-p2p/test-utils",
     "reth-db/test-utils",
     "reth-provider/test-utils",

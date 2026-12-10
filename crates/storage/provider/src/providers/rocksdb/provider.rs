@@ -7,9 +7,10 @@ use alloy_primitives::{
 };
 use itertools::Itertools;
 use metrics::Label;
-use parking_lot::Mutex;
-use rayon::prelude::*;
 use reth_chain_state::ExecutedBlock;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::Mutex, rayon::prelude::*};
 use reth_db_api::{
     database_metrics::DatabaseMetrics,
     models::{
@@ -19,7 +20,9 @@ use reth_db_api::{
     table::{Compress, Decode, Decompress, Encode, Table},
     tables, BlockNumberList, DatabaseError,
 };
-use reth_primitives_traits::{BlockBody as _, FastInstant as Instant};
+use reth_primitives_traits::BlockBody as _;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
 use reth_prune_types::PruneMode;
 use reth_storage_errors::{
     db::{DatabaseErrorInfo, DatabaseWriteError, DatabaseWriteOperation, LogLevel},
@@ -2230,6 +2233,12 @@ impl<'a> RocksDBBatch<'a> {
         address: Address,
         keep_to: BlockNumber,
     ) -> ProviderResult<()> {
+        if self.unwind_last_history_shard::<tables::AccountsHistory>(
+            |highest| ShardedKey::new(address, highest),
+            keep_to,
+        )? {
+            return Ok(());
+        }
         let shards = self.provider.account_history_shards(address)?;
         if shards.is_empty() {
             return Ok(());
@@ -2670,18 +2679,19 @@ impl<'a> RocksDBBatch<'a> {
 
     /// Unwinds storage history to keep only blocks `<= keep_to`.
     ///
-    /// Handles multi-shard scenarios by:
-    /// 1. Loading all shards for the `(address, storage_key)` pair
-    /// 2. Finding the boundary shard containing `keep_to`
-    /// 3. Deleting all shards after the boundary
-    /// 4. Truncating the boundary shard to keep only indices `<= keep_to`
-    /// 5. Ensuring the last shard is keyed with `u64::MAX`
+    /// Shards are handled as in [`Self::unwind_account_history_to`].
     pub fn unwind_storage_history_to(
         &mut self,
         address: Address,
         storage_key: B256,
         keep_to: BlockNumber,
     ) -> ProviderResult<()> {
+        if self.unwind_last_history_shard::<tables::StoragesHistory>(
+            |highest| StorageShardedKey::new(address, storage_key, highest),
+            keep_to,
+        )? {
+            return Ok(());
+        }
         let shards = self.provider.storage_history_shards(address, storage_key)?;
         if shards.is_empty() {
             return Ok(());
@@ -2773,6 +2783,54 @@ impl<'a> RocksDBBatch<'a> {
             self.delete::<tables::StoragesHistory>(key)?;
         }
         Ok(())
+    }
+
+    /// Trims the last shard if it is the only shard holding blocks above `keep_to`.
+    ///
+    /// Seeks to the first shard that can hold a block above `keep_to`, which is the shard the full
+    /// scan picks as its boundary. This is not always the last shard: a crash between two
+    /// auto-commits can leave a newly split shard next to the last shard it was split from.
+    ///
+    /// Returns `false` without writing if the full scan is needed.
+    fn unwind_last_history_shard<T: Table<Value = BlockNumberList>>(
+        &mut self,
+        shard_key: impl Fn(BlockNumber) -> T::Key,
+        keep_to: BlockNumber,
+    ) -> ProviderResult<bool> {
+        let cf = self.provider.get_cf_handle::<T>()?;
+        let last_bytes = shard_key(u64::MAX).encode();
+        let boundary = self
+            .provider
+            .0
+            .iterator_cf_inclusive_range(
+                cf,
+                shard_key(keep_to.saturating_add(1)).encode().as_ref(),
+                last_bytes.as_ref(),
+            )
+            .next()
+            .transpose()
+            .map_err(|e| {
+                ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                    message: e.to_string().into(),
+                    code: -1,
+                }))
+            })?;
+        let Some((key, value)) = boundary else { return Ok(false) };
+        if *key != *last_bytes.as_ref() {
+            return Ok(false);
+        }
+
+        let shard = BlockNumberList::decompress(&value)
+            .map_err(|_| ProviderError::Database(DatabaseError::Decode))?;
+        if shard.min().is_none_or(|first| first > keep_to) {
+            return Ok(false);
+        }
+        if shard.max().is_some_and(|last| last > keep_to) {
+            let kept =
+                BlockNumberList::new_pre_sorted(shard.iter().take_while(|&block| block <= keep_to));
+            self.put::<T>(shard_key(u64::MAX), &kept)?;
+        }
+        Ok(true)
     }
 }
 
@@ -3463,7 +3521,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_with_real_table() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -3700,7 +3758,7 @@ mod tests {
         assert_eq!(last, Some((20, b"value_20".to_vec())));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_owned_history_snapshot_outlives_provider() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3727,7 +3785,7 @@ mod tests {
         drop(provider);
 
         // Move the owner with populated iterator caches, then seek both forwards and backwards.
-        std::thread::spawn(move || {
+        reth_concurrency::sync::thread::spawn(move || {
             let snapshot = owned.as_snapshot();
             for (block, expected) in [
                 (400, HistoryInfo::InPlainState),
@@ -3748,7 +3806,7 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_history_snapshot_cached_and_private_iterators_keep_same_view() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3783,7 +3841,7 @@ mod tests {
         // Force another thread to use private iterators after the database has changed.
         let _accounts = snapshot.accounts_history_iter.lock();
         let _storages = snapshot.storages_history_iter.lock();
-        std::thread::scope(|scope| {
+        reth_concurrency::sync::thread::scope(|scope| {
             scope.spawn(|| check(snapshot, HistoryInfo::InChangeset(200))).join().unwrap();
         });
     }
@@ -3792,7 +3850,7 @@ mod tests {
     ///
     /// State queries reject this before the `RocksDB` lookup, so this verifies the low-level
     /// behavior directly.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_pruned_before_first_entry() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3814,7 +3872,7 @@ mod tests {
     }
 
     /// Verifies that a read-only (secondary) provider can catch up with primary writes.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_read_only_and_catch_up() {
         let temp_dir = TempDir::new().unwrap();
         let address = Address::repeat_byte(0x42);
@@ -3864,7 +3922,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InChangeset(500));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_ignores_blocks_above_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3888,7 +3946,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_mixed_shard_respects_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3908,7 +3966,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_only_stale_entries_use_fallback() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5179,5 +5237,95 @@ mod tests {
             vec![(100, vec![100]), (200, vec![150, 200]), (u64::MAX, vec![250, 300])]
         );
         assert_eq!(storage_shard_layout(&provider, addr, slot2), vec![(u64::MAX, vec![40])]);
+    }
+
+    /// An unwind that keeps blocks in the last shard reads no other shard. The earlier shard here
+    /// is not a valid block list, so reading it fails.
+    #[test]
+    fn test_unwind_reads_only_last_history_shard() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::ZERO;
+        let slot = B256::ZERO;
+        let last = BlockNumberList::new_pre_sorted([50, 70]);
+
+        let mut batch = provider.batch();
+        batch.inner.put_cf(
+            provider.get_cf_handle::<tables::AccountsHistory>().unwrap(),
+            ShardedKey::new(address, 30).encode(),
+            [0xff],
+        );
+        batch.inner.put_cf(
+            provider.get_cf_handle::<tables::StoragesHistory>().unwrap(),
+            StorageShardedKey::new(address, slot, 30).encode(),
+            [0xff],
+        );
+        batch.put::<tables::AccountsHistory>(ShardedKey::last(address), &last).unwrap();
+        batch
+            .put::<tables::StoragesHistory>(StorageShardedKey::last(address, slot), &last)
+            .unwrap();
+        batch.commit().unwrap();
+        assert!(matches!(
+            provider.account_history_shards(address),
+            Err(ProviderError::Database(DatabaseError::Decode))
+        ));
+
+        let mut batch = provider.batch();
+        batch.unwind_account_history_to(address, 50).unwrap();
+        batch.unwind_storage_history_to(address, slot, 50).unwrap();
+        batch.commit().unwrap();
+
+        let trimmed = Some(BlockNumberList::new_pre_sorted([50]));
+        assert_eq!(
+            provider.get::<tables::AccountsHistory>(ShardedKey::last(address)).unwrap(),
+            trimmed
+        );
+        assert_eq!(
+            provider
+                .get::<tables::StoragesHistory>(StorageShardedKey::last(address, slot))
+                .unwrap(),
+            trimmed
+        );
+
+        // Nothing above block 50 is left, so unwinding again writes nothing.
+        let mut batch = provider.batch();
+        batch.unwind_account_history_to(address, 50).unwrap();
+        batch.unwind_storage_history_to(address, slot, 50).unwrap();
+        assert!(batch.is_empty());
+    }
+
+    /// A crash between two auto-commits of the history index stages can persist a newly split
+    /// shard while the last shard still holds the list it was split from. Unwinding to the stage
+    /// checkpoint must remove the split shard.
+    #[test]
+    fn test_unwind_history_removes_shard_split_before_crash() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::ZERO;
+        let slot = B256::ZERO;
+
+        // At checkpoint 30 the last shard held [10, 20, 30]. The stage merged block 40 into it
+        // and split off a shard under key 40, then crashed before rewriting the last shard.
+        let mut batch = provider.batch();
+        for (highest, blocks) in [(40, vec![10, 20, 30, 40]), (u64::MAX, vec![10, 20, 30])] {
+            let list = BlockNumberList::new_pre_sorted(blocks);
+            batch.put::<tables::AccountsHistory>(ShardedKey::new(address, highest), &list).unwrap();
+            batch
+                .put::<tables::StoragesHistory>(
+                    StorageShardedKey::new(address, slot, highest),
+                    &list,
+                )
+                .unwrap();
+        }
+        batch.commit().unwrap();
+
+        let mut batch = provider.batch();
+        batch.unwind_account_history_to(address, 30).unwrap();
+        batch.unwind_storage_history_to(address, slot, 30).unwrap();
+        batch.commit().unwrap();
+
+        let expected = vec![(u64::MAX, vec![10, 20, 30])];
+        assert_eq!(account_shard_layout(&provider, address), expected);
+        assert_eq!(storage_shard_layout(&provider, address, slot), expected);
     }
 }

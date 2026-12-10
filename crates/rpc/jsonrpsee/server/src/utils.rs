@@ -42,11 +42,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::{middleware::Notification, BoxError, JsonRawValue};
 use jsonrpsee_types::TwoPointZero;
 use pin_project::pin_project;
+use reth_concurrency::_async::time::Sleep;
 use serde::{Deserialize, Deserializer};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Notify,
-    time::Sleep,
 };
 
 /// Largest data frame [`PermitBody`] yields.
@@ -54,6 +54,10 @@ const BODY_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Default for how long a connection may take to send its first request.
 pub(crate) const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for reading a request body after its head has arrived, matching the
+/// compressed-body read timeout.
+pub(crate) const DEFAULT_REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an accept loop pauses after `accept` fails for a reason that outlasts the attempt.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
@@ -98,7 +102,9 @@ pub(crate) async fn no_request_within(
     timeout: Option<Duration>,
 ) -> BoxError {
     if let Some(timeout) = timeout &&
-        tokio::time::timeout(timeout, request_received.notified()).await.is_err()
+        reth_concurrency::_async::time::timeout(timeout, request_received.notified())
+            .await
+            .is_err()
     {
         return io::Error::new(io::ErrorKind::TimedOut, "no request received in time").into();
     }
@@ -141,7 +147,7 @@ where
 
     tokio::pin!(stopped, conn);
 
-    tokio::select! {
+    reth_concurrency::_async::select! {
         // Return if the connection was completed.
         res = &mut conn => res,
         // If the server is stopped, we should gracefully shutdown
@@ -197,7 +203,9 @@ where
         return Some(stopped);
     }
 
-    match future::select(pin!(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped).await {
+    match future::select(pin!(reth_concurrency::_async::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped)
+        .await
+    {
         future::Either::Left((_, stopped)) => Some(stopped),
         future::Either::Right(_) => None,
     }
@@ -343,14 +351,15 @@ fn poll_write_timeout(
         return poll;
     }
 
-    let stalled = stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+    let stalled =
+        stalled.get_or_insert_with(|| Box::pin(reth_concurrency::_async::time::sleep(timeout)));
     match stalled.as_mut().poll(cx) {
         Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
         Poll::Pending => Poll::Pending,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use tokio::time::Instant;

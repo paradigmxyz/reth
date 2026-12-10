@@ -28,15 +28,17 @@ pub trait SnapStorageStore {
         origin: B256,
     ) -> Result<StorageProgress, SnapSyncError>;
 
-    /// Persists `chunk` for the range requested from `origin`, where the coverage must continue.
+    /// Persists the ordered chunks of one nonempty verified response at the current range
+    /// origin and records their final progress once.
     ///
     /// A contract starts at the zero slot, dropping whatever an earlier attempt left for it, and
-    /// otherwise continues only where its last chunk ended.
-    fn commit_storage_chunk(
+    /// otherwise continues only where its last chunk ended. Validation errors leave the transaction
+    /// unchanged. Discard the transaction if the write phase fails.
+    fn commit_storage_chunks(
         &self,
         write: SnapWrite,
         origin: B256,
-        chunk: StorageChunk,
+        chunks: Vec<StorageChunk>,
     ) -> Result<StorageProgress, SnapSyncError>
     where
         Self: MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>;
@@ -101,14 +103,19 @@ impl StorageProgress {
         self.partial.iter().find(|partial| partial.account == account)
     }
 
-    // End of a request for at most `max` of `contracts` from `first`. Contracts after the first
-    // are requested whole, so one resuming part way must lead its own request.
+    // End of a request for at most `max` of `contracts` from `first`, starting at slot `from`.
+    // Snap defines a starting slot only for a single-account request, so a contract resuming part
+    // way is requested alone, and one later in the batch ends the request before it.
     pub(crate) fn request_end<T>(
         &self,
         contracts: &[(B256, T)],
         first: usize,
+        from: B256,
         max: usize,
     ) -> usize {
+        if !from.is_zero() {
+            return first + 1
+        }
         let end = contracts.len().min(first.saturating_add(max));
         contracts[first + 1..end]
             .iter()
@@ -258,12 +265,11 @@ impl<T: MetadataProvider> SnapStorageStore for T {
         Ok(stored.into_progress(write, origin).unwrap_or(StorageProgress::START))
     }
 
-    // Every check runs before the first write, so a refused chunk changes nothing.
-    fn commit_storage_chunk(
+    fn commit_storage_chunks(
         &self,
         write: SnapWrite,
         origin: B256,
-        chunk: StorageChunk,
+        chunks: Vec<StorageChunk>,
     ) -> Result<StorageProgress, SnapSyncError>
     where
         Self: MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>,
@@ -272,30 +278,39 @@ impl<T: MetadataProvider> SnapStorageStore for T {
         if coverage.next() != Some(origin) {
             return Err(SnapSyncError::OutOfOrderRange { expected: coverage.next(), got: origin })
         }
-        if chunk.account < origin || chunk.storage_root == EMPTY_ROOT_HASH {
+        if let Some(chunk) = chunks
+            .iter()
+            .find(|chunk| chunk.account < origin || chunk.storage_root == EMPTY_ROOT_HASH)
+        {
             return Err(SnapSyncError::UnexpectedStorage { account: chunk.account })
         }
-        let progress = self.storage_progress(write, origin)?;
-        let complete = progress.complete;
-        let progress = progress.advance(&chunk)?;
 
-        if chunk.next.is_none() {
-            // Skipped accounts have empty storage at this pivot. Clear earlier attempts' slots
-            // before the completion watermark makes them eligible for reuse and BAL updates.
-            let start = complete.map_or(Some(origin), |account| {
-                U256::from_be_bytes(account.0).checked_add(U256::ONE).map(B256::from)
-            });
-            if let Some(start) = start {
-                self.remove::<tables::HashedStorages>(start..chunk.account)?;
+        let mut progress = self.storage_progress(write, origin)?;
+        let mut complete = progress.complete;
+        for chunk in &chunks {
+            progress = progress.advance(chunk)?;
+        }
+
+        for chunk in chunks {
+            if chunk.next.is_none() {
+                // Skipped accounts have empty storage at this pivot. Clear earlier attempts' slots
+                // before the completion watermark makes them eligible for reuse and BAL updates.
+                let start = complete.map_or(Some(origin), |account| {
+                    U256::from_be_bytes(account.0).checked_add(U256::ONE).map(B256::from)
+                });
+                if let Some(start) = start {
+                    self.remove::<tables::HashedStorages>(start..chunk.account)?;
+                }
+                complete = Some(chunk.account);
             }
+            if chunk.from.is_zero() {
+                self.remove::<tables::HashedStorages>(chunk.account..=chunk.account)?;
+            }
+            let state = HashedPostState::default()
+                .with_storages([(chunk.account, HashedStorage::from_iter(chunk.slots))])
+                .into_sorted();
+            self.write_hashed_state(&state)?;
         }
-        if chunk.from.is_zero() {
-            self.remove::<tables::HashedStorages>(chunk.account..=chunk.account)?;
-        }
-        let state = HashedPostState::default()
-            .with_storages([(chunk.account, HashedStorage::from_iter(chunk.slots))])
-            .into_sorted();
-        self.write_hashed_state(&state)?;
         let stored = StoredProgress::new(write, origin, progress);
         stored.write(self)?;
         Ok(stored.progress)
@@ -358,19 +373,19 @@ mod tests {
         (factory, write)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_interrupted_chunk_commit_keeps_the_last_committed_progress() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
         let first = chunk(0..1, B256::ZERO, Some(slot(2)));
-        let progress = provider.commit_storage_chunk(write, B256::ZERO, first).unwrap();
+        let progress = provider.commit_storage_chunks(write, B256::ZERO, vec![first]).unwrap();
         provider.commit().unwrap();
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
 
         let provider = factory.database_provider_rw().unwrap();
         let rest = chunk(1..3, slot(2), None);
         assert!(provider
-            .commit_storage_chunk(write, B256::ZERO, rest)
+            .commit_storage_chunks(write, B256::ZERO, vec![rest])
             .unwrap()
             .is_complete(CONTRACT));
         drop(provider);
@@ -380,12 +395,12 @@ mod tests {
         assert_eq!(stored_slots(&provider, CONTRACT), slots()[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_chunk_must_continue_its_contract_before_another_starts() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
         let first = chunk(0..1, B256::ZERO, Some(slot(2)));
-        let progress = provider.commit_storage_chunk(write, B256::ZERO, first).unwrap();
+        let progress = provider.commit_storage_chunks(write, B256::ZERO, vec![first]).unwrap();
 
         let refused = [
             // Restarted, skipping ahead, or another contract while this one is part way through.
@@ -395,13 +410,13 @@ mod tests {
         ];
         for chunk in refused {
             assert!(matches!(
-                provider.commit_storage_chunk(write, B256::ZERO, chunk),
+                provider.commit_storage_chunks(write, B256::ZERO, vec![chunk]),
                 Err(SnapSyncError::OutOfOrderStorage { .. })
             ));
         }
         let stalled = chunk(1..1, slot(2), Some(slot(2)));
         assert!(matches!(
-            provider.commit_storage_chunk(write, B256::ZERO, stalled),
+            provider.commit_storage_chunks(write, B256::ZERO, vec![stalled]),
             Err(SnapSyncError::NoProgress { .. })
         ));
         let other_root = StorageChunk::new(
@@ -412,7 +427,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            provider.commit_storage_chunk(write, B256::ZERO, other_root),
+            provider.commit_storage_chunks(write, B256::ZERO, vec![other_root]),
             Err(SnapSyncError::StorageRootMismatch { .. })
         ));
 
@@ -420,7 +435,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, CONTRACT), slots()[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn starting_a_contract_replaces_what_an_earlier_attempt_left() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
@@ -428,7 +443,9 @@ mod tests {
         let leftover = HashedPostState::default().with_storages([(CONTRACT, leftover)]);
         provider.write_hashed_state(&leftover.into_sorted()).unwrap();
 
-        provider.commit_storage_chunk(write, B256::ZERO, chunk(0..3, B256::ZERO, None)).unwrap();
+        provider
+            .commit_storage_chunks(write, B256::ZERO, vec![chunk(0..3, B256::ZERO, None)])
+            .unwrap();
 
         assert_eq!(stored_slots(&provider, CONTRACT), slots());
         assert_eq!(persisted_storage_root(provider.tx_ref(), CONTRACT).unwrap(), root());
@@ -439,7 +456,7 @@ mod tests {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
         let first = chunk(0..1, B256::ZERO, Some(slot(2)));
-        provider.commit_storage_chunk(write, B256::ZERO, first).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![first]).unwrap();
         let advanced =
             provider.advance_snap_pivot(write, generation(2, B256::repeat_byte(2))).unwrap();
         provider.commit().unwrap();
@@ -451,7 +468,7 @@ mod tests {
         StorageChunk::new(account, root(), B256::ZERO, slots(), None)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn progress_survives_the_pivot_moving_with_its_root_unproved() {
         let (factory, write, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
@@ -460,7 +477,7 @@ mod tests {
         let progress = provider.storage_progress(advanced, B256::ZERO).unwrap();
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
         assert!(matches!(
-            provider.commit_storage_chunk(write, B256::ZERO, chunk(1..3, slot(2), None)),
+            provider.commit_storage_chunks(write, B256::ZERO, vec![chunk(1..3, slot(2), None)]),
             Err(SnapSyncError::StaleWrite { .. })
         ));
 
@@ -472,37 +489,39 @@ mod tests {
             slots()[1..].to_vec(),
             None,
         );
-        let progress = provider.commit_storage_chunk(advanced, B256::ZERO, rest).unwrap();
+        let progress = provider.commit_storage_chunks(advanced, B256::ZERO, vec![rest]).unwrap();
         assert!(progress.is_complete(CONTRACT));
         assert_eq!(stored_slots(&provider, CONTRACT), slots());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_carried_contract_does_not_block_the_contracts_the_new_root_holds() {
         let (factory, _, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
 
         // A contract created before it since the pivot moved finishes first, keeping it resumable.
         let before = B256::repeat_byte(0x11);
-        let progress = provider.commit_storage_chunk(advanced, B256::ZERO, whole(before)).unwrap();
+        let progress =
+            provider.commit_storage_chunks(advanced, B256::ZERO, vec![whole(before)]).unwrap();
         assert!(progress.is_complete(before));
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
 
         // One after it means the new root no longer holds it as a contract.
         let after = B256::repeat_byte(0x44);
-        let progress = provider.commit_storage_chunk(advanced, B256::ZERO, whole(after)).unwrap();
+        let progress =
+            provider.commit_storage_chunks(advanced, B256::ZERO, vec![whole(after)]).unwrap();
         assert!(progress.is_complete(after));
         assert!(progress.partial.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_contract_part_way_keeps_the_carried_one_resumable() {
         let (factory, _, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
         let before = B256::repeat_byte(0x11);
         let first =
             StorageChunk::new(before, root(), B256::ZERO, slots()[..1].to_vec(), Some(slot(2)));
-        provider.commit_storage_chunk(advanced, B256::ZERO, first).unwrap();
+        provider.commit_storage_chunks(advanced, B256::ZERO, vec![first]).unwrap();
 
         // Both stay resumable, even across another pivot move.
         let advanced =
@@ -512,12 +531,12 @@ mod tests {
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
 
         let rest = StorageChunk::new(before, root(), slot(2), slots()[1..].to_vec(), None);
-        let progress = provider.commit_storage_chunk(advanced, B256::ZERO, rest).unwrap();
+        let progress = provider.commit_storage_chunks(advanced, B256::ZERO, vec![rest]).unwrap();
         assert!(progress.is_complete(before));
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_contract_resuming_part_way_leads_its_request() {
         let progress = StorageProgress {
             complete: None,
@@ -525,27 +544,29 @@ mod tests {
         };
         let contracts = [(slot(1), ()), (CONTRACT, ()), (B256::repeat_byte(0x33), ())];
 
-        assert_eq!(progress.request_end(&contracts, 0, 10), 1);
-        assert_eq!(progress.request_end(&contracts, 1, 10), 3);
-        assert_eq!(progress.request_end(&contracts, 1, 1), 2);
-        assert_eq!(StorageProgress::START.request_end(&contracts, 0, 10), 3);
+        assert_eq!(progress.request_end(&contracts, 0, B256::ZERO, 10), 1);
+        assert_eq!(progress.request_end(&contracts, 1, slot(2), 10), 2);
+        assert_eq!(progress.request_end(&contracts, 1, slot(2), 1), 2);
+        assert_eq!(progress.request_end(&contracts, 2, B256::ZERO, 10), 3);
+        assert_eq!(StorageProgress::START.request_end(&contracts, 0, B256::ZERO, 10), 3);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn storage_outside_the_range_being_downloaded_is_refused() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
 
-        let ahead = provider.commit_storage_chunk(write, slot(9), chunk(0..3, B256::ZERO, None));
+        let ahead =
+            provider.commit_storage_chunks(write, slot(9), vec![chunk(0..3, B256::ZERO, None)]);
         let empty = StorageChunk::new(CONTRACT, EMPTY_ROOT_HASH, B256::ZERO, Vec::new(), None);
-        let empty = provider.commit_storage_chunk(write, B256::ZERO, empty);
+        let empty = provider.commit_storage_chunks(write, B256::ZERO, vec![empty]);
 
         assert!(matches!(ahead, Err(SnapSyncError::OutOfOrderRange { .. })));
         assert!(matches!(empty, Err(SnapSyncError::UnexpectedStorage { .. })));
         assert!(stored_slots(&provider, CONTRACT).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_record_this_build_cannot_read_is_reported() {
         let (factory, write) = started();
 
@@ -568,5 +589,28 @@ mod tests {
                 Err(SnapSyncError::UnreadableRecord { .. })
             ));
         }
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn rejected_response_does_not_write_its_first_chunk() {
+        let (factory, write) = started();
+        let provider = factory.database_provider_rw().unwrap();
+        let result = provider.commit_storage_chunks(
+            write,
+            B256::ZERO,
+            vec![whole(CONTRACT), whole(CONTRACT)],
+        );
+        assert!(matches!(
+            result,
+            Err(SnapSyncError::OutOfOrderStorage { account: CONTRACT, from: B256::ZERO })
+        ));
+        assert!(stored_slots(&provider, CONTRACT).is_empty());
+        assert_eq!(provider.storage_progress(write, B256::ZERO).unwrap(), StorageProgress::START);
+        drop(provider);
+
+        let provider = factory.database_provider_ro().unwrap();
+        assert!(stored_slots(&provider, CONTRACT).is_empty());
+        assert_eq!(provider.storage_progress(write, B256::ZERO).unwrap(), StorageProgress::START);
     }
 }

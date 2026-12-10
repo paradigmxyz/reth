@@ -1,5 +1,9 @@
 use alloy_primitives::{b256, bytes::BufMut, keccak256, Address, B256};
 use itertools::Itertools;
+use reth_concurrency::sync::{
+    channel::mpsc::{self, Receiver},
+    rayon,
+};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRW},
@@ -20,7 +24,6 @@ use reth_storage_errors::provider::ProviderResult;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
-    sync::mpsc::{self, Receiver},
 };
 use tracing::*;
 
@@ -296,7 +299,7 @@ mod tests {
     stage_test_suite_ext!(StorageHashingTestRunner, storage_hashing);
 
     /// Execute with low clean threshold so as to hash whole storage
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_clean_storage_hashing() {
         let (previous_stage, stage_progress) = (500, 100);
 

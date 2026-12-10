@@ -2,11 +2,14 @@
 
 use crate::{segments, segments::Segment, StaticFileProducerEvent};
 use alloy_primitives::BlockNumber;
-use parking_lot::Mutex;
-use rayon::prelude::*;
 use reth_codecs::Compact;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::Mutex, rayon::prelude::*};
 use reth_db_api::table::Value;
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     providers::StaticFileWriter, BlockReader, ChainStateBlockReader, DBProvider,
     DatabaseProviderFactory, StageCheckpointReader, StaticFileProviderFactory,
@@ -236,6 +239,7 @@ mod tests {
     };
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
+    use reth_concurrency::sync::{mpsc::channel, thread};
     use reth_provider::{
         providers::StaticFileWriter, test_utils::MockNodeTypesWithDB, ProviderError,
         ProviderFactory, StaticFileProviderFactory,
@@ -246,7 +250,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_receipt, BlockRangeParams,
     };
-    use std::{sync::mpsc::channel, time::Duration};
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn setup() -> (ProviderFactory<MockNodeTypesWithDB>, TempDir) {
@@ -286,7 +290,8 @@ mod tests {
         (provider_factory, db.temp_static_files_dir)
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn run() {
         let (provider_factory, _temp_static_files_dir) = setup();
 
@@ -328,7 +333,8 @@ mod tests {
     }
 
     /// Tests that a cloneable [`StaticFileProducer`] type is not susceptible to any race condition.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn only_one() {
         let (provider_factory, _temp_static_files_dir) = setup();
 
@@ -340,11 +346,11 @@ mod tests {
             let producer = static_file_producer.clone();
             let tx = tx.clone();
 
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let locked_producer = producer.lock();
                 if i == 0 {
                     // Let other threads spawn as well.
-                    std::thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(100));
                 }
                 let targets = locked_producer
                     .get_static_file_targets(HighestStaticFiles { receipts: Some(1) })

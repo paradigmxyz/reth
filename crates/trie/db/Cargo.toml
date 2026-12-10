@@ -30,6 +30,7 @@ tracing.workspace = true
 [dev-dependencies]
 # reth
 reth-chainspec.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-primitives-traits = { workspace = true, features = ["test-utils", "arbitrary"] }
 reth-db = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
@@ -51,6 +52,13 @@ serde_json.workspace = true
 similar-asserts.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-db/fuzz",
+    "reth-provider/fuzz",
+    "reth-trie/fuzz",
+    "reth-trie-common/fuzz",
+]
 metrics = ["reth-trie/metrics"]
 serde = [
     "similar-asserts/serde",

@@ -218,7 +218,7 @@
 //!         Default::default(),
 //!     );
 //!   let mut transactions = pool.pending_transactions_listener();
-//!   tokio::task::spawn( async move {
+//!   reth_concurrency::_async::task::spawn( async move {
 //!      while let Some(tx) = transactions.recv().await {
 //!          println!("New transaction: {:?}", tx);
 //!      }
@@ -258,7 +258,7 @@
 //!     );
 //!
 //!   // spawn a task that listens for new blocks and updates the pool's transactions, mined transactions etc..
-//!   tokio::task::spawn(maintain_transaction_pool_future(client, pool, stream, runtime.clone(), Default::default()));
+//!   reth_concurrency::_async::task::spawn(maintain_transaction_pool_future(client, pool, stream, runtime.clone(), Default::default()));
 //!
 //! # }
 //! ```
@@ -279,7 +279,7 @@
 pub use imbl::OrdMap;
 
 pub use crate::{
-    batcher::{BatchTxProcessor, BatchTxRequest},
+    batcher::{BatchTxLimits, BatchTxProcessor, BatchTxRequest, BatchTxSendError, BatchTxSender},
     blobstore::{BlobStore, BlobStoreError},
     config::{
         LocalTransactionConfig, PoolConfig, PriceBumpConfig, SubPoolLimit,
@@ -305,7 +305,7 @@ pub use crate::{
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
+    eip7594::{BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarVariant},
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use aquamarine as _;
@@ -574,7 +574,7 @@ where
         tx_hashes: Vec<TxHash>,
         limit: GetPooledTransactionLimit,
     ) -> Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled> {
-        self.pool.get_pooled_transaction_elements(tx_hashes, limit)
+        self.pool.get_pooled_transaction_elements(tx_hashes, limit, BlobSidecarEncoding::WithBlobs)
     }
 
     fn append_pooled_transaction_elements(
@@ -583,7 +583,24 @@ where
         limit: GetPooledTransactionLimit,
         out: &mut Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled>,
     ) {
-        self.pool.append_pooled_transaction_elements(tx_hashes, limit, out)
+        self.pool.append_pooled_transaction_elements(
+            tx_hashes,
+            limit,
+            BlobSidecarEncoding::WithBlobs,
+            out,
+        )
+    }
+
+    fn get_pooled_transaction_elements_without_blobs(
+        &self,
+        tx_hashes: Vec<TxHash>,
+        limit: GetPooledTransactionLimit,
+    ) -> Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled> {
+        self.pool.get_pooled_transaction_elements(
+            tx_hashes,
+            limit,
+            BlobSidecarEncoding::WithoutBlobs,
+        )
     }
 
     fn get_pooled_transaction_element(
@@ -838,6 +855,10 @@ where
 
     fn blob_store(&self) -> Box<dyn BlobStore> {
         Box::new(self.pool.blob_store().clone())
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.validator().max_tx_input_bytes()
     }
 }
 

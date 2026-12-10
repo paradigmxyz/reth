@@ -128,15 +128,19 @@ pub struct TxPool<T: TransactionOrdering> {
 impl<T: TransactionOrdering> TxPool<T> {
     /// Create a new graph pool instance.
     pub fn new(ordering: T, config: PoolConfig) -> Self {
+        let all_transactions = AllTransactions::new(&config);
         Self {
             pending_pool: PendingPool::with_buffer(
                 ordering,
                 config.max_new_pending_txs_notifications,
-            ),
+            )
+            .with_local_transactions_config(Arc::clone(
+                &all_transactions.local_transactions_config,
+            )),
             queued_pool: Default::default(),
             basefee_pool: Default::default(),
             blob_pool: Default::default(),
-            all_transactions: AllTransactions::new(&config),
+            all_transactions,
             config,
             metrics: Default::default(),
         }
@@ -718,6 +722,10 @@ impl<T: TransactionOrdering> TxPool<T> {
     ) -> OnNewCanonicalStateOutcome<T::Transaction> {
         // update block info
         let block_hash = block_info.last_seen_block_hash;
+
+        // This update changes many pending transactions and does not evict. Building the eviction
+        // order again at the next eviction is cheaper than keeping it up to date.
+        self.pending_pool.clear_highest_nonces_by_priority();
 
         // Remove all transaction that were included in the block
         let mut removed_txs_count = 0;
@@ -1479,7 +1487,7 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// Configured price bump settings for replacements
     price_bumps: PriceBumpConfig,
     /// How to handle [`TransactionOrigin::Local`](crate::TransactionOrigin) transactions.
-    local_transactions_config: LocalTransactionConfig,
+    local_transactions_config: Arc<LocalTransactionConfig>,
     /// All accounts with a pooled authorization
     auths: FxHashMap<SenderId, B256Set>,
     /// Number of transactions in the pool by transaction type, tracked incrementally so metrics
@@ -1498,7 +1506,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         Self {
             max_account_slots: config.max_account_slots,
             price_bumps: config.price_bumps,
-            local_transactions_config: config.local_transactions_config.clone(),
+            local_transactions_config: Arc::new(config.local_transactions_config.clone()),
             minimal_protocol_basefee: config.minimal_protocol_basefee,
             block_gas_limit: config.gas_limit,
             ..Default::default()
@@ -2521,7 +2529,7 @@ mod tests {
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_blob() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2542,7 +2550,7 @@ mod tests {
         assert_eq!(inserted.subpool, SubPool::Pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_head_replacement_overdraft() {
         let on_chain_nonce = 0;
         let mut f = MockTransactionFactory::default();
@@ -2584,7 +2592,7 @@ mod tests {
         assert!(pool.txs.get(&child_id).unwrap().state.contains(TxState::ENOUGH_BALANCE));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_blob_not_enough_blob_fee() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2604,7 +2612,7 @@ mod tests {
         let _ = pool.txs.get(&valid_tx.transaction_id).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_valid_tx_with_decreasing_blob_fee() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2632,7 +2640,7 @@ mod tests {
         assert!(state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_demote_valid_tx_with_increasing_blob_fee() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2672,7 +2680,7 @@ mod tests {
         assert!(pool.pending_pool.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_promote_valid_tx_with_decreasing_blob_fee() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2712,7 +2720,7 @@ mod tests {
         assert!(pool.blob_pool.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_queued_count_includes_blob_pool() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2822,7 +2830,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_promote_blob_tx_with_both_pending_fee_updates() {
         // this exhaustively tests all possible promotion scenarios for a single transaction moving
         // between the blob and pending pool
@@ -2942,7 +2950,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_pending() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -2962,7 +2970,7 @@ mod tests {
         assert_eq!(inserted.subpool, SubPool::Pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_simple_insert() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3007,7 +3015,7 @@ mod tests {
         assert!(inserted.state.intersects(expected_state));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     // Test that on_canonical_state_change doesn't double-process transactions
     // when both fee and account updates would affect the same transaction
     fn test_on_canonical_state_change_no_double_processing() {
@@ -3059,7 +3067,7 @@ mod tests {
         assert_eq!(outcome.promoted.len(), 1, "Should report exactly one promotion");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     // Regression test: ensure we don't double-count promotions when base fee
     // decreases and account is updated. This test would fail before the fix.
     fn test_canonical_state_change_with_basefee_update_regression() {
@@ -3151,7 +3159,7 @@ mod tests {
         assert!(promoted_prices.contains(&55));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_basefee_decrease_with_empty_senders() {
         // Test that fee promotions still occur when basefee decreases
         // even with no changed_senders
@@ -3188,7 +3196,7 @@ mod tests {
         assert_eq!(outcome.promoted.len(), 1, "Should report promotion from fee update");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_basefee_decrease_account_makes_unfundable() {
         // Test that when basefee decreases but account update makes tx unfundable,
         // we don't get transient promote-then-discard double counting
@@ -3240,7 +3248,7 @@ mod tests {
         assert_eq!(outcome.discarded.len(), 0, "Queued tx is not reported as discarded");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_already_imported() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3255,7 +3263,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_replace() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3277,7 +3285,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_replace_txpool() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3304,7 +3312,7 @@ mod tests {
         size.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_replace_underpriced() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3319,7 +3327,7 @@ mod tests {
         assert!(matches!(err, InsertErr::Underpriced { .. }));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_replace_underpriced_not_enough_bump() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3360,7 +3368,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_replace_underpriced_rounds_up_minimum_bump() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3389,7 +3397,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_conflicting_type_normal_to_blob() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -3404,7 +3412,7 @@ mod tests {
         assert!(matches!(err, InsertErr::TxTypeConflict { .. }), "{err:?}");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_conflicting_type_blob_to_normal() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -3420,7 +3428,7 @@ mod tests {
     }
 
     // insert nonce then nonce - 1
-    #[test]
+    #[reth_concurrency::test]
     fn insert_previous() {
         let on_chain_balance = U256::ZERO;
         let on_chain_nonce = 0;
@@ -3451,7 +3459,7 @@ mod tests {
     }
 
     // insert nonce then nonce - 1
-    #[test]
+    #[reth_concurrency::test]
     fn insert_with_updates() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -3482,7 +3490,7 @@ mod tests {
         assert_eq!(SubPool::Pending, first_in_pool.subpool);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_previous_blocking() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3516,7 +3524,7 @@ mod tests {
         assert!(first_in_pool.state.contains(TxState::NO_NONCE_GAPS));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rejects_spammer() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3544,7 +3552,7 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replace_at_sender_capacity() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3580,7 +3588,7 @@ mod tests {
         assert!(matches!(err, InsertErr::ExceededSenderTransactionsCapacity { .. }));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn allow_local_spamming() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3611,7 +3619,7 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reject_tx_over_gas_limit() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3626,7 +3634,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_tx_equal_gas_limit() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
@@ -3661,7 +3669,7 @@ mod tests {
         assert!(pool.should_update_all_senders(FULL_UPDATE_MIN_SENDERS + 1));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn changed_sender_update_matches_full_update() {
         let senders = [
             Address::with_last_byte(0x0a),
@@ -3735,7 +3743,7 @@ mod tests {
         assert_eq!(metadata(&changed_senders_only), metadata(&full_update));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn update_visits_every_sender_when_the_base_fee_moved() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -3781,7 +3789,7 @@ mod tests {
         assert_eq!(pool.last_full_update_fees, pool.pending_fees);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gap_fill_rechecks_descendant_fee_eligibility() {
         let mut f = MockTransactionFactory::default();
         let mut pool = AllTransactions::default();
@@ -3824,7 +3832,7 @@ mod tests {
         assert!(descendant.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn base_fee_update_unparks_all_descendants() {
         let mut f = MockTransactionFactory::default();
         let mut pool = AllTransactions::default();
@@ -3853,7 +3861,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn fee_update_keeps_descendants_of_underpriced_transaction_parked() {
         let mut f = MockTransactionFactory::default();
         let mut pool = AllTransactions::default();
@@ -3883,7 +3891,7 @@ mod tests {
         assert_eq!(pool.get(&ids[2]).unwrap().subpool, SubPool::Queued);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn blob_fee_update_unparks_all_descendants() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -3917,7 +3925,7 @@ mod tests {
         assert_eq!(nonces, vec![0, 1, 2]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn update_basefee_subpools() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -3937,7 +3945,7 @@ mod tests {
         assert_eq!(pool.all_transactions.txs.get(&id).unwrap().subpool, SubPool::BaseFee)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn update_basefee_subpools_setting_block_info() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -3960,7 +3968,7 @@ mod tests {
         assert_eq!(pool.all_transactions.txs.get(&id).unwrap().subpool, SubPool::BaseFee)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn basefee_decrease_promotes_affordable_and_keeps_unaffordable() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4051,7 +4059,7 @@ mod tests {
         assert!(best.iter().any(|tx| tx.id() == &id2));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn apply_fee_updates_records_promotions_after_basefee_drop() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4092,7 +4100,7 @@ mod tests {
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn update_blob_fee_demotes_and_promotes_when_base_fee_falls() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4135,7 +4143,7 @@ mod tests {
         assert_eq!(pool.all_transactions.txs.get(&promoted_id).unwrap().subpool, SubPool::Pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn apply_fee_updates_records_promotions_after_blob_fee_drop() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4177,7 +4185,7 @@ mod tests {
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn apply_fee_updates_promotes_blob_after_basefee_drop() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4222,7 +4230,7 @@ mod tests {
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn queued_transactions_include_blob_pool() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4250,7 +4258,7 @@ mod tests {
         assert_eq!(by_sender[0].id(), &id);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn apply_fee_updates_demotes_after_basefee_rise() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4286,7 +4294,7 @@ mod tests {
         assert!(!tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn get_highest_transaction_by_sender_and_nonce() {
         // Set up a mock transaction factory and a new transaction pool.
         let mut f = MockTransactionFactory::default();
@@ -4318,7 +4326,7 @@ mod tests {
         assert_eq!(highest_tx.as_ref().transaction, tx1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn get_highest_consecutive_transaction_by_sender() {
         // Set up a mock transaction factory and a new transaction pool.
         let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
@@ -4359,7 +4367,7 @@ mod tests {
         assert_eq!(next_tx.map(|tx| tx.nonce()), Some(9), "Expected nonce 9 for on-chain nonce 8");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn discard_nonce_too_low() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4393,7 +4401,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_validation_accepted_by_default() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4419,7 +4427,7 @@ mod tests {
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_validation_does_not_regress_sender_state() {
         let mut f = MockTransactionFactory::default();
         let mut pool = stale_validation_pool();
@@ -4455,7 +4463,7 @@ mod tests {
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_validation_resubmission_after_commit() {
         let mut f = MockTransactionFactory::default();
         let mut pool = stale_validation_pool();
@@ -4505,7 +4513,7 @@ mod tests {
         assert_eq!(next.map(|tx| tx.nonce()), Some(1));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_validation_uses_tracked_balance() {
         let mut f = MockTransactionFactory::default();
         let mut pool = stale_validation_pool();
@@ -4536,7 +4544,7 @@ mod tests {
         assert_eq!(pool.all_transactions.sender_info[&sender].balance, U256::from(1_000));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn discard_with_large_blob_txs() {
         // init tracing
         reth_tracing::init_test_tracing();
@@ -4578,7 +4586,7 @@ mod tests {
         assert_eq!(removed.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn discard_with_parked_large_txs() {
         // init tracing
         reth_tracing::init_test_tracing();
@@ -4616,7 +4624,7 @@ mod tests {
         assert_eq!(removed.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn discard_at_capacity() {
         let mut f = MockTransactionFactory::default();
         let queued_limit = SubPoolLimit::new(1000, usize::MAX);
@@ -4646,7 +4654,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn discard_blobs_at_capacity() {
         let mut f = MockTransactionFactory::default();
         let blob_limit = SubPoolLimit::new(1000, usize::MAX);
@@ -4676,7 +4684,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reuse_update_buffer_across_pool_operations() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(
@@ -4742,7 +4750,7 @@ mod tests {
         assert_eq!(pool.all_transactions.update_buffer.as_ptr(), buffer);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn account_updates_sender_balance() {
         let mut on_chain_balance = U256::from(100);
         let on_chain_nonce = 0;
@@ -4787,7 +4795,7 @@ mod tests {
         assert_eq!(3, pool.queued_transactions().len());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn account_updates_nonce_gap() {
         let on_chain_balance = U256::from(10_000);
         let mut on_chain_nonce = 0;
@@ -4834,7 +4842,7 @@ mod tests {
         assert!(pool.queued_transactions().is_empty());
         assert_eq!(2, pool.pending_transactions().len());
     }
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_removal() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -4863,7 +4871,7 @@ mod tests {
         let pool_txs = pool.best_transactions().map(|x| x.id().nonce).collect::<Vec<_>>();
         assert_eq!(vec![v1.nonce()], pool_txs);
     }
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transactions() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -4902,7 +4910,7 @@ mod tests {
         assert!(pool.contains(v3.hash()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transactions_middle_pending_hash() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -4944,7 +4952,7 @@ mod tests {
         assert_eq!(4, pool.pending_transactions().len());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transactions_and_descendants() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -4981,7 +4989,7 @@ mod tests {
         assert_eq!(0, pool.queued_transactions().len());
         assert_eq!(0, pool.pending_transactions().len());
     }
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_descendants() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -5017,7 +5025,7 @@ mod tests {
         assert_eq!(0, pool.pending_transactions().len());
         assert_eq!(3, removed.len());
     }
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transactions_by_sender() {
         let on_chain_balance = U256::from(10_000);
         let on_chain_nonce = 0;
@@ -5057,7 +5065,7 @@ mod tests {
         assert!(pool.contains(v0.hash()));
         assert!(pool.contains(v1.hash()));
     }
-    #[test]
+    #[reth_concurrency::test]
     fn wrong_best_order_of_transactions() {
         let on_chain_balance = U256::from(10_000);
         let mut on_chain_nonce = 0;
@@ -5120,7 +5128,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_attributes() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -5245,7 +5253,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pending_ordering() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5273,7 +5281,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/12286>
-    #[test]
+    #[reth_concurrency::test]
     fn one_sender_one_independent_transaction() {
         let mut on_chain_balance = U256::from(4_999); // only enough for 4 txs
         let mut on_chain_nonce = 40;
@@ -5317,7 +5325,7 @@ mod tests {
         assert_eq!(pool.pending_pool.independent().len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insertion_disorder() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5377,7 +5385,7 @@ mod tests {
         assert_eq!(t3.id(), tx3.id());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_non_4844_blob_fee_bit_invariant() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5394,7 +5402,7 @@ mod tests {
         assert_eq!(tx_meta.subpool, SubPool::Pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_fee_enforcement_only_applies_to_eip4844() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5434,7 +5442,7 @@ mod tests {
         assert_eq!(tx_non_4844_meta.subpool, SubPool::Pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_basefee_decrease_preserves_non_4844_blob_fee_bit() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5486,7 +5494,7 @@ mod tests {
     /// When a new transaction is added and its `updates` contain a same-sender transaction with
     /// a lower nonce, the lower-nonce tx must be added to the pending subpool *before* the
     /// higher-nonce tx. Otherwise, live `BestTransactions` iterators receive them out of order.
-    #[test]
+    #[reth_concurrency::test]
     fn best_transactions_nonce_order_on_balance_unlock() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5548,7 +5556,7 @@ mod tests {
     /// Gap-fill scenario: inserting a low-nonce transaction promotes a queued higher-nonce
     /// transaction. The new (lower-nonce) tx must appear before the promoted (higher-nonce)
     /// tx in the `BestTransactions` iterator.
-    #[test]
+    #[reth_concurrency::test]
     fn best_transactions_nonce_order_on_gap_fill() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -5584,7 +5592,7 @@ mod tests {
     /// Mixed scenario: inserting a mid-nonce transaction promotes both a lower-nonce tx
     /// (via balance update) and a higher-nonce tx (via gap fill). All three must appear
     /// in nonce order in `BestTransactions`.
-    #[test]
+    #[reth_concurrency::test]
     fn best_transactions_nonce_order_mixed_promotions() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());

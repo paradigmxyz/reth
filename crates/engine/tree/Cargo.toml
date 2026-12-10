@@ -20,7 +20,7 @@ reth-engine-primitives = { workspace = true, features = ["std"] }
 reth-execution-cache.workspace = true
 reth-errors.workspace = true
 reth-execution-types.workspace = true
-reth-evm = { workspace = true, features = ["metrics"] }
+reth-evm = { workspace = true, features = ["metrics", "witness"] }
 reth-network-p2p.workspace = true
 reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
@@ -30,6 +30,7 @@ reth-provider.workspace = true
 reth-prune.workspace = true
 reth-stages-api.workspace = true
 reth-storage-overlay = { workspace = true, features = ["rayon"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie-parallel.workspace = true
 reth-trie-sparse = { workspace = true, features = ["std", "metrics"] }
@@ -44,10 +45,10 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-rpc-types-engine.workspace = true
+alloy-rpc-types-debug.workspace = true
 
 # common
 futures.workspace = true
-parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros"] }
 
@@ -58,11 +59,9 @@ reth-metrics = { workspace = true, features = ["common"] }
 # misc
 dashmap.workspace = true
 indexmap.workspace = true
-rayon.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
 derive-where.workspace = true
-crossbeam-channel.workspace = true
 
 # optional deps for test-utils
 reth-prune-types = { workspace = true, optional = true }
@@ -90,7 +89,7 @@ reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-node-ethereum.workspace = true
 reth-e2e-test-utils.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 
 assert_matches.workspace = true
 eyre.workspace = true
@@ -99,6 +98,30 @@ rand.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [features]
+fuzz = [
+    "reth-payload-builder/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-execution-cache/fuzz",
+    "reth-trie/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-trie-parallel/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-trie-sparse/fuzz",
+    "reth-db/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-stages?/fuzz",
+    "reth-static-file?/fuzz",
+    "reth-prune/fuzz",
+    "reth-e2e-test-utils/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+]
 asm-keccak = [
     "reth-evm/asm-keccak",
     "alloy-primitives/asm-keccak",
@@ -113,7 +136,6 @@ portable = [
     "evm2/portable",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "reth-chain-state/test-utils",
     "reth-chainspec/test-utils",
     "reth-consensus/test-utils",
@@ -143,6 +165,16 @@ test-utils = [
 trie-debug = [
     "reth-trie-parallel/trie-debug",
     "reth-engine-primitives/trie-debug",
+]
+account-ext = [
+    "evm2/account-ext",
+    "reth-evm/account-ext",
+    "reth-execution-types/account-ext",
+    "reth-node-ethereum/account-ext",
+    "reth-primitives-traits/account-ext",
+    "reth-provider/account-ext",
+    "reth-trie/account-ext",
+    "reth-trie-common/account-ext",
 ]
 
 [[test]]
