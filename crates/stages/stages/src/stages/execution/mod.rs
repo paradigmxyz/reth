@@ -425,9 +425,10 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
                         DatabaseHashedCursorFactory::new(provider.tx_ref()),
                         &overlay.state,
                     ),
-                    destroyed.drain(..),
+                    destroyed.iter().copied(),
                     &mut changes,
                 )?;
+                destroyed.clear();
                 let changes = changes.into_sorted();
                 Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&changes);
                 // Reuse the previous block's trie nodes. Only paths touched by this block
