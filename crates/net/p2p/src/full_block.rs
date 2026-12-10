@@ -1295,15 +1295,16 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::{keccak256, map::B256Map, Bytes};
     use parking_lot::Mutex;
+    use reth_concurrency::_async::time::timeout;
     use std::{
         ops::Range,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
+        time::Duration,
     };
     use test_case::test_case;
-    use tokio::time::{timeout, Duration};
 
     const EMPTY_LIST_CODE: u8 = 0xc0;
 
@@ -1319,7 +1320,7 @@ mod tests {
         blocks.iter().map(|block| block.data().clone()).collect()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block() {
         let client = TestFullBlockClient::default();
         let header: SealedHeader = SealedHeader::default();
@@ -1331,7 +1332,7 @@ mod tests {
         assert_eq!(received, SealedBlock::from_sealed_parts(header, body));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_range() {
         let client = TestFullBlockClient::default();
         let header: SealedHeader = SealedHeader::default();
@@ -1344,7 +1345,7 @@ mod tests {
         assert_eq!(*received, SealedBlock::from_sealed_parts(header, body));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1363,7 +1364,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_uses_requested_requirement() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1387,7 +1388,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_waits_for_pending_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_list_pending_polls(1);
@@ -1411,7 +1412,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_rejects_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1433,7 +1434,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_treats_none_as_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1454,7 +1455,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_rejects_wrong_empty_list() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1476,7 +1477,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_returns_none_after_empty_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.empty_first_response.store(true, Ordering::SeqCst);
@@ -1501,7 +1502,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_returns_block_when_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_lists_unsupported(true);
@@ -1855,7 +1856,7 @@ mod tests {
         type Block = reth_ethereum_primitives::Block;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range() {
         let client = TestFullBlockClient::default();
         let (header, body) = insert_headers_into_client(&client, 0..50);
@@ -1873,7 +1874,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_over_soft_limit() {
         // default soft limit is 20, so we will request 50 blocks
         let client = TestFullBlockClient::default();
@@ -1892,7 +1893,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_retries_after_body_error() {
         let mut client = TestFullBlockClient::default();
         client.set_soft_limit(2);
@@ -1912,7 +1913,7 @@ mod tests {
         assert_eq!(body_requests.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_keeps_partial_headers() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..5);
@@ -1934,7 +1935,7 @@ mod tests {
         assert_eq!(header_requests.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -1969,7 +1970,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Optional));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_returns_none_for_empty_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.empty_first_response.store(true, Ordering::SeqCst);
@@ -1992,7 +1993,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_uses_requested_requirement() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2016,7 +2017,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_short_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_list_soft_limit(2);
@@ -2054,7 +2055,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_unavailable_entries() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2091,7 +2092,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_returns_none_when_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_lists_unsupported(true);
@@ -2113,7 +2114,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_ignores_long_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_extra_access_list_entries(1);
@@ -2137,7 +2138,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_rejects_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2159,7 +2160,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_valid_prefix_until_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2185,7 +2186,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_defers_consensus_validation() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..3);
@@ -2212,7 +2213,8 @@ mod tests {
     #[test_case(false, false; "unlinked headers")]
     #[test_case(true, false; "nonconsecutive numbers")]
     #[test_case(true, true; "nonconsecutive numbers across responses")]
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn download_full_block_range_rejects_invalid_ancestry(number_gap: bool, split: bool) {
         let parent = SealedHeader::seal_slow(Header { number: 1, ..Default::default() });
         let child = SealedHeader::seal_slow(Header {
@@ -2248,7 +2250,7 @@ mod tests {
         assert!(request.request.bodies.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_validates_partial_headers_boundary() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..3);
@@ -2275,7 +2277,8 @@ mod tests {
         assert_eq!(request.headers[1].hash(), header.parent_hash);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn download_full_block_range_rejects_wrong_start_number() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..5);

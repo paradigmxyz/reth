@@ -223,7 +223,7 @@ impl FindSubscriptionParams {
     fn visit_macro(&mut self, _mac: &syn::Macro) {}
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use syn::{parse_quote, Type};

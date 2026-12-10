@@ -95,7 +95,7 @@ impl Stream for InertConnection {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn built_in_snap_rejects_other_subprotocols() {
     reth_tracing::init_test_tracing();
 
@@ -130,7 +130,7 @@ async fn built_in_snap_rejects_other_subprotocols() {
     net.connect_peers().await;
     let fetch = net.peers()[0].network().fetch_client().await.unwrap();
 
-    let response = tokio::time::timeout(
+    let response = reth_concurrency::_async::time::timeout(
         Duration::from_secs(5),
         fetch.get_account_range(GetAccountRangeMessage {
             request_id: 51,

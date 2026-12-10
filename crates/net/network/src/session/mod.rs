@@ -23,6 +23,7 @@ use futures::{
     future::{self, Either},
     io, stream, FutureExt, StreamExt,
 };
+use reth_concurrency::_async::time;
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
     errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
@@ -263,7 +264,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     }
 
     /// Spawns the given future onto a new task that is tracked in the `spawned_tasks`
-    /// [`JoinSet`](tokio::task::JoinSet).
+    /// [`JoinSet`](reth_concurrency::_async::task::JoinSet).
     fn spawn<F>(&self, f: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -479,8 +480,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     /// Closes a completed handshake that will not become an active session.
     fn disconnect_pending_connection(&self, conn: EthRlpxConnection<N>, reason: DisconnectReason) {
         self.spawn(async move {
-            let _ =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.into_inner().disconnect(reason)).await;
+            let _ = time::timeout(HANDSHAKE_TIMEOUT, conn.into_inner().disconnect(reason)).await;
         });
     }
 
@@ -512,7 +512,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 target: "net::session",
                 "gracefully disconnecting incoming connection"
             );
-            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let _ = time::timeout(HANDSHAKE_TIMEOUT, async move {
                 if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await
                 {
                     let mut unauth = UnauthedP2PStream::new(stream);
@@ -690,8 +690,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 // BlockRangeUpdate immediately after connection (which can cause issues with
                 // peers that don't properly handle the message).
                 let range_update_interval = (conn.version() >= EthVersion::Eth69).then(|| {
-                    let start = tokio::time::Instant::now() + RANGE_UPDATE_INTERVAL;
-                    let mut interval = tokio::time::interval_at(start, RANGE_UPDATE_INTERVAL);
+                    let start = time::Instant::now() + RANGE_UPDATE_INTERVAL;
+                    let mut interval = time::interval_at(start, RANGE_UPDATE_INTERVAL);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval
                 });
@@ -1036,7 +1036,7 @@ pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
 ) where
     F: Future<Output = ()>,
 {
-    if tokio::time::timeout(timeout, f).await.is_err() {
+    if time::timeout(timeout, f).await.is_err() {
         trace!(target: "net::session", ?remote_addr, ?direction, "pending session timed out");
         let event = PendingSessionEvent::Disconnected {
             remote_addr,
@@ -1104,7 +1104,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
 ) {
-    let connection = tokio::select! {
+    let connection = reth_concurrency::_async::select! {
         _ = &mut disconnect_rx => {
             let _ = events.send(PendingSessionEvent::Disconnected {
                 remote_addr,

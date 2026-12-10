@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-node-api.workspace = true
 
@@ -34,3 +35,6 @@ serde_json.workspace = true
 tracing.workspace = true
 
 ringbuffer.workspace = true
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

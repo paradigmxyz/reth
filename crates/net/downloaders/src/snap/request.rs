@@ -203,5 +203,5 @@ struct VerificationTask<O> {
     // The responder to penalize if verification rejects its response.
     peer_id: PeerId,
     // Returns the verified output without blocking the async worker.
-    fut: tokio::task::JoinHandle<Result<O, RequestError>>,
+    fut: reth_concurrency::_async::task::JoinHandle<Result<O, RequestError>>,
 }

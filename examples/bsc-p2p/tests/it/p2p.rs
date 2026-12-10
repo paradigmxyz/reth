@@ -3,6 +3,7 @@ use example_bsc_p2p::{
     handshake::BscHandshake,
 };
 use reth_chainspec::NamedChain;
+use reth_concurrency::_async::time::timeout;
 use reth_discv4::Discv4ConfigBuilder;
 use reth_network::{
     EthNetworkPrimitives, NetworkConfig, NetworkEvent, NetworkEventListenerProvider, NetworkManager,
@@ -15,10 +16,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::timeout;
 use tokio_stream::StreamExt;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 #[ignore]
 async fn can_connect() {
     reth_tracing::init_test_tracing();
@@ -45,7 +45,7 @@ async fn can_connect() {
     let net_handle = net_manager.handle().clone();
     let mut events = net_handle.event_listener();
 
-    tokio::spawn(net_manager);
+    reth_concurrency::_async::spawn(net_manager);
 
     let result = timeout(Duration::from_secs(10), async {
         while let Some(evt) = events.next().await {

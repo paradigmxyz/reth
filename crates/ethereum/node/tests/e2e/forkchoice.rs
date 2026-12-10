@@ -16,7 +16,7 @@ use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use std::time::Duration;
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
@@ -71,7 +71,7 @@ async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -227,13 +227,13 @@ async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
 }
 
 /// Restoring a persisted head must update canonical state before disk reorg cleanup completes.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_restores_reorged_out_persisted_head() -> eyre::Result<()> {
     assert_fcu_restores_reorged_out_persisted_head(3).await
 }
 
 /// A stale persisted head above a shorter sibling branch must also become canonical again.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_restores_reorged_out_persisted_head_above_shorter_branch() -> eyre::Result<()> {
     assert_fcu_restores_reorged_out_persisted_head(1).await
 }
@@ -309,9 +309,10 @@ async fn assert_fcu_restores_reorged_out_persisted_head(sibling_len: u64) -> eyr
     // persistence task attempts to remove A, leaving the old headers visible on disk.
     let provider = node.inner.provider.clone();
     let disk_reorg_guard =
-        tokio::task::spawn_blocking(move || provider.database_provider_rw()).await??;
+        reth_concurrency::_async::task::spawn_blocking(move || provider.database_provider_rw())
+            .await??;
     for head in [*b.last().unwrap(), a[3]] {
-        let status = tokio::time::timeout(
+        let status = reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             node.engine.forkchoice_updated(ForkchoiceState {
                 head_block_hash: head,
@@ -349,7 +350,7 @@ async fn assert_fcu_restores_reorged_out_persisted_head(sibling_len: u64) -> eyr
 
 /// A forkchoice update to genesis must unwind the canonical chain when unwinding to a canonical
 /// ancestor is enabled. Genesis is always loaded from the database and has no parent state.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_unwinds_canonical_chain_to_genesis() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -421,7 +422,7 @@ async fn fcu_unwinds_canonical_chain_to_genesis() -> eyre::Result<()> {
 /// Payload jobs the harness did not start or did not resolve must not affect the next block it
 /// builds, e.g. a job started by a forkchoice update with payload attributes sent by the test, or
 /// by a cancelled `advance_block`.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -450,7 +451,7 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
 }
 
 /// Backfill stops at finalized block 127; live sync must connect buffered blocks 128 and 129.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn cold_sync_reaches_head_above_finalized() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

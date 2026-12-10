@@ -109,6 +109,7 @@ mod tests {
         FoldWhile::{Continue, Done},
         Itertools,
     };
+    use reth_concurrency::sync::thread::sleep;
     use reth_db_api::tables;
     use reth_exex_types::FinishedExExHeight;
     use reth_provider::{
@@ -122,7 +123,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_receipt, BlockRangeParams,
     };
-    use std::{ops::Sub, thread::sleep, time::Duration};
+    use std::{ops::Sub, time::Duration};
     use tokio::sync::watch;
 
     /// [`UserReceipts`] whose time limit expires right after the pruner's own limit check, so the
@@ -168,7 +169,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_legacy() {
         let mut db = TestStageDB::default();
         // Configure the factory to use database for receipts by enabling receipt pruning.

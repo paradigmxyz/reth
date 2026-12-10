@@ -461,9 +461,6 @@ impl DecodedMultiProofV2 {
     }
 
     /// Construct an account proof from the V2 multiproof.
-    ///
-    /// An extension on a requested path is followed by its child branch, if the multiproof holds
-    /// it, even when the path diverges within the extension key.
     pub fn account_proof(
         &self,
         address: Address,
@@ -667,12 +664,6 @@ fn encode_v2_proof_node(node: &ProofTrieNode) -> Option<Bytes> {
     (node.path.is_empty() || encoded.len() >= B256::len_bytes()).then(|| Bytes::from(encoded))
 }
 
-/// In depth-first post-order an extension immediately follows its child branch.
-fn is_extension_child(child: &ProofTrieNode, parent: &ProofTrieNode) -> bool {
-    let TrieNode::Extension(extension) = &parent.node else { return false };
-    child.path.starts_with(&parent.path) && child.path.slice(parent.path.len()..) == extension.key
-}
-
 /// Fills the encoded paths and returns their leaf values in input order for decoding.
 fn fill_proof_paths<'a, 'b>(
     nodes: &'a [ProofTrieNode],
@@ -686,12 +677,8 @@ fn fill_proof_paths<'a, 'b>(
         targets.push((path, proof, leaf));
     }
     targets.sort_unstable_by_key(|(path, _, _)| *path);
-    for (index, node) in nodes.iter().enumerate().rev() {
-        // An extension's child also proves absence for paths that diverge within its key.
-        let prefix = nodes
-            .get(index + 1)
-            .filter(|parent| is_extension_child(node, parent))
-            .map_or(&node.path, |parent| &parent.path);
+    for node in nodes.iter().rev() {
+        let prefix = &node.path;
         // A shared multiproof can contain whole subtries that none of these paths requested.
         if prefix.first().is_some_and(|nibble| !first_nibbles.is_bit_set(nibble)) {
             continue
@@ -704,12 +691,10 @@ fn fill_proof_paths<'a, 'b>(
             if let Some(bytes) = encoded.get_or_insert_with(|| encode_v2_proof_node(node)) {
                 proof.push(bytes.clone());
             }
-            if path.starts_with(&node.path) {
-                **leaf = match &node.node {
-                    TrieNode::Leaf(leaf) if path.ends_with(&leaf.key) => Some(&leaf.value[..]),
-                    _ => None,
-                };
-            }
+            **leaf = match &node.node {
+                TrieNode::Leaf(leaf) if path.ends_with(&leaf.key) => Some(&leaf.value[..]),
+                _ => None,
+            };
         }
     }
     leaves
@@ -1283,10 +1268,10 @@ mod tests {
     }
 
     #[test]
-    fn v2_proof_keeps_excluded_extension_branch() {
+    fn v2_proof_omits_excluded_extension_branch() {
         // Returns proof nodes for an extension whose key diverges from `path` at its second
-        // nibble, with the extension and child branch encodings.
-        fn diverging_extension(path: &Nibbles) -> (Vec<ProofTrieNode>, Bytes, Bytes) {
+        // nibble, with the extension encoding.
+        fn diverging_extension(path: &Nibbles) -> (Vec<ProofTrieNode>, Bytes) {
             let branch = BranchNode::new(
                 vec![RlpNode::word_rlp(&B256::repeat_byte(0x11))],
                 TrieMask::from(1),
@@ -1300,13 +1285,13 @@ mod tests {
                 ProofTrieNode { path: key, node: TrieNode::Branch(branch), masks: None },
                 ProofTrieNode { path: Nibbles::default(), node: extension, masks: None },
             ];
-            (nodes, Bytes::from(extension_rlp), Bytes::from(branch_rlp))
+            (nodes, Bytes::from(extension_rlp))
         }
 
         let hashed_address = keccak256(Address::ZERO);
-        let (account_proofs, account_extension, account_branch) =
+        let (account_proofs, account_extension) =
             diverging_extension(&Nibbles::unpack(hashed_address));
-        let (storage_nodes, storage_extension, storage_branch) =
+        let (storage_nodes, storage_extension) =
             diverging_extension(&Nibbles::unpack(keccak256(B256::ZERO)));
         let multiproof = DecodedMultiProofV2 {
             account_proofs,
@@ -1314,14 +1299,13 @@ mod tests {
         };
 
         let proof = multiproof.account_proof(Address::ZERO, &[B256::ZERO]).unwrap();
-        assert_eq!(proof.proof, vec![account_extension, account_branch]);
-        assert_eq!(proof.storage_proofs[0].proof, vec![storage_extension, storage_branch]);
+        assert_eq!(proof.proof, vec![account_extension]);
+        assert_eq!(proof.storage_proofs[0].proof, vec![storage_extension]);
         assert_eq!(
             multiproof.account_proof(Address::ZERO, &[B256::ZERO; 3]).unwrap().storage_proofs,
             vec![proof.storage_proofs[0].clone(); 3]
         );
 
-        // A slot outside the child's first nibble still needs the branch to prove absence.
         let other = multiproof.account_proof(Address::ZERO, &[B256::with_last_byte(1)]).unwrap();
         assert_eq!(other.storage_proofs[0].proof, proof.storage_proofs[0].proof);
 
