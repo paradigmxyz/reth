@@ -698,7 +698,7 @@ fn unexpected_whoareyou_is_ignored() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn timeout_fails_without_resending_and_disconnects() {
+fn timeout_fails_without_resending_and_keeps_session() {
     let mut net = Net::new(2);
     net.connect(0, 1);
     let b = net.nodes[1].id();
@@ -712,12 +712,49 @@ fn timeout_fails_without_resending_and_disconnects() {
     assert_eq!(net.log.len() - start, 1);
     assert!(!net.nodes[0].table_status(b).unwrap().is_connected());
     assert!(net.nodes[0].service.requests.is_empty());
-    // The session is dropped, the next request starts a handshake.
+    // The session stays, the next request uses it and the answer marks the node connected again.
+    assert!(net.nodes[0].service.sessions.peek(&session_key(&net, 1)).is_some());
     net.unreachable.clear();
     let start = net.log.len();
     let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
-    assert_eq!(net.log[start].description.label, "RANDOM");
+    assert_eq!(net.log[start].description.label, "PING");
     assert!(net.nodes[0].table_status(b).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn lost_request_does_not_fail_answered_sibling() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    let peer = net.nodes[1].id();
+    // The first request is lost on the way to node 1.
+    net.unreachable.insert(b);
+    let mut lost = net.ping(0, 1);
+    net.unreachable.clear();
+    net.advance(REQUEST_TIMEOUT - Duration::from_millis(100));
+    // The second reaches node 1, its PONG is held back until the first timed out.
+    net.unreachable.insert(a);
+    let start = net.log.len();
+    let mut sibling = net.ping(0, 1);
+    let mut pong = net.log[start..]
+        .iter()
+        .find(|sent| sent.description.label == "PONG")
+        .unwrap()
+        .bytes
+        .clone();
+    net.unreachable.clear();
+    net.advance(Duration::from_millis(100));
+    assert_eq!(lost.try_recv().unwrap(), Err(RequestError::Timeout));
+    assert!(!net.nodes[0].table_status(peer).unwrap().is_connected());
+
+    let start = net.log.len();
+    net.deliver(b, a, &mut pong);
+    net.run();
+    assert_eq!(sibling.try_recv().unwrap().unwrap().recipient, a);
+    // Node 0 decrypted the PONG and sent nothing back.
+    assert_eq!(net.log.len(), start + 1);
+    assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
