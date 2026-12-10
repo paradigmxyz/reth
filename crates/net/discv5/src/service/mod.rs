@@ -1064,9 +1064,8 @@ impl Service {
         let key = request.contact.key();
         trace!(target: "net::discv5", node_id = %key.0, src = %key.1, "request timed out");
         self.fail_request(now, id, RequestError::Timeout);
-        if self.sessions.remove(&key).is_some() {
-            self.update_active_sessions();
-        }
+        // The session stays: a lost packet does not mean the node lost the session, and if it
+        // did, it answers our next message with a WHOAREYOU.
         let result = self.shared.kbuckets.write().update_node_status(
             &kbucket_key(key.0),
             ConnectionState::Disconnected,
