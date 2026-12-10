@@ -759,6 +759,51 @@ fn lost_request_does_not_fail_answered_sibling() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn whoareyou_for_older_request_resends_handshake_starter() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    // Node 1 restarts with the same key and record: it lost the session.
+    let key = net.nodes[1].key;
+    let enr = net.nodes[1].enr();
+    net.nodes[1] = TestNode::with_enr(key, enr, b, false);
+    // The first request goes out on the old session, node 1's challenge for it is lost.
+    net.unreachable.insert(a);
+    let mut first = net.ping(0, 1);
+    net.unreachable.clear();
+    // Node 0 loses the session too, e.g. to eviction, so the second request starts a handshake.
+    let session = session_key(&net, 1);
+    net.nodes[0].service.sessions.remove(&session);
+    let start = net.log.len();
+    let mut second = net.ping(0, 1);
+    // Node 1 resends its pending challenge, which names the first request's packet. The
+    // handshake carries the first request, the second follows on the new session. Node 1 pings
+    // node 0 to check the incoming session.
+    let labels = net.log[start..]
+        .iter()
+        .map(|sent| (sent.from == a, sent.description.label))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        [
+            (true, "RANDOM"),
+            (false, "WHOAREYOU"),
+            (true, "HANDSHAKE"),
+            (true, "PING"),
+            (false, "PONG"),
+            (false, "PING"),
+            (false, "PONG"),
+            (true, "PONG"),
+        ]
+    );
+    assert_eq!(first.try_recv().unwrap().unwrap().recipient, a);
+    assert_eq!(second.try_recv().unwrap().unwrap().recipient, a);
+    assert!(net.nodes[0].service.requests.is_empty());
+    assert!(net.nodes[0].service.handshakes.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn requests_queued_behind_handshake_fail_with_it() {
     let mut net = Net::new(2);
     net.unreachable.insert(net.nodes[1].addr);

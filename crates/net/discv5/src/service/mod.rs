@@ -475,6 +475,11 @@ impl Service {
         let peer = Peer::new(session, mask, enr, ConnectionDirection::Outgoing, now);
         self.insert_session(key, peer);
         if let Some(handshake) = self.handshakes.remove(&key) {
+            // The challenge may name an older packet than the one that started the handshake,
+            // e.g. a resent pending challenge. That request is still waiting then.
+            if handshake.request != id {
+                self.send_request(now, handshake.request);
+            }
             for queued in handshake.queued {
                 self.send_request(now, queued);
             }
