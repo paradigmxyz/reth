@@ -14,6 +14,7 @@ use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrim
 use reth_network_api::{PeerRequest, PeerRequestSender};
 use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
 use tokio::sync::oneshot;
+use tracing::error;
 
 /// Fetches the `delta` columns of the pooled `samples` from the `providers` in turn, and adds them
 /// to the stored samples once they pass the check. Each provider comes with the samples to ask it
@@ -48,7 +49,11 @@ where
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
             let mut completed = false;
-            for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
+            let stored = stored.await.unwrap_or_else(|err| {
+                error!(target: "net::tx", %err, "checking delta columns failed");
+                Vec::new()
+            });
+            for SampleCells { hash, columns, added, pooled } in stored {
                 if added {
                     gained.insert(hash);
                 }
