@@ -3,7 +3,7 @@
 use alloy_rpc_types_mev::MevSendBundle;
 use reth_rpc_server_types::constants::{MAX_BUNDLE_BODY_SIZE, MAX_NESTED_BUNDLE_DEPTH};
 use serde::{
-    de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::value::RawValue;
@@ -55,6 +55,11 @@ impl<'de> Visitor<'de> for BundleShape {
         formatter.write_str("a bundle")
     }
 
+    // Serde would copy the whole string into the error, so name only its type.
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::invalid_type(Unexpected::Other("string"), &self))
+    }
+
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         self.check_depth()?;
         while let Some(key) = map.next_key()? {
@@ -98,7 +103,7 @@ impl<'de> DeserializeSeed<'de> for BodyShape {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_seq(self)
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -107,6 +112,11 @@ impl<'de> Visitor<'de> for BodyShape {
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a bundle body")
+    }
+
+    // Serde would copy the whole string into the error, so name only its type.
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::invalid_type(Unexpected::Other("string"), &self))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
@@ -134,7 +144,7 @@ impl<'de> DeserializeSeed<'de> for ItemShape {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_map(self)
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -143,6 +153,11 @@ impl<'de> Visitor<'de> for ItemShape {
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a bundle item")
+    }
+
+    // Serde would copy the whole string into the error, so name only its type.
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::invalid_type(Unexpected::Other("string"), &self))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
@@ -249,5 +264,27 @@ mod tests {
             parse(&deep).unwrap_err().to_string(),
             "bundle depth exceeds limit 5 at line 1 column 176"
         );
+    }
+
+    // Serde would otherwise copy a string of any size into the error.
+    #[test]
+    fn rejects_strings_without_copying() {
+        let string = format!(r#""{}""#, "a".repeat(1024));
+        for (input, expected) in [
+            (
+                bundle(&[txs(MAX_BUNDLE_BODY_SIZE), vec![string.clone()]].concat()),
+                "invalid type: string, expected a bundle item at line 1 column 2680",
+            ),
+            (
+                format!(r#"{{"version":"v0.1","inclusion":{{"block":"0x1"}},"body":{string}}}"#),
+                "invalid type: string, expected a bundle body at line 1 column 1079",
+            ),
+            (
+                bundle(&[format!(r#"{{"bundle":{string}}}"#)]),
+                "invalid type: string, expected a bundle at line 1 column 1090",
+            ),
+        ] {
+            assert_eq!(parse(&input).unwrap_err().to_string(), expected);
+        }
     }
 }
