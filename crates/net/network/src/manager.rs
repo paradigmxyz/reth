@@ -43,8 +43,8 @@ use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
 use reth_eth_wire::{
-    errors::P2PHandshakeError, DisconnectReason, EthNetworkPrimitives, NetworkPrimitives,
-    ProtocolVersion,
+    errors::P2PHandshakeError, protocol::Protocol, DisconnectReason, EthNetworkPrimitives,
+    NetworkPrimitives, ProtocolVersion,
 };
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
@@ -204,6 +204,9 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
+    ///
+    /// The protocol is rejected with an error log if built-in `snap/2` is enabled (see
+    /// [`NetworkError::SnapWithSubprotocols`]).
     pub fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
         self.swarm.add_rlpx_sub_protocol(protocol)
     }
@@ -282,6 +285,16 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 hello_message.protocol_version,
             )
             .into())
+        }
+
+        // Only the dedicated `eth` + `snap/2` stream serves `snap/2`, so any other advertised
+        // capability could put a session that negotiated `snap/2` on a stream that can't serve it.
+        let snap = Protocol::snap_2();
+        if hello_message.contains_protocol(&snap) &&
+            (!extra_protocols.is_empty() ||
+                hello_message.protocols.iter().any(|p| p.cap != snap.cap && !p.cap.is_eth()))
+        {
+            return Err(NetworkError::SnapWithSubprotocols)
         }
 
         let peers_manager = PeersManager::new(peers_config);
