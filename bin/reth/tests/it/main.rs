@@ -264,9 +264,13 @@ fn assert_import_prefix(datadir: &Path, height: u64, bad: u64, counts: &str) {
     );
     assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
 
+    assert_stage_heights(datadir, &["Headers", "Execution", "MerkleExecute", "Finish"], height);
+}
+
+fn assert_stage_heights(datadir: &Path, stages: &[&str], height: u64) {
     let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
     let tx = db.tx().unwrap();
-    for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
+    for &stage in stages {
         assert_eq!(
             tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number,
             height,
@@ -331,11 +335,20 @@ fn import_unwind_below_current_chunk() {
 
 #[test]
 fn import_checks_intermediate_state_roots_in_strict_mode() {
-    for corrupt in [false, true] {
+    for (count, bad_state, bad_receipts, expected) in [
+        (3, None, None, None),
+        (3, Some(2), None, Some(("MerkleExecute", 2))),
+        // Receipts roots are checked from block 9 (Byzantium) in this fixture.
+        (12, Some(10), Some(11), Some(("MerkleExecute", 10))),
+        (12, Some(11), Some(10), Some(("Execution", 10))),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        write_import_blocks(dir.path(), 3, |block| {
-            if corrupt && block.header.number == 2 {
+        write_import_blocks(dir.path(), count, |block| {
+            if bad_state == Some(block.header.number) {
                 block.header.state_root[0] ^= 1;
+            }
+            if bad_receipts == Some(block.header.number) {
+                block.header.receipts_root[0] ^= 1;
             }
         });
         let output = Command::new(RETH)
@@ -349,22 +362,25 @@ fn import_checks_intermediate_state_roots_in_strict_mode() {
             .arg(Path::new(IMPORT_FIXTURE).join("genesis.json"))
             .arg("--datadir")
             .arg(dir.path())
-            .arg("--log.stdout.filter=sync::pipeline=error")
+            .arg("--log.stdout.filter=sync::pipeline=error,sync::stages::execution=debug")
             .arg(dir.path().join("blocks.rlp"))
             .output()
             .unwrap();
-        if !corrupt {
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let Some((stage, height)) = expected else {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(stdout.matches("Finished executing block range").count(), 1, "{stdout}");
             continue
-        }
+        };
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&output.stderr).lines().next(),
             Some("Error: unexpected unwind")
         );
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let (_, fields) = stdout.split_once("stage=MerkleExecute bad_block=").unwrap();
-        assert_eq!(fields.split_whitespace().next(), Some("2"));
+        let (prefix, fields) = stdout.split_once(" bad_block=").unwrap();
+        assert_eq!(prefix.rsplit_once("stage=").unwrap().1, stage);
+        assert_eq!(fields.split_whitespace().next().unwrap().parse::<u64>().unwrap(), height);
+        assert_stage_heights(dir.path(), &["Headers", "Execution", "MerkleExecute"], height - 1);
     }
 }
 

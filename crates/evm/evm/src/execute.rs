@@ -18,8 +18,8 @@ use core::fmt::Debug;
 use evm2::interpreter::{Interpreter, Message, MessageResult};
 use reth_execution_types::{BlockExecutionResult, StateUpdate};
 use reth_primitives_traits::{
-    Block, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader, SignedTransaction,
-    TxTy,
+    Block, BlockTy, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader,
+    SignedTransaction, TxTy,
 };
 use reth_storage_api::StateProvider;
 use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPostState};
@@ -28,8 +28,6 @@ use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPo
 use evm2::evm::{CacheDB, Db};
 #[cfg(feature = "std")]
 use reth_execution_types::BundleSource;
-#[cfg(feature = "std")]
-use reth_primitives_traits::BlockTy;
 
 pub use evm2::block::{
     map_database_error, map_handler_error, BlockTransactionResult, CommitChanges, GasOutput,
@@ -952,6 +950,19 @@ pub trait Executor<DB: Database>: Sized {
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>;
 
+    /// Execute one block and expose its changes before merging them into the batch.
+    ///
+    /// Executors that support inspection invoke the callback once on success. The default
+    /// executes the block without invoking the callback. Callers that need its state must
+    /// detect the missing callback and discard the batch.
+    fn execute_one_with_block_state(
+        &mut self,
+        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+        _inspect: impl FnOnce(&BundleState),
+    ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
+        self.execute_one(block)
+    }
+
     /// Executes a single block and emits transaction state updates to the provided hook.
     fn execute_one_with_state_hook<F>(
         &mut self,
@@ -1159,11 +1170,20 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
+        self.execute_one_with_block_state(block, |_| {})
+    }
+
+    fn execute_one_with_block_state(
+        &mut self,
+        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+        inspect: impl FnOnce(&BundleState),
+    ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
         let (output, block_access_list) =
             Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
         self.block_access_list = block_access_list;
         self.batch_database.commit_source(&BundleSource(&output.state));
 
+        inspect(&output.state);
         let block_state = output.state;
         self.batch_state.extend(block_state);
 

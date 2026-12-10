@@ -18,8 +18,8 @@ use reth_provider::{
     providers::{StaticFileProvider, StaticFileWriter},
     BlockReader, DBProvider, EitherWriter, ExecutionOutcome, HashedPostStateProvider,
     HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateProvider,
-    StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader, StoragePath,
-    StorageSettingsCache, TransactionVariant,
+    StateRootProvider, StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader,
+    StoragePath, StorageSettingsCache, TransactionVariant,
 };
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
@@ -27,6 +27,7 @@ use reth_stages_api::{
     UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
+use reth_trie::TrieInputSorted;
 use std::{
     cmp::{max, Ordering},
     collections::BTreeMap,
@@ -258,40 +259,27 @@ where
 
         Ok(())
     }
-}
 
-impl<E, Provider> Stage<Provider> for ExecutionStage<E>
-where
-    E: ConfigureEvm,
-    Provider: DBProvider
-        + BlockReader<
-            Block = <E::Primitives as NodePrimitives>::Block,
-            Header = <E::Primitives as NodePrimitives>::BlockHeader,
-        > + StaticFileProviderFactory<
-            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
-        > + StatsReader
-        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
-        + StorageSettingsCache
-        + StoragePath
-        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-{
-    /// Return the id of the stage
-    fn id(&self) -> StageId {
-        StageId::Execution
-    }
-
-    fn poll_execute_ready(
+    /// Execute a stage range, optionally checking its intermediate roots against the headers.
+    fn execute_range<Provider>(
         &mut self,
-        cx: &mut Context<'_>,
-        _: ExecInput,
-    ) -> Poll<Result<(), StageError>> {
-        ready!(self.exex_manager_handle.poll_ready(cx));
-
-        Poll::Ready(Ok(()))
-    }
-
-    /// Execute the stage
-    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
+        provider: &Provider,
+        input: ExecInput,
+        check_state_roots: bool,
+    ) -> Result<ExecOutput, StageError>
+    where
+        Provider: DBProvider
+            + BlockReader<
+                Block = <E::Primitives as NodePrimitives>::Block,
+                Header = <E::Primitives as NodePrimitives>::BlockHeader,
+            > + StaticFileProviderFactory<
+                Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
+            > + StatsReader
+            + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+            + StorageSettingsCache
+            + StoragePath
+            + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    {
         if input.target_reached() {
             return Ok(ExecOutput::done(input.checkpoint()))
         }
@@ -305,6 +293,11 @@ where
         let db =
             StateProviderDatabase(LatestStateProviderRef::new(provider).into_evm_state_provider());
         let mut executor = self.evm_config.batch_executor(db);
+        if check_state_roots && self.exex_manager_handle.has_exexs() {
+            return Err(StageError::RetryBlockRange(None))
+        }
+        let mut overlay = check_state_roots.then(TrieInputSorted::default);
+        let mut pre_cancun = None;
 
         // Progress tracking
         let mut stage_progress = start_block;
@@ -353,8 +346,32 @@ where
             // Execute the block
             let execute_start = Instant::now();
 
+            let view = LatestStateProviderRef::new(provider);
+            let mut delta = None;
             let result = self.metrics.metered_one(&block, |input| {
-                executor.execute_one(input).map_err(|error| StageError::Block {
+                let result = if overlay.is_some() {
+                    // Pre-Cancun storage wipes need the plain slot keys written by prior blocks.
+                    let needs_preimages = provider.cached_storage_settings().use_hashed_state() &&
+                        !provider
+                            .chain_spec()
+                            .is_cancun_active_at_timestamp(block.header().timestamp());
+                    if pre_cancun
+                        .replace(needs_preimages)
+                        .is_some_and(|prev| prev != needs_preimages)
+                    {
+                        return Err(StageError::RetryBlockRange(Some(block_number)))
+                    }
+                    executor.execute_one_with_block_state(input, |changes| {
+                        if !needs_preimages ||
+                            !changes.reverts.iter().flatten().any(|(_, r)| r.wipe_storage)
+                        {
+                            delta = Some(view.hashed_post_state(changes));
+                        }
+                    })
+                } else {
+                    executor.execute_one(input)
+                };
+                result.map_err(|error| StageError::Block {
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Execution(error),
                 })
@@ -378,6 +395,24 @@ where
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Validation(err),
                 })
+            }
+            if let Some(overlay) = &mut overlay {
+                let changes = delta.ok_or(StageError::RetryBlockRange(None))??.into_sorted();
+                let prefixes = changes.construct_prefix_sets();
+                Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&changes);
+                // Reuse the previous block's trie nodes. Only paths touched by this block
+                // need to be recalculated against the accumulated state.
+                let (root, updates) =
+                    view.state_root_from_nodes_with_updates(TrieInputSorted::new(
+                        Arc::clone(&overlay.nodes),
+                        Arc::clone(&overlay.state),
+                        prefixes,
+                    ))?;
+                if root != block.header().state_root() {
+                    return Err(StageError::RetryBlockRange(Some(block_number)))
+                }
+                Arc::make_mut(&mut overlay.nodes).extend_ref_and_sort(&updates.into_sorted());
+                trace!(target: "sync::stages::execution", block_number, %root, "Verified intermediate root");
             }
             results.push(result);
 
@@ -410,10 +445,18 @@ where
             // Check if we should commit now
             if self.thresholds.is_end_of_batch(
                 block_number - start_block,
-                executor.size_hint() as u64,
+                (executor.size_hint() +
+                    overlay
+                        .as_ref()
+                        .map_or(0, |trie| trie.state.total_len() + trie.nodes.total_len()))
+                    as u64,
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
+                // A partial commit would advance execution past the overlay's persisted trie.
+                if check_state_roots && block_number < max_block {
+                    return Err(StageError::RetryBlockRange(None))
+                }
                 break
             }
         }
@@ -540,6 +583,49 @@ where
                 .with_execution_stage_checkpoint(stage_checkpoint),
             done,
         })
+    }
+}
+
+impl<E, Provider> Stage<Provider> for ExecutionStage<E>
+where
+    E: ConfigureEvm,
+    Provider: DBProvider
+        + BlockReader<
+            Block = <E::Primitives as NodePrimitives>::Block,
+            Header = <E::Primitives as NodePrimitives>::BlockHeader,
+        > + StaticFileProviderFactory<
+            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
+        > + StatsReader
+        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+        + StorageSettingsCache
+        + StoragePath
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+{
+    /// Return the id of the stage
+    fn id(&self) -> StageId {
+        StageId::Execution
+    }
+
+    fn poll_execute_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        _: ExecInput,
+    ) -> Poll<Result<(), StageError>> {
+        ready!(self.exex_manager_handle.poll_ready(cx));
+
+        Poll::Ready(Ok(()))
+    }
+
+    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
+        self.execute_range(provider, input, false)
+    }
+
+    fn execute_with_state_root_checks(
+        &mut self,
+        provider: &Provider,
+        input: ExecInput,
+    ) -> Result<ExecOutput, StageError> {
+        self.execute_range(provider, input, true)
     }
 
     fn post_execute_commit(&mut self) -> Result<(), StageError> {

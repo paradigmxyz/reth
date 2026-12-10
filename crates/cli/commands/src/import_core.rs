@@ -23,11 +23,16 @@ use reth_provider::{
     ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
+use reth_stages::{
+    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
+};
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
+
+/// Maximum number of block transitions kept in memory while checking intermediate roots.
+const STATE_ROOT_BATCH_SIZE: BlockNumber = 128;
 
 /// Configuration for importing blocks from RLP files.
 #[derive(Debug, Clone, Default)]
@@ -183,27 +188,13 @@ where
         if import_config.fail_on_invalid_block {
             let run = async {
                 if !import_config.no_state {
-                    // Download bodies and recover senders once for the whole chunk.
-                    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
-                        return Err(PipelineError::UnexpectedUnwind)
-                    }
-                    let executed = provider_factory
-                        .get_stage_checkpoint(StageId::Execution)?
-                        .unwrap_or_default()
-                        .block_number;
-                    let verified = provider_factory
-                        .get_stage_checkpoint(StageId::MerkleExecute)?
-                        .unwrap_or_default()
-                        .block_number;
-                    // Merkle checks the last root in its range. Start at the executed tip if it
-                    // still needs verification, then advance one block per pass through Merkle.
-                    for block in executed.max(verified.saturating_add(1))..tip.number {
-                        pipeline.set_max_block(block);
-                        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
-                            return Err(PipelineError::UnexpectedUnwind)
-                        }
-                    }
-                    pipeline.set_max_block(tip.number);
+                    verify_chunk_state_roots(
+                        &mut pipeline,
+                        &provider_factory,
+                        &config.prune.segments,
+                        tip.number,
+                    )
+                    .await?;
                 }
                 pipeline.run().await
             };
@@ -339,6 +330,86 @@ async fn import_chunk<N: ProviderNodeTypes>(
             }
         }
     }
+}
+
+/// Verify every new block in the chunk before running the downstream indexing stages.
+async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
+    pipeline: &mut Pipeline<N>,
+    factory: &ProviderFactory<N>,
+    prune_modes: &PruneModes,
+    tip: BlockNumber,
+) -> Result<(), PipelineError> {
+    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
+        return Err(PipelineError::UnexpectedUnwind)
+    }
+
+    let provider = factory.provider()?;
+    let executed =
+        provider.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
+    let mut verified =
+        provider.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default().block_number;
+    let can_batch = executed == verified &&
+        *prune_modes == PruneModes::default() &&
+        *provider.prune_modes_ref() == PruneModes::default();
+    drop(provider);
+
+    if !can_batch {
+        // A batch needs the trie at its starting state. Pruning on write also depends on the
+        // start of the execution range. Keep the original commit boundaries in either case.
+        for block in executed.max(verified.saturating_add(1))..tip {
+            verify_single_block(pipeline, block).await?;
+        }
+    } else {
+        let mut replay_at = None;
+        while verified < tip {
+            let next = verified + 1;
+            if replay_at == Some(next) {
+                verify_single_block(pipeline, next).await?;
+                verified = next;
+                replay_at = None;
+                continue
+            }
+
+            let end = verified
+                .saturating_add(STATE_ROOT_BATCH_SIZE)
+                .min(replay_at.map_or(tip, |block| block - 1));
+            pipeline.set_max_block(end);
+            match pipeline.run_until_with_state_root_checks().await {
+                Err(PipelineError::Stage(StageError::RetryBlockRange(Some(block))))
+                    if replay_at.is_none() && (next..=end).contains(&block) =>
+                {
+                    // Commit the verified prefix first. The ordinary pass at this block
+                    // preserves the stage's precise validation error and unwind target.
+                    replay_at = Some(block);
+                    continue
+                }
+                Err(PipelineError::Stage(StageError::RetryBlockRange(_))) => {
+                    for block in next..=end {
+                        verify_single_block(pipeline, block).await?;
+                    }
+                }
+                Ok(flow) if flow.is_unwind() => return Err(PipelineError::UnexpectedUnwind),
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+            verified = end;
+        }
+    }
+
+    pipeline.set_max_block(tip);
+    Ok(())
+}
+
+/// Let the normal execution and Merkle stages validate a single block and handle any unwind.
+async fn verify_single_block<N: ProviderNodeTypes>(
+    pipeline: &mut Pipeline<N>,
+    block: BlockNumber,
+) -> Result<(), PipelineError> {
+    pipeline.set_max_block(block);
+    if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+        return Err(PipelineError::UnexpectedUnwind)
+    }
+    Ok(())
 }
 
 /// Builds import pipeline.
