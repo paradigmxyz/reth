@@ -1,10 +1,7 @@
 //! Support for maintaining the state of the transaction pool
 
 use crate::{
-    blobstore::{
-        disk::StoredSidecar, BlobStore, BlobStoreCanonTracker, BlobStoreError, BlobStoreUpdates,
-        PooledBlobSidecar,
-    },
+    blobstore::{disk::StoredSidecar, BlobStoreCanonTracker, BlobStoreUpdates},
     error::PoolError,
     metrics::MaintainPoolMetrics,
     traits::{
@@ -17,7 +14,7 @@ use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
-    Address, BlockHash, BlockNumber, Bytes, TxHash,
+    Address, BlockHash, BlockNumber, Bytes,
 };
 use alloy_rlp::Encodable;
 use futures_util::{
@@ -30,7 +27,7 @@ use reth_concurrency::_async::time;
 use reth_execution_types::ChangedAccount;
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
+    transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
 };
 use reth_storage_api::{errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory};
 use reth_tasks::Runtime;
@@ -39,7 +36,6 @@ use std::{
     borrow::Borrow,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -418,8 +414,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                         if tx.is_eip4844() {
                             // Restore the sidecar stripped by the block so validation and gossip
                             // use the actual blob data, encoded length and availability.
-                            let sidecar = stored_sidecar(&*blob_store, *tx.tx_hash()).ok()??;
-                            with_stored_sidecar(tx, sidecar)
+                            let sidecar =
+                                StoredSidecar::load(&*blob_store, *tx.tx_hash()).ok()??;
+                            sidecar.into_pool_transaction(tx)
                         } else {
                             <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
                         }
@@ -665,9 +662,9 @@ where
                         .ok()?;
                     let recovered = tx_signed.try_into_recovered().ok()?;
                     let pool_tx = match backup.sidecar {
-                        Some(sidecar) => {
-                            with_stored_sidecar(recovered, StoredSidecar::decode(&sidecar).ok()?)?
-                        }
+                        Some(sidecar) => StoredSidecar::decode(&sidecar)
+                            .ok()?
+                            .into_pool_transaction(recovered)?,
                         None => <P::Transaction as PoolTransaction>::try_from_consensus(recovered)
                             .ok()?,
                     };
@@ -714,7 +711,7 @@ where
         .chain(&queued)
         .filter_map(|tx| {
             let sidecar = if tx.is_eip4844() {
-                stored_sidecar(&*blob_store, *tx.hash())
+                StoredSidecar::load(&*blob_store, *tx.hash())
                     .ok()?
                     .map(|sidecar| sidecar.encode().into())
             } else {
@@ -749,32 +746,6 @@ where
         }
         Err(err) => {
             warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write transactions to file");
-        }
-    }
-}
-
-// Returns the sidecar the blob store holds for `hash`, or its sampled cells.
-fn stored_sidecar(
-    blob_store: &dyn BlobStore,
-    hash: TxHash,
-) -> Result<Option<StoredSidecar>, BlobStoreError> {
-    if let Some(sidecar) = blob_store.get(hash)? {
-        return Ok(Some(StoredSidecar::Full(Arc::unwrap_or_clone(sidecar))))
-    }
-    Ok(blob_store.get_cell_sidecar(hash)?.map(StoredSidecar::Cells))
-}
-
-// Reattaches a stored sidecar to its blob transaction, keeping a sample's cells and mask.
-fn with_stored_sidecar<T: EthPoolTransaction>(
-    tx: Recovered<T::Consensus>,
-    sidecar: StoredSidecar,
-) -> Option<T> {
-    match sidecar {
-        StoredSidecar::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
-        StoredSidecar::Cells(cells) => {
-            let sample = PooledBlobSidecar::from_cells(cells);
-            let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
-            tx.set_blob_sidecar(sample).then_some(tx)
         }
     }
 }
@@ -858,6 +829,7 @@ mod tests {
     use reth_primitives_traits::{RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
+    use std::sync::Arc;
 
     #[test]
     fn changed_acc_entry() {
@@ -952,7 +924,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = new_pool(&dir.path().join("before"));
         for (tx, cells) in [(sampled, sample), (full, full_cells)] {
-            let tx = with_stored_sidecar(tx.into_consensus(), StoredSidecar::Cells(cells)).unwrap();
+            let tx =
+                StoredSidecar::Cells(cells).into_pool_transaction(tx.into_consensus()).unwrap();
             pool.add_external_transaction(tx).await.unwrap();
         }
         let path = dir.path().join(FILENAME).with_extension(EXTENSION);

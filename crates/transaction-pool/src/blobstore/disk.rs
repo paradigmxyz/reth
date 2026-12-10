@@ -1,9 +1,12 @@
 //! A simple diskstore for blobs
 
-use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
-    without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+use crate::{
+    blobstore::{
+        cells::{merge_cells, missing_hashes},
+        without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
+        BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+    },
+    traits::EthPoolTransaction,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
@@ -18,6 +21,7 @@ use alloy_primitives::{
 use alloy_rlp::{Decodable, Encodable, Header};
 use reth_concurrency::sync::parking_lot::{Mutex, RwLock};
 use reth_lru::LruMap;
+use reth_primitives_traits::Recovered;
 use smallvec::SmallVec;
 use std::{
     fmt, fs,
@@ -1186,6 +1190,32 @@ impl StoredSidecar {
                 buf
             }
             Self::Cells(cells) => encode_cells(cells),
+        }
+    }
+
+    // Returns the sidecar the blob store holds for `hash`, or its sampled cells.
+    pub(crate) fn load(
+        blob_store: &dyn BlobStore,
+        hash: TxHash,
+    ) -> Result<Option<Self>, BlobStoreError> {
+        if let Some(sidecar) = blob_store.get(hash)? {
+            return Ok(Some(Self::Full(Arc::unwrap_or_clone(sidecar))))
+        }
+        Ok(blob_store.get_cell_sidecar(hash)?.map(Self::Cells))
+    }
+
+    // Reattaches the sidecar to its blob transaction, keeping a sample's cells and mask.
+    pub(crate) fn into_pool_transaction<T: EthPoolTransaction>(
+        self,
+        tx: Recovered<T::Consensus>,
+    ) -> Option<T> {
+        match self {
+            Self::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
+            Self::Cells(cells) => {
+                let sample = PooledBlobSidecar::from_cells(cells);
+                let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
+                tx.set_blob_sidecar(sample).then_some(tx)
+            }
         }
     }
 }
