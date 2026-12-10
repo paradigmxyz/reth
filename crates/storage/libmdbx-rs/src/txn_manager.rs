@@ -128,20 +128,21 @@ mod read_transactions {
     };
     use dashmap::{DashMap, DashSet};
     use reth_concurrency::sync::{
-        mpsc::{RecvTimeoutError, Sender},
+        mpsc::{channel, RecvTimeoutError, Sender},
         thread::{self, JoinHandle},
         time::Instant,
+        IS_SIMULATED,
     };
-    use std::{backtrace::Backtrace, ops::Deref, sync::Arc, time::Duration};
+    use std::{
+        backtrace::Backtrace,
+        ops::Deref,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
     use tracing::{error, trace, warn};
-
-    #[cfg(all(feature = "fuzz", dst))]
-    use reth_concurrency::sync::mpsc::{sync_channel, TrySendError};
-    #[cfg(all(feature = "fuzz", dst))]
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use reth_concurrency::sync::mpsc::channel;
 
     const READ_TRANSACTIONS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -199,22 +200,6 @@ mod read_transactions {
         handle: Option<JoinHandle<()>>,
     }
 
-    #[cfg(all(feature = "fuzz", dst))]
-    impl ReadTransactionMonitor {
-        /// Registers the reader and wakes the monitor to recompute its next deadline.
-        pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
-            self.transactions.add_active(ptr, tx);
-            if let Some(wake) = &self.shutdown {
-                match wake.try_send(()) {
-                    Ok(()) | Err(TrySendError::Full(())) => {}
-                    Err(TrySendError::Disconnected(())) => {
-                        error!(target: "libmdbx", "Read transaction monitor stopped before reader registration");
-                    }
-                }
-            }
-        }
-    }
-
     impl Deref for ReadTransactionMonitor {
         type Target = ReadTransactions;
 
@@ -251,7 +236,6 @@ mod read_transactions {
         /// List of timed out transactions that were not aborted by the user yet, hence have a
         /// dangling read transaction pointer.
         timed_out_not_aborted: DashSet<usize>,
-        #[cfg(all(feature = "fuzz", dst))]
         next_registration_order: AtomicU64,
     }
 
@@ -260,7 +244,6 @@ mod read_transactions {
         tx: TransactionPtr,
         start: Instant,
         backtrace: Option<Arc<Backtrace>>,
-        #[cfg(all(feature = "fuzz", dst))]
         registration_order: u64,
     }
 
@@ -271,23 +254,23 @@ mod read_transactions {
 
         /// Adds a new transaction to the list of active read transactions.
         pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
-            #[cfg(all(feature = "fuzz", dst))]
-            let registration_order = self.next_registration_order.fetch_add(1, Ordering::Relaxed);
-            #[cfg(all(feature = "fuzz", dst))]
-            assert_ne!(
-                registration_order,
-                u64::MAX,
-                "read transaction registration order exhausted"
-            );
+            // Cargo may select simulation through another crate's dependency features.
+            let registration_order = if IS_SIMULATED {
+                let order = self.next_registration_order.fetch_add(1, Ordering::Relaxed);
+                assert_ne!(order, u64::MAX, "read transaction registration order exhausted");
+                order
+            } else {
+                0
+            };
 
             let _ = self.active.insert(
                 ptr as usize,
                 ActiveReadTransaction {
                     tx,
                     start: Instant::now(),
-                    backtrace: cfg!(all(debug_assertions, not(feature = "fuzz")))
+                    backtrace: (cfg!(all(debug_assertions, not(feature = "fuzz"))) &&
+                        !IS_SIMULATED)
                         .then(|| Arc::new(Backtrace::force_capture())),
-                    #[cfg(all(feature = "fuzz", dst))]
                     registration_order,
                 },
             );
@@ -317,10 +300,6 @@ mod read_transactions {
         /// Uses the simulated thread and clock under `fuzz` plus `--cfg dst`.
         pub(super) fn start_monitor(self: Arc<Self>) -> ReadTransactionMonitor {
             let transactions = self.clone();
-            // Coalesce reader wakeups; disconnection still signals shutdown.
-            #[cfg(all(feature = "fuzz", dst))]
-            let (shutdown, receiver) = sync_channel(1);
-            #[cfg(not(all(feature = "fuzz", dst)))]
             let (shutdown, receiver) = channel();
             let task = move || {
                 let mut expired = Vec::new();
@@ -350,9 +329,11 @@ mod read_transactions {
 
                     // Simulated transaction locks yield, so their order must not depend on
                     // randomized map iteration or native allocation addresses.
-                    #[cfg(all(feature = "fuzz", dst))]
-                    expired
-                        .sort_unstable_by_key(|(_, transaction, _)| transaction.registration_order);
+                    if IS_SIMULATED {
+                        expired.sort_unstable_by_key(|(_, transaction, _)| {
+                            transaction.registration_order
+                        });
+                    }
 
                     // Time out the collected transactions.
                     for (ptr, transaction, open_duration) in &expired {
@@ -419,60 +400,42 @@ mod read_transactions {
                             target: "libmdbx",
                             elapsed = ?now.elapsed(),
                             active = ?{
-                                // Debug formatting the simulated transaction lock also yields.
-                                #[cfg(all(feature = "fuzz", dst))]
-                                let active = {
-                                    let mut active = self.active.iter()
-                                        .map(|entry| entry.value().clone())
-                                        .collect::<Vec<_>>();
+                                // Snapshot before formatting: simulated transaction locks yield.
+                                let mut active = self.active.iter()
+                                    .map(|entry| entry.value().clone())
+                                    .collect::<Vec<_>>();
+                                if IS_SIMULATED {
                                     active.sort_unstable_by_key(|transaction| transaction.registration_order);
-                                    active.into_iter()
-                                        .map(|transaction| (transaction.tx, transaction.start.elapsed()))
-                                        .collect::<Vec<_>>()
-                                };
-                                #[cfg(not(all(feature = "fuzz", dst)))]
-                                let active = self.active.iter().map(|entry| {
-                                    let transaction = entry.value();
-                                    (transaction.tx.clone(), transaction.start.elapsed())
-                                }).collect::<Vec<_>>();
-                                active
+                                }
+                                active.into_iter()
+                                    .map(|transaction| (transaction.tx, transaction.start.elapsed()))
+                                    .collect::<Vec<_>>()
                             },
                             "Read transactions"
                         );
                     }
 
-                    #[cfg(all(feature = "fuzz", dst))]
-                    if self.active.is_empty() {
-                        // Idle monitors must not keep the simulator alive with periodic timers.
-                        match receiver.recv() {
-                            Ok(()) => continue,
-                            Err(_) => break,
-                        }
-                    }
-
-                    #[cfg(not(all(feature = "fuzz", dst)))]
-                    let sleep_duration = READ_TRANSACTIONS_CHECK_INTERVAL.min(
-                        self.max_duration - max_active_transaction_duration.unwrap_or_default(),
-                    );
-                    // Wake for the closest collected deadline, or retry if only expired readers
-                    // remain.
-                    #[cfg(all(feature = "fuzz", dst))]
+                    // Expiration is strictly after the deadline, so wait one tick past it.
+                    // With no readers, keep polling at the configured limit, capped by the
+                    // normal check interval. A zero limit still needs a positive idle wait.
                     let sleep_duration = max_active_transaction_duration
-                        .map(|duration| self.max_duration - duration)
-                        .unwrap_or(READ_TRANSACTIONS_CHECK_INTERVAL)
+                        .map(|duration| {
+                            self.max_duration
+                                .saturating_sub(duration)
+                                .saturating_add(Duration::from_nanos(1))
+                        })
+                        .unwrap_or_else(|| {
+                            if self.max_duration.is_zero() {
+                                READ_TRANSACTIONS_CHECK_INTERVAL
+                            } else {
+                                self.max_duration
+                            }
+                        })
                         .min(READ_TRANSACTIONS_CHECK_INTERVAL);
-                    // Expiration is strictly after the deadline. A zero timeout would keep the
-                    // simulator runnable forever without advancing its virtual clock.
-                    #[cfg(all(feature = "fuzz", dst))]
-                    let sleep_duration = sleep_duration.max(Duration::from_nanos(1));
                     trace!(target: "libmdbx", ?sleep_duration, elapsed = ?now.elapsed(), "Putting transaction monitor to sleep");
                     match receiver.recv_timeout(sleep_duration) {
                         Err(RecvTimeoutError::Timeout) => {}
-                        #[cfg(all(feature = "fuzz", dst))]
-                        Ok(()) => {}
-                        #[cfg(not(all(feature = "fuzz", dst)))]
-                        Ok(()) => break,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             };
@@ -515,9 +478,10 @@ mod read_transactions {
                 assert!(read_transactions.active.contains_key(&tx_ptr));
                 assert_eq!(
                     read_transactions.active.get(&tx_ptr).unwrap().backtrace.is_some(),
-                    cfg!(all(debug_assertions, not(feature = "fuzz"))),
+                    cfg!(all(debug_assertions, not(feature = "fuzz"))) && !IS_SIMULATED,
                 );
 
+                let first_order = read_transactions.active.get(&tx_ptr).unwrap().registration_order;
                 let snapshot = read_transactions.active.get(&tx_ptr).unwrap().tx.clone();
                 assert!(read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
@@ -528,6 +492,12 @@ mod read_transactions {
                 // A collected entry must not match a later transaction reusing its pooled handle.
                 let tx = env.begin_ro_txn().unwrap();
                 assert_eq!(tx.txn() as usize, tx_ptr);
+                if IS_SIMULATED {
+                    assert!(
+                        read_transactions.active.get(&tx_ptr).unwrap().registration_order >
+                            first_order
+                    );
+                }
                 assert!(!read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
             }
@@ -676,11 +646,22 @@ mod read_transactions {
         }
 
         #[reth_concurrency::test]
+        fn read_transaction_monitor_idle_zero_duration_stops() {
+            let transactions = Arc::new(ReadTransactions::new(Duration::ZERO));
+            let monitor = transactions.clone().start_monitor();
+            thread::sleep(Duration::from_millis(1));
+            drop(monitor);
+            assert_eq!(Arc::strong_count(&transactions), 1);
+        }
+
+        #[reth_concurrency::test]
         fn read_transaction_monitor_shutdown_wakes_waiter() {
             let transactions = Arc::new(ReadTransactions::new(Duration::from_secs(60)));
             let monitor = transactions.start_monitor();
             // Retaining the state proves shutdown does not depend on its reference count.
             let transactions = monitor.transactions.clone();
+            // Let the monitor enter its periodic wait before disconnecting it.
+            thread::sleep(Duration::from_millis(1));
             let started = Instant::now();
             drop(monitor);
             assert!(started.elapsed() < READ_TRANSACTIONS_CHECK_INTERVAL);
