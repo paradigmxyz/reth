@@ -282,7 +282,7 @@ type BeforeCacheInsert = Box<dyn FnOnce(StaticFileSegment) + Send + 'static>;
 
 #[cfg(test)]
 #[derive(Default)]
-struct BeforeCacheInsertHook(parking_lot::Mutex<Option<BeforeCacheInsert>>);
+struct BeforeCacheInsertHook(reth_concurrency::sync::parking_lot::Mutex<Option<BeforeCacheInsert>>);
 
 #[cfg(test)]
 impl Debug for BeforeCacheInsertHook {
@@ -3291,12 +3291,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeMap,
-        sync::{atomic::Ordering, mpsc},
-        thread,
+    use reth_concurrency::sync::{
+        atomic::Ordering,
+        mpsc, thread,
         time::{Duration, Instant},
     };
+    use std::collections::BTreeMap;
 
     use alloy_consensus::Header;
     use alloy_primitives::B256;
