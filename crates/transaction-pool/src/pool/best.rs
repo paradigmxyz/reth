@@ -118,6 +118,9 @@ pub struct BestTransactions<T: TransactionOrdering> {
     /// Dependent transaction IDs already popped from `dependents`, tracked only when live updates
     /// or overlay transactions may query `has_unyielded_ancestor`.
     yielded_dependents: FxHashSet<TransactionId>,
+    /// Snapshot head transaction IDs superseded by a live replacement before their cursor entry
+    /// was popped.
+    superseded_snapshot: FxHashSet<TransactionId>,
     /// Remaining unyielded transaction count for `size_hint`.
     remaining: usize,
     /// There might be the case where a yielded transactions is invalid, this will track it.
@@ -159,6 +162,7 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             live_independent: Default::default(),
             remaining_snapshot_indep: None,
             yielded_dependents: Default::default(),
+            superseded_snapshot: Default::default(),
             remaining,
             invalid: Default::default(),
             new_transaction_receiver: Some(new_transaction_receiver),
@@ -173,12 +177,62 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     /// `PendingPool::best_with_unlocked_and_attributes`).
     pub(crate) fn insert_unlocked(&mut self, tx: PendingTransaction<T>) {
         let tx_id = *tx.transaction.id();
-        if !self.has_unyielded_ancestor(&tx_id) {
-            self.live_independent.insert(tx.clone());
-        }
-        if self.overlay_by_id.insert(tx_id, tx).is_none() {
+        let existed = self.evict_existing(&tx_id, tx.clone());
+        if !existed {
             self.remaining += 1;
         }
+        if !self.has_unyielded_ancestor(&tx_id) {
+            self.live_independent.insert(tx);
+        }
+    }
+
+    /// Inserts `tx` into `overlay_by_id` and evicts any prior unyielded entry for `tx_id` from
+    /// `live_independent` or the snapshot cursors/dependents. Returns whether `tx_id` was already
+    /// unyielded in this iterator.
+    fn evict_existing(&mut self, tx_id: &TransactionId, tx: PendingTransaction<T>) -> bool {
+        if let Some(prev) = self.overlay_by_id.insert(*tx_id, tx) {
+            self.live_independent.remove(&prev);
+            return true
+        }
+        if self.evict_snapshot_head(tx_id) {
+            return true
+        }
+        if !self.yielded_dependents.contains(tx_id) &&
+            let Some(dep) = self.dependents.get(tx_id)
+        {
+            self.live_independent.remove(&dep.effective_tx(self.snapshot_base_fee));
+            self.yielded_dependents.insert(*tx_id);
+            return true
+        }
+        false
+    }
+
+    /// Marks an unpopped snapshot head for `tx_id` as superseded so `pop_best` skips it.
+    fn evict_snapshot_head(&mut self, tx_id: &TransactionId) -> bool {
+        if self.non_local_cursor.is_empty() && self.local_cursor.is_empty() {
+            return false
+        }
+        let map = self.remaining_snapshot_indep();
+        if map.get(&tx_id.sender) == Some(&tx_id.nonce) {
+            map.remove(&tx_id.sender);
+            self.superseded_snapshot.insert(*tx_id);
+            return true
+        }
+        false
+    }
+
+    /// Lazily populates and returns the map of unpopped, non-superseded snapshot heads.
+    fn remaining_snapshot_indep(&mut self) -> &mut FxHashMap<SenderId, u64> {
+        self.remaining_snapshot_indep.get_or_insert_with(|| {
+            let mut map = FxHashMap::default();
+            self.non_local_cursor.for_each_remaining(|tx| {
+                map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+            });
+            self.local_cursor.for_each_remaining(|tx| {
+                map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+            });
+            map
+        })
     }
 
     /// Mark the transaction and its descendants as invalid.
@@ -204,44 +258,31 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         if !self.dependents.is_empty() && self.dependents.contains_key(&anc) {
             return true
         }
-        if !self.non_local_cursor.is_empty() || !self.local_cursor.is_empty() {
-            let map = self.remaining_snapshot_indep.get_or_insert_with(|| {
-                let mut map = FxHashMap::default();
-                self.non_local_cursor.for_each_remaining(|tx| {
-                    map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
-                });
-                self.local_cursor.for_each_remaining(|tx| {
-                    map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
-                });
-                map
-            });
-            if map.get(&anc.sender) == Some(&anc.nonce) {
-                return true
-            }
-        }
-        false
+        (!self.non_local_cursor.is_empty() || !self.local_cursor.is_empty()) &&
+            self.remaining_snapshot_indep().get(&anc.sender) == Some(&anc.nonce)
     }
 
     #[cfg(test)]
     fn independent_len(&self) -> usize {
         self.non_local_cursor.remaining_len() +
             self.local_cursor.remaining_len() +
-            self.live_independent.len()
+            self.live_independent.len() -
+            self.superseded_snapshot.len()
     }
 
     #[cfg(test)]
     fn contains_id(&self, id: &TransactionId) -> bool {
         self.overlay_by_id.contains_key(id) ||
             (self.dependents.contains_key(id) && !self.yielded_dependents.contains(id)) ||
-            self.non_local_cursor.contains_id(id) ||
-            self.local_cursor.contains_id(id)
+            ((self.non_local_cursor.contains_id(id) || self.local_cursor.contains_id(id)) &&
+                !self.superseded_snapshot.contains(id))
     }
 
     #[cfg(test)]
     fn contains_independent(&self, tx: &PendingTransaction<T>) -> bool {
         self.live_independent.contains(tx) ||
-            self.non_local_cursor.contains_tx(tx) ||
-            self.local_cursor.contains_tx(tx)
+            ((self.non_local_cursor.contains_tx(tx) || self.local_cursor.contains_tx(tx)) &&
+                !self.superseded_snapshot.contains(tx.transaction.id()))
     }
 
     /// Non-blocking read on the new pending transactions subscription channel
@@ -279,79 +320,80 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     /// Removes the currently best independent transaction from the iterator.
     fn pop_best(&mut self) -> Option<PendingTransaction<T>> {
         // Fast path: only non-local snapshot transactions remain.
-        if self.local_cursor.is_empty() && self.live_independent.is_empty() {
+        if self.local_cursor.is_empty() &&
+            self.live_independent.is_empty() &&
+            self.superseded_snapshot.is_empty()
+        {
             let best = self.non_local_cursor.pop()?;
             if let Some(map) = &mut self.remaining_snapshot_indep {
                 map.remove(&best.transaction.sender_id());
             }
-            if !self.overlay_by_id.is_empty() {
-                self.overlay_by_id.remove(best.transaction.id());
-            }
             self.remaining = self.remaining.saturating_sub(1);
             return Some(best)
         }
-
-        let mut best_src: Option<u8> = None;
-        let mut best_key: Option<(&Priority<T::PriorityValue>, u64)> = None;
 
         let is_better = |cand: (&Priority<T::PriorityValue>, u64),
                          cur: (&Priority<T::PriorityValue>, u64)| {
             cand.0.cmp(cur.0).then_with(|| cur.1.cmp(&cand.1)) == std::cmp::Ordering::Greater
         };
 
-        if let Some(key) = self.non_local_cursor.peek_key() {
-            best_src = Some(0);
-            best_key = Some(key);
-        }
-        if let Some(key) = self.local_cursor.peek_key() &&
-            best_key.is_none_or(|b| is_better(key, b))
-        {
-            best_src = Some(1);
-            best_key = Some(key);
-        }
-        if let Some(tx) = self.live_independent.last() &&
-            best_key.is_none_or(|b| is_better((&tx.priority, tx.submission_id), b))
-        {
-            best_src = Some(2);
-        }
+        loop {
+            let (mut best_src, mut best_key) =
+                self.non_local_cursor.peek_key().map_or((None, None), |key| (Some(0u8), Some(key)));
+            if let Some(key) = self.local_cursor.peek_key() &&
+                best_key.is_none_or(|b| is_better(key, b))
+            {
+                best_src = Some(1);
+                best_key = Some(key);
+            }
+            if let Some(tx) = self.live_independent.last() &&
+                best_key.is_none_or(|b| is_better((&tx.priority, tx.submission_id), b))
+            {
+                best_src = Some(2);
+            }
 
-        let best = match best_src? {
-            0 => {
-                let tx = self.non_local_cursor.pop().expect("peeked");
-                if let Some(map) = &mut self.remaining_snapshot_indep {
-                    map.remove(&tx.transaction.sender_id());
+            let best = match best_src? {
+                0 => {
+                    let tx = self.non_local_cursor.pop().expect("peeked");
+                    if !self.superseded_snapshot.is_empty() &&
+                        self.superseded_snapshot.remove(tx.transaction.id())
+                    {
+                        continue
+                    }
+                    if let Some(map) = &mut self.remaining_snapshot_indep {
+                        map.remove(&tx.transaction.sender_id());
+                    }
+                    tx
                 }
-                if !self.overlay_by_id.is_empty() {
-                    self.overlay_by_id.remove(tx.transaction.id());
+                1 => {
+                    let tx = self.local_cursor.pop().expect("peeked");
+                    if !self.superseded_snapshot.is_empty() &&
+                        self.superseded_snapshot.remove(tx.transaction.id())
+                    {
+                        continue
+                    }
+                    if let Some(map) = &mut self.remaining_snapshot_indep {
+                        map.remove(&tx.transaction.sender_id());
+                    }
+                    tx
                 }
-                tx
-            }
-            1 => {
-                let tx = self.local_cursor.pop().expect("peeked");
-                if let Some(map) = &mut self.remaining_snapshot_indep {
-                    map.remove(&tx.transaction.sender_id());
+                2 => {
+                    let tx = self.live_independent.pop_last().expect("peeked");
+                    let tx_id = *tx.transaction.id();
+                    if !self.overlay_by_id.is_empty() {
+                        self.overlay_by_id.remove(&tx_id);
+                    }
+                    if self.new_transaction_receiver.is_some() || self.had_live_updates {
+                        self.yielded_dependents.insert(tx_id);
+                    }
+                    tx
                 }
-                if !self.overlay_by_id.is_empty() {
-                    self.overlay_by_id.remove(tx.transaction.id());
-                }
-                tx
-            }
-            2 => {
-                let tx = self.live_independent.pop_last().expect("peeked");
-                let tx_id = *tx.transaction.id();
-                if !self.overlay_by_id.is_empty() {
-                    self.overlay_by_id.remove(&tx_id);
-                }
-                if self.new_transaction_receiver.is_some() || self.had_live_updates {
-                    self.yielded_dependents.insert(tx_id);
-                }
-                tx
-            }
-            _ => unreachable!(),
-        };
+                _ => unreachable!(),
+            };
 
-        self.remaining = self.remaining.saturating_sub(1);
-        Some(best)
+            self.remaining = self.remaining.saturating_sub(1);
+            return Some(best)
+        }
     }
 
     /// Checks for new transactions that have come into the `PendingPool` after this iterator was
@@ -367,16 +409,19 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                     IncomingTransaction::Process(tx) => {
                         self.had_live_updates = true;
                         let tx_id = *tx.transaction.id();
-                        let pushed_live = !self.has_unyielded_ancestor(&tx_id) &&
-                            self.live_independent.insert(tx.clone());
-                        if self.overlay_by_id.insert(tx_id, tx).is_none() || pushed_live {
+                        let existed = self.evict_existing(&tx_id, tx.clone());
+                        if !existed {
                             self.remaining += 1;
+                        }
+                        if !self.has_unyielded_ancestor(&tx_id) {
+                            self.live_independent.insert(tx);
                         }
                     }
                     IncomingTransaction::Stash(tx) => {
                         self.had_live_updates = true;
                         let tx_id = *tx.transaction.id();
-                        if self.overlay_by_id.insert(tx_id, tx).is_none() {
+                        let existed = self.evict_existing(&tx_id, tx);
+                        if !existed {
                             self.remaining += 1;
                         }
                     }
@@ -1506,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_stashed_replacement_does_not_block_child_after_snapshot_pop() {
+    fn test_live_stashed_replacement_blocks_superseded_head_and_child() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
         let sender_a = Address::with_last_byte(0x01);
@@ -1546,8 +1591,10 @@ mod tests {
         );
         pool.add_transaction(a0_rep, 0);
 
-        // Yield original snapshot `a0`, then receive `a1` at tip 1.
-        assert_eq!(best.next().unwrap().hash(), a0.hash());
+        // Superseded snapshot `a0` is evicted and stashed `a0_rep` is not yielded.
+        assert!(best.next().is_none());
+
+        // A child `a1` at tip 1 stays blocked behind stashed `a0_rep` (no nonce gap).
         let a1 = f.validated_arc(
             MockTransaction::eip1559()
                 .set_sender(sender_a)
@@ -1556,13 +1603,9 @@ mod tests {
                 .set_priority_fee(1)
                 .clone(),
         );
-        pool.add_transaction(a1.clone(), 0);
+        pool.add_transaction(a1, 0);
 
-        assert_eq!(
-            best.next().map(|tx| *tx.hash()),
-            Some(*a1.hash()),
-            "a1 must not stay blocked behind a stashed replacement for already-popped a0"
-        );
+        assert!(best.next().is_none(), "a1 must remain blocked behind stashed replacement a0_rep");
     }
 
     /// Reference model of `BestTransactions` using explicit `BTreeMap` + `BTreeSet` matching
@@ -1613,14 +1656,16 @@ mod tests {
                         let tx_id = *tx.transaction.id();
                         let stash = !self.allow_out_of_order &&
                             self.last_priority.as_ref().is_some_and(|lp| &tx.priority > lp);
+                        if let Some(prev) = self.all.insert(tx_id, tx.clone()) {
+                            self.independent.remove(&prev);
+                        }
                         if !stash &&
                             !tx_id
                                 .unchecked_ancestor()
                                 .is_some_and(|anc| self.all.contains_key(&anc))
                         {
-                            self.independent.insert(tx.clone());
+                            self.independent.insert(tx);
                         }
-                        self.all.insert(tx_id, tx);
                     }
                     Err(TryRecvError::Lagged(_)) => {}
                     Err(_) => break,
@@ -1795,13 +1840,161 @@ mod tests {
             reference.rx = None;
             reference.last_priority = None;
             let (_, upper) = best.size_hint();
+            let exp_upper = reference.all.len();
             let got_rest: Vec<_> = best.map(|tx| *tx.hash()).collect();
             let mut exp_rest = Vec::new();
             while let Some(tx) = reference.next() {
                 exp_rest.push(*tx.hash());
             }
             prop_assert_eq!(&got_rest, &exp_rest);
+            prop_assert_eq!(upper, Some(exp_upper));
             prop_assert!(upper.unwrap() >= got_rest.len());
         }
+    }
+
+    #[test]
+    fn test_live_replacement_replaces_independent_and_preserves_size_hint() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx0 = MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_tx0 = Arc::new(f.validated(tx0));
+        let sender = valid_tx0.sender();
+        pool.add_transaction(valid_tx0.clone(), 0);
+
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        let tx0_rep = MockTransaction::eip1559()
+            .with_sender(sender)
+            .with_nonce(0)
+            .with_priority_fee(20)
+            .with_max_fee(20);
+        let valid_tx0_rep = Arc::new(f.validated(tx0_rep));
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: valid_tx0_rep.clone(),
+                priority: Priority::Value(20),
+            })
+            .unwrap();
+
+        let yielded = best.next().expect("replacement tx0 should be yielded");
+        assert_eq!(yielded.hash(), valid_tx0_rep.hash());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(0)));
+        assert!(best.next().is_none());
+
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+        assert_eq!(best.next().unwrap().hash(), valid_tx0.hash());
+
+        let tx2_old = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(5)
+                    .with_max_fee(5),
+            ),
+        );
+        let tx1 = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(1)
+                    .with_priority_fee(15)
+                    .with_max_fee(15),
+            ),
+        );
+        let tx2_new = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(6)
+                    .with_max_fee(6),
+            ),
+        );
+
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 2,
+                transaction: tx2_old,
+                priority: Priority::Value(5),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 3,
+                transaction: tx1.clone(),
+                priority: Priority::Value(15),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 4,
+                transaction: tx2_new.clone(),
+                priority: Priority::Value(6),
+            })
+            .unwrap();
+
+        assert_eq!(best.next().unwrap().hash(), tx1.hash());
+        best.no_updates();
+        let (_, upper) = best.size_hint();
+        let rest: Vec<_> = best.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].hash(), tx2_new.hash());
+        assert_eq!(upper, Some(1));
+    }
+
+    #[test]
+    fn test_live_stashed_replacement_removes_superseded_independent() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx_high =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(100).with_max_fee(100);
+        let tx_low =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_high = Arc::new(f.validated(tx_high));
+        let valid_low = Arc::new(f.validated(tx_low));
+        let low_sender = valid_low.sender();
+        pool.add_transaction(valid_high.clone(), 0);
+        pool.add_transaction(valid_low, 0);
+
+        let mut best = pool.best();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        assert_eq!(best.next().unwrap().hash(), valid_high.hash());
+
+        let tx_low_rep = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(low_sender)
+                    .with_nonce(0)
+                    .with_priority_fee(200)
+                    .with_max_fee(200),
+            ),
+        );
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: tx_low_rep,
+                priority: Priority::Value(200),
+            })
+            .unwrap();
+
+        assert!(best.next().is_none());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(1)));
     }
 }
