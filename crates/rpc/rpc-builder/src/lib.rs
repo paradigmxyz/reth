@@ -19,7 +19,9 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use crate::{auth::AuthRpcModule, error::WsHttpSamePortError, metrics::RpcRequestMetrics};
+use crate::{
+    auth::AuthRpcModule, cors::OriginPolicy, error::WsHttpSamePortError, metrics::RpcRequestMetrics,
+};
 use alloy_network::{Ethereum, IntoWallet};
 use alloy_provider::{fillers::RecommendedFillers, Provider, ProviderBuilder, WsConnect};
 use alloy_rpc_client::{ClientBuilder, RpcClient};
@@ -71,7 +73,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tower_http::{cors::CorsLayer, validate_request::ValidateRequestHeaderLayer};
+use tower_http::validate_request::ValidateRequestHeaderLayer;
 
 pub use cors::CorsDomainError;
 
@@ -1383,11 +1385,6 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         self.rpc_metrics_enabled
     }
 
-    /// Creates the [`CorsLayer`] if any
-    fn maybe_cors_layer(cors: Option<String>) -> Result<Option<CorsLayer>, CorsDomainError> {
-        cors.as_deref().map(cors::create_cors_layer).transpose()
-    }
-
     /// Creates the `Host` validation layer unless any host is allowed on `addr`.
     fn maybe_host_layer(
         vhosts: Option<&str>,
@@ -1485,33 +1482,41 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
             self.http_server_config.is_some() &&
             self.ws_server_config.is_some()
         {
-            let cors = match (self.ws_cors_domains.as_ref(), self.http_cors_domains.as_ref()) {
-                (Some(ws_cors), Some(http_cors)) => {
-                    if cors::origin_set(ws_cors)? != cors::origin_set(http_cors)? {
-                        return Err(WsHttpSamePortError::ConflictingCorsDomains {
-                            http_cors_domains: Some(http_cors.clone()),
-                            ws_cors_domains: Some(ws_cors.clone()),
-                        }
-                        .into());
+            let ws_domains = self.ws_cors_domains.as_deref();
+            let http_domains = self.http_cors_domains.as_deref();
+            let explicit_origins = if let (Some(ws), Some(http)) = (ws_domains, http_domains) {
+                let ws = OriginPolicy::new(Some(ws))?;
+                let http = OriginPolicy::new(Some(http))?;
+                if ws != http {
+                    return Err(WsHttpSamePortError::ConflictingCorsDomains {
+                        http_cors_domains: self.http_cors_domains,
+                        ws_cors_domains: self.ws_cors_domains,
                     }
-                    Some(ws_cors)
+                    .into());
                 }
-                (a, b) => a.or(b),
-            }
-            .cloned();
+                Some((http, ws))
+            } else {
+                None
+            };
 
             // we merge this into one server using the http setup
             modules.config.ensure_ws_http_identical()?;
 
             if let Some(config) = self.http_server_config {
+                let host_layer =
+                    Self::maybe_host_layer(self.http_vhosts.as_deref(), http_socket_addr)?;
+                let (http_origins, ws_origins) = match explicit_origins {
+                    Some(origins) => origins,
+                    None => {
+                        let origins = OriginPolicy::new(ws_domains.or(http_domains))?;
+                        (origins.clone(), origins)
+                    }
+                };
                 let server = ServerBuilder::new()
                     .set_http_middleware(
                         tower::ServiceBuilder::new()
-                            .option_layer(Self::maybe_host_layer(
-                                self.http_vhosts.as_deref(),
-                                http_socket_addr,
-                            )?)
-                            .option_layer(Self::maybe_cors_layer(cors.clone())?)
+                            .option_layer(host_layer)
+                            .option_layer(http_origins.into_cors_layer())
                             .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                             .option_layer(Self::maybe_decompression_layer(
                                 self.http_max_request_body_size,
@@ -1522,9 +1527,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                                 self.http_disable_compression,
                                 self.http_compression_algorithms.as_deref(),
                             ))
-                            .layer(ValidateRequestHeaderLayer::custom(
-                                cors::WsOriginValidator::new(cors.as_deref())?,
-                            )),
+                            .layer(ValidateRequestHeaderLayer::custom(ws_origins)),
                     )
                     .set_rpc_middleware(
                         RpcServiceBuilder::default()
@@ -1572,15 +1575,14 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         let mut http_server = None;
 
         if let Some(config) = self.ws_server_config {
+            let origins = OriginPolicy::new(self.ws_cors_domains.as_deref())?;
             let server = ServerBuilder::new()
                 .set_config(config.ws_only().build())
                 .set_http_middleware(
                     tower::ServiceBuilder::new()
-                        .option_layer(Self::maybe_cors_layer(self.ws_cors_domains.clone())?)
+                        .option_layer(origins.clone().into_cors_layer())
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
-                        .layer(ValidateRequestHeaderLayer::custom(cors::WsOriginValidator::new(
-                            self.ws_cors_domains.as_deref(),
-                        )?)),
+                        .layer(ValidateRequestHeaderLayer::custom(origins)),
                 )
                 .set_rpc_middleware(
                     RpcServiceBuilder::default()
@@ -1612,7 +1614,9 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                             self.http_vhosts.as_deref(),
                             http_socket_addr,
                         )?)
-                        .option_layer(Self::maybe_cors_layer(self.http_cors_domains.clone())?)
+                        .option_layer(
+                            OriginPolicy::new(self.http_cors_domains.as_deref())?.into_cors_layer(),
+                        )
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                         .option_layer(Self::maybe_decompression_layer(
                             self.http_max_request_body_size,

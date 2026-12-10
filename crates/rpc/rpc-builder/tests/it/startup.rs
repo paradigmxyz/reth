@@ -188,10 +188,20 @@ async fn test_launch_same_port_different_cors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ws_upgrade_origin_allowlist() {
     for with_jwt in [false, true] {
-        for domains in [None, Some("*"), Some("https://allowed.example")] {
-            for (same_port, http_domains, ws_domains) in
-                [(false, None, domains), (true, domains, None), (true, None, domains)]
-            {
+        for (domains, equivalent_domains) in [
+            (None, None),
+            (Some("*"), Some(" * ")),
+            (
+                Some("https://allowed.example"),
+                Some(" https://allowed.example,https://allowed.example"),
+            ),
+        ] {
+            for (same_port, http_domains, ws_domains) in [
+                (false, None, domains),
+                (true, domains, None),
+                (true, None, domains),
+                (true, domains, equivalent_domains),
+            ] {
                 let secret = with_jwt.then(JwtSecret::random);
                 let token = secret.map(|secret| {
                     secret
