@@ -95,7 +95,6 @@ fdlimit.workspace = true
 toml = { workspace = true, features = ["display"] }
 
 # tui
-comfy-table.workspace = true
 crossterm.workspace = true
 ratatui = { workspace = true, features = ["crossterm"] }
 
