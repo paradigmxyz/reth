@@ -9,7 +9,7 @@ use crate::{
 };
 use byteorder::{ByteOrder, NativeEndian};
 use mem::size_of;
-use reth_concurrency::sync::time::sleep;
+use reth_concurrency::sync::{mpsc::sync_channel, time::sleep};
 use std::{
     ffi::CString,
     fmt::{self, Debug},
@@ -17,7 +17,7 @@ use std::{
     ops::{Bound, RangeBounds},
     path::Path,
     ptr,
-    sync::{mpsc::sync_channel, Arc},
+    sync::Arc,
     time::Duration,
 };
 use tracing::warn;
@@ -118,7 +118,7 @@ impl Environment {
     pub fn begin_rw_txn(&self) -> Result<Transaction<RW>> {
         let mut warned = false;
         let txn = loop {
-            let (tx, rx) = sync_channel(usize::from(cfg!(all(feature = "fuzz", dst))));
+            let (tx, rx) = sync_channel(0);
             self.txn_manager().send_message(TxnManagerMessage::Begin {
                 parent: TxnPtr(ptr::null_mut()),
                 flags: RW::OPEN_FLAGS,

@@ -3,10 +3,11 @@ use crate::{
     error::{mdbx_result, Result},
     CommitLatency,
 };
-use std::{fmt, ptr, sync::mpsc::SyncSender};
-
-#[cfg(not(all(feature = "fuzz", dst)))]
-use std::sync::mpsc::{sync_channel, Receiver};
+use reth_concurrency::sync::{
+    mpsc::{sync_channel, Receiver, SyncSender},
+    thread,
+};
+use std::{fmt, ptr};
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct TxnPtr(pub(crate) *mut ffi::MDBX_txn);
@@ -36,16 +37,8 @@ impl fmt::Debug for TxnManagerMessage {
 ///   corresponding [`TxnManagerMessage`]
 /// - Aborting long-lived read transactions (if the `read-tx-timeouts` feature is enabled and
 ///   `TxnManager::new_with_max_read_transaction_duration` is called)
-///
-/// Under `fuzz` plus `--cfg dst`, write transactions run inline on the simulation's single OS
-/// thread to preserve MDBX's write-transaction thread affinity.
 #[derive(Debug)]
 pub(crate) struct TxnManager {
-    #[cfg(all(feature = "fuzz", dst))]
-    env: EnvPtr,
-    #[cfg(all(feature = "fuzz", dst))]
-    owner: std::thread::ThreadId,
-    #[cfg(not(all(feature = "fuzz", dst)))]
     sender: SyncSender<TxnManagerMessage>,
     #[cfg(feature = "read-tx-timeouts")]
     read_transactions: Option<read_transactions::ReadTransactionMonitor>,
@@ -53,38 +46,24 @@ pub(crate) struct TxnManager {
 
 impl TxnManager {
     pub(crate) fn new(env: EnvPtr) -> Self {
-        #[cfg(all(feature = "fuzz", dst))]
-        {
-            // Native MDBX write transactions must begin and finish on the same OS thread.
-            Self {
-                env,
-                owner: std::thread::current().id(),
-                #[cfg(feature = "read-tx-timeouts")]
-                read_transactions: None,
-            }
-        }
-        #[cfg(not(all(feature = "fuzz", dst)))]
-        {
-            let (tx, rx) = sync_channel(0);
-            let txn_manager = Self {
-                sender: tx,
-                #[cfg(feature = "read-tx-timeouts")]
-                read_transactions: None,
-            };
+        let (tx, rx) = sync_channel(0);
+        let txn_manager = Self {
+            sender: tx,
+            #[cfg(feature = "read-tx-timeouts")]
+            read_transactions: None,
+        };
 
-            txn_manager.start_message_listener(env, rx);
+        txn_manager.start_message_listener(env, rx);
 
-            txn_manager
-        }
+        txn_manager
     }
 
-    /// Spawns a new [`std::thread`] that listens to incoming [`TxnManagerMessage`] messages,
+    /// Spawns a new thread that listens to incoming [`TxnManagerMessage`] messages,
     /// executes an FFI function, and returns the result on the provided channel.
     ///
     /// - [`TxnManagerMessage::Begin`] opens a new transaction with [`ffi::mdbx_txn_begin_ex`]
     /// - [`TxnManagerMessage::Abort`] aborts a transaction with [`ffi::mdbx_txn_abort`]
     /// - [`TxnManagerMessage::Commit`] commits a transaction with [`ffi::mdbx_txn_commit_ex`]
-    #[cfg(not(all(feature = "fuzz", dst)))]
     fn start_message_listener(&self, env: EnvPtr, rx: Receiver<TxnManagerMessage>) {
         let task = move || {
             let env = env;
@@ -133,43 +112,11 @@ impl TxnManager {
                 }
             }
         };
-        std::thread::Builder::new().name("mdbx-rs-txn-mgr".to_string()).spawn(task).unwrap();
+        thread::Builder::new().name("mdbx-rs-txn-mgr".to_string()).spawn(task).unwrap();
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     pub(crate) fn send_message(&self, message: TxnManagerMessage) {
         self.sender.send(message).unwrap()
-    }
-
-    #[cfg(all(feature = "fuzz", dst))]
-    pub(crate) fn send_message(&self, message: TxnManagerMessage) {
-        // MDBX requires write begin and finish on the same OS thread even with NOSTICKYTHREADS.
-        assert_eq!(
-            self.owner,
-            std::thread::current().id(),
-            "native MDBX simulation must stay on one OS thread"
-        );
-        match message {
-            TxnManagerMessage::Begin { parent, flags, sender } => {
-                let mut txn = ptr::null_mut();
-                let res = mdbx_result(unsafe {
-                    ffi::mdbx_txn_begin_ex(self.env.0, parent.0, flags, &mut txn, ptr::null_mut())
-                })
-                .map(|_| TxnPtr(txn));
-                sender.send(res).unwrap();
-            }
-            TxnManagerMessage::Abort { tx, sender } => {
-                sender.send(mdbx_result(unsafe { ffi::mdbx_txn_abort(tx.0) })).unwrap();
-            }
-            TxnManagerMessage::Commit { tx, sender } => {
-                let mut latency = CommitLatency::new();
-                let res = mdbx_result(unsafe {
-                    ffi::mdbx_txn_commit_ex(tx.0, latency.mdbx_commit_latency())
-                })
-                .map(|value| (value, latency));
-                sender.send(res).unwrap();
-            }
-        }
     }
 }
 
