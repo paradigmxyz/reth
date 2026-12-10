@@ -193,7 +193,10 @@ pub trait EthApi<
     ) -> RpcResult<Option<T>>;
 
     /// Returns all transactions in the local pending pool.
-    #[method(name = "pendingTransactions")]
+    ///
+    /// Converting and serializing the whole pending subpool scales with its size, so the call runs
+    /// on the blocking pool instead of an async worker.
+    #[method(name = "pendingTransactions", blocking)]
     fn pending_transactions(&self) -> RpcResult<Vec<T>>;
 
     /// Returns the receipt of a transaction by transaction hash.
