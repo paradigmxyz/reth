@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(evm.precompiles().precompile_ids(), before);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn moves_isolate_cached_outputs_without_disabling_caching() {
         let spec = SpecId::OSAKA;
         let identity = Address::with_last_byte(4);
@@ -545,7 +545,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn caches_successful_precompile_output() {
         let cache_map = PrecompileCacheMap::default();
         let mut provider = CachedPrecompileProvider::new(
@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(output.bytes(), b"cached-input");
         assert_eq!(hit_gas.spent(), 18);
     }
-    #[test]
+    #[reth_concurrency::test]
     fn identity_cache_obeys_input_size_boundary() {
         let cache = PrecompileCacheMap::default();
         let mut provider = CachedPrecompileProvider::new(
@@ -640,7 +640,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn caller_dependent_precompiles_are_not_cached() {
         let spec = SpecId::OSAKA;
         let custom = Address::with_last_byte(0x40);
