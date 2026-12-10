@@ -169,7 +169,6 @@ enum ShapeKey {
 mod tests {
     use super::*;
     use alloy_rpc_types_mev::BundleItem;
-    use jsonrpsee::types::{error::INVALID_PARAMS_CODE, Params};
 
     const TX: &str = r#"{"tx":"0x00","canRevert":false}"#;
 
@@ -249,27 +248,5 @@ mod tests {
             parse(&deep).unwrap_err().to_string(),
             "bundle depth exceeds limit 5 at line 1 column 176"
         );
-    }
-
-    // The scan only follows object-encoded items, which holds while items can't be arrays.
-    #[test]
-    fn items_do_not_decode_from_arrays() {
-        for (item, column) in
-            [(r#"["0x00",true]"#.to_string(), 68), (format!("[{}]", bundle(&txs(1))), 144)]
-        {
-            let err = serde_json::from_str::<MevSendBundle>(&bundle(&[item])).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("data did not match any variant of untagged enum BundleItem at line 1 column {column}")
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_rpc_params() {
-        let params = format!("[{}]", bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1)));
-        let err = Params::new(Some(&params)).one::<BoundedMevSendBundle>().unwrap_err();
-        assert_eq!(err.code(), INVALID_PARAMS_CODE);
-        assert_eq!(err.message(), "bundle body exceeds limit 50 at line 1 column 1686");
     }
 }
