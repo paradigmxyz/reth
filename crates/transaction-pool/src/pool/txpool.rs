@@ -49,10 +49,6 @@ use std::{
 };
 use tracing::{trace, warn};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-// TODO: Inlined diagram due to a bug in aquamarine library, should become an include when it's
-// fixed. See https://github.com/mersinvald/aquamarine/issues/50
-// include_mmd!("docs/mermaid/txpool.mmd")
 /// A pool that manages transactions.
 ///
 /// This pool maintains the state of all transactions and stores them accordingly.
@@ -73,10 +69,10 @@ use tracing::{trace, warn};
 ///   discard([discard])
 ///   production([Block Production])
 ///   new([New Block])
-///   A[Incoming Tx] --> B[Validation] -->|ins
+///   A[Incoming Tx] --> B[Validation] -->|insert| pool
 ///   pool --> |if ready + blobfee too low| B4
 ///   pool --> |if ready| B1
-///   pool --> |if ready + basfee too low| B2
+///   pool --> |if ready + basefee too low| B2
 ///   pool --> |nonce gap or lack of funds| B3
 ///   pool --> |update| pool
 ///   B1 --> |best| production
