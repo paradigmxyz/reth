@@ -1164,16 +1164,28 @@ struct CellSidecarFile {
 }
 
 // A sidecar decoded from its blob file.
-pub(super) enum StoredSidecar {
+pub(crate) enum StoredSidecar {
     Full(BlobTransactionSidecarVariant),
     Cells(BlobTransactionCellSidecar),
 }
 
 impl StoredSidecar {
-    fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
+    pub(crate) fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
         match data.split_first() {
             Some((&CELL_SIDECAR_TAG, mut cells)) => decode_cells(&mut cells).map(Self::Cells),
             _ => BlobTransactionSidecarVariant::rlp_decode_fields(&mut &data[..]).map(Self::Full),
+        }
+    }
+
+    // Encodes the sidecar as its blob file, the inverse of `decode`.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Full(sidecar) => {
+                let mut buf = Vec::with_capacity(sidecar.rlp_encoded_fields_length());
+                sidecar.rlp_encode_fields(&mut buf);
+                buf
+            }
+            Self::Cells(cells) => encode_cells(cells),
         }
     }
 }
