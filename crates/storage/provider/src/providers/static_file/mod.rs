@@ -101,7 +101,7 @@ mod tests {
     use reth_db_api::{transaction::DbTxMut, CanonicalHeaders, HeaderNumbers, Headers};
     use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned};
     use reth_nippy_jar::NippyJarError;
-    use reth_primitives_traits::{Account, StorageEntry};
+    use reth_primitives_traits::Account;
     use reth_static_file_types::{
         find_fixed_range, SegmentRangeInclusive, DEFAULT_BLOCKS_PER_STATIC_FILE,
     };
@@ -1215,6 +1215,8 @@ mod tests {
             let entry = result.unwrap();
             assert_eq!(entry.key, test_key);
             assert_eq!(entry.value, U256::from(9));
+            let key = (2, test_address).into();
+            assert_eq!(sf_rw.storage_changeset_by_address(key).unwrap(), [(key, entry)]);
 
             let result = sf_rw.get_storage_before_block(1, test_address, test_key).unwrap();
             assert!(result.is_none());
@@ -1228,12 +1230,7 @@ mod tests {
             assert_eq!(entry.key, other_key);
 
             assert_eq!(sf_rw.get_storage_before_block(0, test_address, B256::ZERO).unwrap(), None);
-            let key = (2, test_address).into();
-            assert_eq!(
-                sf_rw.storage_changeset_by_address(key).unwrap(),
-                vec![(key, StorageEntry::new(test_key, U256::from(9)))],
-            );
-            for key in [(1, test_address), (2, missing_address), (3, test_address)] {
+            for key in [(1, test_address), (3, test_address)] {
                 assert!(sf_rw.storage_changeset_by_address(key.into()).unwrap().is_empty());
             }
         }

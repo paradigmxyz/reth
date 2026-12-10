@@ -195,7 +195,7 @@ fn db_list_trie_rows_across_storage_layouts() {
 fn db_get_static_file_storage_changesets_by_address() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path().to_str().unwrap();
-    let first = Address::with_last_byte(1);
+    let first = Address::ZERO;
     let second = Address::with_last_byte(2);
     let genesis = json!({
         "config": { "chainId": DEV.chain.id() },
@@ -205,21 +205,14 @@ fn db_get_static_file_storage_changesets_by_address() {
         }
     })
     .to_string();
-    reth_ok(&["init", "--chain", &genesis, "--datadir", datadir, "--storage.v2=true"]);
+    let run = |cmd, args: &[&str]| {
+        reth_ok(&[&[cmd, "--chain", &genesis, "--datadir", datadir], args].concat())
+    };
+    run("init", &["--storage.v2=true"]);
 
     let get = |address| {
         let key = json!([0, address]).to_string();
-        let rows = reth_ok(&[
-            "db",
-            "--chain",
-            &genesis,
-            "--datadir",
-            datadir,
-            "get",
-            "static-file",
-            "storage-change-sets",
-            &key,
-        ]);
+        let rows = run("db", &["get", "static-file", "storage-change-sets", &key]);
         serde_json::from_str::<Value>(&rows).unwrap()
     };
     let row = |address, slot| {
@@ -227,5 +220,5 @@ fn db_get_static_file_storage_changesets_by_address() {
     };
     assert_eq!(get(first), json!([row(first, 0), row(first, 1), row(first, 2)]));
     assert_eq!(get(second), json!([row(second, 0)]));
-    assert_eq!(get(Address::ZERO), json!([]));
+    assert_eq!(get(Address::with_last_byte(3)), json!([]));
 }
