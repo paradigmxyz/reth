@@ -37,7 +37,7 @@ use reth_tasks::Runtime;
 use reth_transaction_pool::{BestTransactions, TransactionPool};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, Ordering},
         Arc,
     },
     time::{Instant, SystemTime},
@@ -1120,6 +1120,7 @@ where
             // EIP-8070 has a block builder fetch every blob tx in full for good, which a custody of
             // every column makes the network do.
             self.inner.builds_blocks.store(true, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             self.inner.cell_custody.set(BlobCellMask::ALL);
         }
         Ok(self.inner.beacon_consensus.fork_choice_updated(state, payload_attrs).await?)
@@ -1128,8 +1129,9 @@ where
     // Hands the consensus client's custody to the network, unless this node builds blocks.
     fn set_cell_custody(&self, custody: BlobCellMask) {
         self.inner.cell_custody.set(custody);
-        // Checked after the write, so a first payload build racing with it still ends at every
-        // column.
+        // Fenced like the first payload build, so a build racing with this write still ends at
+        // every column.
+        fence(Ordering::SeqCst);
         if self.inner.builds_blocks.load(Ordering::SeqCst) {
             self.inner.cell_custody.set(BlobCellMask::ALL);
         }
