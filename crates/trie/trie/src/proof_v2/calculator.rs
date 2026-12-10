@@ -1,28 +1,20 @@
-//! Proof calculation version 2 using leaf data and cached branch hashes.
-//!
-//! This module provides a rewritten proof calculator that:
-//! - Combines hashed account or storage leaves with cached branch hashes from a trie cursor.
-//! - Recalculates subtries containing proof targets or changed keys instead of using cached hashes.
-//! - Returns proof nodes in depth-first post-order (children before parents).
-//! - Automatically resets after each calculation
-//! - Re-uses cursors across calculations
-//! - Supports generic value types with lazy evaluation
+//! Proof V2 retention over a depth-first trie node traversal.
 
-use super::{iter_sub_trie_targets, node::*, value::*, SubTrieTargets, TRACE_TARGET};
+use super::{
+    iter::{Traversal, TrieNodeIterState},
+    iter_sub_trie_targets,
+    value::*,
+    SubTrieTargets, TargetsCursor, TRACE_TARGET,
+};
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
     trie_cursor::{depth_first, TrieCursor, TrieStorageCursor},
 };
 use alloy_primitives::{keccak256, B256, U256};
 use alloy_rlp::Encodable;
-use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{
-    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, ProofTrieNode, ProofV2Target,
-    RlpNode, TrieNode,
-};
-use std::{cmp::Ordering, sync::Arc};
-use tracing::{error, instrument, trace};
+use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target};
+use tracing::instrument;
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
 const RLP_ENCODE_BUF_SIZE: usize = 1024;
@@ -40,65 +32,18 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// - Re-uses cursors from one calculation to the next
 #[derive(Debug)]
 pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
-    /// Trie cursor for traversing stored branch nodes.
-    trie_cursor: TC,
-    /// Hashed cursor for iterating over leaf data.
-    hashed_cursor: HC,
-    /// Branches which are currently in the process of being constructed, each being a child of
-    /// the previous one.
-    branch_stack: Vec<ProofTrieBranch>,
-    /// The path of the last branch in `branch_stack`.
-    branch_path: Nibbles,
-    /// Children of branches in the `branch_stack`.
-    ///
-    /// Each branch in `branch_stack` tracks which children are in this stack using its
-    /// `state_mask`; the number of children the branch has in this stack is equal to the number of
-    /// bits set in its `state_mask`.
-    ///
-    /// The children for the bottom branch in `branch_stack` are found at the bottom of this stack,
-    /// and so on. When a branch is removed from `branch_stack` its children are removed from this
-    /// one, and the branch is pushed onto this stack in their place (see [`Self::pop_branch`].
-    ///
-    /// Given that keys are consumed in lexicographical order, only the last child on the stack
-    /// can still require structural changes (e.g. splitting its short key when inserting a new
-    /// branch). Once a child is finalized, [`Self::commit_last_child`] converts it to a
-    /// [`ProofTrieBranchChild::RlpNode`] if retained for the proof. Unretained children can remain
-    /// unencoded anywhere on the stack until [`Self::pop_branch`], giving deferred encoders more
-    /// time for async work.
-    child_stack: Vec<ProofTrieBranchChild<VE::DeferredEncoder>>,
-    /// Cached branch data pulled from the `trie_cursor`. The calculator will use the cached
-    /// [`BranchNodeCompact::hashes`] to skip over the calculation of sub-tries in the overall
-    /// trie. The cached hashes cannot be used for any paths which are prefixes of a proof target.
-    cached_branch_stack: Vec<(Nibbles, BranchNodeCompact)>,
-    /// The proofs which will be returned from the calculation. This gets taken at the end of every
-    /// proof call.
-    retained_proofs: Vec<ProofTrieNode>,
-    /// Free-list of re-usable buffers of [`RlpNode`]s, used for encoding branch nodes to RLP.
-    ///
-    /// We are generally able to re-use these buffers across different branch nodes for the
-    /// duration of a proof calculation, but occasionally we will lose one when a branch
-    /// node is returned as a `ProofTrieNode`.
-    rlp_nodes_bufs: Vec<Vec<RlpNode>>,
-    /// Re-usable byte buffer, used for RLP encoding.
+    iter: TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     rlp_encode_buf: Vec<u8>,
-    /// Prefix set for tracking changed keys.
-    prefix_set: PrefixSet,
+    retained_proofs: Vec<ProofTrieNode>,
 }
 
 impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
     /// Create a new [`ProofCalculator`] instance for calculating account proofs.
     pub fn new(trie_cursor: TC, hashed_cursor: HC) -> Self {
         Self {
-            trie_cursor,
-            hashed_cursor,
-            branch_stack: Vec::<_>::with_capacity(64),
-            branch_path: Nibbles::new(),
-            child_stack: Vec::<_>::with_capacity(64),
-            cached_branch_stack: Vec::<_>::with_capacity(64),
-            retained_proofs: Vec::<_>::with_capacity(32),
-            rlp_nodes_bufs: Vec::<_>::with_capacity(8),
-            rlp_encode_buf: Vec::<_>::with_capacity(RLP_ENCODE_BUF_SIZE),
-            prefix_set: PrefixSet::default(),
+            iter: TrieNodeIterState::new(trie_cursor, hashed_cursor),
+            rlp_encode_buf: Vec::with_capacity(RLP_ENCODE_BUF_SIZE),
+            retained_proofs: Vec::with_capacity(32),
         }
     }
 
@@ -107,13 +52,13 @@ impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
     /// When given, all cached hashes matching the [`PrefixSet`] will be invalidated and their
     /// subtries recalculated.
     pub fn with_prefix_set(mut self, prefix_set: PrefixSet) -> Self {
-        self.prefix_set = prefix_set;
+        self.set_prefix_set(prefix_set);
         self
     }
 
     /// Replaces the changed-key prefixes applied to subsequent calculations.
     pub(super) fn set_prefix_set(&mut self, prefix_set: PrefixSet) {
-        self.prefix_set = prefix_set;
+        self.iter.set_prefix_set(prefix_set);
     }
 }
 
@@ -123,1362 +68,38 @@ where
     HC: HashedCursor,
     VE: LeafValueEncoder<Value = HC::Value>,
 {
-    /// Takes a re-usable `RlpNode` buffer from the internal free-list, or allocates a new one if
-    /// the free-list is empty.
-    ///
-    /// The returned Vec will have a length of zero.
-    fn take_rlp_nodes_buf(&mut self) -> Vec<RlpNode> {
-        self.rlp_nodes_bufs
-            .pop()
-            .map(|mut buf| {
-                buf.clear();
-                buf
-            })
-            .unwrap_or_else(|| Vec::with_capacity(16))
-    }
-
-    // Returns zero if `branch_stack` is empty, one otherwise.
-    //
-    // This is used when working with the `ext_len` field of [`ProofTrieBranch`]. The `ext_len` is
-    // calculated by taking the difference of the current `branch_path` and the new branch's path;
-    // if the new branch has a parent branch (ie `branch_stack` is not empty) then 1 is subtracted
-    // from the `ext_len` to account for the child's nibble on the parent.
-    #[inline]
-    const fn maybe_parent_nibble(&self) -> usize {
-        !self.branch_stack.is_empty() as usize
-    }
-
-    /// Returns true if the proof of a node at the given path should be retained. A node is retained
-    /// if its path is a prefix of any target.
-    ///
-    /// This may move the `targets` iterator forward if the given path comes after the current
-    /// target.
-    ///
-    /// This method takes advantage of the [`std::slice::Iter`] component of [`TargetsCursor`] to
-    /// check the minimum number of targets. In general it looks at a current target and the next
-    /// target simultaneously, forming an end-exclusive range.
-    ///
-    /// ```text
-    /// * Given targets: [ 0x012, 0x045, 0x678 ]
-    /// * targets.current() returns:
-    ///     - (0x012, Some(0x045)): covers (0x012..0x045)
-    ///     - (0x045, Some(0x678)): covers (0x045..0x678)
-    ///     - (0x678, None): covers (0x678..)
-    /// ```
-    ///
-    /// As long as the path which is passed in lies within that range we can continue to use the
-    /// current target. Once the path goes beyond that range (ie path >= next target) then we can be
-    /// sure that no further paths will be in the range, and we can iterate forward.
-    ///
-    /// ```text
-    /// * Given:
-    ///     - path: 0x04
-    ///     - targets.current() returns (0x012, Some(0x045))
-    ///
-    /// * 0x04 comes _after_ 0x045 in depth-first order, so (0x012..0x045) does not contain 0x04.
-    ///
-    /// * targets.next() is called.
-    ///
-    /// * targets.current() now returns (0x045, Some(0x678)). This does contain 0x04.
-    ///
-    /// * 0x04 is a prefix of 0x045, and so is retained.
-    /// ```
-    #[instrument(
-        target = TRACE_TARGET,
-        level = "trace",
-        skip_all,
-        fields(?path, ?check_parent_path),
-        ret,
-    )]
-    fn should_retain<'a>(
-        &self,
-        targets: &mut Option<TargetsCursor<'a>>,
-        path: &Nibbles,
-        check_parent_path: bool,
-    ) -> bool {
-        // If no targets are given then we never retain anything
-        let Some(targets) = targets.as_mut() else { return false };
-
-        let (mut lower, mut upper) = targets.current();
-
-        loop {
-            // If the node in question is a prefix of the target then we do not iterate targets
-            // further.
-            //
-            // Even if the node is a prefix of the target's key, a target with a parent path only
-            // retains nodes strictly below that already-revealed parent.
-            //
-            // _However_ even if the node doesn't match one target due to its parent path, it may
-            // match other targets whose keys match this node. So we search forwards and backwards
-            // for all targets which might match this node.
-            //
-            // For example, given a branch 0xabc, with children at 0, 1, and 2, and targets:
-            // - key: 0xabc0, parent path length: 1
-            // - key: 0xabc1, parent path length: 0
-            // - key: 0xabc2, parent path length: 3 <-- current
-            // - key: 0xabc3, parent path length: 2
-            //
-            // When the branch node at 0xabc is visited it will be after the targets has iterated
-            // forward to 0xabc2 (because all children will have been visited already). At this
-            // point the target for 0xabc2 will not match the branch due to its prefix, but any of
-            // the other targets would, so we need to check those as well.
-            if lower.key_nibbles.starts_with(path) {
-                let is_below_parent = |target: &ProofV2Target| {
-                    target.parent.path_len().is_none_or(|len| path.len() > len)
-                };
-                return !check_parent_path ||
-                    (is_below_parent(lower) ||
-                        targets
-                            .skip_iter()
-                            .take_while(|target| target.key_nibbles.starts_with(path))
-                            .any(is_below_parent) ||
-                        targets
-                            .rev_iter()
-                            .take_while(|target| target.key_nibbles.starts_with(path))
-                            .any(is_below_parent))
-            }
-
-            // If the path isn't in the current range then iterate forward until it is (or until
-            // there is no upper bound, indicating unbounded).
-            if upper
-                .is_some_and(|upper| depth_first::cmp(path, &upper.key_nibbles) != Ordering::Less)
-            {
-                (lower, upper) = targets.next();
-                trace!(target: TRACE_TARGET, target = ?lower, "upper target <= path, next target");
-            } else {
-                return false
-            }
-        }
-    }
-
-    /// Takes a child which has been removed from the `child_stack` and converts it to an
-    /// [`RlpNode`], retaining it as a proof node.
-    ///
-    /// Calling this method indicates that the child will not undergo any further modifications.
-    ///
-    /// The caller has already determined via [`Self::should_retain`] that this child is retained.
-    /// That decision must not be re-evaluated here, because `should_retain` advances the `targets`
-    /// cursor. Children which are not retained are converted later, in [`Self::pop_branch`].
-    fn commit_child(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'_>>,
-        child_path: Nibbles,
-        child: ProofTrieBranchChild<VE::DeferredEncoder>,
-    ) -> Result<RlpNode, StateProofError> {
-        // An already encoded child only needs an extension if it has been rebased upward.
-        if matches!(&child, ProofTrieBranchChild::RlpNode { .. }) {
-            self.rlp_encode_buf.clear();
-            return child.into_rlp(&mut self.rlp_encode_buf).map(|(node, _)| node)
-        }
-
-        trace!(target: TRACE_TARGET, ?child_path, "Retaining child");
-
-        // Convert to `ProofTrieNode`, which will be what is retained.
-        //
-        // If this node is a branch then its `rlp_nodes_buf` will be taken and not returned to the
-        // `rlp_nodes_bufs` free-list.
-        self.rlp_encode_buf.clear();
-        let (proof_node, branch_node) =
-            child.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
-
-        // Use the `ProofTrieNode` to encode the `RlpNode`, and then push it onto retained nodes
-        // before returning.
-        self.rlp_encode_buf.clear();
-        proof_node.node.encode(&mut self.rlp_encode_buf);
-
-        // An extension proves absence on its own when the target diverges within its key.
-        if let Some(branch_node) = branch_node &&
-            self.should_retain(targets, &branch_node.path, true)
-        {
-            self.retained_proofs.push(branch_node);
-        }
-        self.retained_proofs.push(proof_node);
-        Ok(RlpNode::from_rlp(&self.rlp_encode_buf))
-    }
-
-    /// Returns the path of the child of the currently under-construction branch at the given
-    /// nibble.
-    #[inline]
-    fn child_path_at(&self, nibble: u8) -> Nibbles {
-        let mut child_path = self.branch_path;
-        debug_assert!(child_path.len() < 64);
-        child_path.push_unchecked(nibble);
-        child_path
-    }
-
-    /// Returns index of the highest nibble which is set in the mask.
-    ///
-    /// # Panics
-    ///
-    /// Will panic in debug mode if the mask is empty.
-    #[inline]
-    fn highest_set_nibble(mask: TrieMask) -> u8 {
-        debug_assert!(!mask.is_empty());
-        (u16::BITS - mask.leading_zeros() - 1) as u8
-    }
-
-    /// Returns the path of the child on top of the `child_stack`, or the root path if the stack is
-    /// empty. Returns None if the current branch has not yet pushed a child (empty `state_mask`).
-    fn last_child_path(&self) -> Option<Nibbles> {
-        // If there is no branch under construction then the top child must be the root child.
-        let Some(branch) = self.branch_stack.last() else {
-            return Some(Nibbles::new());
-        };
-
-        (!branch.state_mask.is_empty())
-            .then(|| self.child_path_at(Self::highest_set_nibble(branch.state_mask)))
-    }
-
-    /// If the last child of `child_stack` is retained for the proof, calls [`Self::commit_child`]
-    /// to replace it with a [`ProofTrieBranchChild::RlpNode`]. Otherwise, leaves it unencoded until
-    /// [`Self::pop_branch`].
-    ///
-    /// If `child_stack` is empty then this is a no-op.
-    ///
-    /// NOTE that this method call relies on the `state_mask` of the top branch of the
-    /// `branch_stack` to determine the last child's path. When committing the last child prior to
-    /// pushing a new child, it's important to set the new child's `state_mask` bit _after_ the call
-    /// to this method.
-    #[instrument(
-        target = TRACE_TARGET,
-        level = "trace",
-        skip_all,
-        fields(child_path = ?self.last_child_path()),
-    )]
-    fn commit_last_child<'a>(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'a>>,
-    ) -> Result<(), StateProofError> {
-        if matches!(self.child_stack.last(), Some(ProofTrieBranchChild::RlpNode { .. })) {
-            trace!(target: TRACE_TARGET, "Last child already committed, leaving stack unchanged");
-            return Ok(())
-        }
-
-        let Some(child_path) = self.last_child_path() else { return Ok(()) };
-        let child =
-            self.child_stack.pop().expect("child_stack can't be empty if there's a child path");
-
-        // Only commit immediately if retained for the proof. Otherwise, defer conversion
-        // to pop_branch() to give DeferredEncoder time for async work.
-        if self.should_retain(targets, &child_path, true) {
-            let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-            let child_rlp_node = self.commit_child(targets, child_path, child)?;
-            trace!(target: TRACE_TARGET, ?child_rlp_node, "Pushing committed child RlpNode onto stack");
-            self.child_stack.push(ProofTrieBranchChild::RlpNode {
-                node: child_rlp_node,
-                short_key: Nibbles::new(),
-                hash_mask_bit,
-                tree_mask_bit,
-            });
-        } else {
-            trace!(target: TRACE_TARGET, "Pushing uncommitted child onto stack");
-            self.child_stack.push(child);
-        }
-
-        Ok(())
-    }
-
-    /// Adds a child at its full path, possibly collapsing an existing branch and/or creating a new
-    /// one depending on the path.
-    fn push_child<'a>(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'a>>,
-        mut child: ProofTrieBranchChild<VE::DeferredEncoder>,
-    ) -> Result<(), StateProofError> {
-        let path = *child.short_key();
-
-        loop {
-            trace!(
-                target: TRACE_TARGET,
-                ?path,
-                branch_stack_len = ?self.branch_stack.len(),
-                branch_path = ?self.branch_path,
-                child_stack_len = ?self.child_stack.len(),
-                "push_child: loop",
-            );
-
-            // Get the `state_mask` of the branch currently being built. If there are no branches
-            // on the stack then the trie is either empty or contains only a single child.
-            let (nibble, short_key) = match self.branch_stack.last().map(|branch| branch.state_mask)
-            {
-                None if self.child_stack.is_empty() => {
-                    // The first child is the root and already has the correct short key.
-                    self.child_stack.push(child);
-                    return Ok(())
-                }
-                None => {
-                    // Split the existing root child from the new child by their common prefix.
-                    debug_assert_eq!(self.child_stack.len(), 1);
-                    debug_assert!(!self
-                        .child_stack
-                        .last()
-                        .expect("already checked for emptiness")
-                        .short_key()
-                        .is_empty());
-                    self.push_new_branch(path)
-                }
-                Some(state_mask) => {
-                    // Find the number of nibbles shared by the current branch and the new child.
-                    let common_prefix_len = self.branch_path.common_prefix_length(&path);
-
-                    // A branch which is not a prefix of the child cannot receive any more
-                    // children, so finish it and try again with its parent.
-                    if common_prefix_len < self.branch_path.len() {
-                        self.pop_branch(targets)?;
-                        continue
-                    }
-
-                    // If this nibble is already occupied, split the existing child from the new
-                    // child. Otherwise the new child can be inserted directly into this branch.
-                    let nibble = path.get_unchecked(common_prefix_len);
-                    if state_mask.is_bit_set(nibble) {
-                        self.push_new_branch(path)
-                    } else {
-                        (nibble, trim_nibbles_prefix(&path, common_prefix_len + 1))
-                    }
-                }
-            };
-
-            // Store the child key relative to its new parent branch.
-            child.trim_short_key_prefix(path.len() - short_key.len());
-
-            // The preceding child is structurally final. Commit it if retained for the proof;
-            // otherwise its encoding can wait until pop_branch.
-            self.commit_last_child(targets)?;
-
-            let branch = self.branch_stack.last_mut().expect("branch_stack cannot be empty");
-            debug_assert!(!branch.state_mask.is_bit_set(nibble));
-
-            // Set the new child's bit after commit_last_child, which uses the mask to find the
-            // preceding child's path.
-            branch.state_mask.set_bit(nibble);
-
-            // The parent now contains this child at `nibble`.
-            self.child_stack.push(child);
-            return Ok(())
-        }
-    }
-
-    /// Pushes a new branch onto the `branch_stack` based on the path and short key of the last
-    /// child on the `child_stack` and the path of the next child which will be pushed on to the
-    /// stack after this call.
-    ///
-    /// Returns the nibble of the branch's `state_mask` which should be set for the new child, and
-    /// the short key that child should use.
-    fn push_new_branch(&mut self, new_child_path: Nibbles) -> (u8, Nibbles) {
-        // Get the full path to the root of the existing child. The trie root is used when there is
-        // no parent branch.
-        let first_child_path = self
-            .last_child_path()
-            .expect("push_new_branch requires the current branch to have a child");
-
-        // Put both children in the same coordinate system by trimming the existing child's root
-        // path from the new child's full path.
-        let new_child_short_key = trim_nibbles_prefix(&new_child_path, first_child_path.len());
-        let first_child_short_key = *self
-            .child_stack
-            .last()
-            .expect("push_new_branch can't be called with empty child_stack")
-            .short_key();
-        debug_assert!(!first_child_short_key.is_empty());
-
-        // Their shared prefix becomes the new branch's extension. The first differing nibble from
-        // each key becomes that child's position in the branch.
-        let common_prefix_len = first_child_short_key.common_prefix_length(&new_child_short_key);
-        let first_child_nibble = first_child_short_key.get_unchecked(common_prefix_len);
-        let new_child_nibble = new_child_short_key.get_unchecked(common_prefix_len);
-
-        // Remove the extension and branch nibble from the new child's remaining short key.
-        let new_child_short_key = trim_nibbles_prefix(&new_child_short_key, common_prefix_len + 1);
-
-        // The new branch starts after the existing child's parent path and their shared extension.
-        let branch_path_len = first_child_path.len() + common_prefix_len;
-        self.branch_path = new_child_path.slice_unchecked(0, branch_path_len);
-
-        // Rebase the existing child beneath the new branch by removing the extension and its
-        // branch nibble from the front of its short key.
-        let first_child = self
-            .child_stack
-            .last_mut()
-            .expect("push_new_branch can't be called with empty child_stack");
-        first_child.trim_short_key_prefix(common_prefix_len + 1);
-
-        // Push the new branch onto the `branch_stack`. We do not yet set the `state_mask` bit of
-        // the new child; whatever actually pushes the child onto the `child_stack` is expected to
-        // do that.
-        self.branch_stack.push(ProofTrieBranch {
-            ext_len: common_prefix_len as u8,
-            state_mask: TrieMask::from_nibble(first_child_nibble),
-        });
-
-        trace!(
-            target: TRACE_TARGET,
-            ?new_child_path,
-            ext_len = ?common_prefix_len,
-            ?first_child_nibble,
-            branch_path = ?self.branch_path,
-            "Pushed new branch",
-        );
-
-        (new_child_nibble, new_child_short_key)
-    }
-
-    /// Pops the top branch off of the `branch_stack`, hashes its children on the `child_stack`, and
-    /// replaces those children on the `child_stack`. The `branch_path` field will be updated
-    /// accordingly.
-    ///
-    /// # Panics
-    ///
-    /// This method panics if `branch_stack` is empty.
-    #[instrument(target = TRACE_TARGET, level = "trace", skip_all)]
-    fn pop_branch<'a>(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'a>>,
-    ) -> Result<(), StateProofError> {
-        trace!(
-            target: TRACE_TARGET,
-            branch = ?self.branch_stack.last(),
-            branch_path = ?self.branch_path,
-            child_stack_len = ?self.child_stack.len(),
-            "called",
-        );
-
-        // Retain the final child if needed before draining the branch's children. Unretained
-        // children are encoded below.
-        self.commit_last_child(targets)?;
-
-        let mut rlp_nodes_buf = self.take_rlp_nodes_buf();
-        let mut masks = BranchNodeMasks::default();
-        let branch = self.branch_stack.pop().expect("branch_stack cannot be empty");
-
-        // Take the branch's children off the stack, using the state mask to determine how many
-        // there are.
-        let num_children = branch.state_mask.count_ones() as usize;
-        debug_assert!(
-            self.child_stack.len() >= num_children,
-            "Stack is missing necessary children ({num_children:?})"
-        );
-        debug_assert!(
-            num_children >= 2,
-            "A branch must have at least two children, got {num_children}"
-        );
-
-        // Collect children into RlpNode Vec. Children are in lexicographic order.
-        rlp_nodes_buf.reserve(num_children);
-        for (nibble, child) in branch
-            .state_mask
-            .iter()
-            .zip(self.child_stack.drain(self.child_stack.len() - num_children..))
-        {
-            let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-            masks.set_child_bits(nibble, hash_mask_bit, tree_mask_bit);
-
-            self.rlp_encode_buf.clear();
-            let (child_rlp_node, freed_buf) = child.into_rlp(&mut self.rlp_encode_buf)?;
-            if let Some(buf) = freed_buf {
-                self.rlp_nodes_bufs.push(buf);
-            }
-            rlp_nodes_buf.push(child_rlp_node);
-        }
-
-        debug_assert_eq!(
-            rlp_nodes_buf.len(),
-            num_children,
-            "children length must match number of bits set in state_mask"
-        );
-
-        // Calculate the short key of the parent extension (if the branch has a parent extension).
-        // It's important to calculate this short key prior to modifying the `branch_path`.
-        let short_key = trim_nibbles_prefix(
-            &self.branch_path,
-            self.branch_path.len() - branch.ext_len as usize,
-        );
-
-        // Update the branch_path. If this branch is the only branch then only its extension needs
-        // to be trimmed, otherwise we also need to remove its nibble from its parent.
-        let new_path_len =
-            self.branch_path.len() - branch.ext_len as usize - self.maybe_parent_nibble();
-
-        // Keep the branch and its pending parent extension key on the child stack.
-        let branch_as_child = ProofTrieBranchChild::Branch {
-            node: BranchNode::new(rlp_nodes_buf, branch.state_mask),
-            short_key,
-            masks: (!masks.is_empty()).then_some(masks),
-        };
-
-        debug_assert!(self.branch_path.len() >= new_path_len);
-        self.branch_path = self.branch_path.slice_unchecked(0, new_path_len);
-
-        self.child_stack.push(branch_as_child);
-
-        Ok(())
-    }
-
-    /// Given the lower and upper bounds (exclusive) of a range of keys, iterates over the
-    /// `hashed_cursor` and calculates all trie nodes possible based on those keys. If the upper
-    /// bound is None then it is considered unbounded.
-    ///
-    /// It is expected that this method is "driven" by `next_uncached_key_range`, which decides
-    /// which ranges of keys need to be calculated based on what cached trie data is available.
-    #[instrument(
-        target = TRACE_TARGET,
-        level = "trace",
-        skip_all,
-        fields(?lower_bound, ?upper_bound),
-    )]
-    fn calculate_key_range<'a>(
-        &mut self,
-        value_encoder: &mut VE,
-        targets: &mut Option<TargetsCursor<'a>>,
-        hashed_cursor_state: &mut HashedCursorState<VE::DeferredEncoder>,
-        lower_bound: Nibbles,
-        upper_bound: Option<Nibbles>,
-    ) -> Result<(), StateProofError> {
-        // A helper closure for mapping entries returned from the `hashed_cursor`, converting the
-        // key to Nibbles and immediately creating the DeferredValueEncoder so that encoding of the
-        // leaf value can begin ASAP.
-        let mut map_hashed_cursor_entry = |(key_b256, val): (B256, _)| {
-            debug_assert_eq!(key_b256.len(), 32);
-            let key = Nibbles::unpack_array(key_b256.as_ref());
-            let val = value_encoder.deferred_encoder(key_b256, val);
-            (key, val)
-        };
-
-        // If the cursor hasn't been used, or the last iterated key is prior to this range's key
-        // range, then seek forward to at least the first key.
-        if hashed_cursor_state.needs_seek_to(&lower_bound) {
-            trace!(
-                target: TRACE_TARGET,
-                current=?hashed_cursor_state.path(),
-                "Seeking hashed cursor to meet lower bound",
-            );
-
-            let lower_key = B256::right_padding_from(&lower_bound.pack());
-            *hashed_cursor_state = HashedCursorState::seeked(
-                lower_bound,
-                self.hashed_cursor.seek(lower_key)?.map(&mut map_hashed_cursor_entry),
-            );
-        }
-
-        // Loop over all keys in the range, pushing each leaf onto the stack.
-        while hashed_cursor_state
-            .path()
-            .is_some_and(|key| upper_bound.is_none_or(|upper_bound| key < &upper_bound))
-        {
-            let (key, val) = hashed_cursor_state.take();
-            self.push_child(targets, ProofTrieBranchChild::Leaf { short_key: key, value: val })?;
-            *hashed_cursor_state = HashedCursorState::seeked(
-                key,
-                self.hashed_cursor.next()?.map(&mut map_hashed_cursor_entry),
-            );
-        }
-
-        trace!(target: TRACE_TARGET, "No further keys within range");
-        Ok(())
-    }
-
-    /// Takes a cached branch from the trie cursor and invalidates its hashes if it may collapse.
-    fn take_cached_branch(
-        &mut self,
-        trie_cursor_state: &mut TrieCursorState,
-    ) -> (Nibbles, BranchNodeCompact) {
-        let (cached_path, mut cached_branch) = trie_cursor_state.take();
-
-        if self.prefix_set.contains(&cached_path) {
-            let mut unchanged_children = 0;
-            let mut child_path = cached_path;
-            for nibble in cached_branch.state_mask.iter() {
-                child_path.truncate(cached_path.len());
-                child_path.push_unchecked(nibble);
-                if !self.prefix_set.contains(&child_path) {
-                    unchanged_children += 1;
-                    if unchanged_children > 1 {
-                        break
-                    }
-                }
-            }
-
-            // If every dirty child is deleted, a lone unchanged child must be revealed so the
-            // branch can collapse into it. Keep the masks as structural hints, but prevent any of
-            // this branch's cached hashes from hiding that child.
-            if unchanged_children <= 1 {
-                Arc::make_mut(&mut cached_branch.hashes).fill(B256::ZERO);
-                trace!(
-                    target: TRACE_TARGET,
-                    ?cached_path,
-                    ?unchanged_children,
-                    "Invalidated cached hashes because branch may collapse",
-                );
-            }
-        }
-
-        (cached_path, cached_branch)
-    }
-
-    /// Attempts to pop off the top branch of the `cached_branch_stack`, returning
-    /// [`PopCachedBranchOutcome::Popped`] on success. Returns other variants to indicate that the
-    /// stack is empty and what to do about it.
-    ///
-    /// This method only returns [`PopCachedBranchOutcome::CalculateLeaves`] if there is a cached
-    /// branch on top of the stack.
-    #[inline]
-    fn try_pop_cached_branch(
-        &mut self,
-        trie_cursor_state: &mut TrieCursorState,
-        traversal_upper_bound: Option<&Nibbles>,
-        uncalculated_lower_bound: &Option<Nibbles>,
-    ) -> Result<PopCachedBranchOutcome, StateProofError> {
-        // If the `uncalculated_lower_bound` is None it indicates that there can be no more
-        // leaf data, so similarly there can be no more cached branch data.
-        let Some(uncalculated_lower_bound) = uncalculated_lower_bound else {
-            return Ok(PopCachedBranchOutcome::Exhausted)
-        };
-
-        // Use the branch on top of the stack unless a previously calculated range has already
-        // covered its entire subtrie.
-        while let Some(cached) = self.cached_branch_stack.pop() {
-            if cached
-                .0
-                .next_without_prefix()
-                .is_some_and(|upper_bound| upper_bound <= *uncalculated_lower_bound)
-            {
-                trace!(target: TRACE_TARGET, cached_path=?cached.0, ?uncalculated_lower_bound, "Skipping covered cached branch");
-                continue
-            }
-            return Ok(PopCachedBranchOutcome::Popped(cached));
-        }
-
-        // There is no cached branch on the stack. It's possible that another one exists
-        // farther on in the trie, but we perform some checks first to prevent unnecessary
-        // attempts to find it.
-
-        // If [`TrieCursorState::path`] returns None it means that the cursor has been
-        // exhausted, so there can be no more cached data.
-        let Some(mut trie_cursor_path) = trie_cursor_state.path() else {
-            return Ok(PopCachedBranchOutcome::Exhausted)
-        };
-
-        // If the trie cursor is seeked to a branch whose leaves have already been processed
-        // then we can't use it, instead we seek forward and try again.
-        if trie_cursor_path < uncalculated_lower_bound {
-            *trie_cursor_state = TrieCursorState::seeked(
-                *uncalculated_lower_bound,
-                self.trie_cursor.seek(*uncalculated_lower_bound)?,
-            );
-
-            // Having just seeked forward we need to check if the cursor is now exhausted,
-            // extracting the new path at the same time.
-            if let Some(new_trie_cursor_path) = trie_cursor_state.path() {
-                trie_cursor_path = new_trie_cursor_path
-            } else {
-                return Ok(PopCachedBranchOutcome::Exhausted)
-            };
-        }
-
-        // If the trie cursor has reached the end of the traversal range then we consider cached
-        // data to be exhausted. The cursor itself remains positioned for reuse by a later range.
-        if traversal_upper_bound.is_some_and(|upper_bound| trie_cursor_path >= upper_bound) {
-            return Ok(PopCachedBranchOutcome::Exhausted)
-        }
-
-        // At this point we can be sure that the cursor is in an `Available` state. We know for
-        // sure it's not `Exhausted` because of the calls to `path` above, and we know it's not
-        // `Taken` because we push all taken branches onto the `cached_branch_stack`, and the
-        // stack is empty.
-        //
-        // We will use this `Available` cached branch as our next branch.
-        let cached = self.take_cached_branch(trie_cursor_state);
-        trace!(target: TRACE_TARGET, cached=?cached, "Pushed next trie node onto cached_branch_stack");
-
-        // If the calculated range is not caught up to the next cached branch it means there
-        // are portions of the trie prior to that branch which may need to be calculated;
-        // return the uncalculated range up to that branch to make that happen.
-        //
-        // If the next cached branch's path is all zeros then we can skip this catch-up step,
-        // because there cannot be any keys prior to that range.
-        let cached_path = &cached.0;
-        if uncalculated_lower_bound < cached_path && !cached_path.is_zeroes() {
-            let range = (*uncalculated_lower_bound, Some(*cached_path));
-            trace!(target: TRACE_TARGET, ?range, "Returning key range to calculate in order to catch up to cached branch");
-
-            // Push the cached branch onto the stack so it's available once the leaf range is done
-            // being calculated.
-            self.cached_branch_stack.push(cached);
-
-            return Ok(PopCachedBranchOutcome::CalculateLeaves(range));
-        }
-
-        Ok(PopCachedBranchOutcome::Popped(cached))
-    }
-
-    /// Pop any under-construction branches that are now complete. Assumes that all trie data prior
-    /// to `next_path`, if any, has been computed. Any branches which were under-construction
-    /// previously, and which do not share a prefix with `next_path`, can be assumed to be
-    /// completed; they will not have any further keys added to them.
-    ///
-    /// Returns a range to calculate if a branch still has dirty keys to process, or popping it
-    /// exposes dirty keys which could split its extension. A missing lower bound disables these
-    /// checks when the caller has already scheduled the remaining range.
-    fn commit_branches<'a>(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'a>>,
-        next_path: &Nibbles,
-        uncalculated_lower_bound: Option<&Nibbles>,
-    ) -> Result<Option<(Nibbles, Option<Nibbles>)>, StateProofError> {
-        let dirty_range = |prefix_set: &mut PrefixSet, upper_bound: Option<Nibbles>| {
-            let uncalculated_lower_bound = uncalculated_lower_bound?;
-
-            if upper_bound.as_ref().is_some_and(|upper| uncalculated_lower_bound >= upper) {
-                return None
-            }
-
-            match upper_bound {
-                Some(upper_bound) => prefix_set
-                    .contains_range(uncalculated_lower_bound..&upper_bound)
-                    .then_some((*uncalculated_lower_bound, Some(upper_bound))),
-                None => prefix_set
-                    .contains_from(uncalculated_lower_bound)
-                    .then_some((*uncalculated_lower_bound, None)),
-            }
-        };
-
-        let mut popped_child_path_upper = None;
-        while !next_path.starts_with(&self.branch_path) {
-            // If the lower bound is still within this branch, process any remaining dirty keys
-            // before popping it so they can be added directly to the branch.
-            if uncalculated_lower_bound.is_some_and(|lower| lower.starts_with(&self.branch_path)) &&
-                let Some(range) =
-                    dirty_range(&mut self.prefix_set, self.branch_path.next_without_prefix())
-            {
-                return Ok(Some(range))
-            }
-
-            let branch = self.branch_stack.last().expect("branch_stack cannot be empty");
-            // Once popped, this branch becomes a child at this path. Its upper bound therefore
-            // covers any keys which could split the branch's extension on the right.
-            popped_child_path_upper = Some(
-                self.branch_path
-                    .slice_unchecked(0, self.branch_path.len() - branch.ext_len as usize)
-                    .next_without_prefix(),
-            );
-
-            self.pop_branch(targets)?;
-        }
-
-        // Bound only this post-pop scan at the cached path so traversal can reuse its descendants.
-        // The pre-pop check must finish dirty keys inside the branch before it is encoded.
-        //
-        // An empty branch_stack is skipped because a popped local root does not need this check:
-        // any gap before `next_path` was already returned by `try_pop_cached_branch`, and forward
-        // traversal will split its extension and process later dirty keys as needed.
-        if !self.branch_stack.is_empty() &&
-            let Some(upper_bound) = popped_child_path_upper &&
-            let Some(range) = dirty_range(
-                &mut self.prefix_set,
-                Some(upper_bound.unwrap_or(*next_path).min(*next_path)),
-            )
-        {
-            return Ok(Some(range))
-        }
-
-        Ok(None)
-    }
-
-    // Returns the next child nibble on the current branch to process, or None if there are no
-    // further nibbles to process.
-    fn next_uncached_child_nibble(
-        prefix_set: &mut PrefixSet,
-        branch_path: &Nibbles,
-        uncalculated_lower_bound_ref: &Nibbles,
-        cached_state_mask: TrieMask,
-    ) -> Option<u8> {
-        let mut next_child_nibbles = cached_state_mask;
-
-        // Also include child nibbles indicated by the prefix set. The prefix set can
-        // indicate children that need recalculation from leaves (e.g. new keys inserted
-        // under this branch).
-        if prefix_set.contains(branch_path) {
-            let branch_path_len = branch_path.len();
-            let mut child_path = *branch_path;
-            for nibble in 0u8..16 {
-                child_path.truncate(branch_path_len);
-                child_path.push_unchecked(nibble);
-                if prefix_set.contains(&child_path) {
-                    next_child_nibbles.set_bit(nibble);
-                }
-            }
-        }
-
-        let _orig_next_child_nibbles = next_child_nibbles;
-
-        // Mask out any child nibbles whose ranges have already been fully processed.
-        // This can happen when `calculate_key_range` finds no keys for a child's range,
-        // leaving the child's bit unset in `state_mask`. Without this, re-entering this
-        // function would select the same child again.
-        if uncalculated_lower_bound_ref.starts_with(branch_path) &&
-            uncalculated_lower_bound_ref.len() > branch_path.len()
-        {
-            let lower_nibble = uncalculated_lower_bound_ref.get_unchecked(branch_path.len());
-            // Clear all nibbles strictly below `lower_nibble`. If the lower bound is within the
-            // current child, the remainder of that child may still need to be processed.
-            let already_processed_mask = TrieMask::new((1u16 << lower_nibble) - 1);
-            next_child_nibbles &= !already_processed_mask;
-            trace!(
-                target: TRACE_TARGET,
-                ?branch_path,
-                ?_orig_next_child_nibbles,
-                ?already_processed_mask,
-                ?next_child_nibbles,
-                "Unset already processed key nibbles from next_child_nibbles",
-            );
-        } else if !uncalculated_lower_bound_ref.starts_with(branch_path) &&
-            uncalculated_lower_bound_ref > branch_path
-        {
-            // The lower bound has moved entirely past this branch (e.g. branch is 0x6 but
-            // lower is 0x7). All remaining children have been processed.
-            next_child_nibbles = TrieMask::default();
-            trace!(
-                target: TRACE_TARGET,
-                ?branch_path,
-                ?_orig_next_child_nibbles,
-                ?next_child_nibbles,
-                "Unset all nibbles from next_child_nibbles due to branch_path being outside this subtrie",
-            );
-        }
-
-        next_child_nibbles.first_set_bit_index()
-    }
-
-    /// Accepts the current state of both hashed and trie cursors, and determines the next range of
-    /// hashed keys which need to be processed using [`Self::calculate_key_range`].
-    ///
-    /// This method will use cached branch node data from the trie cursor to skip over all possible
-    /// ranges of keys, to reduce computation as much as possible.
-    ///
-    /// # Returns
-    ///
-    /// - `None`: No more data to process, finish computation
-    ///
-    /// - `Some(lower, None)`: Indicates to process all keys starting at `lower`, with no upper
-    ///   bound. This method won't be called again after this.
-    ///
-    /// - `Some(lower, Some(upper))`: Indicates to process all keys starting at `lower`, up to but
-    ///   excluding `upper`, and then call this method once done.
-    ///
-    /// Once returned the `branch_stack` will be in the correct state to start calculating leaves
-    /// for the given range, if any.
-    #[instrument(target = TRACE_TARGET, level = "trace", skip_all)]
-    fn next_uncached_key_range<'a>(
-        &mut self,
-        targets: &mut Option<TargetsCursor<'a>>,
-        trie_cursor_state: &mut TrieCursorState,
-        traversal_upper_bound: Option<&Nibbles>,
-        mut uncalculated_lower_bound: Option<Nibbles>,
-    ) -> Result<Option<(Nibbles, Option<Nibbles>)>, StateProofError> {
-        loop {
-            if let (Some(lower_bound), Some(upper_bound)) =
-                (uncalculated_lower_bound.as_ref(), traversal_upper_bound) &&
-                lower_bound >= upper_bound
-            {
-                return Ok(None)
-            }
-
-            // Pop the currently cached branch node.
-            //
-            // NOTE we pop off the `cached_branch_stack` because cloning the `BranchNodeCompact`
-            // means cloning an Arc, which incurs synchronization overhead. We have to be sure to
-            // push the cached branch back onto the stack once done.
-            let (cached_path, cached_branch) = match self.try_pop_cached_branch(
-                trie_cursor_state,
-                traversal_upper_bound,
-                &uncalculated_lower_bound,
-            )? {
-                PopCachedBranchOutcome::Popped(cached) => cached,
-                PopCachedBranchOutcome::Exhausted => {
-                    // If cached branches are exhausted it's possible that there is still an
-                    // unbounded range of leaves to be processed. `uncalculated_lower_bound` is
-                    // used to return that range.
-                    trace!(target: TRACE_TARGET, ?uncalculated_lower_bound, "Exhausted cached trie nodes");
-                    if let Some(lower) = uncalculated_lower_bound {
-                        self.commit_branches(targets, &lower, None)?;
-                        return Ok(Some((lower, traversal_upper_bound.copied())));
-                    }
-                    return Ok(None)
-                }
-                PopCachedBranchOutcome::CalculateLeaves(range) => {
-                    self.commit_branches(targets, &range.0, None)?;
-                    return Ok(Some(range));
-                }
-            };
-
-            let uncalculated_lower_bound_ref = uncalculated_lower_bound
-                .as_ref()
-                .expect("try_pop_cached_branch would return Exhausted if this were None");
-
-            trace!(
-                target: TRACE_TARGET,
-                branch_path = ?self.branch_path,
-                branch_state_mask = ?self.branch_stack.last().map(|b| b.state_mask),
-                ?cached_path,
-                cached_branch_state_mask = ?cached_branch.state_mask,
-                cached_branch_hash_mask = ?cached_branch.hash_mask,
-                "loop",
-            );
-
-            if let Some(range) =
-                self.commit_branches(targets, &cached_path, Some(uncalculated_lower_bound_ref))?
-            {
-                self.cached_branch_stack.push((cached_path, cached_branch));
-                return Ok(Some(range))
-            }
-
-            // Since we've popped all constructed branches which don't contain `cached_path`, the
-            // remaining branch path must be its prefix.
-            debug_assert!(
-                self.branch_path.len() < cached_path.len() || self.branch_path == cached_path,
-                "branch_path {:?} is different-or-longer-than cached_path {cached_path:?}",
-                self.branch_path
-            );
-
-            // Dirty keys before this cached path may split the extension leading to it. Process
-            // them before using the cached branch as a hint.
-            if uncalculated_lower_bound_ref < &cached_path &&
-                self.prefix_set.contains_range(uncalculated_lower_bound_ref..&cached_path)
-            {
-                self.cached_branch_stack.push((cached_path, cached_branch));
-                return Ok(Some((*uncalculated_lower_bound_ref, Some(cached_path))))
-            }
-
-            let child_nibble = Self::next_uncached_child_nibble(
-                &mut self.prefix_set,
-                &cached_path,
-                uncalculated_lower_bound_ref,
-                cached_branch.state_mask,
-            );
-
-            let Some(child_nibble) = child_nibble else {
-                trace!(
-                    target: TRACE_TARGET,
-                    path=?cached_path,
-                    ?cached_branch,
-                    "No further cached children",
-                );
-
-                // no need to pop from `cached_branch_stack`, the current cached branch is already
-                // popped (see note at the top of the loop).
-
-                // The completed branch has no more keys with its prefix. Set the lower bound which
-                // can be returned from this method to be the next possible prefix, if any.
-                uncalculated_lower_bound = cached_path.next_without_prefix();
-
-                continue
-            };
-
-            let mut child_path = cached_path;
-            child_path.push_unchecked(child_nibble);
-            let child_lower_bound = (*uncalculated_lower_bound_ref).max(child_path);
-
-            // If the `hash_mask` bit is set for the next child it means the child's hash is cached
-            // in the `cached_branch`. We can use that instead of re-calculating the hash of the
-            // entire sub-trie.
-            //
-            // If the child needs to be retained for a proof then we should not use the cached
-            // hash, and instead continue on to calculate its node manually.
-            //
-            // If the child's path is in the prefix set then the cached hash is stale and must
-            // not be used.
-            if cached_branch.hash_mask.is_bit_set(child_nibble) &&
-                child_lower_bound == child_path &&
-                !self.prefix_set.contains(&child_path)
-            {
-                // Pull this child's hash out of the cached branch node. The hash index is the
-                // number of hash_mask bits set below this child's nibble.
-                let lower_bits = TrieMask::new((1u16 << child_nibble) - 1);
-                let hash_idx = (cached_branch.hash_mask & lower_bits).count_ones() as usize;
-                let hash = cached_branch.hashes[hash_idx];
-
-                // `take_cached_branch` replaces hashes with zero when their nodes must be
-                // revealed to support a possible branch collapse.
-                if !hash.is_zero() {
-                    let mut probed_targets = targets.clone();
-                    if !self.should_retain(&mut probed_targets, &child_path, false) {
-                        trace!(
-                            target: TRACE_TARGET,
-                            ?child_path,
-                            ?hash_idx,
-                            ?hash,
-                            "Using cached hash for child",
-                        );
-
-                        // Keep this hint available while inserting the child so a branch which is
-                        // naturally materialized at `cached_path` can inherit its masks.
-                        let tree_mask_bit = cached_branch.tree_mask.is_bit_set(child_nibble);
-                        self.cached_branch_stack.push((cached_path, cached_branch));
-                        self.push_child(
-                            targets,
-                            ProofTrieBranchChild::RlpNode {
-                                node: RlpNode::word_rlp(&hash),
-                                short_key: child_path,
-                                hash_mask_bit: true,
-                                tree_mask_bit,
-                            },
-                        )?;
-
-                        if let (Some(targets), Some(probed_targets)) =
-                            (targets.as_mut(), probed_targets)
-                        {
-                            targets.i = targets.i.max(probed_targets.i);
-                        }
-
-                        // Update the `uncalculated_lower_bound` to indicate that the child whose
-                        // bit was just set is completely processed.
-                        uncalculated_lower_bound = child_path.next_without_prefix();
-
-                        continue
-                    }
-                }
-            }
-
-            // We now want to check if there is a cached branch node at this child. The cached
-            // branch node may be the node at this child directly, or this child may be an
-            // extension and the cached branch is the child of that extension.
-
-            // All trie nodes prior to `child_lower_bound` have been processed, so seek the trie
-            // cursor forward if necessary.
-            if trie_cursor_state.path().is_some_and(|path| path < &child_lower_bound) {
-                trace!(target: TRACE_TARGET, ?child_lower_bound, "Seeking trie cursor to child lower bound");
-                *trie_cursor_state = TrieCursorState::seeked(
-                    child_lower_bound,
-                    self.trie_cursor.seek(child_lower_bound)?,
-                );
-            }
-
-            // If the next cached branch node is a child of `child_path` then we can assume it is
-            // the cached branch for this child. We push it onto the `cached_branch_stack` and loop
-            // back to the top.
-            if let TrieCursorState::Available(next_cached_path, next_cached_branch) =
-                &trie_cursor_state &&
-                next_cached_path.starts_with(&child_path)
-            {
-                // Push the current cached branch back on before pushing its child and then looping
-                self.cached_branch_stack.push((cached_path, cached_branch));
-
-                trace!(
-                    target: TRACE_TARGET,
-                    ?child_path,
-                    ?next_cached_path,
-                    ?next_cached_branch,
-                    "Pushing cached branch for child",
-                );
-                let cached = self.take_cached_branch(trie_cursor_state);
-                self.cached_branch_stack.push(cached);
-                continue;
-            }
-
-            // There is no cached data for the sub-trie at this child, we must recalculate the
-            // sub-trie root (this child) using the leaves. Return the range of keys based on the
-            // child path.
-            let child_upper_bound = child_path.next_without_prefix();
-            trace!(
-                target: TRACE_TARGET,
-                lower=?child_lower_bound,
-                upper=?child_upper_bound,
-                "Returning sub-trie's key range to calculate",
-            );
-
-            // Push the current cached branch back onto the stack before returning.
-            self.cached_branch_stack.push((cached_path, cached_branch));
-
-            return Ok(Some((child_lower_bound, child_upper_bound)));
-        }
-    }
-
-    /// Calculates trie nodes and retains proofs for targeted nodes within a sub-trie. The
-    /// sub-trie's bounds are denoted by the `lower_bound` and `upper_bound` arguments,
-    /// `upper_bound` is exclusive, None indicates unbounded.
-    #[instrument(
-        target = TRACE_TARGET,
-        level = "trace",
-        skip_all,
-        fields(
-            parent_prefix=?sub_trie_targets.parent_prefix,
-            lower_bound=?sub_trie_targets.lower_bound,
-            upper_bound=?sub_trie_targets.upper_bound,
-        ),
-    )]
-    fn proof_subtrie<'a>(
-        &mut self,
-        value_encoder: &mut VE,
-        trie_cursor_state: &mut TrieCursorState,
-        hashed_cursor_state: &mut HashedCursorState<VE::DeferredEncoder>,
-        sub_trie_targets: SubTrieTargets<'a>,
-    ) -> Result<(), StateProofError> {
-        let traversal_lower_bound = sub_trie_targets.lower_bound;
-        let traversal_upper_bound = sub_trie_targets.upper_bound;
-
-        // Wrap targets into a `TargetsCursor`.  targets can be empty if we only want to calculate
-        // the root, in which case we don't need a cursor.
-        let mut targets = if sub_trie_targets.targets.is_empty() {
-            None
-        } else {
-            Some(TargetsCursor::new(sub_trie_targets.targets))
-        };
-
-        // Ensure initial state is cleared. By the end of the method call these should be empty once
-        // again.
-        debug_assert!(self.cached_branch_stack.is_empty());
-        debug_assert!(self.branch_stack.is_empty());
-        debug_assert!(self.branch_path.is_empty());
-        debug_assert!(self.child_stack.is_empty());
-
-        // `next_uncached_key_range`, which will be called in the loop below, expects the trie
-        // cursor to have already been positioned. Cursor resets for overlapping sub-tries are
-        // handled by `proof_inner`, so a buffered entry at-or-after this disjoint range remains the
-        // first unconsumed entry. Exhaustion is similarly stable across forward-only ranges.
-        if trie_cursor_state.needs_seek_to(&traversal_lower_bound) {
-            trace!(target: TRACE_TARGET, "Doing initial seek of trie cursor");
-            *trie_cursor_state = TrieCursorState::seeked(
-                traversal_lower_bound,
-                self.trie_cursor.seek(traversal_lower_bound)?,
-            );
-        }
-
-        // `uncalculated_lower_bound` tracks the lower bound of node paths which have yet to be
-        // visited, either via the hashed key cursor (`calculate_key_range`) or trie cursor
-        // (`next_uncached_key_range`). If/when this becomes None then there are no further nodes
-        // which could exist.
-        let mut uncalculated_lower_bound = Some(traversal_lower_bound);
-
-        trace!(target: TRACE_TARGET, "Starting loop");
-        loop {
-            // Save the previous lower bound to detect forward progress.
-            let prev_uncalculated_lower_bound = uncalculated_lower_bound;
-
-            // Determine the range of keys of the overall trie which need to be re-computed.
-            let Some((calc_lower_bound, calc_upper_bound)) = self.next_uncached_key_range(
-                &mut targets,
-                trie_cursor_state,
-                traversal_upper_bound.as_ref(),
-                prev_uncalculated_lower_bound,
-            )?
-            else {
-                // If `next_uncached_key_range` determines that there can be no more keys then
-                // complete the computation.
-                break;
-            };
-
-            // Forward-progress guard: detect trie inconsistencies that would cause infinite loops.
-            // If `next_uncached_key_range` returns a range that starts before the previous
-            // lower bound, we've gone backwards and would loop forever.
-            //
-            // This can specifically happen when there is a cached branch which shouldn't exist, or
-            // if state mask bit is set on a cached branch which shouldn't be.
-            if let Some(prev_lower) = prev_uncalculated_lower_bound.as_ref() &&
-                calc_lower_bound < *prev_lower
-            {
-                let msg = format!(
-                    "next_uncached_key_range went backwards: calc_lower={calc_lower_bound:?} < \
-                     prev_lower={prev_lower:?}, calc_upper={calc_upper_bound:?}, \
-                     lower_bound={traversal_lower_bound:?}, \
-                     upper_bound={traversal_upper_bound:?}",
-                );
-                error!(target: TRACE_TARGET, "{msg}");
-                return Err(StateProofError::TrieInconsistency(msg));
-            }
-
-            // Calculate the trie for that range of keys
-            self.calculate_key_range(
-                value_encoder,
-                &mut targets,
-                hashed_cursor_state,
-                calc_lower_bound,
-                calc_upper_bound,
-            )?;
-
-            // Once outside `calculate_key_range`, `hashed_cursor_state` will be at the first key
-            // after the range, or exhausted.
-            //
-            // If the hashed cursor is exhausted, or has reached the end of the traversal range,
-            // then there are no more keys which can contribute to these target children.
-            if hashed_cursor_state.path().is_none_or(|key| {
-                traversal_upper_bound.is_some_and(|upper_bound| key >= &upper_bound)
-            }) {
-                break;
-            }
-
-            // The upper bound of previous calculation becomes the lower bound of the uncalculated
-            // range, for which we'll once again check for cached data.
-            uncalculated_lower_bound = calc_upper_bound;
-        }
-
-        // Once there's no more leaves we can pop the remaining branches, if any.
-        trace!(target: TRACE_TARGET, "Exited loop, popping remaining branches");
-        while !self.branch_stack.is_empty() {
-            self.pop_branch(&mut targets)?;
-        }
-
-        // At this point the branch stack should be empty. If the child stack is empty it means no
-        // keys were ever iterated from the hashed cursor in the first place. Otherwise there should
-        // only be a single node left: the root node.
-        debug_assert!(self.branch_stack.is_empty());
-        debug_assert!(self.branch_path.is_empty());
-        debug_assert!(self.child_stack.len() < 2);
-
-        // The `cached_branch_stack` may still have cached branches on it, as it's not affected by
-        // `pop_branch`, but it is no longer needed and should be cleared.
-        self.cached_branch_stack.clear();
-
-        // We always pop the local root node off of the `child_stack` in order to empty it. If the
-        // parent branch is already known, compressed roots need to be rebased into a direct child
-        // of that parent before they can be attached to it.
-        trace!(
-            target: TRACE_TARGET,
-            parent_prefix = ?sub_trie_targets.parent_prefix,
-            child_stack_empty = self.child_stack.is_empty(),
-            "Maybe retaining local root",
-        );
-        let root_node = self.child_stack.pop();
-
-        // A full-trie calculation always retains a root, using an empty root when traversal
-        // produced no root node.
-        if sub_trie_targets.parent_prefix.is_none() {
-            let (mut root_node, branch_node) = if let Some(root_node) = root_node {
-                self.rlp_encode_buf.clear();
-                root_node.into_proof_trie_node(Nibbles::new(), &mut self.rlp_encode_buf)?
-            } else {
-                (ProofTrieNode::empty(), None)
-            };
-
-            // Direct root branches do not have an entry in the branch node table. A root extension
-            // has a separate child branch carrying its own masks.
-            if matches!(&root_node.node, TrieNode::Branch(_)) {
-                root_node.masks = None;
-            }
-
-            if let Some(branch_node) = branch_node &&
-                self.should_retain(&mut targets, &branch_node.path, true)
-            {
-                self.retained_proofs.push(branch_node);
-            }
-            self.retained_proofs.push(root_node);
-            return Ok(())
-        };
-
-        // If there's no root node then the subtrie has no keys, return nothing.
-        let Some(mut root_node) = root_node else { return Ok(()) };
-
-        let root_full_path = *root_node.short_key();
-        let child_path = sub_trie_targets.lower_bound;
-
-        // A partial calculation traverses only one child of the known parent.
-        if !root_full_path.starts_with(&child_path) {
-            return Err(StateProofError::TrieInconsistency(format!(
-                "local root path {root_full_path:?} does not start with child path \
-                 {child_path:?}",
-            )))
-        }
-
-        // Keep the parent branch's child nibble in the proof path so the local root attaches
-        // directly below that parent.
-        let child_path_len = child_path.len();
-
-        // Retain the requested child with only the path below its parent edge in the short key.
-        root_node.trim_short_key_prefix(child_path_len);
-        self.rlp_encode_buf.clear();
-        let (root_node, branch_node) =
-            root_node.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
-        if let Some(branch_node) = branch_node &&
-            self.should_retain(&mut targets, &branch_node.path, true)
-        {
-            self.retained_proofs.push(branch_node);
-        }
-        self.retained_proofs.push(root_node);
-
-        Ok(())
-    }
-
-    /// Clears internal computation state. Called after errors to ensure the calculator is not
-    /// left in a partially-computed state when reused.
-    fn clear_computation_state(&mut self) {
-        self.branch_stack.clear();
-        self.branch_path = Nibbles::new();
-        self.child_stack.clear();
-        self.cached_branch_stack.clear();
-        self.retained_proofs.clear();
-    }
-
-    /// Internal implementation of proof calculation. Assumes both cursors have already been reset.
-    /// See docs on [`Self::proof`] for expected behavior.
-    fn proof_inner(
-        &mut self,
+    fn collect_proof(
+        mut traversal: Traversal<'_, TC, HC, VE>,
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
+        retained: &mut Vec<ProofTrieNode>,
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        // If there are no targets then nothing could be returned, return early.
         if targets.is_empty() {
-            trace!(target: TRACE_TARGET, "Empty targets, returning");
             return Ok(Vec::new())
         }
-
-        // Initialize the variables which track the state of the two cursors. Both indicate the
-        // cursors are unseeked.
-        let mut trie_cursor_state = TrieCursorState::unseeked();
-        let mut hashed_cursor_state = HashedCursorState::unseeked();
-        let mut previous_traversal_bounds: Option<(Nibbles, Option<Nibbles>)> = None;
-
-        // Divide targets into bounded ranges, each corresponding to one direct child of an
-        // already-revealed parent, and handle all proofs within that range.
-        for sub_trie_targets in iter_sub_trie_targets(targets) {
-            let traversal_lower_bound = sub_trie_targets.lower_bound;
-            let traversal_upper_bound = sub_trie_targets.upper_bound;
-            if previous_traversal_bounds.is_some_and(|(_, previous_upper_bound)| {
-                previous_upper_bound.is_none_or(|upper_bound| upper_bound > traversal_lower_bound)
-            }) {
-                if trie_cursor_state.needs_reset_before_seek(&traversal_lower_bound) {
-                    trace!(
-                        target: TRACE_TARGET,
-                        ?previous_traversal_bounds,
-                        ?traversal_lower_bound,
-                        ?traversal_upper_bound,
-                        "Resetting trie cursor before overlapping or backward traversal range",
-                    );
-                    self.trie_cursor.reset();
-                    trie_cursor_state = TrieCursorState::unseeked();
+        for subtrie in iter_sub_trie_targets(targets) {
+            let mut targets = TargetsCursor::new(subtrie.targets);
+            let result = (|| {
+                let mut nodes = traversal.subtrie::<true>(value_encoder, &subtrie)?;
+                // The subtrie is already bounded below the common known parent, if any.
+                while let Some(node) = nodes.next()? {
+                    if node.is_root() ||
+                        targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
+                    {
+                        retained.push(node.into_proof_node()?);
+                    }
                 }
-                if hashed_cursor_state.needs_reset_before_seek(&traversal_lower_bound) {
-                    trace!(
-                        target: TRACE_TARGET,
-                        ?previous_traversal_bounds,
-                        ?traversal_lower_bound,
-                        ?traversal_upper_bound,
-                        "Resetting hashed cursor before overlapping or backward traversal range",
-                    );
-                    self.hashed_cursor.reset();
-                    hashed_cursor_state = HashedCursorState::unseeked();
-                }
+                Ok::<_, StateProofError>(())
+            })();
+            if let Err(err) = result {
+                retained.clear();
+                return Err(err)
             }
-
-            if let Err(err) = self.proof_subtrie(
-                value_encoder,
-                &mut trie_cursor_state,
-                &mut hashed_cursor_state,
-                sub_trie_targets,
-            ) {
-                self.clear_computation_state();
-                return Err(err);
-            }
-
-            previous_traversal_bounds = Some((traversal_lower_bound, traversal_upper_bound));
         }
 
-        trace!(
-            target: TRACE_TARGET,
-            retained_proofs_len = ?self.retained_proofs.len(),
-            "proof_inner: returning",
-        );
-        self.retained_proofs.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
-        self.retained_proofs.dedup_by(|a, b| a.path == b.path);
-        Ok(core::mem::take(&mut self.retained_proofs))
+        retained.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
+        retained.dedup_by(|a, b| a.path == b.path);
+        Ok(core::mem::take(retained))
     }
 
     /// Generate a proof for the given targets.
@@ -1495,9 +116,8 @@ where
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        self.trie_cursor.reset();
-        self.hashed_cursor.reset();
-        self.proof_inner(value_encoder, targets)
+        let traversal = self.iter.reset(&mut self.rlp_encode_buf);
+        Self::collect_proof(traversal, value_encoder, targets, &mut self.retained_proofs)
     }
 
     /// Computes the root hash from a set of proof nodes.
@@ -1532,35 +152,27 @@ where
     /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
-        self.trie_cursor.reset();
-        self.hashed_cursor.reset();
+        let traversal = self.iter.reset(&mut self.rlp_encode_buf);
+        Self::calculate_root(traversal, value_encoder)
+    }
 
-        // Initialize the variables which track the state of the two cursors. Both indicate the
-        // cursors are unseeked.
-        let mut trie_cursor_state = TrieCursorState::unseeked();
-        let mut hashed_cursor_state = HashedCursorState::unseeked();
-
-        static EMPTY_TARGETS: [ProofV2Target; 0] = [];
-        let sub_trie_targets = SubTrieTargets {
+    fn calculate_root(
+        mut traversal: Traversal<'_, TC, HC, VE>,
+        value_encoder: &mut VE,
+    ) -> Result<ProofTrieNode, StateProofError> {
+        let subtrie = SubTrieTargets {
             lower_bound: Nibbles::new(),
             upper_bound: None,
             parent_prefix: None,
-            targets: &EMPTY_TARGETS,
+            targets: &[],
         };
-
-        if let Err(err) = self.proof_subtrie(
-            value_encoder,
-            &mut trie_cursor_state,
-            &mut hashed_cursor_state,
-            sub_trie_targets,
-        ) {
-            self.clear_computation_state();
-            return Err(err);
-        }
-
-        self.retained_proofs.pop().ok_or_else(|| {
-            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
-        })
+        let mut nodes = traversal.subtrie::<false>(value_encoder, &subtrie)?;
+        let Some(root) = nodes.next()? else {
+            return Err(StateProofError::TrieInconsistency(
+                "root calculation returned no root node".to_string(),
+            ))
+        };
+        root.into_proof_node()
     }
 }
 
@@ -1591,28 +203,16 @@ where
         hashed_address: B256,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        self.hashed_cursor.set_hashed_address(hashed_address);
-
-        // Shortcut: check if storage is empty
-        if self.hashed_cursor.is_storage_empty()? {
+        let Some(traversal) =
+            self.iter.reset_storage::<false>(&mut self.rlp_encode_buf, hashed_address)?
+        else {
             return Ok(if targets.iter().any(|target| !target.parent.is_known()) {
-                vec![ProofTrieNode {
-                    path: Nibbles::default(),
-                    node: TrieNode::EmptyRoot,
-                    masks: None,
-                }]
+                vec![ProofTrieNode::empty()]
             } else {
                 Vec::new()
-            })
-        }
-
-        // Don't call `set_hashed_address` on the trie cursor until after the previous shortcut has
-        // been checked.
-        self.trie_cursor.set_hashed_address(hashed_address);
-
-        // Create a mutable storage value encoder
-        let mut storage_value_encoder = StorageValueEncoder;
-        self.proof_inner(&mut storage_value_encoder, targets)
+            });
+        };
+        Self::collect_proof(traversal, &mut StorageValueEncoder, targets, &mut self.retained_proofs)
     }
 
     /// Calculates the root node of a storage trie.
@@ -1625,19 +225,12 @@ where
         &mut self,
         hashed_address: B256,
     ) -> Result<ProofTrieNode, StateProofError> {
-        self.hashed_cursor.set_hashed_address(hashed_address);
-
-        if self.hashed_cursor.is_storage_empty()? {
-            return Ok(ProofTrieNode::empty());
-        }
-
-        // Don't call `set_hashed_address` on the trie cursor until after the previous shortcut has
-        // been checked.
-        self.trie_cursor.set_hashed_address(hashed_address);
-
-        // Create a mutable storage value encoder
-        let mut storage_value_encoder = StorageValueEncoder;
-        self.root_node(&mut storage_value_encoder)
+        let Some(traversal) =
+            self.iter.reset_storage::<true>(&mut self.rlp_encode_buf, hashed_address)?
+        else {
+            return Ok(ProofTrieNode::empty())
+        };
+        Self::calculate_root(traversal, &mut StorageValueEncoder)
     }
 
     /// Calculates the storage root hash of the account at `hashed_address`.
@@ -1647,194 +240,6 @@ where
             .compute_root_hash(core::slice::from_ref(&root_node))?
             .expect("storage_root_node returns a node at empty path"))
     }
-}
-
-/// Helper type wrapping a slice of [`ProofV2Target`]s, primarily used to iterate through targets in
-/// [`ProofCalculator::should_retain`].
-///
-/// It is assumed that the underlying slice is never empty, and that the iterator is never
-/// exhausted.
-#[derive(Clone)]
-struct TargetsCursor<'a> {
-    targets: &'a [ProofV2Target],
-    i: usize,
-}
-
-impl<'a> TargetsCursor<'a> {
-    /// Wraps a slice of [`ProofV2Target`]s with the `TargetsCursor`.
-    ///
-    /// # Panics
-    ///
-    /// Will panic in debug mode if called with an empty slice.
-    fn new(targets: &'a [ProofV2Target]) -> Self {
-        debug_assert!(!targets.is_empty());
-        Self { targets, i: 0 }
-    }
-
-    /// Returns the current and next [`ProofV2Target`] that the cursor is pointed at.
-    fn current(&self) -> (&'a ProofV2Target, Option<&'a ProofV2Target>) {
-        (&self.targets[self.i], self.targets.get(self.i + 1))
-    }
-
-    /// Iterates the cursor forward.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if the cursor is exhausted.
-    fn next(&mut self) -> (&'a ProofV2Target, Option<&'a ProofV2Target>) {
-        self.i += 1;
-        debug_assert!(self.i < self.targets.len());
-        self.current()
-    }
-
-    // Iterate forwards over the slice, starting from the [`ProofV2Target`] after the current.
-    fn skip_iter(&self) -> impl Iterator<Item = &'a ProofV2Target> {
-        self.targets[self.i + 1..].iter()
-    }
-
-    /// Iterated backwards over the slice, starting from the [`ProofV2Target`] previous to the
-    /// current.
-    fn rev_iter(&self) -> impl Iterator<Item = &'a ProofV2Target> {
-        self.targets[..self.i].iter().rev()
-    }
-}
-
-/// Used to track the state of the trie cursor, allowing us to differentiate between a branch having
-/// been taken (used as a cached branch) and the cursor having been exhausted.
-#[derive(Debug)]
-enum TrieCursorState {
-    /// The initial state of the cursor, indicating it's never been seeked.
-    Unseeked,
-    /// Cursor is seeked to this path and the node has not been used yet.
-    Available(Nibbles, BranchNodeCompact),
-    /// Cursor is seeked to this path, but the node has been used.
-    Taken(Nibbles),
-    /// Cursor has been exhausted after seeking from the given lower bound.
-    Exhausted(Nibbles),
-}
-
-impl TrieCursorState {
-    /// Creates a [`Self::Unseeked`] based on an entry returned from the cursor itself.
-    const fn unseeked() -> Self {
-        Self::Unseeked
-    }
-
-    /// Creates a [`Self`] based on an entry returned from the cursor itself.
-    fn seeked(key: Nibbles, entry: Option<(Nibbles, BranchNodeCompact)>) -> Self {
-        entry.map_or(Self::Exhausted(key), |(path, node)| Self::Available(path, node))
-    }
-
-    /// Returns the path the cursor is seeked to, or None if it's exhausted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the cursor is unseeked.
-    const fn path(&self) -> Option<&Nibbles> {
-        match self {
-            Self::Unseeked => panic!("cursor is unseeked"),
-            Self::Available(path, _) | Self::Taken(path) => Some(path),
-            Self::Exhausted(_) => None,
-        }
-    }
-
-    /// Returns true if the cursor must seek to be usable for a range starting at `path`.
-    fn needs_seek_to(&self, path: &Nibbles) -> bool {
-        match self {
-            Self::Unseeked | Self::Taken(_) => true,
-            Self::Available(current_path, _) => current_path < path,
-            Self::Exhausted(_) => false,
-        }
-    }
-
-    /// Returns true if seeking to `key` requires resetting the forward-only cursor.
-    fn needs_reset_before_seek(&self, key: &Nibbles) -> bool {
-        match self {
-            Self::Unseeked => false,
-            Self::Available(path, _) | Self::Taken(path) => path > key,
-            Self::Exhausted(exhausted_at) => exhausted_at > key,
-        }
-    }
-
-    /// Takes the path and node from a [`Self::Available`]. Panics if not [`Self::Available`].
-    fn take(&mut self) -> (Nibbles, BranchNodeCompact) {
-        let Self::Available(path, _) = self else {
-            panic!("take called on non-Available: {self:?}")
-        };
-
-        let path = *path;
-        let Self::Available(path, node) = core::mem::replace(self, Self::Taken(path)) else {
-            unreachable!("already checked that self is Self::Available");
-        };
-
-        (path, node)
-    }
-}
-
-/// Used to track the state of the hashed cursor, including the path that established exhaustion.
-enum HashedCursorState<V> {
-    /// The initial state of the cursor, indicating it's never been seeked.
-    Unseeked,
-    /// Cursor is seeked to this path and the value has not been used yet.
-    Available(Nibbles, V),
-    /// Cursor has been exhausted at or after the given path.
-    Exhausted(Nibbles),
-}
-
-impl<V> HashedCursorState<V> {
-    /// Creates a [`Self::Unseeked`] state.
-    const fn unseeked() -> Self {
-        Self::Unseeked
-    }
-
-    /// Creates a [`Self`] based on an entry returned from the cursor itself.
-    fn seeked(key: Nibbles, entry: Option<(Nibbles, V)>) -> Self {
-        entry.map_or(Self::Exhausted(key), |(path, value)| Self::Available(path, value))
-    }
-
-    /// Returns the path the cursor is seeked to, or None if it's unseeked or exhausted.
-    const fn path(&self) -> Option<&Nibbles> {
-        match self {
-            Self::Available(path, _) => Some(path),
-            Self::Unseeked | Self::Exhausted(_) => None,
-        }
-    }
-
-    /// Returns true if the cursor must seek to be usable for a range starting at `key`.
-    fn needs_seek_to(&self, key: &Nibbles) -> bool {
-        match self {
-            Self::Unseeked => true,
-            Self::Available(path, _) => path < key,
-            Self::Exhausted(exhausted_at) => exhausted_at > key,
-        }
-    }
-
-    /// Returns true if seeking to `key` requires resetting the forward-only cursor.
-    fn needs_reset_before_seek(&self, key: &Nibbles) -> bool {
-        match self {
-            Self::Unseeked => false,
-            Self::Available(path, _) => path > key,
-            Self::Exhausted(exhausted_at) => exhausted_at >= key,
-        }
-    }
-
-    /// Takes the path and value from a [`Self::Available`]. Panics if not [`Self::Available`].
-    fn take(&mut self) -> (Nibbles, V) {
-        match core::mem::replace(self, Self::Unseeked) {
-            Self::Available(path, value) => (path, value),
-            _ => panic!("take called on non-Available hashed cursor state"),
-        }
-    }
-}
-
-/// Describes the state of the currently cached branch node (if any).
-enum PopCachedBranchOutcome {
-    /// Cached branch has been popped from the `cached_branch_stack` and is ready to be used.
-    Popped((Nibbles, BranchNodeCompact)),
-    /// All cached branches have been exhausted.
-    Exhausted,
-    /// Need to calculate leaves from this range (exclusive upper) before the cached branch
-    /// (catch-up range). If None then
-    CalculateLeaves((Nibbles, Option<Nibbles>)),
 }
 
 #[cfg(test)]
@@ -1853,13 +258,13 @@ mod tests {
     };
     use alloy_primitives::map::B256Set;
     use alloy_rlp::Decodable;
-    use alloy_trie::proof::AddedRemovedKeys;
+    use alloy_trie::{proof::AddedRemovedKeys, BranchNodeCompact, TrieMask};
     use itertools::Itertools;
     use rand::prelude::*;
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
+        HashedPostState, HashedStorage, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
@@ -2028,10 +433,36 @@ mod tests {
         }
     }
 
-    /// Tests that `clear_computation_state` properly resets internal stacks, allowing a
-    /// `StorageProofCalculator` to be reused after a mid-computation error left stale state.
-    /// Before the fix, stale data in `branch_stack`, `child_stack`, and `branch_path`
-    /// could cause a `usize` underflow panic in `pop_branch`.
+    struct TestValueEncoder {
+        fail_at: Option<B256>,
+    }
+
+    struct TestDeferredEncoder {
+        value: U256,
+        fail: bool,
+    }
+
+    impl LeafValueEncoder for TestValueEncoder {
+        type Value = U256;
+        type DeferredEncoder = TestDeferredEncoder;
+
+        fn deferred_encoder(&mut self, key: B256, value: U256) -> Self::DeferredEncoder {
+            TestDeferredEncoder { value, fail: self.fail_at == Some(key) }
+        }
+    }
+
+    impl DeferredValueEncoder for TestDeferredEncoder {
+        fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
+            if self.fail {
+                return Err(StateProofError::TrieInconsistency("test leaf encoding error".into()))
+            }
+            self.value.encode(buf);
+            Ok(())
+        }
+    }
+
+    /// A failing deferred encoder leaves a partially built branch and retained proof nodes.
+    /// The same calculator must be able to start over without either kind of stale state.
     #[reth_concurrency::test]
     fn test_proof_calculator_reuse_after_error() {
         reth_tracing::init_test_tracing();
@@ -2053,33 +484,17 @@ mod tests {
         let hashed_address = harness.hashed_address();
         let trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address).unwrap();
         let hashed_cursor = hashed_cursor_factory.hashed_storage_cursor(hashed_address).unwrap();
-        let mut proof_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
+        let mut proof_calculator = ProofCalculator::new(trie_cursor, hashed_cursor);
 
-        // Simulate stale state left by a mid-computation error: push fake entries onto internal
-        // stacks and set a non-empty branch_path.
-        proof_calculator
-            .branch_stack
-            .push(ProofTrieBranch { ext_len: 2, state_mask: TrieMask::new(0b1111) });
-        proof_calculator
-            .branch_stack
-            .push(ProofTrieBranch { ext_len: 0, state_mask: TrieMask::new(0b11) });
-        proof_calculator.child_stack.push(ProofTrieBranchChild::RlpNode {
-            node: RlpNode::word_rlp(&B256::ZERO),
-            short_key: Nibbles::new(),
-            hash_mask_bit: false,
-            tree_mask_bit: false,
-        });
-        proof_calculator.branch_path = Nibbles::from_nibbles([0x1, 0x2, 0x3]);
+        let mut targets = slots.map(ProofV2Target::new);
+        let mut encoder = TestValueEncoder { fail_at: Some(slots[1]) };
+        assert!(matches!(
+            proof_calculator.proof(&mut encoder, &mut targets),
+            Err(StateProofError::TrieInconsistency(msg)) if msg == "test leaf encoding error"
+        ));
 
-        // clear_computation_state should reset everything so a subsequent call works.
-        proof_calculator.clear_computation_state();
-
-        let mut sorted_slots = slots.to_vec();
-        sorted_slots.sort();
-        let mut targets: Vec<ProofV2Target> =
-            sorted_slots.iter().copied().map(ProofV2Target::new).collect();
-
-        let result = proof_calculator.storage_proof(hashed_address, &mut targets).unwrap();
+        encoder.fail_at = None;
+        let result = proof_calculator.proof(&mut encoder, &mut targets).unwrap();
 
         // Compare against a fresh calculator to verify correctness.
         let trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address).unwrap();

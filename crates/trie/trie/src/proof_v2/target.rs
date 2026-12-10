@@ -1,3 +1,4 @@
+use crate::trie_cursor::depth_first;
 use reth_trie_common::{Nibbles, ProofV2Target};
 
 // Returns the path of the already-revealed parent branch for a target. `None` means the target
@@ -35,9 +36,9 @@ pub(crate) struct SubTrieTargets<'a> {
 }
 
 /// Given a set of [`ProofV2Target`]s, returns an iterator over those same [`ProofV2Target`]s
-/// grouped by the direct child of their already-revealed parent. Targets without a known parent
-/// remain grouped together to calculate the root. A group never traverses another child of a
-/// revealed parent.
+/// grouped by the direct child of their already-revealed parent. A bounded traversal never
+/// reaches that parent or its other children. Targets without a known parent remain grouped
+/// together to calculate the root.
 pub(crate) fn iter_sub_trie_targets(
     targets: &mut [ProofV2Target],
 ) -> impl Iterator<Item = SubTrieTargets<'_>> {
@@ -58,6 +59,39 @@ pub(crate) fn iter_sub_trie_targets(
             let upper_bound = lower_bound.next_without_prefix();
             SubTrieTargets { lower_bound, upper_bound, parent_prefix, targets }
         })
+}
+
+/// A forward cursor across the sorted targets within one subtrie.
+pub(super) struct TargetsCursor<'a> {
+    targets: &'a [ProofV2Target],
+    index: usize,
+}
+
+impl<'a> TargetsCursor<'a> {
+    pub(super) const fn new(targets: &'a [ProofV2Target]) -> Option<Self> {
+        if targets.is_empty() {
+            None
+        } else {
+            Some(Self { targets, index: 0 })
+        }
+    }
+
+    /// Checks whether any target starts with this path. Paths must be visited in depth-first
+    /// post-order so the cursor can advance without skipping targets of a later ancestor.
+    #[inline]
+    pub(super) fn seek_prefix(&mut self, path: &Nibbles) -> bool {
+        while !self.targets[self.index].key_nibbles.starts_with(path) {
+            if self
+                .targets
+                .get(self.index + 1)
+                .is_none_or(|next| depth_first::cmp(path, &next.key_nibbles).is_lt())
+            {
+                return false
+            }
+            self.index += 1;
+        }
+        true
+    }
 }
 
 #[cfg(test)]

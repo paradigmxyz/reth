@@ -12,6 +12,8 @@ pub use multiproof_calculator::*;
 mod value;
 pub use value::*;
 
+mod iter;
+
 mod node;
 
 mod target;
