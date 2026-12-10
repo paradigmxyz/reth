@@ -7,10 +7,10 @@ use alloy_primitives::{Address, B256};
 use alloy_serde::JsonStorageKey;
 use reth_rpc_server_types::constants::{DEFAULT_MAX_PROOF_SLOTS, DEFAULT_MAX_STORAGE_VALUES_SLOTS};
 use serde::{
-    de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use std::{collections::HashMap, fmt, marker::PhantomData};
+use std::{collections::HashMap, convert::Infallible, fmt, marker::PhantomData};
 
 /// The storage keys of an `eth_getProof` request, decoded with at most [`DEFAULT_MAX_PROOF_SLOTS`]
 /// keys.
@@ -87,10 +87,23 @@ impl Budget {
     }
 }
 
+/// Rejects an element past a spent [`Budget`] before any of the element is read.
+///
+/// A sequence calls the seed only when another element is present, so a sequence that ends at
+/// the cap still decodes.
+struct Exceeded<'a>(&'a Budget);
+
+impl<'de> DeserializeSeed<'de> for Exceeded<'_> {
+    type Value = Infallible;
+
+    fn deserialize<D: Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+        Err(self.0.exceeded())
+    }
+}
+
 /// Decodes a sequence of `T`, charging one element of `budget` per element.
 ///
-/// When the budget is spent, the next element is skipped without allocation and, if present,
-/// rejects the request.
+/// When the budget is spent, an element that follows rejects the request before it is read.
 struct BoundedSeq<'a, T> {
     budget: &'a mut Budget,
     _marker: PhantomData<T>,
@@ -124,9 +137,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeq<'_, T> {
             self.budget.remaining -= 1;
             items.push(item);
         }
-        if seq.next_element::<IgnoredAny>()?.is_some() {
-            return Err(self.budget.exceeded())
-        }
+        seq.next_element_seed(Exceeded(self.budget))?;
         Ok(items)
     }
 }
@@ -173,9 +184,7 @@ impl<'de> Visitor<'de> for ProofTargetsVisitor {
             };
             targets.push(target);
         }
-        if seq.next_element::<IgnoredAny>()?.is_some() {
-            return Err(targets_budget.exceeded())
-        }
+        seq.next_element_seed(Exceeded(&targets_budget))?;
         Ok(BoundedProofTargets(targets))
     }
 }
@@ -242,8 +251,9 @@ mod tests {
         let err = parse::<BoundedStorageKeys>(&list("0", DEFAULT_MAX_PROOF_SLOTS + 1)).unwrap_err();
         assert_limit_err(err, "storage key count exceeds limit 1024");
 
-        // Excess input is skipped, not decoded, so malformed excess still fails on the cap.
-        let input = format!("[{}{{\"nested\":[true]}}]", "0,".repeat(DEFAULT_MAX_PROOF_SLOTS));
+        // The excess key is rejected before any of it is read: an unterminated, deeply nested
+        // array after the cap fails on the cap, not on the nesting or the end of input.
+        let input = format!("[{}{}", "0,".repeat(DEFAULT_MAX_PROOF_SLOTS), "[".repeat(10_000));
         let err = parse::<BoundedStorageKeys>(&input).unwrap_err();
         assert_limit_err(err, "storage key count exceeds limit 1024");
     }
@@ -307,6 +317,15 @@ mod tests {
         let target = format!("[{ADDRESS},[]]");
         let err =
             parse::<BoundedProofTargets>(&list(&target, DEFAULT_MAX_PROOF_SLOTS + 1)).unwrap_err();
+        assert_limit_err(err, "target count exceeds limit 1024");
+
+        // The excess target is rejected before any of it is read.
+        let input = format!(
+            "[{}{}",
+            format!("{target},").repeat(DEFAULT_MAX_PROOF_SLOTS),
+            "[".repeat(10_000)
+        );
+        let err = parse::<BoundedProofTargets>(&input).unwrap_err();
         assert_limit_err(err, "target count exceeds limit 1024");
     }
 
