@@ -165,8 +165,7 @@ impl Command {
                         return Ok(());
                     }
 
-                    let mut changesets = provider.storage_changeset(key.block_number())?;
-                    changesets.retain(|(block_address, _)| *block_address == key);
+                    let changesets = provider.storage_changeset_by_address(key)?;
                     println!("{}", serde_json::to_string_pretty(&changesets)?);
                     return Ok(());
                 }
