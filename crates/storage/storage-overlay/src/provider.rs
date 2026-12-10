@@ -2,7 +2,10 @@ use crate::{
     database_state_frontiers, multiproof_calculator::OverlayMultiProofCalculator, ExecutionOverlay,
     OverlayBuilder, StateTrieOverlay,
 };
-use alloy_primitives::{map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
+use alloy_primitives::{
+    map::{B256Map, DefaultHashBuilder},
+    Address, BlockHash, BlockNumber, B256, U256,
+};
 use metrics::{Counter, Histogram};
 use reth_concurrency::sync::dashmap::{self, DashMap};
 use reth_db_api::{cursor::DbDupCursorRO, tables, transaction::DbTx, DatabaseError};
@@ -1125,7 +1128,8 @@ pub(crate) struct OverlayStateProviderFactoryMetrics {
     state_trie_overlay_cache_misses: Counter,
 }
 
-type StateTrieOverlayCache = Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay>>;
+type StateTrieOverlayCache =
+    Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay, DefaultHashBuilder>>;
 
 #[derive(Clone, Debug)]
 struct CachedExecutionOverlay {

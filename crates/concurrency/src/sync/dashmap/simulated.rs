@@ -1,7 +1,7 @@
 //! Insertion-ordered concurrent storage for simulation.
 
-use crate::sync::parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use indexmap::IndexMap;
+use crate::sync::parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use indexmap::{map::Slice, IndexMap};
 use std::{
     borrow::Borrow,
     collections::hash_map::RandomState,
@@ -50,23 +50,26 @@ impl<K: Eq + Hash, V, S: BuildHasher> DashMap<K, V, S> {
     }
 
     /// Reads an entry while retaining the map's read lock.
-    pub fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<Ref<'_, K, V, S>>
+    pub fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<Ref<'_, K, V>>
     where
         K: Borrow<Q>,
     {
         let guard = self.inner.read();
         let index = guard.get_index_of(key)?;
-        Some(Ref { guard: Arc::new(guard), index })
+        Some(Ref { guard: Arc::new(RwLockReadGuard::map(guard, IndexMap::as_slice)), index })
     }
 
     /// Reads an entry without waiting for a lock. `Locked` is distinct from `Absent`.
-    pub fn try_get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> TryResult<Ref<'_, K, V, S>>
+    pub fn try_get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> TryResult<Ref<'_, K, V>>
     where
         K: Borrow<Q>,
     {
         let Some(guard) = self.inner.try_read() else { return TryResult::Locked };
         let Some(index) = guard.get_index_of(key) else { return TryResult::Absent };
-        TryResult::Present(Ref { guard: Arc::new(guard), index })
+        TryResult::Present(Ref {
+            guard: Arc::new(RwLockReadGuard::map(guard, IndexMap::as_slice)),
+            index,
+        })
     }
 
     /// Removes an entry, preserving the relative order of all surviving entries.
@@ -135,8 +138,11 @@ impl<K: Eq + Hash, V, S: BuildHasher> DashMap<K, V, S> {
     }
 
     /// Iterates in insertion order. Items retain the read lock independently of the iterator.
-    pub fn iter(&self) -> Iter<'_, K, V, S> {
-        Iter { guard: Arc::new(self.inner.read()), index: 0 }
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            guard: Arc::new(RwLockReadGuard::map(self.inner.read(), IndexMap::as_slice)),
+            index: 0,
+        }
     }
 }
 
@@ -157,21 +163,23 @@ impl<K, V, S> IntoIterator for DashMap<K, V, S> {
 }
 
 impl<'a, K: Eq + Hash, V, S: BuildHasher> IntoIterator for &'a DashMap<K, V, S> {
-    type Item = Ref<'a, K, V, S>;
-    type IntoIter = Iter<'a, K, V, S>;
+    type Item = Ref<'a, K, V>;
+    type IntoIter = Iter<'a, K, V>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
 /// A shared entry guard. Its key and value remain valid until this guard is dropped.
+///
+/// The mapped guard retains the map lock without retaining the hasher in its type.
 #[derive(Debug)]
-pub struct Ref<'a, K, V, S = RandomState> {
-    guard: Arc<RwLockReadGuard<'a, IndexMap<K, V, S>>>,
+pub struct Ref<'a, K, V> {
+    guard: Arc<MappedRwLockReadGuard<'a, Slice<K, V>>>,
     index: usize,
 }
 
-impl<K, V, S> Ref<'_, K, V, S> {
+impl<K, V> Ref<'_, K, V> {
     /// Returns the entry's key.
     pub fn key(&self) -> &K {
         self.pair().0
@@ -189,7 +197,7 @@ impl<K, V, S> Ref<'_, K, V, S> {
     }
 }
 
-impl<K, V, S> Deref for Ref<'_, K, V, S> {
+impl<K, V> Deref for Ref<'_, K, V> {
     type Target = V;
     fn deref(&self) -> &V {
         self.value()
@@ -215,8 +223,14 @@ impl<'a, K, V, S> RefMut<'a, K, V, S> {
     }
 
     /// Atomically converts this write guard into a read guard without unlocking the map.
-    pub fn downgrade(self) -> Ref<'a, K, V, S> {
-        Ref { guard: Arc::new(RwLockWriteGuard::downgrade(self.guard)), index: self.index }
+    pub fn downgrade(self) -> Ref<'a, K, V> {
+        Ref {
+            guard: Arc::new(RwLockReadGuard::map(
+                RwLockWriteGuard::downgrade(self.guard),
+                IndexMap::as_slice,
+            )),
+            index: self.index,
+        }
     }
 }
 
@@ -235,13 +249,13 @@ impl<K, V, S> DerefMut for RefMut<'_, K, V, S> {
 
 /// An insertion-ordered iterator whose yielded guards own shared lock protection.
 #[derive(Debug)]
-pub struct Iter<'a, K, V, S = RandomState> {
-    guard: Arc<RwLockReadGuard<'a, IndexMap<K, V, S>>>,
+pub struct Iter<'a, K, V> {
+    guard: Arc<MappedRwLockReadGuard<'a, Slice<K, V>>>,
     index: usize,
 }
 
-impl<'a, K, V, S> Iterator for Iter<'a, K, V, S> {
-    type Item = Ref<'a, K, V, S>;
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = Ref<'a, K, V>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.index == self.guard.len() {
             return None

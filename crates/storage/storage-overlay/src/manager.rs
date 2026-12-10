@@ -12,7 +12,7 @@ use crate::{
     provider::OverlayStateProviderFactoryMetrics,
     ChangesetCache, ExecutionOverlay, OverlayBuilder,
 };
-use alloy_primitives::{BlockNumber, B256};
+use alloy_primitives::{map::DefaultHashBuilder, BlockNumber, B256};
 use reth_chain_state::{
     BlockState, ExecutedBlock, InMemoryState, InMemoryStateSnapshot, PreservedSparseTrie,
 };
@@ -790,7 +790,7 @@ impl OverlayCacheKey {
 }
 
 struct OverlayCache<T> {
-    entries: DashMap<OverlayCacheKey, OverlayCacheEntry<T>>,
+    entries: DashMap<OverlayCacheKey, OverlayCacheEntry<T>, DefaultHashBuilder>,
 }
 
 impl<T> Default for OverlayCache<T> {
