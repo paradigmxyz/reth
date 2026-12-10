@@ -418,15 +418,10 @@ fn import_strict_resumes_after_process_kill() {
         let (reference, output) = strict_import(33, None, storage, |_| {});
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let blocks = fs::read(reference.path().join("blocks.rlp")).unwrap();
-        let mut tail = blocks.as_slice();
-        for _ in 0..32 {
-            Block::decode_sealed(&mut tail).unwrap();
-        }
-
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("reth.toml"), "[stages.execution]\nmax_blocks = 1\n").unwrap();
+        write_import_blocks(dir.path(), 32, |_| {});
         let file = dir.path().join("blocks.rlp");
-        fs::write(&file, &blocks[..blocks.len() - tail.len()]).unwrap();
+        let tail = &blocks[fs::read(&file).unwrap().len()..];
         let chain = genesis.to_str().unwrap();
         let datadir = dir.path().to_str().unwrap();
         let common = ["--chain", chain, "--datadir", datadir, "--db.growth-step=2MB", storage];

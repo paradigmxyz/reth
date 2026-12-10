@@ -238,9 +238,12 @@ where
                 {
                     static_file_producer.prune_receipts(excess_receipts, checkpoint)?;
                 }
-                if static_file_producer.has_pending_changes() {
+                if static_file_producer.will_prune_on_commit() {
                     // Persist the repair before execution resumes.
                     static_file_producer.commit()?;
+                } else {
+                    // Finalize pending appends. A clean receipt writer needs no sync.
+                    static_file_producer.finalize()?;
                 }
             }
             Ordering::Less => {
@@ -1536,14 +1539,12 @@ mod tests {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
         let provider = factory.database_provider_rw()?;
-        provider.tx_ref().put::<tables::BlockBodyIndices>(
-            1,
-            StoredBlockBodyIndices { first_tx_num: 0, tx_count: 1 },
-        )?;
-        provider.tx_ref().put::<tables::BlockBodyIndices>(
-            2,
-            StoredBlockBodyIndices { first_tx_num: 1, tx_count: 0 },
-        )?;
+        for (block, first_tx_num, tx_count) in [(1, 0, 1), (2, 1, 0)] {
+            provider.tx_ref().put::<tables::BlockBodyIndices>(
+                block,
+                StoredBlockBodyIndices { first_tx_num, tx_count },
+            )?;
+        }
         provider.commit()?;
         let files = factory.static_file_provider();
         let segment = StaticFileSegment::Receipts;

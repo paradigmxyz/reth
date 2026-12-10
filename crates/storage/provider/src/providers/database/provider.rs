@@ -494,7 +494,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 sf.get_highest_static_file_block(segment).map_or(start, |n| n.saturating_add(1)),
             )..=tip
         };
-        if self.get_metadata(STRICT_IMPORT_RECEIPTS)?.is_some() {
+        if self.tx.delete::<tables::Metadata>(STRICT_IMPORT_RECEIPTS.into(), None)? {
             let receipt_tip = sf.get_highest_static_file_block(StaticFileSegment::Receipts);
             for block in start..=tip {
                 let indices = self
@@ -505,12 +505,9 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 if receipt_tip.is_none_or(|height| height < block) {
                     let mut writer = sf.get_writer(block, StaticFileSegment::Receipts)?;
                     writer.increment_block(block)?;
-                    for (number, receipt) in entries {
-                        writer.append_receipt(number, &receipt)?;
-                    }
+                    writer.append_receipts(entries.into_iter().map(Ok))?;
                 }
             }
-            self.delete_metadata(STRICT_IMPORT_RECEIPTS)?;
         }
         if self.cached_storage_settings().is_v2() {
             let accounts = StaticFileSegment::AccountChangeSets;
@@ -524,7 +521,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                     .append_storage_changeset(self.storage_block_changeset(block)?, block)?;
             }
             self.remove::<tables::AccountChangeSets>(start..=tip)?;
-            self.remove::<tables::StorageChangeSets>(BlockNumberAddress::range(start..=tip))?;
+            self.remove::<tables::StorageChangeSets>(BlockNumberAddressRange::from(start..=tip))?;
         }
         self.delete_metadata(STRICT_IMPORT_START)
     }
@@ -1590,6 +1587,21 @@ impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
             _ => Ok(()),
         }
     }
+
+    fn changesets_in_static_files(&self, block: BlockNumber) -> ProviderResult<bool> {
+        Ok(self.cached_storage_settings().is_v2() &&
+            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block < start))
+    }
+
+    /// Mixed ranges read the published prefix and staged suffix through the per-block reader.
+    fn staged_changeset_tip(&self) -> ProviderResult<Option<BlockNumber>> {
+        if !self.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(&self.tx)?.is_none()
+        {
+            return Ok(None)
+        }
+        Ok(Some(self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number))
+    }
 }
 
 impl<TX: DbTx, N: NodeTypes> AccountReader for DatabaseProvider<TX, N> {
@@ -1687,9 +1699,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
-        if self.cached_storage_settings().storage_v2 &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block_number < start)
-        {
+        if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.storage_changeset(block_number)
         } else {
             let range = block_number..=block_number;
@@ -1711,9 +1721,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
-        if self.cached_storage_settings().storage_v2 &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block_number < start)
-        {
+        if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.get_storage_before_block(block_number, address, storage_key)
         } else {
             Ok(self
@@ -1740,11 +1748,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         range: impl RangeBounds<BlockNumber>,
         mut f: impl FnMut(BlockNumberAddress, StorageEntry),
     ) -> ProviderResult<()> {
-        if self.cached_storage_settings().is_v2() &&
-            EitherWriter::staged_import_start(&self.tx)?.is_some()
-        {
-            let tip =
-                self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
+        if let Some(tip) = self.staged_changeset_tip()? {
             for block in changeset_block_range(range, tip) {
                 for (key, change) in self.storage_changeset(block)? {
                     f(key, change);
@@ -1781,9 +1785,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<AccountBeforeTx>> {
-        if self.cached_storage_settings().storage_v2 &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block_number < start)
-        {
+        if self.changesets_in_static_files(block_number)? {
             let static_changesets =
                 self.static_file_provider.account_block_changeset(block_number)?;
             Ok(static_changesets)
@@ -1805,9 +1807,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         block_number: BlockNumber,
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
-        if self.cached_storage_settings().storage_v2 &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block_number < start)
-        {
+        if self.changesets_in_static_files(block_number)? {
             Ok(self.static_file_provider.get_account_before_block(block_number, address)?)
         } else {
             self.tx
@@ -1835,11 +1835,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         range: impl RangeBounds<BlockNumber>,
         mut f: impl FnMut(BlockNumber, AccountBeforeTx),
     ) -> ProviderResult<()> {
-        if self.cached_storage_settings().is_v2() &&
-            EitherWriter::staged_import_start(&self.tx)?.is_some()
-        {
-            let tip =
-                self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
+        if let Some(tip) = self.staged_changeset_tip()? {
             for block in changeset_block_range(range, tip) {
                 for change in self.account_block_changeset(block)? {
                     f(block, change);

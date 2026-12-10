@@ -19,8 +19,8 @@ use reth_network_p2p::{
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, DBProvider,
-    DatabaseProviderFactory, HeaderProvider, ProviderError, ProviderFactory, StageCheckpointReader,
+    providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
+    ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
@@ -196,7 +196,7 @@ where
                         .unwrap_or_default()
                         .block_number;
                     if executed.saturating_add(1) < tip.number {
-                        let provider = provider_factory.database_provider_rw()?;
+                        let provider = provider_factory.provider_rw()?;
                         provider.begin_staged_import(executed + 1)?;
                         provider.commit()?;
                     }

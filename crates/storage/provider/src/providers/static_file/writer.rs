@@ -385,11 +385,6 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         self.prune_on_commit.is_some()
     }
 
-    /// Returns whether the writer has changes to persist or a queued prune to apply.
-    pub const fn has_pending_changes(&self) -> bool {
-        self.writer.is_dirty() || self.will_prune_on_commit()
-    }
-
     /// Heals the changeset offset sidecar after `NippyJar` healing.
     ///
     /// This must be called AFTER `ensure_end_range_consistency()` which may reduce rows.
