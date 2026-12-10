@@ -305,9 +305,14 @@ impl Default for PersistentArenaParallelismThresholds {
 /// An arena-based sparse trie whose subtries can be mutated in parallel.
 ///
 /// Use [`SparseTrie::snapshot`](crate::SparseTrie::snapshot) to take an independently writable copy
-/// that shares unchanged nodes. A snapshot copies pending updates but does not copy revealed
-/// leaves. It is most useful when both copies stay live and modify only part of the trie.
-/// [`Clone::clone`] instead copies all node data independently.
+/// that shares unchanged arena storage. Nodes are copied when later modifications require it.
+/// Snapshot preparation copies pending updates and scratch buffers, but not revealed leaf values;
+/// its cost is not necessarily constant. It is most useful when both copies stay live and modify
+/// only part of the trie.
+///
+/// [`Clone::clone`] instead eagerly copies all node and blinded-child slot tables into independent
+/// storage, including vacant slots, along with pending updates and scratch buffers. It does not
+/// share arena storage with the source or compact the copied tables.
 /// Persistence here means sharing state between in-memory versions, not writing it to disk.
 ///
 /// Pruning preserves the state root. A live snapshot can keep pruned nodes in memory. The first
