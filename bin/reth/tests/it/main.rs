@@ -5,7 +5,11 @@ use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
 use reth_db::{
-    mdbx::DatabaseArguments, open_db, tables::StageCheckpoints, transaction::DbTx, Database,
+    mdbx::DatabaseArguments,
+    open_db,
+    tables::{Receipts, StageCheckpoints},
+    transaction::DbTx,
+    Database,
 };
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
@@ -362,6 +366,36 @@ fn import_checks_intermediate_state_roots_in_strict_mode() {
         let (_, fields) = stdout.split_once("stage=MerkleExecute bad_block=").unwrap();
         assert_eq!(fields.split_whitespace().next(), Some("2"));
     }
+}
+
+#[test]
+fn import_strict_with_filtered_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 6, |_| {});
+    fs::write(
+        dir.path().join("reth.toml"),
+        "[prune]\nminimum_pruning_distance = 1\n[prune.segments.receipts_log_filter]\n\
+         '0x7dcd17433742f4c0ca53122ab541d0ba67fc27df' = { before = 0 }\n",
+    )
+    .unwrap();
+    reth_ok(&[
+        "import",
+        "--fail-on-invalid-block",
+        "--storage.v2=false",
+        "--db.growth-step=2MB",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        dir.path().to_str().unwrap(),
+        dir.path().join("blocks.rlp").to_str().unwrap(),
+    ]);
+
+    // Only transactions with matching logs retain their receipts outside the pruning distance.
+    let db = open_db(dir.path().join("db"), DatabaseArguments::test()).unwrap();
+    let tx = db.tx().unwrap();
+    assert!(tx.get::<Receipts>(6).unwrap().is_some());
+    assert!(tx.get::<Receipts>(7).unwrap().is_none());
+    assert!(tx.get::<Receipts>(11).unwrap().is_some());
 }
 
 #[test]

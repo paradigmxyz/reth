@@ -126,7 +126,7 @@ where
         .expect("should have genesis");
 
     let static_file_producer =
-        StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
+        StaticFileProducer::new(provider_factory.clone(), config.prune.segments.clone());
 
     // Track if we stopped due to an invalid block
     let mut stopped_on_invalid_block = false;
