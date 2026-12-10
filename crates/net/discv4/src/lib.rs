@@ -29,14 +29,6 @@ use crate::{
     proto::{FindNode, Message, Neighbours, NodeEndpoint, Packet, Ping, Pong},
 };
 use alloy_primitives::{bytes::Bytes, hex, B256};
-use discv5::{
-    kbucket,
-    kbucket::{
-        BucketInsertResult, Distance, Entry as BucketEntry, InsertResult, KBucketsTable,
-        NodeStatus, MAX_NODES_PER_BUCKET,
-    },
-    ConnectionDirection, ConnectionState,
-};
 use enr::Enr;
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -49,6 +41,10 @@ use reth_concurrency::{
     sync::time::Instant,
 };
 use reth_ethereum_forks::ForkId;
+use reth_net_kbucket::{
+    BucketInsertResult, ConnectionDirection, ConnectionState, Distance, Entry as BucketEntry,
+    InsertResult, KBucketsTable, Key, NodeStatus, MAX_NODES_PER_BUCKET,
+};
 use reth_network_peers::{pk2id, PeerId};
 use secp256k1::SecretKey;
 use std::{
@@ -637,8 +633,6 @@ impl Discv4Service {
             NodeKey::from(&local_node_record).into(),
             Duration::from_secs(60),
             MAX_NODES_PER_BUCKET,
-            None,
-            None,
         );
 
         let self_lookup_interval = reth_concurrency::_async::time::interval(config.lookup_interval);
@@ -1025,7 +1019,7 @@ impl Discv4Service {
         self.remove_key(node_id, key)
     }
 
-    fn remove_key(&mut self, node_id: PeerId, key: discv5::Key<NodeKey>) -> bool {
+    fn remove_key(&mut self, node_id: PeerId, key: Key<NodeKey>) -> bool {
         let removed = self.kbuckets.remove(&key);
         if removed {
             trace!(target: "discv4", ?node_id, "removed node");
@@ -1080,12 +1074,8 @@ impl Discv4Service {
 
         let key = kad_key(record.id);
         let old_enr = match self.kbuckets.entry(&key) {
-            kbucket::Entry::Present(mut entry, _) => {
-                entry.value_mut().update_with_enr(last_enr_seq)
-            }
-            kbucket::Entry::Pending(mut entry, _) => {
-                entry.value_mut().update_with_enr(last_enr_seq)
-            }
+            BucketEntry::Present(mut entry, _) => entry.value_mut().update_with_enr(last_enr_seq),
+            BucketEntry::Pending(mut entry, _) => entry.value_mut().update_with_enr(last_enr_seq),
             _ => return,
         };
 
@@ -1119,7 +1109,7 @@ impl Discv4Service {
 
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
-            kbucket::Entry::Present(mut entry, old_status) => {
+            BucketEntry::Present(mut entry, old_status) => {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
                 entry.value_mut().update_with_enr(last_enr_seq);
@@ -1135,7 +1125,7 @@ impl Discv4Service {
                     }
                 }
             }
-            kbucket::Entry::Pending(mut entry, mut status) => {
+            BucketEntry::Pending(mut entry, mut status) => {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
                 entry.value_mut().update_with_enr(last_enr_seq);
@@ -1184,7 +1174,7 @@ impl Discv4Service {
     pub fn add_node(&mut self, record: NodeRecord) -> bool {
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
-            kbucket::Entry::Absent(entry) => {
+            BucketEntry::Absent(entry) => {
                 let node = NodeEntry::new(record);
                 match entry.insert(
                     node,
@@ -1262,7 +1252,7 @@ impl Discv4Service {
         let mut is_proven = false;
 
         let old_enr = match self.kbuckets.entry(&key) {
-            kbucket::Entry::Present(mut entry, _) => {
+            BucketEntry::Present(mut entry, _) => {
                 if entry.value().is_expired() {
                     // If no communication with the sender has occurred within the last 12h, a ping
                     // should be sent in addition to pong in order to receive an endpoint proof.
@@ -1272,7 +1262,7 @@ impl Discv4Service {
                 }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
-            kbucket::Entry::Pending(mut entry, _) => {
+            BucketEntry::Pending(mut entry, _) => {
                 if entry.value().is_expired() {
                     // If no communication with the sender has occurred within the last 12h, a ping
                     // should be sent in addition to pong in order to receive an endpoint proof.
@@ -1282,7 +1272,7 @@ impl Discv4Service {
                 }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
-            kbucket::Entry::Absent(entry) => {
+            BucketEntry::Absent(entry) => {
                 let mut node = NodeEntry::new(record);
                 node.last_enr_seq = ping.enr_sq;
 
@@ -1309,12 +1299,11 @@ impl Discv4Service {
                         needs_bond = true;
                         // insert unsuccessful but we still want to send the pong
                     }
-                    BucketInsertResult::FailedFilter => return,
                 }
 
                 None
             }
-            kbucket::Entry::SelfEntry => return,
+            BucketEntry::SelfEntry => return,
         };
 
         // Send the pong before any ping: a peer that pinged us for a lookup sends its FindNode
@@ -1573,11 +1562,11 @@ impl Discv4Service {
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
         let (record, old_fork_id) = match self.kbuckets.entry(&key) {
-            kbucket::Entry::Present(mut entry, _) => {
+            BucketEntry::Present(mut entry, _) => {
                 let id = entry.value_mut().update_with_fork_id(fork_id);
                 (entry.value().record, id)
             }
-            kbucket::Entry::Pending(mut entry, _) => {
+            BucketEntry::Pending(mut entry, _) => {
                 let id = entry.value_mut().update_with_fork_id(fork_id);
                 (entry.value().record, id)
             }
@@ -1794,8 +1783,8 @@ impl Discv4Service {
         // forget the announced enr seq, so the next ping or pong requests the ENR again.
         for node_id in failed_enr_requests {
             match self.kbuckets.entry(&kad_key(node_id)) {
-                kbucket::Entry::Present(mut entry, _) => entry.value_mut().last_enr_seq = None,
-                kbucket::Entry::Pending(mut entry, _) => entry.value_mut().last_enr_seq = None,
+                BucketEntry::Present(mut entry, _) => entry.value_mut().last_enr_seq = None,
+                BucketEntry::Pending(mut entry, _) => entry.value_mut().last_enr_seq = None,
                 _ => {}
             }
         }
@@ -1874,13 +1863,13 @@ impl Discv4Service {
         for (node_id, destination) in failed_find_nodes {
             let key = kad_key(node_id);
             let failures = match self.kbuckets.entry(&key) {
-                kbucket::Entry::Present(mut entry, _)
+                BucketEntry::Present(mut entry, _)
                     if entry.value().record.address.to_canonical() == destination =>
                 {
                     entry.value_mut().inc_failed_request();
                     entry.value().find_node_failures
                 }
-                kbucket::Entry::Pending(mut entry, _)
+                BucketEntry::Pending(mut entry, _)
                     if entry.value().record.address.to_canonical() == destination =>
                 {
                     entry.value_mut().inc_failed_request();
@@ -2498,7 +2487,7 @@ struct LookupContext {
 impl LookupContext {
     /// Create new context for a recursive lookup
     fn new(
-        target: discv5::Key<NodeKey>,
+        target: Key<NodeKey>,
         nearest_nodes: impl IntoIterator<Item = (Distance, NodeRecord)>,
         listener: Option<NodeRecordSender>,
     ) -> Self {
@@ -2596,7 +2585,7 @@ unsafe impl Send for LookupContext {}
 #[derive(Debug)]
 struct LookupContextInner {
     /// The target to lookup.
-    target: discv5::Key<NodeKey>,
+    target: Key<NodeKey>,
     /// The closest nodes
     closest_nodes: RefCell<BTreeMap<Distance, QueryNode>>,
     /// A listener for all the nodes retrieved in this lookup
@@ -3519,7 +3508,7 @@ mod tests {
 
         let key = kad_key(id);
         match service.kbuckets.entry(&key) {
-            kbucket::Entry::Present(entry, _) => {
+            BucketEntry::Present(entry, _) => {
                 let node_addr = entry.value().record.address;
                 assert!(node_addr.is_ipv4());
                 assert_eq!(node_addr, IpAddr::from(v4));
@@ -3551,7 +3540,7 @@ mod tests {
 
         let key = kad_key(id);
         match service.kbuckets.entry(&key) {
-            kbucket::Entry::Absent(_) => {}
+            BucketEntry::Absent(_) => {}
             _ => unreachable!(),
         };
     }
@@ -3888,7 +3877,7 @@ mod tests {
         // node is now in the table but not connected yet
         let key1 = kad_key(*service_1.local_peer_id());
         match service_2.kbuckets.entry(&key1) {
-            kbucket::Entry::Present(_entry, status) => {
+            BucketEntry::Present(_entry, status) => {
                 assert!(!status.is_connected());
             }
             _ => unreachable!(),
@@ -3901,7 +3890,7 @@ mod tests {
         // endpoint is proven
         let key2 = kad_key(*service_2.local_peer_id());
         match service_1.kbuckets.entry(&key2) {
-            kbucket::Entry::Present(_entry, status) => {
+            BucketEntry::Present(_entry, status) => {
                 assert!(status.is_connected());
             }
             _ => unreachable!(),
@@ -3929,7 +3918,7 @@ mod tests {
 
         // endpoint is proven
         match service_2.kbuckets.entry(&key1) {
-            kbucket::Entry::Present(_entry, status) => {
+            BucketEntry::Present(_entry, status) => {
                 assert!(status.is_connected());
             }
             ev => unreachable!("{ev:?}"),
@@ -3944,14 +3933,12 @@ mod tests {
             NodeKey::from(&local_node_record).into(),
             Duration::from_secs(60),
             MAX_NODES_PER_BUCKET,
-            None,
-            None,
         );
 
         let new_record = rng_record(&mut rand::rng());
         let key = kad_key(new_record.id);
         match kbuckets.entry(&key) {
-            kbucket::Entry::Absent(entry) => {
+            BucketEntry::Absent(entry) => {
                 let node = NodeEntry::new(new_record);
                 let _ = entry.insert(
                     node,
@@ -3966,7 +3953,7 @@ mod tests {
             }
         };
         match kbuckets.entry(&key) {
-            kbucket::Entry::Present(_, _) => {}
+            BucketEntry::Present(_, _) => {}
             _ => {
                 unreachable!()
             }
