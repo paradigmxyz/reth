@@ -37,7 +37,8 @@ fn fuzz_service_datagrams(datagrams: Vec<Vec<u8>>) {
     }
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn service_seeds() {
     let local_id = NodeId::from(SecretKey::from_secret_bytes([1; 32]).unwrap().public_key());
     let mut random = Vec::new();

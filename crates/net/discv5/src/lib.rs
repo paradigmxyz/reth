@@ -1036,7 +1036,8 @@ mod test {
         assert_eq!(packet, frame);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn add_node_rejects_uncontactable_and_banned() {
         let discv5 = discv5_noop(IpMode::Ip4, None);
         let sk = SecretKey::new(&mut rng());
@@ -1055,7 +1056,8 @@ mod test {
         assert!(discv5.table_entries_id().is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn eip868_value_is_stored_as_rlp() {
         let discv5 = discv5_noop(IpMode::Ip4, None);
         let fork_id = MAINNET.latest_fork_id();
