@@ -412,7 +412,8 @@ impl<T: TransactionOrdering> SegmentedPrioritySet<T> {
 
     #[inline]
     fn maybe_compact(&mut self) {
-        if self.dead_count >= 1024 && self.dead_count.saturating_mul(2) >= self.len {
+        let dead_pressure = self.dead_count.max(self.tombstones.len());
+        if dead_pressure >= 1024 && dead_pressure.saturating_mul(2) >= self.len {
             self.compact();
         }
     }
@@ -803,6 +804,13 @@ impl<T: TransactionOrdering> SegmentedPrioritySet<T> {
             }
         }
         assert_eq!(total, self.len, "SegmentedPrioritySet len mismatch");
+        let max_tombstones = 1024usize.max(self.len.div_ceil(2));
+        assert!(
+            self.tombstones.len() <= max_tombstones,
+            "SegmentedPrioritySet tombstones exceeded bound: {} > {}",
+            self.tombstones.len(),
+            max_tombstones
+        );
     }
 }
 
@@ -855,9 +863,30 @@ impl<T: TransactionOrdering> TwoRegimePrioritySet<T> {
         }
         // Fallback for non-two-regime custom orderings or mismatched/underpriced test inserts.
         // Mark `kink = 0` when mismatched so the next `update_base_fee` reconciles it.
-        let eff_kink = if tx_base_fee == current_base_fee { kink } else { 0 };
+        let eff_kink = if tx_base_fee == current_base_fee &&
+            tx.transaction.max_fee_per_gas() >= current_base_fee as u128
+        {
+            kink
+        } else {
+            0
+        };
         self.uncapped.insert(tx, eff_kink);
         false
+    }
+
+    /// Inserts an already-classified transaction directly into `capped` or `uncapped` without
+    /// recomputing its priority against `current_base_fee`.
+    pub(crate) fn insert_classified(
+        &mut self,
+        tx: PendingTransaction<T>,
+        kink: u64,
+        is_capped: bool,
+    ) {
+        if is_capped {
+            self.capped.insert(tx, kink);
+        } else {
+            self.uncapped.insert(tx, kink);
+        }
     }
 
     #[inline]
@@ -1277,19 +1306,18 @@ mod tests {
     use crate::{
         pool::pending::PendingPool,
         test_utils::{MockOrdering, MockTransaction, MockTransactionFactory},
+        LocalTransactionConfig, SubPoolLimit, TransactionOrigin,
     };
-    use alloy_primitives::Address;
-    use std::collections::BTreeSet;
+    use alloy_primitives::{Address, TxHash};
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn two_regime_oscillation_matches_reference_order() {
         let mut f = MockTransactionFactory::default();
         let ordering = MockOrdering::default();
         let mut pool = PendingPool::new(ordering.clone());
-        let mut reference: FxHashMap<
-            TransactionId,
-            Arc<crate::ValidPoolTransaction<MockTransaction>>,
-        > = FxHashMap::default();
+        let mut reference = BTreeMap::new();
 
         let mut base_fee: u64 = 10_000;
         // Mix of uncapped, near-kink, capped/legacy, and multi-tx senders.
@@ -1303,7 +1331,7 @@ mod tests {
             tx.set_sender(sender).set_nonce(nonce).set_max_fee(max_fee).set_priority_fee(prio);
             let valid = Arc::new(f.validated(tx));
             pool.add_transaction(valid.clone(), base_fee);
-            reference.insert(*valid.id(), valid);
+            reference.insert(*valid.id(), (valid, i));
         }
 
         // Oscillate base fee up, down, up, down across kinks and verify exact parity on every step.
@@ -1315,28 +1343,14 @@ mod tests {
             }
             pool.assert_invariants();
 
-            // Verify best() yields exact same priority sequence as fresh reference recomputation.
-            let got: Vec<u128> = pool
-                .best()
-                .map(|tx| {
-                    let p = ordering.priority(&tx.transaction, base_fee);
-                    match p {
-                        Priority::Value(v) => v,
-                        Priority::None => 0,
-                    }
-                })
-                .collect();
-            assert_eq!(got.len(), reference.len());
-
-            // Also verify non-increasing priority order for independent txs at every base fee.
-            let mut expected_indep = BTreeSet::new();
-            for tx in reference.values() {
-                if tx.nonce() == 0 {
-                    let tip = tx.effective_tip_per_gas(base_fee).unwrap_or(0);
-                    expected_indep.insert((tip, *tx.id()));
-                }
+            // Compute expected best order independently by unlocking each sender's next nonce.
+            let expected = reference_best_order(&reference, &ordering, base_fee);
+            let mut got = Vec::new();
+            let mut iter = pool.best();
+            while let Some((tx, prio)) = iter.next_tx_and_priority() {
+                got.push((*tx.hash(), prio));
             }
-            assert!(!expected_indep.is_empty());
+            assert_eq!(got, expected, "best() order mismatch at base_fee={base_fee}");
         }
     }
 
@@ -1382,5 +1396,335 @@ mod tests {
         assert_eq!(yielded[1].sender(), Address::with_last_byte(2));
         assert_eq!(yielded[1].nonce(), 1);
         assert_eq!(yielded[2].sender(), Address::with_last_byte(1));
+    }
+
+    /// Computes the exact expected `(TxHash, Priority)` best-transaction order from an independent
+    /// map of `(TransactionId -> (tx, submission_id))` at `base_fee`.
+    type RefTxEntry = (Arc<crate::ValidPoolTransaction<MockTransaction>>, u64, Priority<u128>);
+
+    fn reference_best_order_with_sub(
+        txs: &BTreeMap<TransactionId, RefTxEntry>,
+    ) -> Vec<(TxHash, Priority<u128>)> {
+        let mut remaining = txs.clone();
+        let mut ready: BTreeSet<(Priority<u128>, std::cmp::Reverse<u64>, TransactionId)> =
+            BTreeSet::new();
+        for (&id, &(_, sub_id, ref prio)) in &remaining {
+            let has_anc = id.unchecked_ancestor().is_some_and(|anc| remaining.contains_key(&anc));
+            if !has_anc {
+                ready.insert((prio.clone(), std::cmp::Reverse(sub_id), id));
+            }
+        }
+        let mut out = Vec::with_capacity(remaining.len());
+        while let Some((prio, _, id)) = ready.pop_last() {
+            let (tx, _, _) = remaining.remove(&id).unwrap();
+            out.push((*tx.hash(), prio));
+            let next_id = TransactionId::new(id.sender, id.nonce + 1);
+            if let Some((_, sub_id, next_prio)) = remaining.get(&next_id) {
+                ready.insert((next_prio.clone(), std::cmp::Reverse(*sub_id), next_id));
+            }
+        }
+        out
+    }
+
+    fn reference_best_order(
+        txs: &BTreeMap<TransactionId, (Arc<crate::ValidPoolTransaction<MockTransaction>>, u64)>,
+        ordering: &MockOrdering,
+        base_fee: u64,
+    ) -> Vec<(TxHash, Priority<u128>)> {
+        let mut by_id = BTreeMap::new();
+        for (&id, (tx, sub_id)) in txs {
+            let prio = ordering.priority(&tx.transaction, base_fee);
+            by_id.insert(id, (tx.clone(), *sub_id, prio));
+        }
+        reference_best_order_with_sub(&by_id)
+    }
+
+    #[test]
+    fn head_prune_after_base_fee_decrease_preserves_child_priority() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let sender_a = Address::with_last_byte(0x01);
+        let sender_b = Address::with_last_byte(0x02);
+
+        // Insert head A0 at base_fee = 100.
+        let a0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(200)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(a0.clone(), 100);
+
+        // Base fee decreases to 50 without calling `PendingPool::update_base_fee`.
+        // Insert legacy child A1 (gas_price = 150 -> tip = 100 at base_fee = 50) and
+        // competing head B0 (tip = 75 at base_fee = 50).
+        let a1 = f.validated_arc(
+            MockTransaction::legacy().set_sender(sender_a).set_nonce(1).set_gas_price(150).clone(),
+        );
+        let b0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_b)
+                .set_nonce(0)
+                .set_max_fee(200)
+                .set_priority_fee(75)
+                .clone(),
+        );
+        pool.add_transaction(a1.clone(), 50);
+        pool.add_transaction(b0.clone(), 50);
+
+        // Prune mined head A0: A1 must retain its stored priority (100) and beat B0 (75).
+        pool.remove_transaction(a0.id());
+        pool.assert_invariants();
+
+        let mut iter = pool.best();
+        let (first, first_prio) = iter.next_tx_and_priority().unwrap();
+        let (second, second_prio) = iter.next_tx_and_priority().unwrap();
+        assert_eq!(first.hash(), a1.hash());
+        assert_eq!(first_prio, Priority::Value(100));
+        assert_eq!(second.hash(), b0.hash());
+        assert_eq!(second_prio, Priority::Value(75));
+    }
+
+    #[test]
+    fn update_base_fee_demotes_local_and_non_local_in_sender_id_order() {
+        let mut f = MockTransactionFactory::default();
+        let sender_a = Address::with_last_byte(0x01);
+        let sender_b = Address::with_last_byte(0x02);
+        let local_cfg = Arc::new(LocalTransactionConfig::default());
+        let mut pool =
+            PendingPool::new(MockOrdering::default()).with_local_transactions_config(local_cfg);
+
+        // Sender A < B; A is Local, B is External, both have identical caps.
+        let mut tx_a = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        tx_a.origin = TransactionOrigin::Local;
+        let tx_a = Arc::new(tx_a);
+
+        let tx_b = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_b)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        assert!(tx_a.sender_id() < tx_b.sender_id());
+
+        pool.add_transaction(tx_a.clone(), 50);
+        pool.add_transaction(tx_b.clone(), 50);
+
+        let removed = pool.update_base_fee(150);
+        let removed_ids: Vec<_> = removed.iter().map(|tx| *tx.id()).collect();
+        assert_eq!(removed_ids, vec![*tx_a.id(), *tx_b.id()]);
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn tombstone_map_stays_bounded_under_churn_past_hot_cap() {
+        let mut f = MockTransactionFactory::default();
+        let ordering = MockOrdering::default();
+        let mut set = SegmentedPrioritySet::<MockOrdering>::default();
+
+        // Insert 513 items (> HOT_CAP = 512) to force a flushed run, then churn removals and
+        // inserts repeatedly while keeping a non-empty surviving set.
+        let mut live = Vec::new();
+        let mut next_sub = 0u64;
+        for i in 0..520u64 {
+            let tx = f.validated_arc(
+                MockTransaction::eip1559()
+                    .set_sender(Address::from_slice(
+                        &[0u8; 12].into_iter().chain(i.to_be_bytes()).collect::<Vec<_>>(),
+                    ))
+                    .set_nonce(0)
+                    .set_max_fee(1000)
+                    .set_priority_fee((i % 50 + 1) as u128)
+                    .clone(),
+            );
+            let ptx = PendingTransaction {
+                submission_id: next_sub,
+                priority: ordering.priority(&tx.transaction, 100),
+                transaction: tx,
+            };
+            next_sub += 1;
+            set.insert(ptx.clone(), 900);
+            live.push(ptx);
+        }
+
+        for round in 0..4000u64 {
+            let victim = live.remove(0);
+            assert!(set.remove(&victim));
+            set.prepare_for_eviction();
+            let tx = f.validated_arc(
+                MockTransaction::eip1559()
+                    .set_sender(Address::from_slice(
+                        &[1u8; 12].into_iter().chain(round.to_be_bytes()).collect::<Vec<_>>(),
+                    ))
+                    .set_nonce(0)
+                    .set_max_fee(1000)
+                    .set_priority_fee((round % 50 + 1) as u128)
+                    .clone(),
+            );
+            let ptx = PendingTransaction {
+                submission_id: next_sub,
+                priority: ordering.priority(&tx.transaction, 100),
+                transaction: tx,
+            };
+            next_sub += 1;
+            set.insert(ptx.clone(), 900);
+            live.push(ptx);
+            set.assert_invariants();
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum PendingOracleOp {
+        AddNext { sender: u8, max_fee: u128, tip: u128, legacy: bool, local: bool, base_fee: u64 },
+        RemoveHead(u8),
+        RemoveTail(u8),
+        UpdateBaseFee(u64),
+        Truncate { max_txs: usize },
+    }
+
+    fn pending_oracle_op_strategy() -> impl Strategy<Value = PendingOracleOp> {
+        prop_oneof![
+            5 => (0u8..5, 80u128..250, 1u128..80, any::<bool>(), any::<bool>(), 50u64..150)
+                .prop_map(|(sender, max_fee, tip, legacy, local, base_fee)| {
+                    PendingOracleOp::AddNext {
+                        sender,
+                        max_fee,
+                        tip: tip.min(max_fee),
+                        legacy,
+                        local,
+                        base_fee,
+                    }
+                }),
+            2 => (0u8..5).prop_map(PendingOracleOp::RemoveHead),
+            1 => (0u8..5).prop_map(PendingOracleOp::RemoveTail),
+            2 => (50u64..220).prop_map(PendingOracleOp::UpdateBaseFee),
+            1 => (1usize..8).prop_map(|max_txs| PendingOracleOp::Truncate { max_txs }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_pending_pool_matches_reference_oracle(
+            ops in prop::collection::vec(pending_oracle_op_strategy(), 1..60)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let ordering = MockOrdering::default();
+            let local_cfg = Arc::new(LocalTransactionConfig::default());
+            let mut pool = PendingPool::new(ordering.clone())
+                .with_local_transactions_config(local_cfg);
+            let mut ref_txs = BTreeMap::<TransactionId, RefTxEntry>::new();
+            let mut ref_sub = 0u64;
+
+            let addrs: Vec<_> = (1u8..=5).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    PendingOracleOp::AddNext { sender, max_fee, tip, legacy, local, base_fee } => {
+                        let s = sender as usize;
+                        let sid = sender_ids[s];
+                        let nonce = ref_txs
+                            .range(sid.range())
+                            .next_back()
+                            .map_or(0, |(id, _)| id.nonce + 1);
+                        let id = TransactionId::new(sid, nonce);
+                        let raw = if legacy {
+                            MockTransaction::legacy()
+                                .set_sender(addrs[s])
+                                .set_nonce(nonce)
+                                .set_gas_price(max_fee)
+                                .clone()
+                        } else {
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[s])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone()
+                        };
+                        let mut valid = f.validated(raw);
+                        if local {
+                            valid.origin = TransactionOrigin::Local;
+                        }
+                        let valid = Arc::new(valid);
+                        pool.add_transaction(valid.clone(), base_fee);
+                        let prio = ordering.priority(&valid.transaction, base_fee);
+                        ref_txs.insert(id, (valid, ref_sub, prio));
+                        ref_sub += 1;
+                    }
+                    PendingOracleOp::RemoveHead(sender) => {
+                        let sid = sender_ids[sender as usize];
+                        if let Some(id) = ref_txs.range(sid.range()).next().map(|(k, _)| *k) {
+                            let got = pool.remove_transaction(&id).map(|tx| *tx.hash());
+                            let expected = ref_txs.remove(&id).map(|(tx, _, _)| *tx.hash());
+                            prop_assert_eq!(got, expected);
+                        }
+                    }
+                    PendingOracleOp::RemoveTail(sender) => {
+                        let sid = sender_ids[sender as usize];
+                        if let Some(id) = ref_txs.range(sid.range()).next_back().map(|(k, _)| *k) {
+                            let got = pool.remove_transaction(&id).map(|tx| *tx.hash());
+                            let expected = ref_txs.remove(&id).map(|(tx, _, _)| *tx.hash());
+                            prop_assert_eq!(got, expected);
+                        }
+                    }
+                    PendingOracleOp::UpdateBaseFee(bf) => {
+                        let removed = pool.update_base_fee(bf);
+                        let got_ids: Vec<_> = removed.iter().map(|tx| *tx.id()).collect();
+
+                        let mut to_remove = Vec::new();
+                        let mut skip_sender: Option<SenderId> = None;
+                        for (&id, (tx, _, _)) in &ref_txs {
+                            if skip_sender == Some(id.sender) {
+                                to_remove.push(id);
+                                continue
+                            }
+                            if tx.max_fee_per_gas() < bf as u128 {
+                                skip_sender = Some(id.sender);
+                                to_remove.push(id);
+                            }
+                        }
+                        for id in &to_remove {
+                            ref_txs.remove(id);
+                        }
+                        for (tx, _, prio) in ref_txs.values_mut() {
+                            *prio = ordering.priority(&tx.transaction, bf);
+                        }
+                        prop_assert_eq!(got_ids, to_remove);
+                    }
+                    PendingOracleOp::Truncate { max_txs } => {
+                        let limit = SubPoolLimit { max_txs, max_size: usize::MAX };
+                        let removed = pool.truncate_pool(limit);
+                        for tx in &removed {
+                            ref_txs.remove(tx.id());
+                        }
+                    }
+                }
+
+                pool.assert_invariants();
+                prop_assert_eq!(pool.len(), ref_txs.len());
+
+                // Compare exact `(TxHash, Priority)` order against the independent oracle.
+                let expected_best = reference_best_order_with_sub(&ref_txs);
+                let mut got_best = Vec::new();
+                let mut iter = pool.best();
+                while let Some((tx, prio)) = iter.next_tx_and_priority() {
+                    got_best.push((*tx.hash(), prio));
+                }
+                prop_assert_eq!(got_best, expected_best);
+            }
+        }
     }
 }

@@ -40,8 +40,6 @@ pub struct PendingPool<T: TransactionOrdering> {
     /// Per-sender head state: the lowest-nonce (independent) transaction and, when a sender has
     /// more than one pending transaction, its highest-nonce transaction.
     senders: FxHashMap<SenderId, SenderPending<T>>,
-    /// Dependent transactions (`nonce > sender.independent.nonce`), stored in an [`OrdMap`] for
-    /// O(1) copy-on-write snapshots in [`BestTransactions`]. Empty for single-tx-per-sender pools.
     /// Dependent transactions (`nonce > sender.independent.nonce`), keyed by `(sender, nonce)`.
     /// Empty for single-tx-per-sender pools; cloned in O(1) by [`BestTransactions`].
     dependents: OrdMap<TransactionId, DependentTx<T>>,
@@ -184,6 +182,21 @@ impl<T: TransactionOrdering> PendingPool<T> {
         }
     }
 
+    /// Inserts an already-classified transaction directly into the local or non-local independent
+    /// priority set without recomputing its priority against `current_base_fee`.
+    fn insert_independent_classified(
+        &mut self,
+        tx: PendingTransaction<T>,
+        kink: u64,
+        is_capped: bool,
+    ) {
+        if tx.is_local(&self.local_transactions_config) {
+            self.local_independent.insert_classified(tx, kink, is_capped);
+        } else {
+            self.non_local_independent.insert_classified(tx, kink, is_capped);
+        }
+    }
+
     /// Removes `tx` from the local or non-local independent priority set.
     fn remove_independent_priority(&mut self, tx: &PendingTransaction<T>, is_capped: bool) {
         if tx.is_local(&self.local_transactions_config) {
@@ -204,6 +217,21 @@ impl<T: TransactionOrdering> PendingPool<T> {
                 base_fee,
                 self.current_base_fee,
             )
+        }
+    }
+
+    /// Inserts an already-classified transaction directly into the local or non-local multi-tx
+    /// highest-nonce set without recomputing its priority against `current_base_fee`.
+    fn insert_multi_highest_classified(
+        &mut self,
+        tx: PendingTransaction<T>,
+        kink: u64,
+        is_capped: bool,
+    ) {
+        if tx.is_local(&self.local_transactions_config) {
+            self.multi_tx_highest_local.insert_classified(tx, kink, is_capped);
+        } else {
+            self.multi_tx_highest_non_local.insert_classified(tx, kink, is_capped);
         }
     }
 
@@ -229,7 +257,13 @@ impl<T: TransactionOrdering> PendingPool<T> {
             tx.priority = cap_prio;
             return DependentTx { tx, kink, is_capped: true }
         }
-        let eff_kink = if tx_base_fee == self.current_base_fee { kink } else { 0 };
+        let eff_kink = if tx_base_fee == self.current_base_fee &&
+            tx.transaction.max_fee_per_gas() >= self.current_base_fee as u128
+        {
+            kink
+        } else {
+            0
+        };
         DependentTx { tx, kink: eff_kink, is_capped: false }
     }
 
@@ -415,6 +449,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
         if !self.dependents.is_empty() {
             self.update_dependents_base_fee(base_fee, &mut removed);
         }
+        // Return demoted transactions in `TransactionId` order across local, non-local, and
+        // dependent partitions so downstream parked-pool eviction tie-breaking matches `main`.
+        if removed.len() > 1 {
+            removed.sort_unstable_by_key(|tx| *tx.id());
+        }
         removed
     }
 
@@ -497,16 +536,20 @@ impl<T: TransactionOrdering> PendingPool<T> {
                     } else {
                         dep.kink
                     };
-                    dep.kink = real_kink;
                     let now_capped = real_kink == 0 || real_kink < base_fee;
-                    dep.is_capped = now_capped;
-                    dep.tx.priority = if now_capped {
-                        self.ordering
-                            .capped_priority(&dep.tx.transaction.transaction)
-                            .expect("two-regime ordering provides capped_priority")
+                    if now_capped &&
+                        let Some(cap_prio) =
+                            self.ordering.capped_priority(&dep.tx.transaction.transaction)
+                    {
+                        dep.kink = real_kink;
+                        dep.is_capped = true;
+                        dep.tx.priority = cap_prio;
                     } else {
-                        self.ordering.priority(&dep.tx.transaction.transaction, base_fee)
-                    };
+                        dep.kink = if now_capped { 0 } else { real_kink };
+                        dep.is_capped = false;
+                        dep.tx.priority =
+                            self.ordering.priority(&dep.tx.transaction.transaction, base_fee);
+                    }
                     let is_highest = self
                         .senders
                         .get(&id.sender)
@@ -685,9 +728,20 @@ impl<T: TransactionOrdering> PendingPool<T> {
                     if let Some(entry) = self.senders.get_mut(&tx_id.sender) {
                         entry.independent_capped = is_capped;
                     }
-                    let dep_old = self.make_dependent(old_indep.clone(), self.current_base_fee);
+                    let dep_old = if old_was_capped {
+                        self.make_dependent(old_indep.clone(), self.current_base_fee)
+                    } else {
+                        // Preserve `old_indep`'s stored priority without reclassifying against a
+                        // potentially stale `current_base_fee` after a base-fee decrease.
+                        DependentTx { tx: old_indep.clone(), kink: 0, is_capped: false }
+                    };
                     if new_highest {
-                        let hc = self.insert_multi_highest(old_indep, self.current_base_fee);
+                        let hc = dep_old.is_capped;
+                        self.insert_multi_highest_classified(
+                            dep_old.tx.clone(),
+                            dep_old.kink,
+                            dep_old.is_capped,
+                        );
                         if let Some(entry) = self.senders.get_mut(&tx_id.sender) {
                             entry.highest_capped = hc;
                         }
@@ -753,19 +807,19 @@ impl<T: TransactionOrdering> PendingPool<T> {
                         .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
                         .next()
                         .map(|(k, _)| *k);
-                    let next_tx = next_id
-                        .and_then(|k| self.dependents.remove(&k))
-                        .map(|dep| dep.effective_tx(self.current_base_fee));
+                    let next_dep = next_id.and_then(|k| self.dependents.remove(&k));
 
-                    if let Some(next_tx) = next_tx {
+                    if let Some(next_dep) = next_dep {
+                        let next_eff = next_dep.effective_tx(self.current_base_fee);
                         let sender_entry = entry.get_mut();
                         let old_was_capped = sender_entry.independent_capped;
                         let old_highest_capped = sender_entry.highest_capped;
                         let removed =
-                            std::mem::replace(&mut sender_entry.independent, next_tx.clone());
+                            std::mem::replace(&mut sender_entry.independent, next_eff.clone());
+                        sender_entry.independent_capped = next_dep.is_capped;
                         let old_highest =
                             if sender_entry.highest.as_ref().is_some_and(|h| {
-                                h.transaction.nonce() == next_tx.transaction.nonce()
+                                h.transaction.nonce() == next_eff.transaction.nonce()
                             }) {
                                 sender_entry.highest_capped = false;
                                 sender_entry.highest.take()
@@ -773,11 +827,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
                                 None
                             };
                         self.remove_independent_priority(&removed, old_was_capped);
-                        let is_capped =
-                            self.insert_independent_priority(next_tx, self.current_base_fee);
-                        if let Some(entry) = self.senders.get_mut(&id.sender) {
-                            entry.independent_capped = is_capped;
-                        }
+                        self.insert_independent_classified(
+                            next_dep.tx,
+                            next_dep.kink,
+                            next_dep.is_capped,
+                        );
                         if let Some(old_highest) = old_highest {
                             self.remove_multi_highest(&old_highest, old_highest_capped);
                         }
@@ -814,19 +868,18 @@ impl<T: TransactionOrdering> PendingPool<T> {
                             .next_back()
                         {
                             let new_high = new_dep.effective_tx(self.current_base_fee);
-                            sender_entry.highest = Some(new_high.clone());
-                            new_highest_to_insert = Some(new_high);
+                            sender_entry.highest = Some(new_high);
+                            sender_entry.highest_capped = new_dep.is_capped;
+                            new_highest_to_insert =
+                                Some((new_dep.tx.clone(), new_dep.kink, new_dep.is_capped));
                         }
                     }
                 }
                 if let Some((old_high, old_hc)) = old_highest_to_remove {
                     self.remove_multi_highest(&old_high, old_hc);
                 }
-                if let Some(new_high) = new_highest_to_insert {
-                    let hc = self.insert_multi_highest(new_high, self.current_base_fee);
-                    if let Some(entry) = self.senders.get_mut(&id.sender) {
-                        entry.highest_capped = hc;
-                    }
+                if let Some((new_tx, new_kink, new_capped)) = new_highest_to_insert {
+                    self.insert_multi_highest_classified(new_tx, new_kink, new_capped);
                 }
                 self.decrement_tracking(&removed.tx.transaction);
                 Some(removed.tx.transaction)
@@ -1068,7 +1121,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
     }
 
     /// Retrieves a transaction with the given ID from the pool, if it exists.
-    fn get(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
+    pub(crate) fn get(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
         let entry = self.senders.get(&id.sender)?;
         if entry.independent.transaction.nonce() == id.nonce {
             return Some(&entry.independent)
