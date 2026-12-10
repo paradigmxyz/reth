@@ -2972,8 +2972,7 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
-        let validator = OkValidator::default().set_propagate_transactions(true);
-        let (mut manager, mut network) = new_eth_tx_manager(validator).await;
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         NetworkInfo::cell_custody(&manager.network).set(custody);
         let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
@@ -2981,7 +2980,7 @@ mod tests {
         let (second_peer, _second_rx) = new_mock_session(second, EthVersion::Eth72);
         manager.peers.insert(first, first_peer);
         manager.peers.insert(second, second_peer);
-        let (tx, cells) = blob_tx_without_blobs(1);
+        let (tx, _) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
             types: vec![EIP4844_TX_TYPE_ID],
@@ -2989,17 +2988,10 @@ mod tests {
             hashes: vec![hash],
             cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
         });
-        // Both samples below have the same blobs, so their cells are the same.
-        let reply = |hashes: &[B256], mask: BlobCellMask| Cells {
-            hashes: hashes.to_vec(),
-            cells: hashes.iter().map(|_| cells.matching_cells(mask).unwrap()).collect(),
-            cell_mask: mask.to_b128().into(),
-        };
         let mut cx = Context::from_waker(noop_waker_ref());
 
         // A transaction is fetched in full 15% of the time, which repeating the announcement
         // draws again, so 64 draws all fetching in full has a probability of about 1e-53.
-        let mut sample = None;
         for _ in 0..64 {
             for peer in [first, second] {
                 let mut announcement =
@@ -3008,29 +3000,41 @@ mod tests {
             }
             assert!(manager.blob_fetcher.body(first, tx.clone()));
             assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
-            let Ok(PeerRequest::GetCells { request, response }) = first_rx.try_recv() else {
+            let Ok(PeerRequest::GetCells { request, .. }) = first_rx.try_recv() else {
                 panic!("expected a GetCells request")
             };
             let requested = request.cell_mask(0).unwrap();
             if requested != BlobCellMask::DATA_COLUMNS {
-                sample = Some((requested, response));
-                break
+                // The custody columns and the sample's extra column.
+                assert_eq!(requested.count(), custody.count() + 1);
+                assert!(custody.is_subset_of(requested));
+                return
             }
             manager.blob_fetcher.remove(&hash);
         }
-        let (requested, response) = sample.expect("never sampled");
-        // The custody columns and the sample's extra column.
-        assert_eq!(requested.count(), custody.count() + 1);
-        assert!(custody.is_subset_of(requested));
+        panic!("never sampled")
+    }
 
-        // Once pooled, the sample asks the peers that saw it for the columns the custody gains,
-        // and stores them.
-        response.send(Ok(reply(&[hash], requested))).unwrap();
-        poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
-        manager.peers.get_mut(&first).unwrap().seen_transactions.insert(hash);
-        // The second peer never answers, and announcing to it would make it a provider.
-        manager.peers.remove(&second);
-        // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn custody_expansion_fetches_the_delta_columns_of_pooled_samples() {
+        let validator = OkValidator::default().set_propagate_transactions(true);
+        let (mut manager, mut network) = new_eth_tx_manager(validator).await;
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        NetworkInfo::cell_custody(&manager.network).set(custody);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // No sample is pooled yet, so this custody needs no fetch.
+        let _ = manager.poll_unpin(&mut cx);
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, mut rx) = new_mock_session(peer_id, EthVersion::Eth72);
+        manager.peers.insert(peer_id, peer);
+        // Both samples have the same blobs, so their cells are the same.
+        let (_, cells) = blob_tx_without_blobs(1);
+        let reply = |hashes: &[B256], mask: BlobCellMask| Cells {
+            hashes: hashes.to_vec(),
+            cells: hashes.iter().map(|_| cells.matching_cells(mask).unwrap()).collect(),
+            cell_mask: mask.to_b128().into(),
+        };
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
             cells.proofs().to_vec(),
@@ -3038,33 +3042,36 @@ mod tests {
             custody,
         )
         .unwrap();
-        manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
-        // A sample the fetcher never saw, as one reinserted after a reorg, is asked for as well.
-        let (mut reinserted, _) = blob_tx_without_blobs_at(1, 1);
-        let reinserted_hash = *reinserted.hash();
-        assert!(reinserted.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
-        manager.pool.add_external_transaction(reinserted).await.unwrap();
-        manager.pool.blob_store().insert_cells(reinserted_hash, sample).unwrap();
-        manager.peers.get_mut(&first).unwrap().seen_transactions.insert(reinserted_hash);
-        let both = B256Set::from_iter([hash, reinserted_hash]);
+        // Pooled and stored as admission does, and seen by the peer.
+        let mut both = B256Set::default();
+        for nonce in 0..2 {
+            let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
+            let hash = *tx.hash();
+            assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+            manager.pool.add_external_transaction(tx).await.unwrap();
+            manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+            manager.peers.get_mut(&peer_id).unwrap().seen_transactions.insert(hash);
+            both.insert(hash);
+        }
+
+        // The custody gains columns, which the peer is asked for in one request for both samples.
         let gained = BlobCellMask::from_bits(0b11 << 80);
         NetworkInfo::cell_custody(&manager.network).set(custody.union(gained));
         let PeerRequest::GetCells { request, response } =
-            poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
-        // Both samples share one request.
         assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
         assert_eq!(request.cell_mask(0).unwrap(), gained);
         // A gain while that fetch runs waits for it, so the two merges can't overwrite each other.
         let later = BlobCellMask::from_bits(0b11 << 90);
         NetworkInfo::cell_custody(&manager.network).set(custody.union(gained).union(later));
         let _ = manager.poll_unpin(&mut cx);
-        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         response.send(Ok(reply(&request.hashes, gained))).unwrap();
         let PeerRequest::GetCells { request, response } =
-            poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
@@ -3085,9 +3092,11 @@ mod tests {
             std::iter::from_fn(|| network.try_recv_handle_message().ok()).find_map(|message| {
                 match message {
                     NetworkHandleMessage::SendPooledTransactionHashes {
-                        peer_id,
+                        peer_id: announced_to,
                         msg: NewPooledTransactionHashes::Eth72(announced),
-                    } if peer_id == first && announced.cell_mask == Some(columns.to_b128()) => {
+                    } if announced_to == peer_id &&
+                        announced.cell_mask == Some(columns.to_b128()) =>
+                    {
                         Some(announced)
                     }
                     _ => None,
@@ -3101,7 +3110,7 @@ mod tests {
         manager.pool.remove_transactions(both.into_iter().collect());
         NetworkInfo::cell_custody(&manager.network).set(columns.union(BlobCellMask::ALL.first(1)));
         let _ = manager.poll_unpin(&mut cx);
-        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[reth_concurrency::test]
