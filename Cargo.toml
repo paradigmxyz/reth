@@ -527,7 +527,6 @@ parking_lot = "0.12"
 paste = "1.0"
 rand = "0.9"
 rayon = "1.7"
-rpds = "1.2"
 shuttle = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c" }
 shuttle-sync = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 shuttle-parking_lot = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
