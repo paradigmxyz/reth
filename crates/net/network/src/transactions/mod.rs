@@ -50,10 +50,7 @@ use crate::{
     transactions::config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
     NetworkHandle, TxTypesCounter,
 };
-use alloy_eips::{
-    eip2718::{Encodable2718, Typed2718},
-    eip7594::BlobCellMask,
-};
+use alloy_eips::{eip2718::Typed2718, eip7594::BlobCellMask};
 use alloy_primitives::{
     bytes::BufMut,
     map::{hash_map::Entry, B256Map, B256Set, FbBuildHasher, HashMap, HashSet},
@@ -567,7 +564,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             .saturating_sub(info.pending_pool_imports.load(Ordering::Relaxed))
     }
 
-    /// Returns the transaction count and encoded byte size available to broadcasts, after
+    /// Returns the transaction count and in-memory byte size available to broadcasts, after
     /// reserving space for fetched hashes.
     fn remaining_broadcast_import_capacity(&self) -> (usize, usize) {
         let capacity = self.remaining_pool_import_capacity();
@@ -1475,7 +1472,7 @@ where
                 .iter()
                 .take(capacity)
                 .take_while(|tx| {
-                    bytes = bytes.saturating_add(tx.encode_2718_len());
+                    bytes = bytes.saturating_add(tx.size());
                     bytes <= byte_capacity
                 })
                 .count();
@@ -1616,8 +1613,10 @@ where
             // update metrics
             let metric_pending_pool_imports = self.metrics.pending_pool_imports.clone();
             metric_pending_pool_imports.increment(new_txs.len() as f64);
-            // includes blob sidecars, which stay in memory until the import completes
-            let bytes = new_txs.iter().map(PoolTransaction::encoded_length).sum::<usize>();
+            // The import holds the decoded transactions, including blob sidecars, until it
+            // completes. Decoded access and authorization lists take several times their encoded
+            // size, so the encoded length would undercount them.
+            let bytes = new_txs.iter().map(PoolTransaction::admission_size).sum::<usize>();
             let metric_pending_pool_imports_bytes = self.metrics.pending_pool_imports_bytes.clone();
             metric_pending_pool_imports_bytes.increment(bytes as f64);
 
@@ -2685,6 +2684,7 @@ mod tests {
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
         eip2718::Encodable2718,
+        eip2930::{AccessList, AccessListItem},
         eip4844::{Blob, BlobTransactionSidecar, BlobTransactionValidationError, Bytes48},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
@@ -4398,5 +4398,39 @@ mod tests {
         );
 
         network_service_handle.abort();
+    }
+
+    #[reth_concurrency::test]
+    async fn pending_import_bytes_count_decoded_access_lists() {
+        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
+        network.handle().update_sync_state(SyncState::Idle);
+        let peer_id = PeerId::random();
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth68);
+        tx_manager.peers.insert(peer_id, peer);
+
+        // Decoded access lists take several times their encoded size, so both transactions fit
+        // the limit in encoded bytes but only one fits in memory.
+        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        let txs = (0..2)
+            .map(|nonce| {
+                let tx = tx_gen
+                    .transaction()
+                    .nonce(nonce)
+                    .access_list(AccessList(vec![AccessListItem::default(); 64]))
+                    .into_eip1559();
+                PooledTransactionVariant::try_from(tx).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(2 * txs[0].encode_2718_len() < txs[0].size());
+        tx_manager.pending_pool_imports_info.max_pending_pool_imports_bytes = txs[0].size();
+
+        tx_manager.import_transactions(
+            peer_id,
+            PooledTransactions(txs.clone()),
+            TransactionSource::Broadcast,
+        );
+        assert!(tx_manager.transactions_by_peers.contains_key(txs[0].tx_hash()));
+        assert!(!tx_manager.transactions_by_peers.contains_key(txs[1].tx_hash()));
+        assert_eq!(tx_manager.remaining_pool_import_capacity(), 0);
     }
 }
