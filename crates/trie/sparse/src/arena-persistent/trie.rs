@@ -5,7 +5,7 @@ use super::{
     split_needs_proof, ArenaCursor, ArenaSparseNode, ArenaSparseNodeState, ArenaSparseSubtrie,
     BranchChild, BranchChildIdx, ExtensionChild, NextResult, NodeArena, NodeIndex,
     PersistentArenaParallelSparseTrie, RemoveLeafResult, SeekResult, UpsertLeafResult,
-    TRACE_TARGET,
+    SNAPSHOT_RETAINED_NODE_FACTOR, TRACE_TARGET,
 };
 use crate::{
     arena::{sort_proof_nodes, take_extension_child, validate_extension_child},
@@ -369,6 +369,17 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
         if prune_before == TrieNodeEpoch::UNMODIFIED ||
             branch_idx(&self.upper_arena, self.root).is_none()
         {
+            if self.upper_arena.can_compact() {
+                self.upper_arena.for_each_mut_if(
+                    |node| matches!(node, ArenaSparseNode::Subtrie(subtrie)
+                        if subtrie.arena.can_compact() &&
+                            subtrie.arena.retained_slot_count() > subtrie.arena.live_slot_count().saturating_mul(SNAPSHOT_RETAINED_NODE_FACTOR)),
+                    |_, node| {
+                        let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+                        subtrie.arena.compact(&mut subtrie.root);
+                    },
+                );
+            }
             if self.upper_arena.has_vacant_slots() && self.upper_arena.can_compact() {
                 self.upper_arena.compact(&mut self.root);
             }

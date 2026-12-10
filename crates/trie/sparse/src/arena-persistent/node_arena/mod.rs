@@ -470,6 +470,36 @@ impl NodeArena {
         self.nodes.len() + self.blinded.len()
     }
 
+    /// Counts current lower arenas and distinct lower backing pinned by overridden base slots.
+    /// Shared lower tables count once, even after their enclosing upper slot was copied.
+    pub(super) fn retained_subtrie_slot_count(&self) -> usize {
+        let current = self
+            .iter()
+            .filter_map(|(_, node)| match node {
+                ArenaSparseNode::Subtrie(subtrie) => Some(subtrie.arena.retained_slot_count()),
+                _ => None,
+            })
+            .sum::<usize>();
+        let pinned = self
+            .nodes
+            .base()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let ArenaSparseNode::Subtrie(base) = node else { return None };
+                Some(match self.get(NodeIndex::from_slot(index)) {
+                    Some(ArenaSparseNode::Subtrie(current)) => {
+                        base.arena.nodes.retained_slots_outside(&current.arena.nodes) +
+                            base.arena.blinded.retained_slots_outside(&current.arena.blinded)
+                    }
+                    _ => base.arena.retained_slot_count(),
+                })
+            })
+            .sum::<usize>();
+        current + pinned
+    }
+
     /// Copies only reachable nodes and blinded children into independent dense storage.
     /// The callback controls copying nested subtries; the source and its snapshots are unchanged.
     /// Descendants older than `prune_before` are copied as blinded children without visiting them.
@@ -689,7 +719,7 @@ fn retained_capacity(len: usize, capacity: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{ArenaSparseNodeBranch, ArenaSparseNodeState},
+        super::{ArenaSparseNodeBranch, ArenaSparseNodeState, ArenaSparseSubtrie},
         *,
     };
     use alloy_primitives::B256;
@@ -1191,5 +1221,21 @@ mod tests {
     #[should_panic(expected = "blinded index overflows the child tag bit")]
     fn blinded_index_rejects_child_tag_bit() {
         BlindedIndex::new(MAX_SLOTS);
+    }
+
+    #[test]
+    fn retained_subtries_include_overridden_and_removed_base_slots() {
+        let mut arena = NodeArena::new();
+        let index = arena.insert(ArenaSparseNode::Subtrie(ArenaSparseSubtrie::new(false)));
+        assert_eq!(arena.retained_subtrie_slot_count(), 1);
+        let peer = arena.snapshot();
+        assert_eq!(arena.retained_subtrie_slot_count(), 1);
+        arena[index] = ArenaSparseNode::Subtrie(ArenaSparseSubtrie::new(false));
+        assert_eq!(arena.retained_subtrie_slot_count(), 2);
+        arena.discard(index);
+        assert_eq!(arena.retained_subtrie_slot_count(), 1);
+        drop(peer);
+        arena.reclaim_snapshot_overrides();
+        assert_eq!(arena.retained_subtrie_slot_count(), 0);
     }
 }

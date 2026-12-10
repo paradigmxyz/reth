@@ -1412,16 +1412,9 @@ impl PersistentArenaParallelSparseTrie {
         Self::merge_subtrie_updates(&mut self.buffers.updates, &mut subtrie.buffers.updates);
     }
 
-    /// Counts backing slots without walking the contents of lower arenas.
+    /// Counts current backing and lower arenas still pinned by overwritten upper base slots.
     fn retained_slot_count(&self) -> usize {
-        self.upper_arena.retained_slot_count() +
-            self.upper_arena
-                .iter()
-                .filter_map(|(_, node)| match node {
-                    ArenaSparseNode::Subtrie(subtrie) => Some(subtrie.arena.retained_slot_count()),
-                    _ => None,
-                })
-                .sum::<usize>()
+        self.upper_arena.retained_slot_count() + self.upper_arena.retained_subtrie_slot_count()
     }
 
     /// Bounds the old backing retained by a rolling snapshot lineage after large prunes.
@@ -1430,12 +1423,11 @@ impl PersistentArenaParallelSparseTrie {
             return;
         }
 
-        let mut retained = self.upper_arena.retained_slot_count();
+        let retained = self.retained_slot_count();
         let mut live = self.upper_arena.live_slot_count();
         let mut shared = !self.upper_arena.can_compact();
         for (_, node) in self.upper_arena.iter() {
             if let ArenaSparseNode::Subtrie(subtrie) = node {
-                retained += subtrie.arena.retained_slot_count();
                 live += subtrie.arena.live_slot_count();
                 shared = shared || !subtrie.arena.can_compact();
             }
@@ -1445,8 +1437,8 @@ impl PersistentArenaParallelSparseTrie {
             self.snapshot_slot_count = 0;
             return;
         }
-        // The snapshot budget covers removed subtries hidden in its old upper base. Current
-        // slots also cover post-snapshot growth, including tombstones and blinded holes.
+        // Count lower arenas pinned by upper base slots as well as their compact replacements.
+        // The historical budget also covers backing retained across snapshot preparation.
         if self.snapshot_slot_count.max(retained) <=
             live.saturating_mul(SNAPSHOT_RETAINED_NODE_FACTOR)
         {
@@ -2877,6 +2869,113 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(subtrie.buffers.updates.as_ref().unwrap(), &expected);
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn rolling_snapshots_count_replaced_lower_backing() {
+        let key = |sub: u8, branch: u8, leaf: u8| {
+            let mut bytes = keccak256([sub, branch, leaf]).0;
+            bytes[0] = sub;
+            bytes[1] = (branch << 4) | leaf;
+            B256::from(bytes)
+        };
+        for min_leaves_for_prune in [0, u64::MAX] {
+            let mut storage = BTreeMap::new();
+            for sub in 0..16 {
+                for branch in 0..16 {
+                    for leaf in 0..16 {
+                        storage.insert(key(sub, branch, leaf), U256::from(leaf + 1));
+                    }
+                }
+            }
+            let harness = TrieTestHarness::new(storage.clone());
+            let mut trie = PersistentArenaParallelSparseTrie::default()
+                .with_parallelism_thresholds(PersistentArenaParallelismThresholds {
+                    min_leaves_for_prune,
+                    ..Default::default()
+                });
+            trie.set_root(harness.root_node(), false).unwrap();
+            let mut targets = storage.keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
+            let (mut proof, _) = harness.proof_v2(&mut targets);
+            trie.reveal_nodes(&mut proof).unwrap();
+            let original_root = trie.root(epoch(1));
+            let mut previous = trie.snapshot();
+            let mut changes = B256Map::default();
+            for sub in 0..16 {
+                for branch in 0..9 {
+                    for leaf in 0..7 {
+                        let value = U256::from(1000 + u64::from(leaf));
+                        storage.insert(key(sub, branch, leaf), value);
+                        changes.insert(
+                            key(sub, branch, leaf),
+                            LeafUpdate::Changed(alloy_rlp::encode(value)),
+                        );
+                    }
+                }
+            }
+            trie.update_leaves(&mut changes, |key, parent| {
+                panic!("unexpected proof {key} {parent:?}")
+            })
+            .unwrap();
+            let root = trie.root(epoch(2));
+            assert_eq!(root, TrieTestHarness::new(storage).original_root());
+            assert!(trie.prune(epoch(2)) > 0);
+            assert!(trie.upper_arena.can_compact(), "replaced lower backing must detach");
+            assert_eq!(previous.root(epoch(2)), original_root);
+            for _ in 0..16 {
+                let next = trie.snapshot();
+                drop(core::mem::replace(&mut previous, next));
+                trie.prune(epoch(2));
+                assert_eq!(trie.root(epoch(2)), root);
+                assert_eq!(previous.root(epoch(2)), root);
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn zero_cutoff_prune_compacts_exclusive_lower_arenas() {
+        for snapshot in [false, true] {
+            let mut storage = (0u64..1024)
+                .map(|i| (keccak256(i.to_be_bytes()), U256::from(i + 1)))
+                .collect::<BTreeMap<_, _>>();
+            let harness = TrieTestHarness::new(storage.clone());
+            let mut trie = PersistentArenaParallelSparseTrie::default();
+            trie.set_root(harness.root_node(), false).unwrap();
+            let mut targets = storage.keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
+            let (mut proof, _) = harness.proof_v2(&mut targets);
+            trie.reveal_nodes(&mut proof).unwrap();
+            let original_root = trie.root(epoch(1));
+            let mut peer = snapshot.then(|| trie.snapshot());
+            let removed = storage
+                .keys()
+                .enumerate()
+                .filter(|(i, _)| i % 16 != 0)
+                .map(|(_, key)| *key)
+                .collect::<Vec<_>>();
+            let updates = removed.iter().map(|key| (*key, &[][..])).collect::<Vec<_>>();
+            apply_leaf_edits(&mut trie, &updates);
+            for key in removed {
+                storage.remove(&key);
+            }
+            let root = trie.root(epoch(2));
+            assert_eq!(root, TrieTestHarness::new(storage).original_root());
+            if let Some(peer) = &mut peer {
+                assert_eq!(peer.root(epoch(2)), original_root);
+            }
+            drop(peer);
+            assert_eq!(trie.prune(TrieNodeEpoch::UNMODIFIED), 0);
+            assert_eq!(trie.prune(TrieNodeEpoch::UNMODIFIED), 0);
+            assert_eq!(trie.root(epoch(2)), root);
+            for (_, node) in trie.upper_arena.iter() {
+                if let ArenaSparseNode::Subtrie(subtrie) = node {
+                    assert!(
+                        subtrie.arena.retained_slot_count() <=
+                            subtrie.arena.live_slot_count() * SNAPSHOT_RETAINED_NODE_FACTOR,
+                        "exclusive lower backing must stay bounded"
+                    );
+                }
+            }
         }
     }
 }

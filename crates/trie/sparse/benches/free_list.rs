@@ -22,9 +22,15 @@ use free_list::FreeList;
 use std::{error::Error, hint::black_box, sync::atomic::Ordering, time::Instant};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args = std::env::args().collect::<Vec<_>>();
+    let args = std::env::args().filter(|arg| arg != "--bench").collect::<Vec<_>>();
+    if args.iter().skip(1).any(|arg| arg.starts_with('-')) {
+        return Ok(());
+    }
     let mode = args.get(1).map_or("shared", String::as_str);
-    assert!(matches!(mode, "shared" | "exclusive"));
+    // Cargo forwards test filters and harness switches to harness-free benchmark binaries.
+    if !matches!(mode, "shared" | "exclusive") {
+        return Ok(());
+    }
     let size = args.get(2).map(|s| s.parse::<u32>()).transpose()?.unwrap_or(65536);
     let batch = args.get(3).map(|s| s.parse::<u32>()).transpose()?.unwrap_or(64);
     let rounds = args.get(4).map(|s| s.parse::<u32>()).transpose()?.unwrap_or(10000);

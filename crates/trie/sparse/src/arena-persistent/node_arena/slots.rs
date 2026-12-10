@@ -96,6 +96,29 @@ impl<T> Slots<T> {
         Self(SlotStorage::Dense(values))
     }
 
+    /// Returns the original values still owned by a layered table, including overridden slots.
+    pub(super) fn base(&self) -> Option<&[T]> {
+        match &self.0 {
+            SlotStorage::Dense(_) => None,
+            SlotStorage::Layered(layered) => Some(&layered.base),
+        }
+    }
+
+    /// Counts backing slots not already covered by `other`. Versions of the same base count
+    /// only excess logical length, not the common base a second time.
+    pub(super) fn retained_slots_outside(&self, other: &Self) -> usize {
+        let shared = core::ptr::eq(self, other) ||
+            matches!(
+                (&self.0, &other.0),
+                (SlotStorage::Layered(left), SlotStorage::Layered(right)) if Arc::ptr_eq(&left.base, &right.base)
+            );
+        if shared {
+            self.len().saturating_sub(other.len())
+        } else {
+            self.len()
+        }
+    }
+
     #[cfg(test)]
     pub(super) const fn capacity(&self) -> usize {
         match &self.0 {
@@ -890,5 +913,24 @@ mod tests {
         }
 
         assert_eq!(peer[0], 0);
+    }
+
+    #[test]
+    fn retained_slots_count_shared_bases_once() {
+        let mut slots = Slots::new();
+        for value in 0..8 {
+            slots.push(value);
+        }
+        assert!(slots.base().is_none());
+        assert_eq!(slots.retained_slots_outside(&slots), 0);
+        let independent = slots.deep_clone(Clone::clone);
+        assert_eq!(slots.retained_slots_outside(&independent), 8);
+        slots.prepare_snapshot();
+        let mut peer = slots.clone();
+        peer.push(8);
+        assert_eq!(slots.base().unwrap(), &(0..8).collect::<Vec<_>>());
+        assert_eq!(slots.retained_slots_outside(&peer), 0);
+        assert_eq!(peer.retained_slots_outside(&slots), 1);
+        assert_eq!(independent.retained_slots_outside(&peer), 8);
     }
 }

@@ -39,8 +39,15 @@ unsafe impl GlobalAlloc for Allocator {
         // SAFETY: Pointer, old layout and new size pass through unchanged.
         let new = unsafe { System.realloc(ptr, layout, size) };
         if TRACK_ALLOCATIONS && !new.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            record_allocation(size);
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            // One atomic delta avoids exposing a temporarily missing live allocation.
+            let old = layout.size();
+            let live = if size >= old {
+                LIVE.fetch_add(size - old, Ordering::Relaxed) + (size - old)
+            } else {
+                LIVE.fetch_sub(old - size, Ordering::Relaxed) - (old - size)
+            };
+            PEAK.fetch_max(live, Ordering::Relaxed);
         }
         new
     }
