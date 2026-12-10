@@ -801,8 +801,9 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// Adds the `cells` of a sampled blob transaction to the cells stored for it, and marks them
     /// available. The cells must already be checked against the stored proofs.
     ///
-    /// Returns `false` if the transaction isn't pooled with stored cells or gains no column, and
-    /// by default for pools that don't store samples. Calls for one transaction must not overlap.
+    /// Returns `false` if the transaction isn't pooled with the stored cells it advertises or gains
+    /// no column, and by default for pools that don't store samples. Calls for one transaction
+    /// must not overlap.
     fn add_sample_cells(&self, _hash: TxHash, _cells: BlobTransactionCellSidecar) -> bool {
         false
     }

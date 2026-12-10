@@ -1448,16 +1448,19 @@ where
     /// Returns whether the sample gained columns.
     pub fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
         // As in `insert_blob`, the pool lock keeps the tx from leaving or storing another sample
-        // while its cells are rewritten. An empty mask means its admission hasn't stored its own.
+        // while its cells are rewritten.
         let pool = self.pool.read();
-        let Some(availability) = pool
-            .get(&hash)
-            .and_then(|tx| tx.transaction.blob_cell_availability().cloned())
-            .filter(|cells| cells.get().bits() != 0)
+        let Some(availability) =
+            pool.get(&hash).and_then(|tx| tx.transaction.blob_cell_availability().cloned())
         else {
             return false
         };
         let Ok(Some(stored)) = self.blob_store.get_cell_sidecar(hash) else { return false };
+        // A mask other than the stored one means an admission is still writing its own sidecar,
+        // which this would overwrite.
+        if availability.get() != stored.mask() {
+            return false
+        }
         let Some(merged) = add_columns(&stored, &cells) else { return false };
         let mask = merged.mask();
         if let Err(err) = self.blob_store.insert_cells(hash, merged) {
@@ -2332,10 +2335,13 @@ mod tests {
             )
             .unwrap();
             assert!(!pool.add_sample_cells(hash, replaced));
-            // Nor while an admission's sample is still being written, which they'd overwrite.
+            // Nor while an admission's sample or full sidecar is still being written, which they'd
+            // overwrite.
             let availability = pooled.transaction.blob_cell_availability().unwrap();
-            availability.set(BlobCellMask::default());
-            assert!(!pool.add_sample_cells(hash, added.clone()));
+            for pending in [BlobCellMask::default(), BlobCellMask::ALL] {
+                availability.set(pending);
+                assert!(!pool.add_sample_cells(hash, added.clone()));
+            }
             availability.set(mask);
             assert!(pool.add_sample_cells(hash, added.clone()));
             assert!(!pool.add_sample_cells(hash, added.clone()));
