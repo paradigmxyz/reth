@@ -347,7 +347,7 @@ not (
     test(=snap::block_access_lists_roundtrip_honors_request_soft_limit) or
     test(=snap::block_access_lists_roundtrip_preserves_positions_and_request_id) or
     test(=snap::byte_codes_roundtrip_preserves_found_code_order) or
-    test(=snap::protocol::eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request) or
+    test(=snap::protocol::built_in_snap_rejects_other_subprotocols) or
     test(=startup::test_discovery_addr_in_use) or
     test(=startup::test_discv5_and_discv4_same_socket_ok) or
     test(=startup::test_discv5_and_rlpx_same_socket_ok_without_discv4) or

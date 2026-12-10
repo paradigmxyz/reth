@@ -561,7 +561,9 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
 
     /// Adds a new additional protocol to the `RLPx` sub-protocol list.
     ///
-    /// Not for `snap/2`, which is supported natively (see [`Self::with_snap`]).
+    /// Not for `snap/2`, which is supported natively (see [`Self::with_snap`]). Built-in `snap/2`
+    /// can't be combined with other subprotocols: the network then fails to start with
+    /// [`NetworkError::SnapWithSubprotocols`].
     pub fn add_rlpx_sub_protocol(mut self, protocol: impl IntoRlpxSubProtocol) -> Self {
         self.extra_protocols.push(protocol);
         self
@@ -569,7 +571,8 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
 
     /// Toggles advertisement of the `snap/2` satellite protocol (EIP-8189).
     ///
-    /// Default off: snap/2 is only negotiated with peers when explicitly enabled.
+    /// Default off: snap/2 is only negotiated with peers when explicitly enabled. It can't be
+    /// combined with other `RLPx` subprotocols (see [`Self::add_rlpx_sub_protocol`]).
     pub const fn with_snap(mut self, snap_enabled: bool) -> Self {
         self.snap_enabled = snap_enabled;
         self

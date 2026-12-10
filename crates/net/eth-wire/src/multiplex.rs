@@ -6,6 +6,10 @@
 //! Most of other subprotocols are "dependent satellite" protocols of "eth" and not a fully standalone protocol, for example "snap", See also [snap protocol](https://github.com/ethereum/devp2p/blob/298d7a77c3bf833641579ecbbb5b13f0311eeeea/caps/snap.md?plain=1#L71)
 //! Hence it is expected that the primary protocol is "eth" and the additional protocols are
 //! "dependent satellite" protocols.
+//!
+//! `snap/2` itself never runs here. Only [`EthSnapStream`](crate::EthSnapStream) serves it, on
+//! connections that share exactly `eth` and `snap/2`, so the network rejects built-in `snap/2`
+//! together with custom subprotocols. See <https://github.com/paradigmxyz/reth/pull/25752>.
 
 use std::{
     collections::VecDeque,
