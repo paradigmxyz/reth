@@ -187,14 +187,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        // Evict any superseded transaction for this `(sender, nonce)` from
+                        // `independent` before inserting the replacement.
+                        if let Some(prev) = self.all.insert(tx_id, tx.clone()) {
+                            self.independent.remove(&prev);
                         }
-                        self.all.insert(tx_id, tx);
+                        if self.ancestor(&tx_id).is_none() {
+                            self.independent.insert(tx);
+                        }
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        if let Some(prev) = self.all.insert(tx_id, tx) {
+                            self.independent.remove(&prev);
+                        }
                     }
                 }
             } else {
@@ -1255,5 +1261,158 @@ mod tests {
             "expected a full blob block (5+1 blobs across senders)"
         );
         assert_eq!(included_txs, 2, "expected one 5-blob tx and one 1-blob tx in the block");
+    }
+
+    #[test]
+    fn test_live_replacement_replaces_independent_and_preserves_size_hint() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx0 = MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_tx0 = Arc::new(f.validated(tx0));
+        let sender = valid_tx0.sender();
+        pool.add_transaction(valid_tx0.clone(), 0);
+
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        // Replace the unyielded independent tx0 with a higher-tip tx0'.
+        let tx0_rep = MockTransaction::eip1559()
+            .with_sender(sender)
+            .with_nonce(0)
+            .with_priority_fee(20)
+            .with_max_fee(20);
+        let valid_tx0_rep = Arc::new(f.validated(tx0_rep));
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: valid_tx0_rep.clone(),
+                priority: Priority::Value(20),
+            })
+            .unwrap();
+
+        // Drain the channel and verify tx0' is yielded once without stale tx0.
+        let yielded = best.next().expect("replacement tx0 should be yielded");
+        assert_eq!(yielded.hash(), valid_tx0_rep.hash());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(0)));
+        assert!(best.next().is_none());
+
+        // Also cover a replacement arriving after an earlier nonce has re-entered `all`:
+        // nonce 2 becomes independent first, nonce 1 arrives, then nonce 2 is replaced.
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+        assert_eq!(best.next().unwrap().hash(), valid_tx0.hash());
+
+        let tx2_old = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(5)
+                    .with_max_fee(5),
+            ),
+        );
+        let tx1 = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(1)
+                    .with_priority_fee(15)
+                    .with_max_fee(15),
+            ),
+        );
+        let tx2_new = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(6)
+                    .with_max_fee(6),
+            ),
+        );
+
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 2,
+                transaction: tx2_old,
+                priority: Priority::Value(5),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 3,
+                transaction: tx1.clone(),
+                priority: Priority::Value(15),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 4,
+                transaction: tx2_new.clone(),
+                priority: Priority::Value(6),
+            })
+            .unwrap();
+
+        assert_eq!(best.next().unwrap().hash(), tx1.hash());
+        best.no_updates();
+        let (_, upper) = best.size_hint();
+        let rest: Vec<_> = best.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].hash(), tx2_new.hash());
+        assert!(upper.unwrap() >= rest.len());
+    }
+
+    #[test]
+    fn test_live_stashed_replacement_removes_superseded_independent() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx_high =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(100).with_max_fee(100);
+        let tx_low =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_high = Arc::new(f.validated(tx_high));
+        let valid_low = Arc::new(f.validated(tx_low));
+        let low_sender = valid_low.sender();
+        pool.add_transaction(valid_high.clone(), 0);
+        pool.add_transaction(valid_low, 0);
+
+        let mut best = pool.best();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        // Yielding tx_high sets `last_priority = 100`.
+        assert_eq!(best.next().unwrap().hash(), valid_high.hash());
+
+        // Replace tx_low with priority 200 (> last_priority), which gets stashed.
+        let tx_low_rep = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(low_sender)
+                    .with_nonce(0)
+                    .with_priority_fee(200)
+                    .with_max_fee(200),
+            ),
+        );
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: tx_low_rep,
+                priority: Priority::Value(200),
+            })
+            .unwrap();
+
+        // Superseded tx_low must not be yielded, and size_hint remains a valid upper bound.
+        assert!(best.next().is_none());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(1)));
     }
 }
