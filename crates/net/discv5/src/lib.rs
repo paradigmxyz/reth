@@ -34,6 +34,7 @@ pub mod error;
 pub mod filter;
 pub mod metrics;
 pub mod network_stack_id;
+pub mod wire;
 
 pub use ::enr::{CombinedKey, Enr, EnrKey, NodeId};
 pub use discv5::{self, IpMode};
