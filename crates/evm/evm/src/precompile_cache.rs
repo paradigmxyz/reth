@@ -12,9 +12,9 @@ use evm2::{
     interpreter::{GasTracker, Message},
     Evm, EvmTypesHost, PrecompileError,
 };
+use reth_concurrency::sync::dashmap::DashMap;
 #[cfg(feature = "metrics")]
 use reth_metrics::Metrics;
-use reth_primitives_traits::dashmap::DashMap;
 use std::{fmt, hash::Hash, sync::Arc};
 use tracing::error;
 

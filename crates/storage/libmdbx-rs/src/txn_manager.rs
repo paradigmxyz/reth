@@ -125,7 +125,7 @@ mod read_transactions {
         environment::EnvPtr, error::mdbx_result, transaction::TransactionPtr,
         txn_manager::TxnManager,
     };
-    use dashmap::{DashMap, DashSet};
+    use reth_concurrency::sync::dashmap::{DashMap, DashSet};
     use std::{
         backtrace::Backtrace,
         ops::Deref,

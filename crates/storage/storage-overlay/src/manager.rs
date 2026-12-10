@@ -16,12 +16,10 @@ use alloy_primitives::{BlockNumber, B256};
 use reth_chain_state::{
     BlockState, ExecutedBlock, InMemoryState, InMemoryStateSnapshot, PreservedSparseTrie,
 };
+use reth_concurrency::sync::dashmap::{mapref::entry::Entry, DashMap};
 use reth_errors::ProviderResult;
 use reth_ethereum_primitives::EthPrimitives;
-use reth_primitives_traits::{
-    dashmap::{mapref::entry::Entry, DashMap},
-    AlloyBlockHeader, NodePrimitives,
-};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives};
 use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,

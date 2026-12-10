@@ -16,12 +16,12 @@ use alloy_consensus::{
 };
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
-
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec, NamedChain};
 use reth_concurrency::sync::{
     atomic::{AtomicU64, Ordering},
     channel::mpsc,
+    dashmap::DashMap,
     parking_lot::RwLock,
     rayon,
 };
@@ -45,8 +45,8 @@ use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_nippy_jar::{NippyJar, NippyJarChecker};
 use reth_node_types::NodePrimitives;
 use reth_primitives_traits::{
-    dashmap::DashMap, AlloyBlockHeader as _, BlockBody as _, RecoveredBlock, SealedHeader,
-    SignedTransaction, StorageEntry,
+    AlloyBlockHeader as _, BlockBody as _, RecoveredBlock, SealedHeader, SignedTransaction,
+    StorageEntry,
 };
 use reth_prune_types::{PruneCheckpoint, PruneSegment};
 use reth_stages_types::PipelineTarget;
@@ -3347,10 +3347,6 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        ignore = "the jar cache is a native DashMap whose shard locks block simulated threads"
-    )]
     fn stale_cache_fill_does_not_survive_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3418,10 +3414,6 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        ignore = "the jar cache is a native DashMap whose shard locks block simulated threads"
-    )]
     fn cache_fill_validation_is_serialized_with_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
