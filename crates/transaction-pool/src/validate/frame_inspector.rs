@@ -11,7 +11,7 @@ use alloy_eips::eip8141::{
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
-    interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
+    interpreter::{op, GasTracker, Host, InstrStop, Interpreter, Message, MessageResult},
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
@@ -181,11 +181,15 @@ impl FrameValidationInspector {
 impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
     fn frame_transaction_start(
         &mut self,
-        tx: &Arc<TxEip8141>,
+        _: &Arc<TxEip8141>,
         _: &evm2::ethereum::eip8141::FrameGas,
-        _: &mut Evm<'_, T>,
+        host: &mut Evm<'_, T>,
     ) {
-        self.signature_hash = tx.signature_hash();
+        const SIGNATURE_HASH: u8 = 8;
+        self.signature_hash = B256::from(
+            host.frame_tx_param(U256::from(SIGNATURE_HASH), 0)
+                .expect("frame runtime is installed before inspection"),
+        );
     }
 
     fn ecrecover(&mut self, address: Address, digest: B256, permitted: bool) {
@@ -607,6 +611,7 @@ mod tests {
             };
             let policy = FrameValidationPolicy::new(&payload).unwrap();
             let prefix_end = policy.prefix_end;
+            let signature_hash = payload.signature_hash();
             let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
             let mut db = InMemoryDB::default();
             db.insert_account_info(
@@ -636,6 +641,7 @@ mod tests {
                 );
             }
             let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
+            assert_eq!(inspector.signature_hash, signature_hash);
             assert_eq!(inspector.error(), expected_error);
             assert_eq!(evm.state_mut().account(&sender).unwrap().nonce(), 0);
             assert_eq!(inspector.dependencies().code, vec![sender]);

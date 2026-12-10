@@ -222,6 +222,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     pub(crate) fn frame_transactions_for_update(
         &mut self,
         dependencies: &FrameDependencies,
+        state: Option<&evm2::block::BundleState>,
         timestamp: u64,
         context: Option<FrameValidationContext>,
         full_revalidation: bool,
@@ -234,8 +235,11 @@ impl<T: TransactionOrdering> TxPool<T> {
         if full_revalidation || previous.is_none_or(|old| old.version != context.version) {
             return self.frame_transaction_hashes();
         }
-        let mut affected =
-            self.all_transactions.frame_reservations.affected(dependencies, timestamp);
+        let mut affected = self.all_transactions.frame_reservations.affected_with_state(
+            dependencies,
+            timestamp,
+            state,
+        );
         if previous
             .is_some_and(|old| old.base_fee != context.base_fee || old.blob_fee != context.blob_fee)
         {
@@ -2888,19 +2892,25 @@ mod tests {
     fn frame_head_update_selects_dependencies_and_expiry() {
         let (mut pool, hashes, context) = frame_selection_pool();
         assert!(pool
-            .frame_transactions_for_update(&FrameDependencies::default(), 15, Some(context), false)
+            .frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                15,
+                Some(context),
+                false
+            )
             .is_empty());
         let changes =
             FrameDependencies { accounts: vec![Address::repeat_byte(0xaa)], ..Default::default() };
         let selected = pool
-            .frame_transactions_for_update(&changes, 16, Some(context), false)
+            .frame_transactions_for_update(&changes, None, 16, Some(context), false)
             .into_iter()
             .collect::<B256Set>();
         assert_eq!(selected, B256Set::from_iter([hashes[0], hashes[1]]));
         let removed_payer =
             FrameDependencies { accounts: vec![Address::repeat_byte(3)], ..Default::default() };
         assert_eq!(
-            pool.frame_transactions_for_update(&removed_payer, 0, Some(context), false),
+            pool.frame_transactions_for_update(&removed_payer, None, 0, Some(context), false),
             vec![hashes[2]]
         );
     }
@@ -2912,6 +2922,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2922,6 +2933,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2955,6 +2967,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2975,6 +2988,7 @@ mod tests {
             assert_eq!(
                 pool.frame_transactions_for_update(
                     &FrameDependencies::default(),
+                    None,
                     0,
                     (mode != 2).then_some(context),
                     mode == 3

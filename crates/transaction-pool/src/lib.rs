@@ -883,6 +883,14 @@ where
         self.pool.on_canonical_state_change(update);
     }
 
+    fn on_canonical_state_change_with_execution(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        state: &evm2::block::BundleState,
+    ) {
+        self.pool.on_canonical_state_change_with_execution(update, Some(state));
+    }
+
     async fn revalidate_frame_transactions(&self) {
         self.pool.revalidate_frame_transactions().await;
     }

@@ -595,6 +595,14 @@ where
     /// Updates the entire pool after a new block was executed.
     /// Affected public frames are withdrawn atomically with advancing the canonical head.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
+        self.on_canonical_state_change_with_execution(update, None);
+    }
+
+    pub(crate) fn on_canonical_state_change_with_execution(
+        &self,
+        update: CanonicalStateUpdate<'_, V::Block>,
+        state: Option<&evm2::block::BundleState>,
+    ) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
@@ -621,6 +629,7 @@ where
                 previous.block_gas_limit != block_info.block_gas_limit;
             let affected = pool.frame_transactions_for_update(
                 &dependencies,
+                state,
                 new_tip.timestamp(),
                 frame_context,
                 full_revalidation,

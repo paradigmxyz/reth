@@ -829,6 +829,15 @@ pub trait TransactionPoolExt: TransactionPool {
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
 
+    /// Applies a canonical update with the executed account changes when available.
+    fn on_canonical_state_change_with_execution(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        _state: &evm2::block::BundleState,
+    ) {
+        self.on_canonical_state_change(update);
+    }
+
     /// Revalidates frames withdrawn by canonical state updates.
     /// Also call this after changing the head through [`Self::set_block_info`].
     fn revalidate_frame_transactions(&self) -> impl Future<Output = ()> + Send {

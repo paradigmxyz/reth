@@ -542,7 +542,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     mined_transactions,
                     update_kind: PoolUpdateKind::Commit,
                 };
-                pool.on_canonical_state_change(update);
+                pool.on_canonical_state_change_with_execution(update, state.state());
                 pool.revalidate_frame_transactions().await;
 
                 // keep track of mined blob transactions

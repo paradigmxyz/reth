@@ -321,9 +321,20 @@ impl FrameReservations {
     }
     /// Returns reservations affected by changed state or expiration.
     pub fn affected(&self, changed: &FrameDependencies, timestamp: u64) -> B256Set {
+        self.affected_with_state(changed, timestamp, None)
+    }
+
+    pub(crate) fn affected_with_state(
+        &self,
+        changed: &FrameDependencies,
+        timestamp: u64,
+        state: Option<&evm2::block::BundleState>,
+    ) -> B256Set {
         let mut out = B256Set::default();
         for address in changed.accounts.iter().chain(&changed.code) {
-            if let Some(hashes) = self.signers.get(address) {
+            if let Some(hashes) = self.signers.get(address) &&
+                state.is_none_or(|state| signer_permission_may_have_changed(state, address))
+            {
                 out.extend(hashes.iter().copied());
             }
         }
@@ -353,6 +364,29 @@ impl FrameReservations {
         }
         out
     }
+}
+
+/// EIP-8151 permits empty code and the original EIP-7702 delegation designator.
+fn signer_permission_may_have_changed(state: &evm2::block::BundleState, address: &Address) -> bool {
+    use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
+    use evm2::{constants::EIP7702_BYTECODE_LEN, evm::AccountInfo};
+    let Some(account) = state.account(address) else { return true };
+    let old = account.original_info.as_ref();
+    let new = account.info.as_ref();
+    if old.map(|info| info.code_hash) == new.map(|info| info.code_hash) {
+        return false
+    }
+    let permitted = |info: Option<&AccountInfo>| {
+        let Some(info) = info.filter(|info| !info.is_empty_code_hash()) else { return Some(true) };
+        let code = info.code.as_ref().or_else(|| state.contracts.get(&info.code_hash))?;
+        let raw = code.original_byte_slice();
+        Some(
+            raw.is_empty() ||
+                (raw.len() == EIP7702_BYTECODE_LEN &&
+                    raw.starts_with(&EIP7702_DELEGATION_DESIGNATOR)),
+        )
+    };
+    !matches!((permitted(old), permitted(new)), (Some(old), Some(new)) if old == new)
 }
 
 #[cfg(test)]
@@ -631,6 +665,56 @@ mod tests {
         replacement.dependencies.signers.push(dependency);
         put(&mut reservations, 0x81, replacement).unwrap();
         assert_eq!(reservations.affected(&touched, 0).len(), MAX_PENDING_SIGNER_OTHER + 1);
+    }
+
+    #[test]
+    fn signer_revalidation_tracks_code_permission() {
+        use evm2::{
+            block::{
+                bundle_state::{AccountStatus, BundleAccount},
+                BundleState,
+            },
+            bytecode::Bytecode,
+            evm::AccountInfo,
+        };
+
+        let signer = Address::repeat_byte(0xf0);
+        let mut reservations = FrameReservations::default();
+        let mut metadata = m(1, 0, 1, 1);
+        metadata.dependencies.signers.push(FrameSignerDependency {
+            address: signer,
+            canonical: true,
+            paymaster: None,
+            permitted: true,
+        });
+        put(&mut reservations, 1, metadata).unwrap();
+        let changes = FrameDependencies { accounts: vec![signer], ..Default::default() };
+        let empty = AccountInfo::empty();
+        let funded = AccountInfo { balance: U256::from(1), nonce: 2, ..empty.clone() };
+        let delegated = empty.clone().with_code(Bytecode::new_eip7702(signer));
+        let contract = empty.clone().with_code(Bytecode::new_legacy(vec![0x00].into()));
+        let unknown = AccountInfo { code_hash: B256::repeat_byte(7), ..empty.clone() };
+
+        for (old, new, affected) in [
+            (Some(empty), Some(funded), false),
+            (None, Some(delegated.clone()), false),
+            (Some(delegated), Some(contract.clone()), true),
+            (Some(contract.clone()), None, true),
+            (Some(contract), Some(unknown), true),
+        ] {
+            let mut state = BundleState::default();
+            state.state.insert(
+                signer,
+                BundleAccount::new(old, new, Default::default(), AccountStatus::Changed),
+            );
+            assert_eq!(
+                reservations
+                    .affected_with_state(&changes, 0, Some(&state))
+                    .contains(&B256::repeat_byte(1)),
+                affected
+            );
+        }
+        assert!(reservations.affected(&changes, 0).contains(&B256::repeat_byte(1)));
     }
 
     #[test]
