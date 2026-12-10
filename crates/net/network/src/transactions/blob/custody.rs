@@ -63,7 +63,7 @@ pub(crate) async fn fetch_delta_columns<P, N>(
             let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
-            let mut progressed = false;
+            let mut completed = false;
             let stored = stored.await.unwrap_or_else(|err| {
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
@@ -73,15 +73,14 @@ pub(crate) async fn fetch_delta_columns<P, N>(
                 // A sample that left the pool needs nothing more.
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
-                progressed |= rest != *lacking;
                 *lacking = rest;
                 if rest.count() == 0 {
-                    missing.remove(&hash);
+                    completed |= missing.remove(&hash).is_some();
                 }
             }
-            // A peer that brought new columns is asked for the rest of the batch, so a stalling
-            // peer can't hold the fetch.
-            if !progressed {
+            // A reply cut at the peer's limits has it asked for the rest of the batch, but only
+            // once it completed a sample, so a stalling peer can't hold the fetch.
+            if !completed {
                 pending.drain(..batch);
             }
         }
@@ -249,20 +248,22 @@ mod tests {
         ));
 
         // A closed peer, a reply naming one sample with cells failing the check and a peer that
-        // doesn't answer have the next peer asked, and so does a reply bringing only a column the
-        // sample has.
+        // doesn't answer have the next peer asked, and so does a short reply completing no sample,
+        // even one bringing a new column.
         let samples = [(first, &first_cells), (second, &second_cells)];
         let response = next_request(&mut invalid_rx, &both).await;
         response.send(reply(&samples[..1], gained, BlobCellMask::from_bits(0b11))).unwrap();
         let _unanswered = next_request(&mut silent_rx, &both).await;
         assert!(matches!(invalid_rx.try_recv(), Err(TryRecvError::Disconnected)));
         let response = next_request(&mut short_rx, &both).await;
-        response.send(reply(&samples[..1], low, low)).unwrap();
-        // A reply cut at the peer's limits has the same peer asked for the rest.
-        let response = next_request(&mut rest_rx, &both).await;
+        response.send(reply(&samples, low, low)).unwrap();
+        // A reply cut at the peer's limits has the same peer asked for the rest, once it completed
+        // a sample.
+        let response = next_request(&mut rest_rx, &[(first, high), (second, high)]).await;
+        assert!(matches!(short_rx.try_recv(), Err(TryRecvError::Disconnected)));
         response.send(reply(&samples[..1], high, high)).unwrap();
-        let response = next_request(&mut rest_rx, &[(second, gained)]).await;
-        response.send(reply(&samples[1..], gained, gained)).unwrap();
+        let response = next_request(&mut rest_rx, &[(second, high)]).await;
+        response.send(reply(&samples[1..], high, high)).unwrap();
         fetch.await.unwrap();
 
         // Once every gained column is stored, no other peer is asked.
