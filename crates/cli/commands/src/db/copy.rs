@@ -45,17 +45,38 @@ impl Command {
 
         println!("Copying database to {} ...", self.dest.display());
 
-        let rc = db.with_raw_env_ptr(|env_ptr| unsafe {
-            ffi::mdbx_env_copy(env_ptr, dest_cstr.as_ptr(), flags)
-        });
-
-        if rc != 0 {
-            eyre::bail!("mdbx_env_copy failed with error code {rc}: {}", unsafe {
-                std::ffi::CStr::from_ptr(ffi::mdbx_strerror(rc)).to_string_lossy()
-            });
-        }
+        copy_env(db, &dest_cstr, flags)?;
 
         println!("Done.");
         Ok(())
     }
+}
+
+/// Copies the MDBX environment with `mdbx_env_copy`.
+#[cfg(not(feature = "redb"))]
+fn copy_env(
+    db: &mdbx::DatabaseEnv,
+    dest_cstr: &std::ffi::CStr,
+    flags: ffi::MDBX_copy_flags_t,
+) -> eyre::Result<()> {
+    let rc = db.with_raw_env_ptr(|env_ptr| unsafe {
+        ffi::mdbx_env_copy(env_ptr, dest_cstr.as_ptr(), flags)
+    });
+
+    if rc != 0 {
+        eyre::bail!("mdbx_env_copy failed with error code {rc}: {}", unsafe {
+            std::ffi::CStr::from_ptr(ffi::mdbx_strerror(rc)).to_string_lossy()
+        });
+    }
+    Ok(())
+}
+
+/// The redb backend has no environment copy.
+#[cfg(feature = "redb")]
+fn copy_env(
+    _db: &mdbx::DatabaseEnv,
+    _dest_cstr: &std::ffi::CStr,
+    _flags: ffi::MDBX_copy_flags_t,
+) -> eyre::Result<()> {
+    eyre::bail!("copying the database is not supported by the redb backend")
 }

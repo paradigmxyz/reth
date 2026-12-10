@@ -38,6 +38,8 @@ reth-concurrency = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 
 [features]
+# Experimental redb storage backend replacing MDBX.
+redb = ["reth-db/redb", "reth-cli-commands/redb"]
 fuzz = [
     "reth-concurrency/fuzz",
     "reth-cli-commands/fuzz",

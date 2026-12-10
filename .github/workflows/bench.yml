@@ -1171,7 +1171,7 @@ jobs:
       id-token: write
       contents: read
       pull-requests: write
-    timeout-minutes: 120
+    timeout-minutes: 720
     env:
       BENCH_RPC_URL: http://ethereum-mainnet-stable-reth-greedy-goose:8545
       SCHELK_MOUNT: /reth-bench

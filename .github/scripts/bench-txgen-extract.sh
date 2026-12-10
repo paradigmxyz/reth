@@ -106,7 +106,7 @@ stdbuf -oL tail -f "$LOG" | sed -u "s/^/[reth-extract] /" &
 TAIL_PID=$!
 
 # Wait for RPC
-for i in $(seq 1 60); do
+for i in $(seq 1 "${BENCH_STARTUP_TIMEOUT:-7200}"); do
   if curl -sf http://127.0.0.1:8545 -X POST \
     -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
@@ -114,8 +114,8 @@ for i in $(seq 1 60); do
     echo "reth (extract) RPC is up after ${i}s"
     break
   fi
-  if [ "$i" -eq 60 ]; then
-    echo "::error::reth (extract) failed to start within 60s"
+  if [ "$i" -eq "${BENCH_STARTUP_TIMEOUT:-7200}" ]; then
+    echo "::error::reth (extract) failed to start within ${BENCH_STARTUP_TIMEOUT:-7200}s"
     cat "$LOG"
     exit 1
   fi

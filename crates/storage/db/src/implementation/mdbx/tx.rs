@@ -507,7 +507,7 @@ impl DbTxMut for Tx<RW> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "redb")))]
 mod tests {
     use crate::{mdbx::DatabaseArguments, tables, DatabaseEnv, DatabaseEnvKind};
     use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};

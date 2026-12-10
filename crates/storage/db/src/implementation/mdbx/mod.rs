@@ -203,6 +203,12 @@ impl DatabaseArguments {
         self
     }
 
+    /// Returns the database sync mode.
+    #[cfg(feature = "redb")]
+    pub(crate) const fn sync_mode(&self) -> SyncMode {
+        self.sync_mode
+    }
+
     /// Configures the database growth step in bytes.
     pub const fn with_growth_step(mut self, growth_step: Option<usize>) -> Self {
         if let Some(growth_step) = growth_step {
