@@ -575,18 +575,20 @@ impl IpMode {
     /// Returns `None` if the record has no UDP socket of a supported family, or if that socket
     /// has port 0, an unspecified IP or, for IPv6, an IPv4-mapped IP.
     pub fn get_contactable_addr(&self, enr: &Enr<SecretKey>) -> Option<SocketAddr> {
-        let v4 = || enr.udp4_socket().map(SocketAddr::V4);
+        // Filtered per family, so that dual stack falls back to an IPv4 socket.
+        let usable = |socket: &SocketAddr| socket.port() != 0 && !socket.ip().is_unspecified();
+        let v4 = || enr.udp4_socket().map(SocketAddr::V4).filter(usable);
         let v6 = || {
             enr.udp6_socket()
                 .filter(|socket| socket.ip().to_ipv4_mapped().is_none())
                 .map(SocketAddr::V6)
+                .filter(usable)
         };
         match self {
             Self::Ip4 => v4(),
             Self::Ip6 => v6(),
             Self::DualStack => v6().or_else(v4),
         }
-        .filter(|socket| socket.port() != 0 && !socket.ip().is_unspecified())
     }
 }
 
@@ -875,5 +877,24 @@ mod test {
         assert_eq!(IpMode::DualStack.get_contactable_addr(&unspecified), None);
         let mapped = Enr::builder().ip6(v4.ip().to_ipv6_mapped()).udp6(1).build(&sk).unwrap();
         assert_eq!(IpMode::Ip6.get_contactable_addr(&mapped), None);
+
+        // Dual stack falls back to IPv4 when the IPv6 socket is unusable.
+        let unusable_v6 = [
+            (*v6.ip(), 0),
+            (Ipv6Addr::UNSPECIFIED, v6.port()),
+            (v4.ip().to_ipv6_mapped(), v6.port()),
+        ];
+        for (ip6, udp6) in unusable_v6 {
+            let enr = Enr::builder()
+                .ip4(*v4.ip())
+                .udp4(v4.port())
+                .ip6(ip6)
+                .udp6(udp6)
+                .build(&sk)
+                .unwrap();
+            assert_eq!(IpMode::Ip4.get_contactable_addr(&enr), Some(v4.into()));
+            assert_eq!(IpMode::Ip6.get_contactable_addr(&enr), None);
+            assert_eq!(IpMode::DualStack.get_contactable_addr(&enr), Some(v4.into()));
+        }
     }
 }
