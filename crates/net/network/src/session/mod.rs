@@ -27,8 +27,8 @@ use reth_concurrency::_async::time;
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
     errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
-    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
+    protocol::Protocol, BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream,
+    EthVersion, HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
     HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
@@ -54,7 +54,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::PollSender;
-use tracing::{instrument, trace};
+use tracing::{error, instrument, trace};
 
 use crate::session::active::{
     request_timeout_interval, BroadcastItemCounter, RANGE_UPDATE_INTERVAL,
@@ -241,8 +241,19 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         self.hello_message.clone()
     }
 
-    /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
+    /// Adds an additional protocol handler to the `RLPx` sub-protocol list, unless built-in
+    /// `snap/2` is enabled.
+    ///
+    /// Sessions that share another subprotocol can't serve `snap/2`, so the configuration is
+    /// rejected as [`NetworkManager::new`](crate::NetworkManager::new) rejects it at startup.
     pub(crate) fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
+        if self.hello_message.contains_protocol(&Protocol::snap_2()) {
+            error!(
+                target: "net::session",
+                "Rejected RLPx subprotocol: built-in snap/2 cannot be combined with other RLPx subprotocols"
+            );
+            return
+        }
         self.extra_protocols.push(protocol)
     }
 
@@ -1349,10 +1360,11 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             }
         }
     } else if p2p_stream.shared_capabilities().is_exact_eth_snap_v2() {
-        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream instead of the
-        // general-purpose satellite multiplexer. If `snap/2` is negotiated alongside other extra
-        // capabilities, fall through to the satellite path — the dedicated stream only composes
-        // `eth` and `snap/2`.
+        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream, the only one that
+        // serves `snap/2`. It is deliberately not routed through the satellite multiplexer, see
+        // <https://github.com/paradigmxyz/reth/pull/25752>. Built-in `snap/2` combined with other
+        // subprotocols is rejected at startup and on registration, so a session that negotiated
+        // `snap/2` always shares exactly these two capabilities.
         match EthSnapStream::handshake(
             p2p_stream,
             status,
