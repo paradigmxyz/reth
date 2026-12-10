@@ -1,7 +1,7 @@
 //! Bounded RPC input for `mev_simBundle`.
 
 use alloy_rpc_types_mev::MevSendBundle;
-use reth_rpc_server_types::constants::{MAX_BUNDLE_BODY_SIZE, MAX_NESTED_BUNDLE_DEPTH};
+use reth_rpc_server_types::constants::{MAX_SIM_BUNDLE_DEPTH, MAX_SIM_BUNDLE_ITEMS};
 use serde::{
     de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -9,8 +9,8 @@ use serde::{
 use serde_json::value::RawValue;
 use std::fmt;
 
-/// A `mev_simBundle` bundle that holds at most [`MAX_BUNDLE_BODY_SIZE`] items across all its
-/// bodies and nests at most [`MAX_NESTED_BUNDLE_DEPTH`] levels deep.
+/// A `mev_simBundle` bundle that holds at most [`MAX_SIM_BUNDLE_ITEMS`] items across all its
+/// bodies and nests at most [`MAX_SIM_BUNDLE_DEPTH`] levels deep.
 ///
 /// The limits are checked on the raw JSON before decoding, so an oversized bundle is rejected
 /// without any of its items being decoded. Items are counted across nested bundles, as mev-share
@@ -96,8 +96,8 @@ impl<'de> Visitor<'de> for BundleShape<'_> {
 impl BundleShape<'_> {
     // Rejects a bundle nested past the limit, matching the depth the handler checks.
     fn check_depth<E: serde::de::Error>(&self) -> Result<(), E> {
-        if self.depth > MAX_NESTED_BUNDLE_DEPTH {
-            return Err(E::custom(format!("bundle depth exceeds limit {MAX_NESTED_BUNDLE_DEPTH}")))
+        if self.depth > MAX_SIM_BUNDLE_DEPTH {
+            return Err(E::custom(format!("bundle depth exceeds limit {MAX_SIM_BUNDLE_DEPTH}")))
         }
         Ok(())
     }
@@ -152,9 +152,9 @@ impl<'de> DeserializeSeed<'de> for ItemShape<'_> {
     // A body calls the seed only for a present item, so the excess item is rejected unread.
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         *self.items += 1;
-        if *self.items > MAX_BUNDLE_BODY_SIZE {
+        if *self.items > MAX_SIM_BUNDLE_ITEMS {
             return Err(D::Error::custom(format!(
-                "bundle item count exceeds limit {MAX_BUNDLE_BODY_SIZE}"
+                "bundle item count exceeds limit {MAX_SIM_BUNDLE_ITEMS}"
             )))
         }
         deserializer.deserialize_any(self)
@@ -238,8 +238,8 @@ mod tests {
     fn accepts_bundles_at_limits() {
         // Two nested bundles of 24 transactions are 50 items with their bundle items.
         for input in [
-            bundle(&txs(MAX_BUNDLE_BODY_SIZE)),
-            nested(MAX_NESTED_BUNDLE_DEPTH),
+            bundle(&txs(MAX_SIM_BUNDLE_ITEMS)),
+            nested(MAX_SIM_BUNDLE_DEPTH),
             bundle(&[nested_txs(24), nested_txs(24)]),
         ] {
             let expected = serde_json::from_str::<MevSendBundle>(&input).unwrap();
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_body() {
-        let input = bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1));
+        let input = bundle(&txs(MAX_SIM_BUNDLE_ITEMS + 1));
         assert_eq!(
             parse(&input).unwrap_err().to_string(),
             "bundle item count exceeds limit 50 at line 1 column 1654"
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn rejects_deep_nesting() {
         assert_eq!(
-            parse(&nested(MAX_NESTED_BUNDLE_DEPTH + 1)).unwrap_err().to_string(),
+            parse(&nested(MAX_SIM_BUNDLE_DEPTH + 1)).unwrap_err().to_string(),
             "bundle depth exceeds limit 5 at line 1 column 321"
         );
     }
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn bounds_array_encoded_bundles() {
         assert_eq!(
-            parse(&array_bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1))).unwrap_err().to_string(),
+            parse(&array_bundle(&txs(MAX_SIM_BUNDLE_ITEMS + 1))).unwrap_err().to_string(),
             "bundle item count exceeds limit 50 at line 1 column 1625"
         );
 
@@ -290,7 +290,7 @@ mod tests {
             "bundle item count exceeds limit 50 at line 1 column 1644"
         );
 
-        let deep = (0..MAX_NESTED_BUNDLE_DEPTH).fold(array_bundle(&txs(1)), |inner, _| {
+        let deep = (0..MAX_SIM_BUNDLE_DEPTH).fold(array_bundle(&txs(1)), |inner, _| {
             array_bundle(&[format!(r#"{{"bundle":{inner}}}"#)])
         });
         assert_eq!(

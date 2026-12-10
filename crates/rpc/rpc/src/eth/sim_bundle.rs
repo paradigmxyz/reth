@@ -19,7 +19,7 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, EthApiError, RpcInvalidTransactionError,
 };
-use reth_rpc_server_types::constants::{MAX_BUNDLE_BODY_SIZE, MAX_NESTED_BUNDLE_DEPTH};
+use reth_rpc_server_types::constants::{MAX_SIM_BUNDLE_DEPTH, MAX_SIM_BUNDLE_ITEMS};
 use reth_storage_api::ProviderTx;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
@@ -137,7 +137,7 @@ where
 {
     /// Flattens a potentially nested bundle into a list of individual transactions in a
     /// `FlattenedBundleItem` with their associated metadata. This handles recursive bundle
-    /// processing up to `MAX_NESTED_BUNDLE_DEPTH` and `MAX_BUNDLE_BODY_SIZE`, preserving
+    /// processing up to `MAX_SIM_BUNDLE_DEPTH` and `MAX_SIM_BUNDLE_ITEMS`, preserving
     /// inclusion and refund settings from parent bundles.
     fn parse_and_flatten_bundle(
         &self,
@@ -153,7 +153,7 @@ where
 
         while let Some((current_bundle, mut idx, depth)) = stack.pop() {
             // Check max depth
-            if depth > MAX_NESTED_BUNDLE_DEPTH {
+            if depth > MAX_SIM_BUNDLE_DEPTH {
                 return Err(EthApiError::InvalidParams(EthSimBundleError::MaxDepth.to_string()));
             }
 
@@ -174,7 +174,7 @@ where
             }
 
             // Validate bundle body size
-            if current_bundle.bundle_body.len() > MAX_BUNDLE_BODY_SIZE {
+            if current_bundle.bundle_body.len() > MAX_SIM_BUNDLE_ITEMS {
                 return Err(EthApiError::InvalidParams(
                     EthSimBundleError::BundleTooLarge.to_string(),
                 ));
@@ -714,7 +714,7 @@ mod tests {
 
         // The RPC rejects the first item past the budget before alloy decodes the body, which
         // would otherwise fail on the empty item.
-        let body = [r#"{"tx":"0x00","canRevert":false}"#; MAX_BUNDLE_BODY_SIZE].join(",");
+        let body = [r#"{"tx":"0x00","canRevert":false}"#; MAX_SIM_BUNDLE_ITEMS].join(",");
         let request = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"mev_simBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1"}},"body":[{body},{{}}]}},{{}}]}}"#
         );

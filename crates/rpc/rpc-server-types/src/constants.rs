@@ -95,11 +95,11 @@ pub const MAX_ETH_PROOF_WINDOW: u64 = 28 * 24 * 60 * 60 / 2;
 pub const RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS: Duration = Duration::from_secs(30);
 
 /// Maximum nesting depth of a `mev_simBundle` bundle, counting the top-level bundle as 1.
-pub const MAX_NESTED_BUNDLE_DEPTH: usize = 5;
+pub const MAX_SIM_BUNDLE_DEPTH: usize = 5;
 
 /// Maximum number of items in a `mev_simBundle` bundle. RPC decoding counts the items of all
 /// nested bodies together, and the handler checks each body on its own.
-pub const MAX_BUNDLE_BODY_SIZE: usize = 50;
+pub const MAX_SIM_BUNDLE_ITEMS: usize = 50;
 
 /// GPO specific constants
 pub mod gas_oracle {
