@@ -354,16 +354,15 @@ mod tests {
         rx
     }
 
-    fn run_execute_block<Tx, DB, MakeDb>(
+    fn run_execute_block<DB, MakeDb>(
         runtime: &Runtime,
         evm_config: EthEvmConfig,
         make_db: MakeDb,
         input_bal: Arc<DecodedBal>,
         block: &SealedBlock<Block>,
-        txs: Vec<Tx>,
+        txs: Vec<Recovered<TransactionSigned>>,
     ) -> Result<BlockExecutionOutput<Receipt>, BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig, Recovered: Send> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -371,16 +370,15 @@ mod tests {
             .map(|(output, _)| output)
     }
 
-    fn run_execute_block_full<Tx, DB, MakeDb>(
+    fn run_execute_block_full<DB, MakeDb>(
         runtime: &Runtime,
         evm_config: EthEvmConfig,
         make_db: MakeDb,
         input_bal: Arc<DecodedBal>,
         block: &SealedBlock<Block>,
-        txs: Vec<Tx>,
+        txs: Vec<Recovered<TransactionSigned>>,
     ) -> Result<(BlockExecutionOutput<Receipt>, BlockAccessList), BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig, Recovered: Send> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -551,7 +549,7 @@ mod tests {
             db_factory(system_contracts_db()),
             to_arc_decoded(input_bal),
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         )
         .expect("empty BAL block should execute");
         assert!(output.receipts.is_empty());
@@ -772,7 +770,7 @@ mod tests {
             db_factory(system_contracts_db()),
             received,
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         )
         .expect("BAL execution should return the rebuilt list");
         assert_ne!(compute_block_access_list_hash(&built_bal), tampered_hash);
@@ -791,7 +789,7 @@ mod tests {
             failing_make_db,
             to_arc_decoded(BlockAccessList::default()),
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         );
         assert!(matches!(result, Err(BalExecutionError::Provider(_))));
     }
