@@ -303,6 +303,8 @@ where
         let parent_header = parent.clone_sealed_header();
         let mut evm_env =
             self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
+        // Apply the configured per-frame memory limit, as `eth_call` does.
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         let permit = self
             .eth_api()
@@ -1063,6 +1065,66 @@ mod tests {
             api.sim_bundle(bundle, overrides).await.unwrap_err(),
             ErrorObjectOwned::from(EthApiError::InvalidParams(
                 EthSimBundleError::NegativeProfit.to_string()
+            ))
+        );
+    }
+
+    /// The bundle's transactions run under the configured per-frame memory limit, like `eth_call`.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn sim_bundle_applies_evm_memory_limit() {
+        // PUSH1 1, PUSH3 0x100000, MSTORE, MSIZE, PUSH0, MSTORE, PUSH1 0x20, PUSH0, RETURN:
+        // expands the frame to 1 MiB + 32 bytes.
+        let contract = Address::with_last_byte(0x42);
+        let code = alloy_primitives::bytes!("0x60016210000052595f5260205ff3");
+        let mut rng = generators::rng();
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut rng),
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 3_000_000,
+                max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([
+                (sender, GenesisAccount::default().with_balance(U256::from(10u128.pow(18)))),
+                (contract, GenesisAccount::default().with_code(Some(code))),
+            ]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let bundle = create_test_bundle(vec![tx.encoded_2718().into()]);
+        let sim_bundle = |memory_limit| {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .evm_memory_limit(memory_limit)
+            .build();
+            let bundle = bundle.clone();
+            async move {
+                EthSimBundle::new(eth_api, BlockingTaskGuard::new(4))
+                    .sim_bundle(bundle, SimBundleOverrides::default())
+                    .await
+            }
+        };
+
+        assert!(sim_bundle(2 * 1024 * 1024).await.unwrap().success);
+        assert_eq!(
+            sim_bundle(64 * 1024).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                EthSimBundleError::BundleTransactionFailed.to_string()
             ))
         );
     }
