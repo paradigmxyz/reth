@@ -1,16 +1,16 @@
-//! Stack entries and the lending view used to materialize finalized proof nodes.
+//! Stack entries and lending views of finalized nodes.
 
 use super::{DeferredValueEncoder, Step};
 use alloy_rlp::Encodable;
-use reth_execution_errors::trie::StateProofError;
+use reth_execution_errors::trie::TrieTraversalError;
 use reth_trie_common::{
     BranchNode, BranchNodeMasks, ExtensionNode, ExtensionNodeRef, LeafNode, LeafNodeRef, Nibbles,
-    ProofTrieNode, RlpNode, TrieMask, TrieNode,
+    RlpNode, TrieMask, TrieNode,
 };
 
-/// A trie node which is the child of a branch in the trie.
+/// A child on the stack awaiting encoding or insertion into its parent.
 #[derive(Debug)]
-pub(super) enum ProofTrieBranchChild<RF> {
+pub(super) enum StackChild<RF> {
     /// A leaf node whose value has yet to be calculated and encoded.
     Leaf {
         /// The short key of the leaf.
@@ -24,7 +24,7 @@ pub(super) enum ProofTrieBranchChild<RF> {
         node: BranchNode,
         /// Short key of the separate parent extension, if any.
         short_key: Nibbles,
-        /// Bitmasks carried over from cached `BranchNodeCompact` values, if any.
+        /// Hash and tree masks assembled from the children, if nonempty.
         masks: Option<BranchNodeMasks>,
     },
     /// A blinded or already-yielded node. It has no further nodes to yield.
@@ -42,15 +42,15 @@ pub(super) enum ProofTrieBranchChild<RF> {
     PendingExtension { branch: RlpNode, short_key: Nibbles, tree_mask_bit: bool },
 }
 
-impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
+impl<RF: DeferredValueEncoder> StackChild<RF> {
     /// Converts this child into its RLP node representation.
     ///
     /// This potentially also returns an `RlpNode` buffer which can be re-used for other
-    /// [`ProofTrieBranchChild`]s.
+    /// [`StackChild`]s.
     pub(super) fn into_rlp(
         self,
         buf: &mut Vec<u8>,
-    ) -> Result<(RlpNode, Option<Vec<RlpNode>>), StateProofError> {
+    ) -> Result<(RlpNode, Option<Vec<RlpNode>>), TrieTraversalError> {
         match self {
             Self::Leaf { short_key, value } => {
                 // RLP encode the value itself
@@ -138,10 +138,9 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
     }
 }
 
-/// A single branch in the trie which is under construction. The actual child nodes of the branch
-/// will be tracked as [`ProofTrieBranchChild`]s on a stack.
+/// A branch under construction. Its children are tracked separately on the child stack.
 #[derive(Debug)]
-pub(super) struct ProofTrieBranch {
+pub(super) struct BranchFrame {
     /// The length of the parent extension node's short key. If zero then the branch's parent is
     /// not an extension but instead another branch.
     pub(super) ext_len: u8,
@@ -190,17 +189,15 @@ impl NodeDescriptor {
     pub(super) fn next_from_child<RF>(
         progress: &mut ChildProgress,
         path: Nibbles,
-        child: &ProofTrieBranchChild<RF>,
+        child: &StackChild<RF>,
         root: bool,
         include_extension_child: bool,
     ) -> Option<Self> {
         let part = match child {
             _ if *progress == ChildProgress::Complete => return None,
-            ProofTrieBranchChild::Leaf { .. } => NodePart::Leaf,
-            ProofTrieBranchChild::Branch { short_key, .. } if short_key.is_empty() => {
-                NodePart::Branch
-            }
-            ProofTrieBranchChild::Branch { short_key, .. }
+            StackChild::Leaf { .. } => NodePart::Leaf,
+            StackChild::Branch { short_key, .. } if short_key.is_empty() => NodePart::Branch,
+            StackChild::Branch { short_key, .. }
                 if *progress == ChildProgress::Fresh && include_extension_child =>
             {
                 *progress = ChildProgress::Extension;
@@ -210,10 +207,8 @@ impl NodeDescriptor {
                     root: false,
                 })
             }
-            ProofTrieBranchChild::Branch { .. } | ProofTrieBranchChild::PendingExtension { .. } => {
-                NodePart::Extension
-            }
-            ProofTrieBranchChild::RlpNode { .. } => return None,
+            StackChild::Branch { .. } | StackChild::PendingExtension { .. } => NodePart::Extension,
+            StackChild::RlpNode { .. } => return None,
         };
         *progress = ChildProgress::Complete;
         Some(Self { path, part, root })
@@ -224,7 +219,7 @@ impl NodeDescriptor {
 /// buffers needed by this node; the iterator keeps what it needs to construct the parent.
 pub(crate) struct VisitedNode<'a, RF> {
     pub(super) descriptor: NodeDescriptor,
-    pub(super) children: &'a mut Vec<ProofTrieBranchChild<RF>>,
+    pub(super) children: &'a mut Vec<StackChild<RF>>,
     pub(super) free: &'a mut Vec<Vec<RlpNode>>,
     pub(super) buf: &'a mut Vec<u8>,
     pub(super) step: &'a mut Step,
@@ -242,11 +237,11 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
         self.descriptor.root
     }
 
-    /// Materializes this node. An encoding error stops the iterator.
-    pub(crate) fn into_proof_node(self) -> Result<ProofTrieNode, StateProofError> {
+    /// Takes ownership of the node and its masks. An encoding error stops the iterator.
+    pub(crate) fn into_node(self) -> Result<OwnedTrieNode, TrieTraversalError> {
         let NodeDescriptor { path, part, root } = self.descriptor;
         if matches!(part, NodePart::EmptyRoot) {
-            return Ok(ProofTrieNode::empty())
+            return Ok(OwnedTrieNode::empty_root())
         }
 
         let child = self.children.pop().expect("yielded node is on the child stack");
@@ -254,7 +249,7 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
         let mut remaining_key = Nibbles::new();
         self.buf.clear();
         let (node, masks) = match (part, child) {
-            (NodePart::Leaf, ProofTrieBranchChild::Leaf { short_key, value }) => {
+            (NodePart::Leaf, StackChild::Leaf { short_key, value }) => {
                 if let Err(err) = value.encode(self.buf) {
                     *self.step = Step::Done;
                     return Err(err)
@@ -262,21 +257,19 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
                 // Keep the scratch buffer's capacity for encoding subsequent nodes.
                 (TrieNode::Leaf(LeafNode::new(short_key, self.buf.clone())), None)
             }
-            (NodePart::Branch, ProofTrieBranchChild::Branch { node, short_key, masks }) => {
+            (NodePart::Branch, StackChild::Branch { node, short_key, masks }) => {
                 remaining_key = short_key;
-                // A branch at the trie root has no stored branch masks.
-                (TrieNode::Branch(node), if root && path.is_empty() { None } else { masks })
+                (TrieNode::Branch(node), masks)
             }
-            (NodePart::Extension, ProofTrieBranchChild::Branch { node, short_key, .. }) => {
+            (NodePart::Extension, StackChild::Branch { node, short_key, .. }) => {
                 node.encode(self.buf);
                 let branch_rlp = RlpNode::from_rlp(self.buf);
                 self.free.push(node.stack);
                 (TrieNode::Extension(ExtensionNode::new(short_key, branch_rlp)), None)
             }
-            (
-                NodePart::Extension,
-                ProofTrieBranchChild::PendingExtension { branch, short_key, .. },
-            ) => (TrieNode::Extension(ExtensionNode::new(short_key, branch)), None),
+            (NodePart::Extension, StackChild::PendingExtension { branch, short_key, .. }) => {
+                (TrieNode::Extension(ExtensionNode::new(short_key, branch)), None)
+            }
             _ => unreachable!("descriptor corresponds to the top child"),
         };
 
@@ -285,14 +278,14 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
             node.encode(self.buf);
             let encoded = RlpNode::from_rlp(self.buf);
             let child = if remaining_key.is_empty() {
-                ProofTrieBranchChild::RlpNode {
+                StackChild::RlpNode {
                     node: encoded,
                     short_key: remaining_key,
                     hash_mask_bit,
                     tree_mask_bit,
                 }
             } else {
-                ProofTrieBranchChild::PendingExtension {
+                StackChild::PendingExtension {
                     branch: encoded,
                     short_key: remaining_key,
                     tree_mask_bit,
@@ -300,7 +293,25 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
             };
             self.children.push(child);
         }
-        Ok(ProofTrieNode { path, node, masks })
+        Ok(OwnedTrieNode { path, node, masks })
+    }
+}
+
+/// A finalized node and its traversal metadata, independent of how the caller uses it.
+#[derive(Debug)]
+pub(crate) struct OwnedTrieNode {
+    /// Absolute path to the node.
+    pub(crate) path: Nibbles,
+    /// Decoded node at that path.
+    pub(crate) node: TrieNode,
+    /// Nonempty branch masks, including for a branch at the trie root.
+    pub(crate) masks: Option<BranchNodeMasks>,
+}
+
+impl OwnedTrieNode {
+    /// Returns the empty trie root.
+    pub(crate) const fn empty_root() -> Self {
+        Self { path: Nibbles::new(), node: TrieNode::EmptyRoot, masks: None }
     }
 }
 

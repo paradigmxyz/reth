@@ -5,7 +5,7 @@ use crate::{
     hashed_cursor::{HashedCursorFactory, HashedStorageCursor},
     prefix_set::{PrefixSet, TriePrefixSets},
     trie_cursor::{TrieCursorFactory, TrieStorageCursor},
-    DecodedMultiProofV2, MultiProofTargetsV2,
+    DecodedMultiProofV2, MultiProofTargetsV2, TrieTraversalError,
 };
 use alloy_primitives::{map::B256Map, B256, U256};
 use alloy_rlp::Encodable;
@@ -263,14 +263,14 @@ enum AccountDeferredValueEncoder<TC, HC> {
 impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> DeferredValueEncoder
     for AccountDeferredValueEncoder<TC, HC>
 {
-    fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
+    fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError> {
         let (account, root) = match self {
             Self::Known { storage_root, account } => (account, storage_root),
             Self::Calculate { storage_calculator, hashed_address, account } => {
                 let root = storage_calculator
                     .lock()
                     .calculator_for(hashed_address)
-                    .storage_root(hashed_address)?;
+                    .storage_root_hash(hashed_address)?;
                 (account, root)
             }
         };

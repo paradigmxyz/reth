@@ -2,7 +2,7 @@
 
 use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;
-use reth_execution_errors::trie::StateProofError;
+use reth_execution_errors::trie::TrieTraversalError;
 
 /// A trait for deferred RLP-encoding of leaf values.
 pub trait DeferredValueEncoder {
@@ -11,18 +11,13 @@ pub trait DeferredValueEncoder {
     /// # Arguments
     ///
     /// * `buf` - A mutable buffer to encode the data into
-    fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError>;
+    fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError>;
 }
 
-/// A trait for RLP-encoding values for proof calculation. This trait is designed to allow the lazy
-/// computation of leaf values in a generic way.
+/// Creates a deferred RLP encoder from a leaf read during traversal.
 ///
-/// When calculating a leaf value in a storage trie the [`DeferredValueEncoder`] simply holds onto
-/// the slot value, and the `encode` method synchronously RLP-encodes it.
-///
-/// When calculating a leaf value in the accounts trie we create a [`DeferredValueEncoder`] to
-/// initiate any asynchronous computation of the account's storage root we want to do. Later we call
-/// [`DeferredValueEncoder::encode`] to obtain the result of that computation and RLP-encode it.
+/// An encoder can hold the value directly, or start work such as computing an account's storage
+/// root before [`DeferredValueEncoder::encode`] needs the result.
 pub trait LeafValueEncoder {
     /// The type of value being encoded (e.g., U256 for storage, Account for accounts).
     type Value;
@@ -53,7 +48,7 @@ pub struct StorageValueEncoder;
 pub struct StorageDeferredValueEncoder(U256);
 
 impl DeferredValueEncoder for StorageDeferredValueEncoder {
-    fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
+    fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError> {
         self.0.encode(buf);
         Ok(())
     }

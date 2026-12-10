@@ -1,4 +1,4 @@
-//! Errors when computing the state root.
+//! Errors when traversing tries, computing state roots, or generating proofs.
 
 use alloc::{boxed::Box, string::ToString};
 use alloy_primitives::{Bytes, B256};
@@ -48,6 +48,20 @@ impl From<StorageRootError> for DatabaseError {
     }
 }
 
+/// Errors while traversing a trie or encoding its leaves.
+#[derive(Error, Clone, Debug)]
+pub enum TrieTraversalError {
+    /// The traversal could not read trie or leaf data.
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+    /// A leaf encoder could not process RLP data.
+    #[error(transparent)]
+    Rlp(#[from] alloy_rlp::Error),
+    /// Cached nodes and leaf data disagree, so the traversal cannot continue.
+    #[error("trie inconsistency: {0}")]
+    TrieInconsistency(alloc::string::String),
+}
+
 /// State proof errors.
 #[derive(Error, Clone, Debug)]
 pub enum StateProofError {
@@ -63,6 +77,16 @@ pub enum StateProofError {
     /// proof calculation to be unable to make forward progress.
     #[error("trie inconsistency: {0}")]
     TrieInconsistency(alloc::string::String),
+}
+
+impl From<TrieTraversalError> for StateProofError {
+    fn from(value: TrieTraversalError) -> Self {
+        match value {
+            TrieTraversalError::Database(error) => Self::Database(error),
+            TrieTraversalError::Rlp(error) => Self::Rlp(error),
+            TrieTraversalError::TrieInconsistency(message) => Self::TrieInconsistency(message),
+        }
+    }
 }
 
 impl From<StateProofError> for ProviderError {

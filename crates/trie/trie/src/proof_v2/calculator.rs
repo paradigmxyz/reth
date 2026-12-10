@@ -6,13 +6,14 @@ use super::{
 };
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
-    node_iter_v2::{StorageCursorStart, Traversal, TrieNodeIterState},
+    node_iter_v2::{OwnedTrieNode, StorageCursorStart, Traversal, TrieNodeIterState},
     trie_cursor::{depth_first, TrieCursor, TrieStorageCursor},
+    TrieTraversalError,
 };
 use alloy_primitives::{keccak256, B256, U256};
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target};
+use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target, TrieNode};
 use tracing::instrument;
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
@@ -83,7 +84,7 @@ where
                 if node.is_root() ||
                     targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
                 {
-                    retained.push(node.into_proof_node()?);
+                    retained.push(project_proof_node(node.into_node()?));
                 }
             }
         }
@@ -122,19 +123,10 @@ where
         &mut self,
         proof_nodes: &[ProofTrieNode],
     ) -> Result<Option<B256>, StateProofError> {
-        // Find the root node (node at empty path)
-        let root_node = proof_nodes.iter().find(|node| node.path.is_empty());
-
-        let Some(root) = root_node else {
-            return Ok(None);
-        };
-
-        // Compute the hash of the root node
-        self.rlp_encode_buf.clear();
-        root.node.encode(&mut self.rlp_encode_buf);
-        let root_hash = keccak256(&self.rlp_encode_buf);
-
-        Ok(Some(root_hash))
+        Ok(proof_nodes
+            .iter()
+            .find(|node| node.path.is_empty())
+            .map(|root| self.hash_node(&root.node)))
     }
 
     /// Calculates the root node of the trie.
@@ -146,19 +138,25 @@ where
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
         let traversal =
             self.state.start(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
-        Self::calculate_root(traversal)
+        Ok(project_proof_node(Self::calculate_root(traversal)?))
     }
 
     fn calculate_root(
         mut traversal: Traversal<'_, TC, HC, VE>,
-    ) -> Result<ProofTrieNode, StateProofError> {
+    ) -> Result<OwnedTrieNode, TrieTraversalError> {
         let mut nodes = traversal.subtrie::<false, _>(Nibbles::new(), |_| false)?;
         let Some(root) = nodes.next()? else {
-            return Err(StateProofError::TrieInconsistency(
+            return Err(TrieTraversalError::TrieInconsistency(
                 "root calculation returned no root node".to_string(),
             ))
         };
-        root.into_proof_node()
+        root.into_node()
+    }
+
+    fn hash_node(&mut self, node: &TrieNode) -> B256 {
+        self.rlp_encode_buf.clear();
+        node.encode(&mut self.rlp_encode_buf);
+        keccak256(&self.rlp_encode_buf)
     }
 }
 
@@ -212,11 +210,32 @@ where
     /// This method does not accept targets or retain descendant proofs. Returns the standard root
     /// node, even for an empty trie, which can be used to compute the root hash via
     /// [`Self::compute_root_hash`].
-    #[instrument(target = TRACE_TARGET, level = "trace", skip(self))]
     pub fn storage_root_node(
         &mut self,
         hashed_address: B256,
     ) -> Result<ProofTrieNode, StateProofError> {
+        Ok(project_proof_node(self.calculate_storage_root_node(hashed_address)?))
+    }
+
+    /// Calculates the storage root hash of the account at `hashed_address`.
+    pub fn storage_root(&mut self, hashed_address: B256) -> Result<B256, StateProofError> {
+        Ok(self.storage_root_hash(hashed_address)?)
+    }
+
+    /// Calculates the storage root hash for leaf encoding without converting traversal errors.
+    pub(super) fn storage_root_hash(
+        &mut self,
+        hashed_address: B256,
+    ) -> Result<B256, TrieTraversalError> {
+        let root = self.calculate_storage_root_node(hashed_address)?;
+        Ok(self.hash_node(&root.node))
+    }
+
+    #[instrument(name = "storage_root_node", target = TRACE_TARGET, level = "trace", skip(self))]
+    fn calculate_storage_root_node(
+        &mut self,
+        hashed_address: B256,
+    ) -> Result<OwnedTrieNode, TrieTraversalError> {
         let mut value_encoder = StorageValueEncoder;
         let Some(traversal) = self.state.start_storage(
             &mut self.rlp_encode_buf,
@@ -226,18 +245,15 @@ where
             StorageCursorStart::Reset,
         )?
         else {
-            return Ok(ProofTrieNode::empty())
+            return Ok(OwnedTrieNode::empty_root())
         };
         Self::calculate_root(traversal)
     }
+}
 
-    /// Calculates the storage root hash of the account at `hashed_address`.
-    pub fn storage_root(&mut self, hashed_address: B256) -> Result<B256, StateProofError> {
-        let root_node = self.storage_root_node(hashed_address)?;
-        Ok(self
-            .compute_root_hash(core::slice::from_ref(&root_node))?
-            .expect("storage_root_node returns a node at empty path"))
-    }
+fn project_proof_node(OwnedTrieNode { path, node, masks }: OwnedTrieNode) -> ProofTrieNode {
+    // Proof V2 omits branch masks at the global root.
+    ProofTrieNode { path, node, masks: masks.filter(|_| !path.is_empty()) }
 }
 
 #[cfg(test)]
@@ -263,7 +279,7 @@ mod tests {
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
+        BranchNodeMasks, HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
@@ -451,9 +467,9 @@ mod tests {
     }
 
     impl DeferredValueEncoder for TestDeferredEncoder {
-        fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
+        fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError> {
             if self.fail {
-                return Err(StateProofError::TrieInconsistency("test leaf encoding error".into()))
+                return Err(TrieTraversalError::TrieInconsistency("test leaf encoding error".into()))
             }
             self.value.encode(buf);
             Ok(())
@@ -502,6 +518,35 @@ mod tests {
         let fresh_result = fresh_calculator.storage_proof(hashed_address, &mut targets).unwrap();
 
         pretty_assertions::assert_eq!(fresh_result, result);
+    }
+
+    #[reth_concurrency::test]
+    fn test_only_proof_projection_omits_global_root_masks() {
+        let harness = ProofTestHarness::new(BTreeMap::from([
+            (B256::right_padding_from(&[0x10]), U256::ONE),
+            (B256::right_padding_from(&[0x11]), U256::ONE),
+            (B256::right_padding_from(&[0x20]), U256::ONE),
+        ]));
+        let hashed_address = harness.hashed_address();
+        let hashed_cursor =
+            harness.hashed_cursor_factory().hashed_storage_cursor(hashed_address).unwrap();
+        let mut calculator =
+            StorageProofCalculator::new_storage(NoopStorageTrieCursor::default(), hashed_cursor);
+
+        let root = calculator.calculate_storage_root_node(hashed_address).unwrap();
+        assert_eq!(root.path, Nibbles::new());
+        assert_eq!(
+            root.masks,
+            Some(BranchNodeMasks {
+                hash_mask: TrieMask::from_nibble(1),
+                tree_mask: TrieMask::default(),
+            })
+        );
+        assert_eq!(
+            calculator.storage_root_node(hashed_address).unwrap(),
+            ProofTrieNode { path: root.path, node: root.node, masks: None }
+        );
+        assert_eq!(calculator.storage_root(hashed_address).unwrap(), harness.original_root());
     }
 
     #[reth_concurrency::test]
@@ -1782,7 +1827,8 @@ mod tests {
 
         assert!(matches!(
             calculator.storage_root_node(harness.hashed_address()),
-            Err(StateProofError::TrieInconsistency(_))
+            Err(StateProofError::TrieInconsistency(message))
+                if message == "subtrie root is not materialized"
         ));
     }
 

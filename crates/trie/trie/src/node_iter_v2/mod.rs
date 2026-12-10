@@ -7,7 +7,7 @@ use crate::{
 use alloy_primitives::{B256, U256};
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use core::ops::ControlFlow;
-use reth_execution_errors::trie::StateProofError;
+use reth_execution_errors::trie::TrieTraversalError;
 use reth_trie_common::{prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, RlpNode};
 use std::sync::Arc;
 use tracing::{error, instrument, trace};
@@ -15,13 +15,13 @@ use tracing::{error, instrument, trace};
 mod node;
 mod value;
 
+pub(crate) use node::OwnedTrieNode;
 pub use value::{
     DeferredValueEncoder, LeafValueEncoder, StorageDeferredValueEncoder, StorageValueEncoder,
 };
 
 use node::{
-    trim_nibbles_prefix, ChildProgress, NodeDescriptor, ProofTrieBranch, ProofTrieBranchChild,
-    VisitedNode,
+    trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild, VisitedNode,
 };
 
 const TRACE_TARGET: &str = "trie::node_iter_v2";
@@ -35,7 +35,7 @@ pub(crate) struct TrieNodeIterState<TC, HC, RF> {
     hashed_cursor: HC,
     /// Branches which are currently in the process of being constructed, each being a child of
     /// the previous one.
-    branch_stack: Vec<ProofTrieBranch>,
+    branch_stack: Vec<BranchFrame>,
     /// The path of the last branch in `branch_stack`.
     branch_path: Nibbles,
     /// Children of branches in the `branch_stack`.
@@ -52,10 +52,9 @@ pub(crate) struct TrieNodeIterState<TC, HC, RF> {
     /// can still require structural changes (e.g. splitting its short key when inserting a new
     /// branch). Finalized children can remain unencoded until the parent is popped, giving
     /// deferred leaf encoders more time to finish async work.
-    child_stack: Vec<ProofTrieBranchChild<RF>>,
-    /// Cached branch data pulled from the `trie_cursor`. The iterator uses the cached
-    /// [`BranchNodeCompact::hashes`] to skip recalculating subtries. The cached hashes cannot be
-    /// used for any paths which are prefixes of a proof target.
+    child_stack: Vec<StackChild<RF>>,
+    /// Cached branch data from the trie cursor. Reuse of [`BranchNodeCompact::hashes`] must
+    /// respect changed prefixes and the caller's `must_descend` policy.
     cached_branch_stack: Vec<(Nibbles, BranchNodeCompact)>,
     /// Free-list of branch RLP node buffers.
     rlp_nodes_bufs: Vec<Vec<RlpNode>>,
@@ -79,7 +78,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
         self.branch_path = Nibbles::new();
         self.cached_branch_stack.clear();
         for child in self.child_stack.drain(..) {
-            if let ProofTrieBranchChild::Branch { node, .. } = child {
+            if let StackChild::Branch { node, .. } = child {
                 self.rlp_nodes_bufs.push(node.stack);
             }
         }
@@ -117,7 +116,7 @@ where
         value_encoder: &'a mut StorageValueEncoder,
         hashed_address: B256,
         cursor_start: StorageCursorStart,
-    ) -> Result<Option<Traversal<'a, TC, HC, StorageValueEncoder>>, StateProofError> {
+    ) -> Result<Option<Traversal<'a, TC, HC, StorageValueEncoder>>, TrieTraversalError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
         if self.hashed_cursor.is_storage_empty()? {
             return Ok(None)
@@ -154,7 +153,7 @@ where
 
     // Returns zero if `branch_stack` is empty, one otherwise.
     //
-    // This is used when working with the `ext_len` field of [`ProofTrieBranch`]. The `ext_len` is
+    // This is used when working with the `ext_len` field of [`BranchFrame`]. The `ext_len` is
     // calculated by taking the difference of the current `branch_path` and the new branch's path;
     // if the new branch has a parent branch (ie `branch_stack` is not empty) then 1 is subtracted
     // from the `ext_len` to account for the child's nibble on the parent.
@@ -204,7 +203,7 @@ where
         path: Nibbles,
         child_progress: &mut ChildProgress,
         buf: &mut Vec<u8>,
-    ) -> Result<ControlFlow<NodeDescriptor, ChildPosition>, StateProofError> {
+    ) -> Result<ControlFlow<NodeDescriptor, ChildPosition>, TrieTraversalError> {
         loop {
             let (nibble, prefix_len) = match self.branch_stack.last() {
                 None if self.child_stack.is_empty() => {
@@ -242,7 +241,7 @@ where
     fn insert_child(
         &mut self,
         position: ChildPosition,
-        mut child: ProofTrieBranchChild<RF>,
+        mut child: StackChild<RF>,
         child_progress: &mut ChildProgress,
     ) {
         match position {
@@ -258,13 +257,12 @@ where
         *child_progress = ChildProgress::Fresh;
     }
 
-    /// Visits both nodes of a compressed branch, without converting unretained nodes to owned
-    /// proof nodes. Cached hashes are not materialized nodes.
+    /// Describes the next node of the last child without taking ownership. A compressed branch
+    /// yields the branch and its extension separately; blinded children are not yielded.
     #[inline]
     fn emit_last_child(&self, child_progress: &mut ChildProgress) -> Option<NodeDescriptor> {
         let child = self.child_stack.last()?;
-        if *child_progress == ChildProgress::Complete ||
-            matches!(child, ProofTrieBranchChild::RlpNode { .. })
+        if *child_progress == ChildProgress::Complete || matches!(child, StackChild::RlpNode { .. })
         {
             return None
         }
@@ -316,7 +314,7 @@ where
         // Push the new branch onto the `branch_stack`. We do not yet set the `state_mask` bit of
         // the new child; whatever actually pushes the child onto the `child_stack` is expected to
         // do that.
-        self.branch_stack.push(ProofTrieBranch {
+        self.branch_stack.push(BranchFrame {
             ext_len: common_prefix_len as u8,
             state_mask: TrieMask::from_nibble(first_child_nibble),
         });
@@ -344,7 +342,7 @@ where
         &mut self,
         buf: &mut Vec<u8>,
         child_progress: &mut ChildProgress,
-    ) -> Result<Option<NodeDescriptor>, StateProofError> {
+    ) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         if DESCENDANTS && let Some(node) = self.emit_last_child(child_progress) {
             return Ok(Some(node))
         }
@@ -410,7 +408,7 @@ where
             self.branch_path.len() - branch.ext_len as usize - self.maybe_parent_nibble();
 
         // Keep the branch and its pending parent extension key on the child stack.
-        let branch_as_child = ProofTrieBranchChild::Branch {
+        let branch_as_child = StackChild::Branch {
             node: BranchNode::new(rlp_nodes_buf, branch.state_mask),
             short_key,
             masks: (!masks.is_empty()).then_some(masks),
@@ -438,7 +436,7 @@ where
         traversal_upper_bound: Option<&Nibbles>,
         uncalculated_lower_bound: &Option<Nibbles>,
         prefix_set: &mut PrefixSet,
-    ) -> Result<PopCachedBranchOutcome, StateProofError> {
+    ) -> Result<PopCachedBranchOutcome, TrieTraversalError> {
         // If the `uncalculated_lower_bound` is None it indicates that there can be no more
         // leaf data, so similarly there can be no more cached branch data.
         let Some(uncalculated_lower_bound) = uncalculated_lower_bound else {
@@ -595,7 +593,7 @@ pub(crate) enum StorageCursorStart {
     Reset,
 }
 
-/// Holds cursor lookahead across subtries without keeping it alive between proof calculations.
+/// Holds cursor lookahead across subtries for the lifetime of one traversal.
 pub(crate) struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
     state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
@@ -638,7 +636,7 @@ where
         &mut self,
         root_path: Nibbles,
         must_descend: F,
-    ) -> Result<TrieNodeIterV2<'_, TC, HC, VE, F, DESCENDANTS>, StateProofError>
+    ) -> Result<TrieNodeIterV2<'_, TC, HC, VE, F, DESCENDANTS>, TrieTraversalError>
     where
         F: FnMut(&Nibbles) -> bool,
     {
@@ -711,12 +709,12 @@ where
     F: FnMut(&Nibbles) -> bool,
 {
     /// Yields the next finalized node. After an error from either this method or
-    /// [`VisitedNode::into_proof_node`], the iterator is stopped and its partial output must be
+    /// [`VisitedNode::into_node`], the iterator is stopped and its partial output must be
     /// discarded. Otherwise, `None` means the subtrie is exhausted.
     #[inline]
     pub(crate) fn next(
         &mut self,
-    ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, StateProofError> {
+    ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, TrieTraversalError> {
         Ok(self.advance()?.map(|descriptor| VisitedNode {
             descriptor,
             children: &mut self.state.child_stack,
@@ -727,7 +725,7 @@ where
     }
 
     #[inline]
-    fn advance(&mut self) -> Result<Option<NodeDescriptor>, StateProofError> {
+    fn advance(&mut self) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         // Resume a leaf scan directly, without moving the larger cached-branch steps.
         if let Step::Leaves(upper) = self.step &&
             let Some(node) = self.advance_leaves(upper)?
@@ -737,7 +735,7 @@ where
         self.advance_range()
     }
 
-    fn advance_range(&mut self) -> Result<Option<NodeDescriptor>, StateProofError> {
+    fn advance_range(&mut self) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         let mut step = core::mem::replace(&mut self.step, Step::Done);
         loop {
             step = match step {
@@ -806,7 +804,7 @@ where
                     };
                     self.state.insert_child(
                         position,
-                        ProofTrieBranchChild::RlpNode {
+                        StackChild::RlpNode {
                             node: RlpNode::word_rlp(&hash),
                             short_key: path,
                             hash_mask_bit: true,
@@ -858,7 +856,7 @@ where
     fn advance_leaves(
         &mut self,
         upper: Option<Nibbles>,
-    ) -> Result<Option<NodeDescriptor>, StateProofError> {
+    ) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         match self.visit_leaves(upper) {
             Ok(Some(node)) => {
                 self.step = Step::Leaves(upper);
@@ -879,7 +877,7 @@ where
     fn visit_leaves(
         &mut self,
         upper: Option<Nibbles>,
-    ) -> Result<Option<NodeDescriptor>, StateProofError> {
+    ) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         while let Some(&key) =
             self.hashed.path().filter(|key| upper.is_none_or(|upper| **key < upper))
         {
@@ -894,7 +892,7 @@ where
             let (_, value) = self.hashed.take();
             self.state.insert_child(
                 position,
-                ProofTrieBranchChild::Leaf { short_key: key, value },
+                StackChild::Leaf { short_key: key, value },
                 &mut self.child_progress,
             );
             let entry = self.state.hashed_cursor.next()?;
@@ -913,7 +911,7 @@ where
         }
     }
 
-    fn seek_leaves(&mut self, (lower, upper): KeyRange) -> Result<Step, StateProofError> {
+    fn seek_leaves(&mut self, (lower, upper): KeyRange) -> Result<Step, TrieTraversalError> {
         // Detect inconsistent cached branch data that could otherwise cause an infinite loop.
         if let Some(previous) = self.lower &&
             lower < previous
@@ -925,7 +923,7 @@ where
                 self.root_path, self.upper,
             );
             error!(target: TRACE_TARGET, "{msg}");
-            return Err(StateProofError::TrieInconsistency(msg))
+            return Err(TrieTraversalError::TrieInconsistency(msg))
         }
         if self.hashed.needs_seek_to(&lower) {
             let lower_key = B256::right_padding_from(&lower.pack());
@@ -951,7 +949,7 @@ where
         &mut self,
         cached_path: Nibbles,
         popped_child_upper: &mut Option<Option<Nibbles>>,
-    ) -> Result<Option<CachedPreparation>, StateProofError> {
+    ) -> Result<Option<CachedPreparation>, TrieTraversalError> {
         let lower = self.lower.expect("cached branches require a lower bound");
         let dirty_range = |prefix_set: &mut PrefixSet, upper: Option<Nibbles>| match upper {
             Some(upper) => (lower < upper && prefix_set.contains_range(&lower..&upper))
@@ -995,7 +993,7 @@ where
         &mut self,
         path: Nibbles,
         branch: BranchNodeCompact,
-    ) -> Result<Step, StateProofError> {
+    ) -> Result<Step, TrieTraversalError> {
         let lower = self.lower.expect("cached branches require a lower bound");
         if lower < path && self.prefix_set.contains_range(&lower..&path) {
             self.state.cached_branch_stack.push((path, branch));
@@ -1051,7 +1049,7 @@ where
         self.seek_leaves((child_lower, child_path.next_without_prefix()))
     }
 
-    fn prepare_root(&mut self) -> Result<(), StateProofError> {
+    fn prepare_root(&mut self) -> Result<(), TrieTraversalError> {
         debug_assert!(self.state.branch_path.is_empty());
         debug_assert!(self.state.child_stack.len() < 2);
 
@@ -1059,16 +1057,16 @@ where
         if !self.root_path.is_empty() {
             let root_full_path = *root.short_key();
             if !root_full_path.starts_with(&self.root_path) {
-                return Err(StateProofError::TrieInconsistency(format!(
+                return Err(TrieTraversalError::TrieInconsistency(format!(
                     "local root path {root_full_path:?} does not start with child path {:?}",
                     self.root_path,
                 )))
             }
             root.trim_short_key_prefix(self.root_path.len());
         }
-        if matches!(root, ProofTrieBranchChild::RlpNode { .. }) {
-            return Err(StateProofError::TrieInconsistency(
-                "cannot convert RLP node to proof node".to_string(),
+        if matches!(root, StackChild::RlpNode { .. }) {
+            return Err(TrieTraversalError::TrieInconsistency(
+                "subtrie root is not materialized".to_string(),
             ))
         }
         Ok(())
@@ -1310,16 +1308,16 @@ mod tests {
                 for key in [first, second] {
                     let leaf = nodes.next().unwrap().unwrap();
                     assert_eq!(*leaf.path(), Nibbles::unpack(key).slice(0..branch_depth + 1));
-                    assert!(matches!(leaf.into_proof_node().unwrap().node, TrieNode::Leaf(_)));
+                    assert!(matches!(leaf.into_node().unwrap().node, TrieNode::Leaf(_)));
                 }
                 let branch = nodes.next().unwrap().unwrap();
                 assert_eq!(*branch.path(), Nibbles::unpack(first).slice(0..branch_depth));
                 let branch_rlp = keep_branch.then(|| {
-                    let branch = branch.into_proof_node().unwrap();
+                    let branch = branch.into_node().unwrap();
                     assert!(matches!(branch.node, TrieNode::Branch(_)));
                     RlpNode::from_rlp(&alloy_rlp::encode(&branch.node))
                 });
-                let root = nodes.next().unwrap().unwrap().into_proof_node().unwrap();
+                let root = nodes.next().unwrap().unwrap().into_node().unwrap();
                 let TrieNode::Extension(extension) = &root.node else {
                     panic!("expected extension")
                 };

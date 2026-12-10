@@ -30,6 +30,8 @@ pub mod node_iter;
 
 mod node_iter_v2;
 
+pub use reth_execution_errors::TrieTraversalError;
+
 /// Merkle proof generation.
 pub mod proof;
 
