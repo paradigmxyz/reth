@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
-    node_iter_v2::{OwnedTrieNode, TrieNodeIterState, TrieNodeIterV2},
+    node_iter_v2::{OwnedTrieNode, TrieNodeIterV2, TrieNodeIterV2Factory},
     trie_cursor::{depth_first, TrieCursor, TrieStorageCursor},
     TrieTraversalError,
 };
@@ -32,7 +32,7 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// - Re-uses cursors from one calculation to the next
 #[derive(Debug)]
 pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
-    state: TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+    iter_factory: TrieNodeIterV2Factory<TC, HC, VE::DeferredEncoder>,
     rlp_encode_buf: Vec<u8>,
     prefix_set: PrefixSet,
 }
@@ -41,7 +41,7 @@ impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
     /// Create a new [`ProofCalculator`] instance for calculating account proofs.
     pub fn new(trie_cursor: TC, hashed_cursor: HC) -> Self {
         Self {
-            state: TrieNodeIterState::new(trie_cursor, hashed_cursor),
+            iter_factory: TrieNodeIterV2Factory::new(trie_cursor, hashed_cursor),
             rlp_encode_buf: Vec::with_capacity(RLP_ENCODE_BUF_SIZE),
             prefix_set: PrefixSet::default(),
         }
@@ -82,7 +82,8 @@ where
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        let nodes = self.state.iter(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
+        let nodes =
+            self.iter_factory.iter(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
         Self::collect_proof(nodes, targets)
     }
 
@@ -109,7 +110,7 @@ where
     /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
-        Ok(project_proof_node(self.state.root(
+        Ok(project_proof_node(self.iter_factory.root(
             &mut self.rlp_encode_buf,
             &mut self.prefix_set,
             value_encoder,
@@ -174,7 +175,7 @@ where
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         let mut value_encoder = StorageValueEncoder;
-        let Some(nodes) = self.state.storage_iter(
+        let Some(nodes) = self.iter_factory.storage_iter(
             &mut self.rlp_encode_buf,
             &mut self.prefix_set,
             &mut value_encoder,
@@ -221,7 +222,11 @@ where
         &mut self,
         hashed_address: B256,
     ) -> Result<OwnedTrieNode, TrieTraversalError> {
-        self.state.storage_root(&mut self.rlp_encode_buf, &mut self.prefix_set, hashed_address)
+        self.iter_factory.storage_root(
+            &mut self.rlp_encode_buf,
+            &mut self.prefix_set,
+            hashed_address,
+        )
     }
 }
 

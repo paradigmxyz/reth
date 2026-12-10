@@ -26,9 +26,9 @@ use node::{
 
 const TRACE_TARGET: &str = "trie::node_iter_v2";
 
-/// Reusable cursors and heap buffers for [`TrieNodeIterV2`].
+/// Creates [`TrieNodeIterV2`] instances that exclusively borrow its reusable cursors and buffers.
 #[derive(Debug)]
-pub(crate) struct TrieNodeIterState<TC, HC, RF> {
+pub(crate) struct TrieNodeIterV2Factory<TC, HC, RF> {
     /// Trie cursor for traversing stored branch nodes.
     trie_cursor: TC,
     /// Hashed cursor for iterating over leaf data.
@@ -60,7 +60,7 @@ pub(crate) struct TrieNodeIterState<TC, HC, RF> {
     rlp_nodes_bufs: Vec<Vec<RlpNode>>,
 }
 
-impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
+impl<TC, HC, RF> TrieNodeIterV2Factory<TC, HC, RF> {
     pub(crate) fn new(trie_cursor: TC, hashed_cursor: HC) -> Self {
         Self {
             trie_cursor,
@@ -126,7 +126,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
     }
 }
 
-impl<TC, HC> TrieNodeIterState<TC, HC, StorageDeferredValueEncoder>
+impl<TC, HC> TrieNodeIterV2Factory<TC, HC, StorageDeferredValueEncoder>
 where
     TC: TrieStorageCursor,
     HC: HashedStorageCursor<Value = U256>,
@@ -171,7 +171,7 @@ where
     }
 }
 
-impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF>
+impl<TC, HC, RF> TrieNodeIterV2Factory<TC, HC, RF>
 where
     TC: TrieCursor,
     HC: HashedCursor,
@@ -647,7 +647,7 @@ struct Traversal<RF> {
 /// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
 /// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
 pub(crate) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool> {
-    state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+    state: &'a mut TrieNodeIterV2Factory<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
     prefix_set: &'a mut PrefixSet,
     value_encoder: &'a mut VE,
@@ -664,7 +664,7 @@ impl<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool>
     TrieNodeIterV2<'a, TC, HC, VE, P, DESCENDANTS>
 {
     const fn new(
-        state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+        state: &'a mut TrieNodeIterV2Factory<TC, HC, VE::DeferredEncoder>,
         buf: &'a mut Vec<u8>,
         prefix_set: &'a mut PrefixSet,
         value_encoder: &'a mut VE,
@@ -1038,7 +1038,7 @@ where
         }
 
         let child_nibble =
-            TrieNodeIterState::<TC, HC, VE::DeferredEncoder>::next_uncached_child_nibble(
+            TrieNodeIterV2Factory::<TC, HC, VE::DeferredEncoder>::next_uncached_child_nibble(
                 self.prefix_set,
                 &path,
                 &lower,
@@ -1335,12 +1335,13 @@ mod tests {
                 .hashed_cursor_factory()
                 .hashed_storage_cursor(harness.hashed_address())
                 .unwrap();
-            let mut iter = TrieNodeIterState::new(NoopStorageTrieCursor::default(), hashed_cursor);
+            let mut factory =
+                TrieNodeIterV2Factory::new(NoopStorageTrieCursor::default(), hashed_cursor);
             let mut buf = Vec::new();
             let mut encoder = StorageValueEncoder;
             let mut prefix_set = PrefixSet::default();
 
-            let mut nodes = iter.iter::<true, _, _>(&mut buf, &mut prefix_set, &mut encoder);
+            let mut nodes = factory.iter::<true, _, _>(&mut buf, &mut prefix_set, &mut encoder);
             assert!(nodes.next().unwrap().is_none());
             nodes.seek_subtrie(Nibbles::new(), ()).unwrap();
             assert_eq!(
