@@ -119,6 +119,12 @@ impl<T> Slots<T> {
         }
     }
 
+    /// Returns whether logical replacements still retain superseded values in the base.
+    pub(super) fn has_snapshot_overrides(&self) -> bool {
+        matches!(&self.0, SlotStorage::Layered(layered) if
+            !matches!(layered.overrides, SlotOverrides::Empty))
+    }
+
     #[cfg(test)]
     pub(super) const fn capacity(&self) -> usize {
         match &self.0 {
@@ -932,5 +938,22 @@ mod tests {
         assert_eq!(slots.retained_slots_outside(&peer), 0);
         assert_eq!(peer.retained_slots_outside(&slots), 1);
         assert_eq!(independent.retained_slots_outside(&peer), 8);
+    }
+
+    #[test]
+    fn snapshot_overrides_report_superseded_base_values() {
+        let mut slots = Slots::new();
+        slots.push(vec![1; 1024]);
+        assert!(!slots.has_snapshot_overrides());
+        slots.prepare_snapshot();
+        let peer = slots.clone();
+        assert!(!slots.has_snapshot_overrides());
+        slots.set(0, vec![2]);
+        assert!(slots.has_snapshot_overrides());
+        assert_eq!(peer[0], vec![1; 1024]);
+        drop(peer);
+        slots.reclaim_snapshot_overrides();
+        assert!(!slots.has_snapshot_overrides());
+        assert_eq!(slots[0], vec![2]);
     }
 }

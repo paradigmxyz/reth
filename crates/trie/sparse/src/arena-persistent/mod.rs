@@ -318,7 +318,8 @@ impl Default for PersistentArenaParallelismThresholds {
 /// Pruning preserves the state root. A live snapshot can keep pruned nodes in memory. The first
 /// write after other snapshots drop may take longer because it can reclaim superseded data.
 /// A prune whose shared backing has more than twice as many slots as occupied slots copies
-/// the retained trie into compact independent storage. Accounting includes post-snapshot growth
+/// reachable upper nodes into a fresh table and compacts lower arenas with vacancies or
+/// superseded values. Clean compact lower arenas can remain shared. Accounting includes growth
 /// and blinded slots, so rolling snapshots do not indefinitely pin larger backing. Older snapshots
 /// keep their own data until dropped. Smaller prunes remain shared; [`Clone::clone`] can detach
 /// their backing storage explicitly.
@@ -1445,18 +1446,10 @@ impl PersistentArenaParallelSparseTrie {
             return;
         }
 
-        let (arena, root) = self.upper_arena.clone_compact(
-            self.root,
-            |node| match node {
-                ArenaSparseNode::Subtrie(subtrie) => {
-                    ArenaSparseNode::Subtrie(Box::new(subtrie.clone_compact()))
-                }
-                node => node.clone(),
-            },
-            TrieNodeEpoch::UNMODIFIED,
-        );
+        let (arena, root) = self.upper_arena.detach_compact(self.root);
         self.upper_arena = arena;
         self.root = root;
+        self.compact_oversized_subtries();
         self.snapshot_slot_count = 0;
     }
 }
@@ -1471,7 +1464,7 @@ mod tests {
     use reth_execution_errors::SparseTrieErrorKind;
     use reth_trie::{test_utils::TrieTestHarness, HashBuilder};
     use reth_trie_common::{LeafNode, ProofV2Target};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use tracing::{info, trace};
 
     const fn epoch(value: u64) -> TrieNodeEpoch {
@@ -2679,8 +2672,12 @@ mod tests {
                         assert!(!current.upper_arena.has_vacant_slots());
                         for (_, node) in current.upper_arena.iter() {
                             if let ArenaSparseNode::Subtrie(subtrie) = node {
-                                assert!(subtrie.arena.can_compact());
-                                assert!(!subtrie.arena.has_vacant_slots());
+                                // Compact lower tables may stay shared after upper detachment.
+                                assert!(
+                                    subtrie.arena.retained_slot_count() <=
+                                        subtrie.arena.live_slot_count() *
+                                            SNAPSHOT_RETAINED_NODE_FACTOR
+                                );
                             }
                         }
                     }
@@ -2976,6 +2973,86 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn selective_detachment_reclaims_replaced_values_and_preserves_peer_writes() {
+        let keys = (0u64..32)
+            .map(|i| {
+                let mut key = keccak256(i.to_be_bytes());
+                key.0[0] = (i % 16) as u8;
+                key
+            })
+            .collect::<Vec<_>>();
+        let large = vec![1; 32768];
+        let small = vec![2; 40];
+        let mut current = PersistentArenaParallelSparseTrie::default();
+        apply_leaf_edits(
+            &mut current,
+            &keys.iter().map(|&key| (key, large.as_slice())).collect::<Vec<_>>(),
+        );
+        current.root(epoch(1));
+        let mut previous = current.snapshot();
+        apply_leaf_edits(
+            &mut current,
+            &keys.iter().map(|&key| (key, small.as_slice())).collect::<Vec<_>>(),
+        );
+        let root = current.root(epoch(2));
+        assert!(current.upper_arena.iter().any(|(_, node)| matches!(node,
+            ArenaSparseNode::Subtrie(subtrie) if subtrie.arena.has_snapshot_overrides())));
+        // Force the same ownership break that pruning other lower subtries can trigger.
+        current.snapshot_slot_count = usize::MAX;
+        current.compact_pruned_snapshot();
+        assert_eq!(current.root(epoch(2)), root);
+        for (_, node) in current.upper_arena.iter() {
+            if let ArenaSparseNode::Subtrie(subtrie) = node {
+                assert!(!subtrie.arena.has_snapshot_overrides());
+                assert_eq!(subtrie.arena.retained_slot_count(), subtrie.arena.live_slot_count());
+            }
+        }
+        let third = vec![3; 40];
+        apply_leaf_edits(&mut previous, &[(keys[0], third.as_slice())]);
+        let mut expected = HashBuilder::default();
+        for key in keys.iter().copied().collect::<BTreeSet<_>>() {
+            expected.add_leaf(Nibbles::unpack(key), if key == keys[0] { &third } else { &large });
+            assert_eq!(leaf_value(&current, key), &small);
+        }
+        assert_eq!(previous.root(epoch(3)), expected.root());
+        assert_eq!(current.root(epoch(3)), root);
+    }
+
+    #[test]
+    fn selective_detachment_drops_scratch_without_copying_compact_lower_nodes() {
+        let mut trie = trie_with_shared_prefix_leaves();
+        trie.root(epoch(1));
+        let mut pointers = Vec::new();
+        trie.upper_arena.for_each_mut_if(
+            |node| matches!(node, ArenaSparseNode::Subtrie(_)),
+            |index, node| {
+                let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+                pointers.push((index, core::ptr::from_ref(&subtrie.arena[subtrie.root])));
+                subtrie.buffers.rlp_buf = Vec::with_capacity(1 << 20);
+                subtrie.buffers.rlp_node_buf = Vec::with_capacity(1024);
+                subtrie.required_proofs.reserve(1024);
+                let mut updates = SparseTrieUpdates::default();
+                updates.removed_nodes.insert(subtrie.path);
+                subtrie.buffers.updates = Some(updates);
+            },
+        );
+        trie.compact_oversized_subtries();
+        assert!(!pointers.is_empty());
+        for (index, pointer) in pointers {
+            let ArenaSparseNode::Subtrie(subtrie) = &trie.upper_arena[index] else {
+                unreachable!()
+            };
+            assert_eq!(core::ptr::from_ref(&subtrie.arena[subtrie.root]), pointer);
+            assert_eq!(subtrie.buffers.rlp_buf.capacity(), 0);
+            assert_eq!(subtrie.buffers.rlp_node_buf.capacity(), 0);
+            assert_eq!(subtrie.required_proofs.capacity(), 0);
+            let mut expected = SparseTrieUpdates::default();
+            expected.removed_nodes.insert(subtrie.path);
+            assert_eq!(subtrie.buffers.updates.as_ref().unwrap(), &expected);
         }
     }
 }

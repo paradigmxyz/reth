@@ -922,6 +922,43 @@ impl PersistentArenaParallelSparseTrie {
         }
         pruned
     }
+
+    /// Reuses only lower tables with neither holes nor superseded slot values.
+    pub(super) fn compact_oversized_subtries(&mut self) {
+        // Detachment must also release scratch capacity inherited from historical large values.
+        self.upper_arena.for_each_mut_if(
+            |node| matches!(node, ArenaSparseNode::Subtrie(_)),
+            |_, node| {
+                let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+                subtrie.buffers = subtrie.buffers.clone();
+                subtrie.required_proofs.shrink_to_fit();
+            },
+        );
+        let mut taken = Vec::new();
+        self.upper_arena.for_each_mut_if(
+            |node| {
+                matches!(node, ArenaSparseNode::Subtrie(subtrie) if
+                subtrie.arena.retained_slot_count() > subtrie.arena.live_slot_count() ||
+                    subtrie.arena.has_snapshot_overrides())
+            },
+            |idx, node| {
+                let ArenaSparseNode::Subtrie(subtrie) =
+                    mem::replace(node, ArenaSparseNode::TakenSubtrie)
+                else {
+                    unreachable!()
+                };
+                taken.push((idx, subtrie, Some(())));
+            },
+        );
+        self.prune_taken_subtries(taken, |subtrie, ()| {
+            if subtrie.arena.can_compact() {
+                subtrie.arena.compact(&mut subtrie.root);
+            } else {
+                *subtrie = subtrie.clone_compact();
+            }
+            0
+        });
+    }
 }
 
 fn take_subtrie_for_pruning(arena: &mut NodeArena, idx: NodeIndex) -> Box<ArenaSparseSubtrie> {

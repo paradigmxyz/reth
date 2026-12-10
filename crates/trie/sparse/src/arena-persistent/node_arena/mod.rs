@@ -548,6 +548,44 @@ impl NodeArena {
         }
         (arena, root)
     }
+
+    /// Returns whether the backing still owns superseded slot values.
+    pub(super) fn has_snapshot_overrides(&self) -> bool {
+        self.nodes.has_snapshot_overrides() || self.blinded.has_snapshot_overrides()
+    }
+
+    /// Moves reachable upper nodes into an independent table, cloning only shared slot values.
+    /// Lower arenas prepared by snapshot creation remain shared rather than deep-copied.
+    pub(super) fn detach_compact(&mut self, root: NodeIndex) -> (Self, NodeIndex) {
+        let mut arena = Self::with_capacity(self.len());
+        let root_node = self.drain_node(root);
+        let root = arena.insert(root_node);
+        let mut next = 0;
+        while next < arena.len() {
+            let index = NodeIndex::from_slot(next);
+            next += 1;
+            if let Some(old_child) = arena[index].extension_child() {
+                let node = self.drain_node(old_child);
+                let child = arena.insert(node);
+                let ArenaSparseNode::Extension { child: target, .. } = &mut arena[index] else {
+                    unreachable!()
+                };
+                *target = super::ExtensionChild::Revealed(child);
+            } else if let ArenaSparseNode::Branch(branch) = &arena[index] {
+                let children = branch.children.clone();
+                for (position, child) in children.into_iter().enumerate() {
+                    let child = if let Some(old_child) = child.revealed_index() {
+                        let node = self.drain_node(old_child);
+                        BranchChild::revealed(arena.insert(node))
+                    } else {
+                        arena.insert_blinded(self.blinded(child).clone())
+                    };
+                    arena[index].branch_mut().children[position] = child;
+                }
+            }
+        }
+        (arena, root)
+    }
 }
 
 impl Index<NodeIndex> for NodeArena {
@@ -1237,5 +1275,25 @@ mod tests {
         drop(peer);
         arena.reclaim_snapshot_overrides();
         assert_eq!(arena.retained_subtrie_slot_count(), 0);
+    }
+
+    #[test]
+    fn upper_detachment_moves_or_shares_lower_tables() {
+        for snapshot in [false, true] {
+            let lower = super::super::subtrie::ArenaSparseSubtrie::new(false);
+            let mut upper = NodeArena::new();
+            let root = upper.insert(ArenaSparseNode::Subtrie(lower));
+            let peer = snapshot.then(|| upper.snapshot());
+            let ArenaSparseNode::Subtrie(lower) = &upper[root] else { unreachable!() };
+            let pointer = core::ptr::from_ref(&lower.arena[lower.root]);
+            let (mut detached, root) = upper.detach_compact(root);
+            drop(upper);
+            let ArenaSparseNode::Subtrie(lower) = &detached[root] else { unreachable!() };
+            assert_eq!(core::ptr::from_ref(&lower.arena[lower.root]), pointer);
+            assert_eq!(lower.arena.can_compact(), !snapshot);
+            drop(peer);
+            let ArenaSparseNode::Subtrie(lower) = &mut detached[root] else { unreachable!() };
+            assert!(lower.arena.can_compact());
+        }
     }
 }
