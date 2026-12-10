@@ -1133,7 +1133,7 @@ mod tests {
 
     // Returns the role of a sample of `custody` with the extra column 0, before peers with every
     // column were seen.
-    fn sample_role(custody: BlobCellMask) -> Role {
+    const fn sample_role(custody: BlobCellMask) -> Role {
         Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: false }
     }
 
