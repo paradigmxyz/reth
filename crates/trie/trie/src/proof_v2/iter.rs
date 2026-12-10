@@ -1,20 +1,28 @@
 //! Depth-first post-order traversal of the materialized nodes in a subtrie.
 
-use super::{node::*, value::*, SubTrieTargets, TargetsCursor, TRACE_TARGET};
+use super::{
+    target::{SubTrieTargets, TargetsCursor},
+    value::*,
+    TRACE_TARGET,
+};
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
     trie_cursor::{TrieCursor, TrieStorageCursor},
 };
 use alloy_primitives::{B256, U256};
-use alloy_rlp::Encodable;
 use alloy_trie::{BranchNodeCompact, TrieMask};
+use core::ops::ControlFlow;
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{
-    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, ExtensionNode, LeafNode, Nibbles,
-    ProofTrieNode, RlpNode, TrieNode,
-};
+use reth_trie_common::{prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, RlpNode};
 use std::sync::Arc;
 use tracing::{error, instrument, trace};
+
+mod node;
+
+use node::{
+    trim_nibbles_prefix, ChildProgress, NodeDescriptor, ProofTrieBranch, ProofTrieBranchChild,
+    VisitedNode,
+};
 
 /// Reusable cursors and heap buffers for [`TrieNodeIterV2`].
 #[derive(Debug)]
@@ -36,7 +44,7 @@ pub(super) struct TrieNodeIterState<TC, HC, RF> {
     ///
     /// The children for the bottom branch in `branch_stack` are found at the bottom of this stack,
     /// and so on. When a branch is removed from `branch_stack` its children are removed from this
-    /// one, and the branch is pushed onto this stack in their place (see [`Self::pop_branch`]).
+    /// one, and the branch is pushed onto this stack in their place (see [`Self::finish_branch`]).
     ///
     /// Given that keys are consumed in lexicographical order, only the last child on the stack
     /// can still require structural changes (e.g. splitting its short key when inserting a new
@@ -49,8 +57,6 @@ pub(super) struct TrieNodeIterState<TC, HC, RF> {
     cached_branch_stack: Vec<(Nibbles, BranchNodeCompact)>,
     /// Free-list of branch RLP node buffers.
     rlp_nodes_bufs: Vec<Vec<RlpNode>>,
-    /// Prefix set for tracking changed keys.
-    prefix_set: PrefixSet,
 }
 
 impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
@@ -63,12 +69,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
             child_stack: Vec::with_capacity(64),
             cached_branch_stack: Vec::with_capacity(64),
             rlp_nodes_bufs: Vec::with_capacity(8),
-            prefix_set: PrefixSet::default(),
         }
-    }
-
-    pub(super) fn set_prefix_set(&mut self, prefix_set: PrefixSet) {
-        self.prefix_set = prefix_set;
     }
 
     fn clear(&mut self) {
@@ -82,10 +83,12 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
         }
     }
 
-    /// Begins a traversal session. Successive subtries can reuse the cursors' current positions.
-    pub(super) fn reset<'a, VE>(
+    /// Starts a traversal with one encoder and prefix set shared by all its subtries.
+    pub(super) fn start<'a, VE>(
         &'a mut self,
         rlp_encode_buf: &'a mut Vec<u8>,
+        prefix_set: &'a mut PrefixSet,
+        value_encoder: &'a mut VE,
     ) -> Traversal<'a, TC, HC, VE>
     where
         TC: TrieCursor,
@@ -94,7 +97,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
     {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
-        Traversal::new(self, rlp_encode_buf)
+        Traversal::new(self, rlp_encode_buf, prefix_set, value_encoder)
     }
 }
 
@@ -103,21 +106,26 @@ where
     TC: TrieStorageCursor,
     HC: HashedStorageCursor<Value = U256>,
 {
-    /// Changes the trie and starts a traversal, or returns `None` if the storage is empty.
-    pub(super) fn reset_storage<'a, const RESET: bool>(
+    /// Starts a traversal for this account with its changed-slot prefixes. Returns `None` when
+    /// the account has no storage.
+    pub(super) fn start_storage<'a>(
         &'a mut self,
         rlp_encode_buf: &'a mut Vec<u8>,
+        prefix_set: &'a mut PrefixSet,
+        value_encoder: &'a mut StorageValueEncoder,
         hashed_address: B256,
+        cursor_start: StorageCursorStart,
     ) -> Result<Option<Traversal<'a, TC, HC, StorageValueEncoder>>, StateProofError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
         if self.hashed_cursor.is_storage_empty()? {
             return Ok(None)
         }
         self.trie_cursor.set_hashed_address(hashed_address);
-        Ok(Some(if RESET {
-            self.reset(rlp_encode_buf)
-        } else {
-            Traversal::new(self, rlp_encode_buf)
+        Ok(Some(match cursor_start {
+            StorageCursorStart::Reset => self.start(rlp_encode_buf, prefix_set, value_encoder),
+            StorageCursorStart::UseCurrent => {
+                Traversal::new(self, rlp_encode_buf, prefix_set, value_encoder)
+            }
         }))
     }
 }
@@ -192,20 +200,23 @@ where
     fn prepare_child<const DESCENDANTS: bool>(
         &mut self,
         path: Nibbles,
-        emitted: &mut Emitted,
+        child_progress: &mut ChildProgress,
         buf: &mut Vec<u8>,
-    ) -> Result<PreparedChild, StateProofError> {
+    ) -> Result<ControlFlow<NodeDescriptor, ChildPosition>, StateProofError> {
         loop {
             let (nibble, prefix_len) = match self.branch_stack.last() {
-                None if self.child_stack.is_empty() => return Ok(PreparedChild::Root),
+                None if self.child_stack.is_empty() => {
+                    return Ok(ControlFlow::Continue(ChildPosition::Root))
+                }
                 None => self.push_new_branch(path),
                 Some(branch) => {
                     let common_prefix_len = self.branch_path.common_prefix_length(&path);
                     if common_prefix_len < self.branch_path.len() {
-                        if DESCENDANTS && let Some(node) = self.emit_last_child(emitted) {
-                            return Ok(PreparedChild::Yield(node))
+                        if let Some(node) =
+                            self.finish_branch::<DESCENDANTS>(buf, child_progress)?
+                        {
+                            return Ok(ControlFlow::Break(node))
                         }
-                        self.pop_branch(buf, emitted)?;
                         continue
                     }
                     let nibble = path.get_unchecked(common_prefix_len);
@@ -217,48 +228,46 @@ where
                 }
             };
 
-            if DESCENDANTS && let Some(node) = self.emit_last_child(emitted) {
-                return Ok(PreparedChild::Yield(node))
+            if DESCENDANTS && let Some(node) = self.emit_last_child(child_progress) {
+                return Ok(ControlFlow::Break(node))
             }
 
-            return Ok(PreparedChild::Child { nibble, prefix_len })
+            return Ok(ControlFlow::Continue(ChildPosition::Branch { nibble, prefix_len }))
         }
     }
 
     #[inline]
     fn insert_child(
         &mut self,
-        prepared: PreparedChild,
+        position: ChildPosition,
         mut child: ProofTrieBranchChild<RF>,
-        emitted: &mut Emitted,
+        child_progress: &mut ChildProgress,
     ) {
-        match prepared {
-            PreparedChild::Child { nibble, prefix_len } => {
+        match position {
+            ChildPosition::Branch { nibble, prefix_len } => {
                 child.trim_short_key_prefix(prefix_len);
                 let branch = self.branch_stack.last_mut().expect("branch_stack cannot be empty");
                 debug_assert!(!branch.state_mask.is_bit_set(nibble));
                 branch.state_mask.set_bit(nibble);
             }
-            PreparedChild::Root => (),
-            PreparedChild::Yield(_) => unreachable!("must emit the preceding child first"),
+            ChildPosition::Root => (),
         }
         self.child_stack.push(child);
-        *emitted = Emitted::Neither;
+        *child_progress = ChildProgress::Fresh;
     }
 
     /// Visits both nodes of a compressed branch, without converting unretained nodes to owned
     /// proof nodes. Cached hashes are not materialized nodes.
     #[inline]
-    fn emit_last_child(&self, emitted: &mut Emitted) -> Option<NodeDescriptor> {
-        if *emitted == Emitted::Both {
-            return None
-        }
+    fn emit_last_child(&self, child_progress: &mut ChildProgress) -> Option<NodeDescriptor> {
         let child = self.child_stack.last()?;
-        if *emitted == Emitted::Neither && matches!(child, ProofTrieBranchChild::RlpNode { .. }) {
+        if *child_progress == ChildProgress::Complete ||
+            matches!(child, ProofTrieBranchChild::RlpNode { .. })
+        {
             return None
         }
         let path = self.last_child_path().expect("stack has a child under construction");
-        Some(NodeDescriptor::from_child(emitted, path, child, false))
+        NodeDescriptor::next_from_child(child_progress, path, child, false, true)
     }
 
     /// Pushes a new branch onto the `branch_stack` based on the path and short key of the last
@@ -322,19 +331,22 @@ where
         (new_child_nibble, branch_path_len + 1)
     }
 
-    /// Pops the top branch off of the `branch_stack`, hashes its children on the `child_stack`, and
-    /// replaces those children on the `child_stack`. The `branch_path` field will be updated
-    /// accordingly.
+    /// Yields the last child if requested before closing its branch. Once children are no longer
+    /// pending, replaces them with the finalized branch and updates the branch path.
     ///
     /// # Panics
     ///
     /// This method panics if `branch_stack` is empty.
     #[instrument(target = TRACE_TARGET, level = "trace", skip_all)]
-    fn pop_branch(
+    fn finish_branch<const DESCENDANTS: bool>(
         &mut self,
         buf: &mut Vec<u8>,
-        emitted: &mut Emitted,
-    ) -> Result<(), StateProofError> {
+        child_progress: &mut ChildProgress,
+    ) -> Result<Option<NodeDescriptor>, StateProofError> {
+        if DESCENDANTS && let Some(node) = self.emit_last_child(child_progress) {
+            return Ok(Some(node))
+        }
+
         trace!(
             target: TRACE_TARGET,
             branch = ?self.branch_stack.last(),
@@ -406,47 +418,9 @@ where
         self.branch_path = self.branch_path.slice_unchecked(0, new_path_len);
 
         self.child_stack.push(branch_as_child);
-        *emitted = Emitted::Neither;
+        *child_progress = ChildProgress::Fresh;
 
-        Ok(())
-    }
-
-    /// Takes a cached branch from the trie cursor and invalidates its hashes if it may collapse.
-    fn take_cached_branch(
-        &mut self,
-        trie_cursor_state: &mut TrieCursorState,
-    ) -> (Nibbles, BranchNodeCompact) {
-        let (cached_path, mut cached_branch) = trie_cursor_state.take();
-
-        if self.prefix_set.contains(&cached_path) {
-            let mut unchanged_children = 0;
-            let mut child_path = cached_path;
-            for nibble in cached_branch.state_mask.iter() {
-                child_path.truncate(cached_path.len());
-                child_path.push_unchecked(nibble);
-                if !self.prefix_set.contains(&child_path) {
-                    unchanged_children += 1;
-                    if unchanged_children > 1 {
-                        break
-                    }
-                }
-            }
-
-            // If every dirty child is deleted, a lone unchanged child must be revealed so the
-            // branch can collapse into it. Keep the masks as structural hints, but prevent any of
-            // this branch's cached hashes from hiding that child.
-            if unchanged_children <= 1 {
-                Arc::make_mut(&mut cached_branch.hashes).fill(B256::ZERO);
-                trace!(
-                    target: TRACE_TARGET,
-                    ?cached_path,
-                    ?unchanged_children,
-                    "Invalidated cached hashes because branch may collapse",
-                );
-            }
-        }
-
-        (cached_path, cached_branch)
+        Ok(None)
     }
 
     /// Attempts to pop off the top branch of the `cached_branch_stack`, returning
@@ -461,6 +435,7 @@ where
         trie_cursor_state: &mut TrieCursorState,
         traversal_upper_bound: Option<&Nibbles>,
         uncalculated_lower_bound: &Option<Nibbles>,
+        prefix_set: &mut PrefixSet,
     ) -> Result<PopCachedBranchOutcome, StateProofError> {
         // If the `uncalculated_lower_bound` is None it indicates that there can be no more
         // leaf data, so similarly there can be no more cached branch data.
@@ -521,7 +496,7 @@ where
         // stack is empty.
         //
         // We will use this `Available` cached branch as our next branch.
-        let cached = self.take_cached_branch(trie_cursor_state);
+        let cached = take_cached_branch(trie_cursor_state, prefix_set);
         trace!(target: TRACE_TARGET, cached=?cached, "Pushed next trie node onto cached_branch_stack");
 
         // If the calculated range is not caught up to the next cached branch it means there
@@ -573,9 +548,8 @@ where
         let _orig_next_child_nibbles = next_child_nibbles;
 
         // Mask out any child nibbles whose ranges have already been fully processed.
-        // This can happen when `calculate_key_range` finds no keys for a child's range,
-        // leaving the child's bit unset in `state_mask`. Without this, re-entering this
-        // function would select the same child again.
+        // A leaf scan can find no keys for a child, leaving its bit unset in the constructed
+        // branch's state mask. Use the lower bound so the next scan doesn't select it again.
         if uncalculated_lower_bound_ref.starts_with(branch_path) &&
             uncalculated_lower_bound_ref.len() > branch_path.len()
         {
@@ -611,10 +585,20 @@ where
     }
 }
 
+/// How to position the cursors after selecting a storage account.
+pub(super) enum StorageCursorStart {
+    /// Seek without resetting after selection so cached cursor state can be reused.
+    UseCurrent,
+    /// Reset both underlying cursors before seeking.
+    Reset,
+}
+
 /// Holds cursor lookahead across subtries without keeping it alive between proof calculations.
 pub(super) struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
-    iter: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+    state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
+    prefix_set: &'a mut PrefixSet,
+    value_encoder: &'a mut VE,
     trie: TrieCursorState,
     hashed: HashedCursorState<VE::DeferredEncoder>,
     previous_upper: Option<Option<Nibbles>>,
@@ -622,12 +606,16 @@ pub(super) struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
 
 impl<'a, TC, HC, VE: LeafValueEncoder> Traversal<'a, TC, HC, VE> {
     const fn new(
-        iter: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+        state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
         buf: &'a mut Vec<u8>,
+        prefix_set: &'a mut PrefixSet,
+        value_encoder: &'a mut VE,
     ) -> Self {
         Self {
-            iter,
+            state,
             buf,
+            prefix_set,
+            value_encoder,
             trie: TrieCursorState::Unseeked,
             hashed: HashedCursorState::Unseeked,
             previous_upper: None,
@@ -644,38 +632,37 @@ where
     /// Starts a bounded traversal, resetting the cursors only for overlapping ranges that need it.
     pub(super) fn subtrie<'s, const DESCENDANTS: bool>(
         &'s mut self,
-        value_encoder: &'s mut VE,
         subtrie: &SubTrieTargets<'s>,
     ) -> Result<TrieNodeIterV2<'s, TC, HC, VE, DESCENDANTS>, StateProofError> {
-        let lower = subtrie.lower_bound;
+        let (lower, upper) = subtrie.bounds();
         if self.previous_upper.is_some_and(|upper| upper.is_none_or(|upper| upper > lower)) {
             if self.trie.needs_reset_before_seek(&lower) {
-                self.iter.trie_cursor.reset();
+                self.state.trie_cursor.reset();
                 self.trie = TrieCursorState::Unseeked;
             }
             if self.hashed.needs_reset_before_seek(&lower) {
-                self.iter.hashed_cursor.reset();
+                self.state.hashed_cursor.reset();
                 self.hashed = HashedCursorState::Unseeked;
             }
         }
-        self.previous_upper = Some(subtrie.upper_bound);
+        self.previous_upper = Some(upper);
 
         if self.trie.needs_seek_to(&lower) {
-            self.trie = TrieCursorState::seeked(lower, self.iter.trie_cursor.seek(lower)?);
+            self.trie = TrieCursorState::seeked(lower, self.state.trie_cursor.seek(lower)?);
         }
 
         Ok(TrieNodeIterV2 {
-            iter: self.iter,
+            state: self.state,
             buf: self.buf,
+            prefix_set: self.prefix_set,
             trie: &mut self.trie,
             hashed: &mut self.hashed,
-            value_encoder,
-            targets: TargetsCursor::new(subtrie.targets),
+            value_encoder: self.value_encoder,
+            targets: TargetsCursor::new(subtrie.targets()),
             lower: Some(lower),
-            upper: subtrie.upper_bound,
+            upper,
             root_path: lower,
-            full_trie: subtrie.parent_prefix.is_none(),
-            emitted: Emitted::Neither,
+            child_progress: ChildProgress::Fresh,
             step: Step::FindRange,
         })
     }
@@ -685,8 +672,9 @@ where
 /// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
 /// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
 pub(super) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, const DESCENDANTS: bool> {
-    iter: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+    state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
+    prefix_set: &'a mut PrefixSet,
     trie: &'a mut TrieCursorState,
     hashed: &'a mut HashedCursorState<VE::DeferredEncoder>,
     value_encoder: &'a mut VE,
@@ -694,8 +682,7 @@ pub(super) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, const DESCEND
     lower: Option<Nibbles>,
     upper: Option<Nibbles>,
     root_path: Nibbles,
-    full_trie: bool,
-    emitted: Emitted,
+    child_progress: ChildProgress,
     step: Step,
 }
 
@@ -703,7 +690,7 @@ impl<TC, HC, VE: LeafValueEncoder, const DESCENDANTS: bool> Drop
     for TrieNodeIterV2<'_, TC, HC, VE, DESCENDANTS>
 {
     fn drop(&mut self) {
-        self.iter.clear();
+        self.state.clear();
     }
 }
 
@@ -713,15 +700,17 @@ where
     HC: HashedCursor,
     VE: LeafValueEncoder<Value = HC::Value>,
 {
-    /// Yields the next finalized node, or `None` when the subtrie is exhausted.
+    /// Yields the next finalized node. After an error from either this method or
+    /// [`VisitedNode::into_proof_node`], the iterator is stopped and its partial output must be
+    /// discarded. Otherwise, `None` means the subtrie is exhausted.
     #[inline]
     pub(super) fn next(
         &mut self,
     ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, StateProofError> {
         Ok(self.advance()?.map(|descriptor| VisitedNode {
             descriptor,
-            children: &mut self.iter.child_stack,
-            free: &mut self.iter.rlp_nodes_bufs,
+            children: &mut self.state.child_stack,
+            free: &mut self.state.rlp_nodes_bufs,
             buf: self.buf,
             step: &mut self.step,
         }))
@@ -729,15 +718,11 @@ where
 
     #[inline]
     fn advance(&mut self) -> Result<Option<NodeDescriptor>, StateProofError> {
-        if let Step::Leaves(upper) = self.step {
-            match self.visit_leaves(upper) {
-                Ok(Some(node)) => return Ok(Some(node)),
-                Ok(None) => self.step = self.after_leaves(upper),
-                Err(err) => {
-                    self.step = Step::Done;
-                    return Err(err)
-                }
-            }
+        // Resume a leaf scan directly, without moving the larger cached-branch steps.
+        if let Step::Leaves(upper) = self.step &&
+            let Some(node) = self.advance_leaves(upper)?
+        {
+            return Ok(Some(node))
         }
         self.advance_range()
     }
@@ -750,10 +735,11 @@ where
                     if self.lower.zip(self.upper).is_some_and(|(lower, upper)| lower >= upper) {
                         Step::Finish
                     } else {
-                        match self.iter.try_pop_cached_branch(
+                        match self.state.try_pop_cached_branch(
                             self.trie,
                             self.upper.as_ref(),
                             &self.lower,
+                            self.prefix_set,
                         )? {
                             PopCachedBranchOutcome::Popped(cached) => {
                                 Step::Cached { cached, popped_child_upper: None }
@@ -772,92 +758,110 @@ where
                             return Ok(Some(node))
                         }
                         Some(CachedPreparation::CalculateLeaves(range)) => {
-                            self.iter.cached_branch_stack.push((path, branch));
+                            self.state.cached_branch_stack.push((path, branch));
                             self.seek_leaves(range)?
                         }
                         None => self.visit_cached_branch(path, branch)?,
                     }
                 }
                 Step::CatchUp((lower, upper)) => {
-                    while !lower.starts_with(&self.iter.branch_path) {
-                        if DESCENDANTS &&
-                            let Some(node) = self.iter.emit_last_child(&mut self.emitted)
+                    while !lower.starts_with(&self.state.branch_path) {
+                        if let Some(node) = self
+                            .state
+                            .finish_branch::<DESCENDANTS>(self.buf, &mut self.child_progress)?
                         {
                             self.step = Step::CatchUp((lower, upper));
                             return Ok(Some(node))
                         }
-                        self.iter.pop_branch(self.buf, &mut self.emitted)?;
                     }
                     self.seek_leaves((lower, upper))?
                 }
                 Step::Leaves(upper) => {
-                    if let Some(node) = self.visit_leaves(upper)? {
-                        self.step = Step::Leaves(upper);
+                    if let Some(node) = self.advance_leaves(upper)? {
                         return Ok(Some(node))
                     }
-                    self.after_leaves(upper)
+                    core::mem::replace(&mut self.step, Step::Done)
                 }
                 Step::InsertCached { path, hash, tree_mask_bit } => {
-                    let prepared = self.iter.prepare_child::<DESCENDANTS>(
+                    let position = match self.state.prepare_child::<DESCENDANTS>(
                         path,
-                        &mut self.emitted,
+                        &mut self.child_progress,
                         self.buf,
-                    )?;
-                    if let PreparedChild::Yield(node) = prepared {
-                        self.step = Step::InsertCached { path, hash, tree_mask_bit };
-                        return Ok(Some(node))
-                    }
-                    self.iter.insert_child(
-                        prepared,
+                    )? {
+                        ControlFlow::Break(node) => {
+                            self.step = Step::InsertCached { path, hash, tree_mask_bit };
+                            return Ok(Some(node))
+                        }
+                        ControlFlow::Continue(position) => position,
+                    };
+                    self.state.insert_child(
+                        position,
                         ProofTrieBranchChild::RlpNode {
                             node: RlpNode::word_rlp(&hash),
                             short_key: path,
                             hash_mask_bit: true,
                             tree_mask_bit,
                         },
-                        &mut self.emitted,
+                        &mut self.child_progress,
                     );
                     self.lower = path.next_without_prefix();
                     Step::FindRange
                 }
                 Step::Finish => {
-                    while !self.iter.branch_stack.is_empty() {
-                        if DESCENDANTS &&
-                            let Some(node) = self.iter.emit_last_child(&mut self.emitted)
+                    while !self.state.branch_stack.is_empty() {
+                        if let Some(node) = self
+                            .state
+                            .finish_branch::<DESCENDANTS>(self.buf, &mut self.child_progress)?
                         {
                             self.step = Step::Finish;
                             return Ok(Some(node))
                         }
-                        self.iter.pop_branch(self.buf, &mut self.emitted)?;
                     }
                     self.prepare_root()?;
                     Step::Root
                 }
                 Step::Root => {
-                    if self.emitted == Emitted::Both {
+                    if self.child_progress == ChildProgress::Complete {
                         return Ok(None)
                     }
-                    if let Some(child) = self.iter.child_stack.last() {
-                        if !DESCENDANTS {
-                            self.emitted = Emitted::Branch;
-                        }
-                        let node = NodeDescriptor::from_child(
-                            &mut self.emitted,
+                    if let Some(child) = self.state.child_stack.last() {
+                        let node = NodeDescriptor::next_from_child(
+                            &mut self.child_progress,
                             self.root_path,
                             child,
                             true,
+                            DESCENDANTS,
                         );
-                        self.step = Step::Root;
-                        return Ok(Some(node))
+                        if node.is_some() {
+                            self.step = Step::Root;
+                        }
+                        return Ok(node)
                     }
-                    return Ok(self.full_trie.then_some(NodeDescriptor {
-                        path: self.root_path,
-                        part: NodePart::EmptyRoot,
-                        root: true,
-                    }))
+                    return Ok(self.root_path.is_empty().then(NodeDescriptor::empty_root))
                 }
                 Step::Done => return Ok(None),
             };
+        }
+    }
+
+    #[inline]
+    fn advance_leaves(
+        &mut self,
+        upper: Option<Nibbles>,
+    ) -> Result<Option<NodeDescriptor>, StateProofError> {
+        match self.visit_leaves(upper) {
+            Ok(Some(node)) => {
+                self.step = Step::Leaves(upper);
+                Ok(Some(node))
+            }
+            Ok(None) => {
+                self.step = self.after_leaves(upper);
+                Ok(None)
+            }
+            Err(err) => {
+                self.step = Step::Done;
+                Err(err)
+            }
         }
     }
 
@@ -869,19 +873,22 @@ where
         while let Some(&key) =
             self.hashed.path().filter(|key| upper.is_none_or(|upper| **key < upper))
         {
-            let prepared =
-                self.iter.prepare_child::<DESCENDANTS>(key, &mut self.emitted, self.buf)?;
-            if let PreparedChild::Yield(node) = prepared {
-                return Ok(Some(node))
-            }
+            let position = match self.state.prepare_child::<DESCENDANTS>(
+                key,
+                &mut self.child_progress,
+                self.buf,
+            )? {
+                ControlFlow::Break(node) => return Ok(Some(node)),
+                ControlFlow::Continue(position) => position,
+            };
             let (_, value) = self.hashed.take();
-            self.iter.insert_child(
-                prepared,
+            self.state.insert_child(
+                position,
                 ProofTrieBranchChild::Leaf { short_key: key, value },
-                &mut self.emitted,
+                &mut self.child_progress,
             );
-            let entry = self.iter.hashed_cursor.next()?;
-            *self.hashed = HashedCursorState::seeked(key, self.encode_leaf(entry));
+            let entry = self.state.hashed_cursor.next()?;
+            *self.hashed = HashedCursorState::seeked(key, self.defer_leaf_value(entry));
         }
         Ok(None)
     }
@@ -902,7 +909,7 @@ where
             lower < previous
         {
             let msg = format!(
-                "next_uncached_key_range went backwards: calc_lower={lower:?} < \
+                "uncached leaf range went backwards: calc_lower={lower:?} < \
                  prev_lower={previous:?}, calc_upper={upper:?}, \
                  lower_bound={:?}, upper_bound={:?}",
                 self.root_path, self.upper,
@@ -912,14 +919,14 @@ where
         }
         if self.hashed.needs_seek_to(&lower) {
             let lower_key = B256::right_padding_from(&lower.pack());
-            let entry = self.iter.hashed_cursor.seek(lower_key)?;
-            *self.hashed = HashedCursorState::seeked(lower, self.encode_leaf(entry));
+            let entry = self.state.hashed_cursor.seek(lower_key)?;
+            *self.hashed = HashedCursorState::seeked(lower, self.defer_leaf_value(entry));
         }
         Ok(Step::Leaves(upper))
     }
 
     #[inline]
-    fn encode_leaf(
+    fn defer_leaf_value(
         &mut self,
         entry: Option<(B256, HC::Value)>,
     ) -> Option<(Nibbles, VE::DeferredEncoder)> {
@@ -942,35 +949,32 @@ where
             None => prefix_set.contains_from(&lower).then_some((lower, None)),
         };
 
-        while !cached_path.starts_with(&self.iter.branch_path) {
-            if lower.starts_with(&self.iter.branch_path) &&
-                let Some(range) = dirty_range(
-                    &mut self.iter.prefix_set,
-                    self.iter.branch_path.next_without_prefix(),
-                )
+        while !cached_path.starts_with(&self.state.branch_path) {
+            if lower.starts_with(&self.state.branch_path) &&
+                let Some(range) =
+                    dirty_range(self.prefix_set, self.state.branch_path.next_without_prefix())
             {
                 return Ok(Some(CachedPreparation::CalculateLeaves(range)))
             }
-            if DESCENDANTS && let Some(node) = self.iter.emit_last_child(&mut self.emitted) {
+            let branch = self.state.branch_stack.last().expect("branch_stack cannot be empty");
+            let child_path = self
+                .state
+                .branch_path
+                .slice_unchecked(0, self.state.branch_path.len() - branch.ext_len as usize);
+            if let Some(node) =
+                self.state.finish_branch::<DESCENDANTS>(self.buf, &mut self.child_progress)?
+            {
                 return Ok(Some(CachedPreparation::Yield(node)))
             }
-            let branch = self.iter.branch_stack.last().expect("branch_stack cannot be empty");
-            *popped_child_upper = Some(
-                self.iter
-                    .branch_path
-                    .slice_unchecked(0, self.iter.branch_path.len() - branch.ext_len as usize)
-                    .next_without_prefix(),
-            );
-            self.iter.pop_branch(self.buf, &mut self.emitted)?;
+            *popped_child_upper = Some(child_path.next_without_prefix());
         }
 
-        // Bound the post-pop scan at the cached path so we can reuse its descendants.
-        if !self.iter.branch_stack.is_empty() &&
+        // A popped local root can still have its extension split by the next insertion. For
+        // other children, scan up to the cached path and leave its descendants reusable.
+        if !self.state.branch_stack.is_empty() &&
             let Some(upper) = popped_child_upper &&
-            let Some(range) = dirty_range(
-                &mut self.iter.prefix_set,
-                Some(upper.unwrap_or(cached_path).min(cached_path)),
-            )
+            let Some(range) =
+                dirty_range(self.prefix_set, Some(upper.unwrap_or(cached_path).min(cached_path)))
         {
             return Ok(Some(CachedPreparation::CalculateLeaves(range)))
         }
@@ -983,14 +987,14 @@ where
         branch: BranchNodeCompact,
     ) -> Result<Step, StateProofError> {
         let lower = self.lower.expect("cached branches require a lower bound");
-        if lower < path && self.iter.prefix_set.contains_range(&lower..&path) {
-            self.iter.cached_branch_stack.push((path, branch));
+        if lower < path && self.prefix_set.contains_range(&lower..&path) {
+            self.state.cached_branch_stack.push((path, branch));
             return self.seek_leaves((lower, Some(path)))
         }
 
         let child_nibble =
             TrieNodeIterState::<TC, HC, VE::DeferredEncoder>::next_uncached_child_nibble(
-                &mut self.iter.prefix_set,
+                self.prefix_set,
                 &path,
                 &lower,
                 branch.state_mask,
@@ -1006,7 +1010,7 @@ where
 
         if branch.hash_mask.is_bit_set(child_nibble) &&
             child_lower == child_path &&
-            !self.iter.prefix_set.contains(&child_path)
+            !self.prefix_set.contains(&child_path)
         {
             let lower_bits = TrieMask::new((1u16 << child_nibble) - 1);
             let hash_idx = (branch.hash_mask & lower_bits).count_ones() as usize;
@@ -1017,7 +1021,7 @@ where
                 !self.targets.as_mut().is_some_and(|targets| targets.seek_prefix(&child_path))
             {
                 let tree_mask_bit = branch.tree_mask.is_bit_set(child_nibble);
-                self.iter.cached_branch_stack.push((path, branch));
+                self.state.cached_branch_stack.push((path, branch));
                 return Ok(Step::InsertCached { path: child_path, hash, tree_mask_bit })
             }
         }
@@ -1025,14 +1029,14 @@ where
         // Use a more specific cached branch if present (including behind an extension).
         if self.trie.path().is_some_and(|path| *path < child_lower) {
             *self.trie =
-                TrieCursorState::seeked(child_lower, self.iter.trie_cursor.seek(child_lower)?);
+                TrieCursorState::seeked(child_lower, self.state.trie_cursor.seek(child_lower)?);
         }
-        self.iter.cached_branch_stack.push((path, branch));
+        self.state.cached_branch_stack.push((path, branch));
         if let TrieCursorState::Available(path, _) = self.trie &&
             path.starts_with(&child_path)
         {
-            let cached = self.iter.take_cached_branch(self.trie);
-            self.iter.cached_branch_stack.push(cached);
+            let cached = take_cached_branch(self.trie, self.prefix_set);
+            self.state.cached_branch_stack.push(cached);
             return Ok(Step::FindRange)
         }
 
@@ -1040,11 +1044,11 @@ where
     }
 
     fn prepare_root(&mut self) -> Result<(), StateProofError> {
-        debug_assert!(self.iter.branch_path.is_empty());
-        debug_assert!(self.iter.child_stack.len() < 2);
+        debug_assert!(self.state.branch_path.is_empty());
+        debug_assert!(self.state.child_stack.len() < 2);
 
-        let Some(root) = self.iter.child_stack.last_mut() else { return Ok(()) };
-        if !self.full_trie {
+        let Some(root) = self.state.child_stack.last_mut() else { return Ok(()) };
+        if !self.root_path.is_empty() {
             let root_full_path = *root.short_key();
             if !root_full_path.starts_with(&self.root_path) {
                 return Err(StateProofError::TrieInconsistency(format!(
@@ -1070,6 +1074,7 @@ enum Step {
     FindRange,
     Cached {
         cached: (Nibbles, BranchNodeCompact),
+        // Outer `None`: no branch popped. Inner `None`: the popped child's range is unbounded.
         popped_child_upper: Option<Option<Nibbles>>,
     },
     /// Close branches preceding a catch-up range, then seek its leaves.
@@ -1085,131 +1090,14 @@ enum Step {
     Done,
 }
 
-enum PreparedChild {
-    Yield(NodeDescriptor),
+enum ChildPosition {
     Root,
-    Child { nibble: u8, prefix_len: usize },
+    Branch { nibble: u8, prefix_len: usize },
 }
 
 enum CachedPreparation {
     Yield(NodeDescriptor),
     CalculateLeaves(KeyRange),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Emitted {
-    Neither,
-    Branch,
-    Both,
-}
-
-#[derive(Clone, Copy)]
-enum NodePart {
-    Leaf,
-    Branch,
-    Extension,
-    EmptyRoot,
-}
-
-struct NodeDescriptor {
-    path: Nibbles,
-    part: NodePart,
-    root: bool,
-}
-
-impl NodeDescriptor {
-    #[inline]
-    fn from_child<RF: DeferredValueEncoder>(
-        emitted: &mut Emitted,
-        path: Nibbles,
-        child: &ProofTrieBranchChild<RF>,
-        root: bool,
-    ) -> Self {
-        let short_key = child.short_key();
-        if *emitted == Emitted::Neither &&
-            matches!(child, ProofTrieBranchChild::Branch { .. }) &&
-            !short_key.is_empty()
-        {
-            *emitted = Emitted::Branch;
-            return Self { path: path.join(short_key), part: NodePart::Branch, root: false }
-        }
-        *emitted = Emitted::Both;
-        let part = match child {
-            ProofTrieBranchChild::Leaf { .. } => NodePart::Leaf,
-            ProofTrieBranchChild::Branch { .. } if short_key.is_empty() => NodePart::Branch,
-            _ => NodePart::Extension,
-        };
-        Self { path, part, root }
-    }
-}
-
-/// A finalized node. Dropping it leaves hashing deferred. Taking ownership transfers only the
-/// buffers needed by this node; the iterator keeps what it needs to construct the parent.
-pub(super) struct VisitedNode<'a, RF> {
-    descriptor: NodeDescriptor,
-    children: &'a mut Vec<ProofTrieBranchChild<RF>>,
-    free: &'a mut Vec<Vec<RlpNode>>,
-    buf: &'a mut Vec<u8>,
-    step: &'a mut Step,
-}
-
-impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
-    pub(super) const fn path(&self) -> &Nibbles {
-        &self.descriptor.path
-    }
-
-    pub(super) const fn is_root(&self) -> bool {
-        self.descriptor.root
-    }
-
-    pub(super) fn into_proof_node(self) -> Result<ProofTrieNode, StateProofError> {
-        let NodeDescriptor { path, part, root } = self.descriptor;
-        if matches!(part, NodePart::EmptyRoot) {
-            return Ok(ProofTrieNode::empty())
-        }
-
-        let child = self.children.pop().expect("yielded node is on the child stack");
-        let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-        let mut remaining_key = Nibbles::new();
-        self.buf.clear();
-        let (node, masks) = match (part, child) {
-            (NodePart::Leaf, ProofTrieBranchChild::Leaf { short_key, value }) => {
-                if let Err(err) = value.encode(self.buf) {
-                    *self.step = Step::Done;
-                    return Err(err)
-                }
-                // Keep the scratch buffer's capacity for encoding subsequent nodes.
-                (TrieNode::Leaf(LeafNode::new(short_key, self.buf.clone())), None)
-            }
-            (NodePart::Branch, ProofTrieBranchChild::Branch { node, short_key, masks }) => {
-                remaining_key = short_key;
-                // A branch at the trie root has no stored branch masks.
-                (TrieNode::Branch(node), if root && path.is_empty() { None } else { masks })
-            }
-            (NodePart::Extension, ProofTrieBranchChild::Branch { node, short_key, .. }) => {
-                node.encode(self.buf);
-                let branch_rlp = RlpNode::from_rlp(self.buf);
-                self.free.push(node.stack);
-                (TrieNode::Extension(ExtensionNode::new(short_key, branch_rlp)), None)
-            }
-            (NodePart::Extension, ProofTrieBranchChild::RlpNode { node, short_key, .. }) => {
-                (TrieNode::Extension(ExtensionNode::new(short_key, node)), None)
-            }
-            _ => unreachable!("descriptor corresponds to the top child"),
-        };
-
-        if !root {
-            self.buf.clear();
-            node.encode(self.buf);
-            self.children.push(ProofTrieBranchChild::RlpNode {
-                node: RlpNode::from_rlp(self.buf),
-                short_key: remaining_key,
-                hash_mask_bit,
-                tree_mask_bit,
-            });
-        }
-        Ok(ProofTrieNode { path, node, masks })
-    }
 }
 
 /// Used to track the state of the trie cursor, allowing us to differentiate between a branch having
@@ -1340,15 +1228,53 @@ enum PopCachedBranchOutcome {
     CalculateLeaves((Nibbles, Option<Nibbles>)),
 }
 
+/// Takes a cached branch from the trie cursor and invalidates its hashes if it may collapse.
+fn take_cached_branch(
+    trie_cursor_state: &mut TrieCursorState,
+    prefix_set: &mut PrefixSet,
+) -> (Nibbles, BranchNodeCompact) {
+    let (cached_path, mut cached_branch) = trie_cursor_state.take();
+
+    if prefix_set.contains(&cached_path) {
+        let mut unchanged_children = 0;
+        let mut child_path = cached_path;
+        for nibble in cached_branch.state_mask.iter() {
+            child_path.truncate(cached_path.len());
+            child_path.push_unchecked(nibble);
+            if !prefix_set.contains(&child_path) {
+                unchanged_children += 1;
+                if unchanged_children > 1 {
+                    break
+                }
+            }
+        }
+
+        // If every dirty child is deleted, a lone unchanged child must be revealed so the
+        // branch can collapse into it. Keep the masks as structural hints, but prevent any of
+        // this branch's cached hashes from hiding that child.
+        if unchanged_children <= 1 {
+            Arc::make_mut(&mut cached_branch.hashes).fill(B256::ZERO);
+            trace!(
+                target: TRACE_TARGET,
+                ?cached_path,
+                ?unchanged_children,
+                "Invalidated cached hashes because branch may collapse",
+            );
+        }
+    }
+
+    (cached_path, cached_branch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        hashed_cursor::HashedCursorFactory, proof_v2::iter_sub_trie_targets,
+        hashed_cursor::HashedCursorFactory, proof_v2::target::iter_sub_trie_targets,
         test_utils::TrieTestHarness, trie_cursor::noop::NoopStorageTrieCursor,
     };
     use alloy_primitives::keccak256;
-    use reth_trie_common::ProofV2Target;
+    use reth_trie_common::{ProofV2Target, TrieNode};
     use std::collections::BTreeMap;
 
     #[reth_concurrency::test]
@@ -1367,13 +1293,14 @@ mod tests {
             let mut iter = TrieNodeIterState::new(NoopStorageTrieCursor::default(), hashed_cursor);
             let mut buf = Vec::new();
             let mut encoder = StorageValueEncoder;
+            let mut prefix_set = PrefixSet::default();
             let mut targets = [ProofV2Target::new(first)];
             let subtrie = iter_sub_trie_targets(&mut targets).next().unwrap();
 
             // Both retaining and dropping the branch must produce the same parent extension.
             for keep_branch in [true, false] {
-                let mut traversal = iter.reset(&mut buf);
-                let mut nodes = traversal.subtrie::<true>(&mut encoder, &subtrie).unwrap();
+                let mut traversal = iter.start(&mut buf, &mut prefix_set, &mut encoder);
+                let mut nodes = traversal.subtrie::<true>(&subtrie).unwrap();
                 for key in [first, second] {
                     let leaf = nodes.next().unwrap().unwrap();
                     assert_eq!(*leaf.path(), Nibbles::unpack(key).slice(0..branch_depth + 1));

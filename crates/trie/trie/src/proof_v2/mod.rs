@@ -14,10 +14,7 @@ pub use value::*;
 
 mod iter;
 
-mod node;
-
 mod target;
-pub(crate) use target::*;
 
 /// Target to use with the `tracing` crate.
 static TRACE_TARGET: &str = "trie::proof_v2";

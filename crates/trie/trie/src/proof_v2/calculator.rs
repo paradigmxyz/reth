@@ -1,10 +1,10 @@
 //! Proof V2 retention over a depth-first trie node traversal.
 
 use super::{
-    iter::{Traversal, TrieNodeIterState},
-    iter_sub_trie_targets,
+    iter::{StorageCursorStart, Traversal, TrieNodeIterState},
+    target::{iter_sub_trie_targets, SubTrieTargets, TargetsCursor},
     value::*,
-    SubTrieTargets, TargetsCursor, TRACE_TARGET,
+    TRACE_TARGET,
 };
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
@@ -13,7 +13,7 @@ use crate::{
 use alloy_primitives::{keccak256, B256, U256};
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target};
+use reth_trie_common::{prefix_set::PrefixSet, ProofTrieNode, ProofV2Target};
 use tracing::instrument;
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
@@ -32,18 +32,18 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// - Re-uses cursors from one calculation to the next
 #[derive(Debug)]
 pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
-    iter: TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
+    state: TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     rlp_encode_buf: Vec<u8>,
-    retained_proofs: Vec<ProofTrieNode>,
+    prefix_set: PrefixSet,
 }
 
 impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
     /// Create a new [`ProofCalculator`] instance for calculating account proofs.
     pub fn new(trie_cursor: TC, hashed_cursor: HC) -> Self {
         Self {
-            iter: TrieNodeIterState::new(trie_cursor, hashed_cursor),
+            state: TrieNodeIterState::new(trie_cursor, hashed_cursor),
             rlp_encode_buf: Vec::with_capacity(RLP_ENCODE_BUF_SIZE),
-            retained_proofs: Vec::with_capacity(32),
+            prefix_set: PrefixSet::default(),
         }
     }
 
@@ -58,7 +58,7 @@ impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
 
     /// Replaces the changed-key prefixes applied to subsequent calculations.
     pub(super) fn set_prefix_set(&mut self, prefix_set: PrefixSet) {
-        self.iter.set_prefix_set(prefix_set);
+        self.prefix_set = prefix_set;
     }
 }
 
@@ -70,36 +70,25 @@ where
 {
     fn collect_proof(
         mut traversal: Traversal<'_, TC, HC, VE>,
-        value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
-        retained: &mut Vec<ProofTrieNode>,
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        if targets.is_empty() {
-            return Ok(Vec::new())
-        }
+        let mut retained = Vec::new();
         for subtrie in iter_sub_trie_targets(targets) {
-            let mut targets = TargetsCursor::new(subtrie.targets);
-            let result = (|| {
-                let mut nodes = traversal.subtrie::<true>(value_encoder, &subtrie)?;
-                // The subtrie is already bounded below the common known parent, if any.
-                while let Some(node) = nodes.next()? {
-                    if node.is_root() ||
-                        targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
-                    {
-                        retained.push(node.into_proof_node()?);
-                    }
+            let mut targets = TargetsCursor::new(subtrie.targets());
+            let mut nodes = traversal.subtrie::<true>(&subtrie)?;
+            // The subtrie is already bounded below the common known parent, if any.
+            while let Some(node) = nodes.next()? {
+                if node.is_root() ||
+                    targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
+                {
+                    retained.push(node.into_proof_node()?);
                 }
-                Ok::<_, StateProofError>(())
-            })();
-            if let Err(err) = result {
-                retained.clear();
-                return Err(err)
             }
         }
 
         retained.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
         retained.dedup_by(|a, b| a.path == b.path);
-        Ok(core::mem::take(retained))
+        Ok(retained)
     }
 
     /// Generate a proof for the given targets.
@@ -116,8 +105,9 @@ where
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        let traversal = self.iter.reset(&mut self.rlp_encode_buf);
-        Self::collect_proof(traversal, value_encoder, targets, &mut self.retained_proofs)
+        let traversal =
+            self.state.start(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
+        Self::collect_proof(traversal, targets)
     }
 
     /// Computes the root hash from a set of proof nodes.
@@ -152,21 +142,15 @@ where
     /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
-        let traversal = self.iter.reset(&mut self.rlp_encode_buf);
-        Self::calculate_root(traversal, value_encoder)
+        let traversal =
+            self.state.start(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
+        Self::calculate_root(traversal)
     }
 
     fn calculate_root(
         mut traversal: Traversal<'_, TC, HC, VE>,
-        value_encoder: &mut VE,
     ) -> Result<ProofTrieNode, StateProofError> {
-        let subtrie = SubTrieTargets {
-            lower_bound: Nibbles::new(),
-            upper_bound: None,
-            parent_prefix: None,
-            targets: &[],
-        };
-        let mut nodes = traversal.subtrie::<false>(value_encoder, &subtrie)?;
+        let mut nodes = traversal.subtrie::<false>(&SubTrieTargets::full_trie())?;
         let Some(root) = nodes.next()? else {
             return Err(StateProofError::TrieInconsistency(
                 "root calculation returned no root node".to_string(),
@@ -203,8 +187,14 @@ where
         hashed_address: B256,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        let Some(traversal) =
-            self.iter.reset_storage::<false>(&mut self.rlp_encode_buf, hashed_address)?
+        let mut value_encoder = StorageValueEncoder;
+        let Some(traversal) = self.state.start_storage(
+            &mut self.rlp_encode_buf,
+            &mut self.prefix_set,
+            &mut value_encoder,
+            hashed_address,
+            StorageCursorStart::UseCurrent,
+        )?
         else {
             return Ok(if targets.iter().any(|target| !target.parent.is_known()) {
                 vec![ProofTrieNode::empty()]
@@ -212,7 +202,7 @@ where
                 Vec::new()
             });
         };
-        Self::collect_proof(traversal, &mut StorageValueEncoder, targets, &mut self.retained_proofs)
+        Self::collect_proof(traversal, targets)
     }
 
     /// Calculates the root node of a storage trie.
@@ -225,12 +215,18 @@ where
         &mut self,
         hashed_address: B256,
     ) -> Result<ProofTrieNode, StateProofError> {
-        let Some(traversal) =
-            self.iter.reset_storage::<true>(&mut self.rlp_encode_buf, hashed_address)?
+        let mut value_encoder = StorageValueEncoder;
+        let Some(traversal) = self.state.start_storage(
+            &mut self.rlp_encode_buf,
+            &mut self.prefix_set,
+            &mut value_encoder,
+            hashed_address,
+            StorageCursorStart::Reset,
+        )?
         else {
             return Ok(ProofTrieNode::empty())
         };
-        Self::calculate_root(traversal, &mut StorageValueEncoder)
+        Self::calculate_root(traversal)
     }
 
     /// Calculates the storage root hash of the account at `hashed_address`.
@@ -264,7 +260,7 @@ mod tests {
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
+        HashedPostState, HashedStorage, Nibbles, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
@@ -1028,8 +1024,8 @@ mod tests {
     ///
     /// Branch at `0x6` has `state_mask` bits 0,1,5,f where nibble 5 has its `hash_mask`
     /// cleared and no leaf data. The last child (nibble f)
-    /// causes `calculate_key_range` to be called with range `(0x6f, Some(0x7))`. After that range,
-    /// the hashed cursor still has keys (at `0x70...`), so `proof_subtrie` does not break and
+    /// causes the iterator to visit leaves in the range `(0x6f, Some(0x7))`. After that range,
+    /// the hashed cursor still has keys (at `0x70...`), so traversal continues and
     /// re-enters `next_uncached_key_range` with `uncalculated_lower_bound = Some(0x7)`.
     /// Since `0x7` is past `0x6`, all remaining children are skipped and the branch is popped.
     #[reth_concurrency::test]
