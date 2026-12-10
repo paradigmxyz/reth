@@ -7,7 +7,7 @@ use alloy_rpc_types_eth::{BlockId, Log};
 use alloy_rpc_types_mev::{
     BundleItem, Inclusion, MevSendBundle, SimBundleLogs, SimBundleOverrides, SimBundleResponse,
 };
-use evm2::evm::DynDatabase;
+use evm2::{evm::DynDatabase, interpreter::InstrStop};
 use jsonrpsee::core::RpcResult;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
@@ -376,6 +376,15 @@ where
 
                     let tx_env = eth_api.evm_config().tx_env(item.tx.clone());
                     let result = evm.transact_commit(&tx_env).map_err(Eth::Error::from_evm_err)?;
+
+                    // The memory limit is this node's simulation limit, not a revert, so the
+                    // request fails as `eth_call` does, even for a transaction that can revert.
+                    if result.stop == InstrStop::MemoryLimitOOG {
+                        return Err(EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::MemoryLimitOutOfGas,
+                        )
+                        .into())
+                    }
 
                     if !result.status && !item.can_revert {
                         return Err(EthApiError::InvalidParams(
@@ -1102,7 +1111,13 @@ mod tests {
         let factory = create_test_provider_factory_with_chain_spec(chain_spec);
         init_genesis(&factory).unwrap();
         let provider = BlockchainProvider::new(factory).unwrap();
-        let bundle = create_test_bundle(vec![tx.encoded_2718().into()]);
+        // A transaction that can revert must still fail the request on the memory limit.
+        let mut bundle = create_test_bundle(vec![tx.encoded_2718().into()]);
+        for item in &mut bundle.bundle_body {
+            if let BundleItem::Tx { can_revert, .. } = item {
+                *can_revert = true;
+            }
+        }
         let sim_bundle = |memory_limit| {
             let eth_api = EthApiBuilder::new(
                 provider.clone(),
@@ -1123,8 +1138,8 @@ mod tests {
         assert!(sim_bundle(2 * 1024 * 1024).await.unwrap().success);
         assert_eq!(
             sim_bundle(64 * 1024).await.unwrap_err(),
-            ErrorObjectOwned::from(EthApiError::InvalidParams(
-                EthSimBundleError::BundleTransactionFailed.to_string()
+            ErrorObjectOwned::from(EthApiError::InvalidTransaction(
+                RpcInvalidTransactionError::MemoryLimitOutOfGas
             ))
         );
     }

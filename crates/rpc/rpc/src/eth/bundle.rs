@@ -6,7 +6,7 @@ use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{uint, Keccak256, U256};
 use alloy_rpc_types_eth::BlockOverrides;
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTransactionResult};
-use evm2::evm::DynDatabase;
+use evm2::{evm::DynDatabase, interpreter::InstrStop};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
@@ -272,6 +272,13 @@ where
                     let to_address = tx.inner().to();
                     let tx_env = eth_api.evm_config().tx_env(tx);
                     let result = evm.transact_commit(&tx_env).map_err(Eth::Error::from_evm_err)?;
+                    // The memory limit is this node's simulation limit, not a revert, so the
+                    // request fails as `eth_call` does.
+                    if result.stop == InstrStop::MemoryLimitOOG {
+                        return Err(Eth::Error::from_eth_err(EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::MemoryLimitOutOfGas,
+                        )))
+                    }
 
                     let gas_used = result.tx_gas_used();
                     block_gas.record(&result);
@@ -1216,8 +1223,14 @@ mod tests {
         let value = response.results[0].value.as_ref().unwrap();
         assert_eq!(U256::from_be_slice(value), U256::from(0x100020));
 
-        let response = call_bundle(64 * 1024).await.unwrap();
-        assert_eq!(response.results[0].value, None);
-        assert!(response.results[0].revert.is_some());
+        // A halt on the memory limit fails the request instead of reading as a revert.
+        let error = call_bundle(64 * 1024).await.unwrap_err();
+        assert!(
+            matches!(
+                error.as_invalid_transaction(),
+                Some(RpcInvalidTransactionError::MemoryLimitOutOfGas)
+            ),
+            "{error:?}"
+        );
     }
 }
