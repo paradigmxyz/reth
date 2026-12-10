@@ -12,7 +12,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["std"], optional = true }
 reth-mdbx-sys.workspace = true
 
 bitflags.workspace = true
@@ -24,11 +23,13 @@ smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+dashmap = { workspace = true, features = ["inline"], optional = true }
+
 [features]
-fuzz = ["reth-concurrency?/fuzz"]
+fuzz = []
 default = []
 return-borrowed = []
-read-tx-timeouts = ["dep:reth-concurrency"]
+read-tx-timeouts = ["dep:dashmap"]
 
 [dev-dependencies]
 tempfile.workspace = true

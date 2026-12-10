@@ -120,12 +120,16 @@ impl TxnManager {
 }
 
 #[cfg(feature = "read-tx-timeouts")]
+#[allow(
+    clippy::disallowed_types,
+    reason = "The timeout monitor stays native until its runtime migration."
+)]
 mod read_transactions {
     use crate::{
         environment::EnvPtr, error::mdbx_result, transaction::TransactionPtr,
         txn_manager::TxnManager,
     };
-    use reth_concurrency::sync::dashmap::{DashMap, DashSet};
+    use dashmap::{DashMap, DashSet};
     use std::{
         backtrace::Backtrace,
         ops::Deref,
