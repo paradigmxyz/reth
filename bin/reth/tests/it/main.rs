@@ -4,10 +4,19 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
-use reth_db::{mdbx::DatabaseArguments, open_db, tables, transaction::DbTx, Database};
+use reth_db::{
+    cursor::DbCursorRO, mdbx::DatabaseArguments, open_db, open_db_read_only, table::Table, tables,
+    transaction::DbTx, Database, RawTable, TableRawRow,
+};
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 mod db;
 mod download;
@@ -410,6 +419,73 @@ fn import_strict_with_filtered_receipts() {
     assert!(tx.get::<tables::Receipts>(6).unwrap().is_some());
     assert!(tx.get::<tables::Receipts>(7).unwrap().is_none());
     assert!(tx.get::<tables::Receipts>(11).unwrap().is_some());
+}
+
+fn table_rows<T: Table>(tx: &impl DbTx) -> Vec<TableRawRow<T>> {
+    tx.cursor_read::<RawTable<T>>().unwrap().walk(None).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn import_strict_resumes_after_process_kill() {
+    let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
+    for storage in ["--storage.v2=false", "--storage.v2=true"] {
+        let (reference, output) = strict_import(33, None, storage, |_| {});
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let blocks = fs::read(reference.path().join("blocks.rlp")).unwrap();
+        let mut tail = blocks.as_slice();
+        for _ in 0..32 {
+            Block::decode_sealed(&mut tail).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("reth.toml"), "[stages.execution]\nmax_blocks = 1\n").unwrap();
+        let file = dir.path().join("blocks.rlp");
+        fs::write(&file, &blocks[..blocks.len() - tail.len()]).unwrap();
+        let chain = genesis.to_str().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        let common = ["--chain", chain, "--datadir", datadir, "--db.growth-step=2MB", storage];
+        reth_ok(&[&["init"][..], &common].concat());
+        let args = [&["import", "--fail-on-invalid-block"][..], &common, &[file.to_str().unwrap()]]
+            .concat();
+
+        // Watch a committed Merkle checkpoint so the crash happens between genesis and the tip.
+        let db = open_db_read_only(dir.path().join("db"), DatabaseArguments::test()).unwrap();
+        let mut child = Command::new(RETH).args(&args).stdout(Stdio::null()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let verified = || {
+            db.tx()
+                .unwrap()
+                .get::<tables::StageCheckpoints>("MerkleExecute".into())
+                .unwrap()
+                .unwrap_or_default()
+                .block_number
+        };
+        while verified() == 0 && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(child.try_wait().unwrap().is_none(), "strict import exited before interruption");
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        let checkpoint = verified();
+        assert!((1..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
+        drop(db);
+
+        // Startup checks the interrupted database. The remaining RLP starts after its header tip.
+        fs::write(&file, tail).unwrap();
+        reth_ok(&args);
+        assert_stage_heights(dir.path(), &["Headers", "Execution", "MerkleExecute", "Finish"], 33);
+        let state = |dir: &Path| {
+            let db = open_db_read_only(dir.join("db"), DatabaseArguments::test()).unwrap();
+            let tx = db.tx().unwrap();
+            (
+                table_rows::<tables::HashedAccounts>(&tx),
+                table_rows::<tables::HashedStorages>(&tx),
+                table_rows::<tables::AccountsTrie>(&tx),
+                table_rows::<tables::StoragesTrie>(&tx),
+            )
+        };
+        assert_eq!(state(dir.path()), state(reference.path()));
+    }
 }
 
 #[test]
