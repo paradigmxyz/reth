@@ -37,26 +37,16 @@ pub(crate) async fn fetch_missing_columns<P, N>(
         let mut pending = order.clone();
         loop {
             pending.retain(|hash| missing.contains_key(hash));
-            if pending.is_empty() {
-                break
-            }
-            let batch = pending.len().min(MAX_INDEXED_CELL_HASHES);
-            let hashes = pending[..batch].to_vec();
-            // Data columns are asked first, so a peer out of parity budget still serves them.
-            let masks = hashes
+            let Some(first) = pending.first() else { break };
+            // Samples asked the same columns share a request, as eth/72 peers only take one mask.
+            let mask = next_columns(missing[first]);
+            let hashes = pending
                 .iter()
-                .map(|hash| {
-                    let data = missing[hash].intersection(BlobCellMask::DATA_COLUMNS);
-                    if data.count() > 0 { data } else { missing[hash] }.to_b128()
-                })
-                .collect();
-            let request = match GetCells::from_masks(hashes, masks) {
-                Ok(request) => request,
-                Err(err) => {
-                    error!(target: "net::tx", %err, "building a delta columns request failed");
-                    return
-                }
-            };
+                .filter(|hash| next_columns(missing[*hash]) == mask)
+                .take(MAX_INDEXED_CELL_HASHES)
+                .copied()
+                .collect::<Vec<_>>();
+            let request = GetCells { hashes: hashes.clone(), cell_mask: mask.to_b128().into() };
             let (tx, rx) = oneshot::channel();
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
@@ -64,7 +54,7 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
-            let mut completed = false;
+            let mut served = false;
             let stored = stored.await.unwrap_or_else(|err| {
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
@@ -74,20 +64,33 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                 // A sample that left the pool needs nothing more.
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
+                served |= rest.intersection(mask).count() == 0;
                 *lacking = rest;
                 if rest.count() == 0 {
-                    completed |= missing.remove(&hash).is_some();
+                    missing.remove(&hash);
                 }
             }
-            // A reply cut at the peer's limits has it asked for the rest of the batch, but only
-            // once it completed a sample, so a stalling peer can't hold the fetch.
-            if !completed {
-                pending.drain(..batch);
+            // A reply cut at the peer's limits has it asked for the rest, but only once it served
+            // every column asked of a sample, at most twice per sample, so a stalling peer can't
+            // hold the fetch.
+            if !served {
+                pending.retain(|hash| !hashes.contains(hash));
             }
         }
         if missing.is_empty() {
             break
         }
+    }
+}
+
+// Returns the columns asked next of a sample `lacking` them: its data columns first, which peers
+// serve without computing parity cells, then the rest.
+const fn next_columns(lacking: BlobCellMask) -> BlobCellMask {
+    let data = lacking.intersection(BlobCellMask::DATA_COLUMNS);
+    if data.count() > 0 {
+        data
+    } else {
+        lacking
     }
 }
 
@@ -229,8 +232,7 @@ mod tests {
         // The gained columns lie on both sides of the kept ones, so the cells merge in order.
         let gained = BlobCellMask::from_bits(1 << 69 | 1 << 80);
         let low = gained.first(1);
-        // The first sample already holds a gained column, as after the custody contracted.
-        let (first, first_cells) = add_sample(&pool, 0, kept.union(low), true).await;
+        let (first, first_cells) = add_sample(&pool, 0, kept, true).await;
         let (second, second_cells) = add_sample(&pool, 1, kept, true).await;
         let (closed, _) = peer();
         let (invalid, mut invalid_rx) = peer();
@@ -239,8 +241,8 @@ mod tests {
         let (rest, mut rest_rx) = peer();
         let (unused, mut unused_rx) = peer();
         let high = gained.difference(low);
-        // Each sample is asked for the columns it lacks.
-        let both = [(first, high), (second, gained)];
+        // Samples lacking the same columns share a request.
+        let both = [(first, gained), (second, gained)];
         let providers = vec![closed, invalid, silent, short, rest, unused];
         let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
             pool.clone(),

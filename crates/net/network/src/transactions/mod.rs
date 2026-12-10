@@ -94,7 +94,6 @@ use reth_transaction_pool::{
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
 use std::{
-    mem,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -382,7 +381,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     /// backfill only sees pooled samples.
     importing_samples: B256Set,
     /// Imported samples the next backfill checks, without scanning the pool.
-    imported_samples: Vec<TxHash>,
+    imported_samples: B256Set,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -638,7 +637,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         self.transactions_by_peers.remove(&hash);
         // A custody change while a sample was imported missed it, so the next backfill checks it.
         if self.importing_samples.remove(&hash) {
-            self.imported_samples.push(hash);
+            self.imported_samples.insert(hash);
         }
         // An imported blob transaction no longer needs the cells eth/72 peers announced.
         self.blob_fetcher.remove(&hash);
@@ -1816,7 +1815,7 @@ where
                     let all = self.pool.all_transactions();
                     self.sample_missing_columns(custody, all.pending.into_iter().chain(all.queued))
                 } else if !self.imported_samples.is_empty() {
-                    let imported = self.pool.get_all(mem::take(&mut self.imported_samples));
+                    let imported = self.pool.get_all(self.imported_samples.drain().collect());
                     self.sample_missing_columns(custody, imported)
                 } else {
                     None
@@ -3066,18 +3065,22 @@ mod tests {
         };
         let second = request.hashes[0];
         // The later gain asks each sample for its own gap, with the gained columns the second
-        // sample missed.
-        let PeerRequest::GetCells { request, response } =
-            poll_until(&mut manager, |_| rx.try_recv().ok()).await
-        else {
-            panic!("expected a GetCells request")
-        };
-        assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
-        for (index, hash) in request.hashes.iter().enumerate() {
-            let lacking = if *hash == second { gained.union(later) } else { later };
-            assert_eq!(request.cell_mask(index).unwrap(), lacking);
+        // sample missed, in one shared-mask request per gap as eth/72 peers need.
+        let mut asked = B256Set::default();
+        for _ in 0..2 {
+            let PeerRequest::GetCells { request, response } =
+                poll_until(&mut manager, |_| rx.try_recv().ok()).await
+            else {
+                panic!("expected a GetCells request")
+            };
+            assert!(!request.cell_mask.is_indexed());
+            let [hash] = request.hashes[..] else { panic!("expected one sample per gap") };
+            let lacking = if hash == second { gained.union(later) } else { later };
+            assert_eq!(request.cell_mask(0).unwrap(), lacking);
+            asked.insert(hash);
+            response.send(Ok(reply(&request, 1))).unwrap();
         }
-        response.send(Ok(reply(&request, request.hashes.len()))).unwrap();
+        assert_eq!(asked, both);
         let columns = custody.union(gained).union(later);
         for &hash in &both {
             let stored = poll_until(&mut manager, |manager| {
@@ -3106,11 +3109,20 @@ mod tests {
         manager.pool.blob_store().insert_cells(late, sample).unwrap();
         manager.import_verified_blob_transactions(vec![(peer_id, tx)]);
         let _ = manager.poll_unpin(&mut cx);
-        let Ok(PeerRequest::GetCells { request, .. }) = rx.try_recv() else {
+        let Ok(PeerRequest::GetCells { request, response }) = rx.try_recv() else {
             panic!("expected a GetCells request")
         };
         assert_eq!(request.hashes, [late]);
         assert_eq!(request.cell_mask(0).unwrap(), BlobCellMask::ALL.first(1));
+        // The peer that served them is asked for the parity columns next.
+        response.send(Ok(reply(&request, 1))).unwrap();
+        let PeerRequest::GetCells { request, .. } =
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        assert_eq!(request.hashes, [late]);
+        assert_eq!(request.cell_mask(0).unwrap(), gained.union(later));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
