@@ -466,8 +466,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for Id<'a> {
 const MAX_INVALID_PARAMS_MESSAGE: usize = 1024;
 
 fn invalid_params(e: impl ToString) -> ErrorObjectOwned {
-    let mut message = e.to_string();
-    message.truncate(message.floor_char_boundary(MAX_INVALID_PARAMS_MESSAGE));
+    let message = e.to_string();
+    // Copy the kept prefix: truncating in place would keep the full message's allocation.
+    let message = &message[..message.floor_char_boundary(MAX_INVALID_PARAMS_MESSAGE)];
     ErrorObject::owned(ErrorCode::InvalidParams.code(), message, None::<()>)
 }
 

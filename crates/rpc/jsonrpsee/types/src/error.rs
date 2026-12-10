@@ -322,7 +322,8 @@ pub fn reject_too_big_response(limit: usize) -> ErrorObjectOwned {
 
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
-    use super::{ErrorCode, ErrorObject};
+    use super::{ErrorCode, ErrorObject, StdCow};
+    use crate::Params;
 
     #[test]
     fn deserialize_works() {
@@ -374,5 +375,14 @@ mod tests {
         let data = serde_json::value::to_raw_value(&"not vegan").unwrap();
         let ser = serde_json::to_string(&ErrorObject::owned(-32699, "food", Some(data))).unwrap();
         assert_eq!(exp, ser);
+    }
+
+    // A truncated invalid-params message keeps only its own bytes, not the whole formatted error.
+    #[test]
+    fn invalid_params_message_drops_the_full_text() {
+        let params = format!(r#"["{}"]"#, "a".repeat(1 << 20));
+        let err = Params::new(Some(&params)).sequence().next::<u64>().unwrap_err();
+        let StdCow::Owned(message) = &err.message else { panic!("borrowed message") };
+        assert_eq!(message.capacity(), message.len());
     }
 }
