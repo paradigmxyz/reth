@@ -7,6 +7,7 @@ use alloy_consensus::{
 use alloy_eips::eip1559::INITIAL_BASE_FEE;
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
+use assert_matches::assert_matches;
 use reth_chainspec::{
     ChainSpecBuilder, ChainSpecProvider, EthereumHardfork, ForkCondition, MAINNET,
 };
@@ -44,7 +45,7 @@ use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
     stages::{slot_preimages::SlotPreimages, FinishStage},
 };
-use reth_stages_api::{Pipeline, StageSet};
+use reth_stages_api::{Pipeline, PipelineError, StageError, StageSet};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::{
     StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
@@ -101,7 +102,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(vec![scenario.blocks[0].clone()]),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -134,7 +134,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         ]),
         local_head,
         2..=2,
-        2,
     )
     .await?;
 
@@ -153,7 +152,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(scenario.blocks),
         third_local_head,
         3..=3,
-        3,
     )
     .await?;
 
@@ -187,7 +185,6 @@ async fn test_pipeline_v2_prefunded_create2_selfdestruct_does_not_create_storage
         create_file_client_from_blocks(vec![scenario.block]),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -214,7 +211,9 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
     let (pipeline_provider_factory, pipeline_genesis) =
         init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
 
-    let mut pipeline = run_pipeline_range(
+    let runtime = reth_tasks::Runtime::test();
+    let mut pipeline = build_pipeline_range(
+        &runtime,
         pipeline_provider_factory.clone(),
         create_file_client_from_blocks(vec![
             scenario.blocks[0].clone(),
@@ -222,9 +221,12 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
         ]),
         pipeline_genesis,
         1..=2,
-        2,
-    )
-    .await?;
+    );
+    assert_matches!(
+        pipeline.run_until_with_state_root_checks().await,
+        Err(PipelineError::Stage(StageError::RetryBlockRange(Some(2))))
+    );
+    pipeline.run().await?;
 
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 2, "pipeline should sync blocks 1..=2");
@@ -266,7 +268,6 @@ async fn test_pipeline_v2_single_batch_reverted_slot_then_selfdestruct_changeset
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=3,
-        3,
     )
     .await?;
 
@@ -301,7 +302,6 @@ async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=6,
-        6,
     )
     .await?;
 
@@ -344,7 +344,6 @@ async fn test_pipeline_v2_single_batch_same_address_recreate_and_write_same_bloc
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=5,
-        5,
     )
     .await?;
 
@@ -385,7 +384,6 @@ async fn test_pipeline_v2_single_block_intra_block_and_intra_tx_wipes_use_plain_
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -1306,19 +1304,29 @@ fn create_file_client_from_blocks(blocks: Vec<SealedBlock<Block>>) -> Arc<FileCl
     Arc::new(FileClient::from_blocks(blocks))
 }
 
-fn build_pipeline_without_history<H, B>(
+fn build_pipeline_range(
+    runtime: &reth_tasks::Runtime,
     provider_factory: TestProviderFactory,
-    header_downloader: H,
-    body_downloader: B,
-    max_block: u64,
-    tip: B256,
-) -> Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>
-where
-    H: HeaderDownloader<Header = Header> + 'static,
-    B: BodyDownloader<Block = Block> + 'static,
-{
+    file_client: Arc<FileClient<Block>>,
+    local_head: reth_primitives_traits::SealedHeader<Header>,
+    download_range: std::ops::RangeInclusive<u64>,
+) -> Pipeline<reth_provider::test_utils::MockNodeTypesWithDB> {
+    let tip = file_client.tip().expect("tip");
     let consensus = NoopConsensus::arc();
     let stages_config = StageConfig::default();
+
+    let mut header_downloader = ReverseHeadersDownloaderBuilder::new(stages_config.headers)
+        .build(file_client.clone(), consensus.clone())
+        .into_task_with(runtime);
+    header_downloader.update_local_head(local_head);
+    header_downloader.update_sync_target(SyncTarget::Tip(tip));
+
+    let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
+        .build(file_client, consensus.clone(), provider_factory.clone())
+        .into_task_with(runtime);
+    let max_block = *download_range.end();
+    body_downloader.set_download_range(download_range).expect("set download range");
+
     let evm_config = EthEvmConfig::new(provider_factory.chain_spec());
 
     let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
@@ -1358,35 +1366,12 @@ async fn run_pipeline_range(
     file_client: Arc<FileClient<Block>>,
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
-    max_block: u64,
-) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
+) -> Result<(), PipelineError> {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
-    let tip = file_client.tip().expect("tip");
-    let consensus = NoopConsensus::arc();
-    let stages_config = StageConfig::default();
     let runtime = reth_tasks::Runtime::test();
-
-    let mut header_downloader = ReverseHeadersDownloaderBuilder::new(stages_config.headers)
-        .build(file_client.clone(), consensus.clone())
-        .into_task_with(&runtime);
-    header_downloader.update_local_head(local_head);
-    header_downloader.update_sync_target(SyncTarget::Tip(tip));
-
-    let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
-        .build(file_client, consensus, provider_factory.clone())
-        .into_task_with(&runtime);
-    body_downloader.set_download_range(download_range).expect("set download range");
-
-    let pipeline = build_pipeline_without_history(
-        provider_factory,
-        header_downloader,
-        body_downloader,
-        max_block,
-        tip,
-    );
-    let (pipeline, result) = pipeline.run_as_fut(None).await;
-    result?;
-    Ok(pipeline)
+    build_pipeline_range(&runtime, provider_factory, file_client, local_head, download_range)
+        .run()
+        .await
 }
 
 /// Builds tiny runtime bytecode that branches on calldata:

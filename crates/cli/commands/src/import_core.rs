@@ -188,13 +188,8 @@ where
         if import_config.fail_on_invalid_block {
             let run = async {
                 if !import_config.no_state {
-                    verify_chunk_state_roots(
-                        &mut pipeline,
-                        &provider_factory,
-                        &config.prune.segments,
-                        tip.number,
-                    )
-                    .await?;
+                    verify_chunk_state_roots(&mut pipeline, &provider_factory, config, tip.number)
+                        .await?;
                 }
                 pipeline.run().await
             };
@@ -336,7 +331,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
 async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
     factory: &ProviderFactory<N>,
-    prune_modes: &PruneModes,
+    config: &Config,
     tip: BlockNumber,
 ) -> Result<(), PipelineError> {
     if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
@@ -349,7 +344,7 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
     let mut verified =
         provider.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default().block_number;
     let can_batch = executed == verified &&
-        *prune_modes == PruneModes::default() &&
+        config.prune.segments == PruneModes::default() &&
         *provider.prune_modes_ref() == PruneModes::default();
     drop(provider);
 
@@ -360,6 +355,9 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
             verify_single_block(pipeline, block).await?;
         }
     } else {
+        // Execution counts blocks by their zero-based offset from the batch start.
+        let max_offset =
+            config.stages.execution.max_blocks.unwrap_or(u64::MAX).min(STATE_ROOT_BATCH_SIZE - 1);
         let mut replay_at = None;
         while verified < tip {
             let next = verified + 1;
@@ -370,9 +368,7 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
                 continue
             }
 
-            let end = verified
-                .saturating_add(STATE_ROOT_BATCH_SIZE)
-                .min(replay_at.map_or(tip, |block| block - 1));
+            let end = next.saturating_add(max_offset).min(replay_at.map_or(tip, |block| block - 1));
             pipeline.set_max_block(end);
             match pipeline.run_until_with_state_root_checks().await {
                 Err(PipelineError::Stage(StageError::RetryBlockRange(Some(block))))

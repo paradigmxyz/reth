@@ -1115,18 +1115,6 @@ where
         evm_config: &Evm,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
         database: impl DynDatabase,
-    ) -> Result<
-        (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
-        BlockExecutionError,
-    > {
-        Self::execute_block_with_database_and_state_hook(evm_config, block, database, None)
-    }
-
-    #[expect(clippy::type_complexity)]
-    fn execute_block_with_database_and_state_hook(
-        evm_config: &Evm,
-        block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
-        database: impl DynDatabase,
         state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
     ) -> Result<
         (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
@@ -1154,6 +1142,25 @@ where
         let (output, block_access_list) = executor.finish_with_block_access_list()?;
         Ok((output, block_access_list))
     }
+
+    fn execute_one_with_hooks(
+        &mut self,
+        block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
+        state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
+        inspect: impl FnOnce(&BundleState),
+    ) -> Result<BlockExecutionResult<ReceiptTy<Evm::Primitives>>, BlockExecutionError> {
+        let (output, bal) = Self::execute_block_with_database(
+            &self.evm_config,
+            block,
+            &mut self.batch_database,
+            state_hook,
+        )?;
+        self.block_access_list = bal;
+        self.batch_database.commit_source(&BundleSource(&output.state));
+        inspect(&output.state);
+        self.batch_state.extend(output.state);
+        Ok(output.result)
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1170,7 +1177,7 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
-        self.execute_one_with_block_state(block, |_| {})
+        self.execute_one_with_hooks(block, None, |_| {})
     }
 
     fn execute_one_with_block_state(
@@ -1178,16 +1185,7 @@ where
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         inspect: impl FnOnce(&BundleState),
     ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
-        let (output, block_access_list) =
-            Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
-        self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        inspect(&output.state);
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
-
-        Ok(output.result)
+        self.execute_one_with_hooks(block, None, inspect)
     }
 
     fn execute_one_with_state_hook<F>(
@@ -1198,19 +1196,7 @@ where
     where
         F: FnMut(StateUpdate) + Send + 'static,
     {
-        let (output, block_access_list) = Self::execute_block_with_database_and_state_hook(
-            &self.evm_config,
-            block,
-            &mut self.batch_database,
-            Some(Box::new(state_hook)),
-        )?;
-        self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
-
-        Ok(output.result)
+        self.execute_one_with_hooks(block, Some(Box::new(state_hook)), |_| {})
     }
 
     fn execute(
@@ -1219,7 +1205,8 @@ where
     ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) = Self::execute_block_with_database(&evm_config, block, batch_database)?;
+        let (output, _) =
+            Self::execute_block_with_database(&evm_config, block, batch_database, None)?;
         Ok(Self::merge_batch_output(batch_state, output))
     }
 
@@ -1232,7 +1219,7 @@ where
         F: FnMut(StateUpdate) + Send + 'static,
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) = Self::execute_block_with_database_and_state_hook(
+        let (output, _) = Self::execute_block_with_database(
             &evm_config,
             block,
             batch_database,

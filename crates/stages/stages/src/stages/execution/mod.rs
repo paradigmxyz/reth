@@ -347,7 +347,7 @@ where
             let execute_start = Instant::now();
 
             let view = LatestStateProviderRef::new(provider);
-            let mut delta = None;
+            let mut delta = Err(StageError::RetryBlockRange(None));
             let result = self.metrics.metered_one(&block, |input| {
                 let result = if overlay.is_some() {
                     // Pre-Cancun storage wipes need the plain slot keys written by prior blocks.
@@ -362,11 +362,13 @@ where
                         return Err(StageError::RetryBlockRange(Some(block_number)))
                     }
                     executor.execute_one_with_block_state(input, |changes| {
-                        if !needs_preimages ||
-                            !changes.reverts.iter().flatten().any(|(_, r)| r.wipe_storage)
+                        delta = if needs_preimages &&
+                            changes.reverts.iter().flatten().any(|(_, r)| r.wipe_storage)
                         {
-                            delta = Some(view.hashed_post_state(changes));
-                        }
+                            Err(StageError::RetryBlockRange(Some(block_number)))
+                        } else {
+                            view.hashed_post_state(changes).map_err(StageError::from)
+                        };
                     })
                 } else {
                     executor.execute_one(input)
@@ -397,7 +399,7 @@ where
                 })
             }
             if let Some(overlay) = &mut overlay {
-                let changes = delta.ok_or(StageError::RetryBlockRange(None))??.into_sorted();
+                let changes = delta?.into_sorted();
                 let prefixes = changes.construct_prefix_sets();
                 Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&changes);
                 // Reuse the previous block's trie nodes. Only paths touched by this block

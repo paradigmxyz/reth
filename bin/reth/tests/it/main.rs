@@ -335,14 +335,22 @@ fn import_unwind_below_current_chunk() {
 
 #[test]
 fn import_checks_intermediate_state_roots_in_strict_mode() {
-    for (count, bad_state, bad_receipts, expected) in [
-        (3, None, None, None),
-        (3, Some(2), None, Some(("MerkleExecute", 2))),
+    for (count, max_blocks, bad_state, bad_receipts, expected) in [
+        (3, None, None, None, None),
+        (3, Some(1), None, None, None),
+        (3, None, Some(2), None, Some(("MerkleExecute", 2))),
         // Receipts roots are checked from block 9 (Byzantium) in this fixture.
-        (12, Some(10), Some(11), Some(("MerkleExecute", 10))),
-        (12, Some(11), Some(10), Some(("Execution", 10))),
+        (12, None, Some(10), Some(11), Some(("MerkleExecute", 10))),
+        (12, None, Some(11), Some(10), Some(("Execution", 10))),
     ] {
         let dir = tempfile::tempdir().unwrap();
+        if let Some(limit) = max_blocks {
+            fs::write(
+                dir.path().join("reth.toml"),
+                format!("[stages.execution]\nmax_blocks = {limit}\n"),
+            )
+            .unwrap();
+        }
         write_import_blocks(dir.path(), count, |block| {
             if bad_state == Some(block.header.number) {
                 block.header.state_root[0] ^= 1;
@@ -369,7 +377,12 @@ fn import_checks_intermediate_state_roots_in_strict_mode() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let Some((stage, height)) = expected else {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(stdout.matches("Finished executing block range").count(), 1, "{stdout}");
+            let batches = if max_blocks.is_some() { 2 } else { 1 };
+            assert_eq!(
+                stdout.matches("Finished executing block range").count(),
+                batches,
+                "{stdout}"
+            );
             continue
         };
         assert_eq!(output.status.code(), Some(1));
