@@ -56,7 +56,7 @@ reth-payload-builder = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-testing-utils.workspace = true
 alloy-rlp.workspace = true
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 reth-tasks = { workspace = true, features = ["test-utils"] }
 
 assert_matches.workspace = true

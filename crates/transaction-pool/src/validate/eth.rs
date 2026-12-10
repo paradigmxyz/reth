@@ -2,15 +2,15 @@
 
 use super::constants::DEFAULT_MAX_TX_INPUT_BYTES;
 use crate::{
-    blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
+    blobstore::{BlobStore, PooledBlobSidecar},
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
     },
     metrics::TxPoolValidationMetrics,
     traits::TransactionOrigin,
     validate::ValidTransaction,
-    Address, EthBlobTransactionSidecar, EthPoolTransaction, LocalTransactionConfig,
-    TransactionValidationOutcome, TransactionValidationTaskExecutor, TransactionValidator,
+    Address, EthPoolTransaction, LocalTransactionConfig, TransactionValidationOutcome,
+    TransactionValidationTaskExecutor, TransactionValidator,
 };
 
 use alloy_consensus::{
@@ -20,16 +20,13 @@ use alloy_consensus::{
     },
     BlockHeader,
 };
-use alloy_eips::{
-    eip4844::env_settings::EnvKzgSettings, eip7840::BlobParams, merge::SLOT_DURATION_SECS, BlockId,
-};
+use alloy_eips::{eip7840::BlobParams, BlockId};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
     parking_lot::{RwLock, RwLockReadGuard},
-    time::Instant,
 };
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
@@ -41,7 +38,18 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
+use std::{fmt, marker::PhantomData, sync::Arc};
+
+#[cfg(feature = "c-kzg")]
+use crate::{blobstore::cells::to_full_sidecar, EthBlobTransactionSidecar};
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::env_settings::EnvKzgSettings;
+#[cfg(feature = "c-kzg")]
+use alloy_eips::merge::SLOT_DURATION_SECS;
+#[cfg(feature = "c-kzg")]
+use reth_concurrency::sync::time::Instant;
+#[cfg(feature = "c-kzg")]
+use std::time::SystemTime;
 
 /// Additional stateless validation function signature.
 ///
@@ -80,6 +88,7 @@ pub struct EthTransactionValidator<Client, T, Evm> {
     /// The chain ID transactions must use.
     chain_id: u64,
     /// Blobstore used for fetching re-injected blob transactions.
+    #[cfg_attr(not(feature = "c-kzg"), expect(dead_code))]
     blob_store: Box<dyn BlobStore>,
     /// tracks activated forks relevant for transaction validation
     fork_tracker: ForkTracker,
@@ -102,6 +111,7 @@ pub struct EthTransactionValidator<Client, T, Evm> {
     /// For legacy and EIP-2930 transactions the gas price is used as the priority fee.
     minimum_priority_fee: Option<u128>,
     /// Stores the setup and parameters needed for validating KZG proofs.
+    #[cfg(feature = "c-kzg")]
     kzg_settings: EnvKzgSettings,
     /// How to handle [`TransactionOrigin::Local`](TransactionOrigin) transactions.
     local_transactions_config: LocalTransactionConfig,
@@ -218,6 +228,7 @@ impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
     }
 
     /// Returns the setup and parameters needed for validating KZG proofs.
+    #[cfg(feature = "c-kzg")]
     pub const fn kzg_settings(&self) -> &EnvKzgSettings {
         &self.kzg_settings
     }
@@ -800,6 +811,7 @@ where
     }
 
     /// Validates EIP-4844 blob sidecar data and returns the extracted sidecar, if any.
+    #[cfg(feature = "c-kzg")]
     pub fn validate_eip4844(
         &self,
         transaction: &mut Tx,
@@ -908,6 +920,19 @@ where
         Ok(maybe_blob_sidecar)
     }
 
+    /// Rejects EIP-4844 transactions, since validating blob sidecars needs the `c-kzg` feature.
+    #[cfg(not(feature = "c-kzg"))]
+    pub fn validate_eip4844(
+        &self,
+        transaction: &mut Tx,
+    ) -> Result<Option<PooledBlobSidecar>, InvalidPoolTransactionError> {
+        if transaction.is_eip4844() {
+            self.validation_metrics.invalid_4844.increment(1);
+            return Err(InvalidTransactionError::Eip4844Disabled.into());
+        }
+        Ok(None)
+    }
+
     /// Returns recovered authorities from authorizations for this chain or all chains.
     fn recover_authorities(&self, transaction: &Tx) -> std::option::Option<Vec<Address>> {
         transaction.authorization_list().map(|auths| {
@@ -995,6 +1020,7 @@ where
     }
 
     /// Returns whether EIP-7594 sidecars are allowed
+    #[cfg(feature = "c-kzg")]
     fn allow_7594_sidecars(&self) -> bool {
         let tip_timestamp = self.fork_tracker.tip_timestamp();
 
@@ -1105,6 +1131,7 @@ pub struct EthTransactionValidatorBuilder<Client, Evm> {
     additional_tasks: usize,
 
     /// Stores the setup and parameters needed for validating KZG proofs.
+    #[cfg(feature = "c-kzg")]
     kzg_settings: EnvKzgSettings,
     /// How to handle [`TransactionOrigin::Local`](TransactionOrigin) transactions.
     local_transactions_config: LocalTransactionConfig,
@@ -1155,6 +1182,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             evm_config,
             minimum_priority_fee: None,
             additional_tasks: 1,
+            #[cfg(feature = "c-kzg")]
             kzg_settings: EnvKzgSettings::Default,
             local_transactions_config: Default::default(),
             max_tx_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
@@ -1320,6 +1348,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
     }
 
     /// Sets the [`EnvKzgSettings`] to use for validating KZG proofs.
+    #[cfg(feature = "c-kzg")]
     pub fn kzg_settings(mut self, kzg_settings: EnvKzgSettings) -> Self {
         self.kzg_settings = kzg_settings;
         self
@@ -1402,6 +1431,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             block_gas_limit,
             tx_fee_cap,
             minimum_priority_fee,
+            #[cfg(feature = "c-kzg")]
             kzg_settings,
             local_transactions_config,
             max_tx_input_bytes,
@@ -1441,6 +1471,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             tx_fee_cap,
             minimum_priority_fee,
             blob_store: Box::new(blob_store),
+            #[cfg(feature = "c-kzg")]
             kzg_settings,
             local_transactions_config,
             max_tx_input_bytes,
@@ -1634,29 +1665,34 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
-        error::PoolErrorKind,
-        test_utils::TransactionBuilder,
-        traits::PoolTransaction,
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        blobstore::InMemoryBlobStore, error::PoolErrorKind, test_utils::TransactionBuilder,
+        traits::PoolTransaction, CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
-    use alloy_consensus::{
-        Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar,
-    };
+    use alloy_consensus::{Header, Transaction};
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
-        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_primitives_traits::{Recovered, SignedTransaction};
+    use reth_primitives_traits::SignedTransaction;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+    #[cfg(feature = "c-kzg")]
+    use crate::blobstore::BlobTransactionCellSidecar;
+    #[cfg(feature = "c-kzg")]
+    use alloy_consensus::{SignableTransaction, TxEip4844, TxEip4844WithSidecar};
+    #[cfg(feature = "c-kzg")]
+    use alloy_eips::{
+        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
+        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+    };
+    #[cfg(feature = "c-kzg")]
+    use reth_primitives_traits::Recovered;
 
     fn test_evm_config() -> EthEvmConfig {
         EthEvmConfig::mainnet()
@@ -2557,6 +2593,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "c-kzg")]
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_tx_fetched_as_cells() {

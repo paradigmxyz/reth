@@ -2,9 +2,11 @@
 
 use std::any::Any;
 
-use alloy_eips::eip4844::BlobTransactionValidationError;
 use alloy_primitives::{Address, TxHash, U256};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::BlobTransactionValidationError;
 
 /// Transaction pool result type.
 pub type PoolResult<T> = Result<T, PoolError>;
@@ -202,6 +204,7 @@ pub enum Eip4844PoolTransactionError {
         permitted: u64,
     },
     /// Thrown if validating the blob sidecar for the transaction failed.
+    #[cfg(feature = "c-kzg")]
     #[error(transparent)]
     InvalidEip4844Blob(BlobTransactionValidationError),
     /// EIP-4844 transactions are only accepted if they're gapless, meaning the previous nonce of
@@ -405,6 +408,7 @@ impl InvalidPoolTransactionError {
                         // unable to find the previously extracted blob
                         false
                     }
+                    #[cfg(feature = "c-kzg")]
                     Eip4844PoolTransactionError::InvalidEip4844Blob(_) => {
                         // This is only reachable when the blob is invalid
                         true
@@ -453,16 +457,17 @@ impl InvalidPoolTransactionError {
     /// hash itself may be valid when fetched from another peer.
     #[inline]
     pub const fn is_bad_blob_sidecar(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Eip4844(
                 Eip4844PoolTransactionError::MissingEip4844BlobSidecar |
-                    Eip4844PoolTransactionError::InvalidEip4844Blob(_) |
-                    Eip4844PoolTransactionError::UnexpectedEip7594SidecarBeforeOsaka |
-                    Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka |
-                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed
-            )
-        )
+                Eip4844PoolTransactionError::UnexpectedEip7594SidecarBeforeOsaka |
+                Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka |
+                Eip4844PoolTransactionError::Eip7594SidecarDisallowed,
+            ) => true,
+            #[cfg(feature = "c-kzg")]
+            Self::Eip4844(Eip4844PoolTransactionError::InvalidEip4844Blob(_)) => true,
+            _ => false,
+        }
     }
 
     /// Returns true if this is a [`Self::Consensus`] variant.
@@ -541,6 +546,7 @@ mod tests {
         assert!(err.downcast_other_ref::<E>().is_some());
     }
 
+    #[cfg(feature = "c-kzg")]
     #[test]
     fn bad_blob_sidecar_detection() {
         let err = PoolError::new(

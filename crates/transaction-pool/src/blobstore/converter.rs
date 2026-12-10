@@ -1,8 +1,13 @@
-use alloy_consensus::{BlobTransactionSidecar, EnvKzgSettings};
+use alloy_consensus::BlobTransactionSidecar;
 use alloy_eips::eip7594::BlobTransactionSidecarEip7594;
+
+#[cfg(feature = "c-kzg")]
+use alloy_consensus::EnvKzgSettings;
+#[cfg(feature = "c-kzg")]
 use tokio::sync::Semaphore;
 
 // We allow up to 5 concurrent conversions to avoid excessive memory usage.
+#[cfg(feature = "c-kzg")]
 static SEMAPHORE: Semaphore = Semaphore::const_new(5);
 
 /// A simple semaphore-based blob sidecar converter.
@@ -17,6 +22,7 @@ impl BlobSidecarConverter {
     }
 
     /// Converts the blob sidecar to the EIP-7594 format.
+    #[cfg(feature = "c-kzg")]
     pub async fn convert(
         &self,
         sidecar: BlobTransactionSidecar,
@@ -29,5 +35,16 @@ impl BlobSidecarConverter {
         .await
         .ok()?
         .ok()
+    }
+
+    /// Converts the blob sidecar to the EIP-7594 format.
+    ///
+    /// Computing cell proofs needs KZG, so this always returns `None` without it.
+    #[cfg(not(feature = "c-kzg"))]
+    pub async fn convert(
+        &self,
+        _sidecar: BlobTransactionSidecar,
+    ) -> Option<BlobTransactionSidecarEip7594> {
+        None
     }
 }

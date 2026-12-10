@@ -32,7 +32,7 @@ reth-node-api.workspace = true
 [dev-dependencies]
 reth-tracing.workspace = true
 reth-chainspec.workspace = true
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 alloy-genesis.workspace = true
 tokio.workspace = true
 

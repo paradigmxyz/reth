@@ -2,22 +2,23 @@
 //! be verified.
 
 use super::error::StoreError;
-use alloy_eips::{
-    eip4844::{
-        c_kzg::{self, CkzgError},
-        env_settings::EnvKzgSettings,
-        BlobTransactionValidationError,
-    },
-    eip7594::{
-        BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
-        MAX_BLOBS_PER_TX_FUSAKA,
-    },
+use alloy_eips::eip7594::{
+    BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+    MAX_BLOBS_PER_TX_FUSAKA,
 };
+use alloy_primitives::B256;
 use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::{
     blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
     PoolTransaction,
+};
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::{
+    c_kzg::{self, CkzgError},
+    env_settings::EnvKzgSettings,
+    BlobTransactionValidationError,
 };
 
 /// The body and cells received for one eth/72 blob transaction, whose body arrives without blobs.
@@ -190,9 +191,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             return Err(false)
         };
         let sidecar = self.merged(metadata, None).ok_or(false)?;
-        sidecar
-            .validate(hashes, EnvKzgSettings::Default.get())
-            .map_err(|err| is_peer_fault(Err(err)))?;
+        validate_cells(&sidecar, hashes)?;
         // A sample drops its random columns once checked, so they're never announced.
         let sidecar = if keep == self.mask {
             sidecar
@@ -244,13 +243,35 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         };
         let Some(hashes) = transaction.blob_versioned_hashes() else { return false };
         self.replies.iter().any(|reply| reply.peer == peer) &&
-            self.merged(metadata, Some(peer)).is_some_and(|sidecar| {
-                is_peer_fault(sidecar.validate(hashes, EnvKzgSettings::Default.get()))
-            })
+            self.merged(metadata, Some(peer))
+                .is_some_and(|sidecar| validate_cells(&sidecar, hashes) == Err(true))
     }
 }
 
+/// Checks cells against their proofs and the transaction's versioned hashes, returning on failure
+/// whether the cells were at fault.
+#[cfg(feature = "c-kzg")]
+pub(super) fn validate_cells(
+    cells: &BlobTransactionCellSidecar,
+    versioned_hashes: &[B256],
+) -> Result<(), bool> {
+    cells
+        .validate(versioned_hashes, EnvKzgSettings::Default.get())
+        .map_err(|err| is_peer_fault(Err(err)))
+}
+
+/// Cells can't be checked without KZG, so they're never accepted, and their senders aren't at
+/// fault.
+#[cfg(not(feature = "c-kzg"))]
+pub(super) const fn validate_cells(
+    _cells: &BlobTransactionCellSidecar,
+    _versioned_hashes: &[B256],
+) -> Result<(), bool> {
+    Err(false)
+}
+
 // Returns whether a check failed because of the data checked, not of the KZG library itself.
+#[cfg(feature = "c-kzg")]
 fn is_peer_fault(result: Result<(), BlobTransactionValidationError>) -> bool {
     !matches!(
         result,
@@ -269,7 +290,7 @@ struct CellReply {
     cells: Vec<Cell>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use alloy_eips::{

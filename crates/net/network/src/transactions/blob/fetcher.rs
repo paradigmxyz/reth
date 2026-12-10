@@ -1002,7 +1002,7 @@ struct BlobFetcherMetrics {
     failed_cell_requests: Counter,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use crate::test_utils::transactions::new_tx_manager;

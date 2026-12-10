@@ -1,7 +1,6 @@
 //! Contains RPC handler implementations specific to transactions
 
 use crate::EthApi;
-use alloy_consensus::BlobTransactionValidationError;
 use alloy_eips::{eip7594::BlobTransactionSidecarVariant, BlockId, Typed2718};
 use alloy_primitives::{hex, B256};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
@@ -17,6 +16,9 @@ use reth_transaction_pool::{
     error::Eip4844PoolTransactionError, AddedTransactionOutcome, EthBlobTransactionSidecar,
     EthPoolTransaction, PoolTransaction, PoolTx,
 };
+
+#[cfg(feature = "c-kzg")]
+use alloy_consensus::BlobTransactionValidationError;
 
 impl<N, Rpc> EthTransactions for EthApi<N, Rpc>
 where
@@ -61,11 +63,15 @@ where
                         BlobTransactionSidecarVariant::Eip7594(
                             self.blob_sidecar_converter().convert(sidecar).await.ok_or_else(
                                 || {
-                                    RpcPoolError::Eip4844(
-                                        Eip4844PoolTransactionError::InvalidEip4844Blob(
-                                            BlobTransactionValidationError::InvalidProof,
-                                        ),
-                                    )
+                                    #[cfg(feature = "c-kzg")]
+                                    let err = Eip4844PoolTransactionError::InvalidEip4844Blob(
+                                        BlobTransactionValidationError::InvalidProof,
+                                    );
+                                    // The sidecar can't be converted without KZG.
+                                    #[cfg(not(feature = "c-kzg"))]
+                                    let err =
+                                        Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka;
+                                    RpcPoolError::Eip4844(err)
                                 },
                             )?,
                         )

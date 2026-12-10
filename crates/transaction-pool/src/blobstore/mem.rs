@@ -1,5 +1,5 @@
 use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
+    cells::{self, merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
@@ -84,9 +84,8 @@ impl InMemoryBlobStore {
         let (blob_sidecars, cells) = self.inner.snapshot();
         for blob_sidecar in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                for (hash_idx, match_result) in
+                    cells::match_versioned_hashes_cells(blob_sidecar, versioned_hashes, cell_mask)?
                 {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
@@ -438,7 +437,7 @@ fn insert_size(
     add
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};

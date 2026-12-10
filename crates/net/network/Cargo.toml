@@ -93,7 +93,7 @@ reth-stages-types.workspace = true
 reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-trie.workspace = true
-reth-transaction-pool = { workspace = true, features = ["test-utils"] }
+reth-transaction-pool = { workspace = true, features = ["test-utils", "c-kzg"] }
 
 # alloy deps for testing against nodes
 alloy-eip7928.workspace = true
@@ -108,6 +108,8 @@ secp256k1 = { workspace = true, features = ["rand"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+default = ["c-kzg"]
+c-kzg = ["alloy-eips/kzg", "reth-transaction-pool/c-kzg"]
 fuzz = [
     "reth-net-banlist/fuzz",
     "reth-network-types/fuzz",

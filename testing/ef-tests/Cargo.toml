@@ -69,7 +69,7 @@ reth-evm-ethereum = { workspace = true, features = ["std", "blst", "c-kzg", "p25
 reth-network-api.workspace = true
 reth-network-p2p.workspace = true
 reth-node-core.workspace = true
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 reth-node-types.workspace = true
 reth-payload-builder.workspace = true
 reth-primitives-traits = { workspace = true, features = ["rayon"] }

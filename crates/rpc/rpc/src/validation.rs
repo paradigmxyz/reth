@@ -1,7 +1,5 @@
 use self::blob_cache::BlobValidationCache;
-use alloy_consensus::{
-    BlobTransactionValidationError, BlockHeader, EnvKzgSettings, Transaction, TxReceipt,
-};
+use alloy_consensus::{BlobTransactionSidecar, BlockHeader, Transaction, TxReceipt};
 use alloy_eip7928::{bal::DecodedBal, compute_block_access_list_hash};
 use alloy_eips::eip7685::RequestsOrHash;
 use alloy_primitives::{map::AddressSet, Address, B256, U256};
@@ -49,6 +47,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::{oneshot, RwLock};
 use tracing::warn;
+
+#[cfg(feature = "c-kzg")]
+use alloy_consensus::{BlobTransactionValidationError, EnvKzgSettings};
 
 mod blob_cache;
 
@@ -424,7 +425,7 @@ where
         let sidecar =
             blobs_bundle.try_into_sidecar().map_err(|_| ValidationApiError::InvalidBlobsBundle)?;
 
-        sidecar.validate(&versioned_hashes, EnvKzgSettings::default().get())?;
+        validate_sidecar(&sidecar, &versioned_hashes)?;
         Ok(versioned_hashes)
     }
 
@@ -798,6 +799,28 @@ impl Default for ValidationApiConfig {
     }
 }
 
+/// Checks the blobs against their commitments and proofs and the versioned hashes.
+#[cfg(feature = "c-kzg")]
+fn validate_sidecar(
+    sidecar: &BlobTransactionSidecar,
+    versioned_hashes: &[B256],
+) -> Result<(), ValidationApiError> {
+    Ok(sidecar.validate(versioned_hashes, EnvKzgSettings::default().get())?)
+}
+
+/// Blobs can't be checked without KZG, so any are rejected.
+#[cfg(not(feature = "c-kzg"))]
+const fn validate_sidecar(
+    sidecar: &BlobTransactionSidecar,
+    _versioned_hashes: &[B256],
+) -> Result<(), ValidationApiError> {
+    if sidecar.blobs.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationApiError::InvalidBlobsBundle)
+    }
+}
+
 /// Errors thrown by the validation API.
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationApiError {
@@ -823,6 +846,7 @@ pub enum ValidationApiError {
     InvalidBlockAccessList(alloy_rlp::Error),
     #[error("block accesses blacklisted address: {_0}")]
     Blacklist(Address),
+    #[cfg(feature = "c-kzg")]
     #[error(transparent)]
     Blob(#[from] BlobTransactionValidationError),
     #[error(transparent)]
@@ -846,8 +870,9 @@ impl From<ValidationApiError> for ErrorObject<'static> {
             ValidationApiError::ProposerPayment |
             ValidationApiError::InvalidBlobsBundle |
             ValidationApiError::InvalidBlockAccessList(_) |
-            ValidationApiError::Blob(_) |
             ValidationApiError::Consensus(_) => invalid_params_rpc_err(error.to_string()),
+            #[cfg(feature = "c-kzg")]
+            ValidationApiError::Blob(_) => invalid_params_rpc_err(error.to_string()),
 
             ValidationApiError::MissingLatestBlock |
             ValidationApiError::MissingParentBlock |

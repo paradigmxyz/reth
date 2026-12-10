@@ -7,8 +7,8 @@
 //! stored proofs, and added to the stored sample, so `engine_getBlobsV4` and peers' `GetCells`
 //! serve them.
 
-use super::fetcher::REQUEST_TIMEOUT;
-use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
+use super::{fetcher::REQUEST_TIMEOUT, unverified::validate_cells};
+use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -108,7 +108,6 @@ impl SampleCells {
     fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
-        let settings = EnvKzgSettings::Default.get();
         hashes
             .into_iter()
             .zip(cells)
@@ -123,14 +122,14 @@ impl SampleCells {
                     mask,
                 )?;
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                cells.validate(&versioned_hashes, settings).ok()?;
+                validate_cells(&cells, &versioned_hashes).ok()?;
                 Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
             })
             .collect()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use reth_concurrency::_async::spawn;

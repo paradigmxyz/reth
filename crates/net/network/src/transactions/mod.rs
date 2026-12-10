@@ -2786,11 +2786,10 @@ mod tests {
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
-            MockTransactionFactory, OkValidator, TestPool, TransactionGenerator,
+            blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TransactionGenerator,
         },
-        CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
-        Pool, TransactionOrigin, ValidPoolTransaction,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
     use std::{
@@ -2798,8 +2797,14 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         str::FromStr,
     };
-    use tokio::sync::mpsc::error::TryRecvError;
     use tracing::error;
+
+    #[cfg(feature = "c-kzg")]
+    use reth_transaction_pool::{
+        test_utils::blob_tx_without_blobs_at, EthBlobTransactionSidecar, EthPoolTransaction,
+    };
+    #[cfg(feature = "c-kzg")]
+    use tokio::sync::mpsc::error::TryRecvError;
 
     // Polls `manager` until `done` returns a value, for at most ten seconds.
     async fn poll_until<T>(
@@ -2947,6 +2952,7 @@ mod tests {
     }
 
     // Polls the manager once.
+    #[cfg(feature = "c-kzg")]
     async fn poll_once(manager: &mut TransactionsManager<EthTestPool, EthNetworkPrimitives>) {
         poll_fn(|cx| {
             let _ = manager.poll_unpin(cx);
@@ -3001,6 +3007,7 @@ mod tests {
         panic!("never sampled")
     }
 
+    #[cfg(feature = "c-kzg")]
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn custody_expansion_fetches_the_delta_columns_of_pooled_samples() {
@@ -3166,6 +3173,7 @@ mod tests {
         assert_eq!(asked, MAX_CUSTODY_PROVIDERS);
     }
 
+    #[cfg(feature = "c-kzg")]
     #[reth_concurrency::test]
     async fn failed_cell_check_disconnects_the_cell_sender() {
         let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
