@@ -165,15 +165,9 @@ impl Command {
                         return Ok(());
                     }
 
-                    let changesets = provider.storage_changeset(key.block_number())?;
-                    let serializable: Vec<_> = changesets
-                        .into_iter()
-                        .map(|(addr, entry)| {
-                            let se: reth_primitives_traits::StorageEntry = entry;
-                            (addr, se)
-                        })
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&serializable)?);
+                    let mut changesets = provider.storage_changeset(key.block_number())?;
+                    changesets.retain(|(block_address, _)| *block_address == key);
+                    println!("{}", serde_json::to_string_pretty(&changesets)?);
                     return Ok(());
                 }
 
