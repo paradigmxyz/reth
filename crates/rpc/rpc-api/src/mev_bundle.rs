@@ -124,7 +124,7 @@ impl<'de> Visitor<'de> for BodyShape {
 }
 
 // Checks the nested bundle of a body item at `depth`, if it has one. Items only decode from
-// objects, so other values are left for the decode to reject.
+// objects, so the scan rejects any other value.
 struct ItemShape {
     depth: usize,
 }
