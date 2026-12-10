@@ -10332,7 +10332,6 @@ dependencies = [
  "alloy-rpc-types-mev",
  "alloy-rpc-types-trace",
  "alloy-rpc-types-txpool",
- "alloy-serde",
  "evm2-inspectors",
  "jsonrpsee",
  "reth-chain-state",

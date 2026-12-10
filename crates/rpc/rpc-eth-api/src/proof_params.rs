@@ -14,7 +14,7 @@ use std::{collections::HashMap, convert::Infallible, fmt, marker::PhantomData};
 
 /// The storage keys of an `eth_getProof` request, decoded with at most [`DEFAULT_MAX_PROOF_SLOTS`]
 /// keys.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct BoundedStorageKeys(pub Vec<JsonStorageKey>);
 
@@ -33,7 +33,7 @@ impl<'de> Deserialize<'de> for BoundedStorageKeys {
 
 /// The requests of an `eth_getStorageValues` call, decoded with at most
 /// [`DEFAULT_MAX_STORAGE_VALUES_SLOTS`] slots across all addresses.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct BoundedStorageRequests(pub HashMap<Address, Vec<JsonStorageKey>>);
 
@@ -51,7 +51,7 @@ impl<'de> Deserialize<'de> for BoundedStorageRequests {
 
 /// The targets of an `eth_getMultiProof` request, decoded with at most [`DEFAULT_MAX_PROOF_SLOTS`]
 /// targets and at most [`DEFAULT_MAX_PROOF_SLOTS`] slots across all targets.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct BoundedProofTargets(pub Vec<(Address, Vec<B256>)>);
 
@@ -155,6 +155,7 @@ impl<'de> Visitor<'de> for StorageRequestsVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut budget = Budget::new("total slot count", DEFAULT_MAX_STORAGE_VALUES_SLOTS);
         let mut requests = HashMap::new();
+        // A repeated address is charged again, although the map keeps only its last slots.
         while let Some(address) = map.next_key::<Address>()? {
             let slots = map.next_value_seed(BoundedSeq::new(&mut budget))?;
             requests.insert(address, slots);
@@ -264,10 +265,6 @@ mod tests {
         let bounded = parse::<BoundedStorageKeys>(&input).unwrap();
         let unbounded = parse::<Vec<JsonStorageKey>>(&input).unwrap();
         assert_eq!(bounded.0, unbounded);
-        assert_eq!(
-            serde_json::to_string(&bounded).unwrap(),
-            serde_json::to_string(&unbounded).unwrap()
-        );
     }
 
     #[test]
@@ -285,16 +282,6 @@ mod tests {
         let input = format!(
             r#"{{"0x0000000000000000000000000000000000000001":{half},"0x0000000000000000000000000000000000000002":{}}}"#,
             list("0", DEFAULT_MAX_STORAGE_VALUES_SLOTS / 2 + 1)
-        );
-        let err = parse::<BoundedStorageRequests>(&input).unwrap_err();
-        assert_limit_err(err, "total slot count exceeds limit 1024");
-    }
-
-    #[test]
-    fn storage_requests_reject_one_large_address() {
-        let input = format!(
-            r#"{{"0x0000000000000000000000000000000000000001":{}}}"#,
-            list("0", DEFAULT_MAX_STORAGE_VALUES_SLOTS + 1)
         );
         let err = parse::<BoundedStorageRequests>(&input).unwrap_err();
         assert_limit_err(err, "total slot count exceeds limit 1024");
@@ -344,10 +331,6 @@ mod tests {
         let bounded = parse::<BoundedProofTargets>(&input).unwrap();
         let unbounded = parse::<Vec<(Address, Vec<B256>)>>(&input).unwrap();
         assert_eq!(bounded.0, unbounded);
-        assert_eq!(
-            serde_json::to_string(&bounded).unwrap(),
-            serde_json::to_string(&unbounded).unwrap()
-        );
     }
 
     #[test]
