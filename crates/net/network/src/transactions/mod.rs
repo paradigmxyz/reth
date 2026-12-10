@@ -1813,8 +1813,8 @@ where
         }
     }
 
-    // Returns a fetch of the `delta` columns for pooled samples lacking any, from the eth/72
-    // peers that saw each or a few others, or `None` if no sample lacks one.
+    // Returns a fetch of the `delta` columns for pooled samples lacking any, from a few eth/72
+    // peers, or `None` if no sample lacks one.
     fn sample_delta_columns(
         &self,
         delta: BlobCellMask,
@@ -1834,24 +1834,15 @@ where
         if samples.is_empty() {
             return None
         }
-        let eth72 = || self.peers.values().filter(|peer| peer.version >= EthVersion::Eth72);
-        // A peer's history keeps only its latest hashes, so samples no history holds any more are
-        // asked of as many eth/72 peers as the fetcher keeps for a transaction's cells.
-        let unmatched = samples
-            .iter()
-            .filter(|hash| !eth72().any(|peer| peer.seen_transactions.contains(hash)))
-            .copied()
-            .collect::<Vec<_>>();
-        let providers = eth72()
-            .enumerate()
-            .filter_map(|(index, peer)| {
-                let seen = samples.iter().filter(|hash| peer.seen_transactions.contains(hash));
-                let mut seen = seen.copied().collect::<Vec<_>>();
-                if index < MAX_PROVIDERS_PER_TRANSACTION {
-                    seen.extend(&unmatched);
-                }
-                (!seen.is_empty()).then(|| (peer.request_tx.clone(), seen))
-            })
+        // A peer's history also holds the hashes we announced to it, so it doesn't tell who holds a
+        // sample. At least 15% of peers fetch a tx in full, so this many reach one 93% of the time.
+        let hashes = samples.iter().copied().collect::<Vec<_>>();
+        let providers = self
+            .peers
+            .values()
+            .filter(|peer| peer.version >= EthVersion::Eth72)
+            .take(MAX_PROVIDERS_PER_TRANSACTION)
+            .map(|peer| (peer.request_tx.clone(), hashes.clone()))
             .collect();
         Some(Box::pin(fetch_delta_columns(self.pool.clone(), delta, samples, providers)))
     }
@@ -3052,7 +3043,7 @@ mod tests {
         )
         .unwrap();
         // Pooled and stored as admission does. Newer gossip evicted both from the peer's history,
-        // but they are asked of it anyway.
+        // which doesn't matter as it can't tell who holds a sample.
         let mut both = B256Set::default();
         for nonce in 0..2 {
             let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
@@ -3120,6 +3111,49 @@ mod tests {
         NetworkInfo::cell_custody(&manager.network).set(columns.union(BlobCellMask::ALL.first(1)));
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn custody_expansion_asks_a_bounded_number_of_peers() {
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        NetworkInfo::cell_custody(&manager.network).set(custody);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // No sample is pooled yet, so this custody needs no fetch.
+        let _ = manager.poll_unpin(&mut cx);
+        let (mut tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(custody).unwrap(),
+            custody,
+        )
+        .unwrap();
+        assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+        manager.pool.add_external_transaction(tx).await.unwrap();
+        manager.pool.blob_store().insert_cells(hash, sample).unwrap();
+        // One more peer than the cap, all with the sample in their history, as once we announced
+        // it to them.
+        let mut rxs = Vec::new();
+        for _ in 0..=MAX_PROVIDERS_PER_TRANSACTION {
+            let peer_id = PeerId::random();
+            let (mut peer, rx) = new_mock_session(peer_id, EthVersion::Eth72);
+            peer.seen_transactions.insert(hash);
+            manager.peers.insert(peer_id, peer);
+            rxs.push(rx);
+        }
+
+        // Each peer drops the request, which has the next one asked, up to the cap.
+        NetworkInfo::cell_custody(&manager.network).set(custody.union(BlobCellMask::from_bits(1)));
+        let mut asked = 0;
+        poll_until(&mut manager, |manager| {
+            asked += rxs.iter_mut().filter_map(|rx| rx.try_recv().ok()).count();
+            manager.delta_fetches.is_empty().then_some(())
+        })
+        .await;
+        assert_eq!(asked, MAX_PROVIDERS_PER_TRANSACTION);
     }
 
     #[reth_concurrency::test]

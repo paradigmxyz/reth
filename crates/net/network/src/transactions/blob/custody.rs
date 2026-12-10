@@ -15,9 +15,9 @@ use reth_network_api::{PeerRequest, PeerRequestSender};
 use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
 use tokio::sync::oneshot;
 
-/// Fetches the `delta` columns of the pooled `samples` from the `providers` that saw them, in
-/// turn, and adds them to the stored samples once they pass the check. Each provider comes with
-/// the samples it saw.
+/// Fetches the `delta` columns of the pooled `samples` from the `providers` in turn, and adds them
+/// to the stored samples once they pass the check. Each provider comes with the samples to ask it
+/// for.
 ///
 /// Returns the samples that gained columns, so they can be announced again.
 pub(crate) async fn fetch_delta_columns<P, N>(
