@@ -22,7 +22,7 @@ use std::{
 };
 
 use alloy_primitives::bytes::Bytes;
-use enr::{discv4_id_to_discv5_id, enr_to_discv4_id};
+use enr::discv4_id_to_discv5_id;
 use itertools::Itertools;
 use rand::{Rng, RngCore};
 use reth_concurrency::{_async::task, sync::time::Instant};
@@ -55,6 +55,7 @@ pub use config::{
     DEFAULT_DISCOVERY_V5_LISTEN_CONFIG, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
+pub use enr::enr_to_discv4_id;
 pub use error::{Error, RequestError};
 pub use filter::{FilterOutcome, MustNotIncludeKeys};
 pub use network_stack_id::NetworkStackId;

@@ -898,7 +898,8 @@ mod tests {
         let (local_enr, _, _, _) = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
-        );
+        )
+        .unwrap();
         assert_eq!(
             local_enr.get_decodable::<Vec<u64>>("snap").expect("should read 'snap'").unwrap(),
             vec![2]
@@ -918,7 +919,8 @@ mod tests {
         let (local_enr, _, _, _) = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
-        );
+        )
+        .unwrap();
         assert!(local_enr.get_raw_rlp("snap").is_none());
     }
 
@@ -1008,7 +1010,8 @@ mod tests {
         let (local_enr, _, _, _) = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
-        );
+        )
+        .unwrap();
 
         // peers on the odyssey network will check discovered enrs for the 'odyssey' key and
         // decide based on this if they attempt and rlpx connection to the peer or not
@@ -1050,7 +1053,8 @@ mod tests {
         let (local_enr, _, _, _) = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
-        );
+        )
+        .unwrap();
 
         let advertised_fork_id = *local_enr
             .get_decodable::<Vec<ForkId>>(NetworkStackId::ETH)
