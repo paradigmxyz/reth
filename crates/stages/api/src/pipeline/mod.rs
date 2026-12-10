@@ -106,6 +106,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         self.progress.minimum_block_number
     }
 
+    /// Set the block limit for subsequent passes and reset progress toward that limit.
+    pub fn set_max_block(&mut self, block: BlockNumber) {
+        self.max_block = Some(block);
+        self.progress = PipelineProgress::default();
+    }
+
     /// Set tip for reverse sync.
     #[track_caller]
     pub fn set_tip(&self, tip: B256) {

@@ -326,6 +326,45 @@ fn import_unwind_below_current_chunk() {
 }
 
 #[test]
+fn import_checks_intermediate_state_roots_in_strict_mode() {
+    for corrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        write_import_blocks(dir.path(), 3, |block| {
+            if corrupt && block.header.number == 2 {
+                block.header.state_root[0] ^= 1;
+            }
+        });
+        let output = Command::new(RETH)
+            .args([
+                "import",
+                "--fail-on-invalid-block",
+                "--db.growth-step=2MB",
+                "--color=never",
+                "--chain",
+            ])
+            .arg(Path::new(IMPORT_FIXTURE).join("genesis.json"))
+            .arg("--datadir")
+            .arg(dir.path())
+            .arg("--log.stdout.filter=sync::pipeline=error")
+            .arg(dir.path().join("blocks.rlp"))
+            .output()
+            .unwrap();
+        if !corrupt {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            continue
+        }
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("Error: unexpected unwind")
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (_, fields) = stdout.split_once("stage=MerkleExecute bad_block=").unwrap();
+        assert_eq!(fields.split_whitespace().next(), Some("2"));
+    }
+}
+
+#[test]
 fn import_era_help() {
     let stdout = reth_ok(&["import-era", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");

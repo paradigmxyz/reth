@@ -679,6 +679,7 @@ not (
     test(=download::custom_static_files_selection_reuse_and_repair) or
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
+    test(=import_checks_intermediate_state_roots_in_strict_mode) or
     test(=import_multiple_files_after_lookup_checkpoint_rewind) or
     test(=import_retains_valid_prefix_on_bad_roots) or
     test(=import_retains_valid_prefix_on_execution_error) or

@@ -37,6 +37,7 @@ pub struct ImportConfig {
     /// Chunk byte length to read from file.
     pub chunk_len: Option<u64>,
     /// If true, fail immediately when an invalid block is encountered.
+    /// With state enabled, this checks every newly executed block's state root.
     /// By default (false), the import stops at the last valid block and exits successfully.
     pub fail_on_invalid_block: bool,
 }
@@ -151,7 +152,7 @@ where
             continue;
         }
 
-        let tip = file_client.tip().ok_or(eyre::eyre!("file client has no tip"))?;
+        let tip = file_client.tip_header().ok_or(eyre::eyre!("file client has no tip"))?.num_hash();
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
@@ -169,7 +170,7 @@ where
         )?;
 
         // override the tip
-        pipeline.set_tip(tip);
+        pipeline.set_tip(tip.hash);
         debug!(target: "reth::import", ?tip, "Tip manually set");
 
         let latest_block_number =
@@ -181,9 +182,34 @@ where
         // Run pipeline
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
-            // Original behavior: fail on unwind
+            let run = async {
+                if !import_config.no_state {
+                    // Download bodies and recover senders once for the whole chunk.
+                    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
+                        return Err(PipelineError::UnexpectedUnwind)
+                    }
+                    let executed = provider_factory
+                        .get_stage_checkpoint(StageId::Execution)?
+                        .unwrap_or_default()
+                        .block_number;
+                    let verified = provider_factory
+                        .get_stage_checkpoint(StageId::MerkleExecute)?
+                        .unwrap_or_default()
+                        .block_number;
+                    // Merkle checks the last root in its range. Start at the executed tip if it
+                    // still needs verification, then advance one block per pass through Merkle.
+                    for block in executed.max(verified.saturating_add(1))..tip.number {
+                        pipeline.set_max_block(block);
+                        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+                            return Err(PipelineError::UnexpectedUnwind)
+                        }
+                    }
+                    pipeline.set_max_block(tip.number);
+                }
+                pipeline.run().await
+            };
             reth_concurrency::_async::select! {
-                res = pipeline.run() => res?,
+                res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
