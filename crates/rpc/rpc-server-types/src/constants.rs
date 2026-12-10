@@ -123,9 +123,9 @@ pub mod gas_oracle {
 
     /// The default gas limit for `eth_call` and adjacent calls.
     ///
-    /// This is different from the default to regular 30M block gas limit
-    /// `ETHEREUM_BLOCK_GAS_LIMIT_30M` to allow for more complex calls.
-    pub const RPC_DEFAULT_GAS_CAP: u64 = 50_000_000;
+    /// This is the geth default. It covers the 200M block gas limit of the Glamsterdam test
+    /// networks, so a call can use the gas of a full block.
+    pub const RPC_DEFAULT_GAS_CAP: u64 = 200_000_000;
 
     /// Allowed error ratio for gas estimation
     /// Taken from Geth's implementation in order to pass the hive tests
