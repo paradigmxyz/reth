@@ -14,6 +14,7 @@ use crate::{
 use alloy_consensus::{transaction::TransactionMeta, BlockHeader};
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, BlockHash, BlockNumber, Bytes, TxHash, TxNumber, B256};
+use itertools::Itertools;
 use reth_chain_state::{
     CanonicalInMemoryState, ExecutedBlock, ForkChoiceNotifications, ForkChoiceSubscriptions,
     PersistedBlockNotifications, PersistedBlockSubscriptions,
@@ -39,8 +40,8 @@ use reth_storage_overlay::{OverlayStateProvider, OwnedProvider};
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedCursorFactory},
     metrics::TrieRootMetrics,
-    proof::{Proof, StorageProof},
-    MultiProofTargets, StorageRoot, TrieType,
+    proof_v2::MultiProofCalculator,
+    ProofV2Target, StorageRoot, TrieType,
 };
 use std::{
     ops::{RangeBounds, RangeInclusive},
@@ -332,13 +333,17 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
     }
 
     fn account_range_proof(&self, keys: &[B256]) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = Proof::new(&self.provider, &self.provider)
-            .multiproof(MultiProofTargets::accounts(keys.iter().copied()))?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .account_multiproof(keys.iter().copied().map(ProofV2Target::new).collect())?;
         Ok(multiproof
-            .account_subtree
-            .into_nodes_sorted()
             .into_iter()
-            .map(|(_, bytes)| bytes)
+            .sorted_unstable_by_key(|node| node.path)
+            .map(|node| alloy_rlp::encode(node.node).into())
             .collect())
     }
 
@@ -347,8 +352,13 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
         hashed_address: B256,
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = StorageProof::new_hashed(&self.provider, &self.provider, hashed_address)
-            .storage_multiproof(keys.iter().copied().collect())?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .storage_multiproof(hashed_address, keys.iter().copied())?;
         Ok(multiproof.subtree.into_nodes_sorted().into_iter().map(|(_, bytes)| bytes).collect())
     }
 }
@@ -3556,10 +3566,22 @@ mod tests {
         assert!(!account_proof.is_empty());
         assert_eq!(keccak256(&account_proof[0]), state_root);
 
+        assert_eq!(state.account_range_proof(&[])?, vec![account_proof[0].clone()]);
+
         let storage_root = state.storage_root_by_hash(hashed_address)?;
         let storage_proof = state.storage_range_proof(hashed_address, &[hashed_slot])?;
         assert!(!storage_proof.is_empty());
         assert_eq!(keccak256(&storage_proof[0]), storage_root);
+        assert_eq!(state.storage_range_proof(hashed_address, &[])?, vec![storage_proof[0].clone()]);
+
+        let (empty_factory, _) = test_provider_factory_with_genesis()?;
+        let empty_provider = BlockchainProvider::new(empty_factory)?;
+        let empty_state = empty_provider.state_range_provider(EMPTY_ROOT_HASH)?.unwrap();
+        assert_eq!(empty_state.account_range_proof(&[])?, vec![Bytes::from_static(&[0x80])]);
+        assert_eq!(
+            empty_state.storage_range_proof(hashed_address, &[])?,
+            vec![Bytes::from_static(&[0x80])]
+        );
 
         Ok(())
     }

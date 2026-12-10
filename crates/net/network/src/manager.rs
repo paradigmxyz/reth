@@ -43,8 +43,8 @@ use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
 use reth_eth_wire::{
-    errors::P2PHandshakeError, DisconnectReason, EthNetworkPrimitives, NetworkPrimitives,
-    ProtocolVersion,
+    errors::P2PHandshakeError, protocol::Protocol, DisconnectReason, EthNetworkPrimitives,
+    NetworkPrimitives, ProtocolVersion,
 };
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
@@ -74,10 +74,6 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, trace, warn};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-// TODO: Inlined diagram due to a bug in aquamarine library, should become an include when it's
-// fixed. See https://github.com/mersinvald/aquamarine/issues/50
-// include_mmd!("docs/mermaid/network-manager.mmd")
 /// Manages the _entire_ state of the network.
 ///
 /// This is an endless [`Future`] that consistently drives the state of the entire network forward.
@@ -204,8 +200,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
-    pub fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        self.swarm.add_rlpx_sub_protocol(protocol)
+    ///
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](crate::NetworkProtocols::add_rlpx_sub_protocol).
+    pub fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError> {
+        self.handle.ensure_subprotocols_allowed()?;
+        self.swarm.add_rlpx_sub_protocol(protocol);
+        Ok(())
     }
 
     /// Returns the [`NetworkHandle`] that can be cloned and shared.
@@ -282,6 +285,17 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 hello_message.protocol_version,
             )
             .into())
+        }
+
+        // Only the dedicated `eth` + `snap/2` stream serves `snap/2`, so any other advertised
+        // capability could put a session that negotiated `snap/2` on a stream that can't serve it.
+        let snap = Protocol::snap_2();
+        let snap_enabled = hello_message.contains_protocol(&snap);
+        if snap_enabled &&
+            (!extra_protocols.is_empty() ||
+                hello_message.protocols.iter().any(|p| p.cap != snap.cap && !p.cap.is_eth()))
+        {
+            return Err(NetworkError::SnapWithSubprotocols)
         }
 
         let peers_manager = PeersManager::new(peers_config);
@@ -369,6 +383,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             discv5,
             event_sender.clone(),
             nat,
+            snap_enabled,
         );
 
         // Spawn required block peer filter if configured
@@ -824,7 +839,10 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 let peer_ids = self.swarm.peers().peers_by_kind(kind);
                 let _ = tx.send(self.get_peer_infos_by_ids(peer_ids));
             }
-            NetworkHandleMessage::AddRlpxSubProtocol(proto) => self.add_rlpx_sub_protocol(proto),
+            // The handle rejects the protocol before sending it if built-in `snap/2` is enabled.
+            NetworkHandleMessage::AddRlpxSubProtocol(proto) => {
+                self.swarm.add_rlpx_sub_protocol(proto)
+            }
             NetworkHandleMessage::GetTransactionsHandle(tx) => {
                 if let Some(ref tx_inner) = self.to_transactions_manager {
                     let _ = tx_inner.try_send(NetworkTransactionEvent::GetTransactionsHandle(tx));

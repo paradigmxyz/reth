@@ -76,8 +76,8 @@ use alloy_eips::{
         BlobTransactionValidationError, BYTES_PER_BLOB,
     },
     eip7594::{
-        BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
-        BlobTransactionSidecarVariant, Encodable7594,
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -800,6 +800,20 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// [`TransactionValidator::max_tx_input_bytes`].
     fn max_tx_input_bytes(&self) -> usize {
         DEFAULT_MAX_TX_INPUT_BYTES
+    }
+
+    /// Adds the `cells` of a sampled blob transaction to the cells stored for it, and marks them
+    /// available. The cells must already be checked against the stored proofs.
+    ///
+    /// Returns the columns the transaction holds afterwards, unchanged if it isn't pooled with the
+    /// stored cells it advertises. Returns `None` if it isn't pooled, and by default for pools that
+    /// don't store samples. Calls for one transaction must not overlap.
+    fn add_sample_cells(
+        &self,
+        _hash: TxHash,
+        _cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
+        None
     }
 }
 

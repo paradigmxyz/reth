@@ -544,12 +544,14 @@ pub struct StorageRoot<T, H> {
 
 impl<T, H> StorageRoot<T, H> {
     /// Creates a new storage root calculator given a raw address.
+    ///
+    /// Uses the default storage-root metrics when metrics are enabled. The argument list is
+    /// independent of the enabled metrics features.
     pub fn new(
         trie_cursor_factory: T,
         hashed_cursor_factory: H,
         address: Address,
         prefix_set: PrefixSet,
-        #[cfg(feature = "metrics")] metrics: TrieRootMetrics,
     ) -> Self {
         Self::new_hashed(
             trie_cursor_factory,
@@ -557,7 +559,7 @@ impl<T, H> StorageRoot<T, H> {
             keccak256(address),
             prefix_set,
             #[cfg(feature = "metrics")]
-            metrics,
+            TrieRootMetrics::new(TrieType::Storage),
         )
     }
 

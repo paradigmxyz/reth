@@ -303,6 +303,7 @@ where
         let parent_header = parent.clone_sealed_header();
         let mut evm_env =
             self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         let permit = self
             .eth_api()

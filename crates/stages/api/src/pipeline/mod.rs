@@ -43,7 +43,6 @@ pub type PipelineFut<N> = Pin<Box<dyn Future<Output = PipelineWithResult<N>> + S
 /// The pipeline type itself with the result of [`Pipeline::run_as_fut`]
 pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError>);
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// A staged sync pipeline.
 ///
 /// The pipeline executes queued [stages][Stage] serially. An external component determines the tip
@@ -52,9 +51,41 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 /// tip.
 ///
 /// After the entire pipeline has been run, it will run again unless asked to stop (see
-/// [`Pipeline::set_max_block`]).
+/// [`PipelineBuilder::with_max_block`](crate::PipelineBuilder::with_max_block)).
 ///
-/// `include_mmd!("docs/mermaid/pipeline.mmd`")
+/// ```mermaid
+/// graph TB
+///   Start[Start]
+///   Done[Done]
+///   Error[Error]
+///   subgraph Unwind
+///     StartUnwind(Unwind in reverse order of execution)
+///     UnwindStage(Unwind stage)
+///     NextStageToUnwind(Next stage)
+///   end
+///   subgraph Single loop
+///     RunLoop(Run loop)
+///     NextStage(Next stage)
+///     LoopDone(Loop done)
+///     subgraph Stage Execution
+///       Execute(Execute stage)
+///     end
+///   end
+///   Start --> RunLoop --> NextStage
+///   NextStage --> |No stages left| LoopDone
+///   NextStage --> |Next stage| Execute
+///   Execute --> |Not done| Execute
+///   Execute --> |Unwind requested| StartUnwind
+///   Execute --> |Done| NextStage
+///   Execute --> |Error| Error
+///   StartUnwind --> NextStageToUnwind
+///   NextStageToUnwind --> |Next stage| UnwindStage
+///   NextStageToUnwind --> |No stages left| RunLoop
+///   UnwindStage --> |Error| Error
+///   UnwindStage --> |Unwound| NextStageToUnwind
+///   LoopDone --> |Target block reached| Done
+///   LoopDone --> |Target block not reached| RunLoop
+/// ```
 ///
 /// # Unwinding
 ///
@@ -64,7 +95,7 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 ///
 /// # Defaults
 ///
-/// The [`DefaultStages`](crate::sets::DefaultStages) are used to fully sync reth.
+/// The `DefaultStages` in `reth-stages` are used to fully sync reth.
 pub struct Pipeline<N: ProviderNodeTypes> {
     /// Provider factory.
     provider_factory: ProviderFactory<N>,
@@ -104,6 +135,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// any stage during the execution of the pipeline.
     pub const fn minimum_block_number(&self) -> Option<u64> {
         self.progress.minimum_block_number
+    }
+
+    /// Set the block limit for subsequent passes and reset progress toward that limit.
+    pub fn set_max_block(&mut self, block: BlockNumber) {
+        self.max_block = Some(block);
+        self.progress = PipelineProgress::default();
     }
 
     /// Set tip for reverse sync.

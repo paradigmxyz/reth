@@ -1,6 +1,6 @@
+use super::human_bytes;
 use alloy_primitives::{keccak256, Address};
 use clap::Parser;
-use human_bytes::human_bytes;
 use reth_codecs::Compact;
 use reth_concurrency::sync::time::Instant;
 use reth_db_api::{cursor::DbDupCursorRO, database::Database, tables, transaction::DbTx};

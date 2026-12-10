@@ -99,7 +99,7 @@ const MIN_SAMPLE_PROVIDERS: usize = 2;
 const SAMPLE_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a peer has to answer a `GetCells` request.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a body fetched again has to arrive before the next provider is asked: as long as a
 /// session waits for one response.

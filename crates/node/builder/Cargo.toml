@@ -77,7 +77,6 @@ tokio-stream.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
 
 ## misc
-aquamarine.workspace = true
 eyre.workspace = true
 jsonrpsee.workspace = true
 fdlimit.workspace = true

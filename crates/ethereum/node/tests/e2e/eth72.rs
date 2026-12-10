@@ -5,7 +5,8 @@
 //! - A late-joining peer fetches a batch of pooled blob transactions, two nonces from each sender,
 //!   and gets the correct sidecar for each transaction hash.
 //! - Nodes with the same custody and different full-fetch probabilities serve either complete blob
-//!   data or just the sampled custody cells.
+//!   data or just the sampled custody cells, and a sampler whose custody expands fetches and serves
+//!   the delta columns.
 
 use alloy_eips::{eip7594::BlobCellMask, Encodable2718};
 use alloy_primitives::{Bytes, B256};
@@ -175,5 +176,20 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
         requests.get_cells_from(sampler_id, vec![hash], outside_custody.to_b128()).await?.unwrap();
     assert!(response.hashes.is_empty());
     assert!(response.cells.is_empty());
+
+    // Expanding the sampler's custody fetches the delta column from its peers, so it then serves
+    // it too.
+    sampler.inner.network.cell_custody().set(CUSTODY.union(outside_custody));
+    // The manager reads the custody when polled, which a command makes it do.
+    sampler.inner.network.transactions_handle().await.unwrap().get_active_peers().await?;
+    poll_until("the delta column stored", || async {
+        let sample = sampler_store.get_cell_sidecar(hash)?;
+        Ok(sample.filter(|sample| outside_custody.is_subset_of(sample.mask())).map(|_| ()))
+    })
+    .await?;
+    let response =
+        requests.get_cells_from(sampler_id, vec![hash], outside_custody.to_b128()).await?.unwrap();
+    assert_eq!(response.hashes, [hash]);
+    assert_eq!(response.cells, [first_store.get_cells(hash, outside_custody)?.unwrap()]);
     Ok(())
 }

@@ -307,10 +307,12 @@ pub use crate::{
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarVariant},
+    eip7594::{
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarVariant,
+    },
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
-use aquamarine as _;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_evm::ConfigureEvm;
@@ -861,6 +863,14 @@ where
 
     fn max_tx_input_bytes(&self) -> usize {
         self.validator().max_tx_input_bytes()
+    }
+
+    fn add_sample_cells(
+        &self,
+        hash: TxHash,
+        cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
+        self.pool.add_sample_cells(hash, cells)
     }
 }
 

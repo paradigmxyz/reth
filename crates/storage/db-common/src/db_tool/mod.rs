@@ -1,7 +1,7 @@
 //! Common db operations
 
-use boyer_moore_magiclen::BMByte;
 use eyre::Result;
+use memchr::memmem;
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
     database::Database,
@@ -170,10 +170,7 @@ impl ListFilter {
         if self.len == 0 {
             return Ok((rows, hits))
         }
-        let searcher = BMByte::from(&self.search);
-        if searcher.is_none() && self.has_search() {
-            eyre::bail!("Invalid search.");
-        }
+        let searcher = self.has_search().then(|| memmem::Finder::new(&self.search));
         let mut cursor = tx.cursor_read::<RawTable<T>>()?;
         let walker: &mut dyn Iterator<Item = _> =
             if self.reverse { &mut cursor.walk_back(None)? } else { &mut cursor.walk(None)? };
@@ -188,8 +185,8 @@ impl ListFilter {
                 continue
             }
             if let Some(searcher) = &searcher &&
-                searcher.find_first_in(&value).is_none() &&
-                searcher.find_first_in(&key).is_none()
+                searcher.find(&value).is_none() &&
+                searcher.find(&key).is_none()
             {
                 continue
             }

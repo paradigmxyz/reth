@@ -50,8 +50,10 @@ use reth_storage_api::{
     StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
 };
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::sync::watch;
 
@@ -1126,15 +1128,17 @@ fn execute_and_commit_block(
 
     let gas_used = output.gas_used;
     let hashed_state = provider.latest().hashed_post_state(&output.state)?;
-    type TestStateRoot<'a, TX, A> = StateRoot<
-        reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-        reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
-    >;
+    let sorted = hashed_state.clone().into_sorted();
     let (state_root, _trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-        TestStateRoot::<_, A>::overlay_root_with_updates(
-            provider.tx_ref(),
-            &hashed_state.clone().into_sorted(),
+        StateRoot::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &sorted,
+            ),
         )
+        .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+        .root_with_updates()
     })?;
 
     let receipts: Vec<_> = output.receipts.iter().map(|r| r.with_bloom_ref()).collect();

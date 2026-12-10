@@ -242,6 +242,9 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
+    ///
+    /// Callers reject the protocol first if built-in `snap/2` is enabled (see
+    /// [`NetworkError::SnapWithSubprotocols`](crate::error::NetworkError::SnapWithSubprotocols)).
     pub(crate) fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
         self.extra_protocols.push(protocol)
     }
@@ -1349,10 +1352,11 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             }
         }
     } else if p2p_stream.shared_capabilities().is_exact_eth_snap_v2() {
-        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream instead of the
-        // general-purpose satellite multiplexer. If `snap/2` is negotiated alongside other extra
-        // capabilities, fall through to the satellite path — the dedicated stream only composes
-        // `eth` and `snap/2`.
+        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream, the only one that
+        // serves `snap/2`. It is deliberately not routed through the satellite multiplexer, see
+        // <https://github.com/paradigmxyz/reth/pull/25752>. Built-in `snap/2` combined with other
+        // subprotocols is rejected at startup and on registration, so a session that negotiated
+        // `snap/2` always shares exactly these two capabilities.
         match EthSnapStream::handshake(
             p2p_stream,
             status,

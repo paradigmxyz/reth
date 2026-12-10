@@ -68,7 +68,6 @@ alloy-rpc-types = { workspace = true, features = ["engine"] }
 tracing.workspace = true
 
 # misc
-aquamarine.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]

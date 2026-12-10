@@ -45,7 +45,8 @@ pub trait EstimateCall: Call {
     ///  - `disable_eip3607` is set to `true`
     ///  - `disable_base_fee` is set to `true`
     ///  - `disable_fee_charge` is set to `true`
-    ///  - `nonce` is set to `None`
+    ///  - `memory_limit` is set to [`Call::evm_memory_limit`]
+    ///  - `nonce` is set to `None` for non-frame transactions
     fn estimate_gas_with<S>(
         &self,
         evm_env: EvmEnvFor<Self::Evm>,
@@ -82,6 +83,8 @@ pub trait EstimateCall: Call {
         evm_env.version_mut().features.remove(
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
+
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
 
         let is_frame = request.as_ref().minimal_tx_type().is_eip8141();
         evm_env.version_mut().features.set(EvmFeatures::FRAME_PROOF_PLACEHOLDERS, is_frame);
