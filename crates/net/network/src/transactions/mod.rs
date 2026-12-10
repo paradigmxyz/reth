@@ -635,10 +635,9 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         // A sample lacking the custody once pooled has the backfill run again, as a change while it
         // was imported missed it.
         if let Some(available) = self.importing_samples.remove(&hash) &&
-            lacks_custody(
-                available,
-                reth_network_api::NetworkInfo::cell_custody(&self.network).get(),
-            )
+            !reth_network_api::NetworkInfo::cell_custody(&self.network)
+                .get()
+                .is_subset_of(available)
         {
             self.sampled_custody = BlobCellMask::default();
         }
@@ -1833,7 +1832,7 @@ where
             .iter()
             .filter_map(|tx| {
                 let available = tx.transaction.blob_cell_availability()?.get();
-                lacks_custody(available, custody).then(|| {
+                (!custody.is_subset_of(available)).then(|| {
                     held = held.intersection(available);
                     *tx.hash()
                 })
@@ -2527,12 +2526,6 @@ fn can_serve_blobs(cell_mask: Option<BlobCellMask>) -> bool {
     cell_mask.is_none_or(BlobCellMask::is_recoverable)
 }
 
-// Returns whether a sample holding the `available` columns lacks some of `custody`. A sample
-// holding the data columns computes any other cell, so it lacks none.
-const fn lacks_custody(available: BlobCellMask, custody: BlobCellMask) -> bool {
-    !custody.is_subset_of(available) && !BlobCellMask::DATA_COLUMNS.is_subset_of(available)
-}
-
 /// How we received the transactions.
 #[derive(Debug)]
 enum TransactionSource {
@@ -3031,25 +3024,15 @@ mod tests {
             custody,
         )
         .unwrap();
-        // A transaction fetched in full holds the data columns, so it's never asked for any.
-        let full = BlobTransactionCellSidecar::new(
-            cells.commitments().to_vec(),
-            cells.proofs().to_vec(),
-            cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap(),
-            BlobCellMask::DATA_COLUMNS,
-        )
-        .unwrap();
         // Pooled and stored as admission does.
         let mut both = B256Set::default();
-        for (nonce, sidecar) in [sample.clone(), sample.clone(), full].into_iter().enumerate() {
-            let (mut tx, _) = blob_tx_without_blobs_at(1, nonce as u64);
+        for nonce in 0..2 {
+            let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
             let hash = *tx.hash();
-            assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar.clone())));
+            assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
             manager.pool.add_external_transaction(tx).await.unwrap();
-            manager.pool.blob_store().insert_cells(hash, sidecar.clone()).unwrap();
-            if sidecar.mask() == custody {
-                both.insert(hash);
-            }
+            manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+            both.insert(hash);
         }
 
         // The custody gains columns, which the peer is asked for in one request for both samples.
@@ -3102,7 +3085,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
         // A sample fetched under the first custody and imported since is asked for the rest.
-        let (mut tx, _) = blob_tx_without_blobs_at(1, 3);
+        let (mut tx, _) = blob_tx_without_blobs_at(1, 2);
         let late = *tx.hash();
         assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
         manager.pool.blob_store().insert_cells(late, sample).unwrap();
