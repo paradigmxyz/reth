@@ -5,7 +5,7 @@ use reth_trie_common::{Nibbles, ProofV2Target};
 // needs the actual trie root, while `Some(Nibbles::new())` means the root branch is already
 // revealed.
 #[inline]
-pub(crate) fn known_parent_prefix(target: &ProofV2Target) -> Option<Nibbles> {
+fn known_parent_prefix(target: &ProofV2Target) -> Option<Nibbles> {
     target.parent.path(target.key_nibbles)
 }
 
@@ -21,25 +21,33 @@ fn target_child_prefix(target: &ProofV2Target) -> Nibbles {
 
 /// Describes targets below one direct child of an already-revealed parent and the bounded range
 /// traversed to calculate their proofs.
-pub(crate) struct SubTrieTargets<'a> {
-    /// The first path traversed for these targets.
-    pub(crate) lower_bound: Nibbles,
-    /// The first path after the traversal range, or `None` if it extends through the end of the
-    /// trie.
-    pub(crate) upper_bound: Option<Nibbles>,
-    /// The path of the already-revealed parent branch. `None` means the actual trie root is
-    /// requested, while `Some(Nibbles::new())` means the root branch is already revealed.
-    pub(crate) parent_prefix: Option<Nibbles>,
-    /// The targets belonging to this sub-trie. These will be sorted by their `key` field,
-    /// lexicographically.
-    pub(crate) targets: &'a [ProofV2Target],
+pub(super) struct SubTrieTargets<'a> {
+    child_prefix: Nibbles,
+    targets: &'a [ProofV2Target],
+}
+
+impl<'a> SubTrieTargets<'a> {
+    /// Walks the whole trie with no proof targets.
+    pub(super) const fn full_trie() -> Self {
+        Self { child_prefix: Nibbles::new(), targets: &[] }
+    }
+
+    /// Bounds of the traversal, inclusive at the start and exclusive at the end.
+    pub(super) fn bounds(&self) -> (Nibbles, Option<Nibbles>) {
+        (self.child_prefix, self.child_prefix.next_without_prefix())
+    }
+
+    /// Targets sorted lexicographically by key.
+    pub(super) const fn targets(&self) -> &'a [ProofV2Target] {
+        self.targets
+    }
 }
 
 /// Given a set of [`ProofV2Target`]s, returns an iterator over those same [`ProofV2Target`]s
 /// grouped by the direct child of their already-revealed parent. A bounded traversal never
 /// reaches that parent or its other children. Targets without a known parent remain grouped
 /// together to calculate the root.
-pub(crate) fn iter_sub_trie_targets(
+pub(super) fn iter_sub_trie_targets(
     targets: &mut [ProofV2Target],
 ) -> impl Iterator<Item = SubTrieTargets<'_>> {
     // Sort by parent context first so equal parents are contiguous, then by target key so targets
@@ -53,12 +61,7 @@ pub(crate) fn iter_sub_trie_targets(
     // A revealed sibling can contain updates that are not present in the database view.
     targets
         .chunk_by_mut(|current, next| target_child_prefix(current) == target_child_prefix(next))
-        .map(|targets| {
-            let parent_prefix = known_parent_prefix(&targets[0]);
-            let lower_bound = target_child_prefix(&targets[0]);
-            let upper_bound = lower_bound.next_without_prefix();
-            SubTrieTargets { lower_bound, upper_bound, parent_prefix, targets }
-        })
+        .map(|targets| SubTrieTargets { child_prefix: target_child_prefix(&targets[0]), targets })
 }
 
 /// A forward cursor across the sorted targets within one subtrie.
@@ -76,8 +79,9 @@ impl<'a> TargetsCursor<'a> {
         }
     }
 
-    /// Checks whether any target starts with this path. Paths must be visited in depth-first
-    /// post-order so the cursor can advance without skipping targets of a later ancestor.
+    /// Checks whether any target starts with this path. Walk sibling subtries from left to right.
+    /// A parent may be checked before descending (the cache lookup) or after visiting its
+    /// children (proof retention). Once the cursor advances beyond a subtrie, don't revisit it.
     #[inline]
     pub(super) fn seek_prefix(&mut self, path: &Nibbles) -> bool {
         while !self.targets[self.index].key_nibbles.starts_with(path) {
@@ -259,10 +263,11 @@ mod tests {
         for (i, (mut input_targets, expected)) in test_cases.into_iter().enumerate() {
             let actual = iter_sub_trie_targets(&mut input_targets)
                 .map(|sub_trie| {
+                    let (lower, upper) = sub_trie.bounds();
                     (
-                        sub_trie.parent_prefix,
-                        sub_trie.lower_bound,
-                        sub_trie.upper_bound,
+                        known_parent_prefix(&sub_trie.targets[0]),
+                        lower,
+                        upper,
                         sub_trie
                             .targets
                             .iter()
@@ -284,6 +289,29 @@ mod tests {
                 .collect::<Vec<_>>();
 
             assert_eq!(actual, expected, "test case {}", i + 1);
+        }
+    }
+
+    #[test]
+    fn test_target_cursor_accepts_parent_before_or_after_its_children() {
+        let targets = [0x10, 0x22, 0x30].map(|byte| ProofV2Target::new(B256::repeat_byte(byte)));
+        let parent = Nibbles::from_nibbles([2]);
+        let before = Nibbles::from_nibbles([2, 1]);
+        let through = Nibbles::from_nibbles([2, 2]);
+        let after = Nibbles::from_nibbles([2, 3]);
+
+        for parent_first in [true, false] {
+            let mut cursor = TargetsCursor::new(&targets).unwrap();
+            if parent_first {
+                assert!(cursor.seek_prefix(&parent));
+            }
+            assert!(!cursor.seek_prefix(&before));
+            assert!(cursor.seek_prefix(&through));
+            assert!(!cursor.seek_prefix(&after));
+            if !parent_first {
+                assert!(cursor.seek_prefix(&parent));
+            }
+            assert!(cursor.seek_prefix(&Nibbles::from_nibbles([3])));
         }
     }
 }
