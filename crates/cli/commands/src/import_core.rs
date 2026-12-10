@@ -126,10 +126,7 @@ where
     let static_file_producer =
         StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
 
-    // Track if we stopped due to an invalid block
-    let mut stopped_on_invalid_block = false;
-    let mut bad_block_number: Option<u64> = None;
-    let mut last_valid_block_number: Option<u64> = None;
+    let mut stop = None;
 
     let skip_invalid_blocks = !import_config.fail_on_invalid_block;
     while let Some(file_client) = reader
@@ -189,39 +186,22 @@ where
                 },
             }
         } else {
-            let result = reth_concurrency::_async::select! {
-                res = import_chunk(&mut pipeline, sealed_header.num_hash().number) => res,
+            stop = reth_concurrency::_async::select! {
+                res = import_chunk(&mut pipeline, sealed_header.num_hash().number) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
             };
 
-            match result {
-                Ok(ControlFlow::Unwind { target, bad_block }) => {
-                    // An invalid block was encountered; stop at last valid block
-                    let bad = bad_block.block.number;
-                    warn!(
-                        target: "reth::import",
-                        bad_block = bad,
-                        last_valid_block = target,
-                        "Invalid block encountered during import; stopping at last valid block"
-                    );
-                    stopped_on_invalid_block = true;
-                    bad_block_number = Some(bad);
-                    last_valid_block_number = Some(target);
-                    break;
-                }
-                Ok(ControlFlow::Continue { block_number }) => {
-                    debug!(target: "reth::import", block_number, "Pipeline chunk completed");
-                }
-                Ok(ControlFlow::NoProgress { block_number }) => {
-                    debug!(target: "reth::import", ?block_number, "Pipeline made no progress");
-                }
-                Err(e) => {
-                    // Propagate other pipeline errors
-                    return Err(e.into());
-                }
+            if let Some(ImportStop { bad_block, retained_tip }) = &stop {
+                warn!(
+                    target: "reth::import",
+                    bad_block,
+                    last_valid_block = retained_tip,
+                    "Invalid block encountered during import; stopping at last valid block"
+                );
+                break;
             }
         }
 
@@ -247,9 +227,9 @@ where
         total_decoded_txns,
         total_imported_blocks,
         total_imported_txns,
-        stopped_on_invalid_block,
-        bad_block: bad_block_number,
-        last_valid_block: last_valid_block_number,
+        stopped_on_invalid_block: stop.is_some(),
+        bad_block: stop.as_ref().map(|stop| stop.bad_block),
+        last_valid_block: stop.map(|stop| stop.retained_tip),
     };
 
     if result.stopped_on_invalid_block {
@@ -279,29 +259,45 @@ where
     Ok(result)
 }
 
+struct ImportStop {
+    bad_block: BlockNumber,
+    retained_tip: BlockNumber,
+}
+
 /// Retry below a rejected block while its ancestors are available from the current chunk.
 async fn import_chunk<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
     chunk_parent: BlockNumber,
-) -> Result<ControlFlow, PipelineError> {
-    let mut flow = pipeline.run_loop().await?;
-    while let ControlFlow::Unwind { target, bad_block } = &mut flow &&
-        *target >= chunk_parent &&
-        *target < bad_block.block.number
-    {
-        // Even if Execution committed the parent, downstream stages may still be behind.
-        pipeline.set_tip(bad_block.parent);
-        let retry = pipeline.run_loop().await?;
-        let ControlFlow::Unwind { bad_block: next, .. } = &retry else {
-            *target = bad_block.block.number - 1;
-            break
-        };
-        if next.block.number >= bad_block.block.number {
-            return Ok(retry)
+) -> Result<Option<ImportStop>, PipelineError> {
+    let mut previous_bad_block = None;
+    loop {
+        match pipeline.run_loop().await? {
+            ControlFlow::Unwind { target, bad_block } => {
+                let number = bad_block.block.number;
+                if target < chunk_parent ||
+                    target >= number ||
+                    previous_bad_block.is_some_and(|previous| number >= previous)
+                {
+                    return Ok(Some(ImportStop { bad_block: number, retained_tip: target }))
+                }
+
+                // Even if Execution committed the parent, downstream stages may still be behind.
+                pipeline.set_tip(bad_block.parent);
+                previous_bad_block = Some(number);
+            }
+            _ if let Some(bad_block) = previous_bad_block => {
+                return Ok(Some(ImportStop { bad_block, retained_tip: bad_block - 1 }))
+            }
+            ControlFlow::Continue { block_number } => {
+                debug!(target: "reth::import", block_number, "Pipeline chunk completed");
+                return Ok(None)
+            }
+            ControlFlow::NoProgress { block_number } => {
+                debug!(target: "reth::import", ?block_number, "Pipeline made no progress");
+                return Ok(None)
+            }
         }
-        flow = retry;
     }
-    Ok(flow)
 }
 
 /// Builds import pipeline.
