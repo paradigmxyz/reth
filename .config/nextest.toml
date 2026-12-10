@@ -347,7 +347,7 @@ not (
     test(=snap::block_access_lists_roundtrip_honors_request_soft_limit) or
     test(=snap::block_access_lists_roundtrip_preserves_positions_and_request_id) or
     test(=snap::byte_codes_roundtrip_preserves_found_code_order) or
-    test(=snap::protocol::eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request) or
+    test(=snap::protocol::built_in_snap_rejects_other_subprotocols) or
     test(=startup::test_discovery_addr_in_use) or
     test(=startup::test_discv5_and_discv4_same_socket_ok) or
     test(=startup::test_discv5_and_rlpx_same_socket_ok_without_discv4) or
@@ -680,6 +680,9 @@ not (
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
     test(=import_multiple_files_after_lookup_checkpoint_rewind) or
+    test(=import_retains_valid_prefix_on_bad_roots) or
+    test(=import_retains_valid_prefix_on_execution_error) or
+    test(=import_unwind_below_current_chunk) or
     test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))

@@ -4,6 +4,9 @@
 //! side-channel over a single `RLPx` connection. It owns the raw [`P2PStream`] directly and reuses
 //! the transport-free [`EthStreamInner`] codec for `eth` framing, demultiplexing the two protocols
 //! by capability message-id offset.
+//!
+//! It is the only stream that serves `snap/2`: the satellite multiplexer used for other
+//! subprotocols deliberately doesn't (see [`multiplex`](crate::multiplex)).
 
 use crate::{
     capability::SharedCapabilities,

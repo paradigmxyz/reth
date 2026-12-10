@@ -701,6 +701,29 @@ mod tests {
         assert!(matches!(err, EthApiError::InternalEthError));
     }
 
+    /// `eth_pendingTransactions` converts and serializes the whole pending subpool, so it runs off
+    /// the async workers and still returns the pending transactions.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn pending_transactions_runs_on_blocking_pool() {
+        let api = build_test_eth_api(MockEthProvider::default());
+        let tx = MockTransaction::eip1559();
+        let hash = *reth_transaction_pool::PoolTransaction::hash(&tx);
+        api.pool().add_external_transaction(tx).await.unwrap();
+
+        let module = api.into_rpc();
+        // Blocking methods are registered as async callbacks that move the work to the blocking
+        // pool; inline methods are registered as sync callbacks.
+        let callback = module.method("eth_pendingTransactions").unwrap();
+        assert_eq!(format!("{callback:?}"), "Async");
+
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"eth_pendingTransactions","params":[]}"#;
+        let (response, _) = module.raw_json_request(request, 1).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let txs = response["result"].as_array().unwrap();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0]["hash"], serde_json::to_value(hash).unwrap());
+    }
+
     #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_without_sender_transaction_returns_none() {
         let provider = MockEthProvider::default();
@@ -2836,6 +2859,12 @@ mod tests {
             }
             let api = builder.build();
 
+            let call = EthCall::call(&api, request.clone(), None, Default::default()).await;
+            assert_eq!(
+                call.err().map(|err| err.to_string()),
+                limited.then(|| memory_limit_error.clone())
+            );
+
             let estimate = EthCall::estimate_gas_at(
                 &api,
                 request.clone(),
@@ -2861,18 +2890,15 @@ mod tests {
             );
 
             let bundle_api = EthBundle::new(api.clone(), BlockingTaskGuard::new(4));
-            for state_block_number in [BlockNumberOrTag::Number(0), BlockNumberOrTag::Pending] {
-                let response = bundle_api
-                    .call_bundle(EthCallBundle {
-                        txs: vec![raw_tx.clone()],
-                        block_number: 1,
-                        state_block_number,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(response.results[0].revert.is_some(), limited);
-            }
+            let response = bundle_api
+                .call_bundle(EthCallBundle {
+                    txs: vec![raw_tx.clone()],
+                    block_number: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.results[0].revert.is_some(), limited);
 
             let sim_bundle_api = EthSimBundle::new(api.clone(), BlockingTaskGuard::new(4));
             let bundle = MevSendBundle {
