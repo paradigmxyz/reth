@@ -149,7 +149,9 @@ pub fn frame_proof_padding_gas(
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        Frame, FrameMode, LEANSPHINCS_VERIFIER, P256_VERIFIER, SECP256K1_VERIFIER,
+        Frame, FrameMode, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH,
+        LEANSPHINCS_VERIFIER, P256_SIGNATURE_LENGTH, P256_VERIFIER, SECP256K1_SIGNATURE_LENGTH,
+        SECP256K1_VERIFIER,
     };
     use alloy_primitives::Bytes;
     use evm2::{ethereum::eip8141::FrameGas, SpecId};
@@ -168,7 +170,7 @@ mod tests {
                     .map(|target| FrameRequest {
                         mode: FrameMode::Proof,
                         target: target.into(),
-                        execution_gas: Some(20000),
+                        execution_gas: Some(30000),
                         state_gas: Some(0),
                         data: Bytes::from(vec![1; 64]),
                         ..Default::default()
@@ -185,7 +187,11 @@ mod tests {
             };
             let unsigned = FrameGas::calculate(&tx, &version).unwrap();
             let padding = frame_proof_padding_gas(&frames, &version).unwrap();
-            for (frame, length) in frames.iter_mut().zip([65, 128, 7740]) {
+            for (frame, length) in frames.iter_mut().zip([
+                SECP256K1_SIGNATURE_LENGTH,
+                P256_SIGNATURE_LENGTH,
+                LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH,
+            ]) {
                 frame.data = Bytes::from(vec![1; 64 + length]);
             }
             tx.frames =
