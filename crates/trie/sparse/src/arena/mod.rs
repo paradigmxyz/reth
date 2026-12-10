@@ -3525,7 +3525,7 @@ mod tests {
                 actual_updates.updated_nodes.into_iter().collect::<Vec<_>>();
             expected_updated_nodes.sort();
             actual_updated_nodes.sort();
-            pretty_assertions::assert_eq!(
+            similar_asserts::assert_eq!(
                 expected_updated_nodes,
                 actual_updated_nodes,
                 "updated nodes mismatch"
@@ -3537,7 +3537,7 @@ mod tests {
                 actual_updates.removed_nodes.into_iter().collect::<Vec<_>>();
             expected_removed_nodes.sort();
             actual_removed_nodes.sort();
-            pretty_assertions::assert_eq!(
+            similar_asserts::assert_eq!(
                 expected_removed_nodes,
                 actual_removed_nodes,
                 "removed nodes mismatch"
