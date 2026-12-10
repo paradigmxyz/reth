@@ -93,16 +93,19 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let Some(sidecar) = tx.blob_sidecar() else { return Err(StoreError::Unsupported) };
         let Some(sidecar) = sidecar.as_eip7594() else { return Err(StoreError::Invalid) };
         let Some(hashes) = tx.blob_versioned_hashes() else { return Err(StoreError::Invalid) };
-        // The commitments are bound to the transaction hash through the versioned hashes, while
-        // the proofs are only checked against the cells.
         // Cells can't cover more blobs than a transaction carries, so such a body never finishes.
         if !sidecar.blobs.is_empty() ||
             hashes.is_empty() ||
-            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize ||
-            sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
-            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize
         {
             return Err(StoreError::Invalid)
+        }
+        // The commitments are bound to the transaction hash through the versioned hashes, while
+        // the proofs are only checked against the cells.
+        if sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
+            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+        {
+            return Err(StoreError::Mismatched)
         }
         // The pool refuses larger blob transactions, measured as it does, so such a body would only
         // take room. It isn't malformed, since another pool can be set to accept it.
@@ -384,7 +387,7 @@ mod tests {
         )));
         assert_eq!(
             unverified.body(PeerId::random(), wrong_commitment, usize::MAX, usize::MAX),
-            Err(StoreError::Invalid)
+            Err(StoreError::Mismatched)
         );
         // A body with more blobs than a transaction can carry.
         let (too_many, _) = blob_tx_without_blobs(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
