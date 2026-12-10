@@ -182,8 +182,8 @@ where
             .request_handler::<C>(client)
             .split_with_handle();
 
-        tokio::task::spawn(network.boxed());
-        tokio::task::spawn(eth.boxed());
+        reth_concurrency::_async::task::spawn(network.boxed());
+        reth_concurrency::_async::task::spawn(eth.boxed());
         Ok(handle)
     }
 }
@@ -848,14 +848,16 @@ mod tests {
         NetworkConfigBuilder::new(secret_key, Runtime::test())
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_advertisement_default_off() {
         // snap/2 must not be advertised unless explicitly enabled.
         let config = builder().build(NoopProvider::default());
         assert!(config.hello_message.protocols.iter().all(|p| p.cap.name != "snap"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_advertisement_when_enabled() {
         let config = builder().with_snap(true).build(NoopProvider::default());
         let snap_caps =
@@ -876,7 +878,8 @@ mod tests {
         assert!(config.hello_message.protocols.iter().any(|p| p.cap.name == "eth"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_enr_entry_lists_served_versions() {
         let config = builder()
             .with_snap(true)
@@ -899,7 +902,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_enr_entry_absent_by_default() {
         let config = builder()
             .discovery_v5(reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 30303).into()))
@@ -915,7 +919,8 @@ mod tests {
         assert!(local_enr.get_raw_rlp("snap").is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_network_dns_defaults() {
         let config = builder().build(NoopProvider::default());
 
@@ -927,7 +932,8 @@ mod tests {
         assert_eq!(bootstrap_nodes.len(), 1);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_network_fork_filter_default() {
         let mut chain_spec = Arc::clone(&MAINNET);
 
@@ -954,7 +960,8 @@ mod tests {
         assert_eq!(fork_filter.current().hash, genesis_fork_hash);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discv5_fork_id_default() {
         const GENESIS_TIME: u64 = 151_515;
 
@@ -1012,7 +1019,8 @@ mod tests {
         assert_eq!(advertised_fork_id, fork_id);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discv5_fork_id_custom_chain_id_fallback() {
         const GENESIS_TIME: u64 = 151_515;
 

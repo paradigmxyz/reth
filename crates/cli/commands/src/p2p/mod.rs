@@ -216,7 +216,7 @@ impl<C: ChainSpecParser> DownloadArgs<C> {
                 .manager()
                 .await?;
         let handle = net.handle().clone();
-        tokio::task::spawn(net.boxed());
+        reth_concurrency::_async::task::spawn(net.boxed());
 
         Ok(handle)
     }

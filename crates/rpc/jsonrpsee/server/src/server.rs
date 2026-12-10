@@ -149,9 +149,13 @@ where
         let stop_handle = StopHandle::new(stop_rx);
 
         match self.server_cfg.tokio_runtime.take() {
-            Some(rt) => rt.spawn(self.start_inner(methods, stop_handle)),
-            None => tokio::spawn(self.start_inner(methods, stop_handle)),
-        };
+            Some(rt) => {
+                rt.spawn(self.start_inner(methods, stop_handle));
+            }
+            None => {
+                reth_concurrency::_async::spawn(self.start_inner(methods, stop_handle));
+            }
+        }
 
         ServerHandle::new(stop_tx)
     }
@@ -217,7 +221,7 @@ pub struct ServerConfig {
     /// Whether batch requests are supported by this server or not.
     pub(crate) batch_requests_config: BatchRequestConfig,
     /// Custom tokio runtime to run the server on.
-    pub(crate) tokio_runtime: Option<tokio::runtime::Handle>,
+    pub(crate) tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
     /// Enable HTTP.
     pub(crate) enable_http: bool,
     /// Enable WS.
@@ -356,10 +360,10 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Configure a custom [`tokio::runtime::Handle`] to run the server on.
+    /// Configure a custom [`reth_concurrency::_async::runtime::Handle`] to run the server on.
     ///
-    /// Default: [`tokio::spawn`]
-    pub fn custom_tokio_runtime(mut self, rt: tokio::runtime::Handle) -> Self {
+    /// Default: [`reth_concurrency::_async::spawn`]
+    pub fn custom_tokio_runtime(mut self, rt: reth_concurrency::_async::runtime::Handle) -> Self {
         self.0.tokio_runtime = Some(rt);
         self
     }
@@ -779,7 +783,7 @@ where
 
                     let rpc_service = self.rpc_middleware.service(rpc_service);
 
-                    tokio::spawn(
+                    reth_concurrency::_async::spawn(
                         async move {
                             let upgraded = match hyper::upgrade::on(request).await {
                                 Ok(u) => u,
@@ -956,7 +960,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
 
         tokio::pin!(stopped, conn);
 
-        let res = tokio::select! {
+        let res = reth_concurrency::_async::select! {
             res = &mut conn => res,
             _ = &mut stopped => {
                 // NOTE: the connection should continue to be polled until shutdown can finish.
@@ -973,7 +977,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         drop(drop_on_completion)
     };
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
-    tokio::spawn(serve.in_current_span());
+    reth_concurrency::_async::spawn(serve.in_current_span());
 }
 
 enum AcceptConnection<S> {
@@ -1229,7 +1233,7 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use futures_util::{future, stream};

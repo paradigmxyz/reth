@@ -52,7 +52,7 @@ pub const DEFAULT_CROSS_BLOCK_CACHE_SIZE_MB: usize = 4 * 1024;
 /// #     args::RpcServerArgs,
 /// # };
 /// # use reth_rpc_server_types::RpcModuleSelection;
-/// # use tokio::runtime::Handle;
+/// # use reth_concurrency::_async::runtime::Handle;
 ///
 /// async fn t() {
 ///     // create the builder
@@ -75,7 +75,7 @@ pub const DEFAULT_CROSS_BLOCK_CACHE_SIZE_MB: usize = 4 * 1024;
 /// #     args::RpcServerArgs,
 /// # };
 /// # use reth_rpc_server_types::RpcModuleSelection;
-/// # use tokio::runtime::Handle;
+/// # use reth_concurrency::_async::runtime::Handle;
 ///
 /// async fn t() {
 ///     // create the builder with a test database, using the `test` method

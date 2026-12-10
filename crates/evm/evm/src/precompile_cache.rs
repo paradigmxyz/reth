@@ -64,7 +64,7 @@ where
 struct PrecompileCache<S> {
     cache: moka::sync::Cache<Bytes, CacheEntry<S>, DefaultHashBuilder>,
     #[cfg(feature = "metrics")]
-    metrics: std::sync::OnceLock<CachedPrecompileMetrics>,
+    metrics: reth_concurrency::sync::OnceLock<CachedPrecompileMetrics>,
 }
 
 impl<S> fmt::Debug for PrecompileCache<S> {

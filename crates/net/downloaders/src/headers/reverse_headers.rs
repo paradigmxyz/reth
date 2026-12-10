@@ -1511,7 +1511,7 @@ mod tests {
     }
 
     /// Tests that request calc works
-    #[test]
+    #[reth_concurrency::test]
     fn test_sync_target_update() {
         let client = Arc::new(TestHeadersClient::default());
 
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     /// Tests that request calc works
-    #[test]
+    #[reth_concurrency::test]
     fn test_head_update() {
         let client = Arc::new(TestHeadersClient::default());
 
@@ -1588,7 +1588,7 @@ mod tests {
     }
 
     /// Tests that request calc works
-    #[test]
+    #[reth_concurrency::test]
     fn test_next_request() {
         let client = Arc::new(TestHeadersClient::default());
 
@@ -1636,7 +1636,7 @@ mod tests {
         assert_eq!(heap.pop().unwrap().block_number(), lo);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_a_detached_sync_target_above_the_local_head() {
         let head = SealedHeader::<Header>::default();
         let target = SealedHeader::seal_slow(Header {
@@ -1662,7 +1662,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_at_fork_head() {
         reth_tracing::init_test_tracing();
 
@@ -1696,7 +1696,7 @@ mod tests {
         assert!(downloader.next().await.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_one_by_one() {
         reth_tracing::init_test_tracing();
         let p3 = SealedHeader::default();
@@ -1739,7 +1739,7 @@ mod tests {
         assert!(downloader.next().await.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_one_by_one_larger_request_limit() {
         reth_tracing::init_test_tracing();
         let p3 = SealedHeader::default();
@@ -1782,7 +1782,7 @@ mod tests {
         assert!(downloader.next().await.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn downloads_capped_header_responses() {
         let p3 = SealedHeader::default();
         let p2 = child_header(&p3);
@@ -1874,7 +1874,7 @@ mod tests {
         assert_eq!(client.bad_message_count(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn partial_responses_keep_buffer_bounded() {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .request_limit(10)
@@ -1894,7 +1894,7 @@ mod tests {
         assert_eq!(downloader.buffered_responses.len(), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_tip_discards_pending_work_of_old_target() {
         let mut chain = vec![SealedHeader::default()];
         for _ in 0..10 {

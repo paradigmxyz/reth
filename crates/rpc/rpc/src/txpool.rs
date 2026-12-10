@@ -175,7 +175,7 @@ mod tests {
         TransactionOrigin,
     };
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn content_from_matches_content() {
         let senders = [Address::with_last_byte(1), Address::with_last_byte(2)];
 

@@ -71,7 +71,6 @@ serde = [
     "rpds/serde",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "alloy-primitives/getrandom",
     "dep:evm2",
     "alloy-signer",

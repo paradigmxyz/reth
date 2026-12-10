@@ -30,10 +30,10 @@ use jsonrpsee_types::{
     Id,
 };
 use parking_lot::Mutex;
+use reth_concurrency::_async::time::{interval_at, timeout, timeout_at, Instant};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf, ReadHalf, WriteHalf},
     sync::{mpsc, oneshot, Notify, Semaphore},
-    time::{interval_at, timeout, timeout_at, Instant},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{
@@ -142,7 +142,7 @@ where
     let call_permits = Arc::new(Semaphore::new(message_buffer_capacity as usize));
 
     // Spawn another task that sends out the responses on the Websocket.
-    let send_task_handle = tokio::spawn(send_task(
+    let send_task_handle = reth_concurrency::_async::spawn(send_task(
         rx,
         ws_sender,
         write_timeout,
@@ -211,7 +211,7 @@ where
     tokio::pin!(ws_stream);
 
     let result = loop {
-        let receive = tokio::select! {
+        let receive = reth_concurrency::_async::select! {
             receive = try_recv(&mut ws_stream, stopped) => receive,
             // The send task has terminated, e.g. because a write timed out, so nothing can be sent
             // back to the client anymore.
@@ -264,7 +264,7 @@ where
         // connection at the limit that sends nothing more is still read and its close is noticed.
         // Every call ends once the sink is closed, which frees the permits, so this wait ends
         // when the connection closes.
-        let permit = tokio::select! {
+        let permit = reth_concurrency::_async::select! {
             permit = call_permits.clone().acquire_owned() => permit,
             _ = &mut stopped => break Ok(Shutdown::Stopped),
         };
@@ -275,7 +275,7 @@ where
         let sink = sink.clone();
         let pending_calls = pending_calls.clone();
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let _pending_calls = pending_calls;
             let _permit = permit;
             let Some((data, is_single)) = classify_message(&data) else {
@@ -285,7 +285,7 @@ where
 
             // Calls are not tied to the connection task, so stop them once the connection is closed
             // instead of running them to completion without anyone to send the response to.
-            let rp = tokio::select! {
+            let rp = reth_concurrency::_async::select! {
                 // The call is polled first, so one that answers at once doesn't have to register
                 // for the close of the connection.
                 biased;
@@ -342,7 +342,7 @@ async fn send_task(
     let mut batching = true;
 
     loop {
-        let mut result = tokio::select! {
+        let mut result = reth_concurrency::_async::select! {
             // Stop is polled first: a subscription that queues messages faster than the client
             // reads them keeps `rx.recv()` ready, which would never let a stopped server end the
             // session.
@@ -627,7 +627,7 @@ async fn graceful_shutdown<S>(
     pending_calls: mpsc::Receiver<()>,
     ws_stream: S,
     mut conn_tx: oneshot::Sender<()>,
-    send_task_handle: tokio::task::JoinHandle<()>,
+    send_task_handle: reth_concurrency::_async::task::JoinHandle<()>,
 ) where
     S: StreamExt<Item = Result<Bytes, tungstenite::Error>> + Unpin,
 {
@@ -637,7 +637,7 @@ async fn graceful_shutdown<S>(
         let graceful_shutdown = pending_calls.for_each(|_| async {});
         let disconnect = ws_stream.try_for_each(|_| async { Ok(()) });
 
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = graceful_shutdown => {}
             res = disconnect => {
                 if let Err(err) = res {
@@ -654,7 +654,7 @@ async fn graceful_shutdown<S>(
     _ = send_task_handle.await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use futures_util::stream;

@@ -41,7 +41,7 @@ where
     T: PayloadTypes<PayloadAttributes = EthPayloadAttributes, BuiltPayload = EthBuiltPayload>,
 {
     let (service, handle) = test_payload_service();
-    tokio::spawn(service);
+    reth_concurrency::_async::spawn(service);
     handle
 }
 
