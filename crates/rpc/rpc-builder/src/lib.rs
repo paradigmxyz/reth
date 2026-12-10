@@ -1479,94 +1479,83 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
 
         // If both are configured on the same port, we combine them into one server.
         if self.http_addr == self.ws_addr &&
-            self.http_server_config.is_some() &&
-            self.ws_server_config.is_some()
+            self.ws_server_config.is_some() &&
+            let Some(config) = self.http_server_config
         {
-            let ws_domains = self.ws_cors_domains.as_deref();
-            let http_domains = self.http_cors_domains.as_deref();
-            let explicit_origins = if let (Some(ws), Some(http)) = (ws_domains, http_domains) {
-                let ws = OriginPolicy::new(Some(ws))?;
-                let http = OriginPolicy::new(Some(http))?;
-                if ws != http {
-                    return Err(WsHttpSamePortError::ConflictingCorsDomains {
-                        http_cors_domains: self.http_cors_domains,
-                        ws_cors_domains: self.ws_cors_domains,
+            let origins = match (self.ws_cors_domains.as_deref(), self.http_cors_domains.as_deref())
+            {
+                (Some(ws), Some(http)) => {
+                    let ws = OriginPolicy::new(Some(ws))?;
+                    let http = OriginPolicy::new(Some(http))?;
+                    if ws != http {
+                        return Err(WsHttpSamePortError::ConflictingCorsDomains {
+                            http_cors_domains: self.http_cors_domains,
+                            ws_cors_domains: self.ws_cors_domains,
+                        }
+                        .into());
                     }
-                    .into());
+                    Ok((http, ws))
                 }
-                Some((http, ws))
-            } else {
-                None
+                (ws, http) => {
+                    OriginPolicy::new(ws.or(http)).map(|origins| (origins.clone(), origins))
+                }
             };
-
-            // we merge this into one server using the http setup
+            // With only one origin flag, module and host errors take precedence.
             modules.config.ensure_ws_http_identical()?;
-
-            if let Some(config) = self.http_server_config {
-                let host_layer =
-                    Self::maybe_host_layer(self.http_vhosts.as_deref(), http_socket_addr)?;
-                let (http_origins, ws_origins) = match explicit_origins {
-                    Some(origins) => origins,
-                    None => {
-                        let origins = OriginPolicy::new(ws_domains.or(http_domains))?;
-                        (origins.clone(), origins)
-                    }
-                };
-                let server = ServerBuilder::new()
-                    .set_http_middleware(
-                        tower::ServiceBuilder::new()
-                            .option_layer(host_layer)
-                            .option_layer(http_origins.into_cors_layer())
-                            .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
-                            .option_layer(Self::maybe_decompression_layer(
-                                self.http_max_request_body_size,
-                                self.http_decompression_algorithms.as_deref(),
-                            ))
-                            .option_layer(Self::maybe_compression_layer(
-                                http_socket_addr,
-                                self.http_disable_compression,
-                                self.http_compression_algorithms.as_deref(),
-                            ))
-                            .layer(ValidateRequestHeaderLayer::custom(ws_origins)),
-                    )
-                    .set_rpc_middleware(
-                        RpcServiceBuilder::default()
-                            .option_layer(
-                                rpc_metrics_enabled
-                                    .then(|| {
-                                        modules
-                                            .http
-                                            .as_ref()
-                                            .or(modules.ws.as_ref())
-                                            .map(RpcRequestMetrics::same_port)
-                                    })
-                                    .flatten(),
-                            )
-                            .layer(self.rpc_middleware.clone()),
-                    )
-                    .set_config(config.build())
-                    .build(http_socket_addr)
-                    .await
-                    .map_err(|err| {
-                        RpcError::server_error(err, ServerKind::WsHttp(http_socket_addr))
-                    })?;
-                let addr = server.local_addr().map_err(|err| {
-                    RpcError::server_error(err, ServerKind::WsHttp(http_socket_addr))
-                })?;
-                if let Some(module) = modules.http.as_ref().or(modules.ws.as_ref()) {
-                    // Both transports share one server, so only keep one shutdown handle.
-                    http_handle = Some(server.start(module.clone()));
-                }
-                return Ok(RpcServerHandle {
-                    http_local_addr: Some(addr),
-                    ws_local_addr: Some(addr),
-                    http: http_handle,
-                    ws: ws_handle,
-                    ipc_endpoint: self.ipc_endpoint.clone(),
-                    ipc: ipc_handle,
-                    jwt_secret: self.jwt_secret,
-                });
+            let host_layer = Self::maybe_host_layer(self.http_vhosts.as_deref(), http_socket_addr)?;
+            let (http_origins, ws_origins) = origins?;
+            let server = ServerBuilder::new()
+                .set_http_middleware(
+                    tower::ServiceBuilder::new()
+                        .option_layer(host_layer)
+                        .option_layer(http_origins.into_cors_layer())
+                        .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
+                        .option_layer(Self::maybe_decompression_layer(
+                            self.http_max_request_body_size,
+                            self.http_decompression_algorithms.as_deref(),
+                        ))
+                        .option_layer(Self::maybe_compression_layer(
+                            http_socket_addr,
+                            self.http_disable_compression,
+                            self.http_compression_algorithms.as_deref(),
+                        ))
+                        .layer(ValidateRequestHeaderLayer::custom(ws_origins)),
+                )
+                .set_rpc_middleware(
+                    RpcServiceBuilder::default()
+                        .option_layer(
+                            rpc_metrics_enabled
+                                .then(|| {
+                                    modules
+                                        .http
+                                        .as_ref()
+                                        .or(modules.ws.as_ref())
+                                        .map(RpcRequestMetrics::same_port)
+                                })
+                                .flatten(),
+                        )
+                        .layer(self.rpc_middleware.clone()),
+                )
+                .set_config(config.build())
+                .build(http_socket_addr)
+                .await
+                .map_err(|err| RpcError::server_error(err, ServerKind::WsHttp(http_socket_addr)))?;
+            let addr = server
+                .local_addr()
+                .map_err(|err| RpcError::server_error(err, ServerKind::WsHttp(http_socket_addr)))?;
+            if let Some(module) = modules.http.as_ref().or(modules.ws.as_ref()) {
+                // Both transports share one server, so only keep one shutdown handle.
+                http_handle = Some(server.start(module.clone()));
             }
+            return Ok(RpcServerHandle {
+                http_local_addr: Some(addr),
+                ws_local_addr: Some(addr),
+                http: http_handle,
+                ws: ws_handle,
+                ipc_endpoint: self.ipc_endpoint.clone(),
+                ipc: ipc_handle,
+                jwt_secret: self.jwt_secret,
+            });
         }
 
         let mut ws_local_addr = None;
