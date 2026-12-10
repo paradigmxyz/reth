@@ -194,10 +194,10 @@ pub trait EthApi<
 
     /// Returns all transactions in the local pending pool.
     ///
-    /// Converting and serializing the whole pending subpool scales with its size, so the call runs
-    /// on the blocking pool instead of an async worker.
-    #[method(name = "pendingTransactions", blocking)]
-    fn pending_transactions(&self) -> RpcResult<Vec<T>>;
+    /// Converting the whole pending subpool scales with its size, so the call waits for a blocking
+    /// IO permit and runs on the blocking pool.
+    #[method(name = "pendingTransactions")]
+    async fn pending_transactions(&self) -> RpcResult<Vec<T>>;
 
     /// Returns the receipt of a transaction by transaction hash.
     #[method(name = "getTransactionReceipt")]
@@ -687,9 +687,17 @@ where
     }
 
     /// Handler for: `eth_pendingTransactions`
-    fn pending_transactions(&self) -> RpcResult<Vec<RpcTransaction<T::NetworkTypes>>> {
+    async fn pending_transactions(&self) -> RpcResult<Vec<RpcTransaction<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", "Serving eth_pendingTransactions");
-        Ok(EthTransactions::pending_transactions(self)?)
+        // The permit moves into the blocking task, so a dropped request still holds it until the
+        // copy of the subpool is converted.
+        let permit = self.acquire_owned_blocking_io().await;
+        Ok(self
+            .spawn_blocking_io(move |this| {
+                let _permit = permit;
+                EthTransactions::pending_transactions(&this)
+            })
+            .await?)
     }
 
     /// Handler for: `eth_getTransactionReceipt`

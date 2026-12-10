@@ -690,23 +690,34 @@ mod tests {
         assert!(matches!(err, EthApiError::InternalEthError));
     }
 
-    /// `eth_pendingTransactions` converts and serializes the whole pending subpool, so it runs off
-    /// the async workers and still returns the pending transactions.
+    /// `eth_pendingTransactions` converts the whole pending subpool, so it waits for a blocking IO
+    /// permit and still returns the pending transactions.
     #[reth_concurrency::test(flavor = "multi_thread")]
-    async fn pending_transactions_runs_on_blocking_pool() {
-        let api = build_test_eth_api(MockEthProvider::default());
+    async fn pending_transactions_waits_for_blocking_io_permit() {
+        let provider = MockEthProvider::default();
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .max_blocking_io_requests(1)
+        .build();
         let tx = MockTransaction::eip1559();
         let hash = *reth_transaction_pool::PoolTransaction::hash(&tx);
         api.pool().add_external_transaction(tx).await.unwrap();
 
+        let guard = api.blocking_io_task_guard().clone();
+        let permit = api.acquire_owned_blocking_io().await.unwrap();
         let module = api.into_rpc();
-        // Blocking methods are registered as async callbacks that move the work to the blocking
-        // pool; inline methods are registered as sync callbacks.
-        let callback = module.method("eth_pendingTransactions").unwrap();
-        assert_eq!(format!("{callback:?}"), "Async");
-
         let request = r#"{"jsonrpc":"2.0","id":1,"method":"eth_pendingTransactions","params":[]}"#;
-        let (response, _) = module.raw_json_request(request, 1).await.unwrap();
+        let mut response = std::pin::pin!(module.raw_json_request(request, 1));
+        assert!(futures::poll!(&mut response).is_pending());
+
+        drop(permit);
+        // The semaphore assigns the released permit to the waiting request before waking it.
+        assert_eq!(guard.available_permits(), 0);
+        let (response, _) = response.await.unwrap();
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         let txs = response["result"].as_array().unwrap();
         assert_eq!(txs.len(), 1);
