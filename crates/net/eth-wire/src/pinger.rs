@@ -1,11 +1,12 @@
 use crate::errors::PingerError;
+use futures::FutureExt;
 use reth_concurrency::_async::time::{Instant, Sleep};
 use std::{
-    future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
     time::Duration,
 };
+use tokio::task::coop::unconstrained;
 use tokio_stream::Stream;
 
 /// The pinger is a simple state machine that sends a ping, waits for a pong,
@@ -101,7 +102,10 @@ impl Pinger {
                     return Poll::Pending
                 }
 
-                if self.ping_timer.as_mut().poll(cx).is_ready() {
+                // The timer ignores the coop budget: with the budget spent, Tokio returns
+                // `Pending` without registering the waker, and the skip above would then never
+                // poll the timer again.
+                if unconstrained(self.ping_timer.as_mut()).poll_unpin(cx).is_ready() {
                     self.timeout_timer.as_mut().reset(Instant::now() + self.timeout);
                     self.ping_waker = None;
                     self.timeout_waker = None;
@@ -118,7 +122,7 @@ impl Pinger {
                     return Poll::Pending
                 }
 
-                if self.timeout_timer.as_mut().poll(cx).is_ready() {
+                if unconstrained(self.timeout_timer.as_mut()).poll_unpin(cx).is_ready() {
                     self.timeout_waker = None;
                     self.state = PingState::TimedOut;
                     return Poll::Ready(Ok(PingerEvent::Timeout))
@@ -172,6 +176,7 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use std::{
+        future::{poll_fn, Future},
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -225,6 +230,33 @@ mod tests {
         reth_concurrency::_async::time::sleep(timeout + slack).await;
         assert_eq!(second.0.load(Ordering::Relaxed), 2);
         assert!(matches!(pinger.poll_ping(&mut second_cx), Poll::Ready(Ok(PingerEvent::Timeout))));
+
+        // a timer first polled after the task spent its coop budget still wakes the task, although
+        // the cached waker skips the timer on the task's next poll
+        let mut pinger = Pinger::new(ping_interval, timeout);
+        let third = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let third_waker = Waker::from(Arc::clone(&third));
+        let mut third_cx = Context::from_waker(&third_waker);
+        for (deadline, event) in
+            [(ping_interval, PingerEvent::Ping), (timeout, PingerEvent::Timeout)]
+        {
+            poll_fn(|task_cx| {
+                while std::pin::pin!(reth_concurrency::_async::task::consume_budget())
+                    .poll(task_cx)
+                    .is_ready()
+                {}
+                assert!(pinger.poll_ping(&mut third_cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tokio::task::yield_now().await;
+            assert!(pinger.poll_ping(&mut third_cx).is_pending());
+            let wakes = third.0.load(Ordering::Relaxed);
+
+            reth_concurrency::_async::time::sleep(deadline + slack).await;
+            assert_eq!(third.0.load(Ordering::Relaxed), wakes + 1);
+            assert!(matches!(pinger.poll_ping(&mut third_cx), Poll::Ready(Ok(e)) if e == event));
+        }
     }
 
     #[reth_concurrency::test]
