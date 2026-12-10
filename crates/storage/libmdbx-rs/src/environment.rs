@@ -9,6 +9,7 @@ use crate::{
 };
 use byteorder::{ByteOrder, NativeEndian};
 use mem::size_of;
+use reth_concurrency::sync::time::sleep;
 use std::{
     ffi::CString,
     fmt::{self, Debug},
@@ -20,12 +21,6 @@ use std::{
     time::Duration,
 };
 use tracing::warn;
-
-#[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::sync::time::sleep;
-
-#[cfg(not(all(feature = "fuzz", dst)))]
-use std::thread::sleep;
 
 /// The default maximum duration of a read transaction.
 #[cfg(feature = "read-tx-timeouts")]
@@ -218,10 +213,7 @@ impl Environment {
     /// let pgs_in_use = last_pgno - freelist;
     /// let pgs_free = total_pgs - pgs_in_use;
     /// # };
-    /// # #[cfg(feature = "fuzz")]
     /// # reth_concurrency::sync::Runtime::new().run(example);
-    /// # #[cfg(not(feature = "fuzz"))]
-    /// # example();
     /// ```
     ///
     /// Note:

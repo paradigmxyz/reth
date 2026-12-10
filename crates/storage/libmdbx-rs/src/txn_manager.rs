@@ -180,24 +180,21 @@ mod read_transactions {
         txn_manager::TxnManager,
     };
     use dashmap::{DashMap, DashSet};
+    use reth_concurrency::sync::{
+        mpsc::{RecvTimeoutError, Sender},
+        thread::{self, JoinHandle},
+        time::Instant,
+    };
     use std::{backtrace::Backtrace, ops::Deref, sync::Arc, time::Duration};
     use tracing::{error, trace, warn};
 
     #[cfg(all(feature = "fuzz", dst))]
-    use reth_concurrency::sync::{
-        mpsc::{sync_channel, RecvTimeoutError, Sender, TrySendError},
-        thread::{self, JoinHandle},
-        time::Instant,
-    };
+    use reth_concurrency::sync::mpsc::{sync_channel, TrySendError};
     #[cfg(all(feature = "fuzz", dst))]
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::{
-        sync::mpsc::{channel, RecvTimeoutError, Sender},
-        thread::{self, JoinHandle},
-        time::Instant,
-    };
+    use reth_concurrency::sync::mpsc::channel;
 
     const READ_TRANSACTIONS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -545,21 +542,12 @@ mod read_transactions {
     mod tests {
         use super::*;
         use crate::{Environment, Error, MaxReadTransactionDuration};
-        use tempfile::tempdir;
-
-        #[cfg(feature = "fuzz")]
         use reth_concurrency::sync::{
             mpsc,
             thread::{self, sleep},
             time::{Duration, Instant},
         };
-
-        #[cfg(not(feature = "fuzz"))]
-        use std::{
-            sync::mpsc,
-            thread::{self, sleep},
-            time::{Duration, Instant},
-        };
+        use tempfile::tempdir;
 
         #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_set() {

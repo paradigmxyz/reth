@@ -87,13 +87,8 @@ impl Drop for ReadTxnPool {
 #[cfg(test)]
 mod tests {
     use crate::{Environment, WriteFlags};
-    use std::sync::Arc;
-
-    #[cfg(feature = "fuzz")]
     use reth_concurrency::sync::{thread, Barrier};
-
-    #[cfg(not(feature = "fuzz"))]
-    use std::{sync::Barrier, thread};
+    use std::sync::Arc;
 
     /// Opens a fresh test environment.
     fn test_env() -> (tempfile::TempDir, Environment) {

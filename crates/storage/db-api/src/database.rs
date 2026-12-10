@@ -1,12 +1,7 @@
 use crate::{table::TableImporter, transaction::DbTx, DatabaseError};
+use reth_concurrency::sync::{thread, time::Instant};
 use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{error, warn};
-
-#[cfg(feature = "fuzz")]
-use reth_concurrency::sync::{thread, time::Instant};
-
-#[cfg(not(feature = "fuzz"))]
-use std::{thread, time::Instant};
 
 /// How often [`ReaderTxnTracker::wait_for_pre_commit_readers`] clears reader slots of dead
 /// processes.
@@ -204,15 +199,7 @@ impl<DB: Database> ReaderTxnTracker for DB {
 mod tests {
     use super::*;
     use crate::mock::TxMock;
-
-    #[cfg(feature = "fuzz")]
     use reth_concurrency::sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
-    #[cfg(not(feature = "fuzz"))]
-    use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     };

@@ -7,6 +7,7 @@ use crate::{
     Cursor, Error, Stat, TableObject,
 };
 use ffi::{MDBX_txn_flags_t, MDBX_TXN_RDONLY, MDBX_TXN_READWRITE};
+use reth_concurrency::sync::parking_lot::{Mutex, MutexGuard};
 use std::{
     ffi::{c_uint, c_void},
     fmt::{self, Debug},
@@ -18,12 +19,6 @@ use std::{
 
 #[cfg(feature = "read-tx-timeouts")]
 use ffi::mdbx_txn_renew;
-
-#[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::sync::parking_lot::{Mutex, MutexGuard};
-
-#[cfg(not(all(feature = "fuzz", dst)))]
-use parking_lot::{Mutex, MutexGuard};
 
 mod private {
     use super::*;

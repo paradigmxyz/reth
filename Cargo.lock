@@ -9456,7 +9456,6 @@ dependencies = [
  "crossbeam-queue",
  "dashmap",
  "derive_more",
- "parking_lot",
  "reth-concurrency",
  "reth-mdbx-sys",
  "smallvec",

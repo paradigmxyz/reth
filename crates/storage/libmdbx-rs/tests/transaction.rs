@@ -1,19 +1,11 @@
 #![allow(missing_docs)]
-use reth_libmdbx::*;
-use std::{borrow::Cow, io::Write, sync::Arc};
-use tempfile::tempdir;
-
-#[cfg(feature = "fuzz")]
 use reth_concurrency::sync::{
     thread::{self, JoinHandle},
     Barrier,
 };
-
-#[cfg(not(feature = "fuzz"))]
-use std::{
-    sync::Barrier,
-    thread::{self, JoinHandle},
-};
+use reth_libmdbx::*;
+use std::{borrow::Cow, io::Write, sync::Arc};
+use tempfile::tempdir;
 
 #[reth_concurrency::test]
 fn test_put_get_del() {
