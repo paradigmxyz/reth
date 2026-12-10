@@ -27,7 +27,7 @@ use reth_concurrency::_async::time;
 use reth_execution_types::ChangedAccount;
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
+    transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
 };
 use reth_storage_api::{errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory};
 use reth_tasks::Runtime;
@@ -43,6 +43,9 @@ use tracing::{debug, error, info, trace, warn};
 
 /// Maximum amount of time non-executable transaction are queued.
 pub const MAX_QUEUED_TRANSACTION_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
+
+// How many saved transactions are restored at once, bounding the blob sidecars held in memory.
+const BACKUP_RESTORE_BATCH_SIZE: usize = 32;
 
 /// Additional settings for maintaining the transaction pool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,7 +655,7 @@ where
 
     let blobs_dir = blobs_backup_dir(file_path);
 
-    let pool_transactions: Vec<(TransactionOrigin, <P as TransactionPool>::Transaction)> =
+    let saved: Vec<(TransactionOrigin, Recovered<<P::Transaction as PoolTransaction>::Consensus>)> =
         if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
             tx_backups
                 .into_iter()
@@ -662,17 +665,7 @@ where
                             backup.rlp.as_ref(),
                         )
                         .ok()?;
-                    let recovered = tx_signed.try_into_recovered().ok()?;
-                    let pool_tx = if recovered.is_eip4844() {
-                        let sidecar =
-                            reth_fs_util::read(blobs_dir.join(recovered.tx_hash().to_string()))
-                                .ok()?;
-                        StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(recovered)?
-                    } else {
-                        <P::Transaction as PoolTransaction>::try_from_consensus(recovered).ok()?
-                    };
-
-                    Some((backup.origin, pool_tx))
+                    Some((backup.origin, tx_signed.try_into_recovered().ok()?))
                 })
                 .collect()
         } else {
@@ -681,21 +674,25 @@ where
 
             txs_signed
                 .into_iter()
-                .filter_map(|tx| tx.try_into_recovered().ok())
-                .filter_map(|tx| {
-                    <P::Transaction as PoolTransaction>::try_from_consensus(tx)
-                        .ok()
-                        .map(|pool_tx| (TransactionOrigin::Local, pool_tx))
-                })
+                .filter_map(|tx| Some((TransactionOrigin::Local, tx.try_into_recovered().ok()?)))
                 .collect()
         };
 
-    let inserted = futures_util::future::join_all(
-        pool_transactions.into_iter().map(|(origin, tx)| pool.add_transaction(origin, tx)),
-    )
-    .await;
-
-    let num_txs = inserted.iter().filter(|res| res.is_ok()).count();
+    // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
+    let mut num_txs = 0;
+    let mut saved = saved.into_iter().peekable();
+    while saved.peek().is_some() {
+        let batch = saved
+            .by_ref()
+            .take(BACKUP_RESTORE_BATCH_SIZE)
+            .filter_map(|(origin, tx)| Some((origin, restore_pool_transaction(tx, &blobs_dir)?)))
+            .collect::<Vec<_>>();
+        let inserted = futures_util::future::join_all(
+            batch.into_iter().map(|(origin, tx)| pool.add_transaction(origin, tx)),
+        )
+        .await;
+        num_txs += inserted.iter().filter(|res| res.is_ok()).count();
+    }
     info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
     reth_fs_util::remove_file(file_path)?;
     if blobs_dir.exists() {
@@ -751,6 +748,19 @@ where
             warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write transactions to file");
         }
     }
+}
+
+// Converts a saved transaction back into a pool transaction, reattaching the sidecar saved in
+// `blobs_dir` to a blob transaction.
+fn restore_pool_transaction<T: EthPoolTransaction>(
+    tx: Recovered<T::Consensus>,
+    blobs_dir: &Path,
+) -> Option<T> {
+    if !tx.is_eip4844() {
+        return T::try_from_consensus(tx).ok()
+    }
+    let sidecar = reth_fs_util::read(blobs_dir.join(tx.tx_hash().to_string())).ok()?;
+    StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
 }
 
 // Returns the folder holding the sidecars of the blob transactions in the backup at `file_path`.
