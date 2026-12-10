@@ -1448,10 +1448,12 @@ where
     /// Returns whether the sample gained columns.
     pub fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
         // As in `insert_blob`, the pool lock keeps the tx from leaving or storing another sample
-        // while its cells are rewritten.
+        // while its cells are rewritten. An empty mask means its admission hasn't stored its own.
         let pool = self.pool.read();
-        let Some(availability) =
-            pool.get(&hash).and_then(|tx| tx.transaction.blob_cell_availability().cloned())
+        let Some(availability) = pool
+            .get(&hash)
+            .and_then(|tx| tx.transaction.blob_cell_availability().cloned())
+            .filter(|cells| cells.get().bits() != 0)
         else {
             return false
         };
@@ -2330,6 +2332,11 @@ mod tests {
             )
             .unwrap();
             assert!(!pool.add_sample_cells(hash, replaced));
+            // Nor while an admission's sample is still being written, which they'd overwrite.
+            let availability = pooled.transaction.blob_cell_availability().unwrap();
+            availability.set(BlobCellMask::default());
+            assert!(!pool.add_sample_cells(hash, added.clone()));
+            availability.set(mask);
             assert!(pool.add_sample_cells(hash, added.clone()));
             assert!(!pool.add_sample_cells(hash, added.clone()));
             let columns = mask.union(gained);

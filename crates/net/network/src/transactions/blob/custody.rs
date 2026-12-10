@@ -118,7 +118,7 @@ mod tests {
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::PeerId;
     use reth_transaction_pool::{
-        blobstore::{BlobStore, InMemoryBlobStore},
+        blobstore::{BlobStore, InMemoryBlobStore, PooledBlobSidecar},
         test_utils::{blob_tx_without_blobs_at, OkValidator},
         CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction,
     };
@@ -149,7 +149,7 @@ mod tests {
         kept: BlobCellMask,
         pooled: bool,
     ) -> (B256, BlobTransactionCellSidecar) {
-        let (tx, cells) = blob_tx_without_blobs_at(2, nonce);
+        let (mut tx, cells) = blob_tx_without_blobs_at(2, nonce);
         let hash = *tx.hash();
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
@@ -158,10 +158,12 @@ mod tests {
             kept,
         )
         .unwrap();
+        pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
         if pooled {
+            // Its columns are available, as once admission stored the sample.
+            tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
             pool.add_external_transaction(tx).await.unwrap();
         }
-        pool.blob_store().insert_cells(hash, sample).unwrap();
         (hash, cells)
     }
 
