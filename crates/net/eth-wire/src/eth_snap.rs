@@ -83,12 +83,15 @@ where
         let snap = eth_snap_layout(conn.shared_capabilities())?;
         let snap_offset = snap.relative_message_id_offset();
 
+        // Snap frames share the handshake's limit until Status, then the `eth` limit. The
+        // `P2PStream` checks both from the snappy header, before decompressing. A zero limit still
+        // rejects every non-empty payload, as frames always hold the id byte.
+        conn.set_protocol_ingress_limits(
+            &snap,
+            ProtocolIngressLimits::new(handshake.max_message_size().max(1)),
+        );
         let their_status =
             handshake.handshake(&mut conn, status, fork_filter, HANDSHAKE_TIMEOUT).await?;
-
-        // Snap frames share the `eth` limit, which the `P2PStream` then checks from the snappy
-        // header, before allocating and decompressing them. A zero limit still rejects every
-        // non-empty payload, as frames always hold the id byte.
         conn.set_protocol_ingress_limits(
             &snap,
             ProtocolIngressLimits::new(eth_max_message_size.max(1)),
@@ -370,7 +373,7 @@ fn mask_snap(bytes: &mut BytesMut, snap_offset: u8) -> Result<(), io::Error> {
 mod tests {
     use super::*;
     use crate::{
-        handshake::EthHandshake,
+        handshake::{EthHandshake, MAX_HANDSHAKE_MESSAGE_SIZE},
         message::MAX_MESSAGE_SIZE,
         protocol::Protocol,
         test_utils::{connect_passthrough, eth_handshake, eth_hello},
@@ -686,6 +689,55 @@ mod tests {
                 request_id: 7
             }
         ));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn snap_message_before_status_is_checked_against_handshake_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (status, fork_filter) = eth_handshake();
+        let server = reth_concurrency::_async::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let stream = crate::PassthroughCodec::default().framed(incoming);
+            let (conn, _) =
+                UnauthedP2PStream::new(stream).handshake(eth_snap_hello()).await.unwrap();
+            EthSnapStream::<_, EthNetworkPrimitives>::handshake(
+                conn,
+                status,
+                fork_filter,
+                Arc::new(EthHandshake::default()),
+                MAX_MESSAGE_SIZE,
+            )
+            .await
+        });
+
+        let socket = std::net::TcpStream::connect(local_addr).unwrap();
+        let mut raw_socket = socket.try_clone().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let stream =
+            crate::PassthroughCodec::default().framed(TcpStream::from_std(socket).unwrap());
+        let (conn, _) = UnauthedP2PStream::new(stream).handshake(eth_snap_hello()).await.unwrap();
+        let snap_offset =
+            eth_snap_layout(conn.shared_capabilities()).unwrap().relative_message_id_offset();
+
+        // A snappy header that declares the handshake limit, so one byte over it with the id, and
+        // no body: a size check after decompressing would fail on the missing body instead.
+        let payload = [0x80, 0x80, 0x04];
+        assert_eq!(snap::raw::decompress_len(&payload).unwrap(), MAX_HANDSHAKE_MESSAGE_SIZE);
+        let mut frame = 4u32.to_be_bytes().to_vec();
+        frame.push(crate::p2pstream::MAX_RESERVED_MESSAGE_ID + 1 + snap_offset);
+        frame.extend_from_slice(&payload);
+        raw_socket.write_all(&frame).unwrap();
+
+        assert!(matches!(
+            server.await.unwrap(),
+            Err(EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+                message_size,
+                max_size: MAX_HANDSHAKE_MESSAGE_SIZE,
+                ..
+            })) if message_size == MAX_HANDSHAKE_MESSAGE_SIZE + 1
+        ));
+        drop(conn);
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]

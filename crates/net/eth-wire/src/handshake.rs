@@ -18,8 +18,16 @@ use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
 use tokio_stream::StreamExt;
 use tracing::{debug, trace};
 
+/// Default [`EthRlpxHandshake::max_message_size`], well above any `eth` Status message.
+pub const MAX_HANDSHAKE_MESSAGE_SIZE: usize = 64 * 1024;
+
 /// A trait that knows how to perform the P2P handshake.
 pub trait EthRlpxHandshake: Debug + Send + Sync + 'static {
+    /// Largest frame accepted before the handshake completes, checked before decompressing.
+    fn max_message_size(&self) -> usize {
+        MAX_HANDSHAKE_MESSAGE_SIZE
+    }
+
     /// Perform the P2P handshake for the `eth` protocol.
     fn handshake<'a>(
         &'a self,
