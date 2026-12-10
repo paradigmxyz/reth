@@ -23,16 +23,11 @@ use reth_provider::{
     ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{
-    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
-};
+use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
-
-/// Maximum number of block transitions kept in memory while checking intermediate roots.
-const STATE_ROOT_BATCH_SIZE: BlockNumber = 128;
 
 /// Configuration for importing blocks from RLP files.
 #[derive(Debug, Clone, Default)]
@@ -186,8 +181,34 @@ where
         // Run pipeline
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
+            let run = async {
+                if !import_config.no_state {
+                    // Download bodies and recover senders once for the whole chunk.
+                    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
+                        return Err(PipelineError::UnexpectedUnwind)
+                    }
+                    let executed = provider_factory
+                        .get_stage_checkpoint(StageId::Execution)?
+                        .unwrap_or_default()
+                        .block_number;
+                    let verified = provider_factory
+                        .get_stage_checkpoint(StageId::MerkleExecute)?
+                        .unwrap_or_default()
+                        .block_number;
+                    // Merkle checks the last root in its range. Start at the executed tip if it
+                    // still needs verification, then advance one block per pass through Merkle.
+                    for block in executed.max(verified.saturating_add(1))..tip.number {
+                        pipeline.set_max_block(block);
+                        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+                            return Err(PipelineError::UnexpectedUnwind)
+                        }
+                    }
+                    pipeline.set_max_block(tip.number);
+                }
+                pipeline.run().await
+            };
             reth_concurrency::_async::select! {
-                res = run_strict_import(&mut pipeline, &provider_factory, config, tip.number, import_config.no_state) => res?,
+                res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -318,74 +339,6 @@ async fn import_chunk<N: ProviderNodeTypes>(
             }
         }
     }
-}
-
-/// Run strict import, verifying each newly executed root before downstream indexing.
-async fn run_strict_import<N: ProviderNodeTypes>(
-    pipeline: &mut Pipeline<N>,
-    factory: &ProviderFactory<N>,
-    config: &Config,
-    tip: BlockNumber,
-    no_state: bool,
-) -> Result<(), PipelineError> {
-    if no_state {
-        return pipeline.run().await
-    }
-    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
-        return Err(PipelineError::UnexpectedUnwind)
-    }
-
-    let provider = factory.provider()?;
-    let executed =
-        provider.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
-    let mut verified =
-        provider.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default().block_number;
-    let can_batch = executed == verified &&
-        config.prune.segments == PruneModes::default() &&
-        *provider.prune_modes_ref() == PruneModes::default();
-    drop(provider);
-
-    // Pruning on write depends on the execution range. A resumed trie may also lag execution.
-    // In both cases, replay through tip - 1 and let the full pipeline validate the tip.
-    let mut replay =
-        (!can_batch).then(|| executed.max(verified.saturating_add(1))..=tip.saturating_sub(1));
-    // Execution counts blocks by their zero-based offset from the batch start.
-    let max_offset =
-        config.stages.execution.max_blocks.unwrap_or(u64::MAX).min(STATE_ROOT_BATCH_SIZE - 1);
-    loop {
-        // Commit the verified prefix before replaying the suspect block through the normal stages.
-        let batch_tip = replay.as_ref().map_or(tip, |blocks| blocks.start() - 1);
-        if can_batch && verified < batch_tip {
-            let next = verified + 1;
-            let end = next.saturating_add(max_offset).min(batch_tip);
-            pipeline.set_max_block(end);
-            match pipeline.run_until_with_state_root_checks().await {
-                Err(PipelineError::Stage(StageError::RetryBlockRange(height))) => {
-                    replay = Some(match height {
-                        Some(block) if replay.is_none() && (next..=end).contains(&block) => {
-                            block..=block
-                        }
-                        // A failed prefix attempt must also replay its pending suspect block.
-                        _ => next..=replay.map_or(end, |blocks| *blocks.end()),
-                    });
-                }
-                Ok(flow) if flow.is_unwind() => return Err(PipelineError::UnexpectedUnwind),
-                Ok(_) => verified = end,
-                Err(err) => return Err(err),
-            }
-            continue
-        }
-        let Some(blocks) = replay.take() else { break };
-        for block in blocks {
-            pipeline.set_max_block(block);
-            if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
-                return Err(PipelineError::UnexpectedUnwind)
-            }
-            verified = block;
-        }
-    }
-    pipeline.set_max_block(tip);
-    pipeline.run().await
 }
 
 /// Builds import pipeline.
