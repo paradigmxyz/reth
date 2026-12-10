@@ -1,0 +1,1229 @@
+//! State machine tests: services wired back to back over an in-memory network with an explicit
+//! clock.
+
+use super::*;
+use crate::{
+    config::{ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION},
+    wire::MAX_PACKET_SIZE,
+};
+use alloy_primitives::Bytes;
+use proptest::prelude::*;
+use std::{collections::HashSet, net::Ipv4Addr};
+use tokio::sync::oneshot::error::TryRecvError;
+
+/// Returns the shared state of a fresh service, for tests of the handle.
+pub(crate) fn start_service_shared() -> Arc<Shared> {
+    TestNode::new(30303).service.shared()
+}
+
+/// A service with its channels.
+struct TestNode {
+    service: Service,
+    key: SecretKey,
+    /// Socket the node receives on.
+    addr: SocketAddr,
+    events: mpsc::Receiver<Event>,
+    /// Keeps the command channel open for [`TalkRequest`] responses.
+    _commands_tx: mpsc::Sender<Command>,
+    commands: mpsc::Receiver<Command>,
+}
+
+impl TestNode {
+    /// A node on 127.0.0.1 advertising `port`, without ENR updates from address votes.
+    fn new(port: u16) -> Self {
+        let key = SecretKey::new(&mut rand::rng());
+        let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(port).build(&key).unwrap();
+        Self::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), false)
+    }
+
+    fn with_enr(key: SecretKey, enr: Enr<SecretKey>, addr: SocketAddr, enr_update: bool) -> Self {
+        let mut builder = Config::builder(addr).listen_config(ListenConfig::from(addr));
+        if !enr_update {
+            builder = builder.disable_enr_update();
+        }
+        let (events_tx, events) = mpsc::channel(1024);
+        let (commands_tx, commands) = mpsc::channel(1024);
+        let service = Service::new(key, enr, &builder.build(), events_tx, commands_tx.downgrade());
+        Self { service, key, addr, events, _commands_tx: commands_tx, commands }
+    }
+
+    fn id(&self) -> NodeId {
+        self.service.local_id
+    }
+
+    fn enr(&self) -> Enr<SecretKey> {
+        self.service.local_enr()
+    }
+
+    fn take_events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    /// Returns the table status of `node_id`, `None` if it is not in the table.
+    fn table_status(&self, node_id: NodeId) -> Option<NodeStatus> {
+        let k = kbucket_key(node_id);
+        self.service
+            .shared
+            .kbuckets
+            .read()
+            .get_bucket(&k)
+            .and_then(|bucket| bucket.get(&k))
+            .map(|node| node.status)
+    }
+
+    fn table_record(&self, node_id: NodeId) -> Option<Enr<SecretKey>> {
+        let k = kbucket_key(node_id);
+        self.service
+            .shared
+            .kbuckets
+            .read()
+            .get_bucket(&k)
+            .and_then(|bucket| bucket.get(&k))
+            .map(|node| node.value.clone())
+    }
+
+    /// Inserts `enr` into the table as a connected node, if its bucket has room.
+    fn insert_connected(&self, enr: Enr<SecretKey>) {
+        let _ = self.insert(enr, ConnectionState::Connected);
+    }
+
+    /// Inserts `enr` into the table.
+    fn insert(&self, enr: Enr<SecretKey>, state: ConnectionState) -> InsertResult<NodeId> {
+        let status = NodeStatus { direction: ConnectionDirection::Outgoing, state };
+        self.service.shared.kbuckets.write().insert_or_update(
+            &kbucket_key(enr.node_id()),
+            enr,
+            status,
+        )
+    }
+
+    /// Returns a key whose node id is in this node's farthest bucket.
+    fn far_key(&self) -> SecretKey {
+        let local = kbucket_key(self.id());
+        std::iter::repeat_with(|| SecretKey::new(&mut rand::rng()))
+            .find(|key| {
+                kbucket_key(NodeId::from(key.public_key())).log2_distance(&local) == Some(256)
+            })
+            .unwrap()
+    }
+
+    /// Fills this node's farthest bucket with disconnected members: `first`, then nodes on a
+    /// socket nobody listens on.
+    fn fill_far_bucket(&self, first: Option<Enr<SecretKey>>) {
+        let filler = std::iter::repeat_with(|| {
+            let key = self.far_key();
+            Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(1).build(&key).unwrap()
+        });
+        for enr in first.into_iter().chain(filler).take(MAX_NODES_PER_BUCKET) {
+            assert_eq!(self.insert(enr, ConnectionState::Disconnected), InsertResult::Inserted);
+        }
+    }
+
+    /// Describes a packet this node is about to receive from `from`: the message type of a
+    /// message packet on a session it holds, `WHOAREYOU`, `HANDSHAKE`, or `RANDOM` for a message
+    /// packet it cannot decrypt.
+    fn describe(&self, from: SocketAddr, datagram: &[u8]) -> Description {
+        let mut buf = datagram.to_vec();
+        let Ok(packet) = decode_packet(&self.service.local_mask, &mut buf) else {
+            return Description::label("UNRECOGNIZED")
+        };
+        match packet.kind {
+            PacketKind::WhoAreYou { .. } => Description::label("WHOAREYOU"),
+            PacketKind::Handshake { .. } => Description::label("HANDSHAKE"),
+            PacketKind::Message { src_id } => {
+                let Some(peer) = self.service.sessions.peek(&(src_id, canonical(from))) else {
+                    return Description::label("RANDOM")
+                };
+                let Ok(plaintext) = peer.session.decrypt_in_place(
+                    &packet.nonce,
+                    packet.authenticated_data,
+                    packet.ciphertext,
+                ) else {
+                    return Description::label("RANDOM")
+                };
+                Description::message(&Message::decode(plaintext).unwrap())
+            }
+        }
+    }
+}
+
+/// What a packet in the network log carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Description {
+    label: &'static str,
+    request_id: Option<RequestId>,
+    /// `total` and record count of a NODES message.
+    nodes: Option<(u8, usize)>,
+}
+
+impl Description {
+    const fn label(label: &'static str) -> Self {
+        Self { label, request_id: None, nodes: None }
+    }
+
+    fn message(message: &Message<'_>) -> Self {
+        let (label, nodes) = match message {
+            Message::Ping { .. } => ("PING", None),
+            Message::Pong { .. } => ("PONG", None),
+            Message::FindNode { .. } => ("FINDNODE", None),
+            Message::Nodes { total, records, .. } => ("NODES", Some((*total, records.len()))),
+            Message::TalkReq { .. } => ("TALKREQ", None),
+            Message::TalkResp { .. } => ("TALKRESP", None),
+        };
+        Self { label, request_id: Some(message.request_id()), nodes }
+    }
+}
+
+/// A packet that crossed the network.
+#[derive(Debug, Clone)]
+struct Sent {
+    from: SocketAddr,
+    to: SocketAddr,
+    description: Description,
+    bytes: Vec<u8>,
+}
+
+/// Services connected by an in-memory network.
+struct Net {
+    nodes: Vec<TestNode>,
+    now: Instant,
+    log: Vec<Sent>,
+    /// Packets to these sockets are dropped.
+    unreachable: HashSet<SocketAddr>,
+}
+
+impl Net {
+    fn new(nodes: usize) -> Self {
+        Self::with_nodes((0..nodes).map(|i| TestNode::new(30001 + i as u16)).collect())
+    }
+
+    fn with_nodes(nodes: Vec<TestNode>) -> Self {
+        Self { nodes, now: Instant::now(), log: Vec::new(), unreachable: HashSet::new() }
+    }
+
+    /// Delivers packets and handle commands until the network is quiet.
+    fn run(&mut self) {
+        for _ in 0..10_000 {
+            let mut idle = true;
+            for node in &mut self.nodes {
+                while let Ok(command) = node.commands.try_recv() {
+                    node.service.on_command(self.now, command);
+                }
+            }
+            let mut packets = Vec::new();
+            for node in &mut self.nodes {
+                for (to, bytes) in node.service.outbox().iter() {
+                    packets.push((node.addr, to, bytes.to_vec()));
+                }
+                node.service.clear_outbox();
+            }
+            for (from, to, mut bytes) in packets {
+                idle = false;
+                self.deliver(from, to, &mut bytes);
+            }
+            if idle {
+                return
+            }
+        }
+        panic!("network did not settle");
+    }
+
+    /// Delivers one datagram and logs it.
+    fn deliver(&mut self, from: SocketAddr, to: SocketAddr, bytes: &mut [u8]) {
+        let dropped = self.unreachable.contains(&to);
+        let receiver = self.nodes.iter_mut().find(|node| node.addr == to);
+        let description = receiver
+            .as_ref()
+            .map_or(Description::label("NOBODY"), |node| node.describe(from, bytes));
+        self.log.push(Sent { from, to, description, bytes: bytes.to_vec() });
+        if let Some(receiver) = receiver &&
+            !dropped
+        {
+            receiver.service.on_datagram(self.now, from, bytes);
+        }
+    }
+
+    /// Moves the clock forward, runs timeouts and settles the network.
+    fn advance(&mut self, by: Duration) {
+        self.now += by;
+        for node in &mut self.nodes {
+            node.service.on_timeout(self.now);
+        }
+        self.run();
+    }
+
+    /// Advances the clock in steps of `step` until `until` has passed.
+    fn advance_by_steps(&mut self, until: Duration, step: Duration) {
+        let end = self.now + until;
+        while self.now < end {
+            self.advance(step);
+        }
+    }
+
+    fn command(&mut self, node: usize, command: Command) {
+        self.nodes[node].service.on_command(self.now, command);
+        self.run();
+    }
+
+    fn ping(&mut self, from: usize, to: usize) -> oneshot::Receiver<Result<Pong, RequestError>> {
+        let (callback, rx) = oneshot::channel();
+        let enr = self.nodes[to].enr();
+        self.command(from, Command::Ping { enr, callback: Some(callback) });
+        rx
+    }
+
+    fn find_node(
+        &mut self,
+        from: usize,
+        target: NodeId,
+    ) -> oneshot::Receiver<Result<Vec<Enr<SecretKey>>, RequestError>> {
+        let (callback, rx) = oneshot::channel();
+        self.command(from, Command::FindNode { target, callback });
+        rx
+    }
+
+    fn request_enr(
+        &mut self,
+        from: usize,
+        to: usize,
+    ) -> oneshot::Receiver<Result<Enr<SecretKey>, RequestError>> {
+        let (callback, rx) = oneshot::channel();
+        let node = &self.nodes[to];
+        let command = Command::RequestEnr {
+            node_id: node.id(),
+            public_key: node.enr().public_key(),
+            socket: node.addr,
+            callback,
+        };
+        self.command(from, command);
+        rx
+    }
+
+    fn talk_req(
+        &mut self,
+        from: usize,
+        to: usize,
+        request: &[u8],
+    ) -> oneshot::Receiver<Result<Vec<u8>, RequestError>> {
+        let (callback, rx) = oneshot::channel();
+        let enr = self.nodes[to].enr();
+        let command = Command::TalkReq {
+            enr,
+            protocol: b"proto".to_vec(),
+            request: request.to_vec(),
+            callback,
+        };
+        self.command(from, command);
+        rx
+    }
+
+    /// Returns the labels of the packets sent from `from` to `to`, in order.
+    fn labels(&self, from: usize, to: usize) -> Vec<&'static str> {
+        let (from, to) = (self.nodes[from].addr, self.nodes[to].addr);
+        self.log
+            .iter()
+            .filter(|sent| sent.from == from && sent.to == to)
+            .map(|sent| sent.description.label)
+            .collect()
+    }
+
+    /// Returns the labels of all packets between `a` and `b`, prefixed with the sender index.
+    fn conversation(&self, a: usize, b: usize) -> Vec<(usize, &'static str)> {
+        let (addr_a, addr_b) = (self.nodes[a].addr, self.nodes[b].addr);
+        self.log
+            .iter()
+            .filter_map(|sent| match (sent.from, sent.to) {
+                (from, to) if from == addr_a && to == addr_b => Some((a, sent.description.label)),
+                (from, to) if from == addr_b && to == addr_a => Some((b, sent.description.label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Establishes a session between `a` and `b` by a ping from `a`, both nodes ending up in the
+    /// other's table.
+    fn connect(&mut self, a: usize, b: usize) {
+        let pong = self.ping(a, b).try_recv().unwrap().unwrap();
+        assert_eq!(pong.recipient, self.nodes[a].addr);
+        assert!(self.nodes[a].table_status(self.nodes[b].id()).unwrap().is_connected());
+        assert!(self.nodes[b].table_status(self.nodes[a].id()).unwrap().is_connected());
+    }
+}
+
+/// Returns a record of `key` padded close to the 300 byte limit.
+fn padded_record(key: &SecretKey, port: u16) -> Enr<SecretKey> {
+    (0..300)
+        .rev()
+        .find_map(|pad| {
+            Enr::builder()
+                .ip4(Ipv4Addr::LOCALHOST)
+                .udp4(port)
+                .add_value(b"pad", &Bytes::from(vec![0xab; pad]))
+                .build(key)
+                .ok()
+        })
+        .unwrap()
+}
+
+/// Returns the key of a session with node `peer`.
+fn session_key(net: &Net, peer: usize) -> PeerKey {
+    (net.nodes[peer].id(), net.nodes[peer].addr)
+}
+
+#[test]
+fn ping_establishes_session_and_proves_both_nodes() {
+    let mut net = Net::new(2);
+    let pong = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(pong, Pong { enr_seq: 1, recipient: net.nodes[0].addr });
+
+    // The incoming side answers first and pings strictly after its response, once.
+    assert_eq!(
+        net.conversation(0, 1),
+        [(0, "RANDOM"), (1, "WHOAREYOU"), (0, "HANDSHAKE"), (1, "PONG"), (1, "PING"), (0, "PONG")]
+    );
+    let (a, b) = (net.nodes[0].id(), net.nodes[1].id());
+    let a_enr = net.nodes[0].enr();
+    let b_enr = net.nodes[1].enr();
+    assert!(net.nodes[0].table_status(b).unwrap().is_connected());
+    assert!(!net.nodes[0].table_status(b).unwrap().is_incoming());
+    assert!(net.nodes[1].table_status(a).unwrap().is_connected());
+    assert!(net.nodes[1].table_status(a).unwrap().is_incoming());
+
+    let events = net.nodes[0].take_events();
+    assert!(matches!(
+        &events[..],
+        [
+            Event::SessionEstablished(enr, socket),
+            Event::NodeInserted { node_id, replaced: None },
+        ] if *enr == b_enr && *socket == net.nodes[1].addr && *node_id == b
+    ));
+    let events = net.nodes[1].take_events();
+    assert!(matches!(
+        &events[..],
+        [
+            Event::SessionEstablished(enr, socket),
+            Event::NodeInserted { node_id, replaced: None },
+        ] if *enr == a_enr && *socket == net.nodes[0].addr && *node_id == a
+    ));
+    assert_eq!(net.nodes[0].table_record(b), Some(b_enr));
+    assert_eq!(net.nodes[0].service.shared.active_sessions.load(Ordering::Relaxed), 1);
+    assert_eq!(net.nodes[1].service.shared.active_sessions.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn second_request_waits_for_handshake() {
+    let mut net = Net::new(2);
+    let (callback, mut ping) = oneshot::channel();
+    let enr = net.nodes[1].enr();
+    net.nodes[0].service.on_command(net.now, Command::Ping { enr, callback: Some(callback) });
+    let mut talk = net.talk_req(0, 1, b"hi");
+    // Dropping the request answers it.
+    drop(net.nodes[1].take_events());
+    net.run();
+    assert_eq!(ping.try_recv().unwrap().unwrap().recipient, net.nodes[0].addr);
+    assert_eq!(talk.try_recv().unwrap(), Ok(Vec::new()));
+    // One handshake, the second request goes over the new session.
+    assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE", "TALKREQ", "PONG"]);
+}
+
+#[test]
+fn request_enr_with_and_without_session() {
+    let mut net = Net::new(2);
+    let enr = net.request_enr(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(enr, net.nodes[1].enr());
+    assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE", "PONG"]);
+    assert_eq!(net.labels(1, 0), ["WHOAREYOU", "NODES", "PING"]);
+
+    let enr = net.request_enr(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(enr, net.nodes[1].enr());
+    assert_eq!(net.labels(0, 1).last(), Some(&"FINDNODE"));
+}
+
+#[test]
+fn findnode_response_is_split_into_packets() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // Fill node 1's table with large records.
+    for _ in 0..64 {
+        net.nodes[1].insert_connected(padded_record(&SecretKey::new(&mut rand::rng()), 30303));
+    }
+    let distances = Distances::new((241..=256).rev()).unwrap();
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(distances, FindNodePurpose::Refresh),
+    );
+    net.run();
+
+    let nodes = net
+        .log
+        .iter()
+        .filter(|sent| sent.description.label == "NODES")
+        .map(|sent| {
+            assert!(sent.bytes.len() <= MAX_PACKET_SIZE);
+            sent.description.nodes.unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(nodes.len(), usize::from(MAX_NODES_PACKETS));
+    assert!(nodes.iter().all(|(total, _)| *total == MAX_NODES_PACKETS));
+    assert_eq!(nodes.iter().map(|(_, records)| records).sum::<usize>(), QUERY_RESULTS);
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[test]
+fn findnode_at_distance_zero_and_empty_distances() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    for distances in [Distances::new([0, 256]).unwrap(), Distances::default()] {
+        let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+        net.nodes[0].service.start_request(
+            net.now,
+            contact,
+            RequestKind::find_node(distances, FindNodePurpose::Refresh),
+        );
+        net.run();
+    }
+    let nodes = net.log.iter().filter_map(|sent| sent.description.nodes).collect::<Vec<_>>();
+    // Distance zero yields the responder's record, its table holds only the requester. An empty
+    // request still gets one empty NODES message.
+    assert_eq!(nodes, [(1, 1), (1, 0)]);
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[test]
+fn talk_request_is_answered() {
+    let mut net = Net::new(2);
+    let mut dropped = net.talk_req(0, 1, b"hi");
+    let Some(Event::TalkRequest(request)) =
+        net.nodes[1].take_events().into_iter().find(|e| matches!(e, Event::TalkRequest(_)))
+    else {
+        panic!("no talk request")
+    };
+    assert_eq!((request.protocol(), request.body()), (&b"proto"[..], &b"hi"[..]));
+    assert_eq!(*request.node_id(), net.nodes[0].id());
+    assert_eq!(request.socket(), net.nodes[0].addr);
+    assert_eq!(dropped.try_recv(), Err(TryRecvError::Empty));
+    drop(request);
+    net.run();
+    assert_eq!(dropped.try_recv().unwrap(), Ok(Vec::new()));
+
+    let mut answered = net.talk_req(0, 1, b"again");
+    let Some(Event::TalkRequest(request)) =
+        net.nodes[1].take_events().into_iter().find(|e| matches!(e, Event::TalkRequest(_)))
+    else {
+        panic!("no talk request")
+    };
+    request.respond(b"yo".to_vec());
+    net.run();
+    assert_eq!(answered.try_recv().unwrap(), Ok(b"yo".to_vec()));
+    assert_eq!(net.labels(1, 0).iter().filter(|label| **label == "TALKRESP").count(), 2);
+}
+
+#[test]
+fn oversized_talk_request_is_rejected() {
+    let mut net = Net::new(2);
+    let (callback, mut rx) = oneshot::channel();
+    let enr = net.nodes[1].enr();
+    let request = vec![0; MAX_MESSAGE_SIZE];
+    net.command(0, Command::TalkReq { enr, protocol: b"p".to_vec(), request, callback });
+    assert_eq!(rx.try_recv().unwrap(), Err(RequestError::MessageTooLarge));
+    assert!(net.log.is_empty());
+}
+
+#[test]
+fn whoareyou_resend_is_byte_identical() {
+    let mut net = Net::new(2);
+    net.unreachable.insert(net.nodes[0].addr);
+    let _ping = net.ping(0, 1);
+    let mut random = net.log[0].bytes.clone();
+    let challenge = net.log[1].bytes.clone();
+    assert_eq!(challenge.len(), MIN_PACKET_SIZE);
+
+    // The same packet again, e.g. a retransmission, gets the identical challenge.
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    net.deliver(a, b, &mut random.clone());
+    net.run();
+    assert_eq!(net.log.last().unwrap().bytes, challenge);
+
+    // So does another packet of the node, with another nonce.
+    let mut other = Vec::new();
+    encode_random_packet(&mut other, &HeaderMask::new(&net.nodes[1].id()), &net.nodes[0].id());
+    net.deliver(a, b, &mut other);
+    net.run();
+    assert_eq!(net.log.last().unwrap().bytes, challenge);
+
+    // An expired challenge is replaced.
+    net.now += REQUEST_TIMEOUT;
+    net.deliver(a, b, &mut random);
+    net.run();
+    let last = &net.log.last().unwrap().bytes;
+    assert_eq!(last.len(), MIN_PACKET_SIZE);
+    assert_ne!(*last, challenge);
+}
+
+#[test]
+fn handshake_needs_a_pending_challenge() {
+    let mut net = Net::new(2);
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    let handshake = net.log.iter().find(|sent| sent.description.label == "HANDSHAKE").unwrap();
+    let mut handshake = handshake.bytes.clone();
+
+    // A replayed handshake finds no challenge and gets no answer.
+    let sent = net.log.len();
+    net.deliver(a, b, &mut handshake);
+    net.run();
+    assert_eq!(net.log.len(), sent + 1);
+    // The session survives the replay.
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 1).last(), Some(&"PING"));
+}
+
+#[test]
+fn handshake_without_record_needs_a_known_record() {
+    // Node 1 knows node 0's record with the current sequence number, so node 0 leaves it out.
+    let mut net = Net::new(2);
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    let handshake = net.log.iter().find(|sent| sent.description.label == "HANDSHAKE").unwrap();
+    assert!(handshake.bytes.len() < 200, "handshake carried a record");
+
+    // A node whose challenge carried no known record drops a handshake without one.
+    let mut net = Net::new(2);
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+    net.unreachable.insert(net.nodes[0].addr);
+    let mut ping = net.ping(0, 1);
+    net.unreachable.clear();
+    let key = (net.nodes[0].id(), net.nodes[0].addr);
+    net.nodes[1].service.challenges.peek_mut(&key).unwrap().enr = None;
+    let mut challenge = net.log[1].bytes.clone();
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    net.deliver(b, a, &mut challenge);
+    net.run();
+    assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE"]);
+    // The challenge, dropped and then delivered by hand.
+    assert_eq!(net.labels(1, 0), ["WHOAREYOU", "WHOAREYOU"]);
+    assert!(net.nodes[1].service.sessions.is_empty());
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+fn sessions_are_per_socket() {
+    // Node 1 and node 2 share a key, i.e. one node reachable on two sockets.
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = |port| Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(port).build(&key).unwrap();
+    let mut net = Net::with_nodes(vec![
+        TestNode::new(30001),
+        TestNode::with_enr(key, enr(30002), SocketAddr::from((Ipv4Addr::LOCALHOST, 30002)), false),
+        TestNode::with_enr(key, enr(30003), SocketAddr::from((Ipv4Addr::LOCALHOST, 30003)), false),
+    ]);
+    let first = net.ping(1, 0).try_recv().unwrap().unwrap();
+    let second = net.ping(2, 0).try_recv().unwrap().unwrap();
+    assert_eq!(first.recipient.port(), 30002);
+    assert_eq!(second.recipient.port(), 30003);
+    let id = net.nodes[1].id();
+    let sessions = &net.nodes[0].service.sessions;
+    assert!(sessions.contains(&(id, net.nodes[1].addr)));
+    assert!(sessions.contains(&(id, net.nodes[2].addr)));
+    // Each socket did its own handshake.
+    assert_eq!(net.labels(1, 0)[..2], ["RANDOM", "HANDSHAKE"]);
+    assert_eq!(net.labels(2, 0)[..2], ["RANDOM", "HANDSHAKE"]);
+}
+
+#[test]
+fn lost_session_is_reestablished() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // Node 1 restarts with the same key and record.
+    let key = net.nodes[1].key;
+    let enr = net.nodes[1].enr();
+    net.nodes[1] = TestNode::with_enr(key, enr, net.nodes[1].addr, false);
+    let start = net.log.len();
+
+    let pong = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(pong.recipient, net.nodes[0].addr);
+    let labels = net.log[start..]
+        .iter()
+        .map(|sent| (sent.from == net.nodes[0].addr, sent.description.label))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels[..4],
+        [(true, "RANDOM"), (false, "WHOAREYOU"), (true, "HANDSHAKE"), (false, "PONG")]
+    );
+}
+
+#[test]
+fn whoareyou_is_answered_once() {
+    let mut net = Net::new(2);
+    net.unreachable.insert(net.nodes[1].addr);
+    let _ping = net.ping(0, 1);
+    let mut random = net.log[0].bytes.clone();
+    net.unreachable.clear();
+    // Node 1 answers the random packet with a challenge, delivered twice.
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    net.deliver(a, b, &mut random);
+    let mut challenge = net.nodes[1].service.outbox().iter().next().unwrap().1.to_vec();
+    net.nodes[1].service.clear_outbox();
+    net.deliver(b, a, &mut challenge.clone());
+    let handshakes = net.nodes[0].service.outbox().len();
+    net.deliver(b, a, &mut challenge);
+    assert_eq!(net.nodes[0].service.outbox().len(), handshakes);
+    assert_eq!(handshakes, 1);
+}
+
+#[test]
+fn unexpected_whoareyou_is_ignored() {
+    let mut net = Net::new(2);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    let mut packet = Vec::new();
+    encode_whoareyou_packet(&mut packet, &HeaderMask::new(&net.nodes[0].id()), &[7; 12], 0);
+    net.deliver(b, a, &mut packet);
+    assert!(net.nodes[0].service.outbox().is_empty());
+}
+
+#[test]
+fn timeout_fails_without_resending_and_disconnects() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let b = net.nodes[1].id();
+    net.unreachable.insert(net.nodes[1].addr);
+    let start = net.log.len();
+    let mut ping = net.ping(0, 1);
+    net.advance(REQUEST_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+    net.advance(Duration::from_millis(1));
+    assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+    assert_eq!(net.log.len() - start, 1);
+    assert!(!net.nodes[0].table_status(b).unwrap().is_connected());
+    assert!(net.nodes[0].service.requests.is_empty());
+    // The session is dropped, the next request starts a handshake.
+    net.unreachable.clear();
+    let start = net.log.len();
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.log[start].description.label, "RANDOM");
+    assert!(net.nodes[0].table_status(b).unwrap().is_connected());
+}
+
+#[test]
+fn requests_queued_behind_handshake_fail_with_it() {
+    let mut net = Net::new(2);
+    net.unreachable.insert(net.nodes[1].addr);
+    let mut ping = net.ping(0, 1);
+    let mut talk = net.talk_req(0, 1, b"hi");
+    assert_eq!(net.log.len(), 1);
+    net.advance(REQUEST_TIMEOUT);
+    assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+    assert_eq!(talk.try_recv().unwrap(), Err(RequestError::Timeout));
+    assert!(net.nodes[0].service.requests.is_empty());
+    assert!(net.nodes[0].service.handshakes.is_empty());
+}
+
+#[test]
+fn unsolicited_nodes_are_ignored() {
+    let mut net = Net::new(3);
+    net.connect(0, 1);
+    let injected = net.nodes[2].enr();
+    let key = session_key(&net, 0);
+    let records = [injected.clone()];
+    let message = Message::Nodes {
+        request_id: RequestId::random(),
+        total: 1,
+        records: Cow::Borrowed(&records),
+    };
+    net.nodes[1].service.send_message(net.now, key, &message);
+    net.run();
+    assert_eq!(net.labels(1, 0).last(), Some(&"NODES"));
+    assert!(net.nodes[0].table_status(injected.node_id()).is_none());
+    assert!(net.labels(0, 2).is_empty());
+
+    // Nor does a response to another node's request count.
+    let mut net = Net::new(3);
+    net.connect(0, 1);
+    net.unreachable.insert(net.nodes[2].addr);
+    let _ping = net.ping(0, 2);
+    let request_id = *net.nodes[0].service.requests.keys().next().unwrap();
+    let message = Message::Pong {
+        request_id,
+        enr_seq: 1,
+        recipient_ip: Ipv4Addr::LOCALHOST.into(),
+        recipient_port: 1,
+    };
+    net.nodes[1].service.send_message(net.now, key, &message);
+    net.run();
+    assert_eq!(net.nodes[0].service.requests.len(), 1);
+}
+
+#[test]
+fn uncontactable_nodes_are_never_contacted() {
+    let mut net = Net::new(3);
+    net.connect(0, 1);
+    let key = SecretKey::new(&mut rand::rng());
+    let no_endpoint = Enr::builder().build(&key).unwrap();
+    let unspecified = Enr::builder().ip4(Ipv4Addr::UNSPECIFIED).udp4(30303).build(&key).unwrap();
+    let zero_port = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(0).build(&key).unwrap();
+    for enr in [no_endpoint.clone(), unspecified.clone(), zero_port.clone()] {
+        let (callback, mut rx) = oneshot::channel();
+        net.command(0, Command::Ping { enr, callback: Some(callback) });
+        assert_eq!(rx.try_recv().unwrap(), Err(RequestError::NotContactable));
+    }
+
+    // Records without endpoint in a FINDNODE response are dropped.
+    for enr in [no_endpoint, unspecified, zero_port] {
+        net.nodes[1].insert_connected(enr);
+    }
+    let found = net.find_node(0, key.public_key().into()).try_recv().unwrap().unwrap();
+    assert_eq!(found, [net.nodes[1].enr()]);
+    assert!(net.log.iter().all(|sent| net.nodes.iter().any(|node| node.addr == sent.to)));
+}
+
+#[test]
+fn incoming_session_without_matching_endpoint_is_not_pinged() {
+    // Node 0 advertises no endpoint, node 2 advertises another port than it sends from.
+    let key = SecretKey::new(&mut rand::rng());
+    let silent = TestNode::with_enr(
+        key,
+        Enr::builder().build(&key).unwrap(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)),
+        false,
+    );
+    let key = SecretKey::new(&mut rand::rng());
+    let natted = TestNode::with_enr(
+        key,
+        Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 30003)),
+        false,
+    );
+    let mut net = Net::with_nodes(vec![silent, TestNode::new(30002), natted]);
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    let _ = net.ping(2, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(1, 0), ["WHOAREYOU", "PONG"]);
+    assert_eq!(net.labels(1, 2), ["WHOAREYOU", "PONG"]);
+    assert!(net.nodes[1].table_status(net.nodes[0].id()).is_none());
+    assert!(net.nodes[1].table_status(net.nodes[2].id()).is_none());
+    let events = net.nodes[1].take_events();
+    assert!(matches!(&events[0], Event::SessionEstablished(_, socket) if socket.port() == 30001));
+    assert!(matches!(&events[1], Event::UnverifiableEnr { socket, .. } if socket.port() == 30003));
+    assert_eq!(events.len(), 2);
+}
+
+#[test]
+fn banned_nodes_and_ips_get_no_answer() {
+    let mut net = Net::new(2);
+    let a = net.nodes[0].id();
+    net.nodes[1].service.shared.bans.write().ban_node(a, None);
+    let mut ping = net.ping(0, 1);
+    assert_eq!(net.labels(1, 0), Vec::<&str>::new());
+    net.advance(REQUEST_TIMEOUT);
+    assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+
+    let mut net = Net::new(2);
+    let ip = net.nodes[0].addr.ip();
+    net.nodes[1].service.shared.bans.write().ban_ip(ip, Some(net.now + Duration::from_secs(10)));
+    let _ping = net.ping(0, 1);
+    assert!(net.labels(1, 0).is_empty());
+    // Bans expire.
+    net.advance(Duration::from_secs(10));
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+
+    // Requests to banned nodes fail without sending.
+    let mut net = Net::new(2);
+    net.nodes[0].service.shared.bans.write().ban_node(net.nodes[1].id(), None);
+    assert_eq!(net.ping(0, 1).try_recv().unwrap(), Err(RequestError::Banned));
+    assert!(net.log.is_empty());
+}
+
+#[test]
+fn higher_enr_seq_triggers_refresh() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let a = net.nodes[0].id();
+    let key = net.nodes[0].key;
+    net.nodes[0].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    let new_enr = net.nodes[0].enr();
+    assert_eq!(new_enr.seq(), 2);
+
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(1, 0).last(), Some(&"FINDNODE"));
+    assert_eq!(net.nodes[1].table_record(a), Some(new_enr));
+
+    // A PONG with a higher sequence number triggers a refresh too.
+    let b = net.nodes[1].id();
+    let key = net.nodes[1].key;
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 1).last(), Some(&"FINDNODE"));
+    assert_eq!(net.nodes[0].table_record(b), Some(net.nodes[1].enr()));
+}
+
+#[test]
+fn request_id_is_echoed_byte_for_byte() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let key = session_key(&net, 0);
+    for bytes in [&[][..], &[0, 0, 1][..], &[0xff; 8][..], &[0; 8][..]] {
+        let request_id = RequestId::new(bytes).unwrap();
+        let message = Message::Ping { request_id, enr_seq: 1 };
+        net.nodes[1].service.send_message(net.now, key, &message);
+        net.run();
+        let pong = net.log.last().unwrap();
+        assert_eq!(pong.description.label, "PONG");
+        // Node 1 has no such request, so the PONG is logged and dropped.
+        assert_eq!(pong.description.request_id.as_ref().unwrap().as_bytes(), bytes);
+    }
+}
+
+#[test]
+fn table_nodes_are_pinged_periodically() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let start = net.labels(0, 1).len();
+    net.advance(PING_INTERVAL);
+    assert_eq!(net.labels(0, 1)[start..], ["PING", "PONG"]);
+    // A node that stops answering is marked disconnected and no longer pinged.
+    net.unreachable.insert(net.nodes[1].addr);
+    net.advance_by_steps(PING_INTERVAL + REQUEST_TIMEOUT, REQUEST_TIMEOUT);
+    assert!(!net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+    let sent = net.log.len();
+    net.advance_by_steps(3 * PING_INTERVAL, PING_INTERVAL);
+    assert!(net.log[sent..].iter().all(|sent| sent.from != net.nodes[0].addr));
+}
+
+#[test]
+fn pending_node_of_full_bucket_is_left_alone() {
+    let mut net = Net::new(1);
+    net.nodes[0].fill_far_bucket(None);
+    let key = net.nodes[0].far_key();
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30002).build(&key).unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 30002));
+    net.nodes.push(TestNode::with_enr(key, enr, addr, false));
+    let node_id = net.nodes[1].id();
+
+    // The first answer makes the node pending, the second offers it again, which the table
+    // refuses while the bucket is full. Neither touches the session.
+    for _ in 0..2 {
+        let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+        assert!(net.nodes[0].table_status(node_id).is_none());
+        assert!(!net.nodes[0].service.sessions.peek(&session_key(&net, 1)).unwrap().in_table);
+    }
+    assert!(net.nodes[0].take_events().iter().all(|e| !matches!(e, Event::NodeInserted { .. })));
+}
+
+#[test]
+fn disconnected_member_is_pinged_when_a_node_becomes_pending() {
+    // Node 1 is the least recently connected member of node 0's full bucket, node 2 wants in.
+    let mut net = Net::new(1);
+    for port in [30002, 30003] {
+        let key = net.nodes[0].far_key();
+        let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(port).build(&key).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        net.nodes.push(TestNode::with_enr(key, enr, addr, false));
+    }
+    net.nodes[0].fill_far_bucket(Some(net.nodes[1].enr()));
+    let member = net.nodes[1].id();
+
+    let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(net.nodes[2].id()).is_none());
+    // The member is asked whether it is alive, and is connected again once it answers. Whether
+    // the pending node is then dropped at the pending timeout is up to the table, which reads the
+    // real clock.
+    assert_eq!(net.labels(0, 1)[..2], ["RANDOM", "HANDSHAKE"]);
+    assert!(net.nodes[0].table_status(member).unwrap().is_connected());
+    assert!(net.log.iter().all(|sent| sent.to.port() != 1));
+}
+
+#[test]
+fn table_pings_are_scheduled_once_per_node() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // The node flaps: it stops answering, is marked disconnected and comes back.
+    for _ in 0..3 {
+        net.unreachable.insert(net.nodes[1].addr);
+        let mut ping = net.ping(0, 1);
+        net.advance(REQUEST_TIMEOUT);
+        assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+        net.unreachable.clear();
+        net.connect(0, 1);
+    }
+    assert_eq!(net.nodes[0].service.pings.len(), 1);
+    assert_eq!(net.nodes[0].service.scheduled_pings.len(), 1);
+
+    let sent = net.log.len();
+    net.advance_by_steps(2 * PING_INTERVAL, Duration::from_secs(10));
+    let pings = net.log[sent..]
+        .iter()
+        .filter(|sent| sent.from == net.nodes[0].addr && sent.description.label == "PING")
+        .count();
+    assert_eq!(pings, 2);
+    assert_eq!(net.nodes[0].service.pings.len(), 1);
+}
+
+#[test]
+fn query_seeds_include_disconnected_members() {
+    // As right after `add_node`: the node is in the table but has not answered yet.
+    let mut net = Net::new(2);
+    let _ = net.nodes[0].insert(net.nodes[1].enr(), ConnectionState::Disconnected);
+    let found = net.find_node(0, NodeId::random()).try_recv().unwrap().unwrap();
+    assert_eq!(found, [net.nodes[1].enr()]);
+    assert_eq!(net.labels(0, 1)[..2], ["RANDOM", "HANDSHAKE"]);
+}
+
+#[test]
+fn nodes_response_of_six_packets_is_consumed_in_full() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    for _ in 0..64 {
+        net.nodes[1].insert_connected(padded_record(&SecretKey::new(&mut rand::rng()), 30303));
+    }
+    // Hold node 1's responses back.
+    net.unreachable.insert(net.nodes[0].addr);
+    let distances = Distances::new((241..=256).rev()).unwrap();
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(distances, FindNodePurpose::Refresh),
+    );
+    net.run();
+    net.unreachable.clear();
+    let responses = net
+        .log
+        .iter()
+        .filter(|sent| sent.description.label == "NODES")
+        .map(|sent| sent.bytes.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), usize::from(MAX_NODES_PACKETS));
+
+    let records = |net: &Net| {
+        net.nodes[0].service.requests.values().find_map(|request| match &request.kind {
+            RequestKind::FindNode { records, .. } => Some(records.len()),
+            _ => None,
+        })
+    };
+    let (from, to) = (net.nodes[1].addr, net.nodes[0].addr);
+    let (last, first) = responses.split_last().unwrap();
+    for response in first {
+        net.deliver(from, to, &mut response.clone());
+    }
+    // Five packets are not the whole response.
+    assert!(records(&net).unwrap() < QUERY_RESULTS);
+    net.deliver(from, to, &mut last.clone());
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[test]
+fn lookup_converges() {
+    let mut net = Net::new(32);
+    // Everyone knows node 0, node 0 knows everyone.
+    for i in 1..32 {
+        let _ = net.ping(i, 0).try_recv().unwrap().unwrap();
+    }
+    // Look up a node in node 0's table, which may not hold all of them.
+    let target = (6..32)
+        .map(|i| net.nodes[i].id())
+        .find(|id| net.nodes[0].table_status(*id).is_some_and(|s| s.is_connected()))
+        .unwrap();
+    let found = net.find_node(5, target).try_recv().unwrap().unwrap();
+    assert!(found.len() <= QUERY_RESULTS);
+    assert_eq!(found[0].node_id(), target);
+    // Closest first.
+    let distances = found
+        .iter()
+        .map(|enr| kbucket_key(enr.node_id()).distance(&kbucket_key(target)))
+        .collect::<Vec<_>>();
+    assert!(distances.is_sorted());
+    assert!(net.nodes[5].service.queries.is_empty());
+}
+
+#[test]
+fn query_without_seeds_returns_nothing() {
+    let mut net = Net::new(1);
+    let found = net.find_node(0, NodeId::random()).try_recv().unwrap().unwrap();
+    assert!(found.is_empty());
+}
+
+#[test]
+fn query_times_out() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    net.unreachable.insert(net.nodes[1].addr);
+    let mut found = net.find_node(0, NodeId::random());
+    net.advance(REQUEST_TIMEOUT);
+    // Its only candidate failed.
+    assert_eq!(found.try_recv().unwrap(), Ok(Vec::new()));
+    assert!(net.nodes[0].service.queries.is_empty());
+}
+
+#[test]
+fn lookup_asks_unreachable_candidates_once_in_one_wave() {
+    let mut net = Net::new(2);
+    // Node 1 holds 16 unreachable nodes at distance 256, the first distance node 0 asks it for.
+    for _ in 0..MAX_NODES_PER_BUCKET {
+        let key = net.nodes[1].far_key();
+        let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(1).build(&key).unwrap();
+        assert_eq!(net.nodes[1].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+    net.nodes[0].insert_connected(net.nodes[1].enr());
+    let target = NodeId::from(net.nodes[1].far_key().public_key());
+    let mut found = net.find_node(0, target);
+    let unreachable = |net: &Net| {
+        let from = net.nodes[0].addr;
+        net.log.iter().filter(|sent| sent.from == from && sent.to.port() == 1).count()
+    };
+    // Node 1 answers at once, then all its records are asked in parallel, one packet each.
+    assert_eq!(net.labels(0, 1)[..2], ["RANDOM", "HANDSHAKE"]);
+    assert_eq!(unreachable(&net), MAX_NODES_PER_BUCKET);
+    net.advance(REQUEST_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(found.try_recv(), Err(TryRecvError::Empty));
+    net.advance(Duration::from_millis(1));
+    assert_eq!(found.try_recv().unwrap(), Ok(vec![net.nodes[1].enr()]));
+    assert_eq!(unreachable(&net), MAX_NODES_PER_BUCKET);
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[test]
+fn ip_votes_update_the_record_and_revoke_it_if_unreachable() {
+    // Node 0 advertises port 40000 but receives on 30001.
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
+    let mut nodes =
+        vec![TestNode::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)), true)];
+    nodes.extend((0..ip_vote::MIN_VOTES).map(|i| TestNode::new(30002 + i as u16)));
+    let mut net = Net::with_nodes(nodes);
+    for i in 1..net.nodes.len() {
+        let _ = net.ping(0, i).try_recv().unwrap().unwrap();
+    }
+    let enr = net.nodes[0].enr();
+    assert_eq!(enr.udp4_socket().map(SocketAddr::V4), Some(net.nodes[0].addr));
+    let events = net.nodes[0].take_events();
+    assert!(events.iter().any(|e| matches!(e, Event::SocketUpdated(s) if *s == net.nodes[0].addr)));
+
+    // Nobody starts a session with node 0 while it listens for one, so the socket is revoked.
+    net.advance(DEFAULT_AUTO_NAT_LISTEN_DURATION);
+    assert_eq!(net.nodes[0].enr().udp4_socket(), None);
+}
+
+#[test]
+fn ip_vote_update_is_kept_when_reachable() {
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
+    let mut nodes =
+        vec![TestNode::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)), true)];
+    let voters = ip_vote::MIN_VOTES + usize::from(ip_vote::INCOMING_SESSIONS_REQUIRED);
+    nodes.extend((0..voters).map(|i| TestNode::new(30002 + i as u16)));
+    let mut net = Net::with_nodes(nodes);
+    for i in 1..=ip_vote::MIN_VOTES {
+        let _ = net.ping(0, i).try_recv().unwrap().unwrap();
+    }
+    for i in ip_vote::MIN_VOTES + 1..net.nodes.len() {
+        let _ = net.ping(i, 0).try_recv().unwrap().unwrap();
+    }
+    net.advance(DEFAULT_AUTO_NAT_LISTEN_DURATION);
+    assert_eq!(net.nodes[0].enr().udp4_socket().map(SocketAddr::V4), Some(net.nodes[0].addr));
+}
+
+#[test]
+fn sessions_expire() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    net.now += SESSION_TIMEOUT;
+    // Finding the session expired removes it from the count.
+    let message = Message::Ping { request_id: RequestId::random(), enr_seq: 1 };
+    let (now, key) = (net.now, session_key(&net, 1));
+    net.nodes[0].service.send_message(now, key, &message);
+    assert_eq!(net.nodes[0].service.shared.active_sessions.load(Ordering::Relaxed), 0);
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    let start = net.labels(0, 1).len() - 2;
+    assert_eq!(net.labels(0, 1)[start..], ["RANDOM", "HANDSHAKE"]);
+}
+
+#[test]
+fn challenges_and_sessions_are_bounded() {
+    let mut node = TestNode::new(30001);
+    let now = Instant::now();
+    let mask = HeaderMask::new(&node.id());
+    for i in 0..MAX_CHALLENGES + 10 {
+        let mut packet = Vec::new();
+        encode_random_packet(&mut packet, &mask, &NodeId::random());
+        let src = SocketAddr::from((Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8), 30303));
+        node.service.on_datagram(now, src, &mut packet);
+        // Every unauthenticated packet gets exactly one minimal WHOAREYOU.
+        assert_eq!(node.service.outbox().len(), 1);
+        assert_eq!(node.service.outbox().iter().next().unwrap().1.len(), MIN_PACKET_SIZE);
+        node.service.clear_outbox();
+    }
+    assert_eq!(node.service.challenges.len(), MAX_CHALLENGES as usize);
+    assert!(node.service.sessions.is_empty());
+    assert!(node.take_events().is_empty());
+}
+
+#[test]
+fn session_table_is_bounded() {
+    let mut net = Net::new(1);
+    net.nodes[0].service.sessions = LruMap::new(4);
+    for i in 0..6u16 {
+        net.nodes.push(TestNode::new(30002 + i));
+        let peer = net.nodes.len() - 1;
+        let _ = net.ping(peer, 0).try_recv().unwrap().unwrap();
+    }
+    assert_eq!(net.nodes[0].service.sessions.len(), 4);
+    assert_eq!(net.nodes[0].service.shared.active_sessions.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn unrecognized_datagrams_are_surfaced() {
+    let mut node = TestNode::new(30001);
+    let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    node.service.on_datagram(Instant::now(), src, &mut [1; 100]);
+    assert!(node.service.outbox().is_empty());
+    let events = node.take_events();
+    assert!(matches!(
+        &events[..],
+        [Event::UnrecognizedFrame { src_address, packet }] if *src_address == src && *packet == [1; 100]
+    ));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Arbitrary datagrams never panic and get at most one minimal WHOAREYOU.
+    #[test]
+    fn arbitrary_datagrams_get_at_most_one_challenge(
+        datagrams in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..1400), 1..8),
+    ) {
+        let mut node = TestNode::new(30001);
+        let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        for mut datagram in datagrams {
+            node.service.on_datagram(Instant::now(), src, &mut datagram);
+            prop_assert!(node.service.outbox().len() <= 1);
+            if let Some((_, packet)) = node.service.outbox().iter().next() {
+                prop_assert_eq!(packet.len(), MIN_PACKET_SIZE);
+            }
+            node.service.clear_outbox();
+        }
+    }
+
+    /// Mutated packets of a real exchange never panic, and an unauthenticated one gets at most
+    /// one minimal WHOAREYOU.
+    #[test]
+    fn mutated_packets_get_at_most_one_challenge(
+        mutations in proptest::collection::vec((any::<prop::sample::Index>(), 1..=255u8), 1..4),
+        packet in any::<prop::sample::Index>(),
+    ) {
+        let mut net = Net::new(2);
+        net.connect(0, 1);
+        drop(net.talk_req(0, 1, b"hi"));
+        let sent = packet.get(&net.log).clone();
+        let mut bytes = sent.bytes.clone();
+        for (index, xor) in mutations {
+            *index.get_mut(&mut bytes) ^= xor;
+        }
+        let receiver = net.nodes.iter_mut().find(|node| node.addr == sent.to).unwrap();
+        receiver.service.on_datagram(net.now, sent.from, &mut bytes);
+        let outbox = receiver.service.outbox();
+        prop_assert!(outbox.len() <= 1);
+        if let Some((_, packet)) = outbox.iter().next() {
+            prop_assert_eq!(packet.len(), MIN_PACKET_SIZE);
+        }
+    }
+}
