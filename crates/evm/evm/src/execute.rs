@@ -18,8 +18,8 @@ use core::fmt::Debug;
 use evm2::interpreter::{Interpreter, Message, MessageResult};
 use reth_execution_types::{BlockExecutionResult, StateUpdate};
 use reth_primitives_traits::{
-    Block, BlockTy, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader,
-    SignedTransaction, TxTy,
+    Block, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader, SignedTransaction,
+    TxTy,
 };
 use reth_storage_api::StateProvider;
 use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPostState};
@@ -28,6 +28,8 @@ use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPo
 use evm2::evm::{CacheDB, Db};
 #[cfg(feature = "std")]
 use reth_execution_types::BundleSource;
+#[cfg(feature = "std")]
+use reth_primitives_traits::BlockTy;
 
 pub use evm2::block::{
     map_database_error, map_handler_error, BlockTransactionResult, CommitChanges, GasOutput,
@@ -950,14 +952,12 @@ pub trait Executor<DB: Database>: Sized {
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>;
 
-    /// Execute one block and expose its changes before merging them into the batch.
-    ///
-    /// Executors that support inspection invoke the callback once on success. The default
-    /// executes the block without invoking the callback. Callers that need its state must
-    /// detect the missing callback and discard the batch.
+    /// Inspect a successful block's changes once before merging them into the batch.
+    /// The default executes without inspection. Callers requiring changes must discard
+    /// the batch if the callback was skipped.
     fn execute_one_with_block_state(
         &mut self,
-        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
         _inspect: impl FnOnce(&BundleState),
     ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
         self.execute_one(block)
@@ -1115,6 +1115,18 @@ where
         evm_config: &Evm,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
         database: impl DynDatabase,
+    ) -> Result<
+        (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
+        BlockExecutionError,
+    > {
+        Self::execute_block_with_database_and_state_hook(evm_config, block, database, None)
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn execute_block_with_database_and_state_hook(
+        evm_config: &Evm,
+        block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
+        database: impl DynDatabase,
         state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
     ) -> Result<
         (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
@@ -1143,23 +1155,17 @@ where
         Ok((output, block_access_list))
     }
 
-    fn execute_one_with_hooks(
+    fn finish_batch_block(
         &mut self,
-        block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
-        state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
+        output: BlockExecutionOutput<ReceiptTy<Evm::Primitives>>,
+        block_access_list: Option<BlockAccessList>,
         inspect: impl FnOnce(&BundleState),
-    ) -> Result<BlockExecutionResult<ReceiptTy<Evm::Primitives>>, BlockExecutionError> {
-        let (output, bal) = Self::execute_block_with_database(
-            &self.evm_config,
-            block,
-            &mut self.batch_database,
-            state_hook,
-        )?;
-        self.block_access_list = bal;
+    ) -> BlockExecutionResult<ReceiptTy<Evm::Primitives>> {
+        self.block_access_list = block_access_list;
         self.batch_database.commit_source(&BundleSource(&output.state));
         inspect(&output.state);
         self.batch_state.extend(output.state);
-        Ok(output.result)
+        output.result
     }
 }
 
@@ -1177,7 +1183,7 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
-        self.execute_one_with_hooks(block, None, |_| {})
+        self.execute_one_with_block_state(block, |_| {})
     }
 
     fn execute_one_with_block_state(
@@ -1185,7 +1191,9 @@ where
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         inspect: impl FnOnce(&BundleState),
     ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
-        self.execute_one_with_hooks(block, None, inspect)
+        let (output, block_access_list) =
+            Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
+        Ok(self.finish_batch_block(output, block_access_list, inspect))
     }
 
     fn execute_one_with_state_hook<F>(
@@ -1196,7 +1204,13 @@ where
     where
         F: FnMut(StateUpdate) + Send + 'static,
     {
-        self.execute_one_with_hooks(block, Some(Box::new(state_hook)), |_| {})
+        let (output, block_access_list) = Self::execute_block_with_database_and_state_hook(
+            &self.evm_config,
+            block,
+            &mut self.batch_database,
+            Some(Box::new(state_hook)),
+        )?;
+        Ok(self.finish_batch_block(output, block_access_list, |_| {}))
     }
 
     fn execute(
@@ -1205,8 +1219,7 @@ where
     ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) =
-            Self::execute_block_with_database(&evm_config, block, batch_database, None)?;
+        let (output, _) = Self::execute_block_with_database(&evm_config, block, batch_database)?;
         Ok(Self::merge_batch_output(batch_state, output))
     }
 
@@ -1219,7 +1232,7 @@ where
         F: FnMut(StateUpdate) + Send + 'static,
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) = Self::execute_block_with_database(
+        let (output, _) = Self::execute_block_with_database_and_state_hook(
             &evm_config,
             block,
             batch_database,

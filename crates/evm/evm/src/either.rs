@@ -1,11 +1,11 @@
 //! Helper type that represents one of two possible executor types
 
 use crate::{execute::Executor, Database};
-use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, StateUpdate};
-use reth_primitives_traits::{BlockTy, NodePrimitives, ReceiptTy, RecoveredBlock};
-use reth_trie_common::bundle_state::BundleState;
 
+// re-export Either
 pub use futures_util::future::Either;
+use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, StateUpdate};
+use reth_primitives_traits::{NodePrimitives, RecoveredBlock};
 
 impl<A, B, DB> Executor<DB> for Either<A, B>
 where
@@ -29,9 +29,10 @@ where
 
     fn execute_one_with_block_state(
         &mut self,
-        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
-        inspect: impl FnOnce(&BundleState),
-    ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
+        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
+        inspect: impl FnOnce(&reth_trie_common::bundle_state::BundleState),
+    ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
+    {
         match self {
             Self::Left(a) => a.execute_one_with_block_state(block, inspect),
             Self::Right(b) => b.execute_one_with_block_state(block, inspect),
@@ -83,7 +84,7 @@ where
         state: F,
     ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     where
-        F: FnMut(&BundleState),
+        F: FnMut(&reth_trie_common::bundle_state::BundleState),
     {
         match self {
             Self::Left(a) => a.execute_with_state_closure(block, state),
@@ -97,7 +98,7 @@ where
         state: F,
     ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     where
-        F: FnMut(&BundleState),
+        F: FnMut(&reth_trie_common::bundle_state::BundleState),
     {
         match self {
             Self::Left(a) => a.execute_with_state_closure_always(block, state),
@@ -112,7 +113,7 @@ where
         }
     }
 
-    fn into_state(self) -> BundleState {
+    fn into_state(self) -> reth_trie_common::bundle_state::BundleState {
         match self {
             Self::Left(a) => a.into_state(),
             Self::Right(b) => b.into_state(),

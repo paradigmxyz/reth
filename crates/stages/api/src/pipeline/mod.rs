@@ -249,31 +249,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         last_stage: StageId,
         target: Option<PipelineTarget>,
     ) -> Result<ControlFlow, PipelineError> {
-        self.run_until_inner(last_stage, target, false).await
-    }
-
-    /// Run a pass through Merkle execution, verifying every newly executed block's state root.
-    ///
-    /// The execution stage needs a trie at its starting checkpoint. A
-    /// [`StageError::RetryBlockRange`] returns control before committing the failed execution
-    /// attempt so the caller can replay the range with single-block targets.
-    pub async fn run_until_with_state_root_checks(&mut self) -> Result<ControlFlow, PipelineError> {
-        if !self.stages.iter().any(|stage| stage.id() == StageId::Execution) {
-            return Err(PipelineError::MissingStage(StageId::Execution))
-        }
-        self.run_until_inner(StageId::MerkleExecute, None, true).await
-    }
-
-    async fn run_until_inner(
-        &mut self,
-        last_stage: StageId,
-        target: Option<PipelineTarget>,
-        check_state_roots: bool,
-    ) -> Result<ControlFlow, PipelineError> {
         let _ = self.register_metrics();
-        if !self.stages.iter().any(|stage| stage.id() == last_stage) {
-            return Err(PipelineError::MissingStage(last_stage))
-        }
+        self.require_stage(last_stage)?;
 
         match target {
             Some(PipelineTarget::Sync(tip)) => self.set_tip(tip),
@@ -287,7 +264,26 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             None => {}
         }
 
-        self.run_loop_until(Some(last_stage), check_state_roots).await
+        self.run_loop_until(Some(last_stage), false).await
+    }
+
+    /// Run a pass through Merkle execution, verifying every newly executed block's state root.
+    ///
+    /// The execution stage needs a trie at its starting checkpoint. A
+    /// [`StageError::RetryBlockRange`] returns control before committing the failed execution
+    /// attempt so the caller can replay the range with single-block targets.
+    pub async fn run_until_with_state_root_checks(&mut self) -> Result<ControlFlow, PipelineError> {
+        self.require_stage(StageId::Execution)?;
+        let _ = self.register_metrics();
+        self.require_stage(StageId::MerkleExecute)?;
+        self.run_loop_until(Some(StageId::MerkleExecute), true).await
+    }
+
+    fn require_stage(&self, id: StageId) -> Result<(), PipelineError> {
+        if !self.stages.iter().any(|stage| stage.id() == id) {
+            return Err(PipelineError::MissingStage(id))
+        }
+        Ok(())
     }
 
     // Shared stage loop. `last_stage` stops the pass once that stage has been executed.
@@ -639,30 +635,16 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 target,
             });
 
-            let result = if check_state_roots && stage_id == StageId::Execution {
-                if provider_rw
-                    .get_stage_checkpoint(StageId::MerkleExecute)?
-                    .unwrap_or_default()
-                    .block_number !=
-                    exec_input.checkpoint().block_number
-                {
+            let checked = check_state_roots && stage_id == StageId::Execution;
+            if checked {
+                let merkle =
+                    provider_rw.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default();
+                if merkle.block_number != exec_input.checkpoint().block_number {
                     return Err(StageError::RetryBlockRange(None).into())
                 }
-                match self
-                    .stage(stage_index)
-                    .execute_with_state_root_checks(&provider_rw, exec_input)
-                {
-                    Err(StageError::Block { block, .. }) => {
-                        return Err(StageError::RetryBlockRange(Some(block.block.number)).into())
-                    }
-                    Err(err @ StageError::RetryBlockRange(_)) => return Err(err.into()),
-                    result => result,
-                }
-            } else {
-                self.stage(stage_index).execute(&provider_rw, exec_input)
-            };
+            }
 
-            match result {
+            match self.stage(stage_index).execute_range(&provider_rw, exec_input, checked) {
                 Ok(out @ ExecOutput { checkpoint, done }) => {
                     // Update stage checkpoint.
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
@@ -702,6 +684,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         })
                     }
                 }
+                Err(StageError::Block { block, .. }) if checked => {
+                    return Err(StageError::RetryBlockRange(Some(block.block.number)).into())
+                }
+                Err(err @ StageError::RetryBlockRange(_)) if checked => return Err(err.into()),
                 Err(err) => {
                     drop(provider_rw);
                     self.event_sender.notify(PipelineEvent::Error { stage_id });
@@ -914,12 +900,11 @@ mod tests {
                 factory.clone(),
                 StaticFileProducer::new(factory.clone(), PruneModes::default()),
             );
-        let before = factory.get_stage_checkpoint(StageId::Execution).unwrap();
         assert_matches!(
             pipeline.run_until_with_state_root_checks().await,
             Err(PipelineError::Stage(StageError::RetryBlockRange(None)))
         );
-        assert_eq!(factory.get_stage_checkpoint(StageId::Execution).unwrap(), before);
+        assert_eq!(factory.get_stage_checkpoint(StageId::Execution).unwrap(), None);
     }
 
     /// A prefix run naming a stage the pipeline does not have is an error, not a full run.

@@ -186,15 +186,8 @@ where
         // Run pipeline
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
-            let run = async {
-                if !import_config.no_state {
-                    verify_chunk_state_roots(&mut pipeline, &provider_factory, config, tip.number)
-                        .await?;
-                }
-                pipeline.run().await
-            };
             reth_concurrency::_async::select! {
-                res = run => res?,
+                res = run_strict_import(&mut pipeline, &provider_factory, config, tip.number, import_config.no_state) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -327,13 +320,17 @@ async fn import_chunk<N: ProviderNodeTypes>(
     }
 }
 
-/// Verify every new block in the chunk before running the downstream indexing stages.
-async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
+/// Run strict import, verifying each newly executed root before downstream indexing.
+async fn run_strict_import<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
     factory: &ProviderFactory<N>,
     config: &Config,
     tip: BlockNumber,
+    no_state: bool,
 ) -> Result<(), PipelineError> {
+    if no_state {
+        return pipeline.run().await
+    }
     if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
         return Err(PipelineError::UnexpectedUnwind)
     }
@@ -351,9 +348,7 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
     if !can_batch {
         // A batch needs the trie at its starting state. Pruning on write also depends on the
         // start of the execution range. Keep the original commit boundaries in either case.
-        for block in executed.max(verified.saturating_add(1))..tip {
-            verify_single_block(pipeline, block).await?;
-        }
+        verify_single_blocks(pipeline, executed.max(verified.saturating_add(1))..tip).await?;
     } else {
         // Execution counts blocks by their zero-based offset from the batch start.
         let max_offset =
@@ -362,7 +357,7 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
         while verified < tip {
             let next = verified + 1;
             if replay_at == Some(next) {
-                verify_single_block(pipeline, next).await?;
+                verify_single_blocks(pipeline, next..=next).await?;
                 verified = next;
                 replay_at = None;
                 continue
@@ -380,9 +375,7 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
                     continue
                 }
                 Err(PipelineError::Stage(StageError::RetryBlockRange(_))) => {
-                    for block in next..=end {
-                        verify_single_block(pipeline, block).await?;
-                    }
+                    verify_single_blocks(pipeline, next..=end).await?;
                 }
                 Ok(flow) if flow.is_unwind() => return Err(PipelineError::UnexpectedUnwind),
                 Ok(_) => {}
@@ -393,17 +386,19 @@ async fn verify_chunk_state_roots<N: ProviderNodeTypes>(
     }
 
     pipeline.set_max_block(tip);
-    Ok(())
+    pipeline.run().await
 }
 
-/// Let the normal execution and Merkle stages validate a single block and handle any unwind.
-async fn verify_single_block<N: ProviderNodeTypes>(
+/// Replay one block at a time so the normal stages report the first invalid block.
+async fn verify_single_blocks<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
-    block: BlockNumber,
+    blocks: impl Iterator<Item = BlockNumber>,
 ) -> Result<(), PipelineError> {
-    pipeline.set_max_block(block);
-    if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
-        return Err(PipelineError::UnexpectedUnwind)
+    for block in blocks {
+        pipeline.set_max_block(block);
+        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+            return Err(PipelineError::UnexpectedUnwind)
+        }
     }
     Ok(())
 }
