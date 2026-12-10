@@ -917,6 +917,7 @@ impl PeersManager {
                     peer.mark_disconnected();
                 } else {
                     entry.remove();
+                    self.forget_removed_peer(peer_id);
                     self.queued_actions.push_back(PeerAction::PeerRemoved(*peer_id));
                     // If the error is caused by a peer that should be banned from discovery
                     if err.merits_discovery_ban() {
@@ -992,6 +993,7 @@ impl PeersManager {
             if remove_peer {
                 trace!(target: "net", ?peer_id, "removed peer after failed connection");
                 let (peer_id, _) = self.peers.remove_entry(peer_id).expect("peer must exist");
+                self.forget_removed_peer(&peer_id);
                 self.queued_actions.push_back(PeerAction::PeerRemoved(peer_id));
             } else if let Some(backoff_until) = backoff_until {
                 // otherwise, backoff the peer if marked as such
@@ -1028,12 +1030,42 @@ impl PeersManager {
     pub(crate) fn add_peer(&mut self, peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId>) {
         let is_new = !self.peers.contains_key(&peer_id);
         self.add_peer_kind(peer_id, None, addr, fork_id);
-        if is_new &&
-            self.peers.get(&peer_id).is_some_and(|peer| peer.kind.is_basic()) &&
-            let Some((evicted, ())) = self.never_connected_peers.insert(peer_id, ())
-        {
-            trace!(target: "net::peers", ?evicted, "removing oldest never connected peer");
-            self.remove_peer(evicted);
+        if is_new && self.peers.get(&peer_id).is_some_and(|peer| peer.kind.is_basic()) {
+            self.track_never_connected_peer(peer_id);
+        }
+    }
+
+    /// Tracks a newly discovered basic peer that has not had a session.
+    ///
+    /// Once [`MAX_NEVER_CONNECTED_PEERS`] are tracked, the oldest is removed to make room, so a
+    /// fresh discovery is never refused. A peer that is currently being dialed is kept, so a dial
+    /// in flight is not torn down.
+    fn track_never_connected_peer(&mut self, peer_id: PeerId) {
+        // `get` promotes an already tracked peer to most-recently-seen.
+        if self.never_connected_peers.get(&peer_id).is_some() {
+            return
+        }
+        let cap = MAX_NEVER_CONNECTED_PEERS as usize;
+        // Bounded by the current length so promoting dialed peers cannot loop forever.
+        let mut remaining = self.never_connected_peers.len();
+        while remaining > 0 && self.never_connected_peers.len() >= cap {
+            remaining -= 1;
+            let Some((oldest, _)) = self.never_connected_peers.peek_oldest() else { break };
+            let oldest = *oldest;
+            if self.peers.get(&oldest).is_some_and(|peer| peer.state.is_pending_out()) {
+                // Promote the dialed peer off the oldest slot and consider the next one.
+                self.never_connected_peers.get(&oldest);
+                continue
+            }
+            self.never_connected_peers.remove(&oldest);
+            trace!(target: "net::peers", ?oldest, "removing oldest never connected peer");
+            self.remove_peer(oldest);
+            break
+        }
+        // Skip tracking only if every candidate is being dialed, which keeps the cap intact
+        // without tearing down a dial.
+        if self.never_connected_peers.len() < cap {
+            self.never_connected_peers.insert(peer_id, ());
         }
     }
 
@@ -1151,6 +1183,15 @@ impl PeersManager {
         self.fill_outbound_slots();
     }
 
+    /// Drops a peer's entries in the maps that track peers outside [`Self::peers`].
+    ///
+    /// Called when a peer is removed so a stale id does not keep a never-connected slot or a
+    /// backoff deadline after the peer it referred to is gone.
+    fn forget_removed_peer(&mut self, peer_id: &PeerId) {
+        self.never_connected_peers.remove(peer_id);
+        self.backed_off_peers.remove(peer_id);
+    }
+
     /// Removes the tracked node from the set.
     pub(crate) fn remove_peer(&mut self, peer_id: PeerId) {
         let Entry::Occupied(mut entry) = self.peers.entry(peer_id) else { return };
@@ -1167,6 +1208,7 @@ impl PeersManager {
             return
         }
         let mut peer = entry.remove();
+        self.forget_removed_peer(&peer_id);
 
         trace!(target: "net::peers", ?peer_id, "remove discovered node");
         self.queued_actions.push_back(PeerAction::PeerRemoved(peer_id));
@@ -5157,44 +5199,83 @@ mod tests {
         // One host announcing fresh identities.
         let addr = PeerAddr::from_tcp("1.2.3.4:30303".parse().unwrap());
 
-        // a discovered peer that had a session is kept
+        // a discovered peer that had a session is kept and no longer counts as never connected
         let connected = PeerId::random();
         peers.add_peer(connected, addr, None);
         peers.fill_outbound_slots();
         peers.on_active_outgoing_established(connected);
+        assert!(peers.never_connected_peers.peek(&connected).is_none());
 
-        // the oldest discovered peer is still being dialed when it is removed
+        // a requested peer is kept and is not tracked as never connected
+        let requested = PeerId::random();
+        peers.add_requested_peer(requested, None, addr);
+        assert!(peers.never_connected_peers.peek(&requested).is_none());
+
+        // the oldest never connected peer is currently being dialed
         let dialing = PeerId::random();
         peers.add_peer(dialing, addr, None);
         peers.fill_outbound_slots();
         assert!(peers.peers[&dialing].state.is_pending_out());
 
-        // a requested peer is kept
-        let requested = PeerId::random();
-        peers.add_requested_peer(requested, None, addr);
-
-        let flood = (1..limit).map(|_| PeerId::random()).collect::<Vec<_>>();
+        // flood past the cap with fresh idle identities
+        let flood = (0..limit).map(|_| PeerId::random()).collect::<Vec<_>>();
         for peer_id in &flood {
             peers.add_peer(*peer_id, addr, None);
         }
-        assert_eq!(peers.peers.len(), limit + 2);
 
-        // fresh discoveries take the place of the oldest never connected peers
-        let newest = [PeerId::random(), PeerId::random()];
-        for peer_id in newest {
-            peers.add_peer(peer_id, addr, None);
-        }
+        // the cap holds and the dial in flight is never evicted; the oldest idle peer goes instead
+        assert_eq!(peers.never_connected_peers.len(), limit);
+        assert!(peers.peers[&dialing].state.is_pending_out());
+        assert!(!peers.peers[&dialing].is_temporary());
         assert!(!peers.peers.contains_key(&flood[0]));
-        assert!(newest.iter().all(|peer_id| peers.peers.contains_key(peer_id)));
         assert!(peers.peers.contains_key(&connected));
         assert!(peers.peers.contains_key(&requested));
 
-        // the dialed peer stays until its dial ends
-        assert!(peers.peers[&dialing].is_temporary());
-        peers.on_outgoing_pending_session_gracefully_closed(&dialing);
-        assert!(!peers.peers.contains_key(&dialing));
-        assert_eq!(peers.peers.len(), limit + 2);
-        assert_eq!(peers.persistable_peers().count(), limit + 2);
+        // the dial completing keeps the session instead of disconnecting it
+        peers.queued_actions.clear();
+        peers.on_active_outgoing_established(dialing);
+        assert_eq!(peers.peers[&dialing].state, PeerConnectionState::Out);
+        assert!(peers.never_connected_peers.peek(&dialing).is_none());
+        assert!(!peers.queued_actions.iter().any(|action| matches!(
+            action,
+            PeerAction::Disconnect { peer_id, .. } if *peer_id == dialing
+        )));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_removed_peer_frees_never_connected_slot() {
+        let limit = MAX_NEVER_CONNECTED_PEERS as usize;
+        let mut peers = PeersManager::new(PeersConfig::test());
+        let addr = PeerAddr::from_tcp("1.2.3.4:30303".parse().unwrap());
+
+        let tracked = (0..limit).map(|_| PeerId::random()).collect::<Vec<_>>();
+        for peer_id in &tracked {
+            peers.add_peer(*peer_id, addr, None);
+        }
+        assert_eq!(peers.never_connected_peers.len(), limit);
+
+        // back one off, then remove it
+        let victim = tracked[1];
+        peers.backoff_peer_until(
+            victim,
+            reth_concurrency::sync::time::Instant::now() + Duration::from_secs(60),
+        );
+        assert!(peers.backed_off_peers.contains_key(&victim));
+        peers.remove_peer(victim);
+
+        // the removed peer leaves no stale id or backoff deadline behind
+        assert!(!peers.peers.contains_key(&victim));
+        assert!(peers.never_connected_peers.peek(&victim).is_none());
+        assert!(!peers.backed_off_peers.contains_key(&victim));
+        assert_eq!(peers.never_connected_peers.len(), limit - 1);
+
+        // a new discovery reuses the freed slot instead of evicting a live peer
+        let discovered = PeerId::random();
+        peers.add_peer(discovered, addr, None);
+        assert_eq!(peers.never_connected_peers.len(), limit);
+        assert!(peers.peers.contains_key(&discovered));
+        assert!(peers.peers.contains_key(&tracked[0]));
+        assert!(tracked.iter().skip(2).all(|peer_id| peers.peers.contains_key(peer_id)));
     }
 
     #[reth_concurrency::test]
