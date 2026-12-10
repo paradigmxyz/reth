@@ -228,7 +228,8 @@ mod tests {
         SocketAddr::from(([1, 2, 3, last], 30303))
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn winner_needs_minimum_and_clear_majority() {
         let now = Instant::now();
         let mut votes = IpVotes::new(None);
@@ -253,7 +254,8 @@ mod tests {
         assert_eq!(votes.insert(now, NodeId::random(), addr(1), true, false), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn votes_expire_and_voters_vote_once() {
         let now = Instant::now();
         let mut votes = IpVotes::new(None);
@@ -269,7 +271,8 @@ mod tests {
         assert_eq!(votes.v4.votes.len(), 1);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn untrusted_votes_only_fill_the_minimum() {
         let now = Instant::now();
         let mut votes = IpVotes::new(None);
@@ -281,7 +284,8 @@ mod tests {
         assert_eq!(votes.v4.votes.len(), MIN_VOTES);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn unreachable_update_is_revoked() {
         let now = Instant::now();
         let duration = Duration::from_secs(300);

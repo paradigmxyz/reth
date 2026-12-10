@@ -370,7 +370,8 @@ fn session_key(net: &Net, peer: usize) -> PeerKey {
     (net.nodes[peer].id(), net.nodes[peer].addr)
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn ping_establishes_session_and_proves_both_nodes() {
     let mut net = Net::new(2);
     let pong = net.ping(0, 1).try_recv().unwrap().unwrap();
@@ -410,7 +411,8 @@ fn ping_establishes_session_and_proves_both_nodes() {
     assert_eq!(net.nodes[1].service.shared.active_sessions.load(Ordering::Relaxed), 1);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn second_request_waits_for_handshake() {
     let mut net = Net::new(2);
     let (callback, mut ping) = oneshot::channel();
@@ -426,7 +428,8 @@ fn second_request_waits_for_handshake() {
     assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE", "TALKREQ", "PONG"]);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn request_enr_with_and_without_session() {
     let mut net = Net::new(2);
     let enr = net.request_enr(0, 1).try_recv().unwrap().unwrap();
@@ -439,7 +442,8 @@ fn request_enr_with_and_without_session() {
     assert_eq!(net.labels(0, 1).last(), Some(&"FINDNODE"));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn findnode_response_is_split_into_packets() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -471,7 +475,8 @@ fn findnode_response_is_split_into_packets() {
     assert!(net.nodes[0].service.requests.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn findnode_at_distance_zero_and_empty_distances() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -491,7 +496,8 @@ fn findnode_at_distance_zero_and_empty_distances() {
     assert!(net.nodes[0].service.requests.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn talk_request_is_answered() {
     let mut net = Net::new(2);
     let mut dropped = net.talk_req(0, 1, b"hi");
@@ -520,7 +526,8 @@ fn talk_request_is_answered() {
     assert_eq!(net.labels(1, 0).iter().filter(|label| **label == "TALKRESP").count(), 2);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn oversized_talk_request_is_rejected() {
     let mut net = Net::new(2);
     let (callback, mut rx) = oneshot::channel();
@@ -531,7 +538,8 @@ fn oversized_talk_request_is_rejected() {
     assert!(net.log.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn whoareyou_resend_is_byte_identical() {
     let mut net = Net::new(2);
     net.unreachable.insert(net.nodes[0].addr);
@@ -562,7 +570,8 @@ fn whoareyou_resend_is_byte_identical() {
     assert_ne!(*last, challenge);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn handshake_needs_a_pending_challenge() {
     let mut net = Net::new(2);
     let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
@@ -580,7 +589,8 @@ fn handshake_needs_a_pending_challenge() {
     assert_eq!(net.labels(0, 1).last(), Some(&"PING"));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn handshake_without_record_needs_a_known_record() {
     // Node 1 knows node 0's record with the current sequence number, so node 0 leaves it out.
     let mut net = Net::new(2);
@@ -608,7 +618,8 @@ fn handshake_without_record_needs_a_known_record() {
     assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn sessions_are_per_socket() {
     // Node 1 and node 2 share a key, i.e. one node reachable on two sockets.
     let key = SecretKey::new(&mut rand::rng());
@@ -631,7 +642,8 @@ fn sessions_are_per_socket() {
     assert_eq!(net.labels(2, 0)[..2], ["RANDOM", "HANDSHAKE"]);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn lost_session_is_reestablished() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -653,7 +665,8 @@ fn lost_session_is_reestablished() {
     );
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn whoareyou_is_answered_once() {
     let mut net = Net::new(2);
     net.unreachable.insert(net.nodes[1].addr);
@@ -672,7 +685,8 @@ fn whoareyou_is_answered_once() {
     assert_eq!(handshakes, 1);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn unexpected_whoareyou_is_ignored() {
     let mut net = Net::new(2);
     let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
@@ -682,7 +696,8 @@ fn unexpected_whoareyou_is_ignored() {
     assert!(net.nodes[0].service.outbox().is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn timeout_fails_without_resending_and_disconnects() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -705,7 +720,8 @@ fn timeout_fails_without_resending_and_disconnects() {
     assert!(net.nodes[0].table_status(b).unwrap().is_connected());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn requests_queued_behind_handshake_fail_with_it() {
     let mut net = Net::new(2);
     net.unreachable.insert(net.nodes[1].addr);
@@ -719,7 +735,8 @@ fn requests_queued_behind_handshake_fail_with_it() {
     assert!(net.nodes[0].service.handshakes.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn unsolicited_nodes_are_ignored() {
     let mut net = Net::new(3);
     net.connect(0, 1);
@@ -754,7 +771,8 @@ fn unsolicited_nodes_are_ignored() {
     assert_eq!(net.nodes[0].service.requests.len(), 1);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn uncontactable_nodes_are_never_contacted() {
     let mut net = Net::new(3);
     net.connect(0, 1);
@@ -777,7 +795,8 @@ fn uncontactable_nodes_are_never_contacted() {
     assert!(net.log.iter().all(|sent| net.nodes.iter().any(|node| node.addr == sent.to)));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn incoming_session_without_matching_endpoint_is_not_pinged() {
     // Node 0 advertises no endpoint, node 2 advertises another port than it sends from.
     let key = SecretKey::new(&mut rand::rng());
@@ -807,7 +826,8 @@ fn incoming_session_without_matching_endpoint_is_not_pinged() {
     assert_eq!(events.len(), 2);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn banned_nodes_and_ips_get_no_answer() {
     let mut net = Net::new(2);
     let a = net.nodes[0].id();
@@ -833,7 +853,8 @@ fn banned_nodes_and_ips_get_no_answer() {
     assert!(net.log.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn higher_enr_seq_triggers_refresh() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -856,7 +877,8 @@ fn higher_enr_seq_triggers_refresh() {
     assert_eq!(net.nodes[0].table_record(b), Some(net.nodes[1].enr()));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn request_id_is_echoed_byte_for_byte() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -873,7 +895,8 @@ fn request_id_is_echoed_byte_for_byte() {
     }
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn table_nodes_are_pinged_periodically() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -889,7 +912,8 @@ fn table_nodes_are_pinged_periodically() {
     assert!(net.log[sent..].iter().all(|sent| sent.from != net.nodes[0].addr));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn pending_node_of_full_bucket_is_left_alone() {
     let mut net = Net::new(1);
     net.nodes[0].fill_far_bucket(None);
@@ -909,7 +933,8 @@ fn pending_node_of_full_bucket_is_left_alone() {
     assert!(net.nodes[0].take_events().iter().all(|e| !matches!(e, Event::NodeInserted { .. })));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn disconnected_member_is_pinged_when_a_node_becomes_pending() {
     // Node 1 is the least recently connected member of node 0's full bucket, node 2 wants in.
     let mut net = Net::new(1);
@@ -932,7 +957,8 @@ fn disconnected_member_is_pinged_when_a_node_becomes_pending() {
     assert!(net.log.iter().all(|sent| sent.to.port() != 1));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn table_pings_are_scheduled_once_per_node() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -958,7 +984,8 @@ fn table_pings_are_scheduled_once_per_node() {
     assert_eq!(net.nodes[0].service.pings.len(), 1);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn query_seeds_include_disconnected_members() {
     // As right after `add_node`: the node is in the table but has not answered yet.
     let mut net = Net::new(2);
@@ -968,7 +995,8 @@ fn query_seeds_include_disconnected_members() {
     assert_eq!(net.labels(0, 1)[..2], ["RANDOM", "HANDSHAKE"]);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn nodes_response_of_six_packets_is_consumed_in_full() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -1011,7 +1039,8 @@ fn nodes_response_of_six_packets_is_consumed_in_full() {
     assert!(net.nodes[0].service.requests.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn lookup_converges() {
     let mut net = Net::new(32);
     // Everyone knows node 0, node 0 knows everyone.
@@ -1035,14 +1064,16 @@ fn lookup_converges() {
     assert!(net.nodes[5].service.queries.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn query_without_seeds_returns_nothing() {
     let mut net = Net::new(1);
     let found = net.find_node(0, NodeId::random()).try_recv().unwrap().unwrap();
     assert!(found.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn query_times_out() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -1054,7 +1085,8 @@ fn query_times_out() {
     assert!(net.nodes[0].service.queries.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn lookup_asks_unreachable_candidates_once_in_one_wave() {
     let mut net = Net::new(2);
     // Node 1 holds 16 unreachable nodes at distance 256, the first distance node 0 asks it for.
@@ -1081,7 +1113,8 @@ fn lookup_asks_unreachable_candidates_once_in_one_wave() {
     assert!(net.nodes[0].service.requests.is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn ip_votes_update_the_record_and_revoke_it_if_unreachable() {
     // Node 0 advertises port 40000 but receives on 30001.
     let key = SecretKey::new(&mut rand::rng());
@@ -1103,7 +1136,8 @@ fn ip_votes_update_the_record_and_revoke_it_if_unreachable() {
     assert_eq!(net.nodes[0].enr().udp4_socket(), None);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn ip_vote_update_is_kept_when_reachable() {
     let key = SecretKey::new(&mut rand::rng());
     let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
@@ -1122,7 +1156,8 @@ fn ip_vote_update_is_kept_when_reachable() {
     assert_eq!(net.nodes[0].enr().udp4_socket().map(SocketAddr::V4), Some(net.nodes[0].addr));
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn sessions_expire() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -1137,7 +1172,8 @@ fn sessions_expire() {
     assert_eq!(net.labels(0, 1)[start..], ["RANDOM", "HANDSHAKE"]);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn challenges_and_sessions_are_bounded() {
     let mut node = TestNode::new(30001);
     let now = Instant::now();
@@ -1157,7 +1193,8 @@ fn challenges_and_sessions_are_bounded() {
     assert!(node.take_events().is_empty());
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn session_table_is_bounded() {
     let mut net = Net::new(1);
     net.nodes[0].service.sessions = LruMap::new(4);
@@ -1170,7 +1207,8 @@ fn session_table_is_bounded() {
     assert_eq!(net.nodes[0].service.shared.active_sessions.load(Ordering::Relaxed), 4);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn unrecognized_datagrams_are_surfaced() {
     let mut node = TestNode::new(30001);
     let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
@@ -1187,7 +1225,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Arbitrary datagrams never panic and get at most one minimal WHOAREYOU.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn arbitrary_datagrams_get_at_most_one_challenge(
         datagrams in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..1400), 1..8),
     ) {
@@ -1205,7 +1244,8 @@ proptest! {
 
     /// Mutated packets of a real exchange never panic, and an unauthenticated one gets at most
     /// one minimal WHOAREYOU.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn mutated_packets_get_at_most_one_challenge(
         mutations in proptest::collection::vec((any::<prop::sample::Index>(), 1..=255u8), 1..4),
         packet in any::<prop::sample::Index>(),
