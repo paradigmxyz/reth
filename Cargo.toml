@@ -650,6 +650,7 @@ tracy-client = { version = "0.18.0", features = ["demangle"] }
 snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
 aes = { version = "0.9", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"
