@@ -46,6 +46,12 @@ use tracing::{trace, warn};
 /// Bound admission-time throttling independently of long-lived security bans.
 const MAX_INCOMING_IP_THROTTLE_ENTRIES: u32 = 16_384;
 
+/// Maximum number of discovered peers kept before their first session.
+///
+/// Discovery can announce any number of fresh identities, so the oldest such peer is removed to
+/// make room for a new one, and fresh discoveries are never turned away.
+const MAX_NEVER_CONNECTED_PEERS: u32 = 10_000;
+
 /// Maintains the state of _all_ the peers known to the network.
 ///
 /// This is supposed to be owned by the network itself, but can be reached via the [`PeersHandle`].
@@ -56,6 +62,11 @@ const MAX_INCOMING_IP_THROTTLE_ENTRIES: u32 = 16_384;
 pub struct PeersManager {
     /// All peers known to the network
     peers: HashMap<PeerId, Peer, FbBuildHasher<64>>,
+    /// Basic peers from discovery or the peers file that have had no session since they were
+    /// added, oldest first. Bounds how many such peers [`Self::peers`] keeps.
+    ///
+    /// May hold ids that have since been removed from [`Self::peers`].
+    never_connected_peers: LruMap<PeerId, ()>,
     /// The set of trusted peer ids.
     ///
     /// This tracks peer ids that are considered trusted, but for which we don't necessarily have
@@ -146,6 +157,7 @@ impl PeersManager {
         );
         let mut trusted_peer_ids: HashSet<PeerId, FbBuildHasher<64>> =
             HashSet::with_capacity_and_hasher(trusted_nodes.len(), Default::default());
+        let mut never_connected_peers = LruMap::new(MAX_NEVER_CONNECTED_PEERS);
 
         for trusted_peer in &trusted_nodes {
             // Tracked even if resolution fails or the address is filtered, otherwise the resolver's
@@ -183,6 +195,15 @@ impl PeersManager {
                 trace!(target: "net::peers", ?id, ?address, "Skipping persisted peer from IP not in allowed ranges");
                 continue
             }
+            // A persisted basic peer counts as never connected until it has a session again, so a
+            // peers file written without this bound shrinks to it.
+            if kind.is_basic() &&
+                !trusted_peer_ids.contains(&id) &&
+                !peers.contains_key(&id) &&
+                let Some((evicted, ())) = never_connected_peers.insert(id, ())
+            {
+                peers.remove(&evicted);
+            }
             peers.entry(id).or_insert_with(|| {
                 let mut peer = Peer::with_kind(
                     PeerAddr::new_with_ports(address, tcp_port, Some(udp_port)),
@@ -199,6 +220,8 @@ impl PeersManager {
                 trace!(target: "net::peers", ?id, ?address, "Skipping basic peer from IP not in allowed ranges");
                 continue
             }
+            // configured peers are never removed to make room for discovered ones
+            never_connected_peers.remove(&id);
             peers.entry(id).or_insert_with(|| {
                 Peer::new(PeerAddr::new_with_ports(address, tcp_port, Some(udp_port)))
             });
@@ -216,6 +239,7 @@ impl PeersManager {
 
         Self {
             peers,
+            never_connected_peers,
             trusted_peer_ids,
             trusted_peers_resolver: TrustedPeersResolver::new(
                 trusted_nodes,
@@ -461,6 +485,7 @@ impl PeersManager {
         // over to the next tick, so the new peer gains at most one point for time before its
         // session.
         self.tick();
+        self.never_connected_peers.remove(&peer_id);
 
         match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
@@ -802,6 +827,7 @@ impl PeersManager {
     /// Called when a _pending_ outbound connection is successful.
     pub(crate) fn on_active_outgoing_established(&mut self, peer_id: PeerId) {
         let at_capacity = self.connection_info.is_outbound_at_capacity();
+        self.never_connected_peers.remove(&peer_id);
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             trace!(target: "net::peers", ?peer_id, "established active outgoing connection");
             self.connection_info.decr_state(peer.state);
@@ -996,9 +1022,19 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then the address, kind and `fork_id` will be updated.
+    /// If the peer already exists, then the address, kind and `fork_id` will be updated. A new
+    /// basic peer takes the place of the oldest peer that has not had a session yet once
+    /// [`MAX_NEVER_CONNECTED_PEERS`] of them are kept.
     pub(crate) fn add_peer(&mut self, peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId>) {
-        self.add_peer_kind(peer_id, None, addr, fork_id)
+        let is_new = !self.peers.contains_key(&peer_id);
+        self.add_peer_kind(peer_id, None, addr, fork_id);
+        if is_new &&
+            self.peers.get(&peer_id).is_some_and(|peer| peer.kind.is_basic()) &&
+            let Some((evicted, ())) = self.never_connected_peers.insert(peer_id, ())
+        {
+            trace!(target: "net::peers", ?evicted, "removing oldest never connected peer");
+            self.remove_peer(evicted);
+        }
     }
 
     /// Marks the given peer as trusted.
@@ -1109,6 +1145,8 @@ impl PeersManager {
         kind: Option<PeerKind>,
         addr: PeerAddr,
     ) {
+        // a requested peer is never removed to make room for discovered ones
+        self.never_connected_peers.remove(&peer_id);
         self.add_peer_kind(peer_id, kind, addr, None);
         self.fill_outbound_slots();
     }
@@ -1209,6 +1247,8 @@ impl PeersManager {
             return
         }
 
+        // a requested peer is never removed to make room for discovered ones
+        self.never_connected_peers.remove(&peer_id);
         match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 let peer = entry.get_mut();
@@ -5108,5 +5148,90 @@ mod tests {
         assert!(peers.peers.is_empty());
         assert_eq!(peers.num_pending_outbound_connections(), 0);
         assert_eq!(peers.num_outbound_connections(), 0);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_never_connected_peers_bounded() {
+        let limit = MAX_NEVER_CONNECTED_PEERS as usize;
+        let mut peers = PeersManager::new(PeersConfig::test());
+        // One host announcing fresh identities.
+        let addr = PeerAddr::from_tcp("1.2.3.4:30303".parse().unwrap());
+
+        // a discovered peer that had a session is kept
+        let connected = PeerId::random();
+        peers.add_peer(connected, addr, None);
+        peers.fill_outbound_slots();
+        peers.on_active_outgoing_established(connected);
+
+        // the oldest discovered peer is still being dialed when it is removed
+        let dialing = PeerId::random();
+        peers.add_peer(dialing, addr, None);
+        peers.fill_outbound_slots();
+        assert!(peers.peers[&dialing].state.is_pending_out());
+
+        // a requested peer is kept
+        let requested = PeerId::random();
+        peers.add_requested_peer(requested, None, addr);
+
+        let flood = (1..limit).map(|_| PeerId::random()).collect::<Vec<_>>();
+        for peer_id in &flood {
+            peers.add_peer(*peer_id, addr, None);
+        }
+        assert_eq!(peers.peers.len(), limit + 2);
+
+        // fresh discoveries take the place of the oldest never connected peers
+        let newest = [PeerId::random(), PeerId::random()];
+        for peer_id in newest {
+            peers.add_peer(peer_id, addr, None);
+        }
+        assert!(!peers.peers.contains_key(&flood[0]));
+        assert!(newest.iter().all(|peer_id| peers.peers.contains_key(peer_id)));
+        assert!(peers.peers.contains_key(&connected));
+        assert!(peers.peers.contains_key(&requested));
+
+        // the dialed peer stays until its dial ends
+        assert!(peers.peers[&dialing].is_temporary());
+        peers.on_outgoing_pending_session_gracefully_closed(&dialing);
+        assert!(!peers.peers.contains_key(&dialing));
+        assert_eq!(peers.peers.len(), limit + 2);
+        assert_eq!(peers.persistable_peers().count(), limit + 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_persisted_never_connected_peers_bounded() {
+        let limit = MAX_NEVER_CONNECTED_PEERS as usize;
+        let addr = "1.2.3.4:30303".parse().unwrap();
+        let trusted = PeerId::random();
+        let configured = PeerId::random();
+        let static_peer = PeerId::random();
+
+        let mut config = PeersConfig::test();
+        config.trusted_nodes = vec![NodeRecord::new(addr, trusted).into()];
+        config.basic_nodes = std::iter::once(NodeRecord::new(addr, configured)).collect();
+        // A peers file with twice as many basic rows as fit, written without a bound.
+        config.persisted_peers = [trusted, configured]
+            .into_iter()
+            .chain((0..2 * limit).map(|_| PeerId::random()))
+            .map(|id| PersistedPeerInfo::from_node_record(NodeRecord::new(addr, id)))
+            .collect();
+        config.persisted_peers.push(PersistedPeerInfo {
+            kind: PeerKind::Static,
+            ..PersistedPeerInfo::from_node_record(NodeRecord::new(addr, static_peer))
+        });
+
+        let mut peers = PeersManager::new(config);
+        assert!(peers.peers[&trusted].is_trusted());
+        assert!(peers.peers.contains_key(&configured));
+        assert!(peers.peers[&static_peer].is_static());
+        assert_eq!(peers.peers.len(), limit + 3);
+
+        // configured peers are not removed for discovered ones
+        for _ in 0..limit {
+            peers.add_peer(PeerId::random(), PeerAddr::from_tcp(addr), None);
+        }
+        assert!(peers.peers.contains_key(&trusted));
+        assert!(peers.peers.contains_key(&configured));
+        assert!(peers.peers.contains_key(&static_peer));
+        assert_eq!(peers.peers.len(), limit + 3);
     }
 }
