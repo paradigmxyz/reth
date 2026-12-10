@@ -376,7 +376,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     sampled_custody: BlobCellMask,
     /// Fetches the delta columns of an expanded custody set for samples already in the pool, one
     /// at a time so two merges into a stored sample can't overwrite each other.
-    delta_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = B256Set> + Send>>>,
+    delta_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -1788,7 +1788,7 @@ where
     }
 
     // Fetches the delta columns for pooled samples when the custody set expands, one fetch at
-    // a time, and announces the samples each fetch filled. A change during a fetch waits for it.
+    // a time. A change during a fetch waits for it.
     fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
         let cell_custody = reth_network_api::NetworkInfo::cell_custody(&self.network).clone();
         // Registered before reading, so a change after the read still wakes the manager.
@@ -1802,8 +1802,7 @@ where
                 self.delta_fetches.extend(self.sample_delta_columns(delta));
                 self.sampled_custody = custody;
             }
-            let Poll::Ready(Some(gained)) = self.delta_fetches.poll_next_unpin(cx) else { return };
-            self.announce_expanded_samples(gained);
+            let Poll::Ready(Some(())) = self.delta_fetches.poll_next_unpin(cx) else { return };
         }
     }
 
@@ -1812,7 +1811,7 @@ where
     fn sample_delta_columns(
         &self,
         delta: BlobCellMask,
-    ) -> Option<Pin<Box<dyn Future<Output = B256Set> + Send>>> {
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
         if delta.count() == 0 {
             return None
         }
@@ -1839,30 +1838,6 @@ where
             .map(|peer| (peer.request_tx.clone(), hashes.clone()))
             .collect();
         Some(Box::pin(fetch_delta_columns(self.pool.clone(), delta, samples, providers)))
-    }
-
-    // Announces the `gained` samples again to eth/72 peers, with the expanded columns they now
-    // hold, as EIP-8070 recommends.
-    fn announce_expanded_samples(&mut self, gained: B256Set) {
-        if self.network.tx_gossip_disabled() {
-            return
-        }
-        let gained = self
-            .pool
-            .get_all(gained.into_iter().collect())
-            .into_iter()
-            .filter_map(|tx| tx.propagate.then(|| *tx.hash()))
-            .collect::<Vec<_>>();
-        let policy = self.policies.propagation_policy();
-        let peers = self
-            .peers
-            .iter_mut()
-            .filter(|(_, peer)| peer.version >= EthVersion::Eth72)
-            .filter_map(|(id, peer)| policy.can_propagate(peer).then_some(*id))
-            .collect::<Vec<_>>();
-        for peer in peers {
-            self.propagate_hashes_to(gained.clone(), peer, PropagationMode::Forced);
-        }
     }
 }
 
@@ -3012,8 +2987,7 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn custody_expansion_fetches_the_delta_columns_of_pooled_samples() {
-        let validator = OkValidator::default().set_propagate_transactions(true);
-        let (mut manager, mut network) = new_eth_tx_manager(validator).await;
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         NetworkInfo::cell_custody(&manager.network).set(custody);
         let mut cx = Context::from_waker(noop_waker_ref());
@@ -3081,24 +3055,6 @@ mod tests {
             .await;
             assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
         }
-        // Peers are told of the columns the samples gained, once the fetch ends after storing.
-        let announced = poll_until(&mut manager, |_| {
-            std::iter::from_fn(|| network.try_recv_handle_message().ok()).find_map(|message| {
-                match message {
-                    NetworkHandleMessage::SendPooledTransactionHashes {
-                        peer_id: announced_to,
-                        msg: NewPooledTransactionHashes::Eth72(announced),
-                    } if announced_to == peer_id &&
-                        announced.cell_mask == Some(columns.to_b128()) =>
-                    {
-                        Some(announced)
-                    }
-                    _ => None,
-                }
-            })
-        })
-        .await;
-        assert_eq!(B256Set::from_iter(announced.hashes), both);
 
         // Samples that left the pool ask for nothing.
         manager.pool.remove_transactions(both.into_iter().collect());

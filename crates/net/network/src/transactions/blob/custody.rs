@@ -19,19 +19,15 @@ use tracing::error;
 /// Fetches the `delta` columns of the pooled `samples` from the `providers` in turn, and adds them
 /// to the stored samples once they pass the check. Each provider comes with the samples to ask it
 /// for.
-///
-/// Returns the samples that gained columns, so they can be announced again.
 pub(crate) async fn fetch_delta_columns<P, N>(
     pool: P,
     delta: BlobCellMask,
     mut samples: B256Set,
     providers: Vec<(PeerRequestSender<PeerRequest<N>>, Vec<B256>)>,
-) -> B256Set
-where
+) where
     P: TransactionPool + 'static,
     N: NetworkPrimitives,
 {
-    let mut gained = B256Set::default();
     'providers: for (peer, mut seen) in providers {
         loop {
             seen.retain(|hash| samples.contains(hash));
@@ -53,10 +49,7 @@ where
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
             });
-            for SampleCells { hash, columns, added, pooled } in stored {
-                if added {
-                    gained.insert(hash);
-                }
+            for SampleCells { hash, columns, pooled } in stored {
                 // A short reply has the next peer asked, unless the sample left the pool.
                 if !pooled || delta.is_subset_of(columns) {
                     completed |= samples.remove(&hash);
@@ -72,7 +65,6 @@ where
             break
         }
     }
-    gained
 }
 
 // Columns a reply brought for one sample.
@@ -81,8 +73,6 @@ struct SampleCells {
     hash: B256,
     // The columns its cells passed the check for.
     columns: BlobCellMask,
-    // Whether the pool took them, which it doesn't once the sample left or if it had them.
-    added: bool,
     // Whether the sample is still pooled.
     pooled: bool,
 }
@@ -109,8 +99,8 @@ impl SampleCells {
                 )?;
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
                 cells.validate(&versioned_hashes, settings).ok()?;
-                let added = pool.add_sample_cells(hash, cells);
-                Some(Self { hash, columns: mask, added, pooled: pool.contains(&hash) })
+                pool.add_sample_cells(hash, cells);
+                Some(Self { hash, columns: mask, pooled: pool.contains(&hash) })
             })
             .collect()
     }
@@ -249,7 +239,7 @@ mod tests {
         response.send(reply(&samples[..1], gained, gained)).unwrap();
         let response = next_request(&mut rest_rx, &[second], gained).await;
         response.send(reply(&samples[1..], gained, gained)).unwrap();
-        assert_eq!(fetch.await.unwrap(), B256Set::from_iter(both));
+        fetch.await.unwrap();
 
         // Once every gained column is stored, no other peer is asked.
         assert!(matches!(unused_rx.try_recv(), Err(TryRecvError::Disconnected)));
@@ -282,8 +272,7 @@ mod tests {
         response.send(reply(&[], gained, gained)).unwrap();
         let response = next_request(&mut rx, &[hash], gained).await;
         response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
-        // Nothing was stored, so nothing is announced.
-        assert!(fetch.await.unwrap().is_empty());
+        fetch.await.unwrap();
         assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);
     }
 }
