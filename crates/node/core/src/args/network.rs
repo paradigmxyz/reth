@@ -251,7 +251,8 @@ pub struct NetworkArgs {
     pub discovery: DiscoveryArgs,
 
     /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
-    /// the staged pipeline while the chain head predates block access lists.
+    /// the staged pipeline while the chain head predates block access lists. Can't be combined
+    /// with custom `RLPx` subprotocols.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
 
@@ -394,8 +395,9 @@ pub struct NetworkArgs {
     /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
     /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
     ///
-    /// A sampled transaction can't be included in a locally built block, so block builders should
-    /// set this to 100.
+    /// A sampled transaction can't be included in a locally built block, so a node fetches every
+    /// one in full once the consensus client asks it to build a payload. Builders that don't build
+    /// through the engine API should set this to 100.
     #[arg(
         long = "tx-blob-fetch-probability",
         value_name = "PERCENT",

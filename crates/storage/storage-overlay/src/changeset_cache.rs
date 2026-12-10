@@ -372,13 +372,14 @@ impl ChangesetCache {
             )? {
                 Some(suffix_reverts) => suffix_reverts,
                 None => {
-                    let suffix_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
-                        provider,
-                        &state_trie_provider,
-                        &forward_updates,
-                        suffix_range,
-                        finish.number,
-                    )?);
+                    let suffix_reverts =
+                        Arc::new(crate::changesets::compute_range_trie_changesets(
+                            provider,
+                            &state_trie_provider,
+                            &forward_updates,
+                            suffix_range,
+                            finish.number,
+                        )?);
                     if write_reverts_to_cache {
                         self.inner.write().insert(
                             ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash),
@@ -394,7 +395,7 @@ impl ChangesetCache {
         };
 
         let accumulated_reverts =
-            Arc::new(reth_trie_db::compute_range_trie_changesets_with_suffix(
+            Arc::new(crate::changesets::compute_range_trie_changesets_with_suffix(
                 provider,
                 &state_trie_provider,
                 &forward_updates,
@@ -782,7 +783,10 @@ mod tests {
     };
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
     use reth_storage_api::{StageCheckpointWriter, TrieWriter};
-    use reth_trie::{BranchNodeCompact, Nibbles, SortedTrieData, StateRoot};
+    use reth_trie::{
+        hashed_cursor::HashedPostStateCursorFactory, BranchNodeCompact, Nibbles, SortedTrieData,
+        StateRoot,
+    };
 
     // Helper function to create empty TrieUpdatesSorted for testing
     fn create_test_changesets() -> Arc<TrieUpdatesSorted> {
@@ -894,33 +898,47 @@ mod tests {
         let mut cumulative_state_revert_prev = cumulative_state_revert.clone();
         cumulative_state_revert_prev.extend_ref_and_sort(&individual_state_revert);
 
-        type DbStateRoot<'a, TX, A> =
-            StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-
         let input_prev = TrieInputSorted::new(
             Arc::default(),
             Arc::new(cumulative_state_revert_prev.clone()),
             cumulative_state_revert_prev.construct_prefix_sets(),
         );
-        let cumulative_trie_updates_prev =
-            DbStateRoot::<_, A>::overlay_root_from_nodes_with_updates(
-                provider.tx_ref(),
-                input_prev,
-            )
-            .unwrap()
-            .1
-            .into_sorted();
+        let cumulative_trie_updates_prev = StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                &input_prev.nodes,
+            ),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &input_prev.state,
+            ),
+        )
+        .with_prefix_sets(input_prev.prefix_sets.freeze())
+        .root_with_updates()
+        .unwrap()
+        .1
+        .into_sorted();
 
         let input = TrieInputSorted::new(
             Arc::new(cumulative_trie_updates_prev.clone()),
             Arc::new(cumulative_state_revert),
             individual_state_revert.construct_prefix_sets(),
         );
-        let trie_updates =
-            DbStateRoot::<_, A>::overlay_root_from_nodes_with_updates(provider.tx_ref(), input)
-                .unwrap()
-                .1
-                .into_sorted();
+        let trie_updates = StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                &input.nodes,
+            ),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &input.state,
+            ),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()
+        .unwrap()
+        .1
+        .into_sorted();
 
         let db_cursor_factory = DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref());
         let state_provider_factory =
@@ -1233,7 +1251,7 @@ mod tests {
 
         let end = 2;
         for range in [1..=end, end + 1..=end] {
-            let result = reth_trie_db::compute_range_trie_changesets(
+            let result = crate::changesets::compute_range_trie_changesets(
                 &*provider,
                 &state_trie_provider,
                 &[(3, Arc::clone(&base_nodes))],
@@ -1288,7 +1306,7 @@ mod tests {
                 empty_overlay(),
                 provider.cached_storage_settings().is_v2(),
             );
-        let result = reth_trie_db::compute_range_trie_changesets(
+        let result = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1300,7 +1318,7 @@ mod tests {
         assert!(!nodes.is_empty());
         assert!(nodes.iter().all(|(_, node)| node.is_none()));
 
-        let first = reth_trie_db::compute_range_trie_changesets(
+        let first = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1308,7 +1326,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let second = reth_trie_db::compute_range_trie_changesets(
+        let second = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1321,7 +1339,7 @@ mod tests {
         assert_eq!(result, merged);
         let forward = [(1, Arc::new(second.clone())), (2, Arc::new(first.clone()))];
         assert_eq!(
-            reth_trie_db::compute_range_trie_changesets(
+            crate::changesets::compute_range_trie_changesets(
                 &*provider,
                 &state_trie_provider,
                 &forward,
@@ -1346,7 +1364,7 @@ mod tests {
             provider.cached_storage_settings().is_v2(),
         );
         let at_first =
-            reth_trie_db::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
+            crate::changesets::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
                 .unwrap();
         assert_eq!(first, at_first);
     }
@@ -1472,7 +1490,7 @@ mod tests {
                 overlay,
                 provider.cached_storage_settings().is_v2(),
             );
-        let actual = reth_trie_db::compute_range_trie_changesets(
+        let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1583,7 +1601,7 @@ mod tests {
                 overlay,
                 provider.cached_storage_settings().is_v2(),
             );
-        let actual = reth_trie_db::compute_range_trie_changesets(
+        let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],

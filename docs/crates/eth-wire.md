@@ -388,7 +388,8 @@ and a `ForkFilter`, and provides a timeout wrapper. The code is [here](../../cra
 ### Multiplexing and satellites
 
 `eth-wire` also provides `RlpxProtocolMultiplexer`/`RlpxSatelliteStream` to run the primary `eth` protocol alongside
-additional "satellite" protocols (e.g. `snap`) using negotiated `SharedCapabilities`.
+custom "satellite" protocols using negotiated `SharedCapabilities`. `snap/2` is not one of them: it runs only on the
+dedicated `EthSnapStream`, for connections that share exactly `eth` and `snap/2`.
 
 ## Message variants and versions
 

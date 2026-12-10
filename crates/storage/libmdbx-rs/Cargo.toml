@@ -23,13 +23,11 @@ smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-dashmap = { workspace = true, features = ["inline"], optional = true }
-
 [features]
 fuzz = ["reth-concurrency/fuzz"]
 default = []
 return-borrowed = []
-read-tx-timeouts = ["dep:dashmap"]
+read-tx-timeouts = []
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1845,7 +1845,6 @@ mod tests {
             mock::MockHashedCursorFactory, noop::NoopHashedCursor, HashedCursorFactory,
             HashedPostStateCursor,
         },
-        proof::StorageProof as LegacyStorageProof,
         test_utils::TrieTestHarness,
         trie_cursor::{
             depth_first, noop::NoopStorageTrieCursor, InMemoryTrieCursor, TrieCursorFactory,
@@ -1858,13 +1857,14 @@ mod tests {
     use rand::prelude::*;
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
+        proof::ProofRetainer,
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
+        HashBuilder, HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
-    /// Projects a legacy proof node into the representation requested by a V2 target.
-    fn project_legacy_proof_node(
+    /// Projects a reference proof node into the representation requested by a V2 target.
+    fn project_reference_proof_node(
         node: &ProofTrieNode,
         target: &ProofV2Target,
     ) -> Option<ProofTrieNode> {
@@ -1908,15 +1908,17 @@ mod tests {
         Some(projected)
     }
 
-    /// Builds the exact V2 representation expected for a legacy proof and set of targets.
-    fn project_legacy_proof(
-        legacy_nodes: &[ProofTrieNode],
+    /// Builds the exact V2 representation expected for a reference proof and set of targets.
+    fn project_reference_proof(
+        reference_nodes: &[ProofTrieNode],
         targets: &[ProofV2Target],
     ) -> Vec<ProofTrieNode> {
         let mut projected = targets
             .iter()
             .flat_map(|target| {
-                legacy_nodes.iter().filter_map(move |node| project_legacy_proof_node(node, target))
+                reference_nodes
+                    .iter()
+                    .filter_map(move |node| project_reference_proof_node(node, target))
             })
             .collect::<Vec<_>>();
         projected.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
@@ -1930,11 +1932,7 @@ mod tests {
         projected
     }
 
-    /// A test harness for comparing `StorageProofCalculator` and legacy `StorageProof`
-    /// implementations.
-    ///
-    /// Wraps [`TrieTestHarness`] and adds a method to test that both proof implementations
-    /// produce equivalent results for storage proofs.
+    /// Compares `StorageProofCalculator` with proofs built independently from all leaves.
     struct ProofTestHarness {
         inner: TrieTestHarness,
     }
@@ -1966,8 +1964,7 @@ mod tests {
             calculator.compute_root_hash(&proof).unwrap()
         }
 
-        /// Asserts that `StorageProofCalculator` and legacy `StorageProof` produce equivalent
-        /// results for storage proofs.
+        /// Compares V2 proofs with an independently built trie from the full leaf set.
         fn assert_proof(
             &self,
             targets: impl IntoIterator<Item = ProofV2Target>,
@@ -1980,40 +1977,49 @@ mod tests {
             // Verify the root hash matches the expected root (if the proof contains a root
             // node)
             if let Some(root_hash) = root_hash {
-                pretty_assertions::assert_eq!(self.original_root(), root_hash);
+                similar_asserts::assert_eq!(self.original_root(), root_hash);
             }
 
-            // Fully materialize the legacy proof so compressed branches can be projected across
+            // Fully materialize the reference proof so compressed branches can be projected across
             // arbitrary parent boundaries, including absence targets that diverge inside them.
-            let legacy_targets = targets_vec
+            let reference_targets = targets_vec
                 .iter()
                 .map(|target| B256::from_slice(&target.key_nibbles.pack()))
                 .chain(self.storage().keys().copied())
                 .collect::<B256Set>();
 
-            // Call legacy StorageProof::storage_multiproof
-            let proof_legacy_result = LegacyStorageProof::new_hashed(
-                self.trie_cursor_factory(),
-                self.hashed_cursor_factory(),
-                self.hashed_address(),
-            )
-            .with_branch_node_masks(true)
-            .with_added_removed_keys(Some(AddedRemovedKeys::default().with_assume_added(true)))
-            .storage_multiproof(legacy_targets)?;
+            // Build the reference trie independently from the complete sorted leaf set.
+            let mut builder = HashBuilder::default()
+                .with_proof_retainer(
+                    ProofRetainer::from_iter(reference_targets.into_iter().map(Nibbles::unpack))
+                        .with_added_removed_keys(Some(
+                            AddedRemovedKeys::default().with_assume_added(true),
+                        )),
+                )
+                .with_updates(true);
+            for (key, value) in self.storage() {
+                builder
+                    .add_leaf(Nibbles::unpack(key), alloy_rlp::encode_fixed_size(value).as_ref());
+            }
+            assert_eq!(builder.root(), self.original_root());
+            let reference_nodes = builder.take_proof_nodes();
+            let reference_branches = builder.updated_branch_nodes.take().unwrap_or_default();
 
-            // Decode and sort legacy proof nodes
-            let proof_legacy_nodes = proof_legacy_result
-                .subtree
+            // Decode and sort reference proof nodes
+            let reference_proof_nodes = reference_nodes
                 .iter()
                 .map(|(path, node_enc)| {
                     let mut buf = node_enc.as_ref();
                     let node = TrieNode::decode(&mut buf)
-                        .expect("legacy implementation should not produce malformed proof nodes");
+                        .expect("reference builder should not produce malformed proof nodes");
 
                     let masks = if path.is_empty() {
                         None
                     } else {
-                        proof_legacy_result.branch_node_masks.get(path).copied()
+                        reference_branches.get(path).map(|branch| BranchNodeMasks {
+                            hash_mask: branch.hash_mask,
+                            tree_mask: branch.tree_mask,
+                        })
                     };
 
                     ProofTrieNode { path: *path, node, masks }
@@ -2021,8 +2027,8 @@ mod tests {
                 .sorted_by(|a, b| depth_first::cmp(&a.path, &b.path))
                 .collect::<Vec<_>>();
 
-            let expected_v2 = project_legacy_proof(&proof_legacy_nodes, &targets_vec);
-            pretty_assertions::assert_eq!(expected_v2, proof_v2_result);
+            let expected_v2 = project_reference_proof(&reference_proof_nodes, &targets_vec);
+            similar_asserts::assert_eq!(expected_v2, proof_v2_result);
 
             Ok(())
         }
@@ -2087,7 +2093,7 @@ mod tests {
         let mut fresh_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
         let fresh_result = fresh_calculator.storage_proof(hashed_address, &mut targets).unwrap();
 
-        pretty_assertions::assert_eq!(fresh_result, result);
+        similar_asserts::assert_eq!(fresh_result, result);
     }
 
     #[reth_concurrency::test]
@@ -2122,7 +2128,7 @@ mod tests {
         );
 
         let second_root = calculator.root_node(&mut StorageValueEncoder).unwrap();
-        pretty_assertions::assert_eq!(first_root, second_root);
+        similar_asserts::assert_eq!(first_root, second_root);
     }
 
     #[reth_concurrency::test]
@@ -2151,7 +2157,7 @@ mod tests {
         let (expected, root) = harness.proof_v2(&mut expected_targets);
 
         assert!(root.is_none());
-        pretty_assertions::assert_eq!(expected, actual);
+        similar_asserts::assert_eq!(expected, actual);
     }
 
     mod proptest_tests {
@@ -2707,7 +2713,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set should match fresh computation"
@@ -2763,7 +2769,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set invalidation should match fresh computation"
@@ -2797,7 +2803,7 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "root proof must process a prefix-set sibling after a cached descendant",
@@ -2828,7 +2834,7 @@ mod tests {
         prefix_set.insert(Nibbles::unpack(b256(keys[2])));
         prefix_set.insert(Nibbles::unpack(b256(keys[6])));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
@@ -2974,7 +2980,7 @@ mod tests {
         let root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(expected_root, root);
+        similar_asserts::assert_eq!(expected_root, root);
     }
 
     #[reth_concurrency::test]
@@ -3016,11 +3022,11 @@ mod tests {
         prefix_set_with_sibling.insert(Nibbles::unpack(dirty));
         prefix_set_with_sibling.insert(Nibbles::unpack(clean_sibling));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set_with_sibling.freeze()),
         );
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "a dirty prefix must not omit a clean sibling after collapsing a cached branch",
@@ -3050,7 +3056,7 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
@@ -3147,7 +3153,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves"
@@ -3258,7 +3264,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves before cached branch"
@@ -3343,7 +3349,7 @@ mod tests {
             .compute_root_hash(&[root_node])
             .expect("root hash should succeed")
             .expect("root should get hashed");
-        pretty_assertions::assert_eq!(expected_root, got_root);
+        similar_asserts::assert_eq!(expected_root, got_root);
     }
 
     #[reth_concurrency::test]
@@ -3448,7 +3454,7 @@ mod tests {
 
         // With the bug, nibble 5 gets hashes[0] (nibble 3's hash) and nibble 8 gets
         // hashes[1] (nibble 5's hash), producing a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match trie without key_63; cached hash index is off when \

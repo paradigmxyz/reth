@@ -126,22 +126,14 @@ mod read_transactions {
         environment::EnvPtr, error::mdbx_result, transaction::TransactionPtr,
         txn_manager::TxnManager,
     };
-    use dashmap::{DashMap, DashSet};
     use reth_concurrency::sync::{
+        dashmap::{DashMap, DashSet},
         mpsc::{channel, RecvTimeoutError, Sender},
         thread::{self, JoinHandle},
         time::Instant,
         IS_SIMULATED,
     };
-    use std::{
-        backtrace::Backtrace,
-        ops::Deref,
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
+    use std::{backtrace::Backtrace, ops::Deref, sync::Arc, time::Duration};
     use tracing::{error, trace, warn};
 
     const READ_TRANSACTIONS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -232,19 +224,10 @@ mod read_transactions {
         ///
         /// The backtrace of the transaction opening is recorded only when debug assertions are
         /// enabled outside DST.
-        active: DashMap<usize, ActiveReadTransaction>,
+        active: DashMap<usize, (TransactionPtr, Instant, Option<Arc<Backtrace>>)>,
         /// List of timed out transactions that were not aborted by the user yet, hence have a
         /// dangling read transaction pointer.
         timed_out_not_aborted: DashSet<usize>,
-        next_registration_order: AtomicU64,
-    }
-
-    #[derive(Debug, Clone)]
-    struct ActiveReadTransaction {
-        tx: TransactionPtr,
-        start: Instant,
-        backtrace: Option<Arc<Backtrace>>,
-        registration_order: u64,
     }
 
     impl ReadTransactions {
@@ -254,25 +237,14 @@ mod read_transactions {
 
         /// Adds a new transaction to the list of active read transactions.
         pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
-            // Cargo may select simulation through another crate's dependency features.
-            let registration_order = if IS_SIMULATED {
-                let order = self.next_registration_order.fetch_add(1, Ordering::Relaxed);
-                assert_ne!(order, u64::MAX, "read transaction registration order exhausted");
-                order
-            } else {
-                0
-            };
-
             let _ = self.active.insert(
                 ptr as usize,
-                ActiveReadTransaction {
+                (
                     tx,
-                    start: Instant::now(),
-                    backtrace: (cfg!(all(debug_assertions, not(feature = "fuzz"))) &&
-                        !IS_SIMULATED)
+                    Instant::now(),
+                    (cfg!(all(debug_assertions, not(feature = "fuzz"))) && !IS_SIMULATED)
                         .then(|| Arc::new(Backtrace::force_capture())),
-                    registration_order,
-                },
+                ),
             );
         }
 
@@ -287,7 +259,7 @@ mod read_transactions {
         /// Pointers can be reused by new read transactions, so the transaction identity is
         /// compared as well.
         fn is_active(&self, ptr: usize, tx: &TransactionPtr) -> bool {
-            self.active.get(&ptr).is_some_and(|entry| entry.value().tx.is_same(tx))
+            self.active.get(&ptr).is_some_and(|entry| entry.value().0.is_same(tx))
         }
 
         /// Returns the number of timed out transactions that were not aborted by the user yet.
@@ -315,11 +287,11 @@ mod read_transactions {
                     // hold the transaction lock and then remove the entry from `active`, which
                     // needs the write lock of the shard that the iterator is holding.
                     for entry in &self.active {
-                        let transaction = entry.value();
-                        let duration = now - transaction.start;
+                        let (tx, start, backtrace) = entry.value();
+                        let duration = now - *start;
 
                         if duration > self.max_duration {
-                            expired.push((*entry.key(), transaction.clone(), duration));
+                            expired.push((*entry.key(), tx.clone(), duration, backtrace.clone()));
                         } else {
                             max_active_transaction_duration = Some(
                                 duration.max(max_active_transaction_duration.unwrap_or_default()),
@@ -327,19 +299,9 @@ mod read_transactions {
                         }
                     }
 
-                    // Simulated transaction locks yield, so their order must not depend on
-                    // randomized map iteration or native allocation addresses.
-                    if IS_SIMULATED {
-                        expired.sort_unstable_by_key(|(_, transaction, _)| {
-                            transaction.registration_order
-                        });
-                    }
-
                     // Time out the collected transactions.
-                    for (ptr, transaction, open_duration) in &expired {
+                    for (ptr, tx, open_duration, backtrace) in &expired {
                         let ptr = *ptr;
-                        let tx = &transaction.tx;
-                        let backtrace = &transaction.backtrace;
                         let result = tx.txn_execute_fail_on_timeout(|txn_ptr| {
                             // The transaction could have been committed or dropped after it was
                             // collected, and its pointer could even have been reused by a new
@@ -399,18 +361,10 @@ mod read_transactions {
                         trace!(
                             target: "libmdbx",
                             elapsed = ?now.elapsed(),
-                            active = ?{
-                                // Snapshot before formatting: simulated transaction locks yield.
-                                let mut active = self.active.iter()
-                                    .map(|entry| entry.value().clone())
-                                    .collect::<Vec<_>>();
-                                if IS_SIMULATED {
-                                    active.sort_unstable_by_key(|transaction| transaction.registration_order);
-                                }
-                                active.into_iter()
-                                    .map(|transaction| (transaction.tx, transaction.start.elapsed()))
-                                    .collect::<Vec<_>>()
-                            },
+                            active = ?self.active.iter().map(|entry| {
+                                let (tx, start, _) = entry.value();
+                                (tx.clone(), start.elapsed())
+                            }).collect::<Vec<_>>(),
                             "Read transactions"
                         );
                     }
@@ -477,12 +431,11 @@ mod read_transactions {
                 let tx_ptr = tx.txn() as usize;
                 assert!(read_transactions.active.contains_key(&tx_ptr));
                 assert_eq!(
-                    read_transactions.active.get(&tx_ptr).unwrap().backtrace.is_some(),
+                    read_transactions.active.get(&tx_ptr).unwrap().2.is_some(),
                     cfg!(all(debug_assertions, not(feature = "fuzz"))) && !IS_SIMULATED,
                 );
 
-                let first_order = read_transactions.active.get(&tx_ptr).unwrap().registration_order;
-                let snapshot = read_transactions.active.get(&tx_ptr).unwrap().tx.clone();
+                let snapshot = read_transactions.active.get(&tx_ptr).unwrap().0.clone();
                 assert!(read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
                 drop(tx);
@@ -492,12 +445,6 @@ mod read_transactions {
                 // A collected entry must not match a later transaction reusing its pooled handle.
                 let tx = env.begin_ro_txn().unwrap();
                 assert_eq!(tx.txn() as usize, tx_ptr);
-                if IS_SIMULATED {
-                    assert!(
-                        read_transactions.active.get(&tx_ptr).unwrap().registration_order >
-                            first_order
-                    );
-                }
                 assert!(!read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
             }

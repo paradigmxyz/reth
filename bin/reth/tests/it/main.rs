@@ -4,6 +4,7 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_db::{mdbx::DatabaseArguments, open_db, tables, transaction::DbTx, Database};
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
 use std::{fs, path::Path, process::Command};
@@ -12,6 +13,8 @@ mod db;
 mod download;
 
 const RETH: &str = env!("CARGO_BIN_EXE_reth");
+const IMPORT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -172,8 +175,7 @@ fn import_help() {
 
 #[test]
 fn import_multiple_files_after_lookup_checkpoint_rewind() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
+    let fixture = Path::new(IMPORT_FIXTURE);
     let genesis = fixture.join("genesis.json");
     let chain = genesis.to_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -217,6 +219,183 @@ fn import_multiple_files_after_lookup_checkpoint_rewind() {
     );
     let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
     assert_eq!(counts, "22/22 blocks, 75/75 transactions");
+}
+
+fn write_import_blocks(datadir: &Path, count: usize, mut edit: impl FnMut(&mut Block)) {
+    let blocks = fs::read(Path::new(IMPORT_FIXTURE).join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    let mut encoded = Vec::new();
+    let mut parent = None;
+    for _ in 0..count {
+        let mut block = Block::decode_sealed(&mut remaining).unwrap().into_inner();
+        if let Some(hash) = parent {
+            block.header.parent_hash = hash;
+        }
+        edit(&mut block);
+        parent = Some(block.header.hash_slow());
+        Block::rlp_encode_from_parts(&block.header, &block.body, &mut encoded);
+    }
+    fs::write(datadir.join("blocks.rlp"), encoded).unwrap();
+}
+
+fn assert_import_prefix(datadir: &Path, height: u64, bad: u64, counts: &str) {
+    let stdout = reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--color=never",
+        "--log.stdout.filter=reth::cli=info",
+        datadir.join("blocks.rlp").to_str().unwrap(),
+        // The importer must stop before opening the next file.
+        datadir.join("missing.rlp").to_str().unwrap(),
+    ]);
+    let (_, stop) = stdout.split_once("Stopped at last valid block ").unwrap();
+    assert_eq!(
+        stop.split_once(" in file: ").unwrap().0,
+        format!("{height} due to invalid block {bad}")
+    );
+    assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
+
+    assert_stage_heights(datadir, &["Headers", "Execution", "MerkleExecute", "Finish"], height);
+}
+
+fn assert_stage_heights(datadir: &Path, stages: &[&str], height: u64) {
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    let tx = db.tx().unwrap();
+    for &stage in stages {
+        assert_eq!(
+            tx.get::<tables::StageCheckpoints>(stage.into()).unwrap().unwrap().block_number,
+            height,
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_execution_error() {
+    for (bad, counts) in
+        [(20, "19/21 blocks, 64/71 transactions"), (19, "18/21 blocks, 61/71 transactions")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        if bad == 19 {
+            // Execution has already committed the rejected block's parent. Finish still lags.
+            fs::write(dir.path().join("reth.toml"), "[stages.execution]\nmax_blocks = 1\n")
+                .unwrap();
+        }
+        write_import_blocks(dir.path(), 21, |block| {
+            if block.header.number == bad {
+                block.header.receipts_root[0] ^= 1;
+            }
+        });
+        assert_import_prefix(dir.path(), bad - 1, bad, counts);
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_bad_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number >= 19 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 18, 19, "18/20 blocks, 61/68 transactions");
+}
+
+#[test]
+fn import_unwind_below_current_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 19, |_| {});
+    reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        dir.path().to_str().unwrap(),
+        "--no-state",
+        dir.path().join("blocks.rlp").to_str().unwrap(),
+    ]);
+
+    // Only block 20 enters the next chunk. After unwinding to genesis, it cannot replay 1–19.
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number == 20 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 0, 20, "0/1 blocks, 0/4 transactions");
+}
+
+fn strict_import(
+    count: usize,
+    config: Option<&str>,
+    flag: &str,
+    edit: impl FnMut(&mut Block),
+) -> (tempfile::TempDir, std::process::Output) {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(config) = config {
+        fs::write(dir.path().join("reth.toml"), config).unwrap();
+    }
+    write_import_blocks(dir.path(), count, edit);
+    let output = Command::new(RETH)
+        .args(["import", "--fail-on-invalid-block", "--db.growth-step=2MB", "--color=never", flag])
+        .arg("--chain")
+        .arg(Path::new(IMPORT_FIXTURE).join("genesis.json"))
+        .arg("--datadir")
+        .arg(dir.path())
+        .arg(dir.path().join("blocks.rlp"))
+        .output()
+        .unwrap();
+    (dir, output)
+}
+
+#[test]
+fn import_checks_intermediate_state_roots_in_strict_mode() {
+    let (_, output) = strict_import(3, None, "--log.stdout.filter=sync::pipeline=error", |_| {});
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    for (count, bad_state, bad_receipts, stage, height) in [
+        (3, 2, None, "MerkleExecute", 2),
+        // Receipts roots are checked from block 9 (Byzantium) in this fixture.
+        (12, 10, Some(11), "MerkleExecute", 10),
+        (12, 11, Some(10), "Execution", 10),
+    ] {
+        let (dir, output) =
+            strict_import(count, None, "--log.stdout.filter=sync::pipeline=error", |block| {
+                if block.header.number == bad_state {
+                    block.header.state_root[0] ^= 1;
+                }
+                if Some(block.header.number) == bad_receipts {
+                    block.header.receipts_root[0] ^= 1;
+                }
+            });
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("Error: unexpected unwind")
+        );
+        let (prefix, fields) = stdout.split_once(" bad_block=").unwrap();
+        assert_eq!(prefix.rsplit_once("stage=").unwrap().1, stage);
+        assert_eq!(fields.split_whitespace().next().unwrap().parse::<u64>().unwrap(), height);
+        assert_stage_heights(dir.path(), &["Headers", "Execution", "MerkleExecute"], height - 1);
+    }
+}
+
+#[test]
+fn import_strict_with_filtered_receipts() {
+    let config = "[prune]\nminimum_pruning_distance = 1\n[prune.segments.receipts_log_filter]\n\
+                  '0x7dcd17433742f4c0ca53122ab541d0ba67fc27df' = { before = 0 }\n";
+    let (dir, output) = strict_import(6, Some(config), "--storage.v2=false", |_| {});
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // Only transactions with matching logs retain their receipts outside the pruning distance.
+    let db = open_db(dir.path().join("db"), DatabaseArguments::test()).unwrap();
+    let tx = db.tx().unwrap();
+    assert!(tx.get::<tables::Receipts>(6).unwrap().is_some());
+    assert!(tx.get::<tables::Receipts>(7).unwrap().is_none());
+    assert!(tx.get::<tables::Receipts>(11).unwrap().is_some());
 }
 
 #[test]

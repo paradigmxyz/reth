@@ -178,6 +178,15 @@ jobs:
           RUSTFLAGS: --cfg dst
           RUSTUP_TOOLCHAIN: nightly-2026-10-31
 
+      - name: Reject native concurrent maps in DST
+        run: >-
+          cargo clippy --workspace --all-targets --all-features --no-deps --locked --
+          -D clippy::disallowed_types
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.config/concurrent-maps
+          RUSTFLAGS: --cfg dst
+          RUSTUP_TOOLCHAIN: nightly-2026-10-31
+
       # Only replay boundaries apply workspace-wide: native spawning, runtime context,
       # clocks and select RNG, not Tokio synchronization or channel stream adapters.
       # Include every target; host boundaries need item-scoped reasons.
