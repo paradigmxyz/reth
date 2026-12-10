@@ -115,8 +115,8 @@ module.exports = async function ({ core, context, grafanaUrl, logsUrl, tracesUrl
     md += '\n';
   }
 
-  if (summary.mode !== 'call') {
-    md += fs.readFileSync(process.env.BENCH_WORK_DIR + '/charts.md', 'utf8');
+  if (summary.mode !== 'call' && process.env.BENCH_RESULTS_URL) {
+    md += `### Charts\n\n[Download bench-results (includes chart PNGs)](${process.env.BENCH_RESULTS_URL})\n\n`;
   }
 
   // Samply profiles
