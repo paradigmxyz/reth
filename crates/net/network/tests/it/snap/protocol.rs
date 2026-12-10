@@ -15,9 +15,9 @@ use reth_network::{
     config::rng_secret_key,
     error::NetworkError,
     eth_requests::SOFT_RESPONSE_LIMIT,
-    protocol::{ConnectionHandler, OnNotSupported, ProtocolHandler},
+    protocol::{ConnectionHandler, IntoRlpxSubProtocol, OnNotSupported, ProtocolHandler},
     test_utils::{PeerConfig, Testnet},
-    BlockDownloaderProvider, NetworkConfigBuilder, NetworkManager,
+    BlockDownloaderProvider, NetworkConfigBuilder, NetworkManager, NetworkProtocols,
 };
 use reth_network_api::{Direction, PeerId};
 use reth_network_p2p::snap::client::{SnapClient, SnapResponse};
@@ -118,15 +118,28 @@ async fn built_in_snap_rejects_other_subprotocols() {
     let err = NetworkManager::new(config).await.err().unwrap();
     assert!(matches!(err, NetworkError::SnapWithSubprotocols), "{err:?}");
 
-    // Registered at runtime, the subprotocol is rejected and snap/2 keeps being served.
+    // Registered at runtime, on the manager or through the handle, the subprotocol is rejected
+    // with the same error and snap/2 keeps being served.
     let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2()];
     let provider = Arc::new(MockEthProvider::default());
     let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
     let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
     net.for_each_mut(|peer| {
-        peer.add_rlpx_sub_protocol(InertProtocolHandler::new(les_protocol.clone()))
+        let err = peer
+            .add_rlpx_sub_protocol(InertProtocolHandler::new(les_protocol.clone()))
+            .unwrap_err();
+        assert!(matches!(err, NetworkError::SnapWithSubprotocols), "{err:?}");
     });
     let net = net.spawn();
+    for peer in net.peers() {
+        let err = peer
+            .network()
+            .add_rlpx_sub_protocol(
+                InertProtocolHandler::new(les_protocol.clone()).into_rlpx_sub_protocol(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, NetworkError::SnapWithSubprotocols), "{err:?}");
+    }
     net.connect_peers().await;
     let fetch = net.peers()[0].network().fetch_client().await.unwrap();
 
