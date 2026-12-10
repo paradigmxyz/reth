@@ -24,7 +24,7 @@ use reth_provider::{
 };
 use reth_prune::PruneModes;
 use reth_stages::{
-    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
+    prelude::*, stages::ExecutionStage, ControlFlow, Pipeline, PipelineError, StageId, StageSet,
 };
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
@@ -121,6 +121,10 @@ where
         .cursor_read::<tables::BlockBodyIndices>()?
         .last()?
         .map_or(0, |(_, indices)| indices.next_tx_num());
+    let check_state_roots = import_config.fail_on_invalid_block &&
+        !import_config.no_state &&
+        config.prune.segments == PruneModes::default() &&
+        *provider.prune_modes_ref() == PruneModes::default();
     drop(provider);
 
     let mut total_decoded_blocks = 0;
@@ -162,13 +166,14 @@ where
         total_decoded_blocks += file_client.headers_len();
         total_decoded_txns += file_client.total_transactions();
 
-        let (mut pipeline, events) = build_import_pipeline_impl(
+        let (mut pipeline, events) = build_import_pipeline_inner(
             config,
             provider_factory.clone(),
             &consensus,
             Arc::new(file_client),
             static_file_producer.clone(),
             import_config.no_state,
+            check_state_roots,
             executor.clone(),
             runtime.clone(),
         )?;
@@ -187,7 +192,7 @@ where
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
             reth_concurrency::_async::select! {
-                res = run_strict_import(&mut pipeline, &provider_factory, config, tip.number, import_config.no_state) => res?,
+                res = run_strict_import(&mut pipeline, &provider_factory, tip.number, import_config.no_state, check_state_roots) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -324,9 +329,9 @@ async fn import_chunk<N: ProviderNodeTypes>(
 async fn run_strict_import<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
     factory: &ProviderFactory<N>,
-    config: &Config,
     tip: BlockNumber,
     no_state: bool,
+    check_state_roots: bool,
 ) -> Result<(), PipelineError> {
     if no_state {
         return pipeline.run().await
@@ -335,53 +340,27 @@ async fn run_strict_import<N: ProviderNodeTypes>(
         return Err(PipelineError::UnexpectedUnwind)
     }
 
-    let provider = factory.provider()?;
     let executed =
-        provider.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
+        factory.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
     let mut verified =
-        provider.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default().block_number;
-    let can_batch = executed == verified &&
-        config.prune.segments == PruneModes::default() &&
-        *provider.prune_modes_ref() == PruneModes::default();
-    drop(provider);
-
-    // Pruning on write depends on the execution range. A resumed trie may also lag execution.
-    // In both cases, replay through tip - 1 and let the full pipeline validate the tip.
-    let mut replay =
-        (!can_batch).then(|| executed.max(verified.saturating_add(1))..=tip.saturating_sub(1));
-    // Execution counts blocks by their zero-based offset from the batch start.
-    let max_offset =
-        config.stages.execution.max_blocks.unwrap_or(u64::MAX).min(STATE_ROOT_BATCH_SIZE - 1);
-    loop {
-        // Commit the verified prefix before replaying the suspect block through the normal stages.
-        let batch_tip = replay.as_ref().map_or(tip, |blocks| blocks.start() - 1);
-        if can_batch && verified < batch_tip {
-            let next = verified + 1;
-            let end = next.saturating_add(max_offset).min(batch_tip);
-            pipeline.set_max_block(end);
-            match pipeline.run_until_with_state_root_checks().await {
-                Err(PipelineError::Stage(StageError::RetryBlockRange(height))) => {
-                    replay = Some(match height {
-                        Some(block) if replay.is_none() && (next..=end).contains(&block) => {
-                            block..=block
-                        }
-                        // A failed prefix attempt must also replay its pending suspect block.
-                        _ => next..=replay.map_or(end, |blocks| *blocks.end()),
-                    });
-                }
-                Ok(flow) if flow.is_unwind() => return Err(PipelineError::UnexpectedUnwind),
-                Ok(_) => verified = end,
-                Err(err) => return Err(err),
-            }
-            continue
+        factory.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap_or_default().block_number;
+    if check_state_roots && executed == verified {
+        while verified < tip {
+            pipeline.set_max_block(verified.saturating_add(STATE_ROOT_BATCH_SIZE).min(tip));
+            verified = pipeline
+                .run_until(StageId::MerkleExecute, None)
+                .await?
+                .block_number()
+                .ok_or(PipelineError::UnexpectedUnwind)?;
         }
-        let Some(blocks) = replay.take() else { break };
-        for block in blocks {
+    } else {
+        // Merkle may lag execution on resume. Pruning on write also depends on the range.
+        let first = if executed > verified { executed } else { executed.saturating_add(1) };
+        for block in first..tip {
             pipeline.set_max_block(block);
             if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
                 return Err(PipelineError::UnexpectedUnwind)
             }
-            verified = block;
         }
     }
     pipeline.set_max_block(tip);
@@ -400,6 +379,36 @@ pub fn build_import_pipeline_impl<N, C, E>(
     file_client: Arc<FileClient<BlockTy<N>>>,
     static_file_producer: StaticFileProducer<ProviderFactory<N>>,
     disable_exec: bool,
+    evm_config: E,
+    runtime: reth_tasks::Runtime,
+) -> eyre::Result<(Pipeline<N>, impl futures::Stream<Item = NodeEvent<N::Primitives>> + use<N, C, E>)>
+where
+    N: ProviderNodeTypes,
+    C: FullConsensus<N::Primitives> + 'static,
+    E: ConfigureEvm<Primitives = N::Primitives> + 'static,
+{
+    build_import_pipeline_inner(
+        config,
+        provider_factory,
+        consensus,
+        file_client,
+        static_file_producer,
+        disable_exec,
+        false,
+        evm_config,
+        runtime,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_import_pipeline_inner<N, C, E>(
+    config: &Config,
+    provider_factory: ProviderFactory<N>,
+    consensus: &Arc<C>,
+    file_client: Arc<FileClient<BlockTy<N>>>,
+    static_file_producer: StaticFileProducer<ProviderFactory<N>>,
+    disable_exec: bool,
+    check_state_roots: bool,
     evm_config: E,
     runtime: reth_tasks::Runtime,
 ) -> eyre::Result<(Pipeline<N>, impl futures::Stream<Item = NodeEvent<N::Primitives>> + use<N, C, E>)>
@@ -439,26 +448,36 @@ where
 
     let max_block = file_client.max_block().unwrap_or(0);
 
+    let checked_execution = check_state_roots.then(|| {
+        ExecutionStage::from_config(
+            evm_config.clone(),
+            consensus.clone(),
+            config.stages.execution,
+            config.stages.execution_external_clean_threshold(),
+        )
+        .with_state_root_checks()
+    });
+    let mut stages = DefaultStages::new(
+        provider_factory.clone(),
+        tip_rx,
+        consensus.clone(),
+        header_downloader,
+        body_downloader,
+        evm_config,
+        config.stages.clone(),
+        PruneModes::default(),
+        None,
+    )
+    .builder();
+    if let Some(stage) = checked_execution {
+        stages = stages.set(stage);
+    }
     let pipeline = Pipeline::builder()
         .with_tip_sender(tip_tx)
-        // we want to sync all blocks the file client provides or 0 if empty
+        // We want to sync all blocks the file client provides or 0 if empty.
         .with_max_block(max_block)
         .with_fail_on_unwind(true)
-        .add_stages(
-            DefaultStages::new(
-                provider_factory.clone(),
-                tip_rx,
-                consensus.clone(),
-                header_downloader,
-                body_downloader,
-                evm_config,
-                config.stages.clone(),
-                PruneModes::default(),
-                None,
-            )
-            .builder()
-            .disable_all_if(&StageId::STATE_REQUIRED, || disable_exec),
-        )
+        .add_stages(stages.disable_all_if(&StageId::STATE_REQUIRED, || disable_exec))
         .build(provider_factory, static_file_producer);
 
     let events = pipeline.events().map(Into::into);

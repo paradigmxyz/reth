@@ -7,7 +7,6 @@ use alloy_consensus::{
 use alloy_eips::eip1559::INITIAL_BASE_FEE;
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
-use assert_matches::assert_matches;
 use reth_chainspec::{
     ChainSpecBuilder, ChainSpecProvider, EthereumHardfork, ForkCondition, MAINNET,
 };
@@ -43,16 +42,18 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
-    stages::{slot_preimages::SlotPreimages, FinishStage},
+    stages::{slot_preimages::SlotPreimages, ExecutionStage, FinishStage},
 };
-use reth_stages_api::{Pipeline, PipelineError, StageError, StageSet};
+use reth_stages_api::{ControlFlow, Pipeline, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::{
-    StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
+    StageCheckpointReader, StateProvider, StorageChangeSetReader, StorageSettings,
+    StorageSettingsCache,
 };
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, HashedStorage, KeccakKeyHasher,
+    StateRoot,
 };
 use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -226,10 +227,15 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
         pipeline_genesis,
         1..=2,
         2,
+        true,
     );
-    assert_matches!(
-        pipeline.run_until_with_state_root_checks().await,
-        Err(PipelineError::Stage(StageError::RetryBlockRange(Some(2))))
+    pipeline.run_until(StageId::MerkleExecute, None).await?;
+    assert_eq!(
+        pipeline_provider_factory
+            .get_stage_checkpoint(StageId::MerkleExecute)?
+            .unwrap()
+            .block_number,
+        2
     );
     pipeline.run().await?;
 
@@ -329,6 +335,59 @@ async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain
         &scenario.expected_slots,
     )?;
 
+    Ok(())
+}
+
+/// A recreated account must not inherit slots from its previous incarnation in the same batch.
+#[reth_concurrency::test(flavor = "multi_thread")]
+async fn checked_batch_write_destroy_and_recreate() -> eyre::Result<()> {
+    let scenario = setup_same_address_double_wipe_scenario()?;
+    for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+        let make_pipeline = |blocks: Vec<SealedBlock<Block>>| -> eyre::Result<_> {
+            let factory = create_test_provider_factory_with_chain_spec(scenario.chain_spec.clone());
+            init_genesis_with_settings(&factory, settings)?;
+            factory.set_storage_settings_cache(settings);
+            let tip = blocks.last().unwrap().header().number;
+            let (pipeline, runtime) = pipeline_for_range(
+                factory.clone(),
+                create_file_client_from_blocks(blocks),
+                factory.sealed_header(0)?.unwrap(),
+                1..=tip,
+                tip,
+                true,
+            );
+            Ok((factory, pipeline, runtime))
+        };
+        let (factory, mut pipeline, _runtime) = make_pipeline(scenario.blocks[..4].to_vec())?;
+        pipeline.run_until(StageId::MerkleExecute, None).await?;
+        assert_eq!(factory.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap().block_number, 4);
+        let provider = factory.provider()?;
+        assert_hashed_storage_entries(&provider, scenario.child_contract, &[])?;
+
+        // Block 5 writes the old values again, so its genuine tip root alone cannot detect
+        // a block 4 header forged with the deleted slots.
+        let mut forged = scenario.blocks[..5].to_vec();
+        let mut recreated = forged[3].clone_block();
+        recreated.header.state_root =
+            provider.latest().state_root(HashedPostState::from_hashed_storage(
+                keccak256(scenario.child_contract),
+                HashedStorage::from_iter(
+                    scenario.expected_slots.map(|(key, value)| (keccak256(key), value)),
+                ),
+            ))?;
+        assert_ne!(recreated.header.state_root, forged[3].header().state_root);
+        forged[3] = SealedBlock::seal_slow(recreated);
+        let mut tip = forged[4].clone_block();
+        tip.header.parent_hash = forged[3].hash();
+        forged[4] = SealedBlock::seal_slow(tip);
+        let (factory, mut pipeline, _runtime) = make_pipeline(forged)?;
+        pipeline.run_until(StageId::MerkleExecute, None).await?;
+        assert_eq!(factory.get_stage_checkpoint(StageId::MerkleExecute)?.unwrap().block_number, 3);
+        let flow = pipeline.run_until(StageId::MerkleExecute, None).await?;
+        assert!(
+            matches!(flow, ControlFlow::Unwind { target: 3, bad_block } if bad_block.block.number == 4)
+        );
+    }
     Ok(())
 }
 
@@ -1321,6 +1380,7 @@ fn build_pipeline_without_history<H, B>(
     body_downloader: B,
     max_block: u64,
     tip: B256,
+    check_state_roots: bool,
 ) -> Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>
 where
     H: HeaderDownloader<Header = Header> + 'static,
@@ -1334,7 +1394,11 @@ where
     let static_file_producer =
         StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
 
-    let stages = OnlineStages::new(
+    let checked_execution = check_state_roots.then(|| {
+        ExecutionStage::new_with_executor(evm_config.clone(), consensus.clone())
+            .with_state_root_checks()
+    });
+    let mut stages = OnlineStages::new(
         provider_factory.clone(),
         tip_rx,
         header_downloader,
@@ -1352,6 +1416,9 @@ where
     .add_set(HashingStages::default())
     .add_stage(FinishStage::default());
 
+    if let Some(stage) = checked_execution {
+        stages = stages.set(stage);
+    }
     let pipeline = Pipeline::builder()
         .with_tip_sender(tip_tx)
         .with_max_block(max_block)
@@ -1369,8 +1436,14 @@ async fn run_pipeline_range(
     download_range: std::ops::RangeInclusive<u64>,
     max_block: u64,
 ) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
-    let (mut pipeline, _runtime) =
-        pipeline_for_range(provider_factory, file_client, local_head, download_range, max_block);
+    let (mut pipeline, _runtime) = pipeline_for_range(
+        provider_factory,
+        file_client,
+        local_head,
+        download_range,
+        max_block,
+        false,
+    );
     pipeline.run().await?;
     Ok(pipeline)
 }
@@ -1381,6 +1454,7 @@ fn pipeline_for_range(
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
     max_block: u64,
+    check_state_roots: bool,
 ) -> (Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>, reth_tasks::Runtime) {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
     let tip = file_client.tip().expect("tip");
@@ -1405,6 +1479,7 @@ fn pipeline_for_range(
         body_downloader,
         max_block,
         tip,
+        check_state_roots,
     );
     (pipeline, runtime)
 }

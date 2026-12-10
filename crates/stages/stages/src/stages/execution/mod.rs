@@ -1,7 +1,7 @@
 use crate::stages::MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD;
 use alloy_consensus::BlockHeader;
 use alloy_eip7928::bal::Bal;
-use alloy_primitives::BlockNumber;
+use alloy_primitives::{keccak256, BlockNumber};
 use num_traits::Zero;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_concurrency::sync::time::Instant;
@@ -27,11 +27,15 @@ use reth_stages_api::{
     UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use reth_trie::TrieInputSorted;
+use reth_trie::{
+    hashed_cursor::{zero_account_storage, HashedPostStateCursorFactory},
+    HashedPostState, KeccakKeyHasher, TrieInputSorted,
+};
+use reth_trie_db::DatabaseHashedCursorFactory;
 use std::{
     cmp::{max, Ordering},
     collections::BTreeMap,
-    ops::RangeInclusive,
+    ops::{ControlFlow, RangeInclusive},
     sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
@@ -100,6 +104,8 @@ where
     exex_manager_handle: ExExManagerHandle<E::Primitives>,
     /// Executor metrics.
     metrics: ExecutorMetrics,
+    /// Yield to Merkle after each verified execution batch during strict import.
+    check_state_roots: bool,
 }
 
 impl<E> ExecutionStage<E>
@@ -123,6 +129,7 @@ where
             post_unwind_commit_input: None,
             exex_manager_handle,
             metrics: ExecutorMetrics::default(),
+            check_state_roots: false,
         }
     }
 
@@ -156,6 +163,14 @@ where
             external_clean_threshold,
             ExExManagerHandle::empty(),
         )
+    }
+
+    /// Check intermediate roots during import. The caller must start each batch from a
+    /// verified trie and run the hashing and Merkle stages before scheduling the next batch.
+    /// Single-block passes rely on Merkle to report the failing height and stage.
+    pub const fn with_state_root_checks(mut self) -> Self {
+        self.check_state_roots = true;
+        self
     }
 
     /// Returns whether we can perform pruning of [`tables::AccountChangeSets`] and
@@ -261,59 +276,27 @@ where
     }
 }
 
-impl<E, Provider> Stage<Provider> for ExecutionStage<E>
-where
-    E: ConfigureEvm,
-    Provider: DBProvider
-        + BlockReader<
-            Block = <E::Primitives as NodePrimitives>::Block,
-            Header = <E::Primitives as NodePrimitives>::BlockHeader,
-        > + StaticFileProviderFactory<
-            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
-        > + StatsReader
-        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
-        + StorageSettingsCache
-        + StoragePath
-        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-{
-    /// Return the id of the stage
-    fn id(&self) -> StageId {
-        StageId::Execution
-    }
-
-    fn poll_execute_ready(
-        &mut self,
-        cx: &mut Context<'_>,
-        _: ExecInput,
-    ) -> Poll<Result<(), StageError>> {
-        ready!(self.exex_manager_handle.poll_ready(cx));
-
-        Poll::Ready(Ok(()))
-    }
-
-    /// Execute the stage
-    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        self.execute_range(provider, input, false)
-    }
-
-    fn execute_with_state_root_checks(
-        &mut self,
-        provider: &Provider,
-        input: ExecInput,
-    ) -> Result<ExecOutput, StageError> {
-        self.execute_range(provider, input, true)
-    }
-
-    fn execute_range(
+impl<E: ConfigureEvm> ExecutionStage<E> {
+    /// A break requests a shorter attempt before any execution output has been written.
+    fn execute_range<Provider>(
         &mut self,
         provider: &Provider,
         input: ExecInput,
         check_state_roots: bool,
-    ) -> Result<ExecOutput, StageError> {
-        if input.target_reached() {
-            return Ok(ExecOutput::done(input.checkpoint()))
-        }
-
+    ) -> Result<ControlFlow<BlockNumber, ExecOutput>, StageError>
+    where
+        Provider: DBProvider
+            + BlockReader<
+                Block = <E::Primitives as NodePrimitives>::Block,
+                Header = <E::Primitives as NodePrimitives>::BlockHeader,
+            > + StaticFileProviderFactory<
+                Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
+            > + StatsReader
+            + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+            + StorageSettingsCache
+            + StoragePath
+            + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    {
         let start_block = input.next_block();
         let max_block = input.target();
         let static_file_provider = provider.static_file_provider();
@@ -323,11 +306,10 @@ where
         let db =
             StateProviderDatabase(LatestStateProviderRef::new(provider).into_evm_state_provider());
         let mut executor = self.evm_config.batch_executor(db);
-        if check_state_roots && self.exex_manager_handle.has_exexs() {
-            return Err(StageError::RetryBlockRange(None))
-        }
         let mut overlay = check_state_roots.then(TrieInputSorted::default);
+        // The preimage writer chooses its policy from the first header in the range.
         let mut pre_cancun = None;
+        let mut destroyed = Vec::new();
         let view = LatestStateProviderRef::new(provider);
 
         // Progress tracking
@@ -369,6 +351,15 @@ where
 
             fetch_block_duration += fetch_block_start.elapsed();
 
+            if overlay.is_some() && provider.cached_storage_settings().use_hashed_state() {
+                let before_cancun = !provider
+                    .chain_spec()
+                    .is_cancun_active_at_timestamp(block.header().timestamp());
+                if *pre_cancun.get_or_insert(before_cancun) != before_cancun {
+                    break
+                }
+            }
+
             cumulative_gas += block.header().gas_used();
 
             // Configure the executor to use the current state.
@@ -377,25 +368,22 @@ where
             // Execute the block
             let execute_start = Instant::now();
 
-            let mut delta = Err(StageError::RetryBlockRange(None));
+            let mut delta = None;
             let result = self.metrics.metered_one(&block, |input| {
-                let result = if overlay.is_some() {
-                    // Pre-Cancun storage wipes need the plain slot keys written by prior blocks.
-                    let needs_preimages = provider.cached_storage_settings().use_hashed_state() &&
-                        !provider
-                            .chain_spec()
-                            .is_cancun_active_at_timestamp(block.header().timestamp());
-                    if *pre_cancun.get_or_insert(needs_preimages) != needs_preimages {
-                        return Err(StageError::RetryBlockRange(Some(block_number)))
-                    }
+                let result = if check_state_roots {
                     executor.execute_one_with_block_state(input, |changes| {
-                        delta = if needs_preimages &&
-                            changes.reverts.iter().flatten().any(|(_, r)| r.wipe_storage)
-                        {
-                            Err(StageError::RetryBlockRange(Some(block_number)))
-                        } else {
-                            view.hashed_post_state(changes).map_err(StageError::from)
-                        };
+                        destroyed.extend(
+                            changes
+                                .state()
+                                .iter()
+                                .filter(|(_, account)| {
+                                    account.was_destroyed() && account.original_info.is_some()
+                                })
+                                .map(|(address, _)| keccak256(address)),
+                        );
+                        delta = Some(HashedPostState::from_bundle_state::<KeccakKeyHasher>(
+                            changes.state(),
+                        ));
                     })
                 } else {
                     executor.execute_one(input)
@@ -426,7 +414,21 @@ where
                 })
             }
             if let Some(overlay) = &mut overlay {
-                let changes = delta?.into_sorted();
+                let Some(mut changes) = delta else {
+                    // Executors without block-state inspection use single-block Merkle passes.
+                    return Ok(ControlFlow::Break(start_block))
+                };
+                // Only scan destroyed storage after receipts and BAL validation. Include slots
+                // written earlier in this batch when materializing the deletions.
+                zero_account_storage(
+                    &HashedPostStateCursorFactory::new(
+                        DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                        &overlay.state,
+                    ),
+                    destroyed.drain(..),
+                    &mut changes,
+                )?;
+                let changes = changes.into_sorted();
                 Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&changes);
                 // Reuse the previous block's trie nodes. Only paths touched by this block
                 // need to be recalculated against the accumulated state.
@@ -435,7 +437,7 @@ where
                     ..overlay.clone()
                 })?;
                 if root != block.header().state_root() {
-                    return Err(StageError::RetryBlockRange(Some(block_number)))
+                    return Ok(ControlFlow::Break(block_number))
                 }
                 Arc::make_mut(&mut overlay.nodes).extend_ref_and_sort(&updates.into_sorted());
                 trace!(target: "sync::stages::execution", block_number, %root, "Verified intermediate root");
@@ -477,10 +479,6 @@ where
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
-                // A partial commit would advance execution past the overlay's persisted trie.
-                if check_state_roots && block_number < max_block {
-                    return Err(StageError::RetryBlockRange(None))
-                }
                 break
             }
         }
@@ -601,12 +599,68 @@ where
             }
         }
 
-        let done = stage_progress == max_block;
-        Ok(ExecOutput {
+        // In strict import, hashing and Merkle must catch up to this checkpoint before
+        // the next execution range can build on the persisted trie.
+        let done = self.check_state_roots || stage_progress == max_block;
+        Ok(ControlFlow::Continue(ExecOutput {
             checkpoint: StageCheckpoint::new(stage_progress)
                 .with_execution_stage_checkpoint(stage_checkpoint),
             done,
-        })
+        }))
+    }
+}
+
+impl<E, Provider> Stage<Provider> for ExecutionStage<E>
+where
+    E: ConfigureEvm,
+    Provider: DBProvider
+        + BlockReader<
+            Block = <E::Primitives as NodePrimitives>::Block,
+            Header = <E::Primitives as NodePrimitives>::BlockHeader,
+        > + StaticFileProviderFactory<
+            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
+        > + StatsReader
+        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+        + StorageSettingsCache
+        + StoragePath
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+{
+    /// Return the id of the stage
+    fn id(&self) -> StageId {
+        StageId::Execution
+    }
+
+    fn poll_execute_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        _: ExecInput,
+    ) -> Poll<Result<(), StageError>> {
+        ready!(self.exex_manager_handle.poll_ready(cx));
+
+        Poll::Ready(Ok(()))
+    }
+
+    fn execute(
+        &mut self,
+        provider: &Provider,
+        mut input: ExecInput,
+    ) -> Result<ExecOutput, StageError> {
+        if input.target_reached() {
+            return Ok(ExecOutput::done(input.checkpoint()))
+        }
+
+        loop {
+            let checked = self.check_state_roots && input.next_block() < input.target();
+            let suspect = match self.execute_range(provider, input, checked) {
+                Ok(ControlFlow::Continue(output)) => return Ok(output),
+                Ok(ControlFlow::Break(block)) => block,
+                Err(StageError::Block { block, .. }) if checked => block.block.number,
+                Err(error) => return Err(error),
+            };
+            // Save the valid prefix. If its first block is suspect, let ordinary execution
+            // and Merkle validate that block and unwind with the original stage error.
+            input.target = Some(suspect.saturating_sub(1).max(input.next_block()));
+        }
     }
 
     fn post_execute_commit(&mut self) -> Result<(), StageError> {
