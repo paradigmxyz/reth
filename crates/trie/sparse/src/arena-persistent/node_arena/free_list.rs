@@ -129,6 +129,7 @@ impl<T: Copy> FreeList<T> {
     }
 
     /// Copies only the logical stack into independent dense storage.
+    #[cfg(test)]
     pub(super) fn deep_clone(&self) -> Self {
         Self(FreeListStorage::Dense(match &self.0 {
             FreeListStorage::Dense(values) => values.clone(),

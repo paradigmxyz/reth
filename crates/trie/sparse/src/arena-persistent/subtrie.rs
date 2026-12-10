@@ -433,19 +433,6 @@ impl ArenaSparseSubtrie {
         self.debug_assert_counters();
     }
 
-    /// Copies lower storage independently even if it is prepared for snapshots.
-    pub(super) fn clone_independent(&self) -> Self {
-        Self {
-            arena: self.arena.deep_clone(Clone::clone),
-            root: self.root,
-            path: self.path,
-            buffers: self.buffers.clone(),
-            required_proofs: self.required_proofs.clone(),
-            num_leaves: self.num_leaves,
-            num_dirty_leaves: self.num_dirty_leaves,
-        }
-    }
-
     /// Copies retained nodes directly into independent compact storage.
     pub(super) fn clone_compact(&self) -> Self {
         let (arena, root) =

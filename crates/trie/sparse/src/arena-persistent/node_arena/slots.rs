@@ -90,6 +90,7 @@ impl<T> Slots<T> {
     }
 
     /// Copies all logical slots into independent dense storage, preserving their indices.
+    #[cfg(test)]
     pub(super) fn deep_clone(&self, clone_value: impl FnMut(&T) -> T) -> Self {
         let mut values = Vec::with_capacity(self.len());
         values.extend(self.iter().map(clone_value));

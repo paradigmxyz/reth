@@ -439,6 +439,7 @@ impl NodeArena {
 
     /// Copies both tables and free lists, including vacant slots, without sharing their storage.
     /// `clone_node` controls how nested subtries are copied.
+    #[cfg(test)]
     pub(super) fn deep_clone(
         &self,
         clone_node: impl FnMut(&ArenaSparseNode) -> ArenaSparseNode,
@@ -504,10 +505,10 @@ impl NodeArena {
     /// The callback controls copying nested subtries; the source and its snapshots are unchanged.
     /// Descendants older than `prune_before` are copied as blinded children without visiting them.
     /// Use `UNMODIFIED` to retain every reachable node. The root is always retained.
-    pub(super) fn clone_compact(
-        &self,
+    pub(super) fn clone_compact<'a>(
+        &'a self,
         root: NodeIndex,
-        mut clone_node: impl FnMut(&ArenaSparseNode) -> ArenaSparseNode,
+        mut clone_node: impl FnMut(&'a ArenaSparseNode) -> ArenaSparseNode,
         prune_before: TrieNodeEpoch,
     ) -> (Self, NodeIndex) {
         // A pruning copy can retain only a small fraction of the source. Grow geometrically
