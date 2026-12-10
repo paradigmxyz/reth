@@ -1787,44 +1787,44 @@ where
         ));
     }
 
-    // Fetches the delta columns for pooled samples when the custody set expands, one fetch at
+    // Fetches the custody columns pooled samples lack when the custody set changes, one fetch at
     // a time. A change during a fetch waits for it.
     fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
         loop {
             let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
             if self.delta_fetches.is_empty() && custody != self.sampled_custody {
-                // A contracted set has no delta, and keeps the cells already held.
-                let delta = custody.difference(self.sampled_custody);
-                // Samples this fetch misses aren't asked for these columns again, as the EIP needs
-                // no retry.
-                self.delta_fetches.extend(self.sample_delta_columns(delta));
+                self.delta_fetches.extend(self.sample_delta_columns(custody));
                 self.sampled_custody = custody;
             }
             let Poll::Ready(Some(())) = self.delta_fetches.poll_next_unpin(cx) else { return };
         }
     }
 
-    // Returns a fetch of the `delta` columns for pooled samples lacking any, from a few eth/72
-    // peers, or `None` if no sample lacks one.
+    // Returns a fetch of the `custody` columns pooled samples lack, from a few eth/72 peers, or
+    // `None` if every sample holds them. Samples are checked against what they hold rather than the
+    // last custody, so the columns an earlier fetch missed are asked again.
     fn sample_delta_columns(
         &self,
-        delta: BlobCellMask,
+        custody: BlobCellMask,
     ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
-        if delta.count() == 0 {
-            return None
-        }
+        // The custody columns every lacking sample already holds, which no request asks for.
+        let mut held = custody;
         let samples = self
             .pool
             .all_transactions()
             .iter()
             .filter_map(|tx| {
                 let available = tx.transaction.blob_cell_availability()?.get();
-                (!delta.is_subset_of(available)).then(|| *tx.hash())
+                (!custody.is_subset_of(available)).then(|| {
+                    held = held.intersection(available);
+                    *tx.hash()
+                })
             })
             .collect::<Vec<_>>();
         if samples.is_empty() {
             return None
         }
+        let delta = custody.difference(held);
         // A peer's history also holds the hashes we announced to it, so it doesn't tell who holds a
         // sample, and any eth/72 peer is asked.
         let providers = self
@@ -3033,15 +3033,23 @@ mod tests {
         NetworkInfo::cell_custody(&manager.network).set(custody.union(gained).union(later));
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        response.send(Ok(reply(&request.hashes, gained))).unwrap();
+        // Only the first sample gets the gained columns, and the peer then drops the second.
+        response.send(Ok(reply(&request.hashes[..1], gained))).unwrap();
+        let PeerRequest::GetCells { request, .. } =
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        assert_eq!(request.hashes.len(), 1);
+        // The later gain asks again for the gained columns the second sample missed.
         let PeerRequest::GetCells { request, response } =
             poll_until(&mut manager, |_| rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
         assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
-        assert_eq!(request.cell_mask(0).unwrap(), later);
-        response.send(Ok(reply(&request.hashes, later))).unwrap();
+        assert_eq!(request.cell_mask(0).unwrap(), gained.union(later));
+        response.send(Ok(reply(&request.hashes, gained.union(later)))).unwrap();
         let columns = custody.union(gained).union(later);
         for &hash in &both {
             let stored = poll_until(&mut manager, |manager| {
