@@ -3,7 +3,6 @@
 //! This module reconstructs trie changesets from database state. The resulting changesets contain
 //! the old trie node values needed to revert a block or contiguous range of blocks.
 
-use crate::DatabaseHashedPostState;
 use alloy_primitives::BlockNumber;
 use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderError;
@@ -13,6 +12,7 @@ use reth_trie::{
     HashedPostStateSorted, StateRoot,
 };
 use reth_trie_common::{updates::TrieUpdatesSorted, TrieInputSorted};
+use reth_trie_db::DatabaseHashedPostState;
 use std::{iter::once, ops::RangeInclusive, sync::Arc};
 use tracing::debug;
 
@@ -32,7 +32,7 @@ use tracing::debug;
 ///
 /// Returns an error if the range exceeds `db_tip_block`, database access fails, or state root
 /// computation fails.
-pub fn compute_range_trie_changesets<Provider, StateTrieProvider>(
+pub(super) fn compute_range_trie_changesets<Provider, StateTrieProvider>(
     provider: &Provider,
     state_trie_provider: &StateTrieProvider,
     forward_updates: &[(BlockNumber, Arc<TrieUpdatesSorted>)],
@@ -65,7 +65,7 @@ where
 ///
 /// Returns an error if the range exceeds `db_tip_block`, database access fails, or state root
 /// computation fails.
-pub fn compute_range_trie_changesets_with_suffix<Provider, StateTrieProvider>(
+pub(super) fn compute_range_trie_changesets_with_suffix<Provider, StateTrieProvider>(
     provider: &Provider,
     state_trie_provider: &StateTrieProvider,
     forward_updates: &[(BlockNumber, Arc<TrieUpdatesSorted>)],
