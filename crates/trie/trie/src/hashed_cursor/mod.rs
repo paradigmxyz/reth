@@ -93,22 +93,11 @@ pub fn zero_destroyed_account_storage<'a>(
     accounts: impl IntoIterator<Item = (&'a Address, &'a BundleAccount)>,
     hashed_state: &mut HashedPostState,
 ) -> Result<(), DatabaseError> {
-    let destroyed_accounts = accounts
+    let mut destroyed_accounts = accounts
         .into_iter()
         .filter(|(_, account)| account.was_destroyed() && account.original_info.is_some())
         .map(|(address, _)| keccak256(address));
-    zero_account_storage(cursor_factory, destroyed_accounts, hashed_state)
-}
-
-/// Mark parent slots of the supplied hashed addresses as deleted, preserving any final values
-/// already present in the post-state. The cursor must reflect the state before the transition.
-pub fn zero_account_storage(
-    cursor_factory: &impl HashedCursorFactory,
-    hashed_addresses: impl IntoIterator<Item = B256>,
-    hashed_state: &mut HashedPostState,
-) -> Result<(), DatabaseError> {
-    let mut hashed_addresses = hashed_addresses.into_iter();
-    let Some(mut hashed_address) = hashed_addresses.next() else { return Ok(()) };
+    let Some(mut hashed_address) = destroyed_accounts.next() else { return Ok(()) };
     let mut cursor = cursor_factory.hashed_storage_cursor(hashed_address)?;
 
     loop {
@@ -120,7 +109,7 @@ pub fn zero_account_storage(
             }
         }
 
-        let Some(next_hashed_address) = hashed_addresses.next() else { break };
+        let Some(next_hashed_address) = destroyed_accounts.next() else { break };
         hashed_address = next_hashed_address;
         cursor.set_hashed_address(hashed_address);
     }

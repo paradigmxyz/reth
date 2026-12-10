@@ -1,7 +1,7 @@
 use crate::stages::MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD;
 use alloy_consensus::BlockHeader;
 use alloy_eip7928::bal::Bal;
-use alloy_primitives::{keccak256, BlockNumber};
+use alloy_primitives::BlockNumber;
 use num_traits::Zero;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_concurrency::sync::time::Instant;
@@ -18,8 +18,8 @@ use reth_provider::{
     providers::{StaticFileProvider, StaticFileWriter},
     BlockReader, DBProvider, EitherWriter, ExecutionOutcome, HashedPostStateProvider,
     HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateProvider,
-    StateRootProvider, StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader,
-    StoragePath, StorageSettingsCache, TransactionVariant,
+    StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader, StoragePath,
+    StorageSettingsCache, TransactionVariant,
 };
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
@@ -27,15 +27,10 @@ use reth_stages_api::{
     UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use reth_trie::{
-    hashed_cursor::{zero_account_storage, HashedPostStateCursorFactory},
-    HashedPostState, KeccakKeyHasher, TrieInputSorted,
-};
-use reth_trie_db::DatabaseHashedCursorFactory;
 use std::{
     cmp::{max, Ordering},
     collections::BTreeMap,
-    ops::{ControlFlow, RangeInclusive},
+    ops::RangeInclusive,
     sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
@@ -104,8 +99,6 @@ where
     exex_manager_handle: ExExManagerHandle<E::Primitives>,
     /// Executor metrics.
     metrics: ExecutorMetrics,
-    /// Yield to Merkle after each verified execution batch during strict import.
-    check_state_roots: bool,
 }
 
 impl<E> ExecutionStage<E>
@@ -129,7 +122,6 @@ where
             post_unwind_commit_input: None,
             exex_manager_handle,
             metrics: ExecutorMetrics::default(),
-            check_state_roots: false,
         }
     }
 
@@ -163,14 +155,6 @@ where
             external_clean_threshold,
             ExExManagerHandle::empty(),
         )
-    }
-
-    /// Check intermediate roots during import. The caller must start each batch from a
-    /// verified trie and run the hashing and Merkle stages before scheduling the next batch.
-    /// Single-block passes rely on Merkle to report the failing height and stage.
-    pub const fn with_state_root_checks(mut self) -> Self {
-        self.check_state_roots = true;
-        self
     }
 
     /// Returns whether we can perform pruning of [`tables::AccountChangeSets`] and
@@ -225,11 +209,8 @@ where
 
         let static_file_provider = provider.static_file_provider();
 
-        // Get next expected receipt number in static files
-        let next_static_file_receipt_num = static_file_provider
-            .get_highest_static_file_tx(StaticFileSegment::Receipts)
-            .map(|num| num + 1)
-            .unwrap_or(0);
+        let highest_receipt =
+            static_file_provider.get_highest_static_file_tx(StaticFileSegment::Receipts);
 
         // Get highest block number in static files for receipts
         let static_file_block_num = static_file_provider
@@ -239,18 +220,26 @@ where
         // Check if we had any unexpected shutdown after committing to static files, but
         // NOT committing to database.
         match static_file_block_num.cmp(&checkpoint) {
-            // It can be equal when it's a chain of empty blocks, but we still need to update the
-            // last block in the range.
             Ordering::Greater | Ordering::Equal => {
                 let mut static_file_producer =
                     static_file_provider.latest_writer(StaticFileSegment::Receipts)?;
-                static_file_producer.prune_receipts(
-                    next_static_file_receipt_num.saturating_sub(next_receipt_num),
-                    checkpoint,
-                )?;
-                // Since this is a database <-> static file inconsistency, we commit the change
-                // straight away.
-                static_file_producer.commit()?;
+                // The writer may have appended rows since the last reader index update.
+                let next_receipt = static_file_producer
+                    .user_header()
+                    .tx_end()
+                    .or(highest_receipt)
+                    .map_or(0, |tx| tx + 1);
+                let excess_receipts = next_receipt.saturating_sub(next_receipt_num);
+                // Empty blocks can advance the writer without adding receipt rows.
+                if excess_receipts != 0 ||
+                    static_file_producer.current_block_number() != Some(checkpoint)
+                {
+                    static_file_producer.prune_receipts(excess_receipts, checkpoint)?;
+                }
+                if static_file_producer.has_pending_changes() {
+                    // Persist the repair before execution resumes.
+                    static_file_producer.commit()?;
+                }
             }
             Ordering::Less => {
                 // If we are already in the process of unwind, this might be fine because we will
@@ -264,7 +253,7 @@ where
                 // Otherwise, this is a real inconsistency - database has more blocks than static
                 // files
                 return Err(missing_static_data_error(
-                    next_static_file_receipt_num.saturating_sub(1),
+                    highest_receipt.unwrap_or_default(),
                     &static_file_provider,
                     provider,
                     StaticFileSegment::Receipts,
@@ -276,27 +265,42 @@ where
     }
 }
 
-impl<E: ConfigureEvm> ExecutionStage<E> {
-    /// A break requests a shorter attempt before any execution output has been written.
-    fn execute_range<Provider>(
+impl<E, Provider> Stage<Provider> for ExecutionStage<E>
+where
+    E: ConfigureEvm,
+    Provider: DBProvider
+        + BlockReader<
+            Block = <E::Primitives as NodePrimitives>::Block,
+            Header = <E::Primitives as NodePrimitives>::BlockHeader,
+        > + StaticFileProviderFactory<
+            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
+        > + StatsReader
+        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+        + StorageSettingsCache
+        + StoragePath
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+{
+    /// Return the id of the stage
+    fn id(&self) -> StageId {
+        StageId::Execution
+    }
+
+    fn poll_execute_ready(
         &mut self,
-        provider: &Provider,
-        input: ExecInput,
-        check_state_roots: bool,
-    ) -> Result<ControlFlow<BlockNumber, ExecOutput>, StageError>
-    where
-        Provider: DBProvider
-            + BlockReader<
-                Block = <E::Primitives as NodePrimitives>::Block,
-                Header = <E::Primitives as NodePrimitives>::BlockHeader,
-            > + StaticFileProviderFactory<
-                Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
-            > + StatsReader
-            + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
-            + StorageSettingsCache
-            + StoragePath
-            + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-    {
+        cx: &mut Context<'_>,
+        _: ExecInput,
+    ) -> Poll<Result<(), StageError>> {
+        ready!(self.exex_manager_handle.poll_ready(cx));
+
+        Poll::Ready(Ok(()))
+    }
+
+    /// Execute the stage
+    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
+        if input.target_reached() {
+            return Ok(ExecOutput::done(input.checkpoint()))
+        }
+
         let start_block = input.next_block();
         let max_block = input.target();
         let static_file_provider = provider.static_file_provider();
@@ -306,11 +310,6 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
         let db =
             StateProviderDatabase(LatestStateProviderRef::new(provider).into_evm_state_provider());
         let mut executor = self.evm_config.batch_executor(db);
-        let mut overlay = check_state_roots.then(TrieInputSorted::default);
-        // The preimage writer chooses its policy from the first header in the range.
-        let mut pre_cancun = None;
-        let mut destroyed = Vec::new();
-        let view = LatestStateProviderRef::new(provider);
 
         // Progress tracking
         let mut stage_progress = start_block;
@@ -351,15 +350,6 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
 
             fetch_block_duration += fetch_block_start.elapsed();
 
-            if overlay.is_some() && provider.cached_storage_settings().use_hashed_state() {
-                let before_cancun = !provider
-                    .chain_spec()
-                    .is_cancun_active_at_timestamp(block.header().timestamp());
-                if *pre_cancun.get_or_insert(before_cancun) != before_cancun {
-                    break
-                }
-            }
-
             cumulative_gas += block.header().gas_used();
 
             // Configure the executor to use the current state.
@@ -368,27 +358,8 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
             // Execute the block
             let execute_start = Instant::now();
 
-            let mut delta = None;
             let result = self.metrics.metered_one(&block, |input| {
-                let result = if check_state_roots {
-                    executor.execute_one_with_block_state(input, |changes| {
-                        destroyed.extend(
-                            changes
-                                .state()
-                                .iter()
-                                .filter(|(_, account)| {
-                                    account.was_destroyed() && account.original_info.is_some()
-                                })
-                                .map(|(address, _)| keccak256(address)),
-                        );
-                        delta = Some(HashedPostState::from_bundle_state::<KeccakKeyHasher>(
-                            changes.state(),
-                        ));
-                    })
-                } else {
-                    executor.execute_one(input)
-                };
-                result.map_err(|error| StageError::Block {
+                executor.execute_one(input).map_err(|error| StageError::Block {
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Execution(error),
                 })
@@ -412,36 +383,6 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Validation(err),
                 })
-            }
-            if let Some(overlay) = &mut overlay {
-                let Some(mut changes) = delta else {
-                    // Executors without block-state inspection use single-block Merkle passes.
-                    return Ok(ControlFlow::Break(start_block))
-                };
-                // Only scan destroyed storage after receipts and BAL validation. Include slots
-                // written earlier in this batch when materializing the deletions.
-                zero_account_storage(
-                    &HashedPostStateCursorFactory::new(
-                        DatabaseHashedCursorFactory::new(provider.tx_ref()),
-                        &overlay.state,
-                    ),
-                    destroyed.iter().copied(),
-                    &mut changes,
-                )?;
-                destroyed.clear();
-                let changes = changes.into_sorted();
-                Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&changes);
-                // Reuse the previous block's trie nodes. Only paths touched by this block
-                // need to be recalculated against the accumulated state.
-                let (root, updates) = view.state_root_from_nodes_with_updates(TrieInputSorted {
-                    prefix_sets: changes.construct_prefix_sets(),
-                    ..overlay.clone()
-                })?;
-                if root != block.header().state_root() {
-                    return Ok(ControlFlow::Break(block_number))
-                }
-                Arc::make_mut(&mut overlay.nodes).extend_ref_and_sort(&updates.into_sorted());
-                trace!(target: "sync::stages::execution", block_number, %root, "Verified intermediate root");
             }
             results.push(result);
 
@@ -472,11 +413,9 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
             }
 
             // Check if we should commit now
-            let trie_size =
-                overlay.as_ref().map_or(0, |t| t.state.total_len() + t.nodes.total_len());
             if self.thresholds.is_end_of_batch(
                 block_number - start_block,
-                (executor.size_hint() + trie_size) as u64,
+                executor.size_hint() as u64,
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
@@ -600,68 +539,12 @@ impl<E: ConfigureEvm> ExecutionStage<E> {
             }
         }
 
-        // In strict import, hashing and Merkle must catch up to this checkpoint before
-        // the next execution range can build on the persisted trie.
-        let done = self.check_state_roots || stage_progress == max_block;
-        Ok(ControlFlow::Continue(ExecOutput {
+        let done = stage_progress == max_block;
+        Ok(ExecOutput {
             checkpoint: StageCheckpoint::new(stage_progress)
                 .with_execution_stage_checkpoint(stage_checkpoint),
             done,
-        }))
-    }
-}
-
-impl<E, Provider> Stage<Provider> for ExecutionStage<E>
-where
-    E: ConfigureEvm,
-    Provider: DBProvider
-        + BlockReader<
-            Block = <E::Primitives as NodePrimitives>::Block,
-            Header = <E::Primitives as NodePrimitives>::BlockHeader,
-        > + StaticFileProviderFactory<
-            Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
-        > + StatsReader
-        + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
-        + StorageSettingsCache
-        + StoragePath
-        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-{
-    /// Return the id of the stage
-    fn id(&self) -> StageId {
-        StageId::Execution
-    }
-
-    fn poll_execute_ready(
-        &mut self,
-        cx: &mut Context<'_>,
-        _: ExecInput,
-    ) -> Poll<Result<(), StageError>> {
-        ready!(self.exex_manager_handle.poll_ready(cx));
-
-        Poll::Ready(Ok(()))
-    }
-
-    fn execute(
-        &mut self,
-        provider: &Provider,
-        mut input: ExecInput,
-    ) -> Result<ExecOutput, StageError> {
-        if input.target_reached() {
-            return Ok(ExecOutput::done(input.checkpoint()))
-        }
-
-        loop {
-            let checked = self.check_state_roots && input.next_block() < input.target();
-            let suspect = match self.execute_range(provider, input, checked) {
-                Ok(ControlFlow::Continue(output)) => return Ok(output),
-                Ok(ControlFlow::Break(block)) => block,
-                Err(StageError::Block { block, .. }) if checked => block.block.number,
-                Err(error) => return Err(error),
-            };
-            // Save the valid prefix. If its first block is suspect, let ordinary execution
-            // and Merkle validate that block and unwind with the original stage error.
-            input.target = Some(suspect.saturating_sub(1).max(input.next_block()));
-        }
+        })
     }
 
     fn post_execute_commit(&mut self) -> Result<(), StageError> {
@@ -908,7 +791,7 @@ mod tests {
     use assert_matches::assert_matches;
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_api::{
-        models::{metadata::StorageSettings, AccountBeforeTx},
+        models::{metadata::StorageSettings, AccountBeforeTx, StoredBlockBodyIndices},
         transaction::{DbTx, DbTxMut},
     };
     use reth_ethereum_consensus::EthBeaconConsensus;
@@ -1650,9 +1533,14 @@ mod tests {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
         let provider = factory.database_provider_rw()?;
-        for number in 0..=1 {
-            provider.tx_ref().put::<tables::BlockBodyIndices>(number, Default::default())?;
-        }
+        provider.tx_ref().put::<tables::BlockBodyIndices>(
+            1,
+            StoredBlockBodyIndices { first_tx_num: 0, tx_count: 1 },
+        )?;
+        provider.tx_ref().put::<tables::BlockBodyIndices>(
+            2,
+            StoredBlockBodyIndices { first_tx_num: 1, tx_count: 0 },
+        )?;
         provider.commit()?;
         let files = factory.static_file_provider();
         let segment = StaticFileSegment::Receipts;
@@ -1661,27 +1549,39 @@ mod tests {
             writer.increment_block(0)?;
             writer.increment_block(1)?;
             writer.commit()?;
+            writer.append_receipt(0, &Default::default())?;
         }
 
         let provider = factory.provider()?;
         let stage = stage();
-        let path = files.get_segment_provider_for_block(segment, 1, None)?.config_path();
-        OpenOptions::new().write(true).open(&path)?.set_modified(UNIX_EPOCH)?;
+        // Aligned block heights can still have a pending receipt to publish.
         stage.ensure_consistency(&provider, 1, None)?;
+        assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
+        {
+            let mut writer = files.latest_writer(segment)?;
+            writer.increment_block(2)?;
+            writer.commit()?;
+        }
+        let path = files.get_segment_provider_for_block(segment, 2, None)?.config_path();
+        OpenOptions::new().write(true).open(&path)?.set_modified(UNIX_EPOCH)?;
+        stage.ensure_consistency(&provider, 2, None)?;
         assert_eq!(reth_fs_util::metadata(&path)?.modified()?, UNIX_EPOCH);
 
         // Rewinding an empty block still needs to shorten the receipts file's block range.
-        stage.ensure_consistency(&provider, 0, None)?;
-        assert_eq!(files.get_highest_static_file_block(segment), Some(0));
-        // A matching block height can still have excess receipt rows.
-        {
+        stage.ensure_consistency(&provider, 1, None)?;
+        assert_eq!(files.get_highest_static_file_block(segment), Some(1));
+        // Excess receipts at the checkpoint can be pending or already committed.
+        for committed in [true, false] {
             let mut writer = files.latest_writer(segment)?;
-            writer.append_receipt(0, &Default::default())?;
-            writer.commit()?;
+            writer.append_receipt(1, &Default::default())?;
+            if committed {
+                writer.commit()?;
+            }
+            drop(writer);
+            stage.ensure_consistency(&provider, 1, None)?;
+            assert_eq!(files.latest_writer(segment)?.user_header().tx_end(), Some(0));
+            assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
         }
-        assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
-        stage.ensure_consistency(&provider, 0, None)?;
-        assert_eq!(files.get_highest_static_file_tx(segment), None);
         Ok(())
     }
 }
