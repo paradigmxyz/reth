@@ -565,6 +565,9 @@ struct NetworkInner<N: NetworkPrimitives = EthNetworkPrimitives> {
 /// Provides access to modify the network's additional protocol handlers.
 pub trait NetworkProtocols: Send + Sync {
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
+    ///
+    /// The protocol is rejected with an error log if built-in `snap/2` is enabled (see
+    /// [`NetworkError::SnapWithSubprotocols`](crate::error::NetworkError::SnapWithSubprotocols)).
     fn add_rlpx_sub_protocol(&self, protocol: RlpxSubProtocol);
 }
 
