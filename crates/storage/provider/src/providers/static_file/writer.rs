@@ -1717,7 +1717,10 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
 
         debug_assert!(self.writer.user_header().segment() == StaticFileSegment::Receipts);
 
-        self.truncate(to_delete, Some(last_block))?;
+        // Empty blocks can advance the file height without adding any receipt rows.
+        if to_delete != 0 || self.user_header().block_end() != Some(last_block) {
+            self.truncate(to_delete, Some(last_block))?;
+        }
 
         if let Some(metrics) = &self.metrics {
             metrics.record_segment_operation(

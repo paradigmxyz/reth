@@ -925,7 +925,7 @@ mod tests {
     use reth_stages_api::StageUnitCheckpoint;
     use reth_testing_utils::generators;
     use reth_trie::bundle_state::{AccountStatus, BundleAccount};
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, fs::OpenOptions, time::UNIX_EPOCH};
 
     fn stage() -> ExecutionStage<EthEvmConfig> {
         let evm_config =
@@ -1643,5 +1643,45 @@ mod tests {
         stage
             .ensure_consistency(&provider, 1, None)
             .expect("ensure_consistency should succeed when receipts are intentionally skipped");
+    }
+
+    #[test]
+    fn receipts_consistency_commits_only_when_the_range_changes() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let provider = factory.database_provider_rw()?;
+        for number in 0..=1 {
+            provider.tx_ref().put::<tables::BlockBodyIndices>(number, Default::default())?;
+        }
+        provider.commit()?;
+        let files = factory.static_file_provider();
+        let segment = StaticFileSegment::Receipts;
+        {
+            let mut writer = files.latest_writer(segment)?;
+            writer.increment_block(0)?;
+            writer.increment_block(1)?;
+            writer.commit()?;
+        }
+
+        let provider = factory.provider()?;
+        let stage = stage();
+        let path = files.get_segment_provider_for_block(segment, 1, None)?.config_path();
+        OpenOptions::new().write(true).open(&path)?.set_modified(UNIX_EPOCH)?;
+        stage.ensure_consistency(&provider, 1, None)?;
+        assert_eq!(reth_fs_util::metadata(&path)?.modified()?, UNIX_EPOCH);
+
+        // Rewinding an empty block still needs to shorten the receipts file's block range.
+        stage.ensure_consistency(&provider, 0, None)?;
+        assert_eq!(files.get_highest_static_file_block(segment), Some(0));
+        // A matching block height can still have excess receipt rows.
+        {
+            let mut writer = files.latest_writer(segment)?;
+            writer.append_receipt(0, &Default::default())?;
+            writer.commit()?;
+        }
+        assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
+        stage.ensure_consistency(&provider, 0, None)?;
+        assert_eq!(files.get_highest_static_file_tx(segment), None);
+        Ok(())
     }
 }
