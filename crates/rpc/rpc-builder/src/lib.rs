@@ -1482,36 +1482,27 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
             self.http_server_config.is_some() &&
             self.ws_server_config.is_some()
         {
-            let origins = match (self.ws_cors_domains.as_deref(), self.http_cors_domains.as_deref())
-            {
-                (Some(ws), Some(http)) => {
-                    let ws = OriginPolicy::new(Some(ws))?;
-                    let http = OriginPolicy::new(Some(http))?;
-                    if ws != http {
-                        return Err(WsHttpSamePortError::ConflictingCorsDomains {
-                            http_cors_domains: self.http_cors_domains,
-                            ws_cors_domains: self.ws_cors_domains,
-                        }
-                        .into());
-                    }
-                    Ok((http, ws))
+            let ws = self.ws_cors_domains.as_deref();
+            let http = self.http_cors_domains.as_deref();
+            let origins = OriginPolicy::new(ws.or(http))?;
+            if ws.is_some() && http.is_some() && origins != OriginPolicy::new(http)? {
+                return Err(WsHttpSamePortError::ConflictingCorsDomains {
+                    http_cors_domains: self.http_cors_domains,
+                    ws_cors_domains: self.ws_cors_domains,
                 }
-                (ws, http) => {
-                    OriginPolicy::new(ws.or(http)).map(|origins| (origins.clone(), origins))
-                }
-            };
-            // With only one origin flag, module and host errors take precedence.
+                .into());
+            }
             modules.config.ensure_ws_http_identical()?;
 
             if let Some(config) = self.http_server_config {
-                let host_layer =
-                    Self::maybe_host_layer(self.http_vhosts.as_deref(), http_socket_addr)?;
-                let (http_origins, ws_origins) = origins?;
                 let server = ServerBuilder::new()
                     .set_http_middleware(
                         tower::ServiceBuilder::new()
-                            .option_layer(host_layer)
-                            .option_layer(http_origins.into_cors_layer())
+                            .option_layer(Self::maybe_host_layer(
+                                self.http_vhosts.as_deref(),
+                                http_socket_addr,
+                            )?)
+                            .option_layer(origins.clone().into_cors_layer())
                             .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                             .option_layer(Self::maybe_decompression_layer(
                                 self.http_max_request_body_size,
@@ -1522,7 +1513,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                                 self.http_disable_compression,
                                 self.http_compression_algorithms.as_deref(),
                             ))
-                            .layer(ValidateRequestHeaderLayer::custom(ws_origins)),
+                            .layer(ValidateRequestHeaderLayer::custom(origins)),
                     )
                     .set_rpc_middleware(
                         RpcServiceBuilder::default()
