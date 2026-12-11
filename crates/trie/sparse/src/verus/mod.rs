@@ -35,8 +35,8 @@
 //!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
 //!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
 //!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
-//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
-//!   also wraps and unwraps subtries, is not covered.
+//!   not proven, for new subtries and after prune; revealing keeps it (below). The upper trie's
+//!   update path, which also wraps and unwraps subtries, is not covered.
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -54,6 +54,22 @@
 //!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
 //!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
 //!   key, and `apply_leaf_updates` keeps `hid_ok`.
+//! - Revealing proof nodes in a subtrie (`reveal`, `reveal_proofs`): `reveal_subtrie_nodes`, the
+//!   loop of a subtrie's `reveal_nodes`, keeps `sub_inv` and, for every outside map `n` the batch
+//!   proves (`batch_ok`), keeps `hid_ok` and leaves `view` unchanged. Each step,
+//!   `reveal_proof_node`, swaps the blinded node the seek lands on (a blinded child of the head's
+//!   branch, or an extension's blinded branch) for the node `from_proof_node` builds, cached with
+//!   the reference the blinded node held; a node whose seek lands anywhere else is skipped and
+//!   changes nothing. The proof is the trusted boundary: a proof node at a position the trie hid at
+//!   the start, or below one in `n`'s canonical MPT (`p0`, `npos`), is that MPT's node there
+//!   (`node_ok`), and the node for every such position above a proof node comes before it. With
+//!   that, a revealed node holds the blinded node's reference and keys (`lemma_new_ref`,
+//!   `lemma_new_look`), its own blinded children hold the references of the keys below them, and
+//!   the seek only lands on a blinded node at the proof node's own position (`lemma_stuck`). Also
+//!   trusted around it: no two branch children share a blinded slot (`blinded_unique`; reveal keeps
+//!   it, the other operations are not yet proven to), room for two nodes and 16 blinded children
+//!   per proof node, and proof node paths that start with the subtrie's path. `seek` accepts paths
+//!   of any length for this. The leaf counter and the upper trie's `reveal_nodes` are not covered.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

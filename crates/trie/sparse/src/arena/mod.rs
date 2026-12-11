@@ -3556,7 +3556,6 @@ fn join_nibbles(path: &Nibbles, key: &Nibbles) -> Nibbles {
 ))]
 fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
-    // Spelled out without the closures Verus does not support.
     if index + 1 < nodes.len() &&
         nodes[index + 1].path == join_nibbles(&nodes[index].path, &extension.key) &&
         matches!(nodes[index + 1].node, TrieNode::Branch(_))
