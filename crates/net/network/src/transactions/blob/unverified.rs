@@ -6,7 +6,7 @@ use alloy_eips::{
     eip4844::{
         c_kzg::{self, CkzgError},
         env_settings::EnvKzgSettings,
-        BlobTransactionValidationError,
+        BlobTransactionValidationError, BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
     eip7594::{
         BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
@@ -100,11 +100,13 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         {
             return Err(StoreError::Invalid)
         }
-        // Charging the cells up front means a stored body can always get them. The transaction
-        // size leaves out the sidecar, whose proofs are most of the body.
+        // Charging the cells up front means a stored body can always get them. The sidecar is
+        // charged by blob count, so a padded mismatched one can't inflate the room its retry needs.
         let size = tx.size() +
-            sidecar.size() +
-            hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
+            hashes.len() *
+                (BYTES_PER_COMMITMENT +
+                    CELLS_PER_EXT_BLOB * BYTES_PER_PROOF +
+                    BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
         // The commitments are bound to the transaction hash through the versioned hashes, while
         // the proofs are only checked against the cells.
         if sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
@@ -382,6 +384,17 @@ mod tests {
         let charged = UnverifiedBlobTx::default()
             .body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX)
             .unwrap();
+        // Extra proofs pad the body, but its retry is charged what a valid body needs.
+        let mut extra_proofs = tx.clone();
+        let mut sidecar = cells.without_blobs();
+        sidecar.cell_proofs.extend_from_within(..);
+        assert!(extra_proofs.set_blob_sidecar(PooledBlobSidecar::from(
+            BlobTransactionSidecarVariant::Eip7594(sidecar)
+        )));
+        assert_eq!(
+            unverified.body(PeerId::random(), extra_proofs, usize::MAX, usize::MAX),
+            Err(StoreError::Mismatched(charged))
+        );
         let mut wrong_commitment = tx;
         let mut sidecar = cells.without_blobs();
         sidecar.commitments[0] = Default::default();
