@@ -68,12 +68,7 @@ mod tests {
 
     #[test]
     fn eip8141_consensus_pooled_roundtrip() {
-        let tx = TxEip8141 {
-            sender: Address::repeat_byte(0x41),
-            nonce: 7,
-            nonce_keys: None,
-            ..Default::default()
-        };
+        let tx = TxEip8141 { sender: Address::repeat_byte(0x41), nonce: 7, ..Default::default() };
         let consensus = TransactionSigned::Eip8141(tx.clone().seal_slow());
         let pooled = PooledTransactionVariant::try_from(consensus.clone()).unwrap();
 
@@ -89,7 +84,6 @@ mod tests {
         let tx = TxEip8141 {
             sender: Address::repeat_byte(0x41),
             nonce: 9,
-            nonce_keys: None,
             blob_versioned_hashes: vec![versioned_hash],
             ..Default::default()
         };

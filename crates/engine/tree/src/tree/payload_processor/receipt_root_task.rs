@@ -87,7 +87,7 @@ impl<R: Receipt> ReceiptRootTaskHandle<R> {
             let receipt_with_bloom = receipt.with_bloom_ref();
 
             encode_buf.clear();
-            receipt_with_bloom.encode_2718(&mut encode_buf);
+            receipt_with_bloom.encode_trie_value(&mut encode_buf);
 
             aggregated_bloom |= *receipt_with_bloom.bloom_ref();
             builder.push_next(&encode_buf);

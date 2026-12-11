@@ -2182,7 +2182,6 @@ mod tests {
             let frame = TxEip8141 {
                 chain_id: validator.chain_id(),
                 sender,
-                nonce_keys: Some(vec![]),
                 frames: vec![Frame {
                     mode: FrameMode::Verify,
                     flags: 3,

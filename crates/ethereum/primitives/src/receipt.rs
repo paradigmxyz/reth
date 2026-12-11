@@ -5,7 +5,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip2718::{Decodable2718, Eip2718Result, Encodable2718, IsTyped2718, Typed2718},
-    eip8141::FrameReceiptPayload,
+    eip8141::{ssz::Ssz, FrameReceiptPayload},
 };
 use alloy_primitives::{logs_bloom, Bloom, Log, B256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
@@ -209,6 +209,10 @@ impl Encodable2718 for Receipt {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.eip2718_encode_with_bloom(&self.bloom(), out)
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.encode_trie_value_with_bloom(&self.bloom(), out)
+    }
 }
 
 impl Decodable2718 for Receipt {
@@ -229,9 +233,8 @@ impl Encodable for Receipt {
                 let payload = frame.payload();
                 frame_receipt_header(payload).encode(out);
                 self.tx_type().encode(out);
-                payload.cumulative_gas_used.encode(out);
-                payload.payer.encode(out);
-                payload.frame_receipts.encode(out);
+                Header { list: false, payload_length: payload.ssz_len() }.encode(out);
+                payload.ssz_encode(out);
             }
         }
     }
@@ -255,12 +258,10 @@ impl Decodable for Receipt {
                 .map(|receipt| Self::from_inner(ReceiptData::Standard(receipt)));
         }
 
-        // Eth/69 and eth/70 flatten the type and frame payload into a single list.
-        let frame = FrameReceiptPayload {
-            cumulative_gas_used: Decodable::decode(&mut payload)?,
-            payer: Decodable::decode(&mut payload)?,
-            frame_receipts: Decodable::decode(&mut payload)?,
-        };
+        // Eth/69 and eth/70 carry `[type, ssz(receipt)]`, see
+        // <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L1278>.
+        let frame = FrameReceiptPayload::ssz_decode(Header::decode_bytes(&mut payload, false)?)
+            .map_err(|_| alloy_rlp::Error::Custom("invalid EIP-8141 receipt"))?;
         if !payload.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
@@ -300,7 +301,7 @@ impl Eip2718EncodableReceipt for Receipt {
     fn eip2718_encoded_length_with_bloom(&self, bloom: &Bloom) -> usize {
         match &self.inner {
             ReceiptData::Standard(receipt) => receipt.eip2718_encoded_length_with_bloom(bloom),
-            ReceiptData::Frame(frame) => 1 + frame.payload().length(),
+            ReceiptData::Frame(frame) => 1 + frame.payload().ssz_len(),
         }
     }
 
@@ -309,8 +310,15 @@ impl Eip2718EncodableReceipt for Receipt {
             ReceiptData::Standard(receipt) => receipt.eip2718_encode_with_bloom(bloom, out),
             ReceiptData::Frame(frame) => {
                 out.put_u8(TxType::Eip8141 as u8);
-                frame.payload().encode(out);
+                frame.payload().ssz_encode(out);
             }
+        }
+    }
+
+    fn encode_trie_value_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
+        match &self.inner {
+            ReceiptData::Standard(receipt) => receipt.eip2718_encode_with_bloom(bloom, out),
+            ReceiptData::Frame(frame) => frame.encode_trie_value(out),
         }
     }
 }
@@ -447,7 +455,20 @@ enum FrameReceiptSerde<T> {
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for Receipt {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        ReceiptEnvelope::arbitrary(u).map(Into::into)
+        let mut envelope = ReceiptEnvelope::<Log>::arbitrary(u)?;
+        // Keep frame receipts encodable: the EVM emits at most four topics and one receipt per
+        // frame.
+        if let ReceiptEnvelope::Eip8141(frame) = envelope {
+            let mut payload = frame.payload().clone();
+            payload.frame_receipts.truncate(alloy_eips::eip8141::MAX_FRAMES);
+            for log in payload.frame_receipts.iter_mut().flat_map(|receipt| &mut receipt.logs) {
+                let (mut topics, data) = core::mem::take(&mut log.data).split();
+                topics.truncate(alloy_eips::eip8141::MAX_TOPICS_PER_LOG);
+                log.data = alloy_primitives::LogData::new_unchecked(topics, data);
+            }
+            envelope = ReceiptEnvelope::Eip8141(payload.into());
+        }
+        Ok(envelope.into())
     }
 }
 
@@ -459,17 +480,17 @@ pub type RpcReceipt = ReceiptEnvelope<alloy_rpc_types_eth::Log>;
 ///
 /// NOTE: Prefer `proofs::calculate_receipt_root` if you have log blooms memoized.
 pub fn calculate_receipt_root_no_memo(receipts: &[Receipt]) -> B256 {
-    ordered_trie_root_with_encoder(receipts, |receipt, buf| receipt.encode_2718(buf))
+    ordered_trie_root_with_encoder(receipts, |receipt, buf| receipt.encode_trie_value(buf))
 }
 
-/// Returns the header for the flat, bloomless EIP-8141 network receipt list.
+/// Returns the header of the bloomless EIP-8141 network receipt `[type, ssz(receipt)]`.
 fn frame_receipt_header(payload: &FrameReceiptPayload<Log>) -> Header {
+    let ssz_len = payload.ssz_len();
     Header {
         list: true,
         payload_length: TxType::Eip8141.length() +
-            payload.cumulative_gas_used.length() +
-            payload.payer.length() +
-            payload.frame_receipts.length(),
+            Header { list: false, payload_length: ssz_len }.length() +
+            ssz_len,
     }
 }
 
@@ -480,7 +501,7 @@ mod tests {
     use alloy_consensus::{ReceiptWithBloom, TxType};
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
-        eip8141::{FrameGasUsed, FrameReceipt, FrameStatus},
+        eip8141::{FrameGasUsed, FrameReceipt, FrameStatus, FRAME_TX_TYPE},
     };
     use alloy_primitives::{
         address, b256, bytes, hex_literal::hex, Address, Bloom, Bytes, Log, LogData,
@@ -1060,87 +1081,72 @@ mod tests {
         assert_eq!(json_envelope, json_receipt);
     }
 
-    #[test]
-    fn plain_frame_receipt_rlp_matches_flat_network_vector() {
-        // [6, 42000, payer, [[0, [1, 2], []], [1, [3, 4], []], [2, [5, 6], []]]].
-        let expected = hex!(
-            "ec0682a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0"
-        );
-        let receipt = Receipt::from(ReceiptEnvelope::Eip8141(
-            FrameReceiptPayload {
-                cumulative_gas_used: 42_000,
-                payer: Address::repeat_byte(4),
-                frame_receipts: [
-                    (FrameStatus::Failure, 1, 2),
-                    (FrameStatus::Success, 3, 4),
-                    (FrameStatus::SkippedAtomicBatch, 5, 6),
-                ]
-                .into_iter()
-                .map(|(status, execution, state)| FrameReceipt {
-                    status,
-                    gas_used: FrameGasUsed { execution, state },
+    // Returns the eth/69 frame receipt `[type, ssz(receipt)]`, built independently of `Receipt`.
+    fn network_frame_receipt(payload: &FrameReceiptPayload) -> Vec<u8> {
+        let mut ssz = Vec::new();
+        payload.ssz_encode(&mut ssz);
+        let mut fields = Vec::new();
+        TxType::Eip8141.encode(&mut fields);
+        Bytes::from(ssz).encode(&mut fields);
+        let mut out = Vec::new();
+        Header { list: true, payload_length: fields.len() }.encode(&mut out);
+        out.extend(fields);
+        out
+    }
+
+    fn frame_receipt_payload(frames: usize) -> FrameReceiptPayload {
+        FrameReceiptPayload {
+            cumulative_gas_used: 42_000,
+            payer: Address::repeat_byte(4),
+            frame_receipts: (0..frames as u64)
+                .map(|index| FrameReceipt {
+                    status: FrameStatus::Success,
+                    gas_used: FrameGasUsed { execution: index, state: 1 },
                     logs: vec![],
                 })
                 .collect(),
-            }
-            .into(),
-        ));
-        assert_eq!(alloy_rlp::encode(&receipt), expected);
-        assert_eq!(receipt.length(), expected.len());
-        assert_eq!(alloy_rlp::decode_exact::<Receipt>(&expected).unwrap(), receipt);
-
-        // Consensus and eth/68 retain the type byte outside the three-field payload list.
-        let consensus = hex!(
-            "06eb82a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0"
-        );
-        let eth68 = hex!(
-            "ad06eb82a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0"
-        );
-        assert_eq!(receipt.encoded_2718(), consensus);
-        assert_eq!(receipt.encode_2718_len(), consensus.len());
-        let with_bloom = receipt.into_with_bloom();
-        assert_eq!(alloy_rlp::encode(&with_bloom), eth68);
-        assert_eq!(with_bloom.length(), eth68.len());
-        assert_eq!(
-            alloy_rlp::decode_exact::<ReceiptWithBloom<Receipt>>(&eth68).unwrap(),
-            with_bloom
-        );
-        assert_eq!(
-            Receipt::decode(&mut eth68.as_slice()).unwrap_err(),
-            alloy_rlp::Error::UnexpectedString
-        );
+        }
     }
 
     #[test]
-    fn plain_frame_receipt_rlp_length_prefix_boundary() {
-        // Five frames fit a short list; six require the long-list length prefix.
-        for (frame_count, expected) in [
-            (5, hex!(
-                "f60680940000000000000000000000000000000000000000dec501c28080c0c501c28080c0c501c28080c0c501c28080c0c501c28080c0"
-            ).to_vec()),
-            (6, hex!(
-                "f83c0680940000000000000000000000000000000000000000e4c501c28080c0c501c28080c0c501c28080c0c501c28080c0c501c28080c0c501c28080c0"
-            ).to_vec()),
-        ] {
-            let receipt = Receipt::from(ReceiptEnvelope::Eip8141(
-                FrameReceiptPayload {
-                    frame_receipts: vec![FrameReceipt {
-                        status: FrameStatus::Success,
-                        ..Default::default()
-                    }; frame_count],
-                    ..Default::default()
-                }
-                .into(),
-            ));
+    fn plain_frame_receipt_rlp_matches_network_form() {
+        // Zero and one frames fit a short list, later counts need the long-list length prefix.
+        for frames in 0..4 {
+            let payload = frame_receipt_payload(frames);
+            let expected = network_frame_receipt(&payload);
+            let receipt = Receipt::from(ReceiptEnvelope::Eip8141(payload.clone().into()));
             assert_eq!(alloy_rlp::encode(&receipt), expected);
             assert_eq!(receipt.length(), expected.len());
             assert_eq!(alloy_rlp::decode_exact::<Receipt>(&expected).unwrap(), receipt);
+
+            // Consensus and eth/68 carry the type byte and the SSZ receipt.
+            let mut consensus = vec![FRAME_TX_TYPE];
+            payload.ssz_encode(&mut consensus);
+            assert_eq!(receipt.encoded_2718(), consensus);
+            assert_eq!(receipt.encode_2718_len(), consensus.len());
+            let mut trie_value = vec![FRAME_TX_TYPE];
+            trie_value.extend_from_slice(payload.tree_root().as_slice());
+            let mut actual = Vec::new();
+            receipt.encode_trie_value(&mut actual);
+            assert_eq!(actual, trie_value);
+            let eth68 = alloy_rlp::encode(Bytes::from(consensus));
+            let with_bloom = receipt.into_with_bloom();
+            assert_eq!(alloy_rlp::encode(&with_bloom), eth68);
+            assert_eq!(with_bloom.length(), eth68.len());
+            assert_eq!(
+                alloy_rlp::decode_exact::<ReceiptWithBloom<Receipt>>(&eth68).unwrap(),
+                with_bloom
+            );
+            assert_eq!(
+                Receipt::decode(&mut eth68.as_slice()).unwrap_err(),
+                alloy_rlp::Error::UnexpectedString
+            );
         }
     }
 
     #[test]
     fn plain_frame_receipt_rlp_enforces_list_boundaries() {
-        let encoded = hex!("d80601940000000000000000000000000000000000000000c0");
+        let encoded = network_frame_receipt(&frame_receipt_payload(0));
         for end in 0..encoded.len() {
             assert_eq!(
                 Receipt::decode(&mut &encoded[..end]).unwrap_err(),
@@ -1148,34 +1154,34 @@ mod tests {
             );
         }
 
-        // The frames list is outside the declared receipt and must not be consumed.
-        let mut short = encoded;
-        short[0] = 0xd7;
+        // The SSZ string must fill the declared receipt list exactly.
+        let mut short = encoded.clone();
+        short[0] -= 1;
         assert_eq!(
             Receipt::decode(&mut short.as_slice()).unwrap_err(),
             alloy_rlp::Error::InputTooShort
         );
-        let mut long = encoded.to_vec();
-        long[0] = 0xd9;
-        assert_eq!(
-            Receipt::decode(&mut long.as_slice()).unwrap_err(),
-            alloy_rlp::Error::InputTooShort
-        );
+        let mut long = encoded.clone();
+        long[0] += 1;
         long.push(0x80);
         assert_eq!(
             Receipt::decode(&mut long.as_slice()).unwrap_err(),
             alloy_rlp::Error::UnexpectedLength
         );
+        // A malformed SSZ receipt is rejected rather than truncated.
+        let mut malformed = encoded.clone();
+        let last = malformed.len() - 1;
+        malformed[last] ^= 0xff;
         assert_eq!(
-            Receipt::decode(&mut hex!("c0").as_slice()).unwrap_err(),
-            alloy_rlp::Error::InputTooShort
+            Receipt::decode(&mut malformed.as_slice()).unwrap_err(),
+            alloy_rlp::Error::Custom("invalid EIP-8141 receipt")
         );
 
         let sibling = hex!("c4808080c0");
         let joined = [encoded.as_slice(), sibling.as_slice()].concat();
         let mut buf = joined.as_slice();
         let receipt = Receipt::decode(&mut buf).unwrap();
-        assert_eq!(receipt.as_eip8141().unwrap().cumulative_gas_used, 1);
+        assert_eq!(receipt.as_eip8141().unwrap().cumulative_gas_used, 42_000);
         assert_eq!(buf, sibling);
         assert_eq!(Receipt::decode(&mut buf).unwrap(), Receipt::default());
         assert!(buf.is_empty());

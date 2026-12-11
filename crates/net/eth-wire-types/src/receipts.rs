@@ -219,8 +219,10 @@ mod tests {
     use super::*;
     use crate::{message::RequestPair, GetReceipts, Receipts};
     use alloy_consensus::{ReceiptEnvelope, TxType};
-    use alloy_eips::eip8141::{FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus};
-    use alloy_primitives::{b256, hex, Address, Bloom, Log};
+    use alloy_eips::eip8141::{
+        ssz::Ssz, FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus,
+    };
+    use alloy_primitives::{b256, hex, Address, Bloom, Log, B256};
     use alloy_rlp::{Decodable, Encodable};
 
     #[test]
@@ -475,11 +477,10 @@ mod tests {
     }
 
     #[test]
-    fn frame_receipts_eth69_match_flat_network_vector() {
+    fn frame_receipts_eth69_match_network_form() {
         // [request_id, [[frame_receipt, ordinary_eip1559_receipt]]].
-        let expected = hex!(
-            "f507f3f2ec0682a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0c4020180c0"
-        );
+        let receipts = network_receipts();
+        let expected = rlp_list(&[&[7], &rlp_list(&[&rlp_list(&[&receipts])])]);
         let request = RequestPair {
             request_id: 7,
             message: Receipts69(vec![vec![
@@ -496,29 +497,16 @@ mod tests {
                 alloy_rlp::Error::InputTooShort
             );
         }
-        for (prefix, error) in
-            [(0xeb, alloy_rlp::Error::InputTooShort), (0xed, alloy_rlp::Error::UnexpectedLength)]
-        {
-            let mut malformed = expected;
-            malformed[4] = prefix;
-            assert_eq!(
-                RequestPair::<Receipts69>::decode(&mut malformed.as_slice()).unwrap_err(),
-                error
-            );
-        }
+        assert_frame_receipt_length_is_enforced::<Receipts69>(&expected, receipts.len());
     }
 
     #[test]
-    fn frame_receipts_eth70_match_flat_network_vector() {
+    fn frame_receipts_eth70_match_network_form() {
         // [request_id, lastBlockIncomplete, [[frame_receipt, ordinary_eip1559_receipt]]].
-        let expected = hex!(
-            "f60780f3f2ec0682a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0c4020180c0"
-        );
+        let receipts = network_receipts();
         for last_block_incomplete in [false, true] {
-            let mut expected = expected;
-            if last_block_incomplete {
-                expected[2] = 0x01;
-            }
+            let flag = alloy_rlp::encode(last_block_incomplete);
+            let expected = rlp_list(&[&[7], &flag, &rlp_list(&[&rlp_list(&[&receipts])])]);
             let request = RequestPair {
                 request_id: 7,
                 message: Receipts70 {
@@ -541,17 +529,87 @@ mod tests {
                     alloy_rlp::Error::InputTooShort
                 );
             }
-            for (prefix, error) in [
-                (0xeb, alloy_rlp::Error::InputTooShort),
-                (0xed, alloy_rlp::Error::UnexpectedLength),
-            ] {
-                let mut malformed = expected;
-                malformed[5] = prefix;
-                assert_eq!(
-                    RequestPair::<Receipts70>::decode(&mut malformed.as_slice()).unwrap_err(),
-                    error
-                );
-            }
+            assert_frame_receipt_length_is_enforced::<Receipts70>(&expected, receipts.len());
+        }
+    }
+
+    #[test]
+    fn frame_receipt_matches_spec_vector() {
+        // The receipt of the spec's `test_receipts`, with its eth/69 bytes serialized outside reth.
+        let log = Log::new_unchecked(
+            Address::repeat_byte(0x22),
+            vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+            hex!("0080ff").into(),
+        );
+        let payload = FrameReceiptPayload {
+            cumulative_gas_used: 121_000,
+            payer: Address::repeat_byte(0x11),
+            frame_receipts: [
+                (FrameStatus::Success, 8_000, 0, vec![]),
+                (FrameStatus::Success, 41_000, 32_000, vec![log.clone(), log]),
+                (FrameStatus::Failure, 30_000, 0, vec![]),
+                (FrameStatus::SkippedAtomicBatch, 0, 0, vec![]),
+            ]
+            .into_iter()
+            .map(|(status, execution, state, logs)| FrameReceipt {
+                status,
+                gas_used: FrameGasUsed { execution, state },
+                logs,
+            })
+            .collect(),
+        };
+        assert_eq!(
+            payload.tree_root(),
+            b256!("3f3e7983830488e65ac01775115047df92b1d644a089de428c2235f4124ea779")
+        );
+        let receipt = Receipt::from(ReceiptEnvelope::Eip8141(payload.into()));
+        let expected = hex!(
+            "f9015306b9014f01a8d80100000000001111111111111111111111111111111111111111200000001000000026000000"
+            "02010000180100000101401f000000000000000000000000000015000000010128a0000000000000007d000000000000"
+            "15000000080000006700000022222222222222222222222222222222222222221c0000005c0000000000000000000000"
+            "000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000"
+            "00000000000000020080ff22222222222222222222222222222222222222221c0000005c000000000000000000000000"
+            "000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000"
+            "000000000000020080ff0100307500000000000000000000000000001500000001020000000000000000000000000000"
+            "000015000000"
+        );
+        assert_eq!(alloy_rlp::encode(&receipt), expected);
+        assert_eq!(Receipt::decode(&mut expected.as_slice()).unwrap(), receipt);
+    }
+
+    // Returns the eth/69 encodings of the frame and ordinary receipts, concatenated.
+    fn network_receipts() -> Vec<u8> {
+        let mut frame = vec![];
+        flat_frame_receipt().encode(&mut frame);
+        // A frame receipt is `[type, ssz(receipt)]`.
+        assert_eq!(frame[2], TxType::Eip8141 as u8);
+        let ordinary = alloy_rlp::encode(Receipt::standard(TxType::Eip1559, true, 0, vec![]));
+        [frame, ordinary].concat()
+    }
+
+    // Encodes the concatenated `items` as an RLP list.
+    fn rlp_list(items: &[&[u8]]) -> Vec<u8> {
+        let payload = items.concat();
+        let mut out = vec![];
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+        out.extend(payload);
+        out
+    }
+
+    // Shrinks and grows the frame receipt's declared length, which starts `receipts` bytes before
+    // the end of `encoded`.
+    fn assert_frame_receipt_length_is_enforced<M: Decodable + core::fmt::Debug>(
+        encoded: &[u8],
+        receipts: usize,
+    ) {
+        // The frame receipt list has a one-byte long length.
+        let length = encoded.len() - receipts + 1;
+        for (delta, error) in
+            [(-1, alloy_rlp::Error::InputTooShort), (1, alloy_rlp::Error::UnexpectedLength)]
+        {
+            let mut malformed = encoded.to_vec();
+            malformed[length] = malformed[length].wrapping_add_signed(delta);
+            assert_eq!(RequestPair::<M>::decode(&mut malformed.as_slice()).unwrap_err(), error);
         }
     }
 

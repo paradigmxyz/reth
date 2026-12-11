@@ -7,8 +7,8 @@ use alloy_consensus::{
     transaction::{Recovered, TxEip4844Variant},
     TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEip8141, TxLegacy, TxType,
 };
-use alloy_eips::eip8141::TransactionFees;
-use alloy_primitives::{Address, TxKind, U256};
+use alloy_eips::eip8141::{Frame, TransactionFees};
+use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{
     request::TransactionInputError, Log, TransactionInfo, TransactionRequest,
 };
@@ -566,16 +566,22 @@ fn frame_request_to_evm2(
     if frames.is_empty() || frames.len() > alloy_eips::eip8141::MAX_FRAMES {
         return Err(EthTxEnvError::Eip8141InvalidFields("expected between 1 and 64 frames"));
     }
+    let frames = frames
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<Frame>, _>>()
+        .map_err(EthTxEnvError::Eip8141InvalidFields)?;
+    // Without proofs, each proof frame gets an empty placeholder for simulation.
+    let proofs = request.frame_proofs.unwrap_or_else(|| {
+        frames.iter().filter(|frame| frame.proof().is_some()).map(|_| Bytes::new()).collect()
+    });
     let tx = TxEip8141 {
         chain_id: request.chain_id.unwrap_or_else(|| evm_env.chain_id()),
         nonce: request.nonce.unwrap_or_default(),
-        nonce_keys: Some(request.nonce_keys.unwrap_or_default()),
+        nonce_keys: request.nonce_keys.unwrap_or_default(),
         sender,
-        frames: frames
-            .into_iter()
-            .map(TryInto::try_into)
-            .collect::<Result<_, _>>()
-            .map_err(EthTxEnvError::Eip8141InvalidFields)?,
+        frames,
+        proofs,
         fees: TransactionFees {
             max_fee: request
                 .max_fee

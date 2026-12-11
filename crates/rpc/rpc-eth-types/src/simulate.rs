@@ -992,7 +992,6 @@ mod tests {
     fn frame_simulation_checks_the_rpc_and_both_block_gas_dimensions() {
         let tx = TxEip8141 {
             chain_id: 1,
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

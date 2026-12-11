@@ -108,10 +108,10 @@ fn is_pay(frame: &Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip8141::{FrameAddress, FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER};
+    use alloy_eips::eip8141::{FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER};
     use alloy_primitives::{Bytes, U256};
 
-    fn frame(mode: FrameMode, flags: u8, target: FrameAddress) -> Frame {
+    fn frame(mode: FrameMode, flags: u8, target: Address) -> Frame {
         Frame {
             mode,
             flags,
@@ -126,12 +126,12 @@ mod tests {
         TxEip8141 { sender: Address::repeat_byte(0x11), frames, ..Default::default() }
     }
 
-    fn sender() -> FrameAddress {
-        Address::repeat_byte(0x11).into()
+    fn sender() -> Address {
+        Address::repeat_byte(0x11)
     }
 
     fn expiry_frame() -> Frame {
-        let mut expiry = frame(FrameMode::Verify, 0, EXPIRY_VERIFIER.into());
+        let mut expiry = frame(FrameMode::Verify, 0, EXPIRY_VERIFIER);
         expiry.data = Bytes::from(vec![0; EXPIRY_DATA_LENGTH]);
         expiry.limits.state = 0;
         expiry
@@ -142,25 +142,13 @@ mod tests {
         let s = sender();
         let cases = [
             (vec![frame(FrameMode::Verify, 3, s)], 1),
+            (vec![frame(FrameMode::Default, 0, Address::ZERO), frame(FrameMode::Verify, 3, s)], 2),
+            (vec![frame(FrameMode::Verify, 2, s), frame(FrameMode::Verify, 1, Address::ZERO)], 2),
             (
                 vec![
-                    frame(FrameMode::Default, 0, FrameAddress::default()),
-                    frame(FrameMode::Verify, 3, s),
-                ],
-                2,
-            ),
-            (
-                vec![
+                    frame(FrameMode::Default, 0, Address::ZERO),
                     frame(FrameMode::Verify, 2, s),
-                    frame(FrameMode::Verify, 1, FrameAddress::default()),
-                ],
-                2,
-            ),
-            (
-                vec![
-                    frame(FrameMode::Default, 0, FrameAddress::default()),
-                    frame(FrameMode::Verify, 2, s),
-                    frame(FrameMode::Verify, 1, FrameAddress::default()),
+                    frame(FrameMode::Verify, 1, Address::ZERO),
                 ],
                 3,
             ),
@@ -179,7 +167,7 @@ mod tests {
         assert_eq!(p.expiry_index, Some(0));
         t.frames[0].limits.execution = MAX_VERIFY_GAS;
         assert_eq!(FrameValidationPolicy::new(&t), Err("verification gas budget exceeded"));
-        t.frames.push(frame(FrameMode::Verify, 0, FrameAddress::default()));
+        t.frames.push(frame(FrameMode::Verify, 0, Address::ZERO));
         assert_eq!(FrameValidationPolicy::new(&t), Err("verify frame after validation prefix"));
     }
 
@@ -188,14 +176,14 @@ mod tests {
         let s = sender();
         for bad in [
             vec![frame(FrameMode::Verify, 7, s)],
-            vec![frame(FrameMode::Verify, 3, Address::repeat_byte(0x22).into())],
+            vec![frame(FrameMode::Verify, 3, Address::repeat_byte(0x22))],
             vec![frame(FrameMode::Verify, 2, s)],
         ] {
             assert!(FrameValidationPolicy::new(&tx(bad)).is_err());
         }
         assert!(FrameValidationPolicy::new(&tx(vec![
             frame(FrameMode::Verify, 3, s),
-            frame(FrameMode::Default, 0, FrameAddress::default()),
+            frame(FrameMode::Default, 0, Address::ZERO),
         ]))
         .is_ok());
         let mut t = tx(vec![frame(FrameMode::Verify, 3, s)]);

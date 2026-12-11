@@ -132,7 +132,7 @@ mod tests {
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
-        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode},
+        eip8141::{Frame, FrameLimits, FrameMode, SECP256K1_SIGNATURE_LENGTH},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::{
@@ -236,22 +236,26 @@ mod tests {
             .build()
     }
 
-    fn proof_frame(sender: Address, witness: &[u8]) -> Frame {
-        let mut data = vec![0; 12];
-        data.extend_from_slice(sender.as_slice());
-        data.extend_from_slice(&[0; 32]);
-        data.extend_from_slice(witness);
+    // Builds a secp256k1 proof claim committing to a signature of `proof_len` bytes.
+    fn proof_frame(sender: Address, proof_len: usize) -> Frame {
+        let data = [
+            sender.into_word().as_slice(),
+            &[0; 32],
+            &u32::try_from(proof_len).unwrap().to_be_bytes(),
+        ]
+        .concat();
         Frame {
             mode: FrameMode::Proof,
-            target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
+            target: alloy_eips::eip8141::SECP256K1_VERIFIER,
             data: data.into(),
             limits: FrameLimits { execution: 3100, state: 0 },
             ..Default::default()
         }
     }
 
-    fn proof_request(sender: Address, witness: &[u8]) -> serde_json::Value {
-        serde_json::to_value(FrameRequest::from(proof_frame(sender, witness))).unwrap()
+    fn proof_request(sender: Address) -> serde_json::Value {
+        serde_json::to_value(FrameRequest::from(proof_frame(sender, SECP256K1_SIGNATURE_LENGTH)))
+            .unwrap()
     }
 
     fn raw_transfer_tx() -> Bytes {
@@ -767,7 +771,7 @@ mod tests {
 
         assert_eq!(frame_tx.sender, address);
         assert_eq!(frame_tx.nonce, nonce);
-        assert_eq!(frame_tx.nonce_keys, Some(vec![]));
+        assert!(frame_tx.nonce_keys.is_empty());
         assert_eq!(frame_tx.chain_id, 1);
         assert_eq!(frame_tx.frames[0].limits, limits);
         assert_eq!(frame_tx.frames.len(), 1);
@@ -789,7 +793,7 @@ mod tests {
             from: Some(address),
             transaction_type: Some(0x06),
             frames: Some(vec![
-                proof_frame(address, &[]).into(),
+                proof_frame(address, SECP256K1_SIGNATURE_LENGTH).into(),
                 Frame { limits, ..Default::default() }.into(),
             ]),
             ..Default::default()
@@ -800,18 +804,18 @@ mod tests {
 
         assert_eq!(frame_tx.sender, address);
         assert_eq!(frame_tx.nonce, nonce);
-        assert_eq!(frame_tx.nonce_keys, Some(vec![]));
+        assert!(frame_tx.nonce_keys.is_empty());
         assert_eq!(frame_tx.chain_id, 1);
         assert_eq!(frame_tx.frames[1].limits, limits);
         assert_eq!(frame_tx.frames.len(), 2);
-        assert!(frame_tx.frames[0].proof().unwrap().proof.is_empty());
+        assert!(frame_tx.proofs.is_empty());
         let mut completed = frame_tx.clone();
-        completed.frames[0] = proof_frame(address, &[0; 65]);
+        completed.proofs = vec![vec![0; SECP256K1_SIGNATURE_LENGTH].into()];
         let fee_rate = U256::from(2_000_000_000u64) + frame_tx.fees.max_priority_fee_per_gas;
         assert!(frame_tx.fees.max_fee >= U256::from(completed.gas_limit()) * fee_rate);
         let json = serde_json::to_value(&filled).unwrap();
         assert!(json["tx"].get("signatures").is_none());
-        assert_eq!(frame_tx.frames[0].data.len(), 64);
+        assert_eq!(frame_tx.frames[0].data.len(), alloy_eips::eip8141::PROOF_DATA_LENGTH);
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
     }
 
@@ -829,7 +833,7 @@ mod tests {
                 frame["stateGas"] = state.into();
             }
             let request: TransactionRequest = serde_json::from_value(serde_json::json!({
-                "type":"0x6", "from": address, "frames":[proof_request(address, &[]), frame]
+                "type":"0x6", "from": address, "frames":[proof_request(address), frame]
             }))
             .unwrap();
             let estimated = EthCall::estimate_gas_at(
@@ -848,15 +852,17 @@ mod tests {
             assert!(transaction.frames[1].limits.execution > 0);
             assert_eq!(transaction.frames[1].limits.state, 0);
             assert!(transaction.frames[1].limits.execution < 100_000);
+            // The claim commits to the proof length, so signing doesn't change the gas limit.
             let mut completed = transaction.clone();
-            completed.frames[0] = proof_frame(address, &[0; 65]);
+            completed.proofs = vec![vec![0; SECP256K1_SIGNATURE_LENGTH].into()];
+            assert_eq!(completed.gas_limit(), transaction.gas_limit());
             assert!(estimated >= U256::from(completed.gas_limit()));
 
             let capped_api = mock_eth_api_builder(
                 AddressMap::from_iter([(address, ExtendedAccount::new(0, U256::MAX))]),
                 ChainSpecBuilder::mainnet().bogota_activated().build(),
             )
-            .gas_cap(GasCap(transaction.gas_limit()))
+            .gas_cap(GasCap(transaction.gas_limit() - 1))
             .build();
             let error = EthCall::estimate_gas_at(
                 &capped_api,
@@ -877,7 +883,7 @@ mod tests {
             sender,
             ExtendedAccount::new(0, U256::MAX),
         )]));
-        let mut proof = proof_request(sender, &[]);
+        let mut proof = proof_request(sender);
         proof.as_object_mut().unwrap().remove("executionGas");
         proof.as_object_mut().unwrap().remove("stateGas");
         let request = serde_json::from_value(serde_json::json!({
@@ -913,11 +919,7 @@ mod tests {
             from: Some(sender),
             frames: Some(vec![
                 FrameRequest { mode: FrameMode::Verify, flags: 3, ..Default::default() },
-                FrameRequest {
-                    mode: FrameMode::Default,
-                    target: target.into(),
-                    ..Default::default()
-                },
+                FrameRequest { mode: FrameMode::Default, target, ..Default::default() },
             ]),
             ..Default::default()
         };
@@ -943,7 +945,7 @@ mod tests {
         let request = serde_json::from_value(serde_json::json!({
             "type":"0x6", "from":sender,
             "frames":[
-                proof_request(sender, &[]),
+                proof_request(sender),
                 {"mode":"0x1", "flags":"0x3", "data":"0x"},
                 {"mode":"0x2", "target":target},
                 {"mode":"0x2", "target":target, "data":"0x0000000000000000000000000000000000000000000000000000000000000001"}
@@ -978,16 +980,12 @@ mod tests {
                 .into(),
                 Frame {
                     mode: FrameMode::Default,
-                    target: target.into(),
+                    target,
                     limits: FrameLimits { execution: 500_000, state: 600_000 },
                     ..Default::default()
                 }
                 .into(),
-                FrameRequest {
-                    mode: FrameMode::Default,
-                    target: target.into(),
-                    ..Default::default()
-                },
+                FrameRequest { mode: FrameMode::Default, target, ..Default::default() },
             ]),
             ..Default::default()
         };
@@ -1062,7 +1060,7 @@ mod tests {
             ExtendedAccount::new(0, U256::MAX),
         )]));
         let request = serde_json::from_value(serde_json::json!({
-            "type":"0x6", "from":address, "frames":[proof_request(address, &[1]), {"mode":"0x1", "flags":"0x3", "data":"0x"}]
+            "type":"0x6", "from":address, "frames":[proof_request(address), {"mode":"0x1", "flags":"0x3", "data":"0x"}], "frameProofs":[format!("0x{}", "00".repeat(SECP256K1_SIGNATURE_LENGTH))]
         }))
         .unwrap();
         assert_eq!(
@@ -1079,7 +1077,7 @@ mod tests {
             ExtendedAccount::new(0, U256::MAX),
         )]));
         let request = serde_json::from_value(serde_json::json!({
-            "type":"0x6", "from":address, "frames":[proof_request(address, &[]), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0x0"}]
+            "type":"0x6", "from":address, "frames":[proof_request(address), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0x0"}]
         })).unwrap();
         assert!(matches!(
             api.fill_transaction(request).await.unwrap_err(),
@@ -1112,7 +1110,7 @@ mod tests {
             frames: Some(vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,
-                target: FrameAddress::from(address),
+                target: address,
                 limits,
                 ..Default::default()
             }
@@ -1123,7 +1121,6 @@ mod tests {
             .converter()
             .build_simulate_v1_transaction(TransactionRequest {
                 nonce: Some(0),
-                nonce_keys: Some(vec![]),
                 gas: None,
                 max_fee: Some(U256::MAX),
                 max_priority_fee_per_gas: Some(0),

@@ -1,5 +1,6 @@
 use alloy_eips::{eip4895::Withdrawals, eip8141::FRAME_TX_TYPE};
 use alloy_primitives::{hex, Signature, TxKind, B256};
+use alloy_rlp::EMPTY_LIST_CODE;
 use arbitrary::Arbitrary;
 use eyre::{Context, Result};
 use proptest::{
@@ -268,11 +269,7 @@ where
         }
         let len_or_identifier = identifier.unwrap_or(compact_bytes.len());
 
-        if (type_name == "Transaction" &&
-            compact_bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE])) ||
-            (type_name == "TransactionSigned" &&
-                compact_bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, FRAME_TX_TYPE]))
-        {
+        if is_pre_ssz_frame_vector(&type_name, &compact_bytes) {
             continue
         }
 
@@ -284,6 +281,27 @@ where
     println!(" ✅");
 
     Ok(())
+}
+
+// Returns whether `bytes` is a frame record written before frame transactions (compact version 2)
+// and receipts moved to SSZ. The current codec intentionally no longer reads them.
+fn is_pre_ssz_frame_vector(type_name: &str, bytes: &[u8]) -> bool {
+    match type_name {
+        "Transaction" => {
+            bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE]) ||
+                bytes.starts_with(&[FRAME_TX_TYPE, 1, FRAME_TX_TYPE])
+        }
+        "TransactionSigned" => {
+            bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, FRAME_TX_TYPE]) ||
+                bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, 1, FRAME_TX_TYPE])
+        }
+        // An old frame receipt payload is an RLP list.
+        "EthereumReceipt" => {
+            bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE]) &&
+                bytes.get(2).is_some_and(|&b| b >= EMPTY_LIST_CODE)
+        }
+        _ => false,
+    }
 }
 
 /// Returns the type name for the given type.
@@ -303,7 +321,8 @@ pub fn type_name<T>() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::TxEip8141;
+    use alloy_consensus::{ReceiptEnvelope, TxEip8141};
+    use alloy_eips::eip8141::{ssz::UNION_SELECTOR, FrameReceiptPayload};
     use alloy_primitives::Sealable;
     use reth_codecs::Compact;
 
@@ -314,12 +333,25 @@ mod tests {
         let signed = TransactionSigned::Eip8141(frame.seal_slow());
         let mut compact = Vec::new();
         let identifier = unsigned.to_compact(&mut compact);
-        assert!(compact.starts_with(&[FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert!(compact.starts_with(&[FRAME_TX_TYPE, 2, FRAME_TX_TYPE]));
         assert_eq!(Transaction::from_compact(&compact, identifier).0, unsigned);
         compact.clear();
         let len = signed.to_compact(&mut compact);
-        assert!(compact.starts_with(&[u8::MAX, FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert!(compact.starts_with(&[u8::MAX, FRAME_TX_TYPE, 2, FRAME_TX_TYPE]));
         assert_eq!(TransactionSigned::from_compact(&compact, len).0, signed);
         assert_eq!(type_name::<Receipt>(), "EthereumReceipt");
+    }
+
+    #[test]
+    fn only_rlp_frame_receipts_are_skipped() {
+        let mut receipt = Vec::new();
+        Receipt::from(ReceiptEnvelope::Eip8141(FrameReceiptPayload::default().into()))
+            .to_compact(&mut receipt);
+        assert_eq!(receipt[..3], [u8::MAX, FRAME_TX_TYPE, UNION_SELECTOR]);
+        assert!(!is_pre_ssz_frame_vector("EthereumReceipt", &receipt));
+        // A corrupt selector must reach the decoder instead of passing as a legacy record.
+        receipt[2] = UNION_SELECTOR + 1;
+        assert!(!is_pre_ssz_frame_vector("EthereumReceipt", &receipt));
+        assert!(is_pre_ssz_frame_vector("EthereumReceipt", &[u8::MAX, FRAME_TX_TYPE, 0xc5]));
     }
 }

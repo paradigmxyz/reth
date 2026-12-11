@@ -3,8 +3,8 @@
 use alloy_consensus::TxEip8141;
 use alloy_eips::{
     eip8141::{
-        Frame, FrameAddress, FrameLimits, FrameMode, TransactionFees, ATOMIC_BATCH_FLAG,
-        EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
+        Frame, FrameLimits, FrameMode, TransactionFees, ATOMIC_BATCH_FLAG, EXPIRY_VERIFIER,
+        EXPIRY_VERIFIER_RUNTIME, SECP256K1_SIGNATURE_LENGTH,
     },
     Decodable2718,
 };
@@ -69,7 +69,7 @@ fn self_verify_frame() -> Frame {
 fn sender_frame(target: Address) -> Frame {
     Frame {
         mode: FrameMode::Sender,
-        target: FrameAddress::from(target),
+        target,
         limits: FrameLimits { execution: USER_OP_GAS, state: 0 },
         ..Default::default()
     }
@@ -77,13 +77,14 @@ fn sender_frame(target: Address) -> Frame {
 
 /// Builds a signed EIP-8141 envelope.
 fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> Bytes {
-    let mut data = signer.address().into_word().to_vec();
-    data.extend_from_slice(&[0; 32 + 65]);
+    let proof_len = SECP256K1_SIGNATURE_LENGTH as u32;
+    let data =
+        [signer.address().into_word().as_slice(), &[0; 32], &proof_len.to_be_bytes()].concat();
     frames.insert(
         0,
         Frame {
             mode: FrameMode::Proof,
-            target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
+            target: alloy_eips::eip8141::SECP256K1_VERIFIER,
             limits: FrameLimits { execution: 3100, state: 0 },
             data: data.into(),
             ..Default::default()
@@ -92,7 +93,6 @@ fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> By
     let mut tx = TxEip8141 {
         chain_id: 1,
         nonce,
-        nonce_keys: Some(vec![]),
         sender: signer.address(),
         frames,
         fees: TransactionFees {
@@ -125,7 +125,7 @@ async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
     let deadline = node.payload.timestamp.saturating_add(600).to_be_bytes();
     let expiry = Frame {
         mode: FrameMode::Verify,
-        target: FrameAddress::from(EXPIRY_VERIFIER),
+        target: EXPIRY_VERIFIER,
         limits: FrameLimits { execution: VERIFY_GAS, state: 0 },
         data: Bytes::copy_from_slice(&deadline),
         ..Default::default()
@@ -189,13 +189,15 @@ async fn sequential_frames_wait_for_the_current_sequence() -> eyre::Result<()> {
     assert_mined_from_pool(&mut node, &[second]).await
 }
 
-/// Updates an existing fixed-length proof after changing a transaction's signed fields.
+/// Signs the leading proof frame, replacing its proof after a change to the signed fields.
 fn sign_frame_proof(tx: &mut TxEip8141, signer: &PrivateKeySigner) -> eyre::Result<()> {
     let signature = signer.sign_hash_sync(&tx.signature_hash())?;
-    let mut data = tx.frames[0].data.to_vec();
-    data[64] = u8::from(signature.v());
-    data[65..97].copy_from_slice(&signature.r().to_be_bytes::<32>());
-    data[97..129].copy_from_slice(&signature.s().to_be_bytes::<32>());
-    tx.frames[0].data = data.into();
+    let proof = [
+        &[u8::from(signature.v())][..],
+        &signature.r().to_be_bytes::<32>(),
+        &signature.s().to_be_bytes::<32>(),
+    ]
+    .concat();
+    tx.proofs = vec![proof.into()];
     Ok(())
 }
