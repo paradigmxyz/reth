@@ -91,9 +91,9 @@ pub trait EstimateCall: Call {
         if is_frame {
             request.as_mut().gas = None;
 
-            if request.as_ref().eip8141_fees.is_none() {
-                request.as_mut().max_fee.get_or_insert(U256::MAX);
-                request.as_mut().max_priority_fee_per_gas.get_or_insert(0);
+            request.as_mut().max_fee.get_or_insert(U256::MAX);
+            if request.as_ref().frame_priority_fee().is_none() {
+                request.as_mut().set_frame_priority_fee(U256::ZERO);
             }
         } else {
             request.as_mut().take_nonce();
@@ -342,6 +342,8 @@ pub trait EstimateCall: Call {
         Self: LoadPendingBlock,
     {
         async move {
+            reth_rpc_convert::normalize_frame_request(request.as_mut())
+                .map_err(Self::Error::from_eth_err)?;
             let invalid = |message: &str| {
                 Self::Error::from_eth_err(EthApiError::InvalidParams(message.into()))
             };
@@ -388,11 +390,7 @@ pub trait EstimateCall: Call {
             let mut combined_cap =
                 if self.call_gas_limit() == 0 { u64::MAX } else { self.call_gas_limit() };
             // Initial probes must fit the signed fee budget before gas limits can be refined.
-            if let Some(budget) = request
-                .as_ref()
-                .max_fee
-                .or_else(|| request.as_ref().eip8141_fees.map(|fees| fees.max_fee))
-            {
+            if let Some(budget) = request.as_ref().max_fee {
                 let block_overrides = overrides.block.as_ref();
                 let base_fee = block_overrides
                     .and_then(|block| block.base_fee)

@@ -1190,6 +1190,9 @@ pub enum SignError {
     /// Invalid transaction request in `sign_transaction`.
     #[error("invalid transaction request")]
     InvalidTransactionRequest,
+    /// The node signer cannot generate the requested frame proof.
+    #[error("unsupported frame proof: {0}")]
+    UnsupportedFrameProof(&'static str),
     /// No chain ID was given.
     #[error("no chainid")]
     NoChainId,

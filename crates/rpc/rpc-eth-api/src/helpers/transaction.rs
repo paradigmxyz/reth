@@ -533,36 +533,45 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 _ => None,
             };
 
-            // set nonce if not already set before
-            if request.as_ref().nonce().is_none() {
-                let nonce = self.next_available_nonce_for(&request).await?;
-                request.as_mut().set_nonce(nonce);
-            }
-
-            self.set_chain_id(request.as_mut())?;
-
-            // set fee defaults if not already set before, same as `fill_transaction`
-            if request.as_ref().gas_price().is_none() {
-                let tip = if let Some(tip) = request.as_ref().max_priority_fee_per_gas() {
-                    tip
-                } else {
-                    let tip = self.suggested_priority_fee().await?.to::<u128>();
-                    request.as_mut().set_max_priority_fee_per_gas(tip);
-                    tip
-                };
-                if request.as_ref().max_fee_per_gas().is_none() {
-                    let header =
-                        self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
-                    let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
-                    request.as_mut().set_max_fee_per_gas(base_fee as u128 * 2 + tip);
+            if request.as_ref().preferred_type().is_eip8141() {
+                request = self.fill_frame_request(request).await?;
+            } else {
+                // set nonce if not already set before
+                if request.as_ref().nonce().is_none() {
+                    let nonce = self.next_available_nonce_for(&request).await?;
+                    request.as_mut().set_nonce(nonce);
                 }
-            }
 
-            if request.as_ref().gas_limit().is_none() {
-                let estimated_gas = self
-                    .estimate_gas_at(request.clone(), BlockId::pending(), EvmOverrides::default())
-                    .await?;
-                request.as_mut().set_gas_limit(estimated_gas.to());
+                self.set_chain_id(request.as_mut())?;
+
+                // set fee defaults if not already set before, same as `fill_transaction`
+                if request.as_ref().gas_price().is_none() {
+                    let tip = if let Some(tip) = request.as_ref().max_priority_fee_per_gas() {
+                        tip
+                    } else {
+                        let tip = self.suggested_priority_fee().await?.to::<u128>();
+                        request.as_mut().set_max_priority_fee_per_gas(tip);
+                        tip
+                    };
+                    if request.as_ref().max_fee_per_gas().is_none() {
+                        let header =
+                            self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
+                        let base_fee =
+                            header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
+                        request.as_mut().set_max_fee_per_gas(base_fee as u128 * 2 + tip);
+                    }
+                }
+
+                if request.as_ref().gas_limit().is_none() {
+                    let estimated_gas = self
+                        .estimate_gas_at(
+                            request.clone(),
+                            BlockId::pending(),
+                            EvmOverrides::default(),
+                        )
+                        .await?;
+                    request.as_mut().set_gas_limit(estimated_gas.to());
+                }
             }
 
             let transaction = self.sign_request(&from, request).await?.with_signer(from);
@@ -586,6 +595,122 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         }
     }
 
+    /// Fills frame-specific defaults without changing fields covered by supplied proofs.
+    fn fill_frame_request(
+        &self,
+        mut request: RpcTxReq<Self::NetworkTypes>,
+    ) -> impl Future<Output = Result<RpcTxReq<Self::NetworkTypes>, Self::Error>> + Send
+    where
+        Self: EthApiSpec + EstimateCall + LoadFee,
+    {
+        async move {
+            reth_rpc_convert::normalize_frame_request(request.as_mut())
+                .map_err(Self::Error::from_eth_err)?;
+            if request.as_ref().from.is_none() {
+                return Err(EthApiError::InvalidParams(
+                    "frame transactions require a sender before filling".into(),
+                )
+                .into());
+            }
+            if request.as_ref().frames.is_none() {
+                return Err(EthApiError::InvalidParams(
+                    "frame transactions require frames with execution and state gas limits".into(),
+                )
+                .into());
+            }
+
+            let has_proofs = request.as_ref().has_frame_proofs();
+            if has_proofs &&
+                (request.as_ref().chain_id().is_none() ||
+                    request.as_ref().nonce().is_none() ||
+                    request.as_ref().complete_8141().is_err())
+            {
+                return Err(EthApiError::InvalidParams(
+                        "signed frame transactions must include their sender, nonce, chainId, frames, and fees before filling"
+                            .into(),
+                    )
+                    .into());
+            }
+
+            let chain_id = self.chain_id();
+            if let Some(request_chain_id) = request.as_ref().chain_id() &&
+                request_chain_id != chain_id.to::<u64>()
+            {
+                return Err(EthApiError::InvalidParams(format!(
+                    "chainId does not match node's (have={request_chain_id}, want={})",
+                    chain_id.to::<u64>()
+                ))
+                .into());
+            }
+            if request.as_ref().chain_id().is_none() {
+                request.as_mut().set_chain_id(chain_id.to());
+            }
+
+            if request.as_ref().nonce_keys.is_none() {
+                request.as_mut().nonce_keys = Some(vec![]);
+            }
+            if request.as_ref().nonce().is_none() {
+                let nonce = self.next_available_nonce_for(&request).await?;
+                request.as_mut().set_nonce(nonce);
+            }
+
+            let needs_budget = request.as_ref().max_fee.is_none();
+            if request.as_ref().frame_priority_fee().is_none() {
+                request.as_mut().set_max_priority_fee_per_gas(
+                    self.suggested_priority_fee().await?.to::<u128>(),
+                );
+            }
+            if needs_budget {
+                request.as_mut().max_fee = Some(U256::MAX);
+            }
+
+            request = self
+                .fill_frame_gas_at(request, BlockId::pending(), EvmOverrides::default())
+                .await?;
+            if needs_budget {
+                let (evm_env, _) = self.evm_env_at(BlockId::pending()).await?;
+                let preview = self.converter().tx_env(request.clone(), &evm_env)?;
+                let proof_padding_gas = frame_proof_padding_gas(
+                    request.as_ref().frames.as_deref().unwrap_or_default(),
+                    evm_env.version(),
+                )
+                .map_err(Self::Error::from_eth_err)?;
+                // Built-in witnesses are filled after this unsigned request is returned.
+                let max_gas = evm2::ethereum::eip8141::FrameGas::calculate(
+                    preview.frame_transaction().ok_or_else(|| {
+                        EthApiError::EvmCustom("missing frame transaction".into())
+                    })?,
+                    evm_env.version(),
+                )
+                .map_err(reth_evm::execute::map_handler_error)
+                .map_err(Self::Error::from_evm_err)?
+                .maximum
+                .checked_add(proof_padding_gas)
+                .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
+                let header = self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
+                let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
+                let tip = request.as_ref().frame_priority_fee().unwrap_or_default();
+                let blob_gas = request
+                    .as_ref()
+                    .blob_versioned_hashes
+                    .as_ref()
+                    .map_or(0, |hashes| hashes.len() as u64 * DATA_GAS_PER_BLOB);
+                let blob_fee =
+                    if blob_gas == 0 { U256::ZERO } else { self.blob_base_fee().await? };
+                request.as_mut().max_fee = Some(
+                    U256::from(max_gas)
+                        .saturating_mul((U256::from(base_fee) * U256::from(2)).saturating_add(tip))
+                        .saturating_add(
+                            U256::from(blob_gas)
+                                .saturating_mul(blob_fee)
+                                .saturating_mul(U256::from(2)),
+                        ),
+                );
+            }
+            Ok(request)
+        }
+    }
+
     /// Fills the defaults on a given unsigned transaction.
     ///
     /// Rejects requests that mix legacy and EIP-1559 fee fields.
@@ -597,116 +722,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         Self: EthApiSpec + EstimateCall + LoadFee,
     {
         async move {
-            let is_frame = request.as_ref().minimal_tx_type().is_eip8141();
-            if is_frame {
-                reth_rpc_convert::ensure_frame_request_fields(request.as_ref())
-                    .map_err(Self::Error::from_eth_err)?;
-                if request.as_ref().from.is_none() {
-                    return Err(EthApiError::InvalidParams(
-                        "frame transactions require a sender before filling".into(),
-                    )
-                    .into());
-                }
-                if request.as_ref().frames.is_none() {
-                    return Err(EthApiError::InvalidParams(
-                        "frame transactions require frames with execution and state gas limits"
-                            .into(),
-                    )
-                    .into());
-                }
-
-                let has_proofs = request.as_ref().has_frame_proofs();
-                if has_proofs &&
-                    (request.as_ref().chain_id().is_none() ||
-                        request.as_ref().nonce().is_none() ||
-                        request.as_ref().complete_8141().is_err())
-                {
-                    return Err(EthApiError::InvalidParams(
-                        "signed frame transactions must include their sender, nonce, chainId, frames, and fees before filling"
-                            .into(),
-                    )
-                    .into());
-                }
-
-                let chain_id = self.chain_id();
-                if let Some(request_chain_id) = request.as_ref().chain_id() &&
-                    request_chain_id != chain_id.to::<u64>()
-                {
-                    return Err(EthApiError::InvalidParams(format!(
-                        "chainId does not match node's (have={request_chain_id}, want={})",
-                        chain_id.to::<u64>()
-                    ))
-                    .into());
-                }
-                if request.as_ref().chain_id().is_none() {
-                    request.as_mut().set_chain_id(chain_id.to());
-                }
-
-                if request.as_ref().nonce_keys.is_none() {
-                    request.as_mut().nonce_keys = Some(vec![]);
-                }
-                if request.as_ref().nonce().is_none() {
-                    let nonce = self.next_available_nonce_for(&request).await?;
-                    request.as_mut().set_nonce(nonce);
-                }
-
-                let needs_budget =
-                    request.as_ref().max_fee.is_none() && request.as_ref().eip8141_fees.is_none();
-                if request.as_ref().max_priority_fee_per_gas().is_none() &&
-                    request.as_ref().eip8141_fees.is_none()
-                {
-                    request.as_mut().set_max_priority_fee_per_gas(
-                        self.suggested_priority_fee().await?.to::<u128>(),
-                    );
-                }
-                if needs_budget {
-                    request.as_mut().max_fee = Some(U256::MAX);
-                }
-
-                request = self
-                    .fill_frame_gas_at(request, BlockId::pending(), EvmOverrides::default())
-                    .await?;
-                if needs_budget {
-                    let (evm_env, _) = self.evm_env_at(BlockId::pending()).await?;
-                    let preview = self.converter().tx_env(request.clone(), &evm_env)?;
-                    let proof_padding_gas = frame_proof_padding_gas(
-                        request.as_ref().frames.as_deref().unwrap_or_default(),
-                        evm_env.version(),
-                    )
-                    .map_err(Self::Error::from_eth_err)?;
-                    // Built-in witnesses are filled after this unsigned request is returned.
-                    let max_gas = evm2::ethereum::eip8141::FrameGas::calculate(
-                        preview.frame_transaction().ok_or_else(|| {
-                            EthApiError::EvmCustom("missing frame transaction".into())
-                        })?,
-                        evm_env.version(),
-                    )
-                    .map_err(reth_evm::execute::map_handler_error)
-                    .map_err(Self::Error::from_evm_err)?
-                    .maximum
-                    .checked_add(proof_padding_gas)
-                    .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
-                    let header =
-                        self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
-                    let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
-                    let tip = request.as_ref().max_priority_fee_per_gas().unwrap_or_default();
-                    let blob_gas = request
-                        .as_ref()
-                        .blob_versioned_hashes
-                        .as_ref()
-                        .map_or(0, |hashes| hashes.len() as u64 * DATA_GAS_PER_BLOB);
-                    let blob_fee =
-                        if blob_gas == 0 { U256::ZERO } else { self.blob_base_fee().await? };
-                    request.as_mut().max_fee = Some(
-                        U256::from(max_gas)
-                            .saturating_mul(U256::from(base_fee) * U256::from(2) + U256::from(tip))
-                            .saturating_add(
-                                U256::from(blob_gas)
-                                    .saturating_mul(blob_fee)
-                                    .saturating_mul(U256::from(2)),
-                            ),
-                    );
-                }
+            if request.as_ref().preferred_type().is_eip8141() {
+                let request = self.fill_frame_request(request).await?;
                 let tx = self.converter().build_simulate_v1_transaction(request)?;
                 let raw = tx.encoded_2718().into();
                 return Ok(FillTransaction { raw, tx });

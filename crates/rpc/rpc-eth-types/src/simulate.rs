@@ -574,7 +574,7 @@ where
     });
 
     if tx_type.is_eip8141() {
-        reth_rpc_convert::ensure_frame_request_fields(tx.as_ref())?;
+        reth_rpc_convert::normalize_frame_request(tx.as_mut())?;
         if tx.as_ref().nonce().is_none() {
             let nonce = account(&from)?.map(|account| account.nonce).unwrap_or_default();
             tx.as_mut().set_nonce(nonce);
@@ -582,9 +582,9 @@ where
         tx.as_mut().chain_id.get_or_insert(chain_id);
         tx.as_mut().nonce_keys.get_or_insert_with(Vec::new);
 
-        if tx.as_ref().eip8141_fees.is_none() {
-            tx.as_mut().max_fee.get_or_insert(U256::ZERO);
-            tx.as_mut().max_priority_fee_per_gas.get_or_insert(0);
+        tx.as_mut().max_fee.get_or_insert(U256::ZERO);
+        if tx.as_ref().frame_priority_fee().is_none() {
+            tx.as_mut().set_frame_priority_fee(U256::ZERO);
         }
         let tx = converter
             .build_simulate_v1_transaction(tx)
