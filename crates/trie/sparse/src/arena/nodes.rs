@@ -48,6 +48,11 @@ impl ArenaSparseNodeState {
     }
 
     /// Returns the [`RlpNode`] cached on the state, if there is one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some <==> *self is Cached,
+            r matches Some(n) ==> *self matches Self::Cached { rlp_node, .. } && *n == rlp_node,
+    ))]
     pub(super) const fn cached_rlp_node(&self) -> Option<&RlpNode> {
         match self {
             Self::Cached { rlp_node, .. } => Some(rlp_node),
@@ -95,6 +100,23 @@ pub(super) struct ArenaSparseNodeBranch {
 verus! {
 
 impl ArenaSparseNode {
+    /// The node with its own state replaced by `state`. Nodes without their own state are returned
+    /// as they are.
+    pub(super) open spec fn with_state(self, state: ArenaSparseNodeState) -> Self {
+        match self {
+            ArenaSparseNode::EmptyRoot { .. } => ArenaSparseNode::EmptyRoot { state },
+            ArenaSparseNode::Leaf { value, key, .. } => ArenaSparseNode::Leaf { state, value, key },
+            ArenaSparseNode::Extension { key, child, .. } => ArenaSparseNode::Extension { key, child, state },
+            ArenaSparseNode::Branch(b) => ArenaSparseNode::Branch(ArenaSparseNodeBranch { state, ..b }),
+            _ => self,
+        }
+    }
+
+    /// Whether the node has a state of its own: an empty root, branch, extension or leaf.
+    pub(super) open spec fn has_own_state(self) -> bool {
+        self is EmptyRoot || self is Branch || self is Extension || self is Leaf
+    }
+
     /// The branch data of a `Branch` node.
     pub(super) open spec fn branch_spec(self) -> ArenaSparseNodeBranch {
         match self {
@@ -343,7 +365,13 @@ pub(super) enum ArenaSparseNode {
 impl ArenaSparseNode {
     /// Returns the state of an empty root, branch, extension, leaf, or subtrie root,
     /// or `None` for other types.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    // Trusted by Verus: verified code does not look inside subtries.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some <==> super::node_state_spec(*self) is Some,
+            r matches Some(state) ==> *state == super::node_state_spec(*self)->Some_0,
+    ))]
     pub(super) fn state_ref(&self) -> Option<&ArenaSparseNodeState> {
         match self {
             Self::EmptyRoot { state } |
@@ -360,7 +388,14 @@ impl ArenaSparseNode {
     /// # Panics
     ///
     /// Panics if called on a subtrie or vacant node.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).has_own_state(),
+        ensures
+            Some(*r) == super::node_state_spec(*old(self)),
+            *final(self) == old(self).with_state(*final(r)),
+    ))]
     pub(super) fn state_mut(&mut self) -> &mut ArenaSparseNodeState {
         match self {
             Self::EmptyRoot { state } |
@@ -372,7 +407,11 @@ impl ArenaSparseNode {
     }
 
     /// Returns `true` if this node's RLP encoding is cached.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == (super::node_state_spec(*self) matches Some(ArenaSparseNodeState::Cached { .. })),
+    ))]
     pub(super) fn is_cached(&self) -> bool {
         self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
@@ -538,8 +577,16 @@ pub(super) enum ExtensionChild {
     Blinded(RlpNode),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ExtensionChild {
     /// Returns the branch index, or `None` while the branch is blinded.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Revealed(index) => Some(index),
+                Self::Blinded(_) => None,
+            },
+    ))]
     pub(super) const fn revealed_index(&self) -> Option<Index> {
         match self {
             Self::Revealed(index) => Some(*index),

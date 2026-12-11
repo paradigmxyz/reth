@@ -13,6 +13,11 @@ mod sparse_guidance;
 
 use branch_child_idx::BranchChildIdx;
 use cursor::{branch_idx, ArenaCursor, NextResult, SeekResult};
+#[cfg(verus_keep_ghost)]
+use cursor::{
+    branch_idx_spec, declined, dense_child, entry_children, num_children, pop_dirties, pushed_link,
+    stack_labeled, start_of, walked, ArenaCursorStackEntry,
+};
 use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
 
@@ -32,9 +37,12 @@ use reth_trie_common::{
     ProofV2TargetParent, RlpNode, TrieNode, EMPTY_ROOT_HASH,
 };
 use smallvec::SmallVec;
-use tracing::{instrument, trace};
+use tracing::instrument;
+#[cfg(not(verus_keep_ghost))]
+use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
+    crate::verus::trace,
     alloy_trie::verus::{mask::popc, mpt::*, rlp::*},
     vstd::prelude::*,
 };
@@ -452,6 +460,356 @@ fn encode_branch(
     (short_key, state_mask, was_dirty)
 }
 
+/// Whether the hashing walk descends into a child: an uncached branch or extension.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == ((*node is Branch || *node is Extension) && !is_cached(*node)),
+))]
+fn should_descend_for_hash(_depth: usize, node: &ArenaSparseNode) -> bool {
+    matches!(node, ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. }) &&
+        !node.is_cached()
+}
+
+/// Caches the empty root's reference.
+// Trusted by Verus: `RlpNode::word_rlp(&EMPTY_ROOT_HASH)` is the empty trie's reference.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(root.slot()),
+        old(arena).nodes_view()[root.slot()] is EmptyRoot,
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            root.slot(),
+            final(arena).nodes_view()[root.slot()],
+        ),
+        final(arena).nodes_view()[root.slot()] matches ArenaSparseNode::EmptyRoot {
+            state: ArenaSparseNodeState::Cached { rlp_node, .. },
+        } && rlp_node == r,
+        rlp_node_bytes(r) == empty_root_ref(),
+))]
+fn encode_empty_root(arena: &mut NodeArena, root: Index, new_epoch: TrieNodeEpoch) -> RlpNode {
+    let ArenaSparseNode::EmptyRoot { state } = &arena[root] else {
+        unreachable!("encode_empty_root called on a non-empty root")
+    };
+    let node_epoch = match state {
+        ArenaSparseNodeState::Cached { epoch, .. } => *epoch,
+        ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
+        ArenaSparseNodeState::Dirty => new_epoch,
+    };
+    let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
+    *arena[root].state_mut() =
+        ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
+    rlp_node
+}
+
+/// Recomputes the branch masks of the branch behind the node at `head_idx`, which was just encoded,
+/// and records the change in `updates`.
+// Trusted by Verus: it only writes the branch's masks and `updates`.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(head_idx.slot()),
+        branch_idx_spec(*old(arena), head_idx) matches Some(b)
+            && old(arena).nodes_view().contains_key(b.slot())
+            && old(arena).nodes_view()[b.slot()] is Branch,
+    ensures
+        final(arena).wf(),
+        masks_only(*old(arena), *final(arena), branch_idx_spec(*old(arena), head_idx)->Some_0.slot()),
+))]
+fn record_branch_update(
+    arena: &mut NodeArena,
+    head_idx: Index,
+    head_path: Nibbles,
+    short_key: Nibbles,
+    was_dirty: bool,
+    rlp_node_buf: &[RlpNode],
+    updates: &mut Option<SparseTrieUpdates>,
+) {
+    let prev_branch_masks = branch_data(arena, head_idx).branch_masks;
+    let new_branch_masks =
+        ArenaParallelSparseTrie::get_branch_masks(arena, branch_data(arena, head_idx));
+    branch_data_mut(arena, head_idx).branch_masks = new_branch_masks;
+
+    trace!(
+        target: TRACE_TARGET,
+        path = ?head_path,
+        short_key = ?arena[head_idx].short_key(),
+        children = ?branch_data(arena, head_idx).state_mask.iter().zip(rlp_node_buf.iter()).collect::<Vec<_>>(),
+        rlp_node = ?node_state_ref(arena, head_idx).and_then(ArenaSparseNodeState::cached_rlp_node),
+        "Calculated branch RlpNode",
+    );
+
+    // Record trie updates for dirty branches only.
+    // Skip the root node (empty logical path) as PST does.
+    if let Some(trie_updates) = updates.as_mut().filter(|_| was_dirty) {
+        let mut logical_path = head_path;
+        logical_path.extend(&short_key);
+
+        if !logical_path.is_empty() {
+            if !prev_branch_masks.is_empty() && new_branch_masks.is_empty() {
+                trie_updates.updated_nodes.remove(&logical_path);
+                trie_updates.removed_nodes.insert(logical_path);
+            } else if !new_branch_masks.is_empty() {
+                let compact = branch_data(arena, head_idx).branch_node_compact(arena);
+                trie_updates.updated_nodes.insert(logical_path, compact);
+                trie_updates.removed_nodes.remove(&logical_path);
+            }
+        }
+    }
+}
+
+/// Computes and caches `RlpNode` for all dirty nodes reachable from `root` in `arena`; see
+/// [`ArenaParallelSparseTrie::update_cached_rlp`].
+///
+/// Verus proves that the returned reference is the MPT reference of the trie at `root`, computed
+/// from its structure ([`ref_spec`]), and that every cached node still holds its own reference.
+/// It assumes the walk ends: termination is not proved.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(root.slot()),
+        !(old(arena).nodes_view()[root.slot()] is Subtrie),
+        !(old(arena).nodes_view()[root.slot()] is TakenSubtrie),
+        !(old(arena).nodes_view()[root.slot()] is Free),
+        subtries_cached(*old(arena)),
+        exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm) && coherent(*old(arena), dm)
+            && dm[root.slot()] == nibbles(base_path).len(),
+        old(cursor).entries().len() <= 1,
+        !old(cursor).pending_pop(),
+    ensures
+        final(arena).wf(),
+        subtries_cached(*final(arena)),
+        exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*final(arena), dm) && coherent(*final(arena), dm)
+            && dm[root.slot()] == nibbles(base_path).len()
+            && rlp_node_bytes(r) == ref_spec(*old(arena), dm, root.slot()),
+))]
+fn hash_trie(
+    arena: &mut NodeArena,
+    root: Index,
+    base_path: Nibbles,
+    cursor: &mut ArenaCursor,
+    rlp_buf: &mut Vec<u8>,
+    rlp_node_buf: &mut Vec<RlpNode>,
+    updates: &mut Option<SparseTrieUpdates>,
+    new_epoch: TrieNodeEpoch,
+) -> RlpNode {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost dm = choose|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm)
+            && coherent(*old(arena), dm) && dm[root.slot()] == nibbles(base_path).len();
+        let ghost a0 = *old(arena);
+        assert(evolves(a0, a0));
+    }
+    rlp_node_buf.clear();
+
+    // Step 1: Handle trivial roots that don't need the stack-based walk.
+    // Empty roots and leaves are encoded in place. Already-cached branches need no work.
+    // Only dirty branches enter the main loop below.
+    if has_blinded_branch(arena, root) {
+        encode_blinded_extension(arena, root, rlp_buf, new_epoch);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_ext_step(a0, *arena, dm, root, new_epoch);
+            lemma_ref_eq(a0, *arena, dm, root.slot());
+        }
+        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
+        else {
+            panic!("extension was encoded")
+        };
+        return rlp_node.clone();
+    }
+    match &arena[root] {
+        ArenaSparseNode::EmptyRoot { .. } => {
+            let rlp_node = encode_empty_root(arena, root, new_epoch);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(evolves(a0, *arena));
+                lemma_shape_eq_trie_shape(a0, *arena, dm);
+                assert forall|i: nat| #[trigger] arena.nodes_view().contains_key(i) && is_cached(arena.nodes_view()[i])
+                    implies cached_bytes(arena.nodes_view()[i]) == ref_spec(*arena, dm, i) by {
+                    lemma_ref_eq(a0, *arena, dm, i);
+                }
+                assert forall|i: nat| #[trigger] arena.nodes_view().contains_key(i) && arena.nodes_view()[i] is Subtrie
+                    implies is_cached(arena.nodes_view()[i]) by {
+                    assert(a0.nodes_view().contains_key(i));
+                }
+            }
+            return rlp_node;
+        }
+        ArenaSparseNode::Leaf { .. } => {
+            encode_leaf(arena, root, rlp_buf, rlp_node_buf, new_epoch);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(evolves(a0, *arena));
+                lemma_shape_eq_trie_shape(a0, *arena, dm);
+                assert forall|i: nat| #[trigger] arena.nodes_view().contains_key(i) && is_cached(arena.nodes_view()[i])
+                    implies cached_bytes(arena.nodes_view()[i]) == ref_spec(*arena, dm, i) by {
+                    lemma_ref_eq(a0, *arena, dm, i);
+                }
+                assert forall|i: nat| #[trigger] arena.nodes_view().contains_key(i) && arena.nodes_view()[i] is Subtrie
+                    implies is_cached(arena.nodes_view()[i]) by {
+                    assert(a0.nodes_view().contains_key(i));
+                }
+                lemma_ref_eq(a0, *arena, dm, root.slot());
+            }
+            return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
+        }
+        ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. } => {
+            if let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
+            {
+                let rlp_node = rlp_node.clone();
+                return rlp_node;
+            }
+        }
+        ArenaSparseNode::Subtrie(_) | ArenaSparseNode::TakenSubtrie | ArenaSparseNode::Free => {
+            unreachable!("Subtrie/TakenSubtrie/Free cannot be a subtrie's root");
+        }
+    }
+
+    cursor.reset(arena, root, base_path);
+    let should_descend = should_descend_for_hash;
+
+    // Step 2: Walk dirty branches depth-first using `cursor.next`. Only dirty branches
+    // are descended into; all other children (leaves, cached branches, blinded, subtries)
+    // are encoded when their parent branch is popped.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            arena.wf(),
+            cursor.wf(),
+            trie_shape(*arena, dm),
+            coherent(*arena, dm),
+            subtries_cached(*arena),
+            evolves(a0, *arena),
+            arena.nodes_view().contains_key(root.slot()),
+            dm[root.slot()] == nibbles(base_path).len(),
+            hash_walk(*arena, dm, root, cursor.entries(), cursor.pending_pop()),
+        ensures
+            is_cached(arena.nodes_view()[root.slot()]),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a1 = *arena;
+            let ghost s = cursor.entries();
+            let ghost pend = cursor.pending_pop();
+            if pend {
+                assert(stack_labeled(a1, s, dm));
+                assert(a1.nodes_view().contains_key(s.last().idx().slot()));
+                assert(!pop_dirties(a1, s));
+            }
+            assert(trie_shape(a1, dm) && stack_labeled(a1, s, dm));
+        }
+        let result = cursor.next(&mut *arena, should_descend);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost s1 = if pend { s.drop_last() } else { s };
+            let ghost s2 = cursor.entries();
+            assert(*arena == a1);
+            if !(result is Done) {
+                assert(s1.len() > 0);
+                lemma_walk_links(a1, dm, root, s, pend, s1, s2);
+            }
+        }
+
+        match result {
+            NextResult::Done => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if pend {
+                        assert(s.len() == 1);
+                        assert(s.last() == s[0]);
+                    }
+                }
+                break;
+            }
+            NextResult::NonBranch => {
+                let idx = cursor.head().expect("cursor is non-empty").node_index();
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let n2 = s2.len();
+                    assert(pushed_link(should_descend, a1, s2, n2 - 2, start_of(s1, s2, n2 - 2)));
+                    assert(s2.last() == s2[n2 - 1]);
+                    assert(a1.nodes_view().contains_key(idx.slot()));
+                }
+                encode_blinded_extension(arena, idx, rlp_buf, new_epoch);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_ext_step(a1, *arena, dm, idx, new_epoch);
+                    lemma_evolves_trans(a0, a1, *arena);
+                    lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
+                }
+                continue;
+            }
+            NextResult::Branch => {}
+        };
+
+        let head_idx = cursor.head().expect("cursor is non-empty").node_index();
+        let head_path = cursor.head_path();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let e = s2.last();
+            let t = s2.len() - 1;
+            assert(a1.nodes_view().contains_key(head_idx.slot()));
+            lemma_declined_done(a1, dm, e, t + 1, start_of(s1, s2, t), num_children(a1, e));
+            lemma_ready(a1, dm, e);
+        }
+
+        // The branch at `head_idx` is exhausted. All its dirty child branches
+        // have already been encoded and cached. Collect all children's RLP nodes
+        // and encode the branch.
+        trace!(
+            target: TRACE_TARGET,
+            branch_path = ?head_path,
+            branch_short_key = ?arena[head_idx].extension_key(),
+            state_mask = ?branch_data(arena, head_idx).state_mask,
+            "Calculating branch RlpNode",
+        );
+
+        let (short_key, _state_mask, was_dirty) =
+            encode_branch(arena, head_idx, rlp_buf, rlp_node_buf, new_epoch);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a2 = *arena;
+            lemma_branch_step(a1, a2, dm, head_idx, new_epoch);
+            assert(node_shape(a2, dm, head_idx.slot()));
+        }
+        record_branch_update(
+            arena,
+            head_idx,
+            head_path,
+            short_key,
+            was_dirty,
+            rlp_node_buf,
+            updates,
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let b = branch_idx_spec(a2, head_idx)->Some_0;
+            lemma_masks_step(a2, *arena, dm, b.slot());
+            lemma_evolves_trans(a1, a2, *arena);
+            lemma_evolves_trans(a0, a1, *arena);
+            lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
+        }
+    }
+
+    let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root) else {
+        panic!("root must be cached after update_cached_rlp");
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_ref_eq(a0, *arena, dm, root.slot());
+    }
+    rlp_node.clone()
+}
+
 // What the node encoders leave behind, checked by Verus: an uncached node becomes cached with its
 // exact MPT encoding (see `alloy_trie::verus::mpt`) and the epoch its old state calls for; a cached
 // node keeps its encoding.
@@ -672,6 +1030,730 @@ spec fn branch_encoded(old: NodeArena, new: NodeArena, idx: Index, new_epoch: Tr
     }
 }
 
+
+/// Two nodes agree on everything but their own state and a branch's trie-update masks.
+spec fn shape_eq(a: ArenaSparseNode, b: ArenaSparseNode) -> bool {
+    match (a, b) {
+        (ArenaSparseNode::EmptyRoot { .. }, ArenaSparseNode::EmptyRoot { .. }) => true,
+        (
+            ArenaSparseNode::Leaf { key: k1, value: v1, .. },
+            ArenaSparseNode::Leaf { key: k2, value: v2, .. },
+        ) => k1 == k2 && v1 == v2,
+        (
+            ArenaSparseNode::Extension { key: k1, child: c1, .. },
+            ArenaSparseNode::Extension { key: k2, child: c2, .. },
+        ) => k1 == k2 && c1 == c2,
+        (ArenaSparseNode::Branch(b1), ArenaSparseNode::Branch(b2)) => {
+            b1.children == b2.children && b1.state_mask == b2.state_mask
+        },
+        _ => a == b,
+    }
+}
+
+/// A child of the node at `i` is well placed: a blinded child has its RLP, and a revealed one is a
+/// node one level below `i` in the depth labelling `dm`.
+spec fn child_shape(a: NodeArena, dm: IMap<nat, nat>, i: nat, c: BranchChild) -> bool {
+    if c.is_blinded_spec() {
+        a.blinded_view().contains_key(c.slot())
+    } else {
+        &&& a.nodes_view().contains_key(c.slot())
+        &&& dm.contains_key(c.slot())
+        &&& dm[c.slot()] == dm[i] + 1
+        &&& match a.nodes_view()[c.slot()] {
+            ArenaSparseNode::Leaf { .. } | ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. }
+            | ArenaSparseNode::Subtrie(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The node at `i` fits the depth labelling `dm`, where a node's label is the length of its path: a
+/// branch's children sit one level below it, an extension's revealed branch sits its key length
+/// below it, and no path exceeds 64 nibbles.
+spec fn node_shape(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> bool {
+    match a.nodes_view()[i] {
+        ArenaSparseNode::Branch(b) => {
+            &&& dm[i] < 64
+            &&& b.wf()
+            &&& forall|k: int| 0 <= k < small_items(b.children).len()
+                ==> child_shape(a, dm, i, #[trigger] small_items(b.children)[k])
+        },
+        ArenaSparseNode::Extension { key, child, .. } => {
+            &&& dm[i] + nibbles(key).len() < 64
+            &&& child matches ExtensionChild::Revealed(b) ==> {
+                &&& b.slot() != i
+                &&& a.nodes_view().contains_key(b.slot())
+                &&& a.nodes_view()[b.slot()] is Branch
+                &&& dm.contains_key(b.slot())
+                &&& dm[b.slot()] == dm[i] + nibbles(key).len()
+            }
+        },
+        ArenaSparseNode::Leaf { key, .. } => dm[i] + nibbles(key).len() <= 64,
+        _ => true,
+    }
+}
+
+/// Every node fits the depth labelling `dm`. A labelling exists exactly when the revealed nodes
+/// form a tree whose paths fit in 64 nibbles, so cursor walks stay within `Nibbles`' capacity.
+spec fn trie_shape(a: NodeArena, dm: IMap<nat, nat>) -> bool {
+    forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> dm.contains_key(i) && node_shape(a, dm, i)
+}
+
+/// Changing only states and trie-update masks keeps the trie shape.
+proof fn lemma_shape_eq_trie_shape(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>)
+    requires
+        trie_shape(a, dm),
+        a2.blinded_view() =~= a.blinded_view(),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+            ==> a.nodes_view().contains_key(i) && shape_eq(a.nodes_view()[i], a2.nodes_view()[i]),
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> a2.nodes_view().contains_key(i),
+    ensures
+        trie_shape(a2, dm),
+{
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies dm.contains_key(i)
+        && node_shape(a2, dm, i) by {
+        assert(a.nodes_view().contains_key(i));
+        assert(node_shape(a, dm, i));
+        match a.nodes_view()[i] {
+            ArenaSparseNode::Branch(b) => {
+                let b2 = a2.nodes_view()[i].branch_spec();
+                assert forall|k: int| 0 <= k < small_items(b2.children).len()
+                    implies child_shape(a2, dm, i, #[trigger] small_items(b2.children)[k]) by {
+                    assert(child_shape(a, dm, i, small_items(b.children)[k]));
+                }
+            },
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. } => {
+                assert(a.nodes_view().contains_key(b.slot()));
+            },
+            _ => {},
+        }
+    }
+}
+
+
+/// Whether a node's own state (or a subtrie's root state) is cached.
+spec fn is_cached(n: ArenaSparseNode) -> bool {
+    node_state_spec(n) matches Some(ArenaSparseNodeState::Cached { .. })
+}
+
+/// The reference of the empty trie, `0xa0 ++ keccak256(0x80)`. Opaque: only [`encode_empty_root`]
+/// produces it.
+uninterp spec fn empty_root_ref() -> Seq<u8>;
+
+/// Every subtrie node is cached. [`ArenaParallelSparseTrie::update_subtrie_hashes`] hashes the lower
+/// subtries before the upper trie is walked; verified code does not look inside them.
+spec fn subtries_cached(a: NodeArena) -> bool {
+    forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && a.nodes_view()[i] is Subtrie
+        ==> is_cached(a.nodes_view()[i])
+}
+
+/// The termination measure of [`ref_spec`]: an extension sits just above the branch it wraps.
+spec fn ref_measure(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> int {
+    2 * (64 - dm[i]) + if a.nodes_view()[i] is Extension { 1int } else { 0int }
+}
+
+/// The MPT node reference of the node at `i`, computed from the trie's structure rather than its
+/// cache: a blinded child contributes the RLP it was revealed with, a subtrie its cached root
+/// reference. The labelling `dm` only bounds the recursion; under [`trie_shape`] its guards hold.
+spec fn ref_spec(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> Seq<u8>
+    decreases ref_measure(a, dm, i), 17int,
+{
+    match a.nodes_view()[i] {
+        ArenaSparseNode::EmptyRoot { .. } => empty_root_ref(),
+        ArenaSparseNode::Leaf { key, value, .. } => node_ref(leaf_rlp(nibbles(key), value@)),
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Blinded(r), .. } => {
+            node_ref(extension_rlp(nibbles(key), rlp_node_bytes(r)))
+        },
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), .. } => {
+            if dm[i] + nibbles(key).len() < 64 && a.nodes_view().contains_key(b.slot())
+                && dm[b.slot()] == dm[i] + nibbles(key).len()
+                && !(a.nodes_view()[b.slot()] is Extension) {
+                ext_wrap(nibbles(key), ref_spec(a, dm, b.slot()))
+            } else {
+                arbitrary()
+            }
+        },
+        ArenaSparseNode::Branch(br) => {
+            if dm[i] < 64 && small_items(br.children).len() <= 16 {
+                node_ref(branch_rlp(br.state_mask@, branch_refs(a, dm, i, small_items(br.children).len())))
+            } else {
+                arbitrary()
+            }
+        },
+        _ => cached_bytes(a.nodes_view()[i]),
+    }
+}
+
+/// The references of the first `k` children of the branch at `i`.
+spec fn branch_refs(a: NodeArena, dm: IMap<nat, nat>, i: nat, k: nat) -> Seq<Seq<u8>>
+    decreases ref_measure(a, dm, i), k,
+{
+    if k == 0 || !(a.nodes_view()[i] is Branch) || dm[i] >= 64
+        || k > small_items(a.nodes_view()[i].branch_spec().children).len() {
+        Seq::empty()
+    } else {
+        let c = small_items(a.nodes_view()[i].branch_spec().children)[k - 1];
+        branch_refs(a, dm, i, (k - 1) as nat).push(child_ref_of(a, dm, i, c))
+    }
+}
+
+/// The reference of child `c` of the branch at `i`.
+spec fn child_ref_of(a: NodeArena, dm: IMap<nat, nat>, i: nat, c: BranchChild) -> Seq<u8>
+    decreases ref_measure(a, dm, i), 0int,
+{
+    if c.is_blinded_spec() {
+        rlp_node_bytes(a.blinded_view()[c.slot()])
+    } else if a.nodes_view()[i] is Branch && dm[i] < 64 && a.nodes_view().contains_key(c.slot())
+        && dm[c.slot()] == dm[i] + 1 {
+        ref_spec(a, dm, c.slot())
+    } else {
+        arbitrary()
+    }
+}
+
+/// Every cached node holds its MPT reference.
+spec fn coherent(a: NodeArena, dm: IMap<nat, nat>) -> bool {
+    forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && is_cached(a.nodes_view()[i])
+        ==> cached_bytes(a.nodes_view()[i]) == ref_spec(a, dm, i)
+}
+
+/// `a2` has `a`'s nodes, up to states and trie-update masks.
+spec fn same_shape(a: NodeArena, a2: NodeArena) -> bool {
+    &&& a2.nodes_view().dom() =~= a.nodes_view().dom()
+    &&& a2.blinded_view() =~= a.blinded_view()
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+        ==> shape_eq(a.nodes_view()[i], a2.nodes_view()[i])
+}
+
+/// `a2` is `a` after encoding: the same shape, and no cached node lost its cache.
+spec fn evolves(a: NodeArena, a2: NodeArena) -> bool {
+    &&& same_shape(a, a2)
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a.nodes_view()[i])
+        ==> is_cached(a2.nodes_view()[i])
+}
+
+/// `a2` is `a` with only the trie-update masks of the branch at `b` changed.
+spec fn masks_only(a: NodeArena, a2: NodeArena, b: nat) -> bool {
+    &&& a2.nodes_view().dom() =~= a.nodes_view().dom()
+    &&& a2.blinded_view() =~= a.blinded_view()
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && i != b
+        ==> a2.nodes_view()[i] == a.nodes_view()[i]
+    &&& a2.nodes_view()[b] matches ArenaSparseNode::Branch(nb) && {
+        let ob = a.nodes_view()[b].branch_spec();
+        &&& a.nodes_view()[b] is Branch
+        &&& nb.state == ob.state
+        &&& nb.children == ob.children
+        &&& nb.state_mask == ob.state_mask
+    }
+}
+
+proof fn lemma_shape_eq_trans(a: ArenaSparseNode, b: ArenaSparseNode, c: ArenaSparseNode)
+    requires
+        shape_eq(a, b),
+        shape_eq(b, c),
+    ensures
+        shape_eq(a, c),
+{
+}
+
+proof fn lemma_evolves_trans(a: NodeArena, b: NodeArena, c: NodeArena)
+    requires
+        evolves(a, b),
+        evolves(b, c),
+    ensures
+        evolves(a, c),
+{
+    assert forall|i: nat| #[trigger] c.nodes_view().contains_key(i)
+        implies shape_eq(a.nodes_view()[i], c.nodes_view()[i]) by {
+        assert(b.nodes_view().contains_key(i));
+        lemma_shape_eq_trans(a.nodes_view()[i], b.nodes_view()[i], c.nodes_view()[i]);
+    }
+    assert forall|i: nat| #[trigger] c.nodes_view().contains_key(i) && is_cached(a.nodes_view()[i])
+        implies is_cached(c.nodes_view()[i]) by {
+        assert(b.nodes_view().contains_key(i));
+    }
+}
+
+/// The references depend only on the shape.
+proof fn lemma_ref_eq(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, i: nat)
+    requires
+        same_shape(a, a2),
+        a.nodes_view().contains_key(i),
+    ensures
+        ref_spec(a, dm, i) == ref_spec(a2, dm, i),
+    decreases ref_measure(a, dm, i), 17int,
+{
+    assert(a2.nodes_view().contains_key(i));
+    assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    match a.nodes_view()[i] {
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), .. } => {
+            if dm[i] + nibbles(key).len() < 64 && a.nodes_view().contains_key(b.slot())
+                && dm[b.slot()] == dm[i] + nibbles(key).len()
+                && !(a.nodes_view()[b.slot()] is Extension) {
+                assert(shape_eq(a.nodes_view()[b.slot()], a2.nodes_view()[b.slot()]));
+                lemma_ref_eq(a, a2, dm, b.slot());
+            }
+        },
+        ArenaSparseNode::Branch(br) => {
+            if dm[i] < 64 && small_items(br.children).len() <= 16 {
+                lemma_refs_eq(a, a2, dm, i, small_items(br.children).len());
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_refs_eq(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, i: nat, k: nat)
+    requires
+        same_shape(a, a2),
+        a.nodes_view().contains_key(i),
+    ensures
+        branch_refs(a, dm, i, k) == branch_refs(a2, dm, i, k),
+    decreases ref_measure(a, dm, i), k,
+{
+    assert(a2.nodes_view().contains_key(i));
+    assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    if k == 0 || !(a.nodes_view()[i] is Branch) || dm[i] >= 64
+        || k > small_items(a.nodes_view()[i].branch_spec().children).len() {
+    } else {
+        lemma_refs_eq(a, a2, dm, i, (k - 1) as nat);
+        let c = small_items(a.nodes_view()[i].branch_spec().children)[k - 1];
+        lemma_child_ref_eq(a, a2, dm, i, c);
+    }
+}
+
+proof fn lemma_child_ref_eq(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, i: nat, c: BranchChild)
+    requires
+        same_shape(a, a2),
+        a.nodes_view().contains_key(i),
+    ensures
+        child_ref_of(a, dm, i, c) == child_ref_of(a2, dm, i, c),
+    decreases ref_measure(a, dm, i), 0int,
+{
+    assert(a2.nodes_view().contains_key(i));
+    assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    if !c.is_blinded_spec() && a.nodes_view()[i] is Branch && dm[i] < 64
+        && a.nodes_view().contains_key(c.slot()) && dm[c.slot()] == dm[i] + 1 {
+        lemma_ref_eq(a, a2, dm, c.slot());
+    }
+}
+
+/// [`branch_refs`] lists the children's references.
+proof fn lemma_branch_refs_index(a: NodeArena, dm: IMap<nat, nat>, i: nat, k: nat)
+    requires
+        a.nodes_view()[i] is Branch,
+        dm[i] < 64,
+        k <= small_items(a.nodes_view()[i].branch_spec().children).len(),
+    ensures
+        branch_refs(a, dm, i, k).len() == k,
+        forall|j: int| 0 <= j < k ==> #[trigger] branch_refs(a, dm, i, k)[j]
+            == child_ref_of(a, dm, i, small_items(a.nodes_view()[i].branch_spec().children)[j]),
+    decreases k,
+{
+    if k > 0 {
+        lemma_branch_refs_index(a, dm, i, (k - 1) as nat);
+    }
+}
+
+/// Encoding keeps the trie shape and the cache coherent.
+proof fn lemma_evolves_shape(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>)
+    requires
+        trie_shape(a, dm),
+        same_shape(a, a2),
+    ensures
+        trie_shape(a2, dm),
+{
+    lemma_shape_eq_trie_shape(a, a2, dm);
+}
+
+/// A child is done when the walk need not visit it: it is blinded, a leaf, or cached.
+spec fn done(a: NodeArena, c: BranchChild) -> bool {
+    c.is_blinded_spec() || a.nodes_view()[c.slot()] is Leaf || is_cached(a.nodes_view()[c.slot()])
+}
+
+/// Entry `i` of the walk's stack is a branch whose children before the one being visited, entry
+/// `i + 1`, are done.
+spec fn link_ok(a: NodeArena, s: Seq<ArenaCursorStackEntry>, i: int) -> bool {
+    let e = s[i];
+    let nd = e.next_dense() as int;
+    &&& branch_idx_spec(a, e.idx()) is Some
+    &&& 1 <= nd <= num_children(a, e)
+    &&& !dense_child(a, e, nd - 1).is_blinded_spec()
+    &&& s[i + 1].idx().slot() == dense_child(a, e, nd - 1).slot()
+    &&& forall|k: int| 0 <= k < nd - 1 ==> done(a, #[trigger] dense_child(a, e, k))
+}
+
+/// The state of the hashing walk in [`hash_trie`] between two calls to [`ArenaCursor::next`].
+spec fn hash_walk(a: NodeArena, dm: IMap<nat, nat>, root: Index, s: Seq<ArenaCursorStackEntry>, pend: bool) -> bool {
+    &&& stack_labeled(a, s, dm)
+    &&& forall|i: int| 0 <= i < s.len() - 1 ==> #[trigger] link_ok(a, s, i)
+    &&& s.len() == 0 ==> !pend && is_cached(a.nodes_view()[root.slot()])
+    &&& s.len() > 0 ==> s[0].idx() == root
+    &&& s.len() > 0 && pend ==> is_cached(a.nodes_view()[s.last().idx().slot()])
+    &&& s.len() > 0 && !pend ==> s.len() == 1 && s[0].next_dense() == 0
+        && branch_idx_spec(a, root) is Some
+}
+
+/// Evolving the arena keeps every link: the branches are the same and done children stay done.
+proof fn lemma_link_evolves(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStackEntry>, i: int)
+    requires
+        evolves(a, a2),
+        0 <= i < s.len() - 1,
+        a.nodes_view().contains_key(s[i].idx().slot()),
+        link_ok(a, s, i),
+        branch_idx_spec(a, s[i].idx()) matches Some(b) && a.nodes_view().contains_key(b.slot()),
+        forall|k: int| 0 <= k < num_children(a, s[i]) && !(#[trigger] dense_child(a, s[i], k)).is_blinded_spec()
+            ==> a.nodes_view().contains_key(dense_child(a, s[i], k).slot()),
+    ensures
+        link_ok(a2, s, i),
+{
+    let e = s[i];
+    assert(shape_eq(a.nodes_view()[e.idx().slot()], a2.nodes_view()[e.idx().slot()]));
+    let b = branch_idx_spec(a, e.idx())->Some_0;
+    assert(shape_eq(a.nodes_view()[b.slot()], a2.nodes_view()[b.slot()]));
+    assert(branch_idx_spec(a2, e.idx()) == Some(b));
+    assert(entry_children(a2, e) == entry_children(a, e));
+    assert forall|k: int| 0 <= k < e.next_dense() - 1 implies done(a2, #[trigger] dense_child(a2, e, k)) by {
+        assert(dense_child(a2, e, k) == dense_child(a, e, k));
+        assert(done(a, dense_child(a, e, k)));
+        let c = dense_child(a, e, k);
+        if !c.is_blinded_spec() {
+            assert(a.nodes_view().contains_key(c.slot()));
+            assert(shape_eq(a.nodes_view()[c.slot()], a2.nodes_view()[c.slot()]));
+        }
+    }
+}
+
+/// After [`ArenaCursor::next`], every entry of the stack is labelled, each link is in order, the
+/// head's children before where it resumed are done, and a non-branch head was just descended into.
+proof fn lemma_walk_links(
+    a: NodeArena,
+    dm: IMap<nat, nat>,
+    root: Index,
+    s: Seq<ArenaCursorStackEntry>,
+    pend: bool,
+    s1: Seq<ArenaCursorStackEntry>,
+    s2: Seq<ArenaCursorStackEntry>,
+)
+    requires
+        trie_shape(a, dm),
+        subtries_cached(a),
+        hash_walk(a, dm, root, s, pend),
+        s1 == if pend { s.drop_last() } else { s },
+        s1.len() > 0,
+        walked(should_descend_for_hash, a, s1, s2),
+    ensures
+        stack_labeled(a, s2, dm),
+        forall|i: int| 0 <= i < s2.len() - 1 ==> #[trigger] link_ok(a, s2, i),
+        s2[0].idx() == root,
+        forall|k: int| 0 <= k < start_of(s1, s2, s2.len() - 1)
+            ==> done(a, #[trigger] dense_child(a, s2.last(), k)),
+        branch_idx_spec(a, s2.last().idx()) is None ==> s2.len() > s1.len(),
+{
+    let h = s1.len() - 1;
+    assert(stack_labeled(a, s1, dm)) by {
+        assert forall|i: int| 0 <= i < s1.len() implies
+            a.nodes_view().contains_key((#[trigger] s1[i]).idx().slot()) by {
+            assert(s1[i] == s[i]);
+        }
+    }
+    lemma_walked_labeled(a, dm, s1, s2, s2.len() as int);
+    // The children of entry `h` before where it resumed are done.
+    assert forall|k: int| 0 <= k < s1[h].next_dense() implies done(a, #[trigger] dense_child(a, s1[h], k)) by {
+        if pend {
+            assert(s1[h] == s[h]);
+            assert(link_ok(a, s, h));
+            if k == s[h].next_dense() - 1 {
+                assert(s[h + 1] == s.last());
+            }
+        }
+    }
+    assert forall|i: int| 0 <= i < s2.len() - 1 implies #[trigger] link_ok(a, s2, i) by {
+        if i < h {
+            assert(link_ok(a, s, i));
+            assert(s1[i] == s[i] && s1[i + 1] == s[i + 1]);
+            assert(s2[i] == s1[i]);
+            if i + 1 < h {
+                assert(s2[i + 1] == s1[i + 1]);
+            }
+        } else {
+            assert(pushed_link(should_descend_for_hash, a, s2, i, start_of(s1, s2, i)));
+            let e = s2[i];
+            assert(a.nodes_view().contains_key(e.idx().slot()));
+            lemma_declined_done(a, dm, e, i + 1, start_of(s1, s2, i), e.next_dense() - 1);
+            if i == h {
+                assert(entry_children(a, e) == entry_children(a, s1[h]));
+                assert forall|k: int| 0 <= k < start_of(s1, s2, i) implies
+                    #[trigger] dense_child(a, e, k) == dense_child(a, s1[h], k) by {}
+            }
+        }
+    }
+    let t = s2.len() - 1;
+    if t == h {
+        assert(entry_children(a, s2[t]) == entry_children(a, s1[h]));
+        assert forall|k: int| 0 <= k < start_of(s1, s2, t) implies
+            #[trigger] dense_child(a, s2.last(), k) == dense_child(a, s1[h], k) by {}
+        if pend {
+            assert(link_ok(a, s, h));
+        }
+    }
+    if h == 0 {
+        assert(s1[0] == s[0]);
+    } else {
+        assert(s2[0] == s1[0]);
+        assert(s1[0] == s[0]);
+    }
+}
+
+/// The entries `walked` pushed are labelled: each is a child of the one below it.
+proof fn lemma_walked_labeled(
+    a: NodeArena,
+    dm: IMap<nat, nat>,
+    s1: Seq<ArenaCursorStackEntry>,
+    s2: Seq<ArenaCursorStackEntry>,
+    n: int,
+)
+    requires
+        trie_shape(a, dm),
+        stack_labeled(a, s1, dm),
+        walked(should_descend_for_hash, a, s1, s2),
+        0 <= n <= s2.len(),
+    ensures
+        forall|i: int| 0 <= i < n ==> {
+            &&& a.nodes_view().contains_key((#[trigger] s2[i]).idx().slot())
+            &&& dm.contains_key(s2[i].idx().slot())
+            &&& s2[i].plen() == dm[s2[i].idx().slot()]
+        },
+        n == s2.len() ==> stack_labeled(a, s2, dm),
+    decreases n,
+{
+    if n > 0 {
+        lemma_walked_labeled(a, dm, s1, s2, n - 1);
+        let i = n - 1;
+        let h = s1.len() - 1;
+        if i < h {
+            assert(s2[i] == s1[i]);
+        } else if i == h {
+            assert(s2[i].idx() == s1[i].idx());
+        } else {
+            let p = s2[i - 1];
+            assert(pushed_link(should_descend_for_hash, a, s2, i - 1, start_of(s1, s2, i - 1)));
+            assert(node_shape(a, dm, p.idx().slot()));
+            let b = branch_idx_spec(a, p.idx())->Some_0;
+            assert(a.nodes_view().contains_key(b.slot()));
+            assert(node_shape(a, dm, b.slot()));
+            let k = p.next_dense() - 1;
+            assert(child_shape(a, dm, b.slot(), entry_children(a, p)[k]));
+        }
+    }
+}
+
+/// Encoding the walk's head keeps the walk's state, now with the head cached.
+proof fn lemma_hash_walk_evolves(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, root: Index, s2: Seq<ArenaCursorStackEntry>)
+    requires
+        trie_shape(a, dm),
+        evolves(a, a2),
+        s2.len() > 0,
+        stack_labeled(a, s2, dm),
+        forall|i: int| 0 <= i < s2.len() - 1 ==> #[trigger] link_ok(a, s2, i),
+        s2[0].idx() == root,
+        is_cached(a2.nodes_view()[s2.last().idx().slot()]),
+    ensures
+        hash_walk(a2, dm, root, s2, true),
+{
+    assert forall|i: int| 0 <= i < s2.len() - 1 implies #[trigger] link_ok(a2, s2, i) by {
+        let e = s2[i];
+        assert(link_ok(a, s2, i));
+        assert(a.nodes_view().contains_key(e.idx().slot()));
+        assert(node_shape(a, dm, e.idx().slot()));
+        let b = branch_idx_spec(a, e.idx())->Some_0;
+        assert(a.nodes_view().contains_key(b.slot()));
+        assert(node_shape(a, dm, b.slot()));
+        assert forall|k: int| 0 <= k < num_children(a, e) && !(#[trigger] dense_child(a, e, k)).is_blinded_spec()
+            implies a.nodes_view().contains_key(dense_child(a, e, k).slot()) by {
+            assert(child_shape(a, dm, b.slot(), entry_children(a, e)[k]));
+        }
+        lemma_link_evolves(a, a2, s2, i);
+    }
+    assert(stack_labeled(a2, s2, dm));
+}
+
+/// [`encode_branch`] keeps the trie shape and the cache coherent, and caches the node at `idx`.
+proof fn lemma_branch_step(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx: Index, new_epoch: TrieNodeEpoch)
+    requires
+        trie_shape(a, dm),
+        coherent(a, dm),
+        subtries_cached(a),
+        branch_ready(a, idx),
+        branch_encoded(a, a2, idx, new_epoch),
+        a2.blinded_view() =~= a.blinded_view(),
+    ensures
+        evolves(a, a2),
+        trie_shape(a2, dm),
+        coherent(a2, dm),
+        subtries_cached(a2),
+        is_cached(a2.nodes_view()[idx.slot()]),
+{
+    let b = branch_of(a, idx);
+    let ob = a.nodes_view()[b.slot()].branch_spec();
+    let cs = small_items(ob.children);
+    assert(node_shape(a, dm, idx.slot()));
+    assert(node_shape(a, dm, b.slot()));
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies
+        shape_eq(a.nodes_view()[i], a2.nodes_view()[i])
+        && (is_cached(a.nodes_view()[i]) ==> is_cached(a2.nodes_view()[i])) by {
+        if i != idx.slot() && i != b.slot() {
+            assert(leaf_step(a.nodes_view()[i], a2.nodes_view()[i], new_epoch));
+        }
+    }
+    assert(evolves(a, a2));
+    lemma_shape_eq_trie_shape(a, a2, dm);
+    assert forall|i: nat| #[trigger] a.nodes_view().contains_key(i) implies
+        ref_spec(a2, dm, i) == ref_spec(a, dm, i) by {
+        lemma_ref_eq(a, a2, dm, i);
+    }
+    // Every node but the branch and its extension keeps its encoding or is a newly encoded leaf.
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+        && i != idx.slot() && i != b.slot() implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i) by {
+        assert(leaf_step(a.nodes_view()[i], a2.nodes_view()[i], new_epoch));
+        assert(a.nodes_view().contains_key(i));
+        if a2.nodes_view()[i] != a.nodes_view()[i] {
+            assert(a2.nodes_view()[i] is Leaf);
+        }
+    }
+    // The branch.
+    alloy_trie::verus::mask::lemma_popc_below_mono(ob.state_mask@, 0, 16);
+    lemma_branch_refs_index(a2, dm, b.slot(), cs.len());
+    assert(children_refs(a2, ob) =~= branch_refs(a2, dm, b.slot(), cs.len())) by {
+        assert forall|k: int| 0 <= k < cs.len() implies
+            #[trigger] children_refs(a2, ob)[k] == branch_refs(a2, dm, b.slot(), cs.len())[k] by {
+            let c = cs[k];
+            assert(child_ready(a, idx, b, c));
+            assert(child_shape(a, dm, b.slot(), c));
+            assert(cached_ref(a2, c) is Some);
+            if !c.is_blinded_spec() {
+                assert(a2.nodes_view().contains_key(c.slot()));
+                assert(is_cached(a2.nodes_view()[c.slot()]));
+            }
+        }
+    }
+    assert(cached_bytes(a2.nodes_view()[b.slot()]) == ref_spec(a2, dm, b.slot()));
+    if idx.slot() != b.slot() {
+        assert(cached_bytes(a2.nodes_view()[idx.slot()]) == ref_spec(a2, dm, idx.slot()));
+    }
+    assert(coherent(a2, dm));
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && a2.nodes_view()[i] is Subtrie
+        implies is_cached(a2.nodes_view()[i]) by {
+        assert(a.nodes_view().contains_key(i));
+        assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    }
+}
+
+/// [`encode_blinded_extension`] keeps the trie shape and the cache coherent, and caches the node.
+proof fn lemma_ext_step(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx: Index, new_epoch: TrieNodeEpoch)
+    requires
+        trie_shape(a, dm),
+        coherent(a, dm),
+        subtries_cached(a),
+        a.nodes_view().contains_key(idx.slot()),
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= a.nodes_view().insert(idx.slot(), a2.nodes_view()[idx.slot()]),
+        blinded_extension_encoded(a.nodes_view()[idx.slot()], a2.nodes_view()[idx.slot()], new_epoch),
+    ensures
+        evolves(a, a2),
+        trie_shape(a2, dm),
+        coherent(a2, dm),
+        subtries_cached(a2),
+        is_cached(a2.nodes_view()[idx.slot()]),
+{
+    assert(evolves(a, a2));
+    lemma_shape_eq_trie_shape(a, a2, dm);
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+        implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i) by {
+        lemma_ref_eq(a, a2, dm, i);
+    }
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && a2.nodes_view()[i] is Subtrie
+        implies is_cached(a2.nodes_view()[i]) by {
+        assert(a.nodes_view().contains_key(i));
+    }
+}
+
+/// Changing a branch's trie-update masks keeps everything the walk relies on.
+proof fn lemma_masks_step(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, b: nat)
+    requires
+        trie_shape(a, dm),
+        coherent(a, dm),
+        subtries_cached(a),
+        a.nodes_view().contains_key(b),
+        masks_only(a, a2, b),
+    ensures
+        evolves(a, a2),
+        trie_shape(a2, dm),
+        coherent(a2, dm),
+        subtries_cached(a2),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+            ==> is_cached(a2.nodes_view()[i]) == is_cached(a.nodes_view()[i]),
+{
+    assert(evolves(a, a2));
+    lemma_shape_eq_trie_shape(a, a2, dm);
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+        implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i) by {
+        lemma_ref_eq(a, a2, dm, i);
+    }
+}
+
+/// `should_descend_for_hash` declined a child only when it is done.
+proof fn lemma_declined_done(a: NodeArena, dm: IMap<nat, nat>, e: ArenaCursorStackEntry, depth: int, lo: int, hi: int)
+    requires
+        trie_shape(a, dm),
+        subtries_cached(a),
+        a.nodes_view().contains_key(e.idx().slot()),
+        branch_idx_spec(a, e.idx()) is Some,
+        0 <= lo,
+        hi <= num_children(a, e),
+        declined(should_descend_for_hash, a, e, depth, lo, hi),
+    ensures
+        forall|k: int| lo <= k < hi ==> done(a, #[trigger] dense_child(a, e, k)),
+{
+    let b = branch_idx_spec(a, e.idx())->Some_0;
+    assert(node_shape(a, dm, e.idx().slot()));
+    assert(a.nodes_view().contains_key(b.slot()));
+    assert(node_shape(a, dm, b.slot()));
+    assert forall|k: int| lo <= k < hi implies done(a, #[trigger] dense_child(a, e, k)) by {
+        let c = dense_child(a, e, k);
+        assert(child_shape(a, dm, b.slot(), entry_children(a, e)[k]));
+        if !c.is_blinded_spec() {
+            assert(a.nodes_view().contains_key(c.slot()));
+        }
+    }
+}
+
+/// The node at `idx` is ready for [`encode_branch`] once all its children are done.
+proof fn lemma_ready(a: NodeArena, dm: IMap<nat, nat>, e: ArenaCursorStackEntry)
+    requires
+        trie_shape(a, dm),
+        subtries_cached(a),
+        a.nodes_view().contains_key(e.idx().slot()),
+        branch_idx_spec(a, e.idx()) is Some,
+        forall|k: int| 0 <= k < num_children(a, e) ==> done(a, #[trigger] dense_child(a, e, k)),
+    ensures
+        branch_ready(a, e.idx()),
+{
+    let idx = e.idx();
+    let b = branch_idx_spec(a, idx)->Some_0;
+    assert(node_shape(a, dm, idx.slot()));
+    assert(a.nodes_view().contains_key(b.slot()));
+    assert(node_shape(a, dm, b.slot()));
+    assert(branch_of(a, idx) == b);
+    let br = a.nodes_view()[b.slot()].branch_spec();
+    assert forall|k: int| 0 <= k < small_items(br.children).len()
+        implies child_ready(a, idx, b, #[trigger] small_items(br.children)[k]) by {
+        assert(dense_child(a, e, k) == small_items(br.children)[k]);
+        assert(done(a, dense_child(a, e, k)));
+        assert(child_shape(a, dm, b.slot(), small_items(br.children)[k]));
+    }
+}
+
 } // verus!
 
 /// Returns whether a node should contribute a bit in its parent's tree mask.
@@ -687,6 +1769,16 @@ fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
 }
 
 /// Returns whether an extension (possibly a subtrie root) has a blinded backing branch.
+// Trusted by Verus: verified code does not look inside subtries.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        arena.wf(),
+        arena.nodes_view().contains_key(idx.slot()),
+    ensures
+        !(arena.nodes_view()[idx.slot()] is Subtrie) ==> r == (arena.nodes_view()[idx.slot()]
+            matches ArenaSparseNode::Extension { child: ExtensionChild::Blinded(_), .. }),
+))]
 fn has_blinded_branch(arena: &NodeArena, idx: Index) -> bool {
     match &arena[idx] {
         ArenaSparseNode::Extension { child, .. } => matches!(child, ExtensionChild::Blinded(_)),
@@ -1808,126 +2900,8 @@ impl ArenaParallelSparseTrie {
         buffers: &mut ArenaTrieBuffers,
         new_epoch: TrieNodeEpoch,
     ) -> RlpNode {
-        let cursor = &mut buffers.cursor;
-        let rlp_buf = &mut buffers.rlp_buf;
-        let rlp_node_buf = &mut buffers.rlp_node_buf;
-        let updates = &mut buffers.updates;
-
-        rlp_node_buf.clear();
-
-        // Step 1: Handle trivial roots that don't need the stack-based walk.
-        // Empty roots and leaves are encoded in place. Already-cached branches need no work.
-        // Only dirty branches enter the main loop below.
-        if has_blinded_branch(arena, root) {
-            encode_blinded_extension(arena, root, rlp_buf, new_epoch);
-            return node_state_ref(arena, root)
-                .and_then(ArenaSparseNodeState::cached_rlp_node)
-                .expect("extension was encoded")
-                .clone();
-        }
-        match &arena[root] {
-            ArenaSparseNode::EmptyRoot { state } => {
-                let node_epoch = match state {
-                    ArenaSparseNodeState::Cached { epoch, .. } => *epoch,
-                    ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
-                    ArenaSparseNodeState::Dirty => new_epoch,
-                };
-                let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
-                *arena[root].state_mut() =
-                    ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
-                return rlp_node
-            }
-            ArenaSparseNode::Leaf { .. } => {
-                encode_leaf(arena, root, rlp_buf, rlp_node_buf, new_epoch);
-                return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
-            }
-            ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. } => {
-                if let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) =
-                    node_state_ref(arena, root)
-                {
-                    let rlp_node = rlp_node.clone();
-                    return rlp_node;
-                }
-            }
-            ArenaSparseNode::Subtrie(_) | ArenaSparseNode::TakenSubtrie | ArenaSparseNode::Free => {
-                unreachable!("Subtrie/TakenSubtrie/Free cannot be a subtrie's root");
-            }
-        }
-
-        cursor.reset(arena, root, base_path);
-
-        // Step 2: Walk dirty branches depth-first using `cursor.next`. Only dirty branches
-        // are descended into; all other children (leaves, cached branches, blinded, subtries)
-        // are encoded when their parent branch is popped.
-        loop {
-            let result = cursor.next(&mut *arena, |_, node| {
-                matches!(node, ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. }) &&
-                    !node.is_cached()
-            });
-
-            match result {
-                NextResult::Done => break,
-                NextResult::NonBranch => {
-                    let idx = cursor.head().expect("cursor is non-empty").index;
-                    encode_blinded_extension(arena, idx, rlp_buf, new_epoch);
-                    continue;
-                }
-                NextResult::Branch => {}
-            };
-
-            let head_idx = cursor.head().expect("cursor is non-empty").index;
-            let head_path = cursor.head_path();
-
-            // The branch at `head_idx` is exhausted. All its dirty child branches
-            // have already been encoded and cached. Collect all children's RLP nodes
-            // and encode the branch.
-            trace!(
-                target: TRACE_TARGET,
-                branch_path = ?head_path,
-                branch_short_key = ?arena[head_idx].extension_key(),
-                state_mask = ?branch_data(arena, head_idx).state_mask,
-                "Calculating branch RlpNode",
-            );
-
-            let prev_branch_masks = branch_data(arena, head_idx).branch_masks;
-            let (short_key, state_mask, was_dirty) =
-                encode_branch(arena, head_idx, rlp_buf, rlp_node_buf, new_epoch);
-            let new_branch_masks = Self::get_branch_masks(arena, branch_data(arena, head_idx));
-            branch_data_mut(arena, head_idx).branch_masks = new_branch_masks;
-
-            trace!(
-                target: TRACE_TARGET,
-                path = ?head_path,
-                short_key = ?arena[head_idx].short_key(),
-                children = ?state_mask.iter().zip(rlp_node_buf.iter()).collect::<Vec<_>>(),
-                rlp_node = ?node_state_ref(arena, head_idx).and_then(ArenaSparseNodeState::cached_rlp_node),
-                "Calculated branch RlpNode",
-            );
-
-            // Record trie updates for dirty branches only.
-            // Skip the root node (empty logical path) as PST does.
-            if let Some(trie_updates) = updates.as_mut().filter(|_| was_dirty) {
-                let mut logical_path = head_path;
-                logical_path.extend(&short_key);
-
-                if !logical_path.is_empty() {
-                    if !prev_branch_masks.is_empty() && new_branch_masks.is_empty() {
-                        trie_updates.updated_nodes.remove(&logical_path);
-                        trie_updates.removed_nodes.insert(logical_path);
-                    } else if !new_branch_masks.is_empty() {
-                        let compact = branch_data(arena, head_idx).branch_node_compact(arena);
-                        trie_updates.updated_nodes.insert(logical_path, compact);
-                        trie_updates.removed_nodes.remove(&logical_path);
-                    }
-                }
-            }
-        }
-
-        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
-        else {
-            panic!("root must be cached after update_cached_rlp");
-        };
-        rlp_node.clone()
+        let ArenaTrieBuffers { cursor, updates, rlp_buf, rlp_node_buf } = buffers;
+        hash_trie(arena, root, base_path, cursor, rlp_buf, rlp_node_buf, updates, new_epoch)
     }
 
     /// Immutable traversal to find a leaf value at `full_path` starting from `root` in `arena`.

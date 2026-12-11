@@ -34,12 +34,24 @@ use reth_trie_common::{BranchNodeMasks, Nibbles};
 use smallvec::SmallVec;
 use vstd::prelude::*;
 
+/// TRUSTED: under Verus, `trace!` compiles to nothing. Log statements only format their arguments,
+/// so they cannot change what verified code computes.
+macro_rules! trace {
+    ($($t:tt)*) => {};
+}
+pub(crate) use trace;
+
 verus! {
 
 /// Opaque: a branch's tree and hash masks, used only when persisting trie updates.
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExBranchNodeMasks(BranchNodeMasks);
+
+/// Opaque: the trie updates recorded while hashing.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSparseTrieUpdates(crate::SparseTrieUpdates);
 
 /// TRUSTED: `SmallVec::insert` shifts the items from `index` on up by one and puts `element` at
 /// `index`; an index past the end panics.
@@ -77,6 +89,32 @@ pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::len ](v: &SmallVec<
 pub assume_specification[ <Nibbles as Default>::default ]() -> (r: Nibbles)
     ensures
         nibbles(r).len() == 0,
+;
+
+/// TRUSTED: `Nibbles::truncate` keeps the first `new_len` nibbles; a longer length panics.
+pub assume_specification[ Nibbles::truncate ](n: &mut Nibbles, new_len: usize)
+    requires
+        new_len <= nibbles(*old(n)).len(),
+    ensures
+        nibbles(*final(n)) == nibbles(*old(n)).take(new_len as int),
+;
+
+/// TRUSTED: `Nibbles::extend` appends `other`; a result longer than 64 nibbles panics.
+pub assume_specification[ Nibbles::extend ](n: &mut Nibbles, other: &Nibbles)
+    requires
+        nibbles(*old(n)).len() + nibbles(*other).len() <= 64,
+    ensures
+        nibbles(*final(n)) == nibbles(*old(n)) + nibbles(*other),
+;
+
+/// TRUSTED: `Nibbles::push_unchecked` appends a nibble to a path shorter than 64 nibbles. A full
+/// path breaks `Nibbles`' length invariant, so verified callers must rule it out.
+pub assume_specification[ Nibbles::push_unchecked ](n: &mut Nibbles, nibble: u8)
+    requires
+        nibbles(*old(n)).len() < 64,
+        nibble < 16,
+    ensures
+        nibbles(*final(n)) == nibbles(*old(n)).push(nibble),
 ;
 
 /// TRUSTED: `Nibbles::is_empty` tests for the empty path.
