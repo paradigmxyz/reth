@@ -779,19 +779,12 @@ impl BlobsBackup {
         if !tx.is_eip4844() {
             return T::try_from_consensus(tx).ok()
         }
-        let sidecar = match reth_fs_util::read(self.path(*tx.tx_hash())) {
-            Ok(sidecar) => sidecar,
-            // A sidecar is missing if the shutdown ended before it was written.
-            Err(FsPathError::Read { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return None
-            }
-            Err(err) => {
-                warn!(target: "txpool", %err, "Failed to read saved blob sidecar");
-                return None
-            }
-        };
+        // The backup is best-effort, so a blob tx without a readable sidecar is skipped.
+        let sidecar = reth_fs_util::read(self.path(*tx.tx_hash()))
+            .inspect_err(
+                |err| warn!(target: "txpool", %err, "Skipping blob tx without a saved sidecar"),
+            )
+            .ok()?;
         StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
     }
 
