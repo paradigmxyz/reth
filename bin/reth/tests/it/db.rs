@@ -11,6 +11,7 @@ use reth_db::{
 };
 use reth_primitives_traits::StorageEntry;
 use serde_json::{json, Value};
+use std::io::Write;
 
 fn db_get_mdbx(datadir: &str, table: &str, key: &str, args: &[&str]) -> String {
     let mut cmd = vec!["db", "--chain", "dev", "--datadir", datadir, "get", "mdbx", table, key];
@@ -221,6 +222,52 @@ fn db_get_static_file_storage_changesets_by_address() {
     assert_eq!(get(first), json!([row(first, 0), row(first, 1), row(first, 2)]));
     assert_eq!(get(second), json!([row(second, 0)]));
     assert_eq!(get(Address::with_last_byte(3)), json!([]));
+}
+
+#[test]
+fn db_checkpoints_and_settings_before_static_file_repair() {
+    for storage_v2 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        let run = |cmd, args: &[&str]| {
+            reth_ok(&[&[cmd, "--chain", "dev", "--datadir", datadir], args].concat())
+        };
+        run(
+            "init",
+            &[&format!("--storage.v2={storage_v2}"), "--static-files.blocks-per-file.headers=100"],
+        );
+        run(
+            "db",
+            &[
+                "prune-checkpoints",
+                "set",
+                "--segment",
+                "receipts",
+                "--block-number",
+                "0",
+                "--mode",
+                "full",
+            ],
+        );
+
+        // Model an interrupted append: the header data extends beyond the last committed offset.
+        let path = dir.path().join("static_files/static_file_headers_0_99");
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0]).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            run("db", &["stage-checkpoints", "get", "--stage", "execution"]).trim_end(),
+            "Execution: Some(StageCheckpoint { block_number: 0, stage_checkpoint: None })"
+        );
+        assert_eq!(
+            run("db", &["prune-checkpoints", "get", "--segment", "receipts"]),
+            "  Segment:      Receipts\n  Block Number: 0\n  Tx Number:    -\n  Prune Mode:   Full\n"
+        );
+        assert_eq!(
+            run("db", &["settings", "get"]),
+            format!("Current storage settings:\nStorageSettings {{\n    storage_v2: {storage_v2},\n}}\n")
+        );
+        assert_eq!(fs::metadata(path).unwrap().len(), len);
+    }
 }
 
 #[test]
