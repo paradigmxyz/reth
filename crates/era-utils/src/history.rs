@@ -660,6 +660,9 @@ where
         Bound::Unbounded => None,
     };
 
+    // Hash of the last block imported by this call, the parent of the next one.
+    let mut parent_hash = None;
+
     for block in &mut iter {
         let (header, body, receipts) = block?;
         let number = header.number();
@@ -688,12 +691,25 @@ where
 
         // Header and body are only written for new blocks, when backfilling receipts onto an
         // earlier import the block already has both persisted.
+        let hash = header.hash_slow();
         if number > policy.headers_tip {
-            let hash = header.hash_slow();
+            // The checksums come from the same source as the files, and receipts and execution are
+            // only checked against these headers, so the hash chain is what ties a new block to
+            // the canonical chain.
+            let parent = match parent_hash {
+                Some(hash) => Some(hash),
+                None => provider.block_hash(number - 1)?,
+            };
+            if parent != Some(header.parent_hash()) {
+                eyre::bail!(
+                    "block {number} in this ERA file does not build on block {}",
+                    number - 1
+                );
+            }
             writer.append_header(&header, &hash)?;
             provider.append_block_bodies(vec![(header.number(), Some(&body))])?;
             hash_collector.insert(hash, number)?;
-        } else if provider.block_hash(number)? != Some(header.hash_slow()) {
+        } else if provider.block_hash(number)? != Some(hash) {
             // Receipts are verified against the source header, so it must be the block already
             // persisted at this height, not merely a self-consistent one.
             eyre::bail!(
@@ -701,6 +717,7 @@ where
                  that height"
             );
         }
+        parent_hash = Some(hash);
 
         if let Some(receipts_writer) = receipts_writer.as_deref_mut() {
             if let Some(receipts) = receipts.as_deref() {
@@ -883,7 +900,8 @@ mod tests {
     use super::*;
     use crate::{export, ExportConfig};
     use alloy_consensus::{
-        Eip658Value, Header, Receipt as RlpReceipt, ReceiptWithBloom, TxLegacy, TxType,
+        constants::MAINNET_GENESIS_HASH, Eip658Value, Header, Receipt as RlpReceipt,
+        ReceiptWithBloom, TxLegacy, TxType,
     };
     use alloy_primitives::{Address, Bytes, Log, Signature, B256};
     use reth_db_common::init::init_genesis;
@@ -902,8 +920,8 @@ mod tests {
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
             MockEthProvider,
         },
-        DatabaseProviderFactory, ReceiptProvider, StageCheckpointReader, StaticFileProviderFactory,
-        StaticFileSegment, StaticFileWriter,
+        ChainSpecProvider, DatabaseProviderFactory, ReceiptProvider, StageCheckpointReader,
+        StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use reth_prune_types::{PruneMode, PruneModes, ReceiptsLogPruneConfig};
     use std::{cell::Cell, path::Path};
@@ -962,6 +980,19 @@ mod tests {
         .with_receipts(CompressedSlimReceipts::from_receipts(receipts).unwrap())
     }
 
+    /// Builds headers numbered `numbers`, the first a child of `parent_hash` and each next a child
+    /// of the one before.
+    fn linked_headers(
+        mut parent_hash: B256,
+        numbers: impl IntoIterator<Item = u64>,
+    ) -> impl Iterator<Item = Header> {
+        numbers.into_iter().map(move |number| {
+            let header = Header { number, parent_hash, ..Default::default() };
+            parent_hash = header.hash_slow();
+            header
+        })
+    }
+
     struct TestEra;
 
     impl<R> EraBlockReader<Header, BlockBody, R> for TestEra {
@@ -970,9 +1001,8 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([1, 2].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), None))
-            }))
+            Ok(linked_headers(MAINNET_GENESIS_HASH, [1, 2])
+                .map(|header| Ok((header, BlockBody::default(), None))))
         }
     }
 
@@ -985,9 +1015,8 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([1, 2].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), Some(vec![])))
-            }))
+            Ok(linked_headers(MAINNET_GENESIS_HASH, [1, 2])
+                .map(|header| Ok((header, BlockBody::default(), Some(vec![])))))
         }
     }
 
@@ -1000,9 +1029,9 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([101, 102].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), Some(vec![])))
-            }))
+            let genesis_hash = Header { number: 100, ..Default::default() }.hash_slow();
+            Ok(linked_headers(genesis_hash, [101, 102])
+                .map(|header| Ok((header, BlockBody::default(), Some(vec![])))))
         }
     }
 
@@ -1022,7 +1051,7 @@ mod tests {
             >,
         > {
             Ok(std::iter::once(Ok((
-                Header { number: 1, ..Default::default() },
+                Header { number: 1, parent_hash: MAINNET_GENESIS_HASH, ..Default::default() },
                 BlockBody::default(),
                 Some(vec![reth_ethereum_primitives::Receipt {
                     tx_type: alloy_consensus::TxType::Legacy,
@@ -1197,8 +1226,10 @@ mod tests {
         {
             let mut writer =
                 static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
-            let genesis = Header::default();
+            let genesis = pf.chain_spec().genesis_header().clone();
             writer.append_header(&genesis, &genesis.hash_slow()).unwrap();
+            // Commit genesis like `init_genesis` does, so the import can read the parent hash.
+            writer.commit().unwrap();
 
             let meta = TestMeta { marked: Cell::new(false) };
             process::<TestEra, _, Block, _, _>(
@@ -1264,6 +1295,8 @@ mod tests {
             writer
                 .append_header_direct(&genesis, genesis.difficulty, &genesis.hash_slow())
                 .unwrap();
+            // Commit genesis like `init_genesis` does, so the import can read the parent hash.
+            writer.commit().unwrap();
 
             let meta = TestMeta { marked: Cell::new(false) };
             process::<TestEraWithNonZeroGenesis, _, Block, _, _>(
@@ -1443,6 +1476,54 @@ mod tests {
     }
 
     #[test]
+    fn process_iter_rejects_unlinked_headers() {
+        let pf = create_test_provider_factory();
+        init_genesis(&pf).unwrap();
+
+        // `None` links the block to the hash of the persisted chain tip or the block before it.
+        for parents in [
+            // The first block doesn't build on the persisted chain.
+            [Some(B256::repeat_byte(0xab)), None],
+            // The second block doesn't build on the first one.
+            [None, Some(B256::repeat_byte(0xab))],
+        ] {
+            let static_file_provider = pf.static_file_provider();
+            let mut writer =
+                static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
+            let provider = pf.database_provider_rw().unwrap();
+            let folder = tempdir().unwrap();
+            let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
+
+            let mut parent_hash = provider.block_hash(0).unwrap().unwrap();
+            let blocks: Vec<eyre::Result<EraBlock<Header, BlockBody, Receipt>>> = [1u64, 2]
+                .into_iter()
+                .zip(parents)
+                .map(|(number, parent)| {
+                    let header = Header {
+                        number,
+                        parent_hash: parent.unwrap_or(parent_hash),
+                        ..Default::default()
+                    };
+                    parent_hash = header.hash_slow();
+                    Ok((header, BlockBody::default(), None))
+                })
+                .collect();
+
+            let result = process_iter::<_, Block, _, _>(
+                blocks.into_iter(),
+                &mut writer,
+                None,
+                &provider,
+                &mut hash_collector,
+                0..,
+                ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| false },
+            );
+
+            assert!(result.is_err(), "unlinked headers were imported: {result:?}");
+        }
+    }
+
+    #[test]
     fn process_iter_errors_when_receipts_missing() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1459,7 +1540,11 @@ mod tests {
         // headers/bodies without them.
         let blocks: Vec<
             eyre::Result<EraBlock<Header, BlockBody, reth_ethereum_primitives::Receipt>>,
-        > = vec![Ok((Header { number: 1, ..Default::default() }, BlockBody::default(), None))];
+        > = vec![Ok((
+            Header { number: 1, parent_hash: MAINNET_GENESIS_HASH, ..Default::default() },
+            BlockBody::default(),
+            None,
+        ))];
 
         let result = process_iter::<_, Block, _, _>(
             blocks.into_iter(),
@@ -1609,7 +1694,8 @@ mod tests {
         let folder = tempdir().unwrap();
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        let (header, body, receipt) = block_with_one_receipt(1);
+        let (mut header, body, receipt) = block_with_one_receipt(1);
+        header.parent_hash = MAINNET_GENESIS_HASH;
         let provider = pf.database_provider_rw().unwrap();
         {
             let mut writer =
@@ -1646,7 +1732,8 @@ mod tests {
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
         // Right receipt count, wrong contents: only the recomputed root catches this.
-        let (header, body, receipt) = block_with_one_receipt(1);
+        let (mut header, body, receipt) = block_with_one_receipt(1);
+        header.parent_hash = MAINNET_GENESIS_HASH;
         let tampered = Receipt { cumulative_gas_used: 42_000, ..receipt };
 
         let provider = pf.database_provider_rw().unwrap();
