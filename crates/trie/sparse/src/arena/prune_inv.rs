@@ -2,12 +2,14 @@
 //! fresh arena and turns the pruned ones into blinded stubs holding their cached references.
 
 use super::{
-    cached_bytes, child_shape,
+    branch_refs, cached_bytes, child_ref_of, child_shape,
     cursor::branch_idx_spec,
     ext_key_of, is_cached,
     node_arena::{tag_bound, BlindedMarks},
-    node_shape,
-    update_proofs::{node_parents, sub_inv_at},
+    node_shape, node_state_spec, ref_measure, ref_spec,
+    root_proofs::canon,
+    short_key_of, trie_shape,
+    update_proofs::{leaves_full, node_parents, parents_ok, real_nodes, sub_inv, sub_inv_at},
     ArenaSparseNode, BranchChild, CopyFrame, ExtensionChild, Index, NodeArena,
 };
 use alloy_trie::verus::{
@@ -1877,6 +1879,604 @@ pub(super) proof fn lemma_step_move(
     lemma_move_nrel(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
     lemma_move_frames(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
     lemma_move_rest(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
+}
+
+/// What [`super::copy_retained`] requires: `arena` holds the subtrie at `root` with every node
+/// cached, and `new_arena` is empty, has adopted its side table, and has room for a stub per node.
+pub(super) open spec fn copy_req(new_arena: NodeArena, arena: NodeArena, root: Index, plen: nat) -> bool {
+    &&& new_arena.wf()
+    &&& arena.wf()
+    &&& new_arena.nodes_view().is_empty()
+    &&& new_arena.room() == tag_bound()
+    &&& sub_inv(arena.with_side_table(new_arena), root, plen)
+    &&& all_cached(arena)
+    &&& new_arena.blinded_room() >= arena.slot_count()
+}
+
+/// A labelling and parent map for which `sub_inv_at` holds, if one does.
+pub(super) open spec fn sub_witness(a0: NodeArena, root: nat, plen: nat) -> (IMap<nat, nat>, IMap<nat, nat>) {
+    choose|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a0, w.0, w.1, root, plen)
+}
+
+/// What [`copy_req`] gives the walk.
+pub(super) proof fn lemma_copy_req(new_arena: NodeArena, arena: NodeArena, root: Index, plen: nat)
+    requires
+        copy_req(new_arena, arena, root, plen),
+    ensures
+        ({
+            let a0 = arena.with_side_table(new_arena);
+            let w = sub_witness(a0, root.slot(), plen);
+            &&& copy_base(a0, w.0, w.1, root.slot(), plen, new_arena.blinded_room())
+            &&& a0.wf()
+            &&& a0.nodes_view() == arena.nodes_view()
+            &&& a0.blinded_view() == new_arena.blinded_view()
+            &&& a0.slot_count() == arena.slot_count()
+            &&& moveable(arena, root.slot())
+            &&& w.0[root.slot()] == plen
+            &&& arena.nodes_view()[root.slot()] is Extension
+                ==> plen + ext_key_of(arena.nodes_view()[root.slot()]).len() < 64
+            &&& retained_ready_of(a0, root.slot())
+        }),
+{
+    let a0 = arena.with_side_table(new_arena);
+    arena.lemma_with_side_table(new_arena);
+    let w = sub_witness(a0, root.slot(), plen);
+    assert(sub_inv_at(a0, w.0, w.1, root.slot(), plen));
+    assert(node_shape(a0, w.0, root.slot()));
+    assert(super::root_proofs::node_canon(a0.nodes_view()[root.slot()]));
+}
+
+/// An old extension's revealed child is a branch.
+pub(super) open spec fn retained_ready_of(a0: NodeArena, o: nat) -> bool {
+    a0.nodes_view()[o] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. }
+        ==> a0.nodes_view().contains_key(b.slot()) && a0.nodes_view()[b.slot()] is Branch
+}
+
+/// Before the walk: the root moved to slot `r` and maybe has a frame.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_init(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    d0: NodeArena,
+    s0: NodeArena,
+    a1: NodeArena,
+    s1: NodeArena,
+    mk: BlindedMarks,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+)
+    requires
+        copy_base(a0, dm, pm, root, plen, d0.blinded_room()),
+        d0.wf(),
+        d0.nodes_view().is_empty(),
+        d0.room() == tag_bound(),
+        d0.blinded_view() == a0.blinded_view(),
+        s0.wf(),
+        s0.nodes_view() == a0.nodes_view(),
+        a1.wf(),
+        s1.wf(),
+        moved(d0, s0, a1, s1, root, r.slot()),
+        nibbles(path).len() == plen,
+        prepared(a1, r, path, nf),
+    ensures
+        ({
+            let n = a0.nodes_view()[root];
+            let g = g_moved(IMap::empty(), a1, n, root, r.slot());
+            &&& cinv(
+                a0,
+                dm,
+                pm,
+                root,
+                d0.blinded_room(),
+                a1,
+                s1,
+                mk,
+                g,
+                h_moved(IMap::empty(), a1, n, root, r.slot()),
+                rm_moved(IMap::empty(), a1, r),
+                drained_i(a0, root),
+                move_count(n) as nat,
+                0,
+                st_pushed(Seq::empty(), nf),
+            )
+            &&& g.contains_key(r.slot())
+            &&& g[r.slot()] == root
+        }),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+
+    let n = a0.nodes_view()[root];
+    let e0: IMap<nat, nat> = IMap::empty();
+    let g = g_moved(e0, a1, n, root, r.slot());
+    let h = h_moved(e0, a1, n, root, r.slot());
+    let rm = rm_moved(IMap::empty(), a1, r);
+    let gone = drained_i(a0, root);
+    let st = st_pushed(Seq::empty(), nf);
+    let rmv = drained(a0, root);
+    let br0 = d0.blinded_room();
+    assert(sub_inv_at(a0, dm, pm, root, plen));
+    assert(node_shape(a0, dm, root));
+    assert(node_parents(a0, pm, root));
+    let gone_e: Set<int> = Set::empty();
+    assert(s0.nodes_view().contains_key(root));
+    assert(pend_ok(s0, a0, root));
+    lemma_gone_grow(a0, dm, pm, root, plen, s0, gone_e, root);
+    assert(gone_e + drained_i(a0, root) =~= gone);
+    a1.lemma_dom_bound(r.slot());
+    assert forall|y: nat| #[trigger] s1.nodes_view().contains_key(y) <==> s0.nodes_view().contains_key(y) && !rmv.contains(y) by {}
+    assert forall|y: nat| #[trigger] rmv.contains(y) implies dm[y] <= dm[match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => e.slot(),
+        _ => root,
+    }] by {}
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => {
+            lemma_fresh_kids(a0, dm, pm, root, plen, br0, s0, e0, gone_e, e.slot(), s1, rmv);
+        },
+        ArenaSparseNode::Branch(_) => {
+            lemma_fresh_kids(a0, dm, pm, root, plen, br0, s0, e0, gone_e, root, s1, rmv);
+        },
+        _ => {},
+    }
+    assert forall|x: nat| #[trigger] g.contains_key(x) <==> a1.nodes_view().contains_key(x) by {}
+    assert forall|x: nat| #[trigger] a1.nodes_view().contains_key(x) implies nrel(a1, s1, a0, g, rm, mk, x) by {}
+    if let Some(f) = nf {
+        let b = branch_idx_spec(a1, r)->Some_0.slot();
+        assert(st[0] == f);
+        assert(frame_ok(a1, dm, g, rm, f));
+        assert forall|j: int| 0 <= j < st.len() implies frame_ok(a1, dm, g, rm, #[trigger] st[j]) by {}
+        assert forall|x: nat| #[trigger] a1.nodes_view().contains_key(x) && a1.nodes_view()[x] is Branch
+            implies rm.contains_key(x) && (rm[x] != 0 ==> on_stack(a1, st, x)) by {
+            assert(frame_branch(a1, st[0]) == b);
+        }
+    }
+    assert forall|y: nat| #[trigger] h.contains_key(y) implies g.contains_key(h[y]) && g[h[y]] == y by {}
+    assert forall|x: nat| #[trigger] g.contains_key(x) implies {
+        &&& a0.nodes_view().contains_key(g[x])
+        &&& gone.contains(g[x] as int)
+        &&& h.contains_key(g[x])
+        &&& h[g[x]] == x
+    } by {}
+    assert forall|y: int| #[trigger] gone.contains(y) implies y == root || {
+        &&& pm.contains_key(y as nat)
+        &&& h.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+            && gone.contains(pm[y as nat] as int))
+    } by {}
+    assert forall|q: nat| #[trigger] a0.blinded_view().contains_key(q)
+        implies a1.blinded_view().contains_key(q) && a1.blinded_view()[q] == a0.blinded_view()[q] by {}
+}
+
+/// A finished copy's child `nc` for the old child `oc`: the same blinded child, marked; a
+/// marked stub with the old child's cached reference; or the copy of the old child.
+pub(super) open spec fn crel_fin(a: NodeArena, a0: NodeArena, g: IMap<nat, nat>, mk: BlindedMarks, nc: BranchChild, oc: BranchChild) -> bool {
+    if oc.is_blinded_spec() {
+        &&& nc == oc
+        &&& mk.has(nc.slot())
+    } else if nc.is_blinded_spec() {
+        &&& a.blinded_view().contains_key(nc.slot())
+        &&& rlp_node_bytes(a.blinded_view()[nc.slot()]) == cached_bytes(a0.nodes_view()[oc.slot()])
+        &&& mk.has(nc.slot())
+    } else {
+        &&& g.contains_key(nc.slot())
+        &&& g[nc.slot()] == oc.slot()
+    }
+}
+
+/// A finished copy's node at `x` is the old node at `g[x]` with its children related by
+/// [`crel_fin`].
+pub(super) open spec fn nrel_fin(a: NodeArena, a0: NodeArena, g: IMap<nat, nat>, mk: BlindedMarks, x: nat) -> bool {
+    let n = a.nodes_view()[x];
+    match a0.nodes_view()[g[x]] {
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), state } => {
+            n matches ArenaSparseNode::Extension { key: k2, child: ExtensionChild::Revealed(c), state: s2 }
+                && k2 == key && s2 == state && g.contains_key(c.slot()) && g[c.slot()] == b.slot()
+        },
+        ArenaSparseNode::Branch(mb) => n matches ArenaSparseNode::Branch(nb) && {
+            &&& nb.state == mb.state
+            &&& nb.state_mask == mb.state_mask
+            &&& nb.branch_masks == mb.branch_masks
+            &&& small_items(nb.children).len() == small_items(mb.children).len()
+            &&& forall|j: nat| #[trigger] bit(mb.state_mask@, j)
+                ==> crel_fin(a, a0, g, mk, nb.child_at(j)->Some_0, mb.child_at(j)->Some_0)
+        },
+        m => n == m,
+    }
+}
+
+/// The finished copy `a` of the subtrie at `root` in `a0`.
+pub(super) open spec fn fin(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+) -> bool {
+    &&& sub_inv_at(a0, dm, pm, root, plen)
+    &&& all_cached(a0)
+    &&& a.wf()
+    &&& forall|x: nat| #![trigger g.contains_key(x)] #![trigger a.nodes_view().contains_key(x)]
+        g.contains_key(x) <==> a.nodes_view().contains_key(x)
+    &&& forall|x: nat| #![trigger g.contains_key(x)] #![trigger a.nodes_view().contains_key(x)]
+        g.contains_key(x) ==> {
+            &&& a0.nodes_view().contains_key(g[x])
+            &&& h.contains_key(g[x])
+            &&& h[g[x]] == x
+        }
+    &&& blinded_le(a0, a)
+    &&& forall|x: nat| #[trigger] a.nodes_view().contains_key(x) ==> nrel_fin(a, a0, g, mk, x)
+    &&& g.contains_key(r)
+    &&& g[r] == root
+}
+
+/// No bit of an empty mask is set.
+pub(super) proof fn lemma_bit_zero(j: nat)
+    ensures
+        !bit(0u16, j),
+{
+    if j < 16 {
+        let s = j as u16;
+        assert((0u16 >> s) & 1 == 0) by (bit_vector);
+    }
+}
+
+/// Once no frame is left, the copy is finished.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_fin(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    r: nat,
+)
+    requires
+        copy_base(a0, dm, pm, root, plen, br0),
+        cinv(a0, dm, pm, root, br0, a, s, mk, g, h, rm, gone, k, p, Seq::empty()),
+        g.contains_key(r),
+        g[r] == root,
+    ensures
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+{
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) implies nrel_fin(a, a0, g, mk, x) by {
+        assert(nrel(a, s, a0, g, rm, mk, x));
+        if let ArenaSparseNode::Branch(mb) = a0.nodes_view()[g[x]] {
+            assert(a.nodes_view()[x] is Branch);
+            assert(rm[x] == 0) by {
+                if rm[x] != 0 {
+                    assert(on_stack(a, Seq::<CopyFrame>::empty(), x));
+                }
+            }
+            let nb = a.nodes_view()[x].branch_spec();
+            assert forall|j: nat| #[trigger] bit(mb.state_mask@, j)
+                implies crel_fin(a, a0, g, mk, nb.child_at(j)->Some_0, mb.child_at(j)->Some_0) by {
+                lemma_bit_zero(j);
+                assert(crel(a, s, a0, g, mk, bit(rm[x], j), nb.child_at(j)->Some_0, mb.child_at(j)->Some_0));
+            }
+        }
+    }
+}
+
+/// The labelling of a finished copy: each node's old label.
+pub(super) open spec fn dm_of(a: NodeArena, g: IMap<nat, nat>, dm: IMap<nat, nat>) -> IMap<nat, nat> {
+    IMap::new(|x: nat| a.nodes_view().contains_key(x), |x: nat| dm[g[x]])
+}
+
+/// The parents of a finished copy: the copy of each node's old parent.
+pub(super) open spec fn pm_of(a: NodeArena, g: IMap<nat, nat>, h: IMap<nat, nat>, pm: IMap<nat, nat>, root: nat) -> IMap<nat, nat> {
+    IMap::new(
+        |x: nat| a.nodes_view().contains_key(x) && g[x] != root && pm.contains_key(g[x]) && h.contains_key(pm[g[x]]),
+        |x: nat| h[pm[g[x]]],
+    )
+}
+
+/// The children at dense position `k` of a finished copy's branch and its old branch relate.
+pub(super) proof fn lemma_fin_dense(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+    x: nat,
+    k: int,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+        a.nodes_view().contains_key(x),
+        a0.nodes_view()[g[x]] is Branch,
+        0 <= k < small_items(a0.nodes_view()[g[x]].branch_spec().children).len(),
+    ensures
+        a.nodes_view()[x] is Branch,
+        k < small_items(a.nodes_view()[x].branch_spec().children).len(),
+        crel_fin(
+            a,
+            a0,
+            g,
+            mk,
+            small_items(a.nodes_view()[x].branch_spec().children)[k],
+            small_items(a0.nodes_view()[g[x]].branch_spec().children)[k],
+        ),
+        child_shape(a0, dm, g[x], small_items(a0.nodes_view()[g[x]].branch_spec().children)[k]),
+{
+    let y = g[x];
+    let mb = a0.nodes_view()[y].branch_spec();
+    assert(nrel_fin(a, a0, g, mk, x));
+    assert(node_shape(a0, dm, y));
+    alloy_trie::verus::mask::lemma_popc_below_inverse(mb.state_mask@, k as nat, 16);
+    let j = choose|j: nat| j < 16 && bit(mb.state_mask@, j) && popc_below(mb.state_mask@, j) == k;
+    assert(crel_fin(a, a0, g, mk, a.nodes_view()[x].branch_spec().child_at(j)->Some_0, mb.child_at(j)->Some_0));
+}
+
+/// The node at `x` of a finished copy has its old node's kind, key and state.
+pub(super) proof fn lemma_fin_kind(a: NodeArena, a0: NodeArena, g: IMap<nat, nat>, mk: BlindedMarks, x: nat)
+    requires
+        nrel_fin(a, a0, g, mk, x),
+        super::update_proofs::real_node(a0.nodes_view()[g[x]]),
+    ensures
+        node_state_spec(a.nodes_view()[x]) == node_state_spec(a0.nodes_view()[g[x]]),
+        cached_bytes(a.nodes_view()[x]) == cached_bytes(a0.nodes_view()[g[x]]),
+        is_cached(a.nodes_view()[x]) == is_cached(a0.nodes_view()[g[x]]),
+        short_key_of(a.nodes_view()[x]) == short_key_of(a0.nodes_view()[g[x]]),
+        super::update_proofs::real_node(a.nodes_view()[x]),
+        a.nodes_view()[x] is Leaf == a0.nodes_view()[g[x]] is Leaf,
+        a.nodes_view()[x] is Branch == a0.nodes_view()[g[x]] is Branch,
+        a.nodes_view()[x] is Extension == a0.nodes_view()[g[x]] is Extension,
+        a.nodes_view()[x] is EmptyRoot == a0.nodes_view()[g[x]] is EmptyRoot,
+        super::root_proofs::node_canon(a.nodes_view()[x]) == super::root_proofs::node_canon(a0.nodes_view()[g[x]]),
+{
+}
+
+/// A finished copy keeps the subtrie's shape, labels and parents, and is canonical.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_fin_shape(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+    ensures
+        ({
+            let dm2 = dm_of(a, g, dm);
+            let pm2 = pm_of(a, g, h, pm, root);
+            &&& trie_shape(a, dm2)
+            &&& leaves_full(a, dm2)
+            &&& real_nodes(a)
+            &&& canon(a)
+            &&& parents_ok(a, pm2)
+            &&& !pm2.contains_key(r)
+            &&& dm2[r] == plen
+            &&& a.nodes_view().contains_key(r)
+        }),
+{
+    let dm2 = dm_of(a, g, dm);
+    let pm2 = pm_of(a, g, h, pm, root);
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) implies dm2.contains_key(x) && node_shape(a, dm2, x)
+        && super::update_proofs::real_node(a.nodes_view()[x])
+        && super::root_proofs::node_canon(a.nodes_view()[x])
+        && (a.nodes_view()[x] is Leaf ==> dm2[x] + short_key_of(a.nodes_view()[x]).len() == 64)
+        && node_parents(a, pm2, x) by {
+        let y = g[x];
+        assert(a0.nodes_view().contains_key(y));
+        assert(node_shape(a0, dm, y));
+        assert(node_parents(a0, pm, y));
+        assert(super::update_proofs::real_node(a0.nodes_view()[y]));
+        assert(super::root_proofs::node_canon(a0.nodes_view()[y]));
+        assert(nrel_fin(a, a0, g, mk, x));
+        lemma_fin_kind(a, a0, g, mk, x);
+        match a0.nodes_view()[y] {
+            ArenaSparseNode::Branch(mb) => {
+                let nb = a.nodes_view()[x].branch_spec();
+                assert forall|k: int| 0 <= k < small_items(nb.children).len()
+                    implies child_shape(a, dm2, x, #[trigger] small_items(nb.children)[k]) by {
+                    lemma_fin_dense(a0, dm, pm, root, plen, a, mk, g, h, r, x, k);
+                    let oc = small_items(mb.children)[k];
+                    let nc = small_items(nb.children)[k];
+                    if !nc.is_blinded_spec() {
+                        assert(a.nodes_view().contains_key(nc.slot()));
+                        assert(nrel_fin(a, a0, g, mk, nc.slot()));
+                        assert(super::update_proofs::real_node(a0.nodes_view()[oc.slot()])) by {
+                            assert(a0.nodes_view().contains_key(oc.slot()));
+                        }
+                        lemma_fin_kind(a, a0, g, mk, nc.slot());
+                    }
+                }
+                assert forall|k1: int, k2: int| 0 <= k1 < small_items(nb.children).len()
+                    && 0 <= k2 < small_items(nb.children).len() && k1 != k2
+                    && !small_items(nb.children)[k1].is_blinded_spec() && !small_items(nb.children)[k2].is_blinded_spec()
+                    implies #[trigger] small_items(nb.children)[k1].slot() != #[trigger] small_items(nb.children)[k2].slot() by {
+                    lemma_fin_dense(a0, dm, pm, root, plen, a, mk, g, h, r, x, k1);
+                    lemma_fin_dense(a0, dm, pm, root, plen, a, mk, g, h, r, x, k2);
+                }
+                assert forall|k: int| 0 <= k < small_items(nb.children).len()
+                    && !(#[trigger] small_items(nb.children)[k]).is_blinded_spec()
+                    implies pm2.contains_key(small_items(nb.children)[k].slot())
+                        && pm2[small_items(nb.children)[k].slot()] == x by {
+                    lemma_fin_dense(a0, dm, pm, root, plen, a, mk, g, h, r, x, k);
+                    let oc = small_items(mb.children)[k];
+                    assert(pm.contains_key(oc.slot()) && pm[oc.slot()] == y);
+                    assert(oc.slot() != root);
+                }
+            },
+            ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), .. } => {
+                let c = match a.nodes_view()[x] {
+                    ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => c,
+                    _ => arbitrary(),
+                };
+                assert(a.nodes_view().contains_key(c.slot()));
+                assert(nrel_fin(a, a0, g, mk, c.slot()));
+                assert(a0.nodes_view().contains_key(b.slot()));
+                lemma_fin_kind(a, a0, g, mk, c.slot());
+                assert(c.slot() != x);
+                assert(b.slot() != root);
+            },
+            _ => {},
+        }
+    }
+    assert(!pm.contains_key(root));
+}
+
+/// A finished copy computes each node's old reference.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_fin_ref(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+    x: nat,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+        trie_shape(a, dm_of(a, g, dm)),
+        a.nodes_view().contains_key(x),
+    ensures
+        ref_spec(a, dm_of(a, g, dm), x) == ref_spec(a0, dm, g[x]),
+    decreases ref_measure(a0, dm, g[x]), 1nat, 0nat,
+{
+    let dm2 = dm_of(a, g, dm);
+    let y = g[x];
+    assert(a0.nodes_view().contains_key(y));
+    assert(node_shape(a0, dm, y));
+    assert(node_shape(a, dm2, x));
+    assert(nrel_fin(a, a0, g, mk, x));
+    assert(super::update_proofs::real_node(a0.nodes_view()[y]));
+    match a0.nodes_view()[y] {
+        ArenaSparseNode::Branch(mb) => {
+            let nb = a.nodes_view()[x].branch_spec();
+            alloy_trie::verus::mask::lemma_popc_below_mono(mb.state_mask@, 0, 16);
+            lemma_fin_refs(a0, dm, pm, root, plen, a, mk, g, h, r, x, small_items(mb.children).len());
+        },
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), .. } => {
+            let c = match a.nodes_view()[x] {
+                ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => c,
+                _ => arbitrary(),
+            };
+            assert(a.nodes_view().contains_key(c.slot()));
+            assert(nrel_fin(a, a0, g, mk, c.slot()));
+            assert(a0.nodes_view()[b.slot()] is Branch);
+            lemma_fin_ref(a0, dm, pm, root, plen, a, mk, g, h, r, c.slot());
+        },
+        _ => {},
+    }
+}
+
+/// A finished copy's branch at `x` computes its old branch's first `k` child references.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_fin_refs(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+    x: nat,
+    k: nat,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+        trie_shape(a, dm_of(a, g, dm)),
+        a.nodes_view().contains_key(x),
+        a0.nodes_view()[g[x]] is Branch,
+        k <= small_items(a0.nodes_view()[g[x]].branch_spec().children).len(),
+    ensures
+        branch_refs(a, dm_of(a, g, dm), x, k) == branch_refs(a0, dm, g[x], k),
+    decreases ref_measure(a0, dm, g[x]), 0nat, k,
+{
+    let dm2 = dm_of(a, g, dm);
+    let y = g[x];
+    assert(a0.nodes_view().contains_key(y));
+    assert(node_shape(a0, dm, y));
+    assert(nrel_fin(a, a0, g, mk, x));
+    if k > 0 {
+        lemma_fin_refs(a0, dm, pm, root, plen, a, mk, g, h, r, x, (k - 1) as nat);
+        lemma_fin_dense(a0, dm, pm, root, plen, a, mk, g, h, r, x, k - 1);
+        let mb = a0.nodes_view()[y].branch_spec();
+        let nb = a.nodes_view()[x].branch_spec();
+        let oc = small_items(mb.children)[k - 1];
+        let nc = small_items(nb.children)[k - 1];
+        if oc.is_blinded_spec() {
+        } else if nc.is_blinded_spec() {
+            assert(a0.nodes_view().contains_key(oc.slot()));
+            assert(is_cached(a0.nodes_view()[oc.slot()]));
+        } else {
+            assert(a.nodes_view().contains_key(nc.slot()));
+            lemma_fin_ref(a0, dm, pm, root, plen, a, mk, g, h, r, nc.slot());
+        }
+        assert(child_ref_of(a, dm2, x, nc) == child_ref_of(a0, dm, y, oc));
+    }
+}
+
+/// A finished copy's cache is coherent, so it keeps `sub_inv`.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_fin_sub_inv(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+    ensures
+        sub_inv_at(a, dm_of(a, g, dm), pm_of(a, g, h, pm, root), r, plen),
+{
+    let dm2 = dm_of(a, g, dm);
+    lemma_fin_shape(a0, dm, pm, root, plen, a, mk, g, h, r);
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && is_cached(a.nodes_view()[x])
+        implies cached_bytes(a.nodes_view()[x]) == ref_spec(a, dm2, x) by {
+        assert(nrel_fin(a, a0, g, mk, x));
+        assert(a0.nodes_view().contains_key(g[x]));
+        assert(super::update_proofs::real_node(a0.nodes_view()[g[x]]));
+        lemma_fin_kind(a, a0, g, mk, x);
+        lemma_fin_ref(a0, dm, pm, root, plen, a, mk, g, h, r, x);
+    }
 }
 
 } // verus!
