@@ -1,4 +1,7 @@
-use alloy_eips::{eip4895::Withdrawals, eip8141::FRAME_TX_TYPE};
+use alloy_eips::{
+    eip4895::Withdrawals,
+    eip8141::{ssz::UNION_SELECTOR, FRAME_TX_TYPE},
+};
 use alloy_primitives::{hex, Signature, TxKind, B256};
 use arbitrary::Arbitrary;
 use eyre::{Context, Result};
@@ -268,10 +271,21 @@ where
         }
         let len_or_identifier = identifier.unwrap_or(compact_bytes.len());
 
+        // Frame records written before the SSZ encoding (compact version 2) can't be read.
         if (type_name == "Transaction" &&
-            compact_bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE])) ||
+            (compact_bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE]) ||
+                compact_bytes.starts_with(&[FRAME_TX_TYPE, 1, FRAME_TX_TYPE]))) ||
             (type_name == "TransactionSigned" &&
-                compact_bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, FRAME_TX_TYPE]))
+                (compact_bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, FRAME_TX_TYPE]) ||
+                    compact_bytes.starts_with(&[
+                        u8::MAX,
+                        FRAME_TX_TYPE,
+                        1,
+                        FRAME_TX_TYPE,
+                    ]))) ||
+            (type_name == "EthereumReceipt" &&
+                compact_bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE]) &&
+                compact_bytes.get(2) != Some(&UNION_SELECTOR))
         {
             continue
         }
@@ -314,11 +328,11 @@ mod tests {
         let signed = TransactionSigned::Eip8141(frame.seal_slow());
         let mut compact = Vec::new();
         let identifier = unsigned.to_compact(&mut compact);
-        assert!(compact.starts_with(&[FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert!(compact.starts_with(&[FRAME_TX_TYPE, 2, FRAME_TX_TYPE]));
         assert_eq!(Transaction::from_compact(&compact, identifier).0, unsigned);
         compact.clear();
         let len = signed.to_compact(&mut compact);
-        assert!(compact.starts_with(&[u8::MAX, FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert!(compact.starts_with(&[u8::MAX, FRAME_TX_TYPE, 2, FRAME_TX_TYPE]));
         assert_eq!(TransactionSigned::from_compact(&compact, len).0, signed);
         assert_eq!(type_name::<Receipt>(), "EthereumReceipt");
     }
