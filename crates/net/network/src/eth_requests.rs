@@ -2147,8 +2147,8 @@ mod tests {
         assert_eq!(provider.snap_state_rebuilds(), unbuilt);
     }
 
-    #[test]
-    fn state_range_requests_wait_on_one_rebuild_per_peer() {
+    #[reth_concurrency::test]
+    async fn state_range_requests_wait_on_one_rebuild_per_peer() {
         let mut requests = StateRangeRequests::default();
         let metrics = EthRequestHandlerMetrics::default();
         let wait = |requests: &mut StateRangeRequests, peer: u8, root: u8| {
