@@ -454,7 +454,14 @@ fn import_strict_resumes_after_process_kill() {
         assert!(!child.wait().unwrap().success());
         let checkpoint = verified();
         assert!((2..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
+        let execution =
+            db.tx().unwrap().get::<tables::StageCheckpoints>("Execution".into()).unwrap().unwrap();
         drop(db);
+
+        let output = reth_ok(
+            &[&["db"][..], &common, &["stage-checkpoints", "get", "--stage", "execution"]].concat(),
+        );
+        assert_eq!(output.trim_end(), format!("Execution: Some({execution:?})"));
 
         // Startup checks the interrupted database. The remaining RLP starts after its header tip.
         fs::write(&file, tail).unwrap();

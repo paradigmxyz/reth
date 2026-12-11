@@ -224,7 +224,7 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
         .with_minimum_pruning_distance(config.prune.minimum_pruning_distance)
         .with_bal_store(bal_store);
 
-        if !access.skips_consistency_check() {
+        if matches!(access, AccessRights::RW) {
             factory.recover_staged_import()?;
         }
         // Check for consistency between database and static files.
