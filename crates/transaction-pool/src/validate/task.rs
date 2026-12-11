@@ -7,6 +7,7 @@ use crate::{
     EthTransactionValidator, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
     TransactionValidator,
 };
+use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 use futures_util::{lock::Mutex, StreamExt};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_evm::ConfigureEvm;
@@ -320,6 +321,10 @@ where
 
     fn max_tx_input_bytes(&self) -> usize {
         self.validator.max_tx_input_bytes()
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.validator.kzg_settings()
     }
 }
 

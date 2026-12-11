@@ -8,7 +8,7 @@
 //! serve them.
 
 use super::fetcher::REQUEST_TIMEOUT;
-use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
+use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -103,12 +103,12 @@ struct SampleCells {
 }
 
 impl SampleCells {
-    // Checks the cells of `reply` against the stored samples' proofs and adds them to the
-    // samples. Skips samples whose cells fail the check.
+    // Checks the cells of `reply` against the stored samples' proofs with the pool's KZG settings,
+    // and adds them to the samples. Skips samples whose cells fail the check.
     fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
-        let settings = EnvKzgSettings::Default.get();
+        let settings = pool.kzg_settings();
         hashes
             .into_iter()
             .zip(cells)
@@ -123,7 +123,7 @@ impl SampleCells {
                     mask,
                 )?;
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                cells.validate(&versioned_hashes, settings).ok()?;
+                cells.validate(&versioned_hashes, settings.get()).ok()?;
                 Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
             })
             .collect()

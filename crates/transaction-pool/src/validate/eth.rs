@@ -1059,6 +1059,10 @@ where
     fn max_tx_input_bytes(&self) -> usize {
         Self::max_tx_input_bytes(self)
     }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        Self::kzg_settings(self).clone()
+    }
 }
 
 /// A builder for [`EthTransactionValidator`] and [`TransactionValidationTaskExecutor`]
@@ -1647,7 +1651,7 @@ mod tests {
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
-        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
+        eip4844::{c_kzg, env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
         eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
@@ -2450,9 +2454,11 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_blob_tx_with_oversized_access_list() {
         let max_tx_input_bytes = 512;
+        let kzg_settings = EnvKzgSettings::Custom(c_kzg::ethereum_kzg_settings_arc(0));
         let provider = MockEthProvider::default().with_genesis_block();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
             .with_max_tx_input_bytes(max_tx_input_bytes)
+            .kzg_settings(kzg_settings.clone())
             .build(InMemoryBlobStore::default());
 
         let blob_tx_with_access_list = |storage_keys: usize| {
@@ -2483,9 +2489,11 @@ mod tests {
         assert!(large.input().is_empty());
         assert!(is_oversized(&large));
 
-        // The executor reports the limit, so eth/72 stores bodies by the same rule.
+        // The executor reports the limit and KZG settings, so eth/72 stores bodies and checks
+        // cells by the same rules.
         let (executor, _) = TransactionValidationTaskExecutor::new(validator);
         assert_eq!(TransactionValidator::max_tx_input_bytes(&executor), max_tx_input_bytes);
+        assert_eq!(TransactionValidator::kzg_settings(&executor), kzg_settings);
     }
 
     #[reth_concurrency::test]

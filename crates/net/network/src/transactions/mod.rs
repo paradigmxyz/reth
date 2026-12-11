@@ -504,7 +504,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let sampled_custody = custody.get();
         let blob_fetcher =
             BlobFetcher::new(custody, transactions_manager_config.blob_fetch_probability)
-                .with_max_input_bytes(pool.max_tx_input_bytes());
+                .with_max_input_bytes(pool.max_tx_input_bytes())
+                .with_kzg_settings(pool.kzg_settings());
 
         Self {
             pool,
