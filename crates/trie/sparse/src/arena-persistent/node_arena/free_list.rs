@@ -1,17 +1,17 @@
 //! LIFO recycling of slot indices across arena snapshots.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::mem;
+use core::{fmt, mem};
 use smallvec::SmallVec;
 
 /// Number of inline indices per shared tail allocation.
 const CHUNK_SIZE: usize = 64;
 
 /// A dense stack until snapshot preparation shares its allocation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct FreeList<T>(FreeListStorage<T>);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum FreeListStorage<T> {
     Dense(Vec<T>),
     /// Pops shorten the logical base prefix; pushes append to a chunked persistent tail.
@@ -177,6 +177,13 @@ impl<T> Default for FreeList<T> {
     }
 }
 
+impl<T> fmt::Debug for FreeList<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Tail chains can be long; diagnostics must not recurse through their links.
+        f.debug_struct("FreeList").field("len", &self.len()).finish()
+    }
+}
+
 /// An exclusive view that appends recycled indices without checking for shared storage.
 pub(super) struct FreeListRebuild<'a, T>(&'a mut Vec<T>);
 
@@ -199,7 +206,7 @@ impl<T> FreeListRebuild<'_, T> {
 }
 
 /// Every chunk except the tail is full. Values stay inline; each chunk has one allocation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct FreeListChunk<T> {
     previous: Option<Arc<Self>>,
     /// Position of the first value in the logical stack. Pops only move the outer length.
@@ -358,6 +365,25 @@ mod tests {
                     list.push(value);
                 }
                 drop(list);
+                drop(peer);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn formatting_a_long_chunk_chain_does_not_recurse() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let mut list = FreeList(FreeListStorage::Dense(vec![0u32]));
+                list.prepare_snapshot();
+                let peer = list.clone();
+                for value in 0..(CHUNK_SIZE * 4096) as u32 {
+                    list.push(value);
+                }
+                assert_eq!(format!("{list:?}"), format!("FreeList {{ len: {} }}", list.len()));
                 drop(peer);
             })
             .unwrap()
