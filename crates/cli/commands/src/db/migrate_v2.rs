@@ -17,10 +17,9 @@ use reth_db_api::{
 };
 use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockNumReader, DBProvider, DatabaseProviderFactory,
-    MetadataProvider, MetadataWriter, ProviderFactory, PruneCheckpointReader,
-    RocksDBProviderFactory, StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
-    StorageSettings,
+    providers::ProviderNodeTypes, DBProvider, DatabaseProviderFactory, MetadataProvider,
+    MetadataWriter, ProviderFactory, PruneCheckpointReader, RocksDBProviderFactory,
+    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter, StorageSettings,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::{StageCheckpoint, StageId};
@@ -136,27 +135,17 @@ impl Command {
     /// The block that `SenderRecovery` resumes after once `TransactionSenders` is cleared, or
     /// `None` to restart from block 0.
     fn sender_recovery_checkpoint(
-        provider: &(impl DBProvider + BlockNumReader + StaticFileProviderFactory),
+        provider: &(impl DBProvider + StaticFileProviderFactory),
     ) -> eyre::Result<Option<BlockNumber>> {
-        if provider.last_block_number()? == 0 {
-            return Ok(None)
-        }
-        let first_indices_entry = provider
+        let genesis_block = provider.static_file_provider().genesis_block_number();
+        let first_body = provider
             .tx_ref()
             .cursor_read::<tables::BlockBodyIndices>()?
-            .seek(1)?
-            .map(|(block, _)| block)
-            .ok_or_else(|| eyre::eyre!("no block body indices found"))?;
-        let genesis_block = provider.static_file_provider().genesis_block_number();
-        // Genesis has no senders. Record coverage through it so the checkpoint names a block
-        // the segment can cover even when genesis is on a file boundary. If body indices
-        // instead start after a gap (e.g. from `setup_without_evm`), resume at the first body.
-        let checkpoint = if first_indices_entry == genesis_block {
-            genesis_block
-        } else {
-            first_indices_entry - 1
-        };
-        Ok(Some(checkpoint).filter(|checkpoint| *checkpoint > 0))
+            .seek(genesis_block + 1)?
+            .map(|(block, _)| block);
+        // Genesis has no senders, so cover through it even when no body follows yet (headers
+        // synced ahead of bodies). Bodies after a gap (e.g. `setup_without_evm`) resume there.
+        Ok(Some(first_body.map_or(genesis_block, |block| block - 1)).filter(|block| *block > 0))
     }
 
     fn migrate_account_changesets<N: ProviderNodeTypes>(
@@ -507,6 +496,7 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::Header;
     use alloy_primitives::{B256, U256};
     use reth_db::models::AccountBeforeTx;
     use reth_db_common::init::insert_genesis_header;
@@ -641,5 +631,25 @@ mod tests {
             provider.get_stage_checkpoint_progress(StageId::MerkleExecute).unwrap(),
             Some(vec![])
         );
+    }
+
+    // Headers synced ahead of bodies must not fail the migration, and a later first body still
+    // sets where recovery resumes.
+    #[reth_concurrency::test]
+    fn sender_checkpoint_without_bodies_past_genesis() {
+        let factory = create_test_provider_factory();
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        let static_files = factory.static_file_provider();
+        let mut writer = static_files.latest_writer(StaticFileSegment::Headers).unwrap();
+        for number in 1..=3 {
+            writer.append_header(&Header { number, ..Default::default() }, &B256::ZERO).unwrap();
+        }
+        writer.commit().unwrap();
+        drop(writer);
+        assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), None);
+
+        provider_rw.tx_ref().put::<tables::BlockBodyIndices>(3, Default::default()).unwrap();
+        assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), Some(2));
     }
 }
