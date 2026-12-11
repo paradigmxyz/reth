@@ -1086,9 +1086,6 @@ name = "archery"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
-dependencies = [
- "triomphe",
-]
 
 [[package]]
 name = "ark-bls12-381"
@@ -7980,6 +7977,7 @@ dependencies = [
  "alloy-signer-local",
  "derive_more",
  "evm2",
+ "imbl",
  "metrics",
  "pin-project",
  "rand 0.9.5",
@@ -7992,7 +7990,6 @@ dependencies = [
  "reth-testing-utils",
  "reth-trie",
  "reth-trie-sparse",
- "rpds",
  "serde",
  "tokio",
  "tokio-stream",
@@ -11215,17 +11212,6 @@ checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
 dependencies = [
  "libc",
  "librocksdb-sys",
-]
-
-[[package]]
-name = "rpds"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
-dependencies = [
- "archery",
- "serde",
- "smallvec",
 ]
 
 [[package]]
