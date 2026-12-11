@@ -35,8 +35,8 @@
 //!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
 //!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
 //!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
-//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
-//!   also wraps and unwraps subtries, is not covered.
+//!   not proven, for new subtries and after reveal and prune. The upper trie's wrapping and
+//!   unwrapping of subtries is not covered (see below).
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -65,6 +65,18 @@
 //!   the caller's map and proof callback sit behind helpers that promise nothing, so the routing
 //!   holds whatever they do; what they do to the upper arena and to the keys is not proved, nor
 //!   is the loop's termination.
+//! - The upper trie's leaf changes: `upd_inv` admits revealed subtries (`up_nodes`), which the upper
+//!   arena holds as opaque children whose reference is their cached root reference; `sub_inv` still
+//!   rules them out, and every step keeps a subtrie-free arena subtrie-free. So `seek`, `pop`,
+//!   `drain`, `upsert_leaf_at` and `remove_leaf_at` (the bodies of the upper trie's `upsert_leaf`
+//!   and `remove_leaf`) keep the invariant on the upper arena too, change the lookups by exactly
+//!   the updated key, and change nothing when a removal asks for a proof. A removal must not
+//!   collapse its parent onto a subtrie (`no_subtrie_sibling`): the upper layout, with subtries
+//!   only at depth 2 and leaves above it, gives this, but it is a precondition, not proved. The
+//!   placeholder a taken subtrie leaves behind is outside `upd_inv`, so this covers the upper arena
+//!   until a subtrie is taken out. Wrapping, unwrapping and collapsing subtries, the inline subtrie
+//!   update and taking subtries out reach inside subtries, which Verus treats as opaque, so the
+//!   upper trie's invariant across the whole loop, and its combined key/value view, are not proved.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

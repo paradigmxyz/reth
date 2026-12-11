@@ -6,9 +6,12 @@
 //! disjoint runs, and only a deferred update's value is touched. What happens inside the arenas
 //! (seeking, upserting and removing leaves, wrapping and unwrapping subtries) sits behind the
 //! helpers below, which promise Verus nothing, so the proof rests on the loop's own bookkeeping.
+//! The leaf changes those helpers make go through `upsert_leaf_at` and `remove_leaf_at`, which are
+//! proved on the upper arena in their own right (see the `verus` module).
 //! The loop's termination is not proved: a run is nonempty only because
-//! [`ArenaCursor::seek`] leaves the cursor on the update's path, which Verus proves only for
-//! arenas without subtries.
+//! [`ArenaCursor::seek`] leaves the cursor on the update's path, which Verus proves on any arena
+//! keeping the leaf-update invariant, but the loop does not carry that invariant across the
+//! opaque helpers.
 
 use super::{
     blinded_proof_parent,
@@ -690,7 +693,8 @@ fn update_subtrie_inline<F: FnMut(B256, ProofV2TargetParent)>(
 
 /// Applies the update `entry` in the upper arena, given the seek result `find_result`:
 /// upserts or removes the leaf, then wraps, collapses or unwraps what the change left at the
-/// subtrie depth. Returns the proof a removal needs first, if any; nothing changed then.
+/// subtrie depth. Returns the key, proof key and parent of the proof a removal needs first, if
+/// any; nothing changed then.
 // Opaque to Verus: it promises nothing about the arena or the cursor.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn apply_upper(
@@ -698,7 +702,7 @@ fn apply_upper(
     cursor: &mut ArenaCursor,
     entry: &SortedUpdate,
     find_result: SeekResult,
-) -> Option<(B256, ProofV2TargetParent)> {
+) -> Option<(B256, B256, ProofV2TargetParent)> {
     let (key, ref full_path, ref update) = *entry;
     // EmptyRoot, leaf, diverged branch, or empty child slot — upsert directly.
     match update {
@@ -745,10 +749,8 @@ fn apply_upper(
                 &mut trie.buffers.updates,
             );
             match result {
-                // `remove_leaf` reports the key it was given, so the caller defers the update
-                // under the sorted entry's own key.
-                RemoveLeafResult::NeedsProof { key: _, proof_key, parent } => {
-                    Some((proof_key, parent))
+                RemoveLeafResult::NeedsProof { key, proof_key, parent } => {
+                    Some((key, proof_key, parent))
                 }
                 RemoveLeafResult::Removed => {
                     // remove_leaf may have called collapse_branch, which
@@ -940,7 +942,7 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                 continue;
             }
             UpperSeek::Upper(find_result) => {
-                if let Some((proof_key, parent)) =
+                if let Some((key, proof_key, parent)) =
                     apply_upper(trie, cursor, &sorted[update_idx], find_result)
                 {
                     request_proof(proof_required_fn, proof_key, parent);
@@ -949,7 +951,7 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                         let ghost sp = sorted@;
                     }
                     let update = mem::replace(&mut sorted[update_idx].2, touched_update());
-                    defer_owned_update(updates, sorted[update_idx].0, update);
+                    defer_owned_update(updates, key, update);
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         lemma_route_one(s0, sp, sorted@, taken@, routes, update_idx as int, Route::Deferred);
