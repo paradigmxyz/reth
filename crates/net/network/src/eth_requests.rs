@@ -857,6 +857,7 @@ impl StateRangeRequests {
         incoming: IncomingStateRangeRequest,
         metrics: &EthRequestHandlerMetrics,
     ) {
+        self.remove_abandoned_rebuilds();
         let root_hash = incoming.request.root_hash();
         let queued = self.rebuilds.iter().position(|(root, _)| *root == root_hash);
         if self
@@ -878,6 +879,19 @@ impl StateRangeRequests {
             Some(index) => self.rebuilds[index].1.push(incoming),
             None => self.rebuilds.push_back((root_hash, vec![incoming])),
         }
+    }
+
+    /// Drops waiting requests whose peer has gone, and the queued roots left without any, except
+    /// the front one, which is being rebuilt.
+    fn remove_abandoned_rebuilds(&mut self) {
+        for (_, waiting) in &mut self.rebuilds {
+            waiting.retain(|incoming| !incoming.response.is_closed());
+        }
+        let mut index = 0;
+        self.rebuilds.retain(|(_, waiting)| {
+            index += 1;
+            index == 1 || !waiting.is_empty()
+        });
     }
 
     /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
@@ -2137,7 +2151,7 @@ mod tests {
     fn state_range_requests_wait_on_one_rebuild_per_peer() {
         let mut requests = StateRangeRequests::default();
         let metrics = EthRequestHandlerMetrics::default();
-        let mut wait = |peer: u8, root: u8| {
+        let wait = |requests: &mut StateRangeRequests, peer: u8, root: u8| {
             let SnapProtocolMessage::GetAccountRange(mut request) = account_range_request() else {
                 unreachable!("fixture is an account range request")
             };
@@ -2155,12 +2169,12 @@ mod tests {
             rx
         };
         let last = MAX_QUEUED_STATE_RANGE_REQUESTS as u8 + 1;
-        let mut waiting = vec![wait(1, 1), wait(2, 1)];
+        let mut waiting = vec![wait(&mut requests, 1, 1), wait(&mut requests, 2, 1)];
         // The peer already waits on a rebuild.
-        let mut refused = vec![wait(1, 2)];
-        waiting.extend((3..=last).map(|byte| wait(byte, byte)));
+        let mut refused = vec![wait(&mut requests, 1, 2)];
+        waiting.extend((3..=last).map(|byte| wait(&mut requests, byte, byte)));
         // The queue is full.
-        refused.push(wait(0xff, 0xff));
+        refused.push(wait(&mut requests, 0xff, 0xff));
 
         assert_eq!(
             requests
@@ -2176,6 +2190,16 @@ mod tests {
             .iter_mut()
             .all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
         assert!(refused.iter_mut().all(|rx| rx.try_recv() == Ok(Ok(empty_account_range()))));
+
+        // Roots whose peers have gone make room, except the front one, which is being rebuilt.
+        waiting.drain(..2);
+        waiting.truncate(1);
+        let mut admitted = wait(&mut requests, 0xfe, 0xfe);
+        assert_eq!(admitted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(
+            requests.rebuilds.iter().map(|(root, _)| *root).collect::<Vec<_>>(),
+            [1, 3, 0xfe].map(B256::repeat_byte)
+        );
     }
 
     #[reth_concurrency::test]
