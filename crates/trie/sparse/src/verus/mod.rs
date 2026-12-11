@@ -43,8 +43,17 @@
 //!   did, for a touched leaf), every other key looks up what it did, and a step that asks for a
 //!   proof changes no lookup. Across `apply_leaf_updates`, keys that no update names keep their
 //!   lookup. This rests on `seek` keeping the stack on the path (`on_path`): the extension keys of
-//!   the entries spell out the path down to the head. Not yet: that `root()` is the MPT root of the
-//!   key/value map, which also needs the trie to be in canonical form.
+//!   the entries spell out the path down to the head.
+//! - The root as the MPT root of the key/value map (`root_proofs`): `mpt_ref(m, l)` is the
+//!   reference of the canonical MPT holding a map of `l`-nibble keys, written from the map alone.
+//!   `view` is the map a subtrie holds: its revealed leaves, plus, below each node that is not
+//!   revealed, the keys of an outside map `n`. When the trie is in canonical form (`canon`: every
+//!   branch has two children, every extension a key) and every hidden node holds the reference of
+//!   `n`'s keys below it (`hid_ok`), the reference the trie computes is `mpt_ref(view)`, so the
+//!   root `hash_trie` returns is the MPT root of that map. `sub_inv` now includes `canon`: every
+//!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
+//!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
+//!   key, and `apply_leaf_updates` keeps `hid_ok`.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

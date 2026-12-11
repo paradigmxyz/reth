@@ -14,6 +14,8 @@ mod nodes;
 #[cfg(verus_keep_ghost)]
 mod remove_inv;
 #[cfg(verus_keep_ghost)]
+mod root_proofs;
+#[cfg(verus_keep_ghost)]
 mod split_inv;
 #[cfg(verus_keep_ghost)]
 mod update_proofs;

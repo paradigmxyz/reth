@@ -17,9 +17,10 @@ use super::{
         branch_idx_spec, ext_key_len, lemma_pop_shape, link_at, pop_dirties, pop_nodes, pop_req,
         stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry, SeekResult,
     },
-    evolves, is_cached, node_shape, node_state_spec, ref_measure, ref_spec, same_shape, shape_eq,
-    short_key_of, trie_shape, ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild,
-    Index, NodeArena,
+    evolves, is_cached, node_shape, node_state_spec, ref_measure, ref_spec,
+    root_proofs::{canon, lemma_canon_same},
+    same_shape, shape_eq, short_key_of, trie_shape, ArenaSparseNode, ArenaSparseNodeState,
+    BranchChild, ExtensionChild, Index, NodeArena,
 };
 use alloy_trie::verus::{
     mask::{bit, lemma_popc_below_strict, popc_below},
@@ -768,7 +769,7 @@ pub(super) open spec fn seek_result(a: NodeArena, c: ArenaCursor, fp: Nibbles, r
 }
 
 /// What holds of a subtrie's arena between operations, for its root at slot `root` whose path is
-/// `plen` nibbles long: [`upd_inv`]'s conditions on the nodes, with a coherent cache.
+/// `plen` nibbles long: [`upd_inv`]'s conditions on the nodes, with a coherent cache, in canonical form.
 pub(super) open spec fn sub_inv_at(a: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: nat, plen: nat) -> bool {
     &&& a.wf()
     &&& a.nodes_view().contains_key(root)
@@ -779,6 +780,7 @@ pub(super) open spec fn sub_inv_at(a: NodeArena, dm: IMap<nat, nat>, pm: IMap<na
     &&& leaves_full(a, dm)
     &&& real_nodes(a)
     &&& coherent(a, dm)
+    &&& canon(a)
 }
 
 /// [`sub_inv_at`] holds for some labelling and parent map. [`super::leaf_update::apply_leaf_updates`]
@@ -819,11 +821,22 @@ pub(super) proof fn lemma_reset_inv(a: NodeArena, c: ArenaCursor, root: Index, p
     lemma_upd_some(a, c, dm, pm);
 }
 
+/// A subtrie that keeps [`sub_inv`] is in canonical form.
+pub(super) proof fn lemma_sub_canon(a: NodeArena, root: Index, plen: nat)
+    requires
+        sub_inv(a, root, plen),
+    ensures
+        canon(a),
+{
+    let w = choose|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a, w.0, w.1, root.slot(), plen);
+}
+
 /// Once the cursor is drained, the subtrie keeps [`sub_inv`] again.
 pub(super) proof fn lemma_drained_sub(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
     requires
         upd_inv(a, c, dm, pm),
         c.entries().len() == 1,
+        canon(a),
     ensures
         sub_inv(a, c.entries()[0].idx(), c.entries()[0].plen()),
 {
@@ -876,6 +889,7 @@ pub(super) proof fn lemma_hash_done(a: NodeArena, a2: NodeArena, dm: IMap<nat, n
             assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
         }
         assert(!pm.contains_key(root.slot()));
+        lemma_canon_same(a, a2);
         lemma_sub_some(a2, dm, pm, root, plen);
     }
 }
