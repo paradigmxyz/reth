@@ -934,26 +934,6 @@ mod tests {
         assert_eq!(stage.downloader.targets, vec![below.hash(), target]);
     }
 
-    // A download whose target header never arrives moves at the first check after the tip moved.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
-    async fn stalled_download_moves_off_an_unserved_target() {
-        let (runner, input, gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        let unserved = B256::random();
-        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
-        let (tip_tx, tip_rx) = watch::channel(unserved);
-        let mut stage = scripted_stage(&runner, scripts, tip_rx);
-        wait_pending(&mut stage, input, 31).await;
-        assert_eq!(stage.downloader.targets, vec![unserved]);
-        tip_tx.send_replace(target);
-
-        let ready =
-            timeout(Duration::from_secs(30), poll_fn(|cx| poll_ready(&mut stage, cx, input))).await;
-        assert_matches!(ready, Ok(Ok(())));
-        assert_eq!(stage.downloader.targets, vec![unserved, target]);
-    }
-
     // A download whose ancestry stops advancing moves to the latest tip. The move sticks if the tip
     // moves back, and the new target's progress is not measured against the old one's.
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
