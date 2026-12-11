@@ -36,6 +36,8 @@ impl NodeArena {
             r.nodes_view().is_empty(),
             r.blinded_view().is_empty(),
             r.free_count() == 0,
+            r.side_table_empty(),
+            r.blinded_room() == tag_bound(),
     ))]
     pub(super) const fn new() -> Self {
         Self { nodes: Vec::new(), free: Vec::new(), blinded: Vec::new(), blinded_free: Vec::new() }
@@ -48,6 +50,8 @@ impl NodeArena {
             r.nodes_view().is_empty(),
             r.blinded_view().is_empty(),
             r.room() == tag_bound(),
+            r.side_table_empty(),
+            r.blinded_room() == tag_bound(),
     ))]
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self { nodes: Vec::with_capacity(capacity), ..Self::new() }
@@ -278,12 +282,27 @@ impl NodeArena {
     /// The copy must record every child it carries over in the returned marks and finish with
     /// [`Self::sweep_blinded`], which reclaims unreferenced slots and may rewrite the blinded
     /// children stored in this arena. Blinded handles must not be retained across the sweep.
-    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(marks =>
+        requires
+            old(self).wf(),
+            old(src).wf(),
+            old(self).side_table_empty(),
+        ensures
+            final(self).wf(),
+            final(src).wf(),
+            final(self).nodes_view() == old(self).nodes_view(),
+            final(self).room() == old(self).room(),
+            final(self).blinded_view() == old(src).blinded_view(),
+            final(self).blinded_room() == old(src).blinded_room(),
+            final(src).nodes_view() == old(src).nodes_view(),
+            final(src).slot_count() == old(src).slot_count(),
+            final(src).with_side_table(*final(self)) == *old(src),
+    ))]
     pub(super) fn adopt_blinded(&mut self, src: &mut Self) -> BlindedMarks {
         debug_assert!(self.blinded.is_empty(), "adopting into a non-empty side table");
-        self.blinded = core::mem::take(&mut src.blinded);
-        self.blinded_free = core::mem::take(&mut src.blinded_free);
-        BlindedMarks { words: alloc::vec![0; self.blinded.len().div_ceil(WORD_BITS)] }
+        self.blinded = core::mem::replace(&mut src.blinded, Vec::new());
+        self.blinded_free = core::mem::replace(&mut src.blinded_free, Vec::new());
+        BlindedMarks::for_slots(self.blinded.len())
     }
 
     /// Reclaims unmarked slots in the side table adopted by [`Self::adopt_blinded`].
@@ -435,6 +454,12 @@ pub(super) struct BlindedMarks {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl BlindedMarks {
+    /// Returns marks for a side table of `len` slots, none of them marked.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    fn for_slots(len: usize) -> Self {
+        Self { words: alloc::vec![0; len.div_ceil(WORD_BITS)] }
+    }
+
     /// Records that `child`'s slot is still referenced.
     ///
     /// # Panics
@@ -713,6 +738,11 @@ impl NodeArena {
     {
         assert(self.with_side_table(other).nodes_view() =~= self.nodes_view());
         assert(self.with_side_table(other).blinded_view() =~= other.blinded_view());
+    }
+
+    /// The side table of blinded children holds no slots, free or live.
+    pub closed spec fn side_table_empty(&self) -> bool {
+        self.blinded@.len() == 0
     }
 
     /// How many more children [`Self::insert_blinded`] can hand out slots for.
