@@ -112,11 +112,6 @@ impl ArenaSparseNodeBranch {
         self.children[1 - child_idx.get()]
     }
 
-    /// Iterates over `(nibble, child)` pairs in nibble order.
-    pub(super) fn child_iter(&self) -> impl Iterator<Item = (u8, BranchChild)> + '_ {
-        BranchChildIter::new(self.state_mask).map(|(idx, nibble)| (nibble, self.children[idx]))
-    }
-
     /// Returns a [`BranchNodeCompact`] from this branch's masks and children hashes.
     pub(super) fn branch_node_compact(&self, arena: &NodeArena) -> BranchNodeCompact {
         let mut hashes = Vec::with_capacity(self.branch_masks.hash_mask.count_bits() as usize);
@@ -231,6 +226,27 @@ impl ArenaSparseNode {
             Self::Extension { key, .. } => Some(key),
             _ => None,
         }
+    }
+
+    /// Returns the length of this extension's key, or 0 for other nodes.
+    pub(super) const fn extension_key_len(&self) -> usize {
+        match self {
+            Self::Extension { key, .. } => key.len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns `true` for a subtrie whose root is [`Self::EmptyRoot`].
+    pub(super) fn is_empty_subtrie(&self) -> bool {
+        match self {
+            Self::Subtrie(s) => matches!(s.arena[s.root], Self::EmptyRoot { .. }),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` for a subtrie taken out for a parallel update.
+    pub(super) const fn is_taken_subtrie(&self) -> bool {
+        matches!(self, Self::TakenSubtrie)
     }
 
     /// Returns the revealed branch index of this extension, or `None` for a blinded child.

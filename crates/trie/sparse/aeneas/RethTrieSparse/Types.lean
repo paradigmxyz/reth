@@ -132,7 +132,7 @@ inductive arena.cursor.NextResult where
 | Done : arena.cursor.NextResult
 
 /-- [reth_trie_sparse::arena::nodes::ExtensionChild]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 354:0-359:1 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 370:0-375:1 -/
 @[discriminant isize]
 inductive arena.nodes.ExtensionChild where
 | Revealed : arena.node_arena.Index → arena.nodes.ExtensionChild
@@ -226,7 +226,7 @@ inductive arena.node_arena.NodeArena where
   arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::nodes::ArenaSparseNode]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 145:0-179:1 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 140:0-174:1 -/
 @[discriminant isize]
 inductive arena.nodes.ArenaSparseNode where
 | EmptyRoot : arena.nodes.ArenaSparseNodeState → arena.nodes.ArenaSparseNode
@@ -442,18 +442,18 @@ theorem arena.node_arena.NodeArena.blinded_free._simpLemma_ (nodes :
     blinded_free := by rfl
 
 /-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::cached_hash::{closure}]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 306:42-306:75 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 322:42-322:75 -/
 @[reducible]
 def arena.nodes.ArenaSparseNode.cached_hash.closure :=
   alloy_trie.nodes.rlp.RlpNode
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1349:50-1352:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
 @[reducible]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
 
 /-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::is_cached::{closure}]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 217:37-217:89 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 212:37-212:89 -/
 @[reducible]
 def arena.nodes.ArenaSparseNode.is_cached.closure := Unit
 

@@ -94,10 +94,25 @@ impl ArenaCursor {
         self.stack.last()
     }
 
+    /// Returns the arena index of the head node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stack is empty.
+    pub(super) fn head_index(&self) -> Index {
+        match self.stack.last() {
+            Some(entry) => entry.index,
+            None => panic!("cursor is non-empty"),
+        }
+    }
+
     /// Returns the entry below the top of the stack (the parent of the head), or `None`.
     pub(super) fn parent(&self) -> Option<&ArenaCursorStackEntry> {
         let len = self.stack.len();
-        (len >= 2).then(|| &self.stack[len - 2])
+        if len < 2 {
+            return None;
+        }
+        Some(&self.stack[len - 2])
     }
 
     /// Returns the depth of the head node (0 for the root).
@@ -225,7 +240,7 @@ impl ArenaCursor {
     /// Equivalent to `head_logical_branch_path(arena).len()` but avoids constructing the path.
     pub(super) fn head_logical_branch_path_len(&self, arena: &NodeArena) -> usize {
         let head = self.head_entry();
-        head.path_len as usize + arena[head.index].extension_key().map_or(0, Nibbles::len)
+        head.path_len as usize + arena[head.index].extension_key_len()
     }
 
     /// Returns the logical path of the parent branch entry (second from top of the stack).

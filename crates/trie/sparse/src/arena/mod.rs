@@ -966,10 +966,12 @@ impl ArenaParallelSparseTrie {
         let Some(branch_idx) = branch_idx(&self.upper_arena, head_idx) else { return };
         let short_key = self.upper_arena[head_idx].extension_key().copied();
         let b = self.upper_arena[branch_idx].branch_ref();
-        let children: SmallVec<[_; 4]> = b
-            .child_iter()
-            .filter_map(|(nibble, child)| Some((nibble, child.revealed_index()?)))
-            .collect();
+        let mut children: SmallVec<[(u8, Index); 4]> = SmallVec::new();
+        for (dense_idx, nibble) in BranchChildIter::new(b.state_mask) {
+            if let Some(child_idx) = b.children[dense_idx].revealed_index() {
+                children.push((nibble, child_idx));
+            }
+        }
 
         for (nibble, child_idx) in children {
             let mut child_path = head_path;
@@ -1126,17 +1128,14 @@ impl ArenaParallelSparseTrie {
                 return;
             };
 
-            if matches!(self.upper_arena[child_idx], ArenaSparseNode::TakenSubtrie) {
+            if self.upper_arena[child_idx].is_taken_subtrie() {
                 // Subtrie hasn't been restored yet; collapse is deferred to the
                 // post-restore phase.
                 return;
             }
 
             // Check if the remaining child is an empty subtrie that should also be removed.
-            let is_empty_subtrie = matches!(
-                &self.upper_arena[child_idx],
-                ArenaSparseNode::Subtrie(s) if matches!(s.arena[s.root], ArenaSparseNode::EmptyRoot { .. })
-            );
+            let is_empty_subtrie = self.upper_arena[child_idx].is_empty_subtrie();
 
             if is_empty_subtrie {
                 self.recycle_subtrie_from_idx(child_idx);
@@ -1717,7 +1716,7 @@ impl ArenaParallelSparseTrie {
         new_leaf_path: Nibbles,
         value: &[u8],
     ) -> bool {
-        let old_child_idx = cursor.head().expect("cursor must have head").index;
+        let old_child_idx = cursor.head_index();
         let old_child_short_key = arena[old_child_idx].short_key().expect("top of stack is a leaf");
         let diverge_len = new_leaf_path.common_prefix_length(old_child_short_key);
 
@@ -2007,8 +2006,7 @@ impl ArenaParallelSparseTrie {
                 }
 
                 // Check if the removed leaf was dirty before removing it.
-                let removed_was_dirty =
-                    matches!(arena[head_idx].state_ref(), Some(ArenaSparseNodeState::Dirty));
+                let removed_was_dirty = arena[head_idx].is_dirty();
 
                 if cursor.depth() == 0 {
                     // The leaf is the root — replace with EmptyRoot and reset the cursor
@@ -2021,7 +2019,7 @@ impl ArenaParallelSparseTrie {
                         RemoveLeafResult::Removed,
                         SubtrieCounterDeltas {
                             num_leaves_delta: -1,
-                            num_dirty_leaves_delta: -(removed_was_dirty as i64),
+                            num_dirty_leaves_delta: if removed_was_dirty { -1 } else { 0 },
                         },
                     );
                 }
@@ -2152,7 +2150,7 @@ impl ArenaParallelSparseTrie {
         root: &mut Index,
         updates: &mut Option<SparseTrieUpdates>,
     ) -> bool {
-        let branch_node_idx = cursor.head().expect("cursor is non-empty").index;
+        let branch_node_idx = cursor.head_index();
         let branch_child_idx = branch_idx(arena, branch_node_idx).expect("cursor head is a branch");
         let branch_path = cursor.head_path();
         let branch = arena[branch_child_idx].branch_ref();

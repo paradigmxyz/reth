@@ -646,7 +646,7 @@ axiom Array.Insts.SmallvecArray.size
   (T : Type _) (N : Std.Usize) : Result Std.Usize
 
 /-- [reth_trie_sparse::arena::nodes::{impl core::fmt::Debug for reth_trie_sparse::arena::nodes::ArenaSparseNode}::fmt]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 144:9-144:14
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 139:9-139:14
     Visibility: public -/
 axiom arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt
   :
