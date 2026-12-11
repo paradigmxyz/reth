@@ -1,4 +1,4 @@
-use alloy_primitives::{BlockNumber, Sealable};
+use alloy_primitives::Sealable;
 use futures::Stream;
 use reth_network_p2p::headers::{
     downloader::{HeaderDownloader, SyncTarget},
@@ -22,11 +22,6 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader
     fn update_sync_target(&mut self, _: SyncTarget) {}
 
     fn set_batch_size(&mut self, _: usize) {}
-
-    // Never polled, so it makes no progress.
-    fn sync_progress(&self) -> Option<BlockNumber> {
-        None
-    }
 }
 
 impl<H: Sealable> Stream for NoopHeaderDownloader<H> {

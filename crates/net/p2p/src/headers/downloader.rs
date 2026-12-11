@@ -45,8 +45,10 @@ pub trait HeaderDownloader:
 
     /// Returns the lowest block validated for the current sync target, or `None` before its header
     /// arrived. While it does not fall, e.g. because peers serve another chain, the download makes
-    /// no progress.
-    fn sync_progress(&self) -> Option<BlockNumber>;
+    /// no progress. Defaults to `None`, so a stall is judged by delivered headers only.
+    fn sync_progress(&self) -> Option<BlockNumber> {
+        None
+    }
 }
 
 /// Specifies the target to sync for [`HeaderDownloader::update_sync_target`]

@@ -11,7 +11,6 @@ use crate::{
     priority::Priority,
 };
 use alloy_consensus::Header;
-use alloy_primitives::BlockNumber;
 use futures::{Future, FutureExt, Stream, StreamExt};
 use reth_concurrency::sync::atomic::{AtomicU64, Ordering};
 use reth_eth_wire_types::HeadersDirection;
@@ -61,11 +60,6 @@ impl HeaderDownloader for TestHeaderDownloader {
 
     fn set_batch_size(&mut self, limit: usize) {
         self.batch_size = limit;
-    }
-
-    // Serves its client's headers whatever the target, so it reports no target progress.
-    fn sync_progress(&self) -> Option<BlockNumber> {
-        None
     }
 }
 
