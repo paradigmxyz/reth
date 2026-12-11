@@ -91,6 +91,27 @@ pub struct ExFixedBytes<const N: usize>(alloy_primitives::FixedBytes<N>);
 #[verifier::external_body]
 pub struct ExLeafUpdate(crate::LeafUpdate);
 
+/// A proof node: its path, the node and its optional trie-update masks. Verified code reads the
+/// fields directly.
+#[verifier::external_type_specification]
+pub struct ExProofTrieNode(reth_trie_common::ProofTrieNode);
+
+/// An MPT node from a proof, with its fields visible.
+#[verifier::external_type_specification]
+pub struct ExTrieNode(alloy_trie::nodes::TrieNode);
+
+/// A proof branch: the references of its children in nibble order and its child mask.
+#[verifier::external_type_specification]
+pub struct ExBranchNode(alloy_trie::nodes::BranchNode);
+
+/// A proof extension: its key and the reference of its branch.
+#[verifier::external_type_specification]
+pub struct ExExtensionNode(alloy_trie::nodes::ExtensionNode);
+
+/// A proof leaf: its key and value.
+#[verifier::external_type_specification]
+pub struct ExLeafNode(alloy_trie::nodes::LeafNode);
+
 /// Opaque: the trie updates recorded while hashing.
 #[verifier::external_type_specification]
 #[verifier::external_body]

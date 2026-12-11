@@ -63,6 +63,7 @@ impl NodeArena {
             !old(self).nodes_view().contains_key(idx.slot()),
             final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), node),
             final(self).blinded_view() =~= old(self).blinded_view(),
+            final(self).blinded_room() == old(self).blinded_room(),
     ))]
     pub(super) fn insert(&mut self, node: ArenaSparseNode) -> Index {
         if let Some(idx) = self.free.pop() {
@@ -200,6 +201,8 @@ impl NodeArena {
             !old(self).blinded_view().contains_key(child.slot()),
             final(self).blinded_view() =~= old(self).blinded_view().insert(child.slot(), rlp),
             final(self).nodes_view() =~= old(self).nodes_view(),
+            final(self).blinded_room() + 1 == old(self).blinded_room(),
+            final(self).room() == old(self).room(),
     ))]
     pub(super) fn insert_blinded(&mut self, rlp: RlpNode) -> BranchChild {
         let slot = if let Some(slot) = self.blinded_free.pop() {
@@ -249,6 +252,8 @@ impl NodeArena {
             final(self).blinded_view() =~= old(self).blinded_view().remove(child.slot()),
             final(self).nodes_view() =~= old(self).nodes_view(),
             final(self).can_insert_blinded(),
+            final(self).blinded_room() == old(self).blinded_room() + 1,
+            final(self).room() == old(self).room(),
     ))]
     pub(super) fn take_blinded(&mut self, child: BranchChild) -> RlpNode {
         let slot = child.blinded_slot().expect("child is revealed");
@@ -381,6 +386,7 @@ impl IndexMut<Index> for NodeArena {
                 &&& final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), *final(node))
                 &&& final(self).blinded_view() =~= old(self).blinded_view()
                 &&& final(self).room() == old(self).room()
+                &&& final(self).blinded_room() == old(self).blinded_room()
             },
     ))]
     fn index_mut(&mut self, idx: Index) -> &mut Self::Output {
@@ -636,6 +642,31 @@ proof fn lemma_distinct_below(s: Seq<Index>, n: nat, excluded: nat)
     vstd::set_lib::lemma_len_subset(m.to_set(), allowed);
 }
 
+/// Distinct values below `n` number at most `n`.
+proof fn lemma_distinct_u32_below(s: Seq<u32>, n: nat)
+    requires
+        s.no_duplicates(),
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k] as nat) < n,
+    ensures
+        s.len() <= n,
+{
+    broadcast use vstd::seq_lib::group_seq_properties, vstd::set_lib::range_set_properties;
+    let f = |x: u32| x as int;
+    assert(vstd::relations::injective(f));
+    s.lemma_no_duplicates_injective(f);
+    let m = s.map_values(f);
+    m.unique_seq_to_set();
+    m.to_set_ensures();
+    let below = Set::<int>::range(0, n as int);
+    assert(m.to_set().subset_of(below)) by {
+        assert forall|v: int| #[trigger] m.to_set().contains(v) implies below.contains(v) by {
+            let k = choose|k: int| 0 <= k < m.len() && m[k] == v;
+            assert(s[k] < n);
+        }
+    }
+    vstd::set_lib::lemma_len_subset(m.to_set(), below);
+}
+
 /// `arena[idx]` requires a well-formed arena and an occupied slot, so the free-slot panic is
 /// unreachable from verified code.
 impl vstd::std_specs::core::IndexSpecImpl<Index> for NodeArena {
@@ -703,6 +734,89 @@ impl NodeArena {
     /// [`Self::insert_blinded`] has a slot to hand out without overflowing a [`BranchChild`].
     pub closed spec fn can_insert_blinded(&self) -> bool {
         self.blinded_free@.len() > 0 || self.blinded@.len() < tag_bound()
+    }
+
+    /// How many more blinded children [`Self::insert_blinded`] can store.
+    pub closed spec fn blinded_room(&self) -> int {
+        self.blinded_free@.len() + tag_bound() - self.blinded@.len()
+    }
+
+    /// Room for a blinded child means one can be stored, and the room depends only on which
+    /// slots are live.
+    pub proof fn lemma_blinded_room(&self)
+        requires
+            self.wf(),
+        ensures
+            self.blinded_room() > 0 ==> self.can_insert_blinded(),
+            self.blinded_room() >= 0,
+            self.blinded_room() == tag_bound() - self.blinded_live().len(),
+    {
+        lemma_distinct_u32_below(self.blinded_free@, self.blinded@.len());
+        self.lemma_blinded_live_len();
+    }
+
+    /// The slots on the side table's free list.
+    pub closed spec fn blinded_free_set(&self) -> Set<nat> {
+        self.blinded_free@.map_values(|x: u32| x as nat).to_set()
+    }
+
+    /// The live slots of the side table, as a finite set.
+    pub closed spec fn blinded_live(&self) -> Set<nat> {
+        Set::<nat>::range(0, self.blinded@.len()).difference(self.blinded_free_set())
+    }
+
+    proof fn lemma_blinded_live_len(&self)
+        requires
+            self.wf(),
+        ensures
+            self.blinded_live().len() + self.blinded_free@.len() == self.blinded@.len(),
+            forall|i: nat| #[trigger] self.blinded_live().contains(i) <==> self.blinded_view().contains_key(i),
+    {
+        broadcast use vstd::seq_lib::group_seq_properties, vstd::set_lib::group_set_properties,
+            vstd::set_lib::range_set_properties;
+        let n = self.blinded@.len();
+        let all = Set::<nat>::range(0, n);
+        let fs = self.blinded_free@;
+        let f = |x: u32| x as nat;
+        let m = fs.map_values(f);
+        let free = self.blinded_free_set();
+        assert(vstd::relations::injective(f));
+        fs.lemma_no_duplicates_injective(f);
+        m.unique_seq_to_set();
+        assert forall|i: nat| #[trigger] free.contains(i) <==> (i < n && fs.contains(i as u32)) by {
+            if free.contains(i) {
+                let k = choose|k: int| 0 <= k < m.len() && m[k] == i;
+                assert(fs[k] as nat == i);
+                assert(fs[k] == i as u32);
+            }
+            if i < n && fs.contains(i as u32) {
+                let k = choose|k: int| 0 <= k < fs.len() && fs[k] == i as u32;
+                assert(m[k] == i);
+            }
+        }
+        assert(all.intersect(free) =~= free);
+        vstd::set_lib::lemma_set_difference_len(all, free);
+        assert forall|i: nat| #[trigger] self.blinded_live().contains(i) <==> self.blinded_view().contains_key(i) by {}
+    }
+
+    /// Arenas with the same live blinded slots have the same room for more.
+    pub proof fn lemma_blinded_room_view(a: &Self, b: &Self)
+        requires
+            a.wf(),
+            b.wf(),
+            a.blinded_view() =~= b.blinded_view(),
+        ensures
+            a.blinded_room() == b.blinded_room(),
+    {
+        a.lemma_blinded_room();
+        b.lemma_blinded_room();
+        a.lemma_blinded_live_len();
+        b.lemma_blinded_live_len();
+        assert(a.blinded_live() =~= b.blinded_live()) by {
+            assert forall|i: nat| a.blinded_live().contains(i) <==> b.blinded_live().contains(i) by {
+                assert(a.blinded_view().contains_key(i) <==> b.blinded_view().contains_key(i));
+            }
+        }
     }
 
     /// Slots in the node vector, occupied or not.
