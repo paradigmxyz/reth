@@ -5,20 +5,19 @@ use super::{
     branch_refs, cached_bytes, child_ref_of, child_shape,
     cursor::branch_idx_spec,
     ext_key_of, is_cached,
+    kv_proofs::{look, look_rank, LookRes},
     node_arena::{tag_bound, BlindedMarks},
     node_shape, node_state_spec, ref_measure, ref_spec,
-    root_proofs::canon,
+    root_proofs::{canon, hid_fact, hid_ok, lemma_hid_at, lemma_hid_child, sub, view, Kv},
     short_key_of, trie_shape,
     update_proofs::{leaves_full, node_parents, parents_ok, real_nodes, sub_inv, sub_inv_at},
     ArenaSparseNode, BranchChild, CopyFrame, ExtensionChild, Index, NodeArena,
 };
-use super::{
-    kv_proofs::{look, look_rank, LookRes},
-    root_proofs::{hid_fact, hid_ok, lemma_hid_at, lemma_hid_child, sub, view, Kv},
-};
-use alloy_trie::verus::mpt::is_nibbles;
 use alloy_trie::verus::{
-    mask::{bit, lemma_bit_unset, lemma_popc_below_strict, lemma_popc_below_unset, popc, popc_below},
+    mask::{
+        bit, lemma_bit_unset, lemma_popc_below_strict, lemma_popc_below_unset, popc, popc_below,
+    },
+    mpt::is_nibbles,
     rlp::{nibbles, rlp_node_bytes, small_items},
 };
 use reth_trie_common::Nibbles;
