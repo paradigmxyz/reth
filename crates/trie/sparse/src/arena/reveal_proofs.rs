@@ -2279,4 +2279,279 @@ pub(super) proof fn lemma_new_ok_from(
     }
 }
 
+
+/// Building a proof node keeps the arena's nodes and blinded slots, and adds at most an
+/// extension's branch.
+pub(super) proof fn lemma_built_grows(a: NodeArena, a1: NodeArena, pn: ProofTrieNode, ext: Option<ProofTrieNode>, nn: ArenaSparseNode)
+    requires
+        super::nodes::built(a, a1, pn, ext, nn),
+    ensures
+        super::nodes::grows(a, a1),
+        forall|y: nat| #[trigger] a1.nodes_view().contains_key(y) ==> a.nodes_view().contains_key(y)
+            || (nn matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } && y == xb.slot()),
+        a1.blinded_view().dom().subset_of(a.blinded_view().dom()) || !(pn.node is Leaf || pn.node is EmptyRoot),
+{
+}
+
+/// The position of the seek's blinded node is a path of nibbles that fits the subtrie.
+proof fn lemma_hq_nibbles(a: NodeArena, c: ArenaCursor)
+    requires
+        c.entries().len() > 0,
+        c.entries()[0].plen() <= hq_len(a, c) <= nibbles(c.path_spec()).len(),
+    ensures
+        is_nibbles(hq(a, c)),
+        hq(a, c).len() + c.entries()[0].plen() == hq_len(a, c),
+        hq(a, c).len() <= 64 - c.entries()[0].plen(),
+{
+    let p = nibbles(c.path_spec());
+    let q = hq(a, c);
+    assert forall|i: int| 0 <= i < q.len() implies #[trigger] q[i] < 16 by {
+        assert(q[i] == p[i + c.entries()[0].plen()]);
+    }
+}
+
+/// Revealing a blinded child of the head's branch keeps the loop's invariants, and keys through
+/// it look up what the revealed node does.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+pub(super) proof fn lemma_child_struct(
+    a: NodeArena, a1: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>,
+    pn: ProofTrieNode, ext: Option<ProofTrieNode>, nn: ArenaSparseNode, st: super::ArenaSparseNodeState,
+    ci: Index, n: Kv,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        canon(a),
+        blinded_unique(a),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+        !super::reveal::hd_blinded_ext(a, c),
+        c.path_spec() == pn.path,
+        nibbles(pn.path).len() == super::reveal::hd_l(a, c) + 1,
+        super::reveal::child_step(a, a1, a2, branch_idx_spec(a, c.entries().last().idx())->Some_0.slot(),
+            nibbles(pn.path)[super::reveal::hd_l(a, c) as int] as nat, ci, pn, ext, nn, st),
+        a2.wf(),
+        hid_ok(a, c.entries()[0].idx().slot(), n, (64 - c.entries()[0].plen()) as nat),
+        kv_ok(n, (64 - c.entries()[0].plen()) as nat),
+        node_ok(pn.node, sub(n, hq(a, c)), (64 - c.entries()[0].plen() - hq(a, c).len()) as nat),
+        ext_ok(pn.node, ext, sub(n, hq(a, c)), (64 - c.entries()[0].plen() - hq(a, c).len()) as nat),
+    ensures
+        super::update_proofs::upd_inv_some(a2, c),
+        on_path(a2, c),
+        canon(a2),
+        blinded_unique(a2),
+        new_node_ok(a2, ci.slot(), pn.node, ext),
+        sub_look(a, a2, c.entries()[0].idx().slot(), hq(a, c), |s: Seq<u8>| look(a2, ci.slot(), s)),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    let root = s[0].idx().slot();
+    let p = nibbles(c.path_spec());
+    let ll = super::reveal::hd_l(a, c);
+    let b = branch_idx_spec(a, s.last().idx())->Some_0.slot();
+    let x = p[ll as int] as nat;
+    let ob = a.nodes_view()[b].branch_spec();
+    let ch = ob.child_at(x)->Some_0;
+    let s0 = ch.slot();
+    let k0 = popc_below(ob.state_mask@, x) as int;
+    let l = (64 - s[0].plen()) as nat;
+    let q = hq(a, c);
+    let l2 = (l - q.len()) as nat;
+    let m = sub(n, q);
+    let rr = a.blinded_view()[s0];
+    let d = ll + 1;
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), b);
+    let f = |r: Seq<u8>| look(a2, ci.slot(), r);
+    lemma_seek_hidden(a, c, dm, pm);
+    lemma_hq_nibbles(a, c);
+    assert(hq_ref(a, c) == (rlp_node_bytes(rr), 0u8));
+    super::root_proofs::lemma_hid_at(a, root, n, l, q, rlp_node_bytes(rr), 0u8);
+    lemma_kv_sub(n, l, q);
+    assert(d + l2 == 64);
+    let kk = super::leaf_inv::lemma_nibble_dense(ob, x);
+    assert(kk == k0);
+    assert(node_shape(a, dm, b));
+    assert(child_shape(a, dm, b, ch));
+    lemma_built_grows(a, a1, pn, ext, nn);
+    assert(!a.nodes_view().contains_key(ci.slot()));
+    assert(b != ci.slot());
+    assert(a2.nodes_view()[ci.slot()] == nn.with_state(st));
+    lemma_new_ok_from(a, a1, a2, pn, ext, nn, st, rr, ci, dm, pm, b, d, m, l2);
+    assert(refs_kept_but(a, a2, b, k0)) by {
+        assert forall|y: nat, k: int| #![trigger a.nodes_view()[y], small_items(a.nodes_view()[y].branch_spec().children)[k]]
+            a.nodes_view().contains_key(y) && (y != b || k != k0) && a.nodes_view()[y] is Branch
+            && 0 <= k < small_items(a.nodes_view()[y].branch_spec().children).len()
+            && small_items(a.nodes_view()[y].branch_spec().children)[k].is_blinded_spec()
+            implies a2.blinded_view().contains_key(small_items(a.nodes_view()[y].branch_spec().children)[k].slot())
+                && a2.blinded_view()[small_items(a.nodes_view()[y].branch_spec().children)[k].slot()]
+                    == a.blinded_view()[small_items(a.nodes_view()[y].branch_spec().children)[k].slot()] by {
+            let cy = small_items(a.nodes_view()[y].branch_spec().children)[k];
+            assert(node_shape(a, dm, y));
+            assert(child_shape(a, dm, y, cy));
+            assert(small_items(a.nodes_view()[b].branch_spec().children)[k0] == ch);
+            if cy.slot() == s0 {
+                assert(y == b && k == k0);
+            }
+        }
+    }
+    assert(refs_kept(a, a2, b));
+    assert(nodes_kept(a, a2, b)) by {
+        assert forall|y: nat| #[trigger] a.nodes_view().contains_key(y) && y != b
+            implies a2.nodes_view().contains_key(y) && a2.nodes_view()[y] == a.nodes_view()[y] by {
+            assert(a1.nodes_view().contains_key(y));
+        }
+    }
+    assert(swap_ok(a, a2, dm, dm2, b, k0, ci));
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies a.nodes_view().contains_key(i)
+        || new_slot(a2, ci.slot(), i) by {
+        if i != ci.slot() && i != b {
+            assert(a1.nodes_view().contains_key(i));
+        }
+    }
+    assert(swap_req(a, a2, c, dm, pm, b, k0, ci, d));
+    lemma_swap_inv(a, a2, c, dm, pm, b, k0, ci, d);
+    super::update_proofs::lemma_upd_some(a2, c, dm2, pm2);
+    // Keys through the revealed child.
+    lemma_base_branch(a, a2, c, dm, pm, k0, ci, x);
+    let qt = super::ext_key_of(a.nodes_view()[h]) + seq![x as u8];
+    lemma_lift_sub(a, a2, c, dm, pm, b, qt, f, 0);
+    super::leaf_update::lemma_head_facts(a, c, dm, pm);
+    c.lemma_wf();
+    assert(s.last() == s[t]);
+    assert(node_shape(a, dm, h));
+    assert(p.subrange(s.last().plen() as int, ll as int) == super::ext_key_of(a.nodes_view()[h])) by {
+        if !(a.nodes_view()[h] is Extension) {
+            assert(p.subrange(s.last().plen() as int, ll as int) =~= Seq::<u8>::empty());
+        }
+    }
+    assert(p.subrange(s[0].plen() as int, s.last().plen() as int) + qt =~= q);
+}
+
+/// Revealing the blinded branch of the head extension keeps the loop's invariants, and keys
+/// through it look up what the revealed branch does.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(200)]
+pub(super) proof fn lemma_ext_struct(
+    a: NodeArena, a1: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>,
+    pn: ProofTrieNode, nn: ArenaSparseNode, st: super::ArenaSparseNodeState, ci: Index, n: Kv,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        canon(a),
+        blinded_unique(a),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+        super::reveal::hd_blinded_ext(a, c),
+        c.path_spec() == pn.path,
+        nibbles(pn.path).len() == super::reveal::hd_l(a, c),
+        super::reveal::ext_step(a, a1, a2, c.entries().last().idx().slot(), pn, nn, st, ci),
+        a2.wf(),
+        hid_ok(a, c.entries()[0].idx().slot(), n, (64 - c.entries()[0].plen()) as nat),
+        kv_ok(n, (64 - c.entries()[0].plen()) as nat),
+        node_ok(pn.node, sub(n, hq(a, c)), (64 - c.entries()[0].plen() - hq(a, c).len()) as nat),
+    ensures
+        super::update_proofs::upd_inv_some(a2, c),
+        on_path(a2, c),
+        canon(a2),
+        blinded_unique(a2),
+        new_node_ok(a2, ci.slot(), pn.node, None),
+        sub_look(a, a2, c.entries()[0].idx().slot(), hq(a, c), |s: Seq<u8>| look(a2, ci.slot(), s)),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    let root = s[0].idx().slot();
+    let p = nibbles(c.path_spec());
+    let ll = super::reveal::hd_l(a, c);
+    let l = (64 - s[0].plen()) as nat;
+    let q = hq(a, c);
+    let l2 = (l - q.len()) as nat;
+    let m = sub(n, q);
+    let d = ll;
+    let k0 = 0int;
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), h);
+    let f = |r: Seq<u8>| look(a2, ci.slot(), r);
+    lemma_seek_hidden(a, c, dm, pm);
+    lemma_hq_nibbles(a, c);
+    super::leaf_update::lemma_head_facts(a, c, dm, pm);
+    c.lemma_wf();
+    assert(s.last() == s[t]);
+    assert(node_shape(a, dm, h));
+    assert(node_canon(a.nodes_view()[h]));
+    if let ArenaSparseNode::Extension { key, child: ExtensionChild::Blinded(rr), state } = a.nodes_view()[h] {
+        assert(hq_ref(a, c) == (rlp_node_bytes(rr), 1u8));
+        super::root_proofs::lemma_hid_at(a, root, n, l, q, rlp_node_bytes(rr), 1u8);
+        lemma_kv_sub(n, l, q);
+        assert(d + l2 == 64);
+        assert(branchy(m, l2));
+        lemma_branchy(m, l2);
+        lemma_branchy_node(pn.node, m, l2);
+        assert(rlp_node_bytes(rr) == mpt_ref(m, l2));
+        lemma_built_grows(a, a1, pn, None, nn);
+        assert(!a.nodes_view().contains_key(ci.slot()));
+        assert(h != ci.slot());
+        assert(a2.nodes_view()[ci.slot()] == nn.with_state(st));
+        lemma_new_ok_from(a, a1, a2, pn, None, nn, st, rr, ci, dm, pm, h, d, m, l2);
+        assert(refs_kept_but(a, a2, h, k0)) by {
+            assert forall|y: nat, k: int| #![trigger a.nodes_view()[y], small_items(a.nodes_view()[y].branch_spec().children)[k]]
+                a.nodes_view().contains_key(y) && (y != h || k != k0) && a.nodes_view()[y] is Branch
+                && 0 <= k < small_items(a.nodes_view()[y].branch_spec().children).len()
+                && small_items(a.nodes_view()[y].branch_spec().children)[k].is_blinded_spec()
+                implies a2.blinded_view().contains_key(small_items(a.nodes_view()[y].branch_spec().children)[k].slot())
+                    && a2.blinded_view()[small_items(a.nodes_view()[y].branch_spec().children)[k].slot()]
+                        == a.blinded_view()[small_items(a.nodes_view()[y].branch_spec().children)[k].slot()] by {
+                let cy = small_items(a.nodes_view()[y].branch_spec().children)[k];
+                assert(node_shape(a, dm, y));
+                assert(child_shape(a, dm, y, cy));
+            }
+        }
+        assert(refs_kept(a, a2, h));
+        assert(nodes_kept(a, a2, h)) by {
+            assert forall|y: nat| #[trigger] a.nodes_view().contains_key(y) && y != h
+                implies a2.nodes_view().contains_key(y) && a2.nodes_view()[y] == a.nodes_view()[y] by {
+                assert(a1.nodes_view().contains_key(y));
+            }
+        }
+        assert(swap_ok(a, a2, dm, dm2, h, k0, ci));
+        assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies a.nodes_view().contains_key(i)
+            || new_slot(a2, ci.slot(), i) by {
+            if i != ci.slot() && i != h {
+                assert(a1.nodes_view().contains_key(i));
+            }
+        }
+        assert(swap_req(a, a2, c, dm, pm, h, k0, ci, d));
+        lemma_swap_inv(a, a2, c, dm, pm, h, k0, ci, d);
+        super::update_proofs::lemma_upd_some(a2, c, dm2, pm2);
+        lemma_base_ext(a, a2, h, ci);
+        let qt = super::ext_key_of(a.nodes_view()[h]);
+        lemma_lift_sub(a, a2, c, dm, pm, h, qt, f, 0);
+        assert(p.subrange(s.last().plen() as int, ll as int) == qt);
+        assert(p.subrange(s[0].plen() as int, s.last().plen() as int) + qt =~= q);
+    }
+}
+
+
+/// The canonical node of a map whose keys start with different nibbles is a branch.
+pub(super) proof fn lemma_branchy_node(t: TrieNode, m: Kv, l: nat)
+    requires
+        node_ok(t, m, l),
+        branchy(m, l),
+    ensures
+        t is Branch,
+{
+    lemma_branchy(m, l);
+    match t {
+        TrieNode::Leaf(lf) => {
+            assert(single(m, l));
+        },
+        TrieNode::Extension(e) => {
+            lemma_ext_shape(m, l, nibbles(e.key));
+        },
+        _ => {},
+    }
+}
+
 } // verus!
