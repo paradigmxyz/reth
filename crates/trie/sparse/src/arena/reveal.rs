@@ -9,17 +9,24 @@ use super::{
     branch_child_idx::BranchChildIdx,
     branch_data, branch_data_mut,
     cursor::{ArenaCursor, SeekResult},
-    node_state_mut, ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index,
-    NodeArena,
+    node_state_mut, take_extension_child, ArenaSparseNode, ArenaSparseNodeState, BranchChild,
+    ExtensionChild, Index, NodeArena,
 };
 use crate::TrieNodeEpoch;
 use core::mem;
-use reth_trie_common::{ProofTrieNode, TrieNode};
+use reth_trie_common::{Nibbles, ProofTrieNode, TrieNode};
 #[cfg(not(verus_keep_ghost))]
 use {super::TRACE_TARGET, tracing::{instrument, trace}};
 #[cfg(verus_keep_ghost)]
 use {
     super::{
+        kv_proofs::{on_path, seg_ok},
+        reveal_proofs::{
+            batch_ok, blinded_unique, i2, inv_n, lemma_after, lemma_loop_init, lemma_shape_keep,
+            lemma_stuck, lemma_stuck_req, paths_ok,
+        },
+        root_proofs::{canon, hid_ok, view, Kv},
+        update_proofs::{lemma_drained_sub, lemma_reset_inv, lemma_sub_canon, sub_inv, upd_inv_some as _upd},
         cursor::{branch_idx_spec, ext_key_len},
         leaf_update::lemma_head_facts,
         node_shape,
@@ -66,7 +73,7 @@ pub(super) open spec fn reveal_req(
     ext: Option<ProofTrieNode>,
     fr: SeekResult,
 ) -> bool {
-    &&& stack_ok(pn.node)
+    &&& fr is Blinded ==> stack_ok(pn.node)
     &&& ext matches Some(b) ==> b.node is Branch && stack_ok(b.node) && pn.node is Extension
     &&& fr is Blinded && !hd_blinded_ext(a, c) ==> nibbles(pn.path).len() == hd_l(a, c) + 1
 }
@@ -177,6 +184,176 @@ pub(super) open spec fn reveal_done(
 }
 
 } // verus!
+
+/// Counts a revealed leaf in the subtrie's leaf counter. Verus does not check the counters here.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn count_revealed_leaf(num_leaves: &mut u64) {
+    *num_leaves += 1;
+}
+
+/// Reveals proof nodes inside a subtrie, as [`super::ArenaSparseSubtrie`]'s `reveal_nodes` does:
+/// seeks each node's path from the subtrie's root, replaces the blinded node it lands on with the
+/// proof node, and drains the cursor.
+///
+/// Verus proves it keeps `sub_inv`, and, for every outside map the batch proves
+/// (`batch_ok`), that the hidden nodes keep holding the right references and the map the subtrie
+/// holds is unchanged. Nodes whose seek does not land on a blinded node are skipped.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        sub_inv(*old(arena), root, nibbles(path).len()),
+        blinded_unique(*old(arena)),
+        old(cursor).wf(),
+        old(cursor).entries().len() <= 1,
+        !old(cursor).pending_pop(),
+        old(arena).room() >= 2 * old(nodes)@.len(),
+        old(arena).blinded_room() >= 16 * old(nodes)@.len(),
+        paths_ok(old(nodes)@, path),
+        exists|n: Kv| #[trigger] batch_ok(*old(arena), root.slot(), nibbles(path).len(), n, old(nodes)@),
+    ensures
+        sub_inv(*final(arena), root, nibbles(path).len()),
+        blinded_unique(*final(arena)),
+        forall|n: Kv| #[trigger] batch_ok(*old(arena), root.slot(), nibbles(path).len(), n, old(nodes)@)
+            ==> hid_ok(*final(arena), root.slot(), n, (64 - nibbles(path).len()) as nat)
+                && view(*final(arena), root.slot(), n) == view(*old(arena), root.slot(), n),
+))]
+pub(super) fn reveal_subtrie_nodes(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: Index,
+    path: Nibbles,
+    nodes: &mut [ProofTrieNode],
+    num_leaves: &mut u64,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = *old(arena);
+        let ghost ns0 = old(nodes)@;
+        let ghost plen = nibbles(path).len();
+        let ghost rs = root.slot();
+        let ghost n0 = choose|n: Kv| #[trigger] batch_ok(a0, rs, plen, n, ns0);
+        lemma_sub_canon(a0, root, plen);
+        assert forall|n: Kv| batch_ok(a0, rs, plen, n, ns0) implies #[trigger] inv_n(a0, a0, rs, plen, n) by {
+            lemma_loop_init(a0, rs, plen, ns0, n);
+        }
+    }
+    cursor.reset(arena, root, path);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_reset_inv(*arena, *cursor, root, plen);
+        assert(on_path(*arena, *cursor)) by {
+            assert forall|j: int| 0 <= j < cursor.entries().len() - 1 implies #[trigger] seg_ok(*arena, *cursor, j) by {}
+        }
+        assert(nibbles(cursor.path_spec()).take(plen as int) =~= nibbles(path));
+    }
+
+    let mut node_idx = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            arena.wf(),
+            upd_inv_some(*arena, *cursor),
+            on_path(*arena, *cursor),
+            canon(*arena),
+            blinded_unique(*arena),
+            cursor.entries()[0].idx() == root,
+            cursor.entries()[0].plen() == plen,
+            plen <= nibbles(cursor.path_spec()).len(),
+            nibbles(cursor.path_spec()).take(plen as int) == nibbles(path),
+            plen == nibbles(path).len(),
+            rs == root.slot(),
+            node_idx <= nodes@.len(),
+            nodes@.len() == ns0.len(),
+            forall|k: int| node_idx <= k < ns0.len() ==> nodes@[k] == ns0[k],
+            arena.room() >= 2 * (ns0.len() - node_idx),
+            arena.blinded_room() >= 16 * (ns0.len() - node_idx),
+            a0 == *old(arena),
+            ns0 == old(nodes)@,
+            paths_ok(ns0, path),
+            batch_ok(a0, rs, plen, n0, ns0),
+            forall|n: Kv| batch_ok(a0, rs, plen, n, ns0) ==> #[trigger] inv_n(*arena, a0, rs, plen, n),
+            i2(*arena, rs, ns0, plen, node_idx as int),
+        decreases ns0.len() - node_idx,
+    ))]
+    while node_idx < nodes.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a = *arena;
+            let ghost i = node_idx as int;
+            lemma_upd_wit(a, *cursor);
+            cursor.lemma_wf();
+            assert(nodes@[i] == ns0[i]);
+            assert(nibbles(ns0[i].path).take(plen as int) == nibbles(path));
+            assert(nibbles(cursor.path_spec()).take(plen as int) == nibbles(path));
+        }
+        let find_result = cursor.seek(arena, &nodes[node_idx].path);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a1 = *arena;
+            let ghost c1 = *cursor;
+            lemma_upd_wit(a1, c1);
+            let ghost dm = upd_wit(a1, c1).0;
+            let ghost pm = upd_wit(a1, c1).1;
+            lemma_shape_keep(a, a1, a0, rs, plen, ns0, i);
+            a.lemma_blinded_room();
+            NodeArena::lemma_blinded_room_view(&a, &a1);
+            assert forall|n: Kv| batch_ok(a0, rs, plen, n, ns0) implies #[trigger] inv_n(a1, a0, rs, plen, n) by {
+                assert(inv_n(a, a0, rs, plen, n));
+            }
+            if find_result is Blinded {
+                lemma_stuck(a1, c1, dm, pm, a0, ns0, i, plen, n0);
+                assert(inv_n(a1, a0, rs, plen, n0));
+            }
+        }
+        let extension_child = if matches!(find_result, SeekResult::Blinded) {
+            take_extension_child(nodes, node_idx)
+        } else {
+            None
+        };
+        let next_idx = node_idx + 1 + if extension_child.is_some() { 1 } else { 0 };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(nodes@[i] == ns0[i]);
+            if extension_child is Some {
+                assert(extension_child->Some_0 == ns0[i + 1]);
+            }
+            if find_result is Blinded {
+                lemma_stuck_req(a1, c1, dm, pm, a0, ns0, i, plen, n0, extension_child);
+            }
+        }
+        let node = &mut nodes[node_idx];
+        let revealed = reveal_proof_node(arena, cursor, node, extension_child, find_result);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_after(a1, *arena, c1, dm, pm, a0, ns0, i, plen, n0, find_result, extension_child,
+                revealed, next_idx as int);
+        }
+        if let Some(child_idx) = revealed {
+            if matches!(arena[child_idx], ArenaSparseNode::Leaf { .. }) {
+                count_revealed_leaf(num_leaves);
+            }
+        }
+        node_idx = next_idx;
+    }
+
+    // Drain remaining cursor entries, propagating dirty state.
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a = *arena;
+        let ghost c = *cursor;
+        lemma_upd_wit(a, c);
+    }
+    cursor.drain(arena);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_shape_keep(a, *arena, a0, rs, plen, ns0, 0);
+        lemma_drained_sub(*arena, *cursor, upd_wit(a, c).0, upd_wit(a, c).1);
+        assert forall|n: Kv| #[trigger] batch_ok(a0, rs, plen, n, ns0) implies hid_ok(*arena, rs, n, (64 - plen) as nat)
+            && view(*arena, rs, n) == view(a0, rs, n) by {
+            assert(inv_n(a, a0, rs, plen, n));
+            assert(inv_n(*arena, a0, rs, plen, n));
+        }
+    }
+}
 
 /// Returns the placeholder a taken proof node leaves behind.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]

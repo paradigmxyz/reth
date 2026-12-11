@@ -3086,4 +3086,47 @@ pub(super) proof fn lemma_after(
     }
 }
 
+
+/// A canonical node passes the converter's stack check.
+pub(super) proof fn lemma_node_stack_ok(t: TrieNode, m: Kv, l: nat)
+    requires
+        node_ok(t, m, l),
+    ensures
+        super::nodes::stack_ok(t),
+{
+}
+
+/// What [`super::reveal::reveal_proof_node`] needs of a proof node whose seek was blinded, and of
+/// the extension's branch proof that came with it.
+pub(super) proof fn lemma_stuck_req(
+    a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, a0: NodeArena, ns: Seq<ProofTrieNode>,
+    i: int, plen: nat, n0: Kv, ext: Option<ProofTrieNode>,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+        0 <= i < ns.len(),
+        c.path_spec() == ns[i].path,
+        c.entries()[0].plen() == plen,
+        plen <= nibbles(ns[i].path).len(),
+        batch_ok(a0, c.entries()[0].idx().slot(), plen, n0, ns),
+        inv_n(a, a0, c.entries()[0].idx().slot(), plen, n0),
+        i2(a, c.entries()[0].idx().slot(), ns, plen, i),
+        ext is Some ==> i + 1 < ns.len() && ext == Some(ns[i + 1]) && ns[i + 1].node is Branch
+            && (ns[i].node matches TrieNode::Extension(e) && nibbles(ns[i + 1].path) == nibbles(ns[i].path) + nibbles(e.key)),
+    ensures
+        super::reveal::reveal_req(a, c, ns[i], ext, SeekResult::Blinded),
+        ns[i].node matches TrieNode::Extension(e) ==> nibbles(ns[i].path).len() + nibbles(e.key).len() <= 64,
+{
+    let root = c.entries()[0].idx().slot();
+    lemma_stuck(a, c, dm, pm, a0, ns, i, plen, n0);
+    let r = rel(ns, i, plen);
+    let l2 = (64 - plen - r.len()) as nat;
+    lemma_node_stack_ok(ns[i].node, sub(n0, r), l2);
+    if ext is Some {
+        lemma_ext_child(a0, root, plen, n0, ns, i);
+    }
+}
+
 } // verus!
