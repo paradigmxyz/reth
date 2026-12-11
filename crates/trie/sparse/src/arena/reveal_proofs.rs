@@ -8,7 +8,7 @@
 
 use super::{
     child_ref_of, child_shape, ext_wrap, node_shape, short_key_of, trie_shape,
-    cursor::{branch_idx_spec, link_at, stack_labeled, ArenaCursor},
+    cursor::{branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry},
     kv_proofs::{
         ancestor, eb, lemma_below_head, lemma_chain, lemma_entry_depth, lemma_offpath_distinct,
         lemma_plen_step, lemma_stack_parents, lemma_under_child, look_rank, on_path, seg_ok,
@@ -1544,6 +1544,219 @@ proof fn lemma_swap_shape(
                 }
             }
         }
+    }
+}
+
+
+/// The entries below the head, and their branches, are not the change.
+proof fn lemma_below_chg(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, j: int)
+    requires
+        upd_inv(a, c, dm, pm),
+        0 <= j < c.entries().len() - 1,
+        (chg == c.entries()[c.entries().len() - 1].idx().slot() || (branch_idx_spec(a, c.entries()[c.entries().len() - 1].idx()) matches Some(b) && chg == b.slot())),
+    ensures
+        c.entries()[j].idx().slot() != chg,
+        branch_idx_spec(a, c.entries()[j].idx()) matches Some(b) ==> b.slot() != chg,
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    assert(s.last() == s[t]);
+    lemma_below_head(a, c, dm, pm, j);
+    lemma_entry_depth(a, c, dm, pm, j, t);
+    lemma_plen_step(a, c, dm, pm, j);
+    assert(stack_labeled(a, s, dm));
+    assert(node_shape(a, dm, s[j].idx().slot()));
+    assert(node_shape(a, dm, s[t].idx().slot()));
+    c.lemma_plen_increasing();
+}
+
+/// The cursor and the cache stay in the loop's state after a reveal, the trie stays canonical,
+/// and no two branch children share a blinded slot.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+pub(super) proof fn lemma_swap_inv(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, k0: int,
+    ci: Index, d: nat,
+)
+    requires
+        swap_req(a, a2, c, dm, pm, chg, k0, ci, d),
+    ensures
+        upd_inv(a2, c, dm_with(a2, dm, ci.slot(), d), pm_with(a2, pm, ci.slot(), chg)),
+        on_path(a2, c),
+        canon(a2),
+        blinded_unique(a2),
+{
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), chg);
+    let s = c.entries();
+    let t = s.len() - 1;
+    assert(s.last() == s[t]);
+    lemma_swap_shape(a, a2, c, dm, pm, chg, k0, ci, d);
+    lemma_with_kept(a, a2, dm, pm, ci.slot(), d, chg, dm2, pm2);
+    assert(stack_labeled(a, s, dm));
+    assert(stack_labeled(a2, s, dm2)) by {
+        assert forall|i: int| 0 <= i < s.len() implies {
+            &&& a2.nodes_view().contains_key((#[trigger] s[i]).idx().slot())
+            &&& dm2.contains_key(s[i].idx().slot())
+            &&& s[i].plen() == dm2[s[i].idx().slot()]
+        } by {
+            assert(a.nodes_view().contains_key(s[i].idx().slot()));
+        }
+    }
+    // Entries below the head, and their branches, did not change.
+    assert forall|j: int| 0 <= j < t implies {
+        &&& a2.nodes_view()[(#[trigger] s[j]).idx().slot()] == a.nodes_view()[s[j].idx().slot()]
+        &&& (branch_idx_spec(a, s[j].idx()) matches Some(b) ==> a2.nodes_view()[b.slot()] == a.nodes_view()[b.slot()])
+    } by {
+        lemma_below_chg(a, c, dm, pm, chg, j);
+        assert(a.nodes_view().contains_key(s[j].idx().slot()));
+        if let Some(b) = branch_idx_spec(a, s[j].idx()) {
+            assert(node_shape(a, dm, s[j].idx().slot()));
+        }
+    }
+    assert(stack_linked(a2, c)) by {
+        assert forall|j: int| 1 <= j < s.len() implies #[trigger] link_at(a2, c, j) by {
+            assert(link_at(a, c, j));
+            assert(s[j - 1] == s[j - 1]);
+            let b = branch_idx_spec(a, s[j - 1].idx())->Some_0;
+            assert(a2.nodes_view()[s[j - 1].idx().slot()] == a.nodes_view()[s[j - 1].idx().slot()]);
+            assert(a2.nodes_view()[b.slot()] == a.nodes_view()[b.slot()]);
+        }
+    }
+    assert(on_path(a2, c)) by {
+        assert forall|j: int| 0 <= j < s.len() - 1 implies #[trigger] s[j] == s[j]
+            && short_key_of(a2.nodes_view()[s[j].idx().slot()]) == short_key_of(a.nodes_view()[s[j].idx().slot()]) by {
+            assert(a2.nodes_view()[s[j].idx().slot()] == a.nodes_view()[s[j].idx().slot()]);
+        }
+        super::kv_proofs::lemma_on_path_keep(a, c, a2, c);
+    }
+    // The cache: old nodes keep their references, and stay stale where they were.
+    assert(keep_req(a, a2, dm, dm2, chg, k0, ci));
+    assert forall|e: ArenaCursorStackEntry, i: nat| #[trigger] super::update_proofs::entry_has(a, e, i)
+        && (exists|j: int| 0 <= j < s.len() && s[j] == e)
+        implies super::update_proofs::entry_has(a2, e, i) by {
+        let j = choose|j: int| 0 <= j < s.len() && s[j] == e;
+        if j < t {
+            assert(a2.nodes_view()[s[j].idx().slot()] == a.nodes_view()[s[j].idx().slot()]);
+        } else {
+            let h = s[t].idx().slot();
+            if h != chg {
+                assert(a.nodes_view().contains_key(h));
+                assert(a2.nodes_view()[h] == a.nodes_view()[h]);
+            }
+        }
+    }
+    assert forall|k: int| 0 <= k < s.len() implies (#[trigger] super::update_proofs::entry_dirty(a2, s[k]))
+        == super::update_proofs::entry_dirty(a, s[k]) by {
+        let x = s[k].idx().slot();
+        assert(a.nodes_view().contains_key(x));
+        if x != chg {
+            assert(a2.nodes_view()[x] == a.nodes_view()[x]);
+        }
+    }
+    assert(super::update_proofs::coh(a2, dm2, s)) by {
+        assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+            implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm2, i) || super::update_proofs::stale_ok(a2, s, i) by {
+            if new_slot(a2, ci.slot(), i) {
+            } else {
+                assert(a.nodes_view().contains_key(i));
+                if i != chg {
+                    assert(a2.nodes_view()[i] == a.nodes_view()[i]);
+                }
+                assert(cached_bytes(a2.nodes_view()[i]) == cached_bytes(a.nodes_view()[i]));
+                lemma_ref_keep(a, a2, dm, dm2, chg, k0, ci, i);
+                assert(super::update_proofs::coh(a, dm, s));
+                if super::update_proofs::stale_ok(a, s, i) {
+                    let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len()
+                        && #[trigger] super::update_proofs::entry_has(a, s[j], i)
+                        && #[trigger] super::update_proofs::entry_dirty(a, s[k]);
+                    assert(super::update_proofs::entry_has(a2, s[j], i));
+                    assert(super::update_proofs::entry_dirty(a2, s[k]));
+                }
+            }
+        }
+    }
+    assert(!pm2.contains_key(s[0].idx().slot())) by {
+        assert(a.nodes_view().contains_key(s[0].idx().slot()));
+    }
+    // Blinded slots stay unique.
+    assert(blinded_unique(a2)) by {
+        assert forall|i: nat, j: nat, k1: int, k2: int|
+            a2.nodes_view().contains_key(i) && a2.nodes_view().contains_key(j)
+            && a2.nodes_view()[i] is Branch && a2.nodes_view()[j] is Branch
+            && 0 <= k1 < small_items(a2.nodes_view()[i].branch_spec().children).len()
+            && 0 <= k2 < small_items(a2.nodes_view()[j].branch_spec().children).len()
+            && (#[trigger] small_items(a2.nodes_view()[i].branch_spec().children)[k1]).is_blinded_spec()
+            && (#[trigger] small_items(a2.nodes_view()[j].branch_spec().children)[k2]).is_blinded_spec()
+            && small_items(a2.nodes_view()[i].branch_spec().children)[k1].slot()
+                == small_items(a2.nodes_view()[j].branch_spec().children)[k2].slot()
+            implies i == j && k1 == k2 by {
+            lemma_unique_pair(a, a2, c, dm, pm, chg, k0, ci, d, i, j, k1, k2);
+        }
+    }
+}
+
+/// One pair of blinded children of the arena after a reveal.
+proof fn lemma_unique_pair(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, k0: int,
+    ci: Index, d: nat, i: nat, j: nat, k1: int, k2: int,
+)
+    requires
+        swap_req(a, a2, c, dm, pm, chg, k0, ci, d),
+        a2.nodes_view().contains_key(i),
+        a2.nodes_view().contains_key(j),
+        a2.nodes_view()[i] is Branch,
+        a2.nodes_view()[j] is Branch,
+        0 <= k1 < small_items(a2.nodes_view()[i].branch_spec().children).len(),
+        0 <= k2 < small_items(a2.nodes_view()[j].branch_spec().children).len(),
+        small_items(a2.nodes_view()[i].branch_spec().children)[k1].is_blinded_spec(),
+        small_items(a2.nodes_view()[j].branch_spec().children)[k2].is_blinded_spec(),
+        small_items(a2.nodes_view()[i].branch_spec().children)[k1].slot()
+            == small_items(a2.nodes_view()[j].branch_spec().children)[k2].slot(),
+    ensures
+        i == j && k1 == k2,
+{
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), chg);
+    let c1 = small_items(a2.nodes_view()[i].branch_spec().children)[k1];
+    let c2 = small_items(a2.nodes_view()[j].branch_spec().children)[k2];
+    a2.lemma_dom_bound(ci.slot());
+    BranchChild::lemma_revealed_spec(ci);
+    // An old blinded child is one of `a`'s, at the same place.
+    let old_i = !new_slot(a2, ci.slot(), i);
+    let old_j = !new_slot(a2, ci.slot(), j);
+    if old_i {
+        assert(a.nodes_view().contains_key(i));
+        lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), i);
+        if i != chg {
+            assert(a2.nodes_view()[i] == a.nodes_view()[i]);
+        } else {
+            assert(k1 != k0);
+        }
+        assert(small_items(a.nodes_view()[i].branch_spec().children)[k1] == c1);
+        assert(node_shape(a, dm, i));
+        assert(child_shape(a, dm, i, c1));
+    }
+    if old_j {
+        assert(a.nodes_view().contains_key(j));
+        lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), j);
+        if j != chg {
+            assert(a2.nodes_view()[j] == a.nodes_view()[j]);
+        } else {
+            assert(k2 != k0);
+        }
+        assert(small_items(a.nodes_view()[j].branch_spec().children)[k2] == c2);
+        assert(node_shape(a, dm, j));
+        assert(child_shape(a, dm, j, c2));
+    }
+    if !old_i {
+        assert(new_children(a, a2, i));
+    }
+    if !old_j {
+        assert(new_children(a, a2, j));
+    }
+    if !old_i && !old_j && i != j {
+        assert(new_slot(a2, ci.slot(), j));
     }
 }
 
