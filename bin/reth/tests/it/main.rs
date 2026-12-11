@@ -14,16 +14,11 @@ use reth_provider::{
     providers::StaticFileProvider, ChangeSetReader, ReceiptProvider, StaticFileSegment,
     StorageChangeSetReader,
 };
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, process::Command};
 
 mod db;
 mod download;
+mod import_crash;
 
 const RETH: &str = env!("CARGO_BIN_EXE_reth");
 const IMPORT_FIXTURE: &str =
@@ -430,6 +425,10 @@ fn table_rows<T: Table>(tx: &impl DbTx) -> Vec<TableRawRow<T>> {
 #[test]
 fn import_strict_resumes_after_process_kill() {
     let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
+    if let Some(dir) = std::env::var_os(import_crash::CHILD_DATADIR) {
+        import_crash::run_until_interruption(Path::new(&dir), &genesis);
+        panic!("import passed the interruption point");
+    }
     let v1 = "--storage.v2=false";
     let v2 = "--storage.v2=true";
     let [v1_control, v2_control] = [v1, v2].map(|storage| strict_import_ok(33, storage));
@@ -446,24 +445,15 @@ fn import_strict_resumes_after_process_kill() {
         let args = [&["import", "--fail-on-invalid-block"][..], &common, &[file.to_str().unwrap()]]
             .concat();
 
-        // Watch a committed Merkle checkpoint so the crash happens between genesis and the tip.
+        import_crash::kill_at_checkpoint(dir.path());
         let db = open_db_read_only(dir.path().join("db"), DatabaseArguments::test()).unwrap();
-        let mut child = Command::new(RETH).args(&args).stdout(Stdio::null()).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let checkpoint =
-            |stage: &str| db.tx().unwrap().get::<tables::StageCheckpoints>(stage.into()).unwrap();
-        let verified = || checkpoint("MerkleExecute").unwrap_or_default().block_number;
-        // Block 2 is the first block after genesis with storage changes in this fixture.
-        while verified() < 2 && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(child.try_wait().unwrap().is_none(), "strict import exited before interruption");
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success());
-        let height = verified();
-        assert!((2..32).contains(&height), "interrupted at Merkle checkpoint {height}");
-        let executed = checkpoint("Execution").unwrap();
         let tx = db.tx().unwrap();
+        for stage in ["Execution", "MerkleExecute"] {
+            assert_eq!(
+                tx.get::<tables::StageCheckpoints>(stage.into()).unwrap().unwrap().block_number,
+                2
+            );
+        }
         assert!(tx.entries::<tables::Receipts>().unwrap() > 0);
         if storage == v2 {
             assert!(tx.entries::<tables::AccountChangeSets>().unwrap() > 0);
@@ -474,7 +464,7 @@ fn import_strict_resumes_after_process_kill() {
 
         // Model a restart after only the receipts segment was published.
         if published_receipts {
-            let prefix = strict_import_ok(executed.block_number.try_into().unwrap(), storage);
+            let prefix = strict_import_ok(2, storage);
             copy_receipt_files(prefix.path(), dir.path());
         }
 

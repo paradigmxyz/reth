@@ -7878,6 +7878,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reth-chainspec",
+ "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
  "reth-concurrency",
