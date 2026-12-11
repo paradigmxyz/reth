@@ -1038,11 +1038,18 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
-        // Moving an older sidecar into the tip archive must also retain the intervening jar.
+        // Moving an old sidecar into the tip archive must not install any part of the old jar.
         let offsets = set.archives[0].output_files.pop().unwrap();
         set.archives[3].output_files.push(offsets);
+        set.archives[3].decompressed_size = 2;
         manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set));
-        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 5);
+        let plan = collect_planned_archives(
+            &manifest,
+            &BTreeMap::from([(txs, ComponentSelection::Distance(1))]),
+        )?;
+        assert_eq!(plan.transaction_jars()?, ["static_file_transactions_40_49"]);
+        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 3);
+        assert_eq!((plan.total_download_size, plan.total_output_size), (30, 4));
         Ok(())
     }
 }

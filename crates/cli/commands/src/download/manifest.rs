@@ -6,6 +6,7 @@ use reth_db::static_file::{iter_static_files, StaticFileEntry};
 use reth_static_file_types::{SegmentRangeInclusive, StaticFileSegment};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     io::Read,
@@ -491,9 +492,10 @@ impl SnapshotManifest {
 
         match component {
             ComponentManifest::Single(single) => single.output_size(),
-            ComponentManifest::Files(set) => {
-                set.for_distance(ty, self.block, distance).map(SingleArchive::output_size).sum()
-            }
+            ComponentManifest::Files(set) => set
+                .for_distance(ty, self.block, distance)
+                .map(|archive| archive.output_size())
+                .sum(),
             ComponentManifest::Chunked(chunked) => {
                 let num_chunks = chunked.num_chunks();
                 let start_chunk = self.start_chunk_for_distance(chunked, distance);
@@ -569,48 +571,41 @@ impl ComponentManifest {
 }
 
 impl ArchiveSet {
-    /// Includes every archive needed to restore the selected transaction jars intact.
+    /// Selects whole archives for transfer and only the requested transaction files for extraction.
     fn for_distance(
         &self,
         ty: SnapshotComponentType,
         tip: u64,
         distance: Option<u64>,
-    ) -> impl Iterator<Item = &SingleArchive> {
-        let selection = distance
-            .filter(|_| ty == SnapshotComponentType::Transactions)
-            .map(|distance| self.transaction_selection(tip, distance));
-        self.archives.iter().enumerate().filter_map(move |(index, archive)| {
-            selection.as_ref().is_none_or(|selected| selected[index]).then_some(archive)
-        })
-    }
-
-    fn transaction_selection(&self, tip: u64, distance: u64) -> Vec<bool> {
-        let mut selected = vec![false; self.archives.len()];
-        if distance == 0 {
-            return selected
-        }
-        let first = tip.saturating_sub(distance - 1);
-        for (index, archive) in self.archives.iter().enumerate() {
-            let mut ranges = archive.output_files.iter().map(|output| {
+    ) -> impl Iterator<Item = Cow<'_, SingleArchive>> {
+        let distance = distance.filter(|_| ty == SnapshotComponentType::Transactions);
+        self.archives.iter().filter_map(move |archive| {
+            let Some(distance) = distance else { return Some(Cow::Borrowed(archive)) };
+            let first = tip.saturating_sub(distance.checked_sub(1)?);
+            let keep = |output: &OutputFileChecksum| {
                 let path = Path::new(&output.path);
                 let path = path.strip_prefix(".").unwrap_or(path);
-                if path.parent() == Some(Path::new("static_files")) {
-                    transaction_jar(path).map(|(_, range)| range)
-                } else {
-                    None
-                }
-            });
-            let range = ranges.next().flatten();
-            // A mixed bundle can pull an older jar into the restore. Keep the full set so
-            // repackaging does not encounter a gap between that jar and the requested range.
-            if ranges.any(|other| other != range) {
-                selected.fill(true);
-                break
-            }
-            selected[index] =
-                range.is_none_or(|range| range.start() <= tip && first <= range.end());
-        }
-        selected
+                path.parent() != Some(Path::new("static_files")) ||
+                    transaction_jar(path)
+                        .is_none_or(|(_, range)| range.start() <= tip && first <= range.end())
+            };
+            let mut files = archive.output_files.iter();
+            let Some(skipped) = files.position(|file| !keep(file)) else {
+                return Some(Cow::Borrowed(archive))
+            };
+            let mut output_files = archive.output_files[..skipped].to_vec();
+            output_files.extend(files.filter(|file| keep(file)).cloned());
+            (!output_files.is_empty()).then(|| {
+                Cow::Owned(SingleArchive {
+                    file: archive.file.clone(),
+                    size: archive.size,
+                    blake3: archive.blake3.clone(),
+                    // The original decompressed size describes the whole archive.
+                    decompressed_size: 0,
+                    output_files,
+                })
+            })
+        })
     }
 }
 
