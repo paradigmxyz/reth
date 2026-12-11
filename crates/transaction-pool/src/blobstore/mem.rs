@@ -4,7 +4,7 @@ use crate::blobstore::{
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::B256Map, B256};
@@ -416,6 +416,10 @@ impl BlobStore for InMemoryBlobStore {
     fn blobs_len(&self) -> usize {
         self.inner.size_tracker.blobs_len()
     }
+
+    fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.inner.rebuilt.set_kzg_settings(settings)
+    }
 }
 
 /// Removes the given blob from the store and returns the size of the blob that was removed.
@@ -441,14 +445,20 @@ fn insert_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::cells::tests::{fixture, subset};
+    use crate::{
+        blobstore::cells::tests::{fixture, subset},
+        validate::EthTransactionValidatorBuilder,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool,
+    };
     use alloy_consensus::BlobTransactionSidecar;
     use alloy_eips::{
-        eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
+        eip4844::{c_kzg, kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
         eip7594::{
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
+    use reth_evm_ethereum::EthEvmConfig;
+    use reth_provider::test_utils::MockEthProvider;
     use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
@@ -689,5 +699,21 @@ mod tests {
         assert_eq!(store.get_cell_sidecar(tx).unwrap().map(|cells| cells.mask()), Some(new_mask));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
+    }
+
+    #[reth_concurrency::test]
+    fn pool_hands_validator_kzg_settings_to_store() {
+        let settings = EnvKzgSettings::Custom(c_kzg::ethereum_kzg_settings_arc(0));
+        let store = InMemoryBlobStore::default();
+        let validator = EthTransactionValidatorBuilder::new(
+            MockEthProvider::default().with_genesis_block(),
+            EthEvmConfig::mainnet(),
+        )
+        .kzg_settings(settings.clone())
+        .build::<EthPooledTransaction, _>(store.clone());
+        let _pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), store.clone(), Default::default());
+        // Cells are rebuilt with the settings the validator checked them with.
+        assert_eq!(store.inner.rebuilt.cache.lock().kzg_settings, settings);
     }
 }
