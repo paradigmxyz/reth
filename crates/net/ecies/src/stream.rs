@@ -333,13 +333,13 @@ mod tests {
         assert!(matches!(err.inner(), ECIESErrorImpl::UnreadableStream), "{err:?}");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_incoming_frame_over_max_frame_size() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_key = SecretKey::new(&mut rand::rng());
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             ECIESStream::incoming(incoming, server_key).await.unwrap()
         });

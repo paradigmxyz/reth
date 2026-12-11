@@ -705,22 +705,28 @@ async fn silent_rejected_inbound_releases_disconnect_slot() {
 
 /// A frame over the worst-case compressed size of a `p2p_max_payload_size` payload fails at its
 /// `RLPx` frame header.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn frame_over_payload_limit_is_rejected_at_header() {
     let max_payload_size = 1024;
     let (mut incoming, mut outgoing) =
         pending_connection_between(session_manager_with(max_payload_size), session_manager()).await;
-    let event = tokio::time::timeout(Duration::from_secs(5), outgoing.pending_session_rx.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        outgoing.pending_session_rx.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let PendingSessionEvent::Established { conn, .. } = event else {
         panic!("expected established")
     };
-    let event = tokio::time::timeout(Duration::from_secs(5), incoming.pending_session_rx.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        incoming.pending_session_rx.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let PendingSessionEvent::Established { conn: remote, .. } = event else {
         panic!("expected established")
     };
@@ -730,7 +736,7 @@ async fn frame_over_payload_limit_is_rejected_at_header() {
     let mut message = vec![0u8; 2 * max_payload_size];
     rand::rng().fill(&mut message[1..]);
     conn.send(Bytes::from(message)).await.unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), remote.next())
+    let error = reth_concurrency::_async::time::timeout(Duration::from_secs(5), remote.next())
         .await
         .unwrap()
         .unwrap()
