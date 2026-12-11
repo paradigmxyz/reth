@@ -35,7 +35,7 @@
 //!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
 //!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
 //!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
-//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
+//!   not proven, for new subtries, after reveal, and after the sweep that ends a prune. The upper trie's update path, which
 //!   also wraps and unwraps subtries, is not covered.
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
@@ -54,6 +54,18 @@
 //!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
 //!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
 //!   key, and `apply_leaf_updates` keeps `hid_ok`.
+//! - Pruning (`prune_inv`): `copy_retained`, the walk inside `ArenaSparseSubtrie::prune`, copies the
+//!   retained nodes into a fresh arena and turns each pruned node into a blinded stub holding its
+//!   cached `RlpNode`. From `sub_inv` with every node cached, the copy keeps `sub_inv` (so `canon`).
+//!   It also keeps the key/value map: for an outside map `n` with `hid_ok` and `m = view(old, root, n)`,
+//!   `hid_ok(new, new_root, m)` holds and `view(new, new_root, m) == m`. A stub holds the MPT reference
+//!   of the keys below it because a cached node holds its own reference (`coherent`), which is
+//!   `mpt_ref` of its view (`lemma_ref_mpt`). The view is stated for `m` rather than `n`: `n` need not
+//!   agree with the revealed leaves that a stub now hides. Blinded children keep their stored
+//!   references, every blinded child of the copy is marked for the sweep, and the walk ends.
+//!   Trusted: the side table has room for a stub per node. Not verified: `adopt_blinded`,
+//!   `sweep_blinded` (which may renumber the side table), `shrink_nodes_to_fit`, the leaf recount, and
+//!   `prune` itself, which calls them around the copy.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

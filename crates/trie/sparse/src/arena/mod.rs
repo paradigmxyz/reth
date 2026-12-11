@@ -3695,27 +3695,31 @@ fn copy_retained(
         prune_inv::lemma_init(a0, dm, pm, root.slot(), plen, d0, s0, *new_arena, *arena, *marks, new_root, path, nf0);
     }
 
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut gst = stack@;
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            gst == stack@,
             prune_inv::copy_base(a0, dm, pm, root.slot(), plen, br0),
-            prune_inv::cinv(a0, dm, pm, root.slot(), br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, stack@),
+            prune_inv::cinv(a0, dm, pm, root.slot(), br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, gst),
             g.contains_key(new_root.slot()),
             g[new_root.slot()] == root.slot(),
             *new_num_leaves <= k,
         ensures
-            stack@.len() == 0,
+            gst.len() == 0,
         decreases a0.slot_count() - gone.len(), prune_inv::weight(stack@),
     ))]
-    loop {
+    while let Some(frame) = stack.last_mut() {
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost a = *new_arena;
             let ghost s = *arena;
             let ghost mk = *marks;
-            let ghost st = stack@;
+            let ghost st = gst;
             new_arena.lemma_room();
         }
-        let Some(frame) = stack.last_mut() else { break };
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(prune_inv::frame_ok(a, dm, g, rm, st[st.len() - 1]));
@@ -3730,6 +3734,7 @@ fn copy_retained(
             proof! {
                 assert(stack@ =~= st.drop_last());
                 prune_inv::lemma_step_pop(a0, dm, pm, root.slot(), br0, a, s, mk, g, h, rm, gone, k, p, st);
+                gst = stack@;
             }
             continue;
         };
@@ -3747,6 +3752,7 @@ fn copy_retained(
             proof! {
                 prune_inv::lemma_step_blinded(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, *marks);
                 rm = rm.insert(fb, f1.remaining_child_mask@);
+                gst = stack@;
             }
             continue;
         };
@@ -3786,6 +3792,7 @@ fn copy_retained(
                 gone = gone + prune_inv::drained_i(a0, child.slot());
                 p = p + 1;
                 rm = rm.insert(fb, f1.remaining_child_mask@);
+                gst = stack@;
             }
         } else {
             let new_child_idx = move_node(new_arena, arena, old_child_idx);
@@ -3818,11 +3825,14 @@ fn copy_retained(
                 rm = rm2;
                 gone = gone + prune_inv::drained_i(a0, child.slot());
                 k = k + prune_inv::move_count(n) as nat;
+                gst = stack@;
             }
         }
     }
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(gst.len() == 0);
+        assert(gst =~= Seq::<CopyFrame>::empty());
         prune_inv::lemma_fin(a0, dm, pm, root.slot(), plen, br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, new_root.slot());
         prune_inv::lemma_copy_ens(a0, dm, pm, root, plen, *new_arena, *marks, g, h, new_root);
     }
