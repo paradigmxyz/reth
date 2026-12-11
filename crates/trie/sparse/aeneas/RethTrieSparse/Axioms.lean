@@ -1,5 +1,5 @@
 import RethTrieSparse.Spec.Encoding
-import RethTrieSparse.Spec.WalkMain
+import RethTrieSparse.Spec.Root
 
 /-! # The trust base of every theorem
 
@@ -8,6 +8,8 @@ external types that only appear inside node types (`DefaultHashBuilder`, `ProofV
 `Debug::fmt`, which only builds the messages of panics the proofs show unreachable, and the hasher
 of the trie-update maps, which the walk only reaches when it collects trie updates (the theorems
 here take none).
+The parallel hashing of subtries (`hash_subtries_in_parallel`, rayon) is an opaque definition, not
+an axiom: `root_spec` takes as a hypothesis that it computes what the serial loop computes.
 A `sorry` or a new axiom changes the output, and the build fails. -/
 
 open reth_trie_sparse.spec
@@ -151,3 +153,19 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.update_cached_rlp_root' depends on axioms: [propext, Classical.choice, Quot.sound, reth_trie_common.target_v2.ProofV2TargetParent, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
 #guard_msgs (whitespace := lax) in
 #print axioms update_cached_rlp_root
+
+/-- info: 'reth_trie_sparse.abstract.root_enc_size' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms reth_trie_sparse.abstract.root_enc_size
+
+/-- info: 'reth_trie_sparse.abstract.keys_of_secured' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms reth_trie_sparse.abstract.keys_of_secured
+
+/-- info: 'reth_trie_sparse.spec.update_subtrie_hashes_spec' depends on axioms: [propext, Classical.choice, Quot.sound, reth_trie_common.target_v2.ProofV2TargetParent, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms update_subtrie_hashes_spec
+
+/-- info: 'reth_trie_sparse.spec.root_spec' depends on axioms: [propext, Classical.choice, Quot.sound, reth_trie_common.target_v2.ProofV2TargetParent, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms root_spec

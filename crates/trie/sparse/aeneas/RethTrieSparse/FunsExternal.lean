@@ -135,6 +135,81 @@ def std.collections.hash.set.HashSet.remove {T : Type _} {S : Type _} {A : Type 
     (m : std.collections.hash.set.HashSet T S A) (x : Q) :
     Result (Bool × (std.collections.hash.set.HashSet T S A)) := ok (false, m)
 
+/-! Merging the trie updates of a subtrie into its parent's (only reached when collecting
+updates): the collections are not modelled, so their iterators are empty. -/
+
+@[rust_fun "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::keys"]
+def std.collections.hash.map.HashMap.keys {K : Type _} {V : Type _} {S : Type _} {A : Type _}
+    (m : std.collections.hash.map.HashMap K V S A) : Result (std.collections.hash.map.Keys K V) :=
+  ok ()
+
+@[rust_fun "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::drain"]
+def std.collections.hash.map.HashMap.drain {K : Type _} {V : Type _} {S : Type _} {A : Type _}
+    (m : std.collections.hash.map.HashMap K V S A) :
+    Result ((std.collections.hash.map.Drain K V A) × (std.collections.hash.map.HashMap K V S A)) :=
+  ok ((), m)
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Keys<'a, @K, @V>, &'a @K>}::next"]
+def std.collections.hash.map.Keys.Insts.CoreIterTraitsIteratorIteratorSharedAK.next {K : Type _} {V : Type _}
+    (it : std.collections.hash.map.Keys K V) : Result ((Option K) × (std.collections.hash.map.Keys K V)) :=
+  ok (none, it)
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::size_hint"]
+def std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair.size_hint {K : Type _} {V : Type _}
+    {A : Type _} (it : std.collections.hash.map.Drain K V A) : Result (Std.Usize × (Option Std.Usize)) :=
+  ok (0#usize, some 0#usize)
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::next"]
+def std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair.next {K : Type _} {V : Type _}
+    {A : Type _} (it : std.collections.hash.map.Drain K V A) :
+    Result ((Option (K × V)) × (std.collections.hash.map.Drain K V A)) :=
+  ok (none, it)
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::collect::Extend<std::collections::hash::map::HashMap<@K, @V, @S, @A>, (@K, @V)>}::extend"]
+def std.collections.hash.map.HashMap.Insts.CoreIterTraitsCollectExtendPair.extend {K : Type _} {V : Type _}
+    {S : Type _} {A : Type _} {I : Type _} {Clause2_Hasher : Type _} {Clause3_IntoIter : Type _}
+    (corecmpEqInst : core.cmp.Eq K) (corehashHashInst : core.hash.Hash K)
+    (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher)
+    (intoIterInst : core.iter.traits.collect.IntoIterator I (K × V) Clause3_IntoIter)
+    (m : std.collections.hash.map.HashMap K V S A) (i : I) : Result (std.collections.hash.map.HashMap K V S A) :=
+  ok m
+
+@[rust_fun "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::drain"]
+def std.collections.hash.set.HashSet.drain {T : Type _} {S : Type _} {A : Type _}
+    (m : std.collections.hash.set.HashSet T S A) :
+    Result ((std.collections.hash.set.Drain T A) × (std.collections.hash.set.HashSet T S A)) :=
+  ok ((), m)
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::collect::Extend<std::collections::hash::set::HashSet<@T, @S, @A>, @T>}::extend"]
+def std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectExtend.extend {T : Type _} {S : Type _}
+    {A : Type _} {I : Type _} {Clause2_Hasher : Type _} {Clause3_IntoIter : Type _}
+    (corecmpEqInst : core.cmp.Eq T) (corehashHashInst : core.hash.Hash T)
+    (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher)
+    (intoIterInst : core.iter.traits.collect.IntoIterator I T Clause3_IntoIter)
+    (m : std.collections.hash.set.HashSet T S A) (i : I) : Result (std.collections.hash.set.HashSet T S A) :=
+  ok m
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::collect::IntoIterator<&'a std::collections::hash::set::HashSet<@T, @S, @A>, &'a @T, std::collections::hash::set::Iter<'a, @T>>}::into_iter"]
+def SharedAHashSet.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter {T : Type _} {S : Type _}
+    {A : Type _} (m : std.collections.hash.set.HashSet T S A) : Result (std.collections.hash.set.Iter T) :=
+  ok ()
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Iter<'a, @K>, &'a @K>}::next"]
+def std.collections.hash.set.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAK.next {K : Type _}
+    (it : std.collections.hash.set.Iter K) : Result ((Option K) × (std.collections.hash.set.Iter K)) :=
+  ok (none, it)
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::size_hint"]
+def std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator.size_hint {K : Type _} {A : Type _}
+    (it : std.collections.hash.set.Drain K A) : Result (Std.Usize × (Option Std.Usize)) :=
+  ok (0#usize, some 0#usize)
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::next"]
+def std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator.next {K : Type _} {A : Type _}
+    (it : std.collections.hash.set.Drain K A) : Result ((Option K) × (std.collections.hash.set.Drain K A)) :=
+  ok (none, it)
+
+
 /-! ## `TrieMask` and `BranchNodeMasks` -/
 
 /-- The number of set bits among the low 16. -/
@@ -563,3 +638,12 @@ axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
   :
   arena.node_arena.BranchChild → core.fmt.Formatter → Result
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
+rayon's parallel map. Left opaque (a definition with a hidden body, not an axiom): the theorem
+about `root` takes as a hypothesis that it hashes the subtries as the serial loop does. -/
+opaque arena.ArenaParallelSparseTrie.hash_subtries_in_parallel :
+    alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) → traits.TrieNodeEpoch →
+      Result (alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie)) :=
+  fun _ _ => fail .panic

@@ -92,6 +92,11 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
+    /// Returns the number of slots, occupied or free: every [`Index`] handed out is below it.
+    pub(super) const fn slots(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Iterates over the occupied slots.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes

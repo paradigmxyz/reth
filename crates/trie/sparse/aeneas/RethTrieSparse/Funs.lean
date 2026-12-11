@@ -68,6 +68,36 @@ def Usize.Insts.CoreFmtDisplay : core.fmt.Display Std.Usize := {
   fmt := core.fmt.num.imp.DisplayUsize.fmt
 }
 
+/-- Trait implementation: [std::collections::hash::map::{impl core::iter::traits::iterator::Iterator<(K, V)> for std::collections::hash::map::Drain<'a, K, V, A>}]
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 2421:0-2421:60
+    Name pattern: [core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>] -/
+@[reducible, rust_trait_impl
+  "core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>"]
+impl_def
+  std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair (K :
+  Type _) (V : Type _) (A : Type _) : core.iter.traits.iterator.Iterator
+  (std.collections.hash.map.Drain K V A) (K × V) := {
+  next :=
+    std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair.next
+  enumerate := core.iter.traits.iterator.Iterator.enumerate.trait_default
+    (std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair K
+    V A)
+}
+
+/-- Trait implementation: [std::collections::hash::set::{impl core::iter::traits::iterator::Iterator<K> for std::collections::hash::set::Drain<'a, K, A>}]
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1795:0-1795:54
+    Name pattern: [core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>] -/
+@[reducible, rust_trait_impl
+  "core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>"]
+impl_def std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator (K
+  : Type _) (A : Type _) : core.iter.traits.iterator.Iterator
+  (std.collections.hash.set.Drain K A) K := {
+  next :=
+    std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator.next
+  enumerate := core.iter.traits.iterator.Iterator.enumerate.trait_default
+    (std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator K A)
+}
+
 /-- Trait implementation: [alloy_primitives::map::hasher::{impl core::hash::Hasher for alloy_primitives::map::hasher::DefaultHasher}]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 97:0-97:29
     Name pattern: [core::hash::Hasher<alloy_primitives::map::hasher::DefaultHasher>] -/
@@ -307,13 +337,13 @@ def arena.nodes.ExtensionChild.revealed_index
   | arena.nodes.ExtensionChild.Blinded _ => ok none
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::Index}::get]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 273:4-275:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 278:4-280:5 -/
 def arena.node_arena.Index.get
   (self : arena.node_arena.Index) : Result Std.Usize := do
   ok (UScalar.cast .Usize self)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::ops::index::Index<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}::index]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 241:4-245:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 246:4-250:5
     Visibility: public -/
 def
   arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
@@ -507,7 +537,7 @@ def arena.nodes.ArenaSparseNode.state_mut
   | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}::eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:29-258:38
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex.eq
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -516,7 +546,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex.eq
   ok (self = other)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:29-258:38 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38 -/
 @[reducible]
 impl_def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex :
   core.cmp.PartialEq arena.node_arena.Index arena.node_arena.Index := {
@@ -526,7 +556,7 @@ impl_def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex :
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::ops::index::IndexMut<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}::index_mut]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 250:4-254:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 255:4-259:5
     Visibility: public -/
 def
   arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
@@ -723,12 +753,12 @@ def arena.nodes.ArenaSparseNode.extension_key
   | arena.nodes.ArenaSparseNode.Free => ok none
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::BLINDED]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:4-312:33 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 317:4-317:33 -/
 @[global_simps, irreducible]
 def arena.node_arena.BranchChild.BLINDED : Result Std.U32 := 1#u32 <<< 31#i32
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::is_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 335:4-337:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 340:4-342:5 -/
 def arena.node_arena.BranchChild.is_blinded
   (self : arena.node_arena.BranchChild) : Result Bool := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -736,7 +766,7 @@ def arena.node_arena.BranchChild.is_blinded
   ok (i1 != 0#u32)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::revealed_index]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 340:4-346:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 345:4-351:5 -/
 def arena.node_arena.BranchChild.revealed_index
   (self : arena.node_arena.BranchChild) :
   Result (Option arena.node_arena.Index)
@@ -1173,6 +1203,19 @@ def arena.has_blinded_branch
   | arena.nodes.ArenaSparseNode.Free => ok false
 partial_fixpoint
 
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::is_root_cached]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 396:4-398:5 -/
+def arena.ArenaSparseSubtrie.is_root_cached
+  (self : arena.ArenaSparseSubtrie) : Result Bool := do
+  let o ← arena.node_state_ref self.arena self.root
+  match o with
+  | none => ok false
+  | some asns =>
+    match asns with
+    | arena.nodes.ArenaSparseNodeState.Revealed => ok false
+    | arena.nodes.ArenaSparseNodeState.Cached _ _ => ok true
+    | arena.nodes.ArenaSparseNodeState.Dirty => ok false
+
 /-- [reth_trie_sparse::traits::{reth_trie_sparse::traits::TrieNodeEpoch}::UNMODIFIED]
     Source: 'crates/trie/sparse/src/traits.rs', lines 23:4-23:41
     Visibility: public -/
@@ -1180,7 +1223,7 @@ partial_fixpoint
 def traits.TrieNodeEpoch.UNMODIFIED : traits.TrieNodeEpoch := 0#u64
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_leaf]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1670:4-1697:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1719:4-1746:5 -/
 def arena.ArenaParallelSparseTrie.encode_leaf
   (arena_ : arena.node_arena.NodeArena) (idx : arena.node_arena.Index)
   (rlp_buf : alloc.vec.Vec Std.U8)
@@ -1241,7 +1284,7 @@ def arena.ArenaParallelSparseTrie.encode_leaf
   | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_blinded_extension]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1501:4-1523:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1550:4-1572:5 -/
 def arena.ArenaParallelSparseTrie.encode_blinded_extension
   (arena_ : arena.node_arena.NodeArena) (idx : arena.node_arena.Index)
   (rlp_buf : alloc.vec.Vec Std.U8) (new_epoch : traits.TrieNodeEpoch) :
@@ -1484,7 +1527,7 @@ def arena.nodes.ArenaSparseNode.cached_hash
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::blinded_slot]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 349:4-355:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 354:4-360:5 -/
 def arena.node_arena.BranchChild.blinded_slot
   (self : arena.node_arena.BranchChild) : Result (Option Std.U32) := do
   let b ← arena.node_arena.BranchChild.is_blinded self
@@ -1497,7 +1540,7 @@ def arena.node_arena.BranchChild.blinded_slot
   else ok none
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 132:4-134:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 137:4-139:5 -/
 def arena.node_arena.NodeArena.impl.blinded
   (self : arena.node_arena.NodeArena) (child : arena.node_arena.BranchChild) :
   Result alloy_trie.nodes.rlp.RlpNode
@@ -1637,7 +1680,7 @@ def arena.nodes.ArenaSparseNode.is_cached
     o ()
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::Fn<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnPairUsizeShared2ArenaSparseNodeBool.call
   (c : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -1660,7 +1703,7 @@ def
   else ok false
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnMut<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call_mut]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared2ArenaSparseNodeBool.call_mut
   (state : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -1673,7 +1716,7 @@ def
   ok (b, ())
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnOnce<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call_once]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnOncePairUsizeShared2ArenaSparseNodeBool.call_once
   (c : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -1686,7 +1729,7 @@ def
   ok b
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnOnce<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnOncePairUsizeShared2ArenaSparseNodeBool
@@ -1698,7 +1741,7 @@ def
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnMut<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared2ArenaSparseNodeBool
@@ -1712,7 +1755,7 @@ def
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::Fn<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnPairUsizeShared2ArenaSparseNodeBool
@@ -1748,7 +1791,7 @@ def arena.nodes.ArenaSparseNode.hash_mask_bit
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1228:8-1249:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1277:8-1298:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.get_branch_masks_loop.body
   (arena_ : arena.node_arena.NodeArena)
@@ -1804,7 +1847,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks_loop.body
     ok (cont (iter2, bnm1, masks1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1228:8-1249:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1277:8-1298:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.get_branch_masks_loop
   (iter : arena.branch_child_idx.BranchChildIter)
@@ -1821,7 +1864,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks_loop
     (iter, bnm, masks)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1225:4-1252:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1274:4-1301:5 -/
 def arena.ArenaParallelSparseTrie.get_branch_masks
   (arena_ : arena.node_arena.NodeArena)
   (branch : arena.nodes.ArenaSparseNodeBranch) :
@@ -1834,7 +1877,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks
     branch.children branch.branch_masks masks
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop body 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1385:12-1438:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1434:12-1487:13 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0.body
   (new_epoch : traits.TrieNodeEpoch) (head_idx : arena.node_arena.Index)
@@ -1979,7 +2022,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0.body
         | arena.nodes.ArenaSparseNodeState.Dirty => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1385:12-1438:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1434:12-1487:13 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0
   (iter : arena.branch_child_idx.BranchChildIter)
@@ -1997,7 +2040,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0
     (iter, arena_, rlp_buf, rlp_node_buf, node_epoch)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1347:8-1497:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1396:8-1546:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0.body
   (new_epoch : traits.TrieNodeEpoch) (arena_ : arena.node_arena.NodeArena)
@@ -2229,7 +2272,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0.body
     ok (done (arena1, cursor1, rlp_buf, rlp_node_buf, updates))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1347:8-1497:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1396:8-1546:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0
   (arena_ : arena.node_arena.NodeArena) (new_epoch : traits.TrieNodeEpoch)
@@ -2247,7 +2290,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0
     (arena_, cursor, rlp_buf, rlp_node_buf, updates)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1330:4-1498:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1379:4-1547:5 -/
 def arena.ArenaParallelSparseTrie.encode_dirty_branches
   (arena_ : arena.node_arena.NodeArena) (root : arena.node_arena.Index)
   (base_path : nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers)
@@ -2262,7 +2305,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches
   ok (arena1, { cursor := cursor1, updates, rlp_buf, rlp_node_buf })
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_cached_rlp]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1267:4-1326:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1316:4-1375:5 -/
 def arena.ArenaParallelSparseTrie.update_cached_rlp
   (arena_ : arena.node_arena.NodeArena) (root : arena.node_arena.Index)
   (base_path : nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers)
@@ -2440,7 +2483,7 @@ def arena.ArenaParallelSparseTrie.update_cached_rlp
     | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::update_cached_rlp]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 744:4-755:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 749:4-760:5 -/
 def arena.ArenaSparseSubtrie.update_cached_rlp
   (self : arena.ArenaSparseSubtrie) (new_epoch : traits.TrieNodeEpoch) :
   Result arena.ArenaSparseSubtrie
@@ -2450,6 +2493,565 @@ def arena.ArenaSparseSubtrie.update_cached_rlp
       self.path self.buffers new_epoch
   ok (arena.ArenaSparseSubtrie.mk na self.root self.path atb
     self.required_proofs self.num_leaves 0#u64)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::Index}::new]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 272:4-275:5 -/
+def arena.node_arena.Index.new
+  (index : Std.Usize) : Result arena.node_arena.Index := do
+  let i ← arena.node_arena.BranchChild.BLINDED
+  let i1 ← lift (UScalar.cast .Usize i)
+  massert (index < i1)
+  let i2 ← lift (UScalar.cast .U32 index)
+  ok i2
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::slots]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 96:4-98:5 -/
+def arena.node_arena.NodeArena.slots
+  (self : arena.node_arena.NodeArena) : Result Std.Usize := do
+  ok (alloc.vec.Vec.len self.nodes)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1203:8-1217:9 -/
+@[rust_loop_body]
+def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop.body
+  (arena_ : arena.node_arena.NodeArena)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (total_dirty_leaves : Std.U64) (slot : Std.Usize) :
+  Result (ControlFlow (arena.node_arena.NodeArena × (alloc.vec.Vec
+    (arena.node_arena.Index × arena.ArenaSparseSubtrie)) × Std.U64 ×
+    Std.Usize) (arena.node_arena.NodeArena × (alloc.vec.Vec
+    (arena.node_arena.Index × arena.ArenaSparseSubtrie)) × Std.U64))
+  := do
+  let i ← arena.node_arena.NodeArena.slots arena_
+  if slot < i
+  then
+    let idx ← arena.node_arena.Index.new slot
+    let slot1 ← lift (Std.Usize.wrapping_add slot 1#usize)
+    let o ← arena.node_arena.NodeArena.get arena_ idx
+    match o with
+    | none => ok (cont (arena_, taken, total_dirty_leaves, slot1))
+    | some asn =>
+      match asn with
+      | arena.nodes.ArenaSparseNode.EmptyRoot _ =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+      | arena.nodes.ArenaSparseNode.Branch _ =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+      | arena.nodes.ArenaSparseNode.Extension _ _ _ =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+      | arena.nodes.ArenaSparseNode.Leaf _ _ _ =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+      | arena.nodes.ArenaSparseNode.Subtrie subtrie =>
+        if subtrie.num_dirty_leaves = 0#u64
+        then
+          let b ← arena.ArenaSparseSubtrie.is_root_cached subtrie
+          if b
+          then ok (cont (arena_, taken, total_dirty_leaves, slot1))
+          else
+            let (asn1, index_mut_back) ←
+              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                arena_ idx
+            let (asn2, asn3) :=
+              core.mem.replace asn1 arena.nodes.ArenaSparseNode.TakenSubtrie
+            match asn2 with
+            | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+            | arena.nodes.ArenaSparseNode.Branch _ => fail panic
+            | arena.nodes.ArenaSparseNode.Extension _ _ _ => fail panic
+            | arena.nodes.ArenaSparseNode.Leaf _ _ _ => fail panic
+            | arena.nodes.ArenaSparseNode.Subtrie subtrie1 =>
+              let total_dirty_leaves1 ←
+                lift (core.num.U64.saturating_add total_dirty_leaves
+                  subtrie1.num_dirty_leaves)
+              let taken1 ← alloc.vec.Vec.push taken (idx, subtrie1)
+              let arena1 := index_mut_back asn3
+              ok (cont (arena1, taken1, total_dirty_leaves1, slot1))
+            | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+            | arena.nodes.ArenaSparseNode.Free => fail panic
+        else
+          let (asn1, index_mut_back) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              arena_ idx
+          let (asn2, asn3) :=
+            core.mem.replace asn1 arena.nodes.ArenaSparseNode.TakenSubtrie
+          match asn2 with
+          | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+          | arena.nodes.ArenaSparseNode.Branch _ => fail panic
+          | arena.nodes.ArenaSparseNode.Extension _ _ _ => fail panic
+          | arena.nodes.ArenaSparseNode.Leaf _ _ _ => fail panic
+          | arena.nodes.ArenaSparseNode.Subtrie subtrie1 =>
+            let total_dirty_leaves1 ←
+              lift (core.num.U64.saturating_add total_dirty_leaves
+                subtrie1.num_dirty_leaves)
+            let taken1 ← alloc.vec.Vec.push taken (idx, subtrie1)
+            let arena1 := index_mut_back asn3
+            ok (cont (arena1, taken1, total_dirty_leaves1, slot1))
+          | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+          | arena.nodes.ArenaSparseNode.Free => fail panic
+      | arena.nodes.ArenaSparseNode.TakenSubtrie =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+      | arena.nodes.ArenaSparseNode.Free =>
+        ok (cont (arena_, taken, total_dirty_leaves, slot1))
+  else ok (done (arena_, taken, total_dirty_leaves))
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1203:8-1217:9 -/
+@[rust_loop]
+def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop
+  (arena_ : arena.node_arena.NodeArena)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (total_dirty_leaves : Std.U64) (slot : Std.Usize) :
+  Result (arena.node_arena.NodeArena × (alloc.vec.Vec (arena.node_arena.Index
+    × arena.ArenaSparseSubtrie)) × Std.U64)
+  := do
+  loop
+    (fun (arena1, taken1, total_dirty_leaves1, slot1) =>
+      arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop.body arena1
+      taken1 total_dirty_leaves1 slot1)
+    (arena_, taken, total_dirty_leaves, slot)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1197:4-1219:5 -/
+def arena.ArenaParallelSparseTrie.take_unhashed_subtries
+  (arena_ : arena.node_arena.NodeArena) :
+  Result (((alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+    × Std.U64) × arena.node_arena.NodeArena)
+  := do
+  let (arena1, taken, total_dirty_leaves) ←
+    arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop arena_
+      (alloc.vec.Vec.new (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+      0#u64 0#usize
+  ok ((taken, total_dirty_leaves), arena1)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1254:8-1256:9 -/
+@[rust_loop_body]
+def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0.body
+  (iter : std.collections.hash.map.Keys nybbles.nibbles.Nibbles
+  alloy_trie.nodes.branch.BranchNodeCompact)
+  (dst_updates : traits.SparseTrieUpdates) :
+  Result (ControlFlow ((std.collections.hash.map.Keys nybbles.nibbles.Nibbles
+    alloy_trie.nodes.branch.BranchNodeCompact) × traits.SparseTrieUpdates)
+    traits.SparseTrieUpdates)
+  := do
+  let (o, iter1) ←
+    std.collections.hash.map.Keys.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+      iter
+  match o with
+  | none => ok (done dst_updates)
+  | some path =>
+    let (_, hs) ←
+      std.collections.hash.set.HashSet.remove
+        nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+        nybbles.nibbles.Nibbles.Insts.CoreHashHash
+        alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+        (core.borrow.Borrow.Blanket nybbles.nibbles.Nibbles)
+        nybbles.nibbles.Nibbles.Insts.CoreHashHash
+        nybbles.nibbles.Nibbles.Insts.CoreCmpEq dst_updates.removed_nodes path
+    ok (cont (iter1, { dst_updates with removed_nodes := hs }))
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1254:8-1256:9 -/
+@[rust_loop]
+def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0
+  (iter : std.collections.hash.map.Keys nybbles.nibbles.Nibbles
+  alloy_trie.nodes.branch.BranchNodeCompact)
+  (dst_updates : traits.SparseTrieUpdates) :
+  Result traits.SparseTrieUpdates
+  := do
+  loop
+    (fun (iter1, dst_updates1) =>
+      arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0.body iter1
+      dst_updates1)
+    (iter, dst_updates)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop body 1:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1260:8-1262:9 -/
+@[rust_loop_body]
+def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1.body
+  (iter : std.collections.hash.set.Iter nybbles.nibbles.Nibbles)
+  (hm : std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+  alloy_trie.nodes.branch.BranchNodeCompact
+  alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global) :
+  Result (ControlFlow ((std.collections.hash.set.Iter nybbles.nibbles.Nibbles)
+    × (std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+    alloy_trie.nodes.branch.BranchNodeCompact
+    alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global))
+    (std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+    alloy_trie.nodes.branch.BranchNodeCompact
+    alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global))
+  := do
+  let (o, iter1) ←
+    std.collections.hash.set.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+      iter
+  match o with
+  | none => ok (done hm)
+  | some path =>
+    let (_, hm1) ←
+      std.collections.hash.map.HashMap.remove
+        nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+        nybbles.nibbles.Nibbles.Insts.CoreHashHash
+        alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+        (core.borrow.Borrow.Blanket nybbles.nibbles.Nibbles)
+        nybbles.nibbles.Nibbles.Insts.CoreHashHash
+        nybbles.nibbles.Nibbles.Insts.CoreCmpEq hm path
+    ok (cont (iter1, hm1))
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop 1:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1260:8-1262:9 -/
+@[rust_loop]
+def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1
+  (iter : std.collections.hash.set.Iter nybbles.nibbles.Nibbles)
+  (hm : std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+  alloy_trie.nodes.branch.BranchNodeCompact
+  alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global) :
+  Result (std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+    alloy_trie.nodes.branch.BranchNodeCompact
+    alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global)
+  := do
+  loop
+    (fun (iter1, hm1) =>
+      arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1.body iter1 hm1)
+    (iter, hm)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1245:4-1264:5 -/
+def arena.ArenaParallelSparseTrie.merge_subtrie_updates
+  (dst : Option traits.SparseTrieUpdates)
+  (src : Option traits.SparseTrieUpdates) :
+  Result ((Option traits.SparseTrieUpdates) × (Option
+    traits.SparseTrieUpdates))
+  := do
+  match dst with
+  | none => ok (none, src)
+  | some dst_updates =>
+    match src with
+    | none => fail panic
+    | some src_updates =>
+      let iter ←
+        std.collections.hash.map.HashMap.keys src_updates.updated_nodes
+      let dst_updates1 ←
+        arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0 iter
+          dst_updates
+      let (d, hm) ←
+        std.collections.hash.map.HashMap.drain src_updates.updated_nodes
+      let hm1 ←
+        std.collections.hash.map.HashMap.Insts.CoreIterTraitsCollectExtendPair.extend
+          nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+          nybbles.nibbles.Nibbles.Insts.CoreHashHash
+          alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+          (core.iter.traits.collect.IntoIterator.Blanket
+          (std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair
+          nybbles.nibbles.Nibbles alloy_trie.nodes.branch.BranchNodeCompact
+          alloc.alloc.Global)) dst_updates1.updated_nodes d
+      let iter1 ←
+        SharedAHashSet.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+          src_updates.removed_nodes
+      let hm2 ←
+        arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1 iter1 hm1
+      let (d1, hs) ←
+        std.collections.hash.set.HashSet.drain src_updates.removed_nodes
+      let hs1 ←
+        std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectExtend.extend
+          nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+          nybbles.nibbles.Nibbles.Insts.CoreHashHash
+          alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+          (core.iter.traits.collect.IntoIterator.Blanket
+          (std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator
+          nybbles.nibbles.Nibbles alloc.alloc.Global))
+          dst_updates1.removed_nodes d1
+      ok (some { updated_nodes := hm2, removed_nodes := hs1 }, some
+        { updated_nodes := hm, removed_nodes := hs })
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Visibility: public -/
+@[rust_loop_body]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0.body
+  (new_epoch : traits.TrieNodeEpoch)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie)) × Std.Usize) (alloc.vec.Vec
+    (arena.node_arena.Index × arena.ArenaSparseSubtrie)))
+  := do
+  let i1 := alloc.vec.Vec.len taken
+  if i < i1
+  then
+    let ((i2, ass), index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        (arena.node_arena.Index × arena.ArenaSparseSubtrie)) taken i
+    let ass1 ← arena.ArenaSparseSubtrie.update_cached_rlp ass new_epoch
+    let i3 ← lift (Std.Usize.wrapping_add i 1#usize)
+    let taken1 := index_mut_back (i2, ass1)
+    ok (cont (taken1, i3))
+  else ok (done taken)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Visibility: public -/
+@[rust_loop]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0
+  (new_epoch : traits.TrieNodeEpoch)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  := do
+  loop
+    (fun (taken1, i1) =>
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0.body
+      new_epoch taken1 i1)
+    (taken, i)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 1:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop_body]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop1.body
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (ControlFlow ((alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie)) × arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers) (arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers))
+  := do
+  let (o, taken1) ← alloc.vec.Vec.pop alloc.alloc.Global taken
+  match o with
+  | none => ok (done (na, atb))
+  | some p =>
+    let (idx, subtrie) := p
+    let (o1, o2) ←
+      arena.ArenaParallelSparseTrie.merge_subtrie_updates atb.updates
+        subtrie.buffers.updates
+    let (_, index_mut_back) ←
+      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+        na idx
+    let na1 :=
+      index_mut_back (arena.nodes.ArenaSparseNode.Subtrie
+        (arena.ArenaSparseSubtrie.mk subtrie.arena subtrie.root subtrie.path
+        { subtrie.buffers with updates := o2 } subtrie.required_proofs
+        subtrie.num_leaves subtrie.num_dirty_leaves))
+    ok (cont (taken1, na1, { atb with updates := o1 }))
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 1:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop1
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (arena.node_arena.NodeArena × arena.ArenaTrieBuffers)
+  := do
+  loop
+    (fun (taken1, na1, atb1) =>
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop1.body
+      taken1 na1 atb1)
+    (taken, na, atb)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 2:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Visibility: public -/
+@[rust_loop_body]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop2.body
+  (new_epoch : traits.TrieNodeEpoch)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie)) × Std.Usize) (alloc.vec.Vec
+    (arena.node_arena.Index × arena.ArenaSparseSubtrie)))
+  := do
+  let i1 := alloc.vec.Vec.len taken
+  if i < i1
+  then
+    let ((i2, ass), index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        (arena.node_arena.Index × arena.ArenaSparseSubtrie)) taken i
+    let ass1 ← arena.ArenaSparseSubtrie.update_cached_rlp ass new_epoch
+    let i3 ← lift (Std.Usize.wrapping_add i 1#usize)
+    let taken1 := index_mut_back (i2, ass1)
+    ok (cont (taken1, i3))
+  else ok (done taken)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 2:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Visibility: public -/
+@[rust_loop]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop2
+  (new_epoch : traits.TrieNodeEpoch)
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  := do
+  loop
+    (fun (taken1, i1) =>
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop2.body
+      new_epoch taken1 i1)
+    (taken, i)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 3:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop_body]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop3.body
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (ControlFlow ((alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie)) × arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers) (arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers))
+  := do
+  let (o, taken1) ← alloc.vec.Vec.pop alloc.alloc.Global taken
+  match o with
+  | none => ok (done (na, atb))
+  | some p =>
+    let (idx, subtrie) := p
+    let (o1, o2) ←
+      arena.ArenaParallelSparseTrie.merge_subtrie_updates atb.updates
+        subtrie.buffers.updates
+    let (_, index_mut_back) ←
+      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+        na idx
+    let na1 :=
+      index_mut_back (arena.nodes.ArenaSparseNode.Subtrie
+        (arena.ArenaSparseSubtrie.mk subtrie.arena subtrie.root subtrie.path
+        { subtrie.buffers with updates := o2 } subtrie.required_proofs
+        subtrie.num_leaves subtrie.num_dirty_leaves))
+    ok (cont (taken1, na1, { atb with updates := o1 }))
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 3:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop3
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (arena.node_arena.NodeArena × arena.ArenaTrieBuffers)
+  := do
+  loop
+    (fun (taken1, na1, atb1) =>
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop3.body
+      taken1 na1 atb1)
+    (taken, na, atb)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 4:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop_body]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop4.body
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (ControlFlow ((alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie)) × arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers) (arena.node_arena.NodeArena ×
+    arena.ArenaTrieBuffers))
+  := do
+  let (o, taken1) ← alloc.vec.Vec.pop alloc.alloc.Global taken
+  match o with
+  | none => ok (done (na, atb))
+  | some p =>
+    let (idx, subtrie) := p
+    let (o1, o2) ←
+      arena.ArenaParallelSparseTrie.merge_subtrie_updates atb.updates
+        subtrie.buffers.updates
+    let (_, index_mut_back) ←
+      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+        na idx
+    let na1 :=
+      index_mut_back (arena.nodes.ArenaSparseNode.Subtrie
+        (arena.ArenaSparseSubtrie.mk subtrie.arena subtrie.root subtrie.path
+        { subtrie.buffers with updates := o2 } subtrie.required_proofs
+        subtrie.num_leaves subtrie.num_dirty_leaves))
+    ok (cont (taken1, na1, { atb with updates := o1 }))
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 4:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Visibility: public -/
+@[rust_loop]
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop4
+  (taken : alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
+  (na : arena.node_arena.NodeArena) (atb : arena.ArenaTrieBuffers) :
+  Result (arena.node_arena.NodeArena × arena.ArenaTrieBuffers)
+  := do
+  loop
+    (fun (taken1, na1, atb1) =>
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop4.body
+      taken1 na1 atb1)
+    (taken, na, atb)
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2846:4-2875:5
+    Visibility: public -/
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes
+  (self : arena.ArenaParallelSparseTrie) (new_epoch : traits.TrieNodeEpoch) :
+  Result arena.ArenaParallelSparseTrie
+  := do
+  let o ← arena.cursor.branch_idx self.upper_arena self.root
+  let b := core.option.Option.is_none o
+  if b
+  then ok self
+  else
+    let ((taken, total_dirty_leaves), na) ←
+      arena.ArenaParallelSparseTrie.take_unhashed_subtries self.upper_arena
+    let b1 ← alloc.vec.Vec.is_empty taken
+    if b1
+    then ok { self with upper_arena := na }
+    else
+      let i := alloc.vec.Vec.len taken
+      if i = 1#usize
+      then
+        let taken1 ←
+          arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0
+            new_epoch taken 0#usize
+        let (na1, atb) ←
+          arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop1
+            taken1 na self.buffers
+        ok { self with upper_arena := na1, buffers := atb }
+      else
+        if total_dirty_leaves < self.parallelism_thresholds.min_dirty_leaves
+        then
+          let taken1 ←
+            arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop2
+              new_epoch taken 0#usize
+          let (na1, atb) ←
+            arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop3
+              taken1 na self.buffers
+          ok { self with upper_arena := na1, buffers := atb }
+        else
+          let taken1 ←
+            arena.ArenaParallelSparseTrie.hash_subtries_in_parallel taken
+              new_epoch
+          let (na1, atb) ←
+            arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop4
+              taken1 na self.buffers
+          ok { self with upper_arena := na1, buffers := atb }
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::root]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2816:4-2828:5
+    Visibility: public -/
+def arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root
+  (self : arena.ArenaParallelSparseTrie) (new_epoch : traits.TrieNodeEpoch) :
+  Result ((alloy_primitives.bits.fixed.FixedBytes 32#usize) ×
+    arena.ArenaParallelSparseTrie)
+  := do
+  let self1 ←
+    arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes
+      self new_epoch
+  let n ← nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default
+  let (rlp_node, na, atb) ←
+    arena.ArenaParallelSparseTrie.update_cached_rlp self1.upper_arena
+      self1.root n self1.buffers new_epoch
+  let o ← alloy_trie.nodes.rlp.RlpNode.as_hash rlp_node
+  let fb ← core.option.Option.expect o (toStr "root RlpNode must be a hash")
+  ok (fb, { self1 with upper_arena := na, buffers := atb })
 
 /-- [reth_trie_sparse::arena::node_arena::WORD_BITS]
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 10:0-10:44 -/
@@ -2510,16 +3112,6 @@ def arena.node_arena.NodeArena.with_capacity
   let v := alloc.vec.Vec.with_capacity arena.nodes.ArenaSparseNode capacity
   let na ← arena.node_arena.NodeArena.new
   ok (arena.node_arena.NodeArena.mk v na.free na.blinded na.blinded_free)
-
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::Index}::new]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 267:4-270:5 -/
-def arena.node_arena.Index.new
-  (index : Std.Usize) : Result arena.node_arena.Index := do
-  let i ← arena.node_arena.BranchChild.BLINDED
-  let i1 ← lift (UScalar.cast .Usize i)
-  massert (index < i1)
-  let i2 ← lift (UScalar.cast .U32 index)
-  ok i2
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::insert]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 38:4-46:5 -/
@@ -2631,7 +3223,7 @@ def arena.node_arena.NodeArena.len
   ok (Std.Usize.wrapping_sub i i1)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 329:4-332:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 334:4-337:5 -/
 def arena.node_arena.BranchChild.blinded
   (slot : Std.U32) : Result arena.node_arena.BranchChild := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -2641,7 +3233,7 @@ def arena.node_arena.BranchChild.blinded
   ok i2
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::insert_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 114:4-125:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 119:4-130:5 -/
 def arena.node_arena.NodeArena.insert_blinded
   (self : arena.node_arena.NodeArena) (rlp : alloy_trie.nodes.rlp.RlpNode) :
   Result (arena.node_arena.BranchChild × arena.node_arena.NodeArena)
@@ -2670,7 +3262,7 @@ def arena.node_arena.NodeArena.insert_blinded
   ok (bc, arena.node_arena.NodeArena.mk self.nodes self.free v1 v)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::take_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 141:4-145:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 146:4-150:5 -/
 def arena.node_arena.NodeArena.take_blinded
   (self : arena.node_arena.NodeArena) (child : arena.node_arena.BranchChild) :
   Result (alloy_trie.nodes.rlp.RlpNode × arena.node_arena.NodeArena)
@@ -2688,14 +3280,14 @@ def arena.node_arena.NodeArena.take_blinded
   ok (rn1, arena.node_arena.NodeArena.mk self.nodes self.free v1 v)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::shrink_nodes_to_fit]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 148:4-150:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 153:4-155:5 -/
 def arena.node_arena.NodeArena.shrink_nodes_to_fit
   (self : arena.node_arena.NodeArena) : Result arena.node_arena.NodeArena := do
   let v ← alloc.vec.Vec.shrink_to_fit alloc.alloc.Global self.nodes
   ok (arena.node_arena.NodeArena.mk v self.free self.blinded self.blinded_free)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::ops::index::Index<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 237:0-246:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 242:0-251:1 -/
 @[reducible]
 def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode :
   core.ops.index.Index arena.node_arena.NodeArena arena.node_arena.Index
@@ -2705,7 +3297,7 @@ def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::ops::index::IndexMut<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 248:0-255:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 253:0-260:1 -/
 @[reducible]
 def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode :
   core.ops.index.IndexMut arena.node_arena.NodeArena arena.node_arena.Index
@@ -2717,7 +3309,7 @@ def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:9-258:14 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:9-263:14 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreFmtDebug : core.fmt.Debug
   arena.node_arena.Index := {
@@ -2725,7 +3317,7 @@ def arena.node_arena.Index.Insts.CoreFmtDebug : core.fmt.Debug
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:16-258:21 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:16-263:21 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCloneClone : core.clone.Clone
   arena.node_arena.Index := {
@@ -2733,7 +3325,7 @@ def arena.node_arena.Index.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::Copy for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:23-258:27 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:23-263:27 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreMarkerCopy : core.marker.Copy
   arena.node_arena.Index := {
@@ -2741,21 +3333,21 @@ def arena.node_arena.Index.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::StructuralPartialEq for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:29-258:38 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq arena.node_arena.Index := {
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::Index}::assert_fields_are_eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:40-258:42
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:40-263:42
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpEq.assert_fields_are_eq
   (self : arena.node_arena.Index) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:40-258:42 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:40-263:42 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCmpEq : core.cmp.Eq arena.node_arena.Index
   := {
@@ -2765,7 +3357,7 @@ def arena.node_arena.Index.Insts.CoreCmpEq : core.cmp.Eq arena.node_arena.Index
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::hash::Hash for reth_trie_sparse::arena::node_arena::Index}::hash]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:44-258:48
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:44-263:48
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreHashHash.hash
   {__H : Type _} (corehashHasherInst : core.hash.Hasher __H)
@@ -2775,7 +3367,7 @@ def arena.node_arena.Index.Insts.CoreHashHash.hash
   U32.Insts.CoreHashHash.hash corehashHasherInst self state
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::hash::Hash for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:44-258:48 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:44-263:48 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreHashHash : core.hash.Hash
   arena.node_arena.Index := {
@@ -2784,7 +3376,7 @@ def arena.node_arena.Index.Insts.CoreHashHash : core.hash.Hash
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Ord for reth_trie_sparse::arena::node_arena::Index}::cmp]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:62-258:65
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:62-263:65
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpOrd.cmp
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -2793,7 +3385,7 @@ def arena.node_arena.Index.Insts.CoreCmpOrd.cmp
   ok (core.cmp.impls.OrdU32.cmp self other)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialOrd<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}::partial_cmp]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:50-258:60
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:50-263:60
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex.partial_cmp
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -2803,7 +3395,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex.partial_cmp
   ok (some o)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialOrd<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:50-258:60 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:50-263:60 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex : core.cmp.PartialOrd
   arena.node_arena.Index arena.node_arena.Index := {
@@ -2813,7 +3405,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex : core.cmp.PartialOrd
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Ord for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:62-258:65 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:62-263:65 -/
 @[reducible]
 impl_def arena.node_arena.Index.Insts.CoreCmpOrd : core.cmp.Ord
   arena.node_arena.Index := {
@@ -2824,7 +3416,7 @@ impl_def arena.node_arena.Index.Insts.CoreCmpOrd : core.cmp.Ord
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:9-307:14 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:9-312:14 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreCloneClone : core.clone.Clone
   arena.node_arena.BranchChild := {
@@ -2832,7 +3424,7 @@ def arena.node_arena.BranchChild.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::Copy for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:16-307:20 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:16-312:20 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreMarkerCopy : core.marker.Copy
   arena.node_arena.BranchChild := {
@@ -2840,7 +3432,7 @@ def arena.node_arena.BranchChild.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::BranchChild> for reth_trie_sparse::arena::node_arena::BranchChild}::eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:22-307:31
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31
     Visibility: public -/
 def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild.eq
   (self : arena.node_arena.BranchChild) (other : arena.node_arena.BranchChild)
@@ -2850,7 +3442,7 @@ def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild.eq
   ok (self = other)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::BranchChild> for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:22-307:31 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31 -/
 @[reducible]
 impl_def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild :
   core.cmp.PartialEq arena.node_arena.BranchChild arena.node_arena.BranchChild
@@ -2861,21 +3453,21 @@ impl_def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::StructuralPartialEq for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:22-307:31 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq arena.node_arena.BranchChild := {
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::BranchChild}::assert_fields_are_eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:33-307:35
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:33-312:35
     Visibility: public -/
 def arena.node_arena.BranchChild.Insts.CoreCmpEq.assert_fields_are_eq
   (self : arena.node_arena.BranchChild) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:33-307:35 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:33-312:35 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreCmpEq : core.cmp.Eq
   arena.node_arena.BranchChild := {
@@ -2886,7 +3478,7 @@ def arena.node_arena.BranchChild.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::revealed]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 319:4-322:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 324:4-327:5 -/
 def arena.node_arena.BranchChild.revealed
   (idx : arena.node_arena.Index) : Result arena.node_arena.BranchChild := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -2895,7 +3487,7 @@ def arena.node_arena.BranchChild.revealed
   ok idx
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 358:0-365:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 363:0-370:1 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreFmtDebug : core.fmt.Debug
   arena.node_arena.BranchChild := {
@@ -2903,7 +3495,7 @@ def arena.node_arena.BranchChild.Insts.CoreFmtDebug : core.fmt.Debug
 }
 
 /-- [reth_trie_sparse::arena::node_arena::shrink_excess_capacity]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 368:0-374:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 373:0-379:1 -/
 def arena.node_arena.shrink_excess_capacity
   {T : Type _} (vec : alloc.vec.Vec T) : Result (alloc.vec.Vec T) := do
   let i := alloc.vec.Vec.len vec

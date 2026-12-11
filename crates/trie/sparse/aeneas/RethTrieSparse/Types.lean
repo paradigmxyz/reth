@@ -112,7 +112,7 @@ def arena.branch_child_idx.IteratorBranchChildIterPairBranchChildIdxU8.next.clos
 Unit
 
 /-- [reth_trie_sparse::arena::node_arena::Index]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 259:0-259:29 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 264:0-264:29 -/
 @[reducible]
 def arena.node_arena.Index := Std.U32
 
@@ -156,7 +156,7 @@ inductive arena.nodes.ArenaSparseNodeState where
 | Dirty : arena.nodes.ArenaSparseNodeState
 
 /-- [reth_trie_sparse::arena::node_arena::BranchChild]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 308:0-308:35 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 313:0-313:35 -/
 @[reducible]
 def arena.node_arena.BranchChild := Std.U32
 
@@ -170,7 +170,7 @@ structure arena.nodes.ArenaSparseNodeBranch where
   branch_masks : reth_trie_common.trie.BranchNodeMasks
 
 /-- [reth_trie_sparse::arena::ArenaRequiredProof]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 795:0-800:1 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 800:0-805:1 -/
 structure arena.ArenaRequiredProof where
   key : alloy_primitives.bits.fixed.FixedBytes 32#usize
   parent : reth_trie_common.target_v2.ProofV2TargetParent
@@ -448,7 +448,7 @@ def arena.nodes.ArenaSparseNode.cached_hash.closure :=
   alloy_trie.nodes.rlp.RlpNode
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1348:50-1351:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
 @[reducible]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
 
@@ -457,8 +457,26 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
 @[reducible]
 def arena.nodes.ArenaSparseNode.is_cached.closure := Unit
 
+/-- [reth_trie_sparse::arena::ArenaParallelismThresholds]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 812:0-829:1
+    Visibility: public -/
+structure arena.ArenaParallelismThresholds where
+  min_dirty_leaves : Std.U64
+  min_revealed_nodes : Std.Usize
+  min_updates : Std.Usize
+  min_leaves_for_prune : Std.U64
+
+/-- [reth_trie_sparse::arena::ArenaParallelSparseTrie]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 898:0-907:1
+    Visibility: public -/
+structure arena.ArenaParallelSparseTrie where
+  upper_arena : arena.node_arena.NodeArena
+  root : arena.node_arena.Index
+  buffers : arena.ArenaTrieBuffers
+  parallelism_thresholds : arena.ArenaParallelismThresholds
+
 /-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 282:0-284:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 287:0-289:1 -/
 structure arena.node_arena.BlindedMarks where
   words : alloc.vec.Vec Std.U64
 

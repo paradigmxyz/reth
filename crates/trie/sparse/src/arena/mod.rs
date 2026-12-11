@@ -20,7 +20,7 @@ use crate::{
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use alloy_primitives::{keccak256, map::B256Map, B256};
 use alloy_trie::TrieMask;
-use core::{cmp::Reverse, mem};
+use core::mem;
 use reth_concurrency::sync::rayon::iter::{
     IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
 };
@@ -392,6 +392,11 @@ struct ArenaSparseSubtrie {
 }
 
 impl ArenaSparseSubtrie {
+    /// Returns `true` if the root of this subtrie has a cached RLP.
+    fn is_root_cached(&self) -> bool {
+        matches!(node_state_ref(&self.arena, self.root), Some(ArenaSparseNodeState::Cached { .. }))
+    }
+
     /// Creates a new subtrie with a pre-allocated root slot containing
     /// [`ArenaSparseNode::EmptyRoot`]. The caller must overwrite `subtrie.arena[subtrie.root]`
     /// before use.
@@ -874,10 +879,9 @@ impl Default for ArenaParallelismThresholds {
 ///
 /// Root hash computation follows a bottom-up approach:
 ///
-/// 1. **[`SparseTrie::update_subtrie_hashes`]**: Takes dirty subtries from the upper arena and
-///    hashes them in parallel (when dirty leaf count meets
-///    [`ArenaParallelismThresholds::min_dirty_leaves`]), then walks the upper trie to restore
-///    hashed subtries and inline-hash any remaining dirty nodes.
+/// 1. **[`SparseTrie::update_subtrie_hashes`]**: Takes the subtries that need hashing out of the
+///    upper arena, hashes them (in parallel when their dirty leaf count meets
+///    [`ArenaParallelismThresholds::min_dirty_leaves`]) and puts each back into its slot.
 /// 2. **[`SparseTrie::root`]**: Calls `update_subtrie_hashes`, then RLP-encodes the full upper trie
 ///    depth-first to produce the root hash.
 ///
@@ -1187,6 +1191,51 @@ impl ArenaParallelSparseTrie {
         }
     }
 
+    /// Takes every subtrie that needs hashing out of `arena`, leaving
+    /// [`ArenaSparseNode::TakenSubtrie`] in its slot, and returns them with their slot indices
+    /// and their total number of dirty leaves.
+    fn take_unhashed_subtries(
+        arena: &mut NodeArena,
+    ) -> (Vec<(Index, Box<ArenaSparseSubtrie>)>, u64) {
+        let mut taken = Vec::new();
+        let mut total_dirty_leaves: u64 = 0;
+        let mut slot = 0;
+        while slot < arena.slots() {
+            let idx = Index::new(slot);
+            slot += 1;
+            let Some(ArenaSparseNode::Subtrie(subtrie)) = arena.get(idx) else { continue };
+            if subtrie.num_dirty_leaves == 0 && subtrie.is_root_cached() {
+                continue;
+            }
+            let ArenaSparseNode::Subtrie(subtrie) =
+                mem::replace(&mut arena[idx], ArenaSparseNode::TakenSubtrie)
+            else {
+                unreachable!()
+            };
+            total_dirty_leaves = total_dirty_leaves.saturating_add(subtrie.num_dirty_leaves);
+            taken.push((idx, subtrie));
+        }
+        (taken, total_dirty_leaves)
+    }
+
+    /// Hashes the given subtries in parallel.
+    ///
+    /// The model of this crate (see `aeneas/`) treats it as hashing them one after another.
+    fn hash_subtries_in_parallel(
+        taken: Vec<(Index, Box<ArenaSparseSubtrie>)>,
+        new_epoch: TrieNodeEpoch,
+    ) -> Vec<(Index, Box<ArenaSparseSubtrie>)> {
+        let parent_span = tracing::Span::current();
+        taken
+            .into_par_iter()
+            .map(|(idx, mut subtrie)| {
+                let _guard = parent_span.enter();
+                subtrie.update_cached_rlp(new_epoch);
+                (idx, subtrie)
+            })
+            .collect()
+    }
+
     /// Merges updates from a subtrie's buffer into the parent's buffer.
     /// Both `dst` and `src` must be `Some` when updates are being tracked.
     ///
@@ -1197,21 +1246,21 @@ impl ArenaParallelSparseTrie {
         dst: &mut Option<SparseTrieUpdates>,
         src: &mut Option<SparseTrieUpdates>,
     ) {
-        if let Some(dst_updates) = dst.as_mut() {
-            let src_updates = src.as_mut().expect("updates are enabled");
+        let Some(dst_updates) = dst else { return };
+        // Aeneas (see `aeneas/`) cannot translate `expect` on an `Option<&mut _>`.
+        let Some(src_updates) = src else { panic!("updates are enabled") };
 
-            // Source insertions cancel destination removals.
-            for path in src_updates.updated_nodes.keys() {
-                dst_updates.removed_nodes.remove(path);
-            }
-            dst_updates.updated_nodes.extend(src_updates.updated_nodes.drain());
-
-            // Source removals cancel destination insertions.
-            for path in &src_updates.removed_nodes {
-                dst_updates.updated_nodes.remove(path);
-            }
-            dst_updates.removed_nodes.extend(src_updates.removed_nodes.drain());
+        // Source insertions cancel destination removals.
+        for path in src_updates.updated_nodes.keys() {
+            dst_updates.removed_nodes.remove(path);
         }
+        dst_updates.updated_nodes.extend(src_updates.updated_nodes.drain());
+
+        // Source removals cancel destination insertions.
+        for path in &src_updates.removed_nodes {
+            dst_updates.updated_nodes.remove(path);
+        }
+        dst_updates.removed_nodes.extend(src_updates.removed_nodes.drain());
     }
 
     /// Right-pads a nibble path with zeros and packs it into a [`B256`].
@@ -2599,23 +2648,6 @@ impl Default for ArenaParallelSparseTrie {
     }
 }
 
-impl ArenaParallelSparseTrie {
-    /// Hashes a subtrie at `head_idx` and collects its update actions.
-    fn update_upper_subtrie(&mut self, head_idx: Index, new_epoch: TrieNodeEpoch) {
-        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[head_idx] else {
-            unreachable!()
-        };
-
-        if !node_state_ref(&subtrie.arena, subtrie.root)
-            .is_some_and(|state| matches!(state, ArenaSparseNodeState::Cached { .. }))
-        {
-            subtrie.update_cached_rlp(new_epoch);
-        }
-
-        Self::merge_subtrie_updates(&mut self.buffers.updates, &mut subtrie.buffers.updates);
-    }
-}
-
 impl SparseTrie for ArenaParallelSparseTrie {
     #[instrument(level = "trace", target = TRACE_TARGET, skip_all)]
     fn set_root(&mut self, root: ProofTrieNode, retain_updates: bool) -> SparseTrieResult<()> {
@@ -2819,90 +2851,26 @@ impl SparseTrie for ArenaParallelSparseTrie {
             return;
         }
 
-        // Count total dirty leaves across all subtries to make one global parallelism decision.
-        let mut total_dirty_leaves: u64 = 0;
-        let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>)> = Vec::new();
-        for (idx, node) in self.upper_arena.iter_mut() {
-            let ArenaSparseNode::Subtrie(s) = node else { continue };
-            if s.num_dirty_leaves == 0 {
-                continue;
-            }
-            total_dirty_leaves += s.num_dirty_leaves;
-            let ArenaSparseNode::Subtrie(subtrie) =
-                mem::replace(node, ArenaSparseNode::TakenSubtrie)
-            else {
-                unreachable!()
-            };
-            taken.push((idx, subtrie));
-        }
-
-        // Hash taken subtries in parallel if total dirty leaves meet the threshold.
-        if !taken.is_empty() {
-            if taken.len() == 1 || total_dirty_leaves < self.parallelism_thresholds.min_dirty_leaves
-            {
-                for (_, subtrie) in &mut taken {
-                    subtrie.update_cached_rlp(new_epoch);
-                }
-            } else {
-                let parent_span = tracing::Span::current();
-                taken = taken
-                    .into_par_iter()
-                    .map(|(idx, mut subtrie)| {
-                        let _guard = parent_span.enter();
-                        subtrie.update_cached_rlp(new_epoch);
-                        (idx, subtrie)
-                    })
-                    .collect();
-            }
-        }
-
-        // If the root branch is already cached and nothing was taken for parallel
-        // hashing, there are no dirty subtries to process.
-        if taken.is_empty() && self.is_root_cached() {
+        let (mut taken, total_dirty_leaves) = Self::take_unhashed_subtries(&mut self.upper_arena);
+        if taken.is_empty() {
             return;
         }
 
-        // Walk the upper trie depth-first, restoring hashed subtries and inline-hashing
-        // any remaining dirty subtries. Only descend into dirty branches; clean subtrees
-        // cannot contain dirty subtries since dirty state propagates upward.
-        taken.sort_unstable_by_key(|(_, b)| Reverse(b.path));
-
-        self.buffers.cursor.reset(&self.upper_arena, self.root, Nibbles::default());
-
-        loop {
-            let result = self.buffers.cursor.next(&mut self.upper_arena, |_, child| match child {
-                ArenaSparseNode::Branch(_) |
-                ArenaSparseNode::Extension { .. } |
-                ArenaSparseNode::Subtrie(_) => !child.is_cached(),
-                ArenaSparseNode::TakenSubtrie => true,
-                _ => false,
-            });
-
-            match result {
-                NextResult::Done => break,
-                NextResult::Branch => continue,
-                NextResult::NonBranch => {}
+        // Hash taken subtries in parallel if total dirty leaves meet the threshold.
+        if taken.len() == 1 || total_dirty_leaves < self.parallelism_thresholds.min_dirty_leaves {
+            let mut i = 0;
+            while i < taken.len() {
+                taken[i].1.update_cached_rlp(new_epoch);
+                i += 1;
             }
+        } else {
+            taken = Self::hash_subtries_in_parallel(taken, new_epoch);
+        }
 
-            // Head may also be an extension whose backing branch is still blinded.
-            let head_idx = self.buffers.cursor.head().expect("cursor is non-empty").index;
-            if has_blinded_branch(&self.upper_arena, head_idx) &&
-                !matches!(self.upper_arena[head_idx], ArenaSparseNode::Subtrie(_))
-            {
-                continue;
-            }
-
-            if matches!(&self.upper_arena[head_idx], ArenaSparseNode::TakenSubtrie) {
-                let (_, subtrie) = taken.pop().expect("taken subtries must not be exhausted");
-                debug_assert_eq!(
-                    subtrie.path,
-                    self.buffers.cursor.head_path(),
-                    "taken subtrie path mismatch",
-                );
-                self.upper_arena[head_idx] = ArenaSparseNode::Subtrie(subtrie);
-            }
-
-            self.update_upper_subtrie(head_idx, new_epoch);
+        // Put each subtrie back into the slot it was taken from, collecting its trie updates.
+        while let Some((idx, mut subtrie)) = taken.pop() {
+            Self::merge_subtrie_updates(&mut self.buffers.updates, &mut subtrie.buffers.updates);
+            self.upper_arena[idx] = ArenaSparseNode::Subtrie(subtrie);
         }
     }
 

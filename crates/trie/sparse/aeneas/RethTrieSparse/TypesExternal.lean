@@ -30,6 +30,20 @@ def std.collections.hash.map.HashMap (K : Type _) (V : Type _) (S : Type _) (A :
 @[rust_type "std::collections::hash::set::HashSet"]
 def std.collections.hash.set.HashSet (T : Type _) (S : Type _) (A : Type _) : Type := Unit
 
+/-- Iterators over the collections of trie updates: empty, like the collections. -/
+@[rust_type "std::collections::hash::map::Keys"]
+def std.collections.hash.map.Keys (K : Type _) (V : Type _) : Type := Unit
+
+@[rust_type "std::collections::hash::map::Drain"]
+def std.collections.hash.map.Drain (K : Type _) (V : Type _) (A : Type _) : Type := Unit
+
+@[rust_type "std::collections::hash::set::Drain"]
+def std.collections.hash.set.Drain (K : Type _) (A : Type _) : Type := Unit
+
+@[rust_type "std::collections::hash::set::Iter"]
+def std.collections.hash.set.Iter (K : Type _) : Type := Unit
+
+
 /-- `Arc<T>` is its contents: nothing here depends on sharing. -/
 @[rust_type "alloc::rcs::arc::Arc", reducible]
 def alloc.rcs.arc.Arc (T : Type _) : Type _ := T

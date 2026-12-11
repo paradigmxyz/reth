@@ -58,6 +58,23 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   of the root's encoding `e` and `keccak(e)` is EthLib's `root` of that trie
   (`Spec/AbstractRoot.lean`: `root_eq_rootHash`).
 
+### `root()`
+
+`Spec/Root.lean` and `Spec/RootSize.lean`.
+
+- `update_subtrie_hashes_spec`: every subtrie that needs hashing is taken out of the upper arena,
+  hashed, and put back into the slot it was taken from; afterwards every subtrie's root is cached with
+  the right reference, and every node of the upper arena denotes the same trie as before
+  (`UpperSim`). The precondition (`UpperNodesOK`) is `NodesOK` with "subtrie roots are cached"
+  replaced by "subtries are ready to hash" (`SubReady`).
+- `root_enc_size`: with 64-nibble keys, the RLP of a non-empty canonical trie is at least 33 bytes, so
+  its reference is a hash and the `expect` on `as_hash()` in `root()` cannot fail.
+  `keys_of_secured`: a secured EthLib trie has 64-nibble keys.
+- `root_spec`: under `UpperNodesOK` and `CacheOK`, with no trie updates collected and no subtries when
+  the root is not a branch, if the root denotes a trie holding exactly the entries of a secured EthLib
+  trie, then `root()` does not panic and returns EthLib's `root` of that trie (the empty trie
+  included).
+
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
 
@@ -81,7 +98,10 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
     range, `push_unchecked` past 64).
   - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled),
     `mem::take`, `Option`'s `?`, and the `Clone` impls of `Copy` types.
-  - The trie-update maps (`HashMap`, `HashSet`) carry no data: collecting trie updates is not modelled.
+  - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
+    collecting trie updates is not modelled.
+- **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
+  axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
 - **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
   `patricialize`, `root`).
 - **Lean's kernel**.
@@ -90,7 +110,11 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Leaf updates (`update_leaves` and what it calls: `split_and_insert_leaf`, `collapse_branch`, …):
-  Aeneas fails to join the control-flow paths of these functions ("Could not match the contexts").
+  they translate, but are not in `extract.sh` and nothing is proved about them.
+- That the preconditions of `root_spec` (`UpperNodesOK`, `CacheOK`, the dirty state of ancestors)
+  hold after proof reveals, leaf updates and pruning.
+- Blinded nodes: `update_cached_rlp_root` and `root_spec` are stated for canonical, so fully revealed,
+  tries.
 - `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`:
   Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
 - The rest of `ArenaParallelSparseTrie` (proof reveal, subtrie scheduling, pruning).
@@ -122,4 +146,6 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `RethTrieSparse/Spec/Encoding.lean` | the encoders, against EthLib |
 | `RethTrieSparse/Spec/Abstract.lean`, `AbstractRoot.lean` | abstract trie; its root is EthLib's |
 | `RethTrieSparse/Spec/WalkDefs.lean` … `WalkMain.lean` | the hashing walk, `update_cached_rlp` |
+| `RethTrieSparse/Spec/RootSize.lean` | the root's encoding is a hash |
+| `RethTrieSparse/Spec/Root.lean` | `update_subtrie_hashes` and `root()` |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

@@ -27,6 +27,21 @@ set_option maxRecDepth 2048
 axiom std.collections.hash.map.HashMap (K : Type _) (V : Type _) (S : Type _)
   (A : Type _) : Type
 
+/-- [std::collections::hash::map::Keys]
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1703:0-1703:33
+    Name pattern: [std::collections::hash::map::Keys]
+    Visibility: public -/
+@[rust_type "std::collections::hash::map::Keys"]
+axiom std.collections.hash.map.Keys (K : Type _) (V : Type _) : Type
+
+/-- [std::collections::hash::map::Drain]
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1797:0-1802:1
+    Name pattern: [std::collections::hash::map::Drain]
+    Visibility: public -/
+@[rust_type "std::collections::hash::map::Drain"]
+axiom std.collections.hash.map.Drain (K : Type _) (V : Type _) (A : Type _) :
+  Type
+
 /-- [std::collections::hash::set::HashSet]
     Source: '/rustc/library/std/src/collections/hash/set.rs', lines 126:0-130:1
     Name pattern: [std::collections::hash::set::HashSet]
@@ -34,6 +49,20 @@ axiom std.collections.hash.map.HashMap (K : Type _) (V : Type _) (S : Type _)
 @[rust_type "std::collections::hash::set::HashSet"]
 axiom std.collections.hash.set.HashSet (T : Type _) (S : Type _) (A : Type _) :
   Type
+
+/-- [std::collections::hash::set::Drain]
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1502:0-1506:1
+    Name pattern: [std::collections::hash::set::Drain]
+    Visibility: public -/
+@[rust_type "std::collections::hash::set::Drain"]
+axiom std.collections.hash.set.Drain (K : Type _) (A : Type _) : Type
+
+/-- [std::collections::hash::set::Iter]
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1440:0-1440:26
+    Name pattern: [std::collections::hash::set::Iter]
+    Visibility: public -/
+@[rust_type "std::collections::hash::set::Iter"]
+axiom std.collections.hash.set.Iter (K : Type _) : Type
 
 /-- [alloc::rcs::arc::Arc]
     Source: '/rustc/library/alloc/src/rcs/arc.rs', lines 265:0-271:1

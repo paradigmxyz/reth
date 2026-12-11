@@ -149,6 +149,29 @@ axiom core.slice.Slice.last {T : Type _} : Slice T → Result (Option T)
 axiom core.slice.Slice.last_mut
   {T : Type _} : Slice T → Result ((Option T) × (Option T → Slice T))
 
+/-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::keys]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 513:4-513:40
+    Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::keys]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::keys"]
+axiom std.collections.hash.map.HashMap.keys
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.map.HashMap K V S A → Result
+    (std.collections.hash.map.Keys K V)
+
+/-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::drain]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 775:4-775:49
+    Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::drain]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::drain"]
+axiom std.collections.hash.map.HashMap.drain
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.map.HashMap K V S A → Result
+    ((std.collections.hash.map.Drain K V A) ×
+    (std.collections.hash.map.HashMap K V S A))
+
 /-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::insert]:
     Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1332:4-1332:53
     Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::insert]
@@ -177,6 +200,71 @@ axiom std.collections.hash.map.HashMap.remove
   std.collections.hash.map.HashMap K V S A → Q → Result ((Option V) ×
     (std.collections.hash.map.HashMap K V S A))
 
+/-- [std::collections::hash::map::{impl core::iter::traits::iterator::Iterator<&'a K> for std::collections::hash::map::Keys<'a, K, V>}::next]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 2229:4-2229:39
+    Name pattern: [std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Keys<'a, @K, @V>, &'a @K>}::next]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Keys<'a, @K, @V>, &'a @K>}::next"]
+axiom
+  std.collections.hash.map.Keys.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+  {K : Type _} {V : Type _} :
+  std.collections.hash.map.Keys K V → Result ((Option K) ×
+    (std.collections.hash.map.Keys K V))
+
+/-- [std::collections::hash::map::{impl core::iter::traits::iterator::Iterator<(K, V)> for std::collections::hash::map::Drain<'a, K, V, A>}::size_hint]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 2429:4-2429:49
+    Name pattern: [std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::size_hint]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::size_hint"]
+axiom
+  std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair.size_hint
+  {K : Type _} {V : Type _} {A : Type _} :
+  std.collections.hash.map.Drain K V A → Result (Std.Usize × (Option
+    Std.Usize))
+
+/-- [std::collections::hash::map::{impl core::iter::traits::iterator::Iterator<(K, V)> for std::collections::hash::map::Drain<'a, K, V, A>}::next]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 2425:4-2425:40
+    Name pattern: [std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::next]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Drain<'a, @K, @V, @A>, (@K, @V)>}::next"]
+axiom
+  std.collections.hash.map.Drain.Insts.CoreIterTraitsIteratorIteratorPair.next
+  {K : Type _} {V : Type _} {A : Type _} :
+  std.collections.hash.map.Drain K V A → Result ((Option (K × V)) ×
+    (std.collections.hash.map.Drain K V A))
+
+/-- [std::collections::hash::map::{impl core::iter::traits::collect::Extend<(K, V)> for std::collections::hash::map::HashMap<K, V, S, A>}::extend]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 3032:4-3032:65
+    Name pattern: [std::collections::hash::map::{core::iter::traits::collect::Extend<std::collections::hash::map::HashMap<@K, @V, @S, @A>, (@K, @V)>}::extend]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{core::iter::traits::collect::Extend<std::collections::hash::map::HashMap<@K, @V, @S, @A>, (@K, @V)>}::extend"]
+axiom
+  std.collections.hash.map.HashMap.Insts.CoreIterTraitsCollectExtendPair.extend
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} {I : Type _}
+  {Clause2_Hasher : Type _} {Clause3_IntoIter : Type _} (corecmpEqInst :
+  core.cmp.Eq K) (corehashHashInst : core.hash.Hash K) (corehashBuildHasherInst
+  : core.hash.BuildHasher S Clause2_Hasher)
+  (coreitertraitscollectIntoIteratorIPairClause3_IntoIterInst :
+  core.iter.traits.collect.IntoIterator I (K × V) Clause3_IntoIter) :
+  std.collections.hash.map.HashMap K V S A → I → Result
+    (std.collections.hash.map.HashMap K V S A)
+
+/-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::drain]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 453:4-453:46
+    Name pattern: [std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::drain]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::drain"]
+axiom std.collections.hash.set.HashSet.drain
+  {T : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.set.HashSet T S A → Result
+    ((std.collections.hash.set.Drain T A) × (std.collections.hash.set.HashSet
+    T S A))
+
 /-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::insert]:
     Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1034:4-1034:46
     Name pattern: [std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::insert]
@@ -204,6 +292,68 @@ axiom std.collections.hash.set.HashSet.remove
   core.hash.Hash Q) (corecmpEqInst1 : core.cmp.Eq Q) :
   std.collections.hash.set.HashSet T S A → Q → Result (Bool ×
     (std.collections.hash.set.HashSet T S A))
+
+/-- [std::collections::hash::set::{impl core::iter::traits::collect::Extend<T> for std::collections::hash::set::HashSet<T, S, A>}::extend]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1239:4-1239:60
+    Name pattern: [std::collections::hash::set::{core::iter::traits::collect::Extend<std::collections::hash::set::HashSet<@T, @S, @A>, @T>}::extend]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{core::iter::traits::collect::Extend<std::collections::hash::set::HashSet<@T, @S, @A>, @T>}::extend"]
+axiom std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectExtend.extend
+  {T : Type _} {S : Type _} {A : Type _} {I : Type _} {Clause2_Hasher : Type _}
+  {Clause3_IntoIter : Type _} (corecmpEqInst : core.cmp.Eq T) (corehashHashInst
+  : core.hash.Hash T) (corehashBuildHasherInst : core.hash.BuildHasher S
+  Clause2_Hasher) (coreitertraitscollectIntoIteratorInst :
+  core.iter.traits.collect.IntoIterator I T Clause3_IntoIter) :
+  std.collections.hash.set.HashSet T S A → I → Result
+    (std.collections.hash.set.HashSet T S A)
+
+/-- [std::collections::hash::set::{impl core::iter::traits::collect::IntoIterator<&'a T, std::collections::hash::set::Iter<'a, T>> for &'a std::collections::hash::set::HashSet<T, S, A>}::into_iter]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1666:4-1666:37
+    Name pattern: [std::collections::hash::set::{core::iter::traits::collect::IntoIterator<&'a std::collections::hash::set::HashSet<@T, @S, @A>, &'a @T, std::collections::hash::set::Iter<'a, @T>>}::into_iter]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{core::iter::traits::collect::IntoIterator<&'a std::collections::hash::set::HashSet<@T, @S, @A>, &'a @T, std::collections::hash::set::Iter<'a, @T>>}::into_iter"]
+axiom
+  SharedAHashSet.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+  {T : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.set.HashSet T S A → Result
+    (std.collections.hash.set.Iter T)
+
+/-- [std::collections::hash::set::{impl core::iter::traits::iterator::Iterator<&'a K> for std::collections::hash::set::Iter<'a, K>}::next]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1715:4-1715:39
+    Name pattern: [std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Iter<'a, @K>, &'a @K>}::next]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Iter<'a, @K>, &'a @K>}::next"]
+axiom
+  std.collections.hash.set.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+  {K : Type _} :
+  std.collections.hash.set.Iter K → Result ((Option K) ×
+    (std.collections.hash.set.Iter K))
+
+/-- [std::collections::hash::set::{impl core::iter::traits::iterator::Iterator<K> for std::collections::hash::set::Drain<'a, K, A>}::size_hint]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1803:4-1803:49
+    Name pattern: [std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::size_hint]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::size_hint"]
+axiom
+  std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator.size_hint
+  {K : Type _} {A : Type _} :
+  std.collections.hash.set.Drain K A → Result (Std.Usize × (Option
+    Std.Usize))
+
+/-- [std::collections::hash::set::{impl core::iter::traits::iterator::Iterator<K> for std::collections::hash::set::Drain<'a, K, A>}::next]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1799:4-1799:35
+    Name pattern: [std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::next]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Drain<'a, @K, @A>, @K>}::next"]
+axiom std.collections.hash.set.Drain.Insts.CoreIterTraitsIteratorIterator.next
+  {K : Type _} {A : Type _} :
+  std.collections.hash.set.Drain K A → Result ((Option K) ×
+    (std.collections.hash.set.Drain K A))
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::capacity]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1359:4-1359:41
@@ -653,6 +803,14 @@ axiom arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt
   arena.nodes.ArenaSparseNode → core.fmt.Formatter → Result
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1224:4-1237:5 -/
+axiom arena.ArenaParallelSparseTrie.hash_subtries_in_parallel
+  :
+  alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) →
+    traits.TrieNodeEpoch → Result (alloc.vec.Vec (arena.node_arena.Index ×
+    arena.ArenaSparseSubtrie))
+
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::NodeArena}::fmt]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 18:9-18:14
     Visibility: public -/
@@ -668,7 +826,7 @@ axiom arena.node_arena.NodeArena.Insts.CoreCloneClone.clone
   : arena.node_arena.NodeArena → Result arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::adopt_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 158:4-163:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 163:4-168:5 -/
 axiom arena.node_arena.NodeArena.adopt_blinded
   :
   arena.node_arena.NodeArena → arena.node_arena.NodeArena → Result
@@ -676,14 +834,14 @@ axiom arena.node_arena.NodeArena.adopt_blinded
     arena.node_arena.NodeArena)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 168:4-234:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 173:4-239:5 -/
 axiom arena.node_arena.NodeArena.sweep_blinded
   :
   arena.node_arena.NodeArena → arena.node_arena.BlindedMarks → Result
     arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::Index}::fmt]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:9-258:14
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:9-263:14
     Visibility: public -/
 axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   :
@@ -691,26 +849,26 @@ axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
     Unit core.fmt.Error) × core.fmt.Formatter)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::Index}::clone]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:16-258:21
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:16-263:21
     Visibility: public -/
 axiom arena.node_arena.Index.Insts.CoreCloneClone.clone
   : arena.node_arena.Index → Result arena.node_arena.Index
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BlindedMarks}::mark]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 292:4-299:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 297:4-304:5 -/
 axiom arena.node_arena.BlindedMarks.mark
   :
   arena.node_arena.BlindedMarks → arena.node_arena.BranchChild → Result
     arena.node_arena.BlindedMarks
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::BranchChild}::clone]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 307:9-307:14
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:9-312:14
     Visibility: public -/
 axiom arena.node_arena.BranchChild.Insts.CoreCloneClone.clone
   : arena.node_arena.BranchChild → Result arena.node_arena.BranchChild
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::BranchChild}::fmt]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 359:4-364:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 364:4-369:5
     Visibility: public -/
 axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
   :
