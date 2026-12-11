@@ -71,6 +71,7 @@ tracing.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
+reth-cli-commands.workspace = true
 reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-node-bindings.workspace = true
 alloy-provider = { workspace = true, features = ["reqwest"] }
@@ -92,6 +93,7 @@ reth-node-version-build.workspace = true
 [features]
 fuzz = [
     "reth-concurrency/fuzz",
+    "reth-cli-commands/fuzz",
     "reth-cli-runner/fuzz",
     "reth-db/fuzz",
     "reth-network/fuzz",
