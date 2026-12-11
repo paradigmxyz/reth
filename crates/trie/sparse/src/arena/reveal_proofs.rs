@@ -2069,4 +2069,214 @@ pub(super) proof fn lemma_reveal_kv(
     }
 }
 
+
+/// A canonical branch has at least two children.
+pub(super) proof fn lemma_branch_popc(br: BranchNode, m: Kv, l: nat)
+    requires
+        branch_ok(br, m, l),
+    ensures
+        popc(br.state_mask@) >= 2,
+{
+    let mask = br.state_mask@;
+    let (n1, n2) = choose|n1: nat, n2: nat| n1 != n2 && #[trigger] has(m, l, n1) && #[trigger] has(m, l, n2);
+    assert(bit(mask, n1) && bit(mask, n2));
+    let lo = if n1 < n2 { n1 } else { n2 };
+    let hi = if n1 < n2 { n2 } else { n1 };
+    alloy_trie::verus::mask::lemma_popc_below_strict(mask, lo, hi);
+    alloy_trie::verus::mask::lemma_popc_below_strict(mask, hi, 16);
+}
+
+/// The branch built from a proof branch in `a1` is, in `a2`, what [`from_branch`] says, when `a2`
+/// keeps the blinded slots `a1` added over `a`.
+proof fn lemma_from_branch(a: NodeArena, a1: NodeArena, a2: NodeArena, br: BranchNode, nb: super::ArenaSparseNodeBranch)
+    requires
+        super::nodes::built_branch(a, a1, br, nb),
+        forall|sl: nat| #[trigger] a1.blinded_view().contains_key(sl) && !a.blinded_view().contains_key(sl)
+            ==> a2.blinded_view().contains_key(sl) && a2.blinded_view()[sl] == a1.blinded_view()[sl],
+    ensures
+        from_branch(a2, br, nb),
+        new_children(a, a2, 0) || true,
+        forall|k: int| 0 <= k < small_items(nb.children).len() ==> {
+            &&& (#[trigger] small_items(nb.children)[k]).is_blinded_spec()
+            &&& !a.blinded_view().contains_key(small_items(nb.children)[k].slot())
+            &&& a2.blinded_view().contains_key(small_items(nb.children)[k].slot())
+        },
+{
+    let cs = small_items(nb.children);
+    assert forall|k: int| 0 <= k < cs.len() implies {
+        &&& (#[trigger] cs[k]).is_blinded_spec()
+        &&& a2.blinded_view().contains_key(cs[k].slot())
+        &&& a2.blinded_view()[cs[k].slot()] == br.stack@[k]
+    } by {
+        assert(a1.blinded_view().contains_key(cs[k].slot()));
+    }
+}
+
+/// What a reveal of the proof node `pn` at `ci` under `chg` adds: the node and an extension's
+/// branch, placed and cached as [`new_ok`] requires, holding the reference of `m`'s MPT.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+pub(super) proof fn lemma_new_ok_from(
+    a: NodeArena, a1: NodeArena, a2: NodeArena, pn: ProofTrieNode, ext: Option<ProofTrieNode>,
+    nn: ArenaSparseNode, st: super::ArenaSparseNodeState, rr: reth_trie_common::RlpNode, ci: Index,
+    dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, d: nat, m: Kv, l2: nat,
+)
+    requires
+        super::nodes::built(a, a1, pn, ext, nn),
+        !a1.nodes_view().contains_key(ci.slot()),
+        a2.nodes_view().contains_key(ci.slot()),
+        a2.nodes_view()[ci.slot()] == nn.with_state(st),
+        super::reveal::revealed_state(st, rr),
+        a.nodes_view().contains_key(chg),
+        forall|y: nat| #[trigger] a1.nodes_view().contains_key(y) && y != chg && y != ci.slot()
+            ==> a2.nodes_view().contains_key(y) && a2.nodes_view()[y] == a1.nodes_view()[y],
+        forall|sl: nat| #[trigger] a1.blinded_view().contains_key(sl) && !a.blinded_view().contains_key(sl)
+            ==> a2.blinded_view().contains_key(sl) && a2.blinded_view()[sl] == a1.blinded_view()[sl],
+        node_ok(pn.node, m, l2),
+        ext_ok(pn.node, ext, m, l2),
+        kv_ok(m, l2),
+        d + l2 == 64,
+        rlp_node_bytes(rr) == mpt_ref(m, l2),
+    ensures
+        new_node_ok(a2, ci.slot(), pn.node, ext),
+        new_ok(a, a2, dm_with(a2, dm, ci.slot(), d), pm_with(a2, pm, ci.slot(), chg), ci.slot()),
+        ref_spec(a2, dm_with(a2, dm, ci.slot(), d), ci.slot()) == rlp_node_bytes(rr),
+        !(a2.nodes_view()[ci.slot()] is Extension) ==> dm_with(a2, dm, ci.slot(), d) == dm.insert(ci.slot(), d),
+{
+    let c = ci.slot();
+    let dm2 = dm_with(a2, dm, c, d);
+    let pm2 = pm_with(a2, pm, c, chg);
+    assert(!a.nodes_view().contains_key(c)) by {
+        if a.nodes_view().contains_key(c) {
+            assert(super::nodes::grows(a, a1) || !(pn.node is Branch));
+        }
+    }
+    match pn.node {
+        TrieNode::Leaf(lf) => {
+            assert(new_node_ok(a2, c, pn.node, ext));
+            assert(dm2 == dm.insert(c, d));
+            lemma_new_ref(a2, dm2, c, pn.node, ext, m, l2);
+            assert forall|y: nat| #[trigger] new_slot(a2, c, y) implies {
+                &&& !a.nodes_view().contains_key(y)
+                &&& a2.nodes_view().contains_key(y)
+                &&& dm2.contains_key(y)
+                &&& node_shape(a2, dm2, y)
+                &&& node_parents(a2, pm2, y)
+                &&& real_node(a2.nodes_view()[y])
+                &&& !(a2.nodes_view()[y] is EmptyRoot)
+                &&& node_canon(a2.nodes_view()[y])
+                &&& (a2.nodes_view()[y] is Leaf ==> dm2[y] + short_key_of(a2.nodes_view()[y]).len() == 64)
+                &&& (is_cached(a2.nodes_view()[y]) ==> cached_bytes(a2.nodes_view()[y]) == ref_spec(a2, dm2, y))
+                &&& (a2.nodes_view()[y] is Branch ==> new_children(a, a2, y))
+                &&& (a2.nodes_view()[y] is Branch ==> forall|z: nat| #[trigger] new_slot(a2, c, z) && z != y ==> !(a2.nodes_view()[z] is Branch))
+            } by {
+                assert(y == c);
+            }
+        },
+        TrieNode::Branch(br) => {
+            let nb = nn.branch_spec();
+            assert(super::nodes::grows(a, a1));
+            lemma_from_branch(a, a1, a2, br, nb);
+            lemma_branch_popc(br, m, l2);
+            lemma_branchy(m, l2);
+            assert(new_node_ok(a2, c, pn.node, ext));
+            assert(dm2 == dm.insert(c, d));
+            lemma_new_ref(a2, dm2, c, pn.node, ext, m, l2);
+            let nb2 = a2.nodes_view()[c].branch_spec();
+            assert(small_items(nb2.children) == small_items(nb.children));
+            assert(new_children(a, a2, c));
+            assert forall|y: nat| #[trigger] new_slot(a2, c, y) implies {
+                &&& !a.nodes_view().contains_key(y)
+                &&& a2.nodes_view().contains_key(y)
+                &&& dm2.contains_key(y)
+                &&& node_shape(a2, dm2, y)
+                &&& node_parents(a2, pm2, y)
+                &&& real_node(a2.nodes_view()[y])
+                &&& !(a2.nodes_view()[y] is EmptyRoot)
+                &&& node_canon(a2.nodes_view()[y])
+                &&& (a2.nodes_view()[y] is Leaf ==> dm2[y] + short_key_of(a2.nodes_view()[y]).len() == 64)
+                &&& (is_cached(a2.nodes_view()[y]) ==> cached_bytes(a2.nodes_view()[y]) == ref_spec(a2, dm2, y))
+                &&& (a2.nodes_view()[y] is Branch ==> new_children(a, a2, y))
+                &&& (a2.nodes_view()[y] is Branch ==> forall|z: nat| #[trigger] new_slot(a2, c, z) && z != y ==> !(a2.nodes_view()[z] is Branch))
+            } by {
+                assert(y == c);
+                assert(forall|k: int| 0 <= k < small_items(nb2.children).len()
+                    ==> child_shape(a2, dm2, c, #[trigger] small_items(nb2.children)[k]));
+            }
+        },
+        TrieNode::Extension(e) => {
+            let ek = nibbles(e.key);
+            let m2 = sub(m, ek);
+            let l3 = (l2 - ek.len()) as nat;
+            lemma_ext_shape(m, l2, ek);
+            match ext {
+                None => {
+                    assert(new_node_ok(a2, c, pn.node, ext));
+                    lemma_new_ref(a2, dm2, c, pn.node, ext, m, l2);
+                    assert forall|y: nat| #[trigger] new_slot(a2, c, y) implies {
+                        &&& !a.nodes_view().contains_key(y)
+                        &&& a2.nodes_view().contains_key(y)
+                        &&& dm2.contains_key(y)
+                        &&& node_shape(a2, dm2, y)
+                        &&& node_parents(a2, pm2, y)
+                        &&& real_node(a2.nodes_view()[y])
+                        &&& !(a2.nodes_view()[y] is EmptyRoot)
+                        &&& node_canon(a2.nodes_view()[y])
+                        &&& (a2.nodes_view()[y] is Leaf ==> dm2[y] + short_key_of(a2.nodes_view()[y]).len() == 64)
+                        &&& (is_cached(a2.nodes_view()[y]) ==> cached_bytes(a2.nodes_view()[y]) == ref_spec(a2, dm2, y))
+                        &&& (a2.nodes_view()[y] is Branch ==> new_children(a, a2, y))
+                        &&& (a2.nodes_view()[y] is Branch ==> forall|z: nat| #[trigger] new_slot(a2, c, z) && z != y ==> !(a2.nodes_view()[z] is Branch))
+                    } by {
+                        assert(y == c);
+                    }
+                },
+                Some(bp) => {
+                    if let (ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. }, TrieNode::Branch(bb))
+                        = (nn, bp.node) {
+                        let x = xb.slot();
+                        let nbx = a1.nodes_view()[x].branch_spec();
+                        assert(super::nodes::grows(a, a1));
+                        assert(a1.nodes_view().contains_key(x));
+                        assert(x != c);
+                        assert(a2.nodes_view()[x] == a1.nodes_view()[x]) by {
+                            assert(x != chg);
+                        }
+                        lemma_from_branch(a, a1, a2, bb, nbx);
+                        lemma_branch_popc(bb, m2, l3);
+                        lemma_branchy(m2, l3);
+                        assert(new_node_ok(a2, c, pn.node, ext));
+                        assert(dm2 == dm.insert(c, d).insert(x, d + ek.len()));
+                        assert(pm2 == pm.insert(c, chg).insert(x, c));
+                        lemma_new_ref(a2, dm2, c, pn.node, ext, m, l2);
+                        assert(new_children(a, a2, x));
+                        assert forall|y: nat| #[trigger] new_slot(a2, c, y) implies {
+                            &&& !a.nodes_view().contains_key(y)
+                            &&& a2.nodes_view().contains_key(y)
+                            &&& dm2.contains_key(y)
+                            &&& node_shape(a2, dm2, y)
+                            &&& node_parents(a2, pm2, y)
+                            &&& real_node(a2.nodes_view()[y])
+                            &&& !(a2.nodes_view()[y] is EmptyRoot)
+                            &&& node_canon(a2.nodes_view()[y])
+                            &&& (a2.nodes_view()[y] is Leaf ==> dm2[y] + short_key_of(a2.nodes_view()[y]).len() == 64)
+                            &&& (is_cached(a2.nodes_view()[y]) ==> cached_bytes(a2.nodes_view()[y]) == ref_spec(a2, dm2, y))
+                            &&& (a2.nodes_view()[y] is Branch ==> new_children(a, a2, y))
+                            &&& (a2.nodes_view()[y] is Branch ==> forall|z: nat| #[trigger] new_slot(a2, c, z) && z != y ==> !(a2.nodes_view()[z] is Branch))
+                        } by {
+                            if y == x {
+                                assert(forall|k: int| 0 <= k < small_items(nbx.children).len()
+                                    ==> child_shape(a2, dm2, x, #[trigger] small_items(nbx.children)[k]));
+                                assert forall|z: nat| #[trigger] new_slot(a2, c, z) && z != y implies !(a2.nodes_view()[z] is Branch) by {
+                                    assert(z == c);
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        },
+        TrieNode::EmptyRoot => {},
+    }
+}
+
 } // verus!
