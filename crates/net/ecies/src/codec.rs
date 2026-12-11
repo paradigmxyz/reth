@@ -17,6 +17,11 @@ pub(crate) const FRAME_SIZE_BYTES: usize = if cfg!(feature = "wide-rlpx-frames")
 /// The largest frame body the `frame-size` field of an `RLPx` frame header can describe.
 pub(crate) const MAX_FRAME_SIZE: usize = (1 << (8 * FRAME_SIZE_BYTES)) - 1;
 
+// On a 32-bit target, a frame body of up to `u32::MAX` bytes overflows `usize` once it is padded
+// and followed by its MAC.
+#[cfg(all(feature = "wide-rlpx-frames", not(target_pointer_width = "64")))]
+compile_error!("the `wide-rlpx-frames` feature requires a 64-bit target");
+
 /// Tokio codec for ECIES
 #[derive(Debug)]
 pub struct ECIESCodec {
