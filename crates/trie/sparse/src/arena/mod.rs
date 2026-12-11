@@ -3971,7 +3971,13 @@ const fn add_counter_deltas(
 
 /// Requests the proof the leaf update at `idx` needs because its path reaches a blinded node, or a
 /// split would move a blinded branch.
-#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(required_proofs)@.len() == old(required_proofs)@.len() + 1,
+        final(required_proofs)@.drop_last() == old(required_proofs)@,
+        final(required_proofs)@.last().0 == idx,
+))]
 fn request_blinded_proof(
     arena: &NodeArena,
     cursor: &ArenaCursor,
@@ -3980,6 +3986,19 @@ fn request_blinded_proof(
     find_result: SeekResult,
     required_proofs: &mut Vec<(usize, ArenaRequiredProof)>,
 ) {
+    let proof = blinded_proof_request(arena, cursor, update, find_result);
+    required_proofs.push((idx, proof));
+}
+
+/// The proof the leaf update `update` needs because its path reaches a blinded node, or a split
+/// would move a blinded branch.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn blinded_proof_request(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    update: &(B256, Nibbles, LeafUpdate),
+    find_result: SeekResult,
+) -> ArenaRequiredProof {
     let (key, full_path, _) = update;
     let proof_key = if matches!(find_result, SeekResult::Diverged) {
         ArenaParallelSparseTrie::nibbles_to_padded_b256(&cursor.head_logical_branch_path(arena))
@@ -3997,15 +4016,18 @@ fn request_blinded_proof(
     );
     #[cfg(not(all(feature = "fuzz", reth_sparse_trie_coverage)))]
     let _ = full_path;
-    required_proofs.push((
-        idx,
-        ArenaRequiredProof { key: proof_key, parent: blinded_proof_parent(arena, cursor) },
-    ));
+    ArenaRequiredProof { key: proof_key, parent: blinded_proof_parent(arena, cursor) }
 }
 
 /// Requests the proof of the blinded sibling that removing the leaf at `idx` would collapse its
 /// parent branch onto. The caller retries the update once that sibling is revealed.
-#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(required_proofs)@.len() == old(required_proofs)@.len() + 1,
+        final(required_proofs)@.drop_last() == old(required_proofs)@,
+        final(required_proofs)@.last().0 == idx,
+))]
 fn request_sibling_proof(
     arena: &NodeArena,
     cursor: &ArenaCursor,
@@ -4013,8 +4035,20 @@ fn request_sibling_proof(
     full_path: &Nibbles,
     required_proofs: &mut Vec<(usize, ArenaRequiredProof)>,
 ) {
+    let proof = sibling_proof_request(arena, cursor, full_path);
+    required_proofs.push((idx, proof));
+}
+
+/// The proof of the blinded sibling that removing the leaf at `full_path` would collapse its parent
+/// branch onto.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn sibling_proof_request(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    full_path: &Nibbles,
+) -> ArenaRequiredProof {
     let (proof_key, parent) = ArenaParallelSparseTrie::sibling_proof(arena, cursor, full_path);
-    required_proofs.push((idx, ArenaRequiredProof { key: proof_key, parent }));
+    ArenaRequiredProof { key: proof_key, parent }
 }
 
 /// A proof request generated during leaf updates when a blinded node is encountered.

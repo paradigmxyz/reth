@@ -27,7 +27,7 @@ use {
             ancestor, lemma_absent_root, lemma_fill_root_look, lemma_head_op_on_path,
             lemma_insert_child_look, lemma_lift, lemma_lift_req_simple, lemma_look_shape,
             lemma_remove_look, lemma_remove_on_path, lemma_split_lift_req, lemma_split_look,
-            lemma_split_on_path, lemma_update_value_look, look, new_look, on_path, under,
+            lemma_split_on_path, lemma_update_value_look, look, new_look, on_path, under, LookRes,
         },
         leaf_inv::{lemma_empty_root_inv, lemma_insert_child_inv, lemma_update_value_inv},
         node_shape,
@@ -35,7 +35,7 @@ use {
         remove_req,
         root_proofs::{
             canon, hid_ok, lemma_canon_insert, lemma_canon_leaf_at, lemma_canon_remove,
-            lemma_canon_same, lemma_canon_split, lemma_hid_keep, Kv,
+            lemma_canon_same, lemma_canon_split, lemma_hid_keep, lemma_view_step, view, Kv,
         },
         short_key_of,
         split_inv::lemma_split_inv,
@@ -642,7 +642,14 @@ pub(super) fn apply_leaf_update(
 
 /// The value a leaf update writes: the new value (empty to remove the leaf), or `None` for a
 /// leaf that is only touched.
-#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match *update {
+            LeafUpdate::Changed(v) => r matches Some(s) && s@ == v@,
+            LeafUpdate::Touched => r is None,
+        },
+))]
 const fn leaf_update_value(update: &LeafUpdate) -> Option<&[u8]> {
     match update {
         LeafUpdate::Changed(value) => Some(value.as_slice()),
@@ -665,12 +672,207 @@ fn assert_room(arena: &NodeArena, n: usize) {
     assert!(arena.has_room(n), "arena has no room for {n} more nodes");
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// What the update `u` makes its key look up, given what the key looked up before: the new
+/// value, nothing for an empty value, or the same for a touched leaf.
+pub(super) open spec fn upd_look(u: LeafUpdate, prev: LookRes) -> LookRes {
+    match u {
+        LeafUpdate::Changed(v) => if v@.len() > 0 { Ok(Some(v@)) } else { Ok(None) },
+        LeafUpdate::Touched => prev,
+    }
+}
+
+/// What the update `u` to the key `q` makes of the map `m`.
+pub(super) open spec fn upd_kv(u: LeafUpdate, q: Seq<u8>, m: Kv) -> Kv {
+    match u {
+        LeafUpdate::Changed(v) => if v@.len() > 0 { m.insert(q, v@) } else { m.remove(q) },
+        LeafUpdate::Touched => m,
+    }
+}
+
+/// The key the update `u` names below a subtrie path of `plen` nibbles.
+pub(super) open spec fn upd_key(u: (B256, Nibbles, LeafUpdate), plen: nat) -> Seq<u8> {
+    nibbles(u.1).skip(plen as int)
+}
+
+/// The update at `i` was applied: `i` is not one of the deferred indices `ds`.
+pub(super) open spec fn applied(ds: Seq<usize>, i: int) -> bool {
+    !ds.contains(i as usize)
+}
+
+/// What `k` looks up after the first `i` updates of `ups`, starting from `l0`, when the
+/// updates at the indices `ds` were deferred: the last applied update naming `k` decides, and a
+/// touched leaf keeps what the key looked up before it.
+pub(super) open spec fn batch_look(
+    ups: Seq<(B256, Nibbles, LeafUpdate)>, ds: Seq<usize>, plen: nat, k: Seq<u8>, l0: LookRes, i: nat,
+) -> LookRes
+    decreases i,
+{
+    if i == 0 {
+        l0
+    } else {
+        let prev = batch_look(ups, ds, plen, k, l0, (i - 1) as nat);
+        if applied(ds, i - 1) && upd_key(ups[i - 1], plen) == k { upd_look(ups[i - 1].2, prev) } else { prev }
+    }
+}
+
+/// The map `m` after the applied updates among the first `i` of `ups`, in order.
+pub(super) open spec fn batch_view(
+    ups: Seq<(B256, Nibbles, LeafUpdate)>, ds: Seq<usize>, plen: nat, m: Kv, i: nat,
+) -> Kv
+    decreases i,
+{
+    if i == 0 {
+        m
+    } else {
+        let prev = batch_view(ups, ds, plen, m, (i - 1) as nat);
+        if applied(ds, i - 1) { upd_kv(ups[i - 1].2, upd_key(ups[i - 1], plen), prev) } else { prev }
+    }
+}
+
+/// The update indices of the proof requests in `rp` from `from` on.
+pub(super) open spec fn deferred(rp: Seq<(usize, ArenaRequiredProof)>, from: int) -> Seq<usize> {
+    rp.skip(from).map_values(|e: (usize, ArenaRequiredProof)| e.0)
+}
+
+/// The indices `ds` increase and are below `n`.
+pub(super) open spec fn ds_ok(ds: Seq<usize>, n: int) -> bool {
+    &&& forall|j: int| 0 <= j < ds.len() ==> #[trigger] ds[j] < n
+    &&& forall|j1: int, j2: int| 0 <= j1 < j2 < ds.len() ==> #[trigger] ds[j1] < #[trigger] ds[j2]
+}
+
+/// No applied update among the first `i` names `k`: `k` looks up what it did before the batch.
+pub(super) proof fn lemma_batch_none(
+    ups: Seq<(B256, Nibbles, LeafUpdate)>, ds: Seq<usize>, plen: nat, k: Seq<u8>, l0: LookRes, i: nat,
+)
+    requires
+        forall|t: int| 0 <= t < i ==> !(applied(ds, t) && #[trigger] upd_key(ups[t], plen) == k),
+    ensures
+        batch_look(ups, ds, plen, k, l0, i) == l0,
+    decreases i,
+{
+    if i > 0 {
+        assert(!(applied(ds, i - 1) && upd_key(ups[i - 1], plen) == k));
+        lemma_batch_none(ups, ds, plen, k, l0, (i - 1) as nat);
+    }
+}
+
+/// The last applied update among the first `i` that names `k`, at `j`, decides what `k` looks
+/// up: its new value, nothing for an empty value, or what `k` looked up before it for a touched
+/// leaf.
+pub(super) proof fn lemma_batch_last(
+    ups: Seq<(B256, Nibbles, LeafUpdate)>, ds: Seq<usize>, plen: nat, k: Seq<u8>, l0: LookRes, i: nat, j: int,
+)
+    requires
+        0 <= j < i,
+        applied(ds, j),
+        upd_key(ups[j], plen) == k,
+        forall|t: int| j < t < i ==> !(applied(ds, t) && #[trigger] upd_key(ups[t], plen) == k),
+    ensures
+        batch_look(ups, ds, plen, k, l0, i) == upd_look(ups[j].2, batch_look(ups, ds, plen, k, l0, j as nat)),
+    decreases i,
+{
+    if i - 1 > j {
+        assert(!(applied(ds, i - 1) && upd_key(ups[i - 1], plen) == k));
+        lemma_batch_last(ups, ds, plen, k, l0, (i - 1) as nat, j);
+    }
+}
+
+/// The batch's result after `i` updates depends only on which of them were deferred.
+proof fn lemma_batch_frame(
+    ups: Seq<(B256, Nibbles, LeafUpdate)>, ds: Seq<usize>, ds2: Seq<usize>, plen: nat, k: Seq<u8>, l0: LookRes,
+    m: Kv, i: nat,
+)
+    requires
+        forall|j: int| 0 <= j < i ==> #[trigger] applied(ds, j) == applied(ds2, j),
+    ensures
+        batch_look(ups, ds, plen, k, l0, i) == batch_look(ups, ds2, plen, k, l0, i),
+        batch_view(ups, ds, plen, m, i) == batch_view(ups, ds2, plen, m, i),
+    decreases i,
+{
+    if i > 0 {
+        assert(applied(ds, i - 1) == applied(ds2, i - 1));
+        lemma_batch_frame(ups, ds, ds2, plen, k, l0, m, (i - 1) as nat);
+    }
+}
+
+/// Deferring the update at `x` leaves the earlier ones as they were.
+proof fn lemma_push_applied(ds: Seq<usize>, x: usize, j: int)
+    requires
+        0 <= j < x,
+    ensures
+        applied(ds.push(x), j) == applied(ds, j),
+{
+    let y = j as usize;
+    if ds.contains(y) {
+        let w = choose|l: int| 0 <= l < ds.len() && ds[l] == y;
+        assert(ds.push(x)[w] == ds[w]);
+    }
+    if ds.push(x).contains(y) {
+        let w = choose|l: int| 0 <= l < ds.push(x).len() && ds.push(x)[l] == y;
+        if w < ds.len() {
+            assert(ds[w] == ds.push(x)[w]);
+        }
+    }
+}
+
+/// Two tries that look up every key the same hold the same map.
+proof fn lemma_view_same(a: NodeArena, a2: NodeArena, h: nat, h2: nat, n: Kv)
+    requires
+        forall|k: Seq<u8>| #[trigger] look(a2, h2, k) == look(a, h, k),
+    ensures
+        view(a2, h2, n) == view(a, h, n),
+{
+    assert(view(a2, h2, n) =~= view(a, h, n));
+}
+
+/// One step of the batch on the map the trie holds: an applied update changes it by its key, and a
+/// deferred one, which changes no lookup, leaves it as it was.
+proof fn lemma_view_batch_step(
+    a: NodeArena, a2: NodeArena, h: nat, h2: nat, u: LeafUpdate, q: Seq<u8>, was_applied: bool, n: Kv,
+    l: nat,
+)
+    requires
+        hid_ok(a, h, n, l),
+        was_applied ==> new_look(a, a2, h2, q, upd_look(u, look(a, h, q)), h),
+        !was_applied ==> forall|k: Seq<u8>| #[trigger] look(a2, h2, k) == look(a, h, k),
+    ensures
+        view(a2, h2, n) == if was_applied { upd_kv(u, q, view(a, h, n)) } else { view(a, h, n) },
+{
+    if was_applied {
+        match u {
+            LeafUpdate::Changed(v) => {
+                let x = if v@.len() > 0 { Some(v@) } else { None };
+                assert(upd_look(u, look(a, h, q)) == Ok::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>(x));
+                lemma_view_step(a, a2, h, h2, q, x, n, l);
+            }
+            LeafUpdate::Touched => {
+                assert forall|k: Seq<u8>| #[trigger] look(a2, h2, k) == look(a, h, k) by {
+                    assert(look(a2, h2, k) == if k == q { look(a, h, q) } else { look(a, h, k) });
+                }
+                lemma_view_same(a, a2, h, h2, n);
+            }
+        }
+    } else {
+        lemma_view_same(a, a2, h, h2, n);
+    }
+}
+
+} // verus!
+
 /// Applies a subtrie's sorted leaf updates in order with [`apply_leaf_update`], adding each one's
 /// counter deltas or recording the proof it needs, then drains the cursor.
 ///
 /// Verus proves the loop keeps `sub_inv`: a subtrie whose revealed nodes form a labelled tree
 /// with a coherent cache still does afterwards, which is what [`super::hash_trie`] requires and
 /// keeps.
+///
+/// It also proves what the batch does to each key, for any batch, including several updates to
+/// one key: every update is either applied or deferred, a deferred one changes nothing and pushes
+/// a proof request carrying its index, and each key ends up with what the last applied update
+/// naming it wrote (a touched leaf keeps its value), or what it held before if none did.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -688,6 +890,16 @@ fn assert_room(arena: &NodeArena, n: usize) {
             ==> #[trigger] look(*final(arena), final(root).slot(), k) == look(*old(arena), old(root).slot(), k),
         forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - nibbles(path).len()) as nat)
             ==> hid_ok(*final(arena), final(root).slot(), n, (64 - nibbles(path).len()) as nat),
+        final(required_proofs)@.len() >= old(required_proofs)@.len(),
+        final(required_proofs)@.take(old(required_proofs)@.len() as int) == old(required_proofs)@,
+        ds_ok(deferred(final(required_proofs)@, old(required_proofs)@.len() as int), sorted_updates@.len() as int),
+        forall|k: Seq<u8>| #[trigger] look(*final(arena), final(root).slot(), k) == batch_look(sorted_updates@,
+            deferred(final(required_proofs)@, old(required_proofs)@.len() as int), nibbles(path).len(), k,
+            look(*old(arena), old(root).slot(), k), sorted_updates@.len()),
+        forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - nibbles(path).len()) as nat)
+            ==> view(*final(arena), final(root).slot(), n) == batch_view(sorted_updates@,
+                deferred(final(required_proofs)@, old(required_proofs)@.len() as int), nibbles(path).len(),
+                view(*old(arena), old(root).slot(), n), sorted_updates@.len()),
 ))]
 pub(super) fn apply_leaf_updates(
     arena: &mut NodeArena,
@@ -707,6 +919,15 @@ pub(super) fn apply_leaf_updates(
         super::update_proofs::lemma_sub_canon(*arena, *root, nibbles(path).len());
         assert(nibbles(path).take(nibbles(path).len() as int) =~= nibbles(path));
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(deferred(required_proofs@, required_proofs@.len() as int) =~= Seq::<usize>::empty());
+        assert(required_proofs@.take(required_proofs@.len() as int) =~= required_proofs@);
+        assert forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - nibbles(path).len()) as nat)
+            implies view(*arena, root.slot(), n) == view(*old(arena), old(root).slot(), n) by {
+            lemma_view_same(*old(arena), *arena, old(root).slot(), root.slot(), n);
+        }
+    }
     let mut idx = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -724,6 +945,16 @@ pub(super) fn apply_leaf_updates(
             forall|k: Seq<u8>| (forall|i: int| 0 <= i < idx
                 ==> k != #[trigger] nibbles(sorted_updates@[i].1).skip(nibbles(path).len() as int))
                 ==> #[trigger] look(*arena, root.slot(), k) == look(*old(arena), old(root).slot(), k),
+            required_proofs@.len() >= old(required_proofs)@.len(),
+            required_proofs@.take(old(required_proofs)@.len() as int) == old(required_proofs)@,
+            ds_ok(deferred(required_proofs@, old(required_proofs)@.len() as int), idx as int),
+            forall|k: Seq<u8>| #[trigger] look(*arena, root.slot(), k) == batch_look(sorted_updates@,
+                deferred(required_proofs@, old(required_proofs)@.len() as int), nibbles(path).len(), k,
+                look(*old(arena), old(root).slot(), k), idx as nat),
+            forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - nibbles(path).len()) as nat)
+                ==> view(*arena, root.slot(), n) == batch_view(sorted_updates@,
+                    deferred(required_proofs@, old(required_proofs)@.len() as int), nibbles(path).len(),
+                    view(*old(arena), old(root).slot(), n), idx as nat),
         decreases sorted_updates@.len() - idx,
     ))]
     while idx < sorted_updates.len() {
@@ -762,6 +993,11 @@ pub(super) fn apply_leaf_updates(
                 lemma_hid_keep(ap, *arena, rp.slot(), root.slot(), n, (64 - nibbles(path).len()) as nat);
             }
         }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost was_applied = step is Applied;
+            let ghost rq0 = required_proofs@;
+        }
         match step {
             LeafUpdateStep::Applied(deltas) => {
                 add_counter_deltas(num_leaves, num_dirty_leaves, deltas);
@@ -771,6 +1007,48 @@ pub(super) fn apply_leaf_updates(
             }
             LeafUpdateStep::NeedsSiblingProof => {
                 request_sibling_proof(arena, cursor, idx, full_path, required_proofs);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let plen = nibbles(path).len();
+            let from = old(required_proofs)@.len() as int;
+            let u = sorted_updates@[idx as int];
+            let q = upd_key(u, plen);
+            let ds0 = deferred(rq0, from);
+            let ds1 = deferred(required_proofs@, from);
+            assert(q == nibbles(*full_path).skip(plen as int));
+            assert(match value { Some(v) => if v@.len() > 0 { Ok(Some(v@)) } else { Ok(None) }, None => look(ap, rp.slot(), q) }
+                == upd_look(u.2, look(ap, rp.slot(), q)));
+            if was_applied {
+                assert(required_proofs@ == rq0);
+                if ds0.contains(idx) {
+                    let w = choose|l: int| 0 <= l < ds0.len() && ds0[l] == idx;
+                    assert(ds0[w] < idx);
+                }
+                assert(applied(ds0, idx as int));
+            } else {
+                assert(required_proofs@ =~= rq0.push(required_proofs@.last()));
+                assert(ds1 =~= ds0.push(idx));
+                assert(ds1[ds0.len() as int] == idx);
+                assert(!applied(ds1, idx as int));
+                assert forall|j: int| 0 <= j < idx implies #[trigger] applied(ds0, j) == applied(ds1, j) by {
+                    lemma_push_applied(ds0, idx, j);
+                }
+            }
+            assert(required_proofs@.take(from) =~= rq0.take(from));
+            assert forall|k: Seq<u8>| #[trigger] look(*arena, root.slot(), k) == batch_look(sorted_updates@, ds1, plen, k,
+                look(*old(arena), old(root).slot(), k), (idx + 1) as nat) by {
+                lemma_batch_frame(sorted_updates@, ds0, ds1, plen, k, look(*old(arena), old(root).slot(), k), IMap::empty(), idx as nat);
+                if was_applied {
+                    assert(look(*arena, root.slot(), k) == if k == q { upd_look(u.2, look(ap, rp.slot(), q)) } else { look(ap, rp.slot(), k) });
+                }
+            }
+            assert forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - plen) as nat)
+                implies view(*arena, root.slot(), n) == batch_view(sorted_updates@, ds1, plen,
+                    view(*old(arena), old(root).slot(), n), (idx + 1) as nat) by {
+                lemma_batch_frame(sorted_updates@, ds0, ds1, plen, q, Ok(None), view(*old(arena), old(root).slot(), n), idx as nat);
+                lemma_view_batch_step(ap, *arena, rp.slot(), root.slot(), u.2, q, was_applied, n, (64 - plen) as nat);
             }
         }
         #[cfg(verus_keep_ghost)]
@@ -797,6 +1075,9 @@ pub(super) fn apply_leaf_updates(
         lemma_drained_sub(*arena, *cursor, upd_wit(a1, c1).0, upd_wit(a1, c1).1);
         assert forall|k: Seq<u8>| #[trigger] look(*arena, root.slot(), k) == look(a1, root.slot(), k) by {
             lemma_look_shape(a1, *arena, root.slot(), k);
+        }
+        assert forall|n: Kv| #[trigger] view(*arena, root.slot(), n) == view(a1, root.slot(), n) by {
+            lemma_view_same(a1, *arena, root.slot(), root.slot(), n);
         }
     }
 }

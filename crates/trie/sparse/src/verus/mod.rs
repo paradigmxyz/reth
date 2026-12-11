@@ -32,11 +32,11 @@
 //!   the root it computes after any sequence of updates is the MPT reference of the updated trie.
 //! - A subtrie's `update_leaves` (`apply_leaf_updates`) and hashing keep `sub_inv`: the subtrie is
 //!   a labelled tree rooted at its path, every leaf is complete and the cache is coherent. So the
-//!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
-//!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
-//!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
-//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
-//!   also wraps and unwraps subtries, is not covered.
+//!   update → hash cycle can repeat any number of times. Trusted around it: the counter helper, the
+//!   key and parent of each proof request, the runtime room check `assert_room`, and the caller's
+//!   promise that every update path is 64 nibbles long and starts with the subtrie's path.
+//!   `sub_inv` is assumed, not proven, for new subtries and after reveal and prune. The upper
+//!   trie's update path, which also wraps and unwraps subtries, is not covered.
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -54,6 +54,16 @@
 //!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
 //!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
 //!   key, and `apply_leaf_updates` keeps `hid_ok`.
+//! - What a batch does (`apply_leaf_updates`): each update is either applied or deferred. A
+//!   deferred update changes no lookup and pushes a proof request carrying its own index, so the
+//!   new entries of `required_proofs` are exactly the deferred indices, in increasing order.
+//!   `batch_look` says what every key looks up afterwards: the last applied update naming it
+//!   decides (its value, nothing for an empty value, and for a touched leaf what the key looked up
+//!   before), and a key no applied update names looks up what it did. This holds for any batch,
+//!   including several updates to one key. `batch_view` lifts it to the map: the subtrie's `view`
+//!   afterwards is the old one with the applied updates applied in order. `LeafUpdate` is no longer
+//!   opaque, so `leaf_update_value` is verified, and the proof-request helpers are verified to push
+//!   `(idx, proof)`; only computing the request itself stays external.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
@@ -86,9 +96,8 @@ pub struct ExBranchNodeMasks(BranchNodeMasks);
 #[verifier::external_body]
 pub struct ExFixedBytes<const N: usize>(alloy_primitives::FixedBytes<N>);
 
-/// Opaque: a leaf update, read only through `leaf_update_value`.
+/// A leaf update: a new value (empty to remove the leaf), or a touched leaf.
 #[verifier::external_type_specification]
-#[verifier::external_body]
 pub struct ExLeafUpdate(crate::LeafUpdate);
 
 /// Opaque: the trie updates recorded while hashing.
