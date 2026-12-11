@@ -8,7 +8,10 @@ use crate::{
 };
 use alloy_primitives::Bytes;
 use proptest::prelude::*;
-use std::{collections::HashSet, net::Ipv4Addr};
+use std::{
+    collections::HashSet,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 use tokio::sync::oneshot::error::TryRecvError;
 
 /// Returns the shared state of a fresh service, for tests of the handle.
@@ -145,6 +148,12 @@ impl TestNode {
                 Description::message(&Message::decode(plaintext).unwrap())
             }
         }
+    }
+
+    /// Moves the node to `socket`: it receives and sends there and its record advertises it.
+    fn move_to(&mut self, socket: SocketAddr) {
+        self.service.shared.local_enr.write().set_udp_socket(socket, &self.key).unwrap();
+        self.addr = socket;
     }
 }
 
@@ -383,6 +392,72 @@ fn padded_record(key: &SecretKey, port: u16) -> Enr<SecretKey> {
 /// Returns the key of a session with node `peer`.
 fn session_key(net: &Net, peer: usize) -> PeerKey {
     (net.nodes[peer].id(), net.nodes[peer].addr)
+}
+
+/// Returns a key whose node id is at log2 `distance` from `local`.
+pub(crate) fn key_at_distance(local: NodeId, distance: u64) -> SecretKey {
+    let local = kbucket_key(local);
+    std::iter::repeat_with(|| SecretKey::new(&mut rand::rng()))
+        .find(|key| {
+            kbucket_key(NodeId::from(key.public_key())).log2_distance(&local) == Some(distance)
+        })
+        .unwrap()
+}
+
+/// Returns a record of `key` advertising the UDP socket `socket`.
+fn record_at(key: &SecretKey, socket: SocketAddr) -> Enr<SecretKey> {
+    let mut builder = Enr::builder();
+    builder.ip(socket.ip());
+    match socket {
+        SocketAddr::V4(_) => builder.udp4(socket.port()),
+        SocketAddr::V6(_) => builder.udp6(socket.port()),
+    };
+    builder.build(key).unwrap()
+}
+
+/// Returns a node on `socket` whose node id is at log2 `distance` from `local`.
+fn node_at(local: NodeId, distance: u64, socket: SocketAddr) -> TestNode {
+    let key = key_at_distance(local, distance);
+    TestNode::with_enr(key, record_at(&key, socket), socket, false)
+}
+
+/// Returns the socket on port 30303 of an IPv4 address.
+fn v4(ip: [u8; 4]) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::from(ip), 30303))
+}
+
+/// Returns the socket on port 30303 of an IPv6 address.
+fn v6(ip: &str) -> SocketAddr {
+    SocketAddr::new(ip.parse().unwrap(), 30303)
+}
+
+/// Asserts that no bucket of `node` holds more than [`MAX_NODES_PER_SUBNET_BUCKET`] members of one
+/// IPv4 /24 or IPv6 /48 outside the local network, and the table no more than
+/// [`MAX_NODES_PER_SUBNET_TABLE`].
+fn assert_subnet_limits(node: &TestNode) {
+    let ip_mode = node.service.ip_mode;
+    let subnet = |enr: &Enr<SecretKey>| match ip_mode.get_contactable_addr(enr)?.ip() {
+        IpAddr::V4(ip) if !(ip.is_loopback() || ip.is_private() || ip.is_link_local()) => {
+            Some(ip.octets()[..3].to_vec())
+        }
+        IpAddr::V6(ip)
+            if !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()) =>
+        {
+            Some(ip.octets()[..6].to_vec())
+        }
+        _ => None,
+    };
+    let kbuckets = node.service.shared.kbuckets.read();
+    let mut table = HashMap::<Vec<u8>, usize>::new();
+    for bucket in kbuckets.buckets_iter() {
+        let mut in_bucket = HashMap::<Vec<u8>, usize>::new();
+        for subnet in bucket.iter().filter_map(|node| subnet(&node.value)) {
+            *in_bucket.entry(subnet.clone()).or_default() += 1;
+            *table.entry(subnet).or_default() += 1;
+        }
+        assert!(in_bucket.values().all(|n| *n <= MAX_NODES_PER_SUBNET_BUCKET), "{in_bucket:?}");
+    }
+    assert!(table.values().all(|n| *n <= MAX_NODES_PER_SUBNET_TABLE), "{table:?}");
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1415,6 +1490,319 @@ fn unrecognized_datagrams_are_surfaced() {
     ));
 }
 
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn subnet_limits_members_per_bucket() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    for ip in [[8, 8, 8, 1], [8, 8, 8, 2], [8, 8, 8, 3], [8, 8, 9, 1]] {
+        net.nodes.push(node_at(local, 256, v4(ip)));
+    }
+    // The third node of 8.8.8.0/24 in the bucket keeps its session but stays out of the table.
+    for (peer, inserted) in [(1, true), (2, true), (3, false), (4, true)] {
+        let _ = net.ping(0, peer).try_recv().unwrap().unwrap();
+        let (enr, addr, id) = (net.nodes[peer].enr(), net.nodes[peer].addr, net.nodes[peer].id());
+        let events = net.nodes[0].take_events();
+        if inserted {
+            assert!(matches!(
+                &events[..],
+                [
+                    Event::SessionEstablished(e, socket),
+                    Event::NodeInserted { node_id, replaced: None },
+                ] if *e == enr && *socket == addr && *node_id == id
+            ));
+            assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+        } else {
+            assert!(matches!(
+                &events[..],
+                [Event::SessionEstablished(e, socket)] if *e == enr && *socket == addr
+            ));
+            assert!(net.nodes[0].table_status(id).is_none());
+            assert!(net.nodes[0].service.sessions.peek(&session_key(&net, peer)).is_some());
+        }
+    }
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn subnet_limits_members_per_table() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    // Two members of 8.8.8.0/24 in each of the five farthest buckets.
+    let buckets = (MAX_NODES_PER_SUBNET_TABLE / MAX_NODES_PER_SUBNET_BUCKET) as u64;
+    for i in 0..MAX_NODES_PER_SUBNET_TABLE {
+        let distance = 256 - (i / MAX_NODES_PER_SUBNET_BUCKET) as u64;
+        let enr = record_at(&key_at_distance(local, distance), v4([8, 8, 8, 10 + i as u8]));
+        assert_eq!(net.nodes[0].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+    // The next bucket holds none of them, yet the table is full.
+    net.nodes.push(node_at(local, 256 - buckets, v4([8, 8, 8, 1])));
+    net.nodes.push(node_at(local, 256 - buckets, v4([8, 8, 9, 1])));
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).is_none());
+    let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(net.nodes[2].id()).unwrap().is_connected());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn seq_bump_in_full_subnet_keeps_the_member() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 8, 1])));
+    net.connect(0, 1);
+    let other = record_at(&key_at_distance(local, 256), v4([8, 8, 8, 2]));
+    assert_eq!(net.nodes[0].insert(other, ConnectionState::Connected), InsertResult::Inserted);
+
+    // Node 1 bumps its record without moving: its own entry does not count against it, so it is
+    // updated in place rather than removed and inserted again.
+    net.nodes[0].take_events();
+    let key = net.nodes[1].key;
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 1).last(), Some(&"FINDNODE"));
+    assert!(net.nodes[0].take_events().is_empty());
+    assert_eq!(net.nodes[0].table_record(net.nodes[1].id()), Some(net.nodes[1].enr()));
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn member_moving_into_full_subnet_is_removed() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 9, 1])));
+    net.connect(0, 1);
+    for ip in [[8, 8, 8, 2], [8, 8, 8, 3]] {
+        let enr = record_at(&key_at_distance(local, 256), v4(ip));
+        assert_eq!(net.nodes[0].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+
+    // Node 1 moves into the subnet that fills its bucket and sends its record from there while
+    // it is still a connected member.
+    net.nodes[1].move_to(v4([8, 8, 8, 1]));
+    let enr = net.request_enr(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(enr, net.nodes[1].enr());
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).is_none());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn member_moving_into_subnet_with_room_is_updated() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 9, 1])));
+    net.connect(0, 1);
+    let other = record_at(&key_at_distance(local, 256), v4([8, 8, 8, 2]));
+    assert_eq!(net.nodes[0].insert(other, ConnectionState::Connected), InsertResult::Inserted);
+
+    net.nodes[1].move_to(v4([8, 8, 8, 1]));
+    let enr = net.request_enr(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.nodes[0].table_record(net.nodes[1].id()), Some(enr));
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn member_cannot_shed_its_subnet_share() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 8, 1])));
+    net.nodes.push(node_at(local, 256, v4([8, 8, 8, 3])));
+    net.connect(0, 1);
+    let other = record_at(&key_at_distance(local, 256), v4([8, 8, 8, 2]));
+    assert_eq!(net.nodes[0].insert(other, ConnectionState::Connected), InsertResult::Inserted);
+    let (member, proven) = (net.nodes[1].id(), net.nodes[1].enr());
+    let key = net.nodes[1].key;
+
+    // Node 1 keeps answering from 8.8.8.1 while its newer record claims another subnet, then no
+    // UDP socket at all. Node 0 fetches each record but keeps the one node 1 proved.
+    for unset in [false, true] {
+        let mut enr = net.nodes[1].service.shared.local_enr.write();
+        if unset {
+            enr.remove_udp_socket(&key).unwrap();
+        } else {
+            enr.set_ip(Ipv4Addr::new(8, 8, 9, 1).into(), &key).unwrap();
+        }
+        drop(enr);
+        let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+        assert_eq!(net.labels(0, 1).last(), Some(&"FINDNODE"));
+        assert_eq!(net.nodes[0].table_record(member), Some(proven.clone()));
+        assert!(net.nodes[0].table_status(member).unwrap().is_connected());
+        // The bucket's share of 8.8.8.0/24 is still taken.
+        let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+        assert!(net.nodes[0].table_status(net.nodes[2].id()).is_none());
+        assert_subnet_limits(&net.nodes[0]);
+    }
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn disconnected_member_proven_in_full_subnet_is_removed() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 9, 1])));
+    net.connect(0, 1);
+    for ip in [[8, 8, 8, 2], [8, 8, 8, 3]] {
+        let enr = record_at(&key_at_distance(local, 256), v4(ip));
+        assert_eq!(net.nodes[0].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+    let member = net.nodes[1].id();
+    let _ = net.nodes[0].service.shared.kbuckets.write().update_node_status(
+        &kbucket_key(member),
+        ConnectionState::Disconnected,
+        None,
+    );
+    assert!(!net.nodes[0].table_status(member).unwrap().is_connected());
+
+    // Node 1 answers from its new socket in the full subnet with its newer record.
+    net.nodes[1].move_to(v4([8, 8, 8, 1]));
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(member).is_none());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn pending_node_of_a_filled_subnet_is_dropped() {
+    let mut net = Net::new(1);
+    net.nodes[0].fill_far_bucket(None);
+    let local = net.nodes[0].id();
+    net.nodes.push(node_at(local, 256, v4([8, 8, 8, 1])));
+    let node_id = net.nodes[1].id();
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(node_id).is_none());
+    assert_eq!(net.nodes[0].service.pending_deadlines.len(), 1);
+
+    // While node 1 waits, other buckets fill the table's share of its subnet.
+    for i in 0..MAX_NODES_PER_SUBNET_TABLE {
+        let distance = 255 - (i / MAX_NODES_PER_SUBNET_BUCKET) as u64;
+        let enr = record_at(&key_at_distance(local, distance), v4([8, 8, 8, 10 + i as u8]));
+        assert_eq!(net.nodes[0].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+    net.nodes[0].take_events();
+    net.advance(KBUCKET_PENDING_TIMEOUT);
+    assert!(net.nodes[0].take_events().is_empty());
+    assert!(net.nodes[0].table_status(node_id).is_none());
+    assert!(!net.nodes[0].service.scheduled_pings.contains(&node_id));
+    assert!(net.nodes[0].service.pending_deadlines.is_empty());
+    // The member it replaced stays evicted.
+    let far = kbucket_key(node_id);
+    let members =
+        net.nodes[0].service.shared.kbuckets.read().get_bucket(&far).unwrap().num_entries();
+    assert_eq!(members, MAX_NODES_PER_BUCKET - 1);
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn local_network_addresses_are_exempt_from_subnet_limits() {
+    let mut net = Net::new(1);
+    let local = net.nodes[0].id();
+    for port in 30002..30005 {
+        net.nodes.push(node_at(local, 256, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
+    }
+    for ip in [[10, 0, 0, 1], [10, 0, 0, 2], [10, 0, 0, 3]] {
+        net.nodes.push(node_at(local, 256, v4(ip)));
+    }
+    for ip in [[192, 168, 1, 1], [192, 168, 1, 2], [192, 168, 1, 3]] {
+        net.nodes.push(node_at(local, 256, v4(ip)));
+    }
+    for ip in [[169, 254, 0, 1], [169, 254, 0, 2], [169, 254, 0, 3]] {
+        net.nodes.push(node_at(local, 256, v4(ip)));
+    }
+    for peer in 1..net.nodes.len() {
+        let _ = net.ping(0, peer).try_recv().unwrap().unwrap();
+        assert!(net.nodes[0].table_status(net.nodes[peer].id()).unwrap().is_connected());
+    }
+
+    let key = SecretKey::new(&mut rand::rng());
+    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, 30001));
+    let mut net =
+        Net::with_nodes(vec![TestNode::with_enr(key, record_at(&key, addr), addr, false)]);
+    let local = net.nodes[0].id();
+    for port in 30002..30005 {
+        net.nodes.push(node_at(local, 256, SocketAddr::from((Ipv6Addr::LOCALHOST, port))));
+    }
+    for ip in ["fd00::1", "fd00::2", "fd00::3", "fe80::1", "fe80::2", "fe80::3"] {
+        net.nodes.push(node_at(local, 256, v6(ip)));
+    }
+    for peer in 1..net.nodes.len() {
+        let _ = net.ping(0, peer).try_recv().unwrap().unwrap();
+        assert!(net.nodes[0].table_status(net.nodes[peer].id()).unwrap().is_connected());
+    }
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn subnet_has_room_compares_subnets_of_other_nodes() {
+    let local = NodeId::random();
+    let far_key = || key_at_distance(local, 256);
+    let far = |socket| record_at(&far_key(), socket);
+    let table = |members: &[&Enr<SecretKey>]| {
+        let mut table =
+            KBucketsTable::new(kbucket_key(local), KBUCKET_PENDING_TIMEOUT, MAX_NODES_PER_BUCKET);
+        let status = NodeStatus {
+            direction: ConnectionDirection::Outgoing,
+            state: ConnectionState::Connected,
+        };
+        for enr in members {
+            let key = kbucket_key(enr.node_id());
+            let result = table.insert_or_update(&key, (*enr).clone(), status, Instant::now());
+            assert_eq!(result, InsertResult::Inserted);
+        }
+        table
+    };
+    // Asks for room at the address `ip_mode` contacts `enr` at.
+    let room =
+        |table: &KBucketsTable<NodeId, Enr<SecretKey>>, ip_mode: IpMode, enr: &Enr<SecretKey>| {
+            let ip = ip_mode.get_contactable_addr(enr).unwrap().ip();
+            subnet_has_room(table, ip_mode, &kbucket_key(enr.node_id()), ip)
+        };
+
+    // IPv4 /24 boundary.
+    let member_key = far_key();
+    let member = record_at(&member_key, v4([8, 8, 1, 255]));
+    let full = table(&[&far(v4([8, 8, 1, 254])), &member]);
+    assert!(room(&full, IpMode::Ip4, &far(v4([8, 8, 2, 0]))));
+    assert!(!room(&full, IpMode::Ip4, &far(v4([8, 8, 1, 0]))));
+    // A member's own entry does not count, whatever its record.
+    assert!(room(&full, IpMode::Ip4, &record_at(&member_key, v4([8, 8, 1, 0]))));
+
+    // IPv6 /48 boundary: different /64s of one /48 share it.
+    let full = table(&[&far(v6("2001:db8:1:1::1")), &far(v6("2001:db8:1:2::1"))]);
+    assert!(!room(&full, IpMode::Ip6, &far(v6("2001:db8:1:3::1"))));
+    assert!(room(&full, IpMode::Ip6, &far(v6("2001:db8:2::1"))));
+
+    // Families never share a subnet, even with equal leading bytes.
+    let candidate = far(v4([8, 8, 8, 1]));
+    let v6_members = table(&[&far(v6("808:800::1")), &far(v6("808:801::1"))]);
+    assert!(room(&v6_members, IpMode::DualStack, &candidate));
+    let v4_members = table(&[&far(v4([8, 8, 8, 2])), &far(v4([8, 8, 8, 3]))]);
+    assert!(!room(&v4_members, IpMode::DualStack, &candidate));
+
+    // Members count with the address `ip_mode` contacts them at: dual-stack records with their
+    // IPv6 address under dual stack and with their IPv4 address under IPv4.
+    let dual = |host: u8| {
+        Enr::builder()
+            .ip4(Ipv4Addr::new(9, 9, 9, host))
+            .udp4(30303)
+            .ip6(format!("2001:db8:1::{host}").parse().unwrap())
+            .udp6(30303)
+            .build(&far_key())
+            .unwrap()
+    };
+    let full = table(&[&dual(1), &dual(2)]);
+    assert!(!room(&full, IpMode::DualStack, &far(v6("2001:db8:1::3"))));
+    assert!(room(&full, IpMode::DualStack, &far(v4([9, 9, 9, 3]))));
+    assert!(!room(&full, IpMode::Ip4, &far(v4([9, 9, 9, 3]))));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -1458,6 +1846,61 @@ proptest! {
         prop_assert!(outbox.len() <= 1);
         if let Some((_, packet)) = outbox.iter().next() {
             prop_assert_eq!(packet.len(), MIN_PACKET_SIZE);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Proven nodes, record updates and applied pending nodes never exceed the subnet limits.
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn subnet_limits_hold(
+        ops in proptest::collection::vec((0..4u8, 0..8u8, 0..2u8), 1..24),
+    ) {
+        let mut net = Net::new(1);
+        let local = net.nodes[0].id();
+        // Eight members of 8.8.8.0/24 in lower buckets leave room for two more in the table.
+        for i in 0..8u8 {
+            let key = key_at_distance(local, 254 - u64::from(i) / 2);
+            let enr = record_at(&key, v4([8, 8, 8, 100 + i]));
+            let result = net.nodes[0].insert(enr, ConnectionState::Connected);
+            prop_assert_eq!(result, InsertResult::Inserted);
+        }
+        // The farthest bucket has room for two nodes before the next becomes pending.
+        for _ in 0..MAX_NODES_PER_BUCKET - 2 {
+            let socket = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            let enr = record_at(&net.nodes[0].far_key(), socket);
+            let result = net.nodes[0].insert(enr, ConnectionState::Disconnected);
+            prop_assert_eq!(result, InsertResult::Inserted);
+        }
+        // Six nodes in the farthest bucket and two in the next, alternating between two subnets.
+        for i in 0..8u8 {
+            let distance = if i < 6 { 256 } else { 255 };
+            net.nodes.push(node_at(local, distance, v4([8, 8, 8 + i % 2, i + 1])));
+        }
+        for (op, node, subnet) in ops {
+            let peer = usize::from(node) + 1;
+            let ip = [8, 8, 8 + subnet, node + 1];
+            match op {
+                0 => drop(net.ping(0, peer)),
+                // The node moves, or stays put with a newer record, and node 0 fetches it there.
+                1 => {
+                    net.nodes[peer].move_to(v4(ip));
+                    drop(net.request_enr(0, peer));
+                }
+                // The node's newer record claims an address it does not answer from.
+                2 => {
+                    let key = net.nodes[peer].key;
+                    let mut enr = net.nodes[peer].service.shared.local_enr.write();
+                    enr.set_ip(Ipv4Addr::from(ip).into(), &key).unwrap();
+                    drop(enr);
+                    drop(net.ping(peer, 0));
+                }
+                _ => net.advance(KBUCKET_PENDING_TIMEOUT),
+            }
+            assert_subnet_limits(&net.nodes[0]);
         }
     }
 }
