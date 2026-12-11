@@ -11,7 +11,8 @@ use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlaySta
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Map, BlockNumber, B256};
 // Shared with native database unwind and engine persistence; those callers are not simulated.
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use reth_lru::LruMap;
 use reth_metrics::{
     metrics::{Counter, Gauge},
     Metrics,
@@ -160,12 +161,21 @@ where
     Ok(TrieUpdatesSorted::new(account_nodes, storage_tries))
 }
 
+/// Maximum number of ranges retained for anchors that peers choose.
+///
+/// A peer answered while its root is rebuilt retries about a slot later, and rebuilds of other
+/// roots finish meanwhile, so this keeps about twice as many as finish in that time.
+const MAX_BOUNDED_RANGES: u32 = 8;
+
 /// Thread-safe changeset cache.
 ///
 /// The `RwLock` enables concurrent reads while ensuring exclusive access for writes.
 #[derive(Debug)]
 pub(crate) struct ChangesetCache {
     inner: RwLock<ChangesetCacheInner>,
+    /// Reverts of the ranges peers chose most recently. Kept apart from `inner`, which only evicts
+    /// by block number, so peers can't grow it.
+    bounded_ranges: Mutex<LruMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>>,
 }
 
 impl Default for ChangesetCache {
@@ -180,7 +190,10 @@ impl ChangesetCache {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     pub(crate) fn new() -> Self {
-        Self { inner: RwLock::new(ChangesetCacheInner::new()) }
+        Self {
+            inner: RwLock::new(ChangesetCacheInner::new()),
+            bounded_ranges: Mutex::new(LruMap::new(MAX_BOUNDED_RANGES)),
+        }
     }
 
     /// Evicts changesets for blocks below the given block number.
@@ -428,6 +441,55 @@ impl ChangesetCache {
             );
         }
 
+        Ok(accumulated_reverts)
+    }
+
+    /// Returns whether the bounded set holds the reverts of `range`, which ends at `finish`.
+    pub(crate) fn contains_bounded_range(
+        &self,
+        range: &RangeInclusive<BlockNumber>,
+        finish: BlockNumHash,
+    ) -> bool {
+        self.bounded_ranges.lock().contains(&ChangesetRangeKey::new(
+            *range.start(),
+            *range.end(),
+            finish.hash,
+        ))
+    }
+
+    /// Like [`Self::get_or_compute_range`] for a `range` ending at `finish`, but retains the
+    /// reverts in the bounded set instead of the shared cache.
+    pub(crate) fn get_or_compute_bounded_range<N, P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+    ) -> ProviderResult<Arc<TrieUpdatesSorted>>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
+        if let Some(accumulated_reverts) = self.bounded_ranges.lock().get(&key) {
+            return Ok(Arc::clone(accumulated_reverts))
+        }
+        let accumulated_reverts = self.get_or_compute_range(
+            provider,
+            range,
+            partial_state_trie,
+            finish,
+            false,
+            finish_builder,
+        )?;
+        self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
         Ok(accumulated_reverts)
     }
 
