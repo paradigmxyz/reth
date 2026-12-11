@@ -962,7 +962,7 @@ dependencies = [
 [[package]]
 name = "alloy-trie"
 version = "0.9.9"
-source = "git+https://github.com/alloy-rs/trie?branch=alexey%2Fverus#23a12ca1535ff42f80048181fdecb0acbf7f87a6"
+source = "git+https://github.com/alloy-rs/trie?branch=alexey%2Fverus#633a5aa65422f1775592f05c4fc37ec0e8ed1644"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",

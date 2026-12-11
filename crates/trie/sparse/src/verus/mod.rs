@@ -29,21 +29,61 @@
 // External specs must be as visible as the items they describe.
 #![allow(unreachable_pub)]
 
-use alloy_trie::TrieMask;
-use reth_trie_common::BranchNodeMasks;
+use alloy_trie::verus::rlp::{nibbles, small_items};
+use reth_trie_common::{BranchNodeMasks, Nibbles};
+use smallvec::SmallVec;
 use vstd::prelude::*;
 
 verus! {
-
-/// Opaque: a 16-bit branch child mask.
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExTrieMask(TrieMask);
 
 /// Opaque: a branch's tree and hash masks, used only when persisting trie updates.
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExBranchNodeMasks(BranchNodeMasks);
+
+/// TRUSTED: `SmallVec::insert` shifts the items from `index` on up by one and puts `element` at
+/// `index`; an index past the end panics.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::insert ](
+    v: &mut SmallVec<A>,
+    index: usize,
+    element: A::Item,
+)
+    requires
+        index <= small_items(*old(v)).len(),
+    ensures
+        small_items(*final(v)) == small_items(*old(v)).insert(index as int, element),
+;
+
+/// TRUSTED: `SmallVec::remove` takes the item at `index` out and shifts the rest down by one; an
+/// index past the end panics.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::remove ](
+    v: &mut SmallVec<A>,
+    index: usize,
+) -> (r: A::Item)
+    requires
+        index < small_items(*old(v)).len(),
+    ensures
+        r == small_items(*old(v))[index as int],
+        small_items(*final(v)) == small_items(*old(v)).remove(index as int),
+;
+
+/// TRUSTED: `SmallVec::len` is the number of items.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::len ](v: &SmallVec<A>) -> (r: usize)
+    ensures
+        r == small_items(*v).len(),
+;
+
+/// TRUSTED: the default path is empty.
+pub assume_specification[ <Nibbles as Default>::default ]() -> (r: Nibbles)
+    ensures
+        nibbles(r).len() == 0,
+;
+
+/// TRUSTED: `Nibbles::is_empty` tests for the empty path.
+pub assume_specification[ Nibbles::is_empty ](n: &Nibbles) -> (r: bool)
+    ensures
+        r == (nibbles(*n).len() == 0),
+;
 
 /// TRUSTED: `core::mem::replace` moves `src` into `*dest` and returns the old value.
 pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> (r: T)

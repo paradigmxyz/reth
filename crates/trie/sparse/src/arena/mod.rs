@@ -11,7 +11,7 @@ mod nodes;
 #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
 mod sparse_guidance;
 
-use branch_child_idx::{BranchChildIdx, BranchChildIter};
+use branch_child_idx::BranchChildIdx;
 use cursor::{branch_idx, ArenaCursor, NextResult, SeekResult};
 use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
@@ -35,7 +35,7 @@ use smallvec::SmallVec;
 use tracing::{instrument, trace};
 #[cfg(verus_keep_ghost)]
 use {
-    alloy_trie::verus::{mpt::*, rlp::*},
+    alloy_trie::verus::{mask::popc, mpt::*, rlp::*},
     vstd::prelude::*,
 };
 
@@ -132,6 +132,16 @@ fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBra
 }
 
 /// Returns the cached or dirty state for a node, following subtrie roots.
+// Trusted by Verus: verified code does not look inside subtries.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        arena.wf(),
+        arena.nodes_view().contains_key(idx.slot()),
+    ensures
+        r is Some <==> node_state_spec(arena.nodes_view()[idx.slot()]) is Some,
+        r matches Some(state) ==> *state == node_state_spec(arena.nodes_view()[idx.slot()])->Some_0,
+))]
 fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState> {
     match &arena[idx] {
         ArenaSparseNode::Subtrie(subtrie) => node_state_ref(&subtrie.arena, subtrie.root),
@@ -243,6 +253,205 @@ fn encode_blinded_extension(
     }
 }
 
+/// Encodes the branch behind the branch or extension node at `idx` from the cached encodings of its
+/// children, encoding leaf children on the way, and caches the result on the branch. For an
+/// extension, also caches the extension wrapping it.
+///
+/// Leaves the children's `RlpNode`s in `rlp_node_buf`. Returns the extension key (empty for a
+/// bare branch), the branch's state mask, and whether the branch was dirty.
+///
+/// # Panics
+///
+/// Panics if a revealed child other than a leaf is not cached.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        branch_ready(*old(arena), idx),
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        branch_encoded(*old(arena), *final(arena), idx, new_epoch),
+))]
+fn encode_branch(
+    arena: &mut NodeArena,
+    idx: Index,
+    rlp_buf: &mut Vec<u8>,
+    rlp_node_buf: &mut Vec<RlpNode>,
+    new_epoch: TrieNodeEpoch,
+) -> (Nibbles, TrieMask, bool) {
+    let b_idx = match &arena[idx] {
+        ArenaSparseNode::Branch(_) => idx,
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b_idx), .. } => *b_idx,
+        _ => unreachable!("node must be a branch or extension"),
+    };
+
+    rlp_node_buf.clear();
+    // A changed extension key can wrap an unchanged branch whose epoch includes
+    // modifications to descendants that have since been removed or pruned.
+    let mut node_epoch =
+        arena[b_idx].branch_ref().state.cached_epoch().unwrap_or(TrieNodeEpoch::UNMODIFIED);
+    let state_mask = arena[b_idx].branch_ref().state_mask;
+    let num_children = arena[b_idx].branch_ref().children.len();
+    let mut dense = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            arena.wf(),
+            arena.blinded_view() =~= old(arena).blinded_view(),
+            leaves_encoded(*old(arena), *arena, new_epoch),
+            arena.nodes_view().contains_key(idx.slot()),
+            arena.nodes_view()[idx.slot()] == old(arena).nodes_view()[idx.slot()],
+            b_idx == branch_of(*old(arena), idx),
+            arena.nodes_view().contains_key(b_idx.slot()),
+            arena.nodes_view()[b_idx.slot()] == old(arena).nodes_view()[b_idx.slot()],
+            branch_ready(*arena, idx),
+            state_mask == arena.nodes_view()[b_idx.slot()].branch_spec().state_mask,
+            num_children == popc(state_mask@),
+            dense <= num_children,
+            rlp_node_buf@.len() == dense,
+            forall|k: int| 0 <= k < dense ==> cached_ref(
+                *arena,
+                #[trigger] small_items(arena.nodes_view()[b_idx.slot()].branch_spec().children)[k],
+            ) == Some(rlp_node_bytes(rlp_node_buf@[k])),
+        decreases num_children - dense,
+    ))]
+    while dense < num_children {
+        let child = arena[b_idx].branch_ref().children.as_slice()[dense];
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = *arena;
+        }
+        match child.revealed_index() {
+            None => {
+                rlp_node_buf.push(arena.blinded(child).clone());
+            }
+            Some(child_idx) => {
+                match &arena[child_idx] {
+                    ArenaSparseNode::Leaf { .. } => {
+                        encode_leaf(arena, child_idx, rlp_buf, rlp_node_buf, new_epoch);
+                    }
+                    ArenaSparseNode::Branch(child_b) => {
+                        let ArenaSparseNodeState::Cached { rlp_node, .. } = &child_b.state else {
+                            panic!("child branch must be cached after DFS");
+                        };
+                        let rlp_node = rlp_node.clone();
+                        rlp_node_buf.push(rlp_node);
+                    }
+                    ArenaSparseNode::Extension { state, .. } => {
+                        let ArenaSparseNodeState::Cached { rlp_node, .. } = state else {
+                            panic!("extension must be cached after DFS");
+                        };
+                        rlp_node_buf.push(rlp_node.clone());
+                    }
+                    ArenaSparseNode::Subtrie(_) => {
+                        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) =
+                            node_state_ref(arena, child_idx)
+                        else {
+                            panic!("subtrie root must be cached");
+                        };
+                        rlp_node_buf.push(rlp_node.clone());
+                    }
+                    ArenaSparseNode::TakenSubtrie |
+                    ArenaSparseNode::EmptyRoot { .. } |
+                    ArenaSparseNode::Free => {
+                        unreachable!("unexpected branch child");
+                    }
+                }
+                let Some(ArenaSparseNodeState::Cached { epoch: child_epoch, .. }) =
+                    node_state_ref(arena, child_idx)
+                else {
+                    panic!("revealed child must be cached after encoding");
+                };
+                node_epoch = node_epoch.max(*child_epoch);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let cs = small_items(arena.nodes_view()[b_idx.slot()].branch_spec().children);
+            // Only an uncached leaf child changed, so the children before it keep their references.
+            assert forall|k: int| 0 <= k < dense implies cached_ref(*arena, #[trigger] cs[k])
+                == cached_ref(before, cs[k]) by {
+                if !cs[k].is_blinded_spec() {
+                    assert(child_ready(before, idx, b_idx, cs[k]));
+                    assert(arena.nodes_view()[cs[k].slot()] == before.nodes_view()[cs[k].slot()]);
+                }
+            }
+            assert(child_ready(before, idx, b_idx, cs[dense as int]));
+        }
+        dense += 1;
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost walked = *arena;
+        let ghost ob = old(arena).nodes_view()[b_idx.slot()].branch_spec();
+        assert(children_refs(walked, ob)
+            =~= Seq::new(num_children as nat, |k: int| rlp_node_bytes(rlp_node_buf@[k])));
+    }
+
+    // Encode the branch, optionally wrapping it in its parent extension.
+    let was_dirty = matches!(arena[b_idx].branch_ref().state, ArenaSparseNodeState::Dirty);
+    if was_dirty || matches!(node_state_ref(arena, idx), Some(ArenaSparseNodeState::Dirty)) {
+        node_epoch = node_epoch.max(new_epoch);
+    }
+
+    rlp_buf.clear();
+    let branch = BranchNodeRef::new(rlp_node_buf, state_mask);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(branch.stack@ == rlp_node_buf@);
+        assert(branch.children_refs() =~= children_refs(walked, ob));
+    }
+    let rlp_node = branch.rlp(rlp_buf);
+    arena[b_idx].branch_mut().state =
+        ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(rlp_node_bytes(rlp_node) == node_ref(branch_rlp(state_mask@, children_refs(walked, ob))));
+        assert(children_refs(*arena, ob) =~= children_refs(walked, ob)) by {
+            assert forall|k: int| 0 <= k < small_items(ob.children).len() implies
+                cached_ref(*arena, #[trigger] small_items(ob.children)[k])
+                    == cached_ref(walked, small_items(ob.children)[k]) by {
+                assert(child_ready(walked, idx, b_idx, small_items(ob.children)[k]));
+            }
+        }
+    }
+
+    let short_key = match &arena[idx] {
+        ArenaSparseNode::Extension { key, .. } => *key,
+        _ => Nibbles::default(),
+    };
+    let rlp_node = if short_key.is_empty() {
+        rlp_node
+    } else {
+        rlp_buf.clear();
+        ExtensionNodeRef::new(&short_key, &rlp_node).rlp(rlp_buf)
+    };
+    match &mut arena[idx] {
+        ArenaSparseNode::Extension { state, .. } => {
+            *state = ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
+        }
+        ArenaSparseNode::Branch(branch) => {
+            branch.state = ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
+        }
+        _ => unreachable!("node must be a branch or extension"),
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(children_refs(*arena, ob) =~= children_refs(walked, ob)) by {
+            assert forall|k: int| 0 <= k < small_items(ob.children).len() implies
+                cached_ref(*arena, #[trigger] small_items(ob.children)[k])
+                    == cached_ref(walked, small_items(ob.children)[k]) by {
+                assert(child_ready(walked, idx, b_idx, small_items(ob.children)[k]));
+            }
+        }
+        assert(forall|i: nat| #[trigger] arena.nodes_view().contains_key(i) && i != idx.slot()
+            && i != b_idx.slot() ==> arena.nodes_view()[i] == walked.nodes_view()[i]);
+    }
+
+    (short_key, state_mask, was_dirty)
+}
+
 // What the node encoders leave behind, checked by Verus: an uncached node becomes cached with its
 // exact MPT encoding (see `alloy_trie::verus::mpt`) and the epoch its old state calls for; a cached
 // node keeps its encoding.
@@ -306,6 +515,160 @@ spec fn blinded_extension_encoded(
             }
         },
         _ => false,
+    }
+}
+
+/// The cached or dirty state of a node, following a subtrie node to its root ([`node_state_ref`]).
+spec fn node_state_spec(node: ArenaSparseNode) -> Option<ArenaSparseNodeState> {
+    match node {
+        ArenaSparseNode::EmptyRoot { state } => Some(state),
+        ArenaSparseNode::Leaf { state, .. } => Some(state),
+        ArenaSparseNode::Extension { state, .. } => Some(state),
+        ArenaSparseNode::Branch(b) => Some(b.state),
+        ArenaSparseNode::Subtrie(s) => subtrie_root_state(*s),
+        _ => None,
+    }
+}
+
+/// The state of a subtrie's root node. Opaque: verified code does not look inside subtries.
+uninterp spec fn subtrie_root_state(s: ArenaSparseSubtrie) -> Option<ArenaSparseNodeState>;
+
+/// The bytes of a node's cached `RlpNode` (empty if it is not cached).
+spec fn cached_bytes(node: ArenaSparseNode) -> Seq<u8> {
+    match node_state_spec(node) {
+        Some(ArenaSparseNodeState::Cached { rlp_node, .. }) => rlp_node_bytes(rlp_node),
+        _ => Seq::empty(),
+    }
+}
+
+/// The reference a branch has for `child`, if it is known without encoding anything: the RLP of a
+/// blinded child, or the cached `RlpNode` of a revealed one.
+spec fn cached_ref(arena: NodeArena, child: BranchChild) -> Option<Seq<u8>> {
+    if child.is_blinded_spec() {
+        Some(rlp_node_bytes(arena.blinded_view()[child.slot()]))
+    } else {
+        match node_state_spec(arena.nodes_view()[child.slot()]) {
+            Some(ArenaSparseNodeState::Cached { rlp_node, .. }) => Some(rlp_node_bytes(rlp_node)),
+            _ => None,
+        }
+    }
+}
+
+/// The references of a branch's children, in nibble order.
+spec fn children_refs(arena: NodeArena, branch: ArenaSparseNodeBranch) -> Seq<Seq<u8>> {
+    Seq::new(
+        small_items(branch.children).len(),
+        |k: int| cached_ref(arena, small_items(branch.children)[k])->Some_0,
+    )
+}
+
+/// The branch behind the node at `idx`: the node itself, or an extension's revealed child.
+spec fn branch_of(arena: NodeArena, idx: Index) -> Index {
+    match arena.nodes_view()[idx.slot()] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. } => b,
+        _ => idx,
+    }
+}
+
+/// [`encode_branch`] can encode `child`, a child of the branch `b` behind the node at `idx`: a
+/// blinded child has its RLP, and a revealed one is a leaf or is cached. It is neither node, as in
+/// a tree.
+spec fn child_ready(arena: NodeArena, idx: Index, b: Index, child: BranchChild) -> bool {
+    if child.is_blinded_spec() {
+        arena.blinded_view().contains_key(child.slot())
+    } else {
+        &&& child.slot() != idx.slot()
+        &&& child.slot() != b.slot()
+        &&& arena.nodes_view().contains_key(child.slot())
+        &&& match arena.nodes_view()[child.slot()] {
+            ArenaSparseNode::Leaf { .. } => true,
+            ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. } | ArenaSparseNode::Subtrie(_) => {
+                node_state_spec(arena.nodes_view()[child.slot()])
+                    matches Some(ArenaSparseNodeState::Cached { .. })
+            },
+            _ => false,
+        }
+    }
+}
+
+/// The node at `idx` is a branch, or an extension over a revealed branch, whose children
+/// [`encode_branch`] can encode. The cursor's depth-first walk establishes this; it is not verified.
+spec fn branch_ready(arena: NodeArena, idx: Index) -> bool {
+    &&& arena.nodes_view().contains_key(idx.slot())
+    &&& (arena.nodes_view()[idx.slot()] is Branch || arena.nodes_view()[idx.slot()] matches ArenaSparseNode::Extension {
+        child: ExtensionChild::Revealed(_),
+        ..
+    })
+    &&& arena.nodes_view().contains_key(branch_of(arena, idx).slot())
+    &&& arena.nodes_view()[branch_of(arena, idx).slot()] matches ArenaSparseNode::Branch(b) && {
+        &&& b.wf()
+        &&& forall|k: int| 0 <= k < small_items(b.children).len()
+            ==> child_ready(arena, idx, branch_of(arena, idx), #[trigger] small_items(b.children)[k])
+    }
+}
+
+/// `new` is `old` after [`encode_leaf`] or nothing at all: a leaf may become cached with its
+/// encoding; any other node stays as it is.
+spec fn leaf_step(old: ArenaSparseNode, new: ArenaSparseNode, new_epoch: TrieNodeEpoch) -> bool {
+    new == old || match (old, new) {
+        (
+            ArenaSparseNode::Leaf { state: old_state, value: old_value, key: old_key },
+            ArenaSparseNode::Leaf { state: ArenaSparseNodeState::Cached { rlp_node, epoch }, value, key },
+        ) => {
+            &&& !(old_state is Cached)
+            &&& value == old_value
+            &&& key == old_key
+            &&& rlp_node_bytes(rlp_node) == node_ref(leaf_rlp(nibbles(key), value@))
+            &&& encoded_epoch(epoch, old_state, new_epoch)
+        },
+        _ => false,
+    }
+}
+
+/// Every node of `new` is its counterpart in `old` after at most one [`leaf_step`].
+spec fn leaves_encoded(old: NodeArena, new: NodeArena, new_epoch: TrieNodeEpoch) -> bool {
+    &&& new.nodes_view().dom() =~= old.nodes_view().dom()
+    &&& forall|i: nat| #[trigger] new.nodes_view().contains_key(i)
+        ==> leaf_step(old.nodes_view()[i], new.nodes_view()[i], new_epoch)
+}
+
+/// The reference a parent has for an extension with path `key` over a branch referenced as
+/// `branch`. A bare branch (empty key) is referenced directly.
+spec fn ext_wrap(key: Seq<u8>, branch: Seq<u8>) -> Seq<u8> {
+    if key.len() == 0 {
+        branch
+    } else {
+        node_ref(extension_rlp(key, branch))
+    }
+}
+
+/// `new` is `old` after [`encode_branch`] encoded the node at `idx`: leaf children may have
+/// been encoded and nothing else but the branch and its extension changed. The branch is cached
+/// with the reference of the MPT branch node built from its children's references, and an extension
+/// with the reference of the extension node over that.
+spec fn branch_encoded(old: NodeArena, new: NodeArena, idx: Index, new_epoch: TrieNodeEpoch) -> bool {
+    let b = branch_of(old, idx);
+    let ob = old.nodes_view()[b.slot()].branch_spec();
+    &&& new.nodes_view().dom() =~= old.nodes_view().dom()
+    &&& forall|i: nat| #[trigger] new.nodes_view().contains_key(i) && i != idx.slot() && i != b.slot()
+        ==> leaf_step(old.nodes_view()[i], new.nodes_view()[i], new_epoch)
+    &&& forall|k: int| 0 <= k < small_items(ob.children).len()
+        ==> (#[trigger] cached_ref(new, small_items(ob.children)[k])) is Some
+    &&& new.nodes_view()[b.slot()] matches ArenaSparseNode::Branch(nb) && {
+        &&& nb.children == ob.children
+        &&& nb.state_mask == ob.state_mask
+        &&& nb.branch_masks == ob.branch_masks
+        &&& nb.state is Cached
+        &&& cached_bytes(new.nodes_view()[b.slot()])
+            == node_ref(branch_rlp(ob.state_mask@, children_refs(new, ob)))
+    }
+    &&& old.nodes_view()[idx.slot()] matches ArenaSparseNode::Extension { key, child, .. } ==> {
+        &&& new.nodes_view()[idx.slot()] matches ArenaSparseNode::Extension { key: new_key, child: new_child, state }
+        &&& new_key == key
+        &&& new_child == child
+        &&& state is Cached
+        &&& cached_bytes(new.nodes_view()[idx.slot()])
+            == ext_wrap(nibbles(key), cached_bytes(new.nodes_view()[b.slot()]))
     }
 }
 
@@ -1526,102 +1889,20 @@ impl ArenaParallelSparseTrie {
                 "Calculating branch RlpNode",
             );
 
-            rlp_node_buf.clear();
-            // A changed extension key can wrap an unchanged branch whose epoch includes
-            // modifications to descendants that have since been removed or pruned.
-            let mut node_epoch = branch_data(arena, head_idx)
-                .state
-                .cached_epoch()
-                .unwrap_or(TrieNodeEpoch::UNMODIFIED);
-            let state_mask = branch_data(arena, head_idx).state_mask;
-            for (dense_idx, _nibble) in BranchChildIter::new(state_mask) {
-                let child = branch_data(arena, head_idx).children[dense_idx];
-                match child.revealed_index() {
-                    None => {
-                        rlp_node_buf.push(arena.blinded(child).clone());
-                    }
-                    Some(child_idx) => {
-                        match &arena[child_idx] {
-                            ArenaSparseNode::Leaf { .. } => {
-                                encode_leaf(arena, child_idx, rlp_buf, rlp_node_buf, new_epoch);
-                            }
-                            ArenaSparseNode::Branch(child_b) => {
-                                let ArenaSparseNodeState::Cached { rlp_node, .. } = &child_b.state
-                                else {
-                                    panic!("child branch must be cached after DFS");
-                                };
-                                let rlp_node = rlp_node.clone();
-                                rlp_node_buf.push(rlp_node);
-                            }
-                            ArenaSparseNode::Extension { state, .. } => {
-                                let ArenaSparseNodeState::Cached { rlp_node, .. } = state else {
-                                    panic!("extension must be cached after DFS");
-                                };
-                                rlp_node_buf.push(rlp_node.clone());
-                            }
-                            ArenaSparseNode::Subtrie(subtrie) => {
-                                let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) =
-                                    node_state_ref(&subtrie.arena, subtrie.root)
-                                else {
-                                    panic!("subtrie root must be cached");
-                                };
-                                rlp_node_buf.push(rlp_node.clone());
-                            }
-                            ArenaSparseNode::TakenSubtrie |
-                            ArenaSparseNode::EmptyRoot { .. } |
-                            ArenaSparseNode::Free => {
-                                unreachable!("Unexpected child {:?}", arena[child_idx]);
-                            }
-                        }
-                        let Some(ArenaSparseNodeState::Cached { epoch: child_epoch, .. }) =
-                            node_state_ref(arena, child_idx)
-                        else {
-                            panic!("revealed child must be cached after encoding");
-                        };
-                        node_epoch = node_epoch.max(*child_epoch);
-                    }
-                }
-            }
-
-            // Encode the branch, optionally wrapping in its parent extension.
-            let b = branch_data(arena, head_idx);
-            let short_key = arena[head_idx].extension_key().copied().unwrap_or_default();
-            let state_mask = b.state_mask;
-            let prev_branch_masks = b.branch_masks;
-            let new_branch_masks = Self::get_branch_masks(arena, b);
-            let was_dirty = matches!(b.state, ArenaSparseNodeState::Dirty);
-            if was_dirty ||
-                matches!(node_state_ref(arena, head_idx), Some(ArenaSparseNodeState::Dirty))
-            {
-                node_epoch = node_epoch.max(new_epoch);
-            }
-
-            rlp_buf.clear();
-            let rlp_node = BranchNodeRef::new(rlp_node_buf, state_mask).rlp(rlp_buf);
-
-            let branch = branch_data_mut(arena, head_idx);
-            branch.state =
-                ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
-            branch.branch_masks = new_branch_masks;
-
-            let rlp_node = if short_key.is_empty() {
-                rlp_node
-            } else {
-                rlp_buf.clear();
-                ExtensionNodeRef::new(&short_key, &rlp_node).rlp(rlp_buf)
-            };
+            let prev_branch_masks = branch_data(arena, head_idx).branch_masks;
+            let (short_key, state_mask, was_dirty) =
+                encode_branch(arena, head_idx, rlp_buf, rlp_node_buf, new_epoch);
+            let new_branch_masks = Self::get_branch_masks(arena, branch_data(arena, head_idx));
+            branch_data_mut(arena, head_idx).branch_masks = new_branch_masks;
 
             trace!(
                 target: TRACE_TARGET,
                 path = ?head_path,
                 short_key = ?arena[head_idx].short_key(),
                 children = ?state_mask.iter().zip(rlp_node_buf.iter()).collect::<Vec<_>>(),
-                rlp_node = ?rlp_node,
+                rlp_node = ?node_state_ref(arena, head_idx).and_then(ArenaSparseNodeState::cached_rlp_node),
                 "Calculated branch RlpNode",
             );
-
-            *node_state_mut(arena, head_idx) =
-                ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
 
             // Record trie updates for dirty branches only.
             // Skip the root node (empty logical path) as PST does.
