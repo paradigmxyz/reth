@@ -590,49 +590,25 @@ impl ArchiveSet {
             return selected
         }
         let first = tip.saturating_sub(distance - 1);
-        let mut outside = HashMap::<_, Vec<_>>::new();
-        let mut pending = Vec::new();
         for (index, archive) in self.archives.iter().enumerate() {
-            // Keep unknown layouts and let the planner report missing or misplaced outputs.
-            let mut include = archive.output_files.is_empty();
-            let mut has_outside_jar = false;
-            for output in &archive.output_files {
+            let mut ranges = archive.output_files.iter().map(|output| {
                 let path = Path::new(&output.path);
                 let path = path.strip_prefix(".").unwrap_or(path);
-                if path.parent() == Some(Path::new("static_files")) &&
-                    let Some((name, range)) = transaction_jar(path)
-                {
-                    if range.start() <= tip && first <= range.end() {
-                        include = true;
-                    } else {
-                        outside.entry(name).or_default().push(index);
-                        has_outside_jar = true;
-                    }
+                if path.parent() == Some(Path::new("static_files")) {
+                    transaction_jar(path).map(|(_, range)| range)
                 } else {
-                    include = true;
+                    None
                 }
+            });
+            let range = ranges.next().flatten();
+            // A mixed bundle can pull an older jar into the restore. Keep the full set so
+            // repackaging does not encounter a gap between that jar and the requested range.
+            if ranges.any(|other| other != range) {
+                selected.fill(true);
+                break
             }
-            selected[index] = include;
-            if include && has_outside_jar {
-                pending.push(index);
-            }
-        }
-
-        // A selected bundle can contain part of an older jar. Include its other members,
-        // even if those archives bring in more split jars of their own.
-        while let Some(index) = pending.pop() {
-            for output in &self.archives[index].output_files {
-                if let Some((name, _)) = transaction_jar(Path::new(&output.path)) &&
-                    let Some(companions) = outside.remove(name)
-                {
-                    for companion in companions {
-                        if !selected[companion] {
-                            selected[companion] = true;
-                            pending.push(companion);
-                        }
-                    }
-                }
-            }
+            selected[index] =
+                range.is_none_or(|range| range.start() <= tip && first <= range.end());
         }
         selected
     }

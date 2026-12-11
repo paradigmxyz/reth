@@ -1002,24 +1002,23 @@ mod tests {
                 })
                 .collect(),
         };
-        // The tip jar is bundled with part of 20–29, whose companions also pull in 10–19.
-        let set = ArchiveSet {
+        let mut set = ArchiveSet {
             archives: vec![
-                archive("a", &["10_19.conf", "10_19.off"]),
-                archive("b", &["10_19", "20_29.conf", "20_29.off"]),
+                archive("a", &["20_29", "20_29.conf", "20_29.off"]),
+                archive("b", &["40_49.conf", "40_49.off"]),
                 archive("c", &["30_39", "30_39.conf", "30_39.off", "30_39.idx"]),
-                archive("d", &["20_29", "40_49", "40_49.conf", "40_49.off"]),
+                archive("d", &["40_49"]),
                 // Publishers may declare outputs whose range cannot be inferred.
                 archive("e", &["0_9_extra"]),
             ],
         };
-        manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set));
+        manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set.clone()));
         for (distance, expected, output_size) in [
             (0, vec![], 0),
-            (1, vec!["a", "b", "d", "e"], 10),
-            (5, vec!["a", "b", "d", "e"], 10),
-            (6, vec!["a", "b", "c", "d", "e"], 14),
-            (u64::MAX, vec!["a", "b", "c", "d", "e"], 14),
+            (1, vec!["b", "d", "e"], 4),
+            (5, vec!["b", "d", "e"], 4),
+            (6, vec!["b", "c", "d", "e"], 8),
+            (u64::MAX, vec!["a", "b", "c", "d", "e"], 11),
         ] {
             let selections = BTreeMap::from([(txs, ComponentSelection::Distance(distance))]);
             let plan = collect_planned_archives(&manifest, &selections)?;
@@ -1039,6 +1038,11 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+        // Moving an older sidecar into the tip archive must also retain the intervening jar.
+        let offsets = set.archives[0].output_files.pop().unwrap();
+        set.archives[3].output_files.push(offsets);
+        manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set));
+        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 5);
         Ok(())
     }
 }
