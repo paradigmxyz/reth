@@ -11,6 +11,7 @@ mod leaf_update;
 #[cfg_attr(verus_keep_ghost, allow(unreachable_pub))]
 mod node_arena;
 mod nodes;
+mod reveal;
 #[cfg(verus_keep_ghost)]
 mod remove_inv;
 #[cfg(verus_keep_ghost)]
