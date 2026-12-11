@@ -1,13 +1,13 @@
 //! The upper trie's leaf-update loop: each sorted update is forwarded to the revealed subtrie under
 //! its path, applied in the upper arena, or handed back to the caller with a proof request.
 //!
-//! Verus proves the routing ([routed]): every update is handled exactly once, a run forwarded to
+//! Verus proves the routing (`routed`): every update is handled exactly once, a run forwarded to
 //! a subtrie is exactly the consecutive updates under the subtrie's path, taken subtries hold
 //! disjoint runs, and only a deferred update's value is touched. What happens inside the arenas
 //! (seeking, upserting and removing leaves, wrapping and unwrapping subtries) sits behind the
 //! helpers below, which promise Verus nothing, so the proof rests on the loop's own bookkeeping.
 //! The loop's termination is not proved: a run is nonempty only because
-//! [\x60ArenaCursor::seek\x60] leaves the cursor on the update's path, which Verus proves only for
+//! [`ArenaCursor::seek`] leaves the cursor on the update's path, which Verus proves only for
 //! arenas without subtries.
 
 use super::{
@@ -46,7 +46,7 @@ pub(super) enum UpperSeek {
     /// The path reaches a blinded node, or a split would need a blinded branch revealed: request
     /// a proof with this key and parent, and defer the update.
     NeedsProof(B256, ProofV2TargetParent),
-    /// The path reaches the revealed subtrie at \x60index\x60, whose path is \x60path\x60.
+    /// The path reaches the revealed subtrie at `index`, whose path is `path`.
     Subtrie { index: Index, path: Nibbles },
     /// Apply the update in the upper arena, given this seek result.
     Upper(SeekResult),
@@ -63,33 +63,33 @@ pub(super) enum Route {
     Deferred,
     /// It applied the update in the upper arena, or found nothing to do there.
     Upper,
-    /// It forwarded the run \x60start..end\x60, which holds the update, to the subtrie at \x60slot\x60
-    /// whose path is \x60path\x60: inline, or, when \x60taken\x60, by taking the subtrie out for
+    /// It forwarded the run `start..end`, which holds the update, to the subtrie at `slot`
+    /// whose path is `path`: inline, or, when `taken`, by taking the subtrie out for
     /// parallel processing.
     Forwarded { start: int, end: int, path: Seq<u8>, slot: nat, taken: bool },
 }
 
-/// \x60p\x60 starts with \x60q\x60.
+/// `p` starts with `q`.
 pub(super) open spec fn has_prefix_spec(p: Seq<u8>, q: Seq<u8>) -> bool {
     q.len() <= p.len() && p.take(q.len() as int) == q
 }
 
-/// The updates \x60start..end\x60 of \x60s\x60 are the consecutive updates from \x60start\x60 whose
-/// paths start with \x60path\x60: all of them do, and the next one does not.
+/// The updates `start..end` of `s` are the consecutive updates from `start` whose
+/// paths start with `path`: all of them do, and the next one does not.
 pub(super) open spec fn prefix_run(s: Seq<SortedUpdate>, start: int, end: int, path: Seq<u8>) -> bool {
     &&& 0 <= start <= end <= s.len()
     &&& forall|j: int| start <= j < end ==> has_prefix_spec(nibbles(#[trigger] s[j].1), path)
     &&& end < s.len() ==> !has_prefix_spec(nibbles(s[end].1), path)
 }
 
-/// \x60t\x60 holds the subtrie at \x60slot\x60, taken with the updates \x60start..end\x60.
+/// `t` holds the subtrie at `slot`, taken with the updates `start..end`.
 pub(super) open spec fn taken_run(t: Seq<TakenSubtrie>, slot: nat, start: int, end: int) -> bool {
     exists|k: int| 0 <= k < t.len() && (#[trigger] t[k]).0.slot() == slot
         && t[k].2.start == start && t[k].2.end == end
 }
 
-/// What the route \x60r[i]\x60 of update \x60i\x60 says, for the sorted updates \x60s0\x60 before the loop
-/// and \x60s\x60 after it, and the taken subtries \x60t\x60.
+/// What the route `r[i]` of update `i` says, for the sorted updates `s0` before the loop
+/// and `s` after it, and the taken subtries `t`.
 pub(super) open spec fn route_ok(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
@@ -110,7 +110,7 @@ pub(super) open spec fn route_ok(
     }
 }
 
-/// Taken subtrie \x60k\x60 holds a run forwarded to it, or no updates.
+/// Taken subtrie `k` holds a run forwarded to it, or no updates.
 pub(super) open spec fn taken_ok(t: Seq<TakenSubtrie>, r: Seq<Route>, k: int) -> bool {
     let range = t[k].2;
     &&& range.start <= range.end <= r.len()
@@ -118,8 +118,8 @@ pub(super) open spec fn taken_ok(t: Seq<TakenSubtrie>, r: Seq<Route>, k: int) ->
         && start == range.start && end == range.end && slot == t[k].0.slot() && taken)
 }
 
-/// The upper update loop routed the first \x60u\x60 sorted updates, each exactly once (\x60r[i]\x60 for
-/// update \x60i\x60), and left the rest alone. Keys and paths never change; taken subtries hold
+/// The upper update loop routed the first `u` sorted updates, each exactly once (`r[i]` for
+/// update `i`), and left the rest alone. Keys and paths never change; taken subtries hold
 /// disjoint runs, in order.
 pub(super) open spec fn routed_upto(
     s0: Seq<SortedUpdate>,
@@ -144,8 +144,8 @@ pub(super) open spec fn routed(s0: Seq<SortedUpdate>, s: Seq<SortedUpdate>, t: S
     routed_upto(s0, s, t, r, s0.len() as int)
 }
 
-/// Routing the update at \x60u\x60 to \x60x\x60 (deferred, or applied upstairs leaving it as it was)
-/// routes the first \x60u + 1\x60.
+/// Routing the update at `u` to `x` (deferred, or applied upstairs leaving it as it was)
+/// routes the first `u + 1`.
 proof fn lemma_route_one(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
@@ -202,13 +202,13 @@ proof fn lemma_route_one(
     }
 }
 
-/// The routes \x60r\x60 followed by \x60n\x60 copies of \x60x\x60.
+/// The routes `r` followed by `n` copies of `x`.
 pub(super) open spec fn extend_routes(r: Seq<Route>, n: int, x: Route) -> Seq<Route> {
     r + Seq::new(n as nat, |_j: int| x)
 }
 
-/// Forwarding the run \x60u..e\x60 to the subtrie at \x60slot\x60 with path \x60path\x60, inline or by
-/// pushing it onto the taken subtries, routes the first \x60e\x60.
+/// Forwarding the run `u..e` to the subtrie at `slot` with path `path`, inline or by
+/// pushing it onto the taken subtries, routes the first `e`.
 proof fn lemma_route_run(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
@@ -294,7 +294,7 @@ proof fn lemma_route_run(
     }
 }
 
-/// Deferring the run \x60u..e\x60 routes the first \x60e\x60.
+/// Deferring the run `u..e` routes the first `e`.
 proof fn lemma_route_deferred(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
@@ -338,7 +338,7 @@ proof fn lemma_route_deferred(
 
 } // verus!
 
-/// Whether \x60path\x60 starts with \x60prefix\x60.
+/// Whether `path` starts with `prefix`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
@@ -362,7 +362,7 @@ fn has_prefix(path: &Nibbles, prefix: &Nibbles) -> bool {
     path.common_prefix_length(prefix) == prefix.len()
 }
 
-/// Seeks the update \x60entry\x60 in the upper arena and says what to do with it.
+/// Seeks the update `entry` in the upper arena and says what to do with it.
 // Opaque to Verus: it promises nothing about its result.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn seek_upper(
@@ -430,7 +430,7 @@ fn request_required_proof<F: FnMut(B256, ProofV2TargetParent)>(
     proof_required_fn(proof.key, proof.parent);
 }
 
-/// Puts a copy of the update \x60entry\x60 back into the caller's map, to retry once its proof is
+/// Puts a copy of the update `entry` back into the caller's map, to retry once its proof is
 /// revealed.
 // Opaque to Verus: it only inserts into the caller's map.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
@@ -438,7 +438,7 @@ fn defer_update(updates: &mut B256Map<LeafUpdate>, entry: &SortedUpdate) {
     updates.insert(entry.0, entry.2.clone());
 }
 
-/// Puts \x60update\x60 back into the caller's map under \x60key\x60.
+/// Puts `update` back into the caller's map under `key`.
 // Opaque to Verus: it only inserts into the caller's map.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn defer_owned_update(updates: &mut B256Map<LeafUpdate>, key: B256, update: LeafUpdate) {
@@ -452,8 +452,8 @@ const fn touched_update() -> LeafUpdate {
 }
 
 /// The proof of a blinded sibling that the parent of the subtrie at the cursor head would collapse
-/// onto if the updates \x60start..end\x60, all removals, emptied the subtrie; see
-/// [\x60ArenaParallelSparseTrie::check_subtrie_collapse_needs_proof\x60].
+/// onto if the updates `start..end`, all removals, emptied the subtrie; see
+/// [`ArenaParallelSparseTrie::check_subtrie_collapse_needs_proof`].
 // Opaque to Verus: it promises nothing about its result.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn subtrie_collapse_proof(
@@ -474,8 +474,8 @@ fn subtrie_collapse_proof(
     proof
 }
 
-/// Whether to take the subtrie at \x60child_idx\x60 out of the upper arena and apply its updates
-/// \x60start..end\x60 in parallel, rather than inline.
+/// Whether to take the subtrie at `child_idx` out of the upper arena and apply its updates
+/// `start..end` in parallel, rather than inline.
 // Opaque to Verus: it promises nothing about its result.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn take_for_parallel(
@@ -512,8 +512,8 @@ fn take_for_parallel(
         !has_blinded_branch(&trie.upper_arena, child_idx)
 }
 
-/// Takes the subtrie at \x60child_idx\x60 out of the upper arena for parallel processing, leaving a
-/// [\x60ArenaSparseNode::TakenSubtrie\x60] placeholder.
+/// Takes the subtrie at `child_idx` out of the upper arena for parallel processing, leaving a
+/// [`ArenaSparseNode::TakenSubtrie`] placeholder.
 // Opaque to Verus: it promises nothing about the arena or the subtrie.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 fn take_subtrie(
@@ -531,7 +531,7 @@ fn take_subtrie(
     subtrie
 }
 
-/// Applies the updates \x60start..end\x60 to the subtrie at \x60child_idx\x60 in place, defers the
+/// Applies the updates `start..end` to the subtrie at `child_idx` in place, defers the
 /// updates it needs proofs for, and unwraps the subtrie if it became empty.
 // Opaque to Verus: it promises nothing about the arena, the cursor or the caller's map.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
@@ -566,7 +566,7 @@ fn update_subtrie_inline<F: FnMut(B256, ProofV2TargetParent)>(
     trie.maybe_unwrap_subtrie(cursor);
 }
 
-/// Applies the update \x60entry\x60 in the upper arena, given the seek result \x60find_result\x60:
+/// Applies the update `entry` in the upper arena, given the seek result `find_result`:
 /// upserts or removes the leaf, then wraps, collapses or unwraps what the change left at the
 /// subtrie depth. Returns the proof a removal needs first, if any; nothing changed then.
 // Opaque to Verus: it promises nothing about the arena or the cursor.
@@ -623,7 +623,7 @@ fn apply_upper(
                 &mut trie.buffers.updates,
             );
             match result {
-                // \x60remove_leaf\x60 reports the key it was given, so the caller defers the update
+                // `remove_leaf` reports the key it was given, so the caller defers the update
                 // under the sorted entry's own key.
                 RemoveLeafResult::NeedsProof { key: _, proof_key, parent } => {
                     Some((proof_key, parent))
@@ -651,14 +651,14 @@ fn apply_upper(
 }
 
 /// Routes the sorted updates through the upper trie, in order. An update whose path reaches a
-/// blinded node is deferred: the caller gets a proof request and the update back in \x60updates\x60.
+/// blinded node is deferred: the caller gets a proof request and the update back in `updates`.
 /// An update that reaches a revealed subtrie is forwarded with every consecutive update under the
-/// subtrie's path: applied inline, or the subtrie is taken out into \x60taken\x60 with the run's
+/// subtrie's path: applied inline, or the subtrie is taken out into `taken` with the run's
 /// range for parallel processing (or, when the run's removals would collapse the parent onto a
 /// blinded sibling, all of them are deferred). Any other update is applied in the upper arena,
 /// or deferred if its removal needs a sibling proof first.
 ///
-/// Verus proves the routing (\x60routed\x60): every update is routed exactly once, a forwarded run
+/// Verus proves the routing (`routed`): every update is routed exactly once, a forwarded run
 /// is exactly the consecutive updates under the subtrie's path, taken subtries hold disjoint runs
 /// in order, and keys, paths and every update that is not deferred are left as they were, so the
 /// taken subtries see their updates unchanged. Termination is not proved.

@@ -3593,6 +3593,8 @@ verus! {
 #[verifier::external_body]
 struct ExArenaSparseSubtrie(ArenaSparseSubtrie);
 
+/// Opaque: the upper trie, which the verified update routing only passes to its helpers.
+#[allow(missing_debug_implementations)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExArenaParallelSparseTrie(ArenaParallelSparseTrie);

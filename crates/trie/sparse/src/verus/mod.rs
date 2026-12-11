@@ -54,6 +54,17 @@
 //!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
 //!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
 //!   key, and `apply_leaf_updates` keeps `hid_ok`.
+//! - The upper trie's update routing (`arena::upper_update::route_updates`, the loop of
+//!   `ArenaParallelSparseTrie::update_leaves`): every sorted update is routed exactly once
+//!   (`routed`). It is deferred to the caller, applied in the upper arena, or forwarded to a
+//!   revealed subtrie as part of a run that is exactly the consecutive updates whose paths start
+//!   with the subtrie's path. Subtries taken for parallel processing hold their forwarded runs,
+//!   which are disjoint, in order and in bounds, and keys, paths and every update that is not
+//!   deferred stay as they were, so the taken subtries see their updates unchanged. The arena
+//!   work behind each route (seeking, upserting, removing, wrapping and unwrapping subtries) and
+//!   the caller's map and proof callback sit behind helpers that promise nothing, so the routing
+//!   holds whatever they do; what they do to the upper arena and to the keys is not proved, nor
+//!   is the loop's termination.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
