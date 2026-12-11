@@ -427,12 +427,7 @@ mod tests {
             .0
         });
 
-        let socket = std::net::TcpStream::connect(local_addr).unwrap();
-        let raw_socket = socket.try_clone().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let stream =
-            crate::PassthroughCodec::default().framed(TcpStream::from_std(socket).unwrap());
-        let (conn, _) = UnauthedP2PStream::new(stream).handshake(eth_snap_hello()).await.unwrap();
+        let (conn, raw_socket) = connect_raw(local_addr).await;
         let (client, _) = EthSnapStream::handshake(
             conn,
             status,
@@ -443,6 +438,20 @@ mod tests {
         .await
         .unwrap();
         (client, server.await.unwrap(), raw_socket)
+    }
+
+    /// Completes the p2p handshake with `eth_snap_hello` at `addr`, and also returns a handle to
+    /// the socket for writing raw frames.
+    async fn connect_raw(
+        addr: std::net::SocketAddr,
+    ) -> (P2PStream<Framed<TcpStream, crate::PassthroughCodec>>, std::net::TcpStream) {
+        let socket = std::net::TcpStream::connect(addr).unwrap();
+        let raw_socket = socket.try_clone().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let stream =
+            crate::PassthroughCodec::default().framed(TcpStream::from_std(socket).unwrap());
+        let (conn, _) = UnauthedP2PStream::new(stream).handshake(eth_snap_hello()).await.unwrap();
+        (conn, raw_socket)
     }
 
     /// Sends `msg` from `from` and returns the error `to` reports for it.
@@ -711,12 +720,7 @@ mod tests {
             .await
         });
 
-        let socket = std::net::TcpStream::connect(local_addr).unwrap();
-        let mut raw_socket = socket.try_clone().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let stream =
-            crate::PassthroughCodec::default().framed(TcpStream::from_std(socket).unwrap());
-        let (conn, _) = UnauthedP2PStream::new(stream).handshake(eth_snap_hello()).await.unwrap();
+        let (conn, mut raw_socket) = connect_raw(local_addr).await;
         let snap_offset =
             eth_snap_layout(conn.shared_capabilities()).unwrap().relative_message_id_offset();
 
@@ -757,6 +761,31 @@ mod tests {
         assert!(matches!(
             server.next().await.unwrap(),
             Err(EthStreamError::MessageTooBig(size)) if size == LIMIT + 1
+        ));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn snap_message_at_max_message_size_is_accepted_after_status() {
+        // Above the handshake limit, so this also checks that Status raises the snap limit.
+        const LIMIT: usize = 2 * MAX_HANDSHAKE_MESSAGE_SIZE;
+        let (mut client, mut server, _) = eth_snap_pair_with_max_message_size(LIMIT).await;
+        server.send(EthSnapMessage::Snap(get_byte_codes(7, 1))).await.unwrap();
+        assert!(client.next().await.unwrap().is_ok());
+
+        let byte_codes = |len: usize| {
+            SnapProtocolMessage::ByteCodes(ByteCodesMessage {
+                request_id: 7,
+                codes: vec![vec![0; len].into()],
+            })
+        };
+        let overhead = byte_codes(LIMIT).encode().len() - LIMIT;
+        let response = byte_codes(LIMIT - overhead);
+        assert_eq!(response.encode().len(), LIMIT);
+
+        client.send(EthSnapMessage::Snap(response)).await.unwrap();
+        assert!(matches!(
+            server.next().await.unwrap().unwrap(),
+            EthSnapMessage::Snap(SnapProtocolMessage::ByteCodes(_))
         ));
     }
 
