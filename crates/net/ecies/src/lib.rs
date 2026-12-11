@@ -1,4 +1,10 @@
 //! `RLPx` ECIES framed transport protocol.
+//!
+//! ## Feature Flags
+//!
+//! - `wide-rlpx-frames`: Widens the `frame-size` field of `RLPx` frame headers from 3 to 4 bytes,
+//!   so a frame can exceed 16 MiB. This is not standard devp2p: a node built with it can only
+//!   connect to peers built with it.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",

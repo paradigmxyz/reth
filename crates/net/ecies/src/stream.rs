@@ -152,8 +152,9 @@ impl<Io> ECIESStream<Io> {
         self.stream.set_backpressure_boundary(boundary);
     }
 
-    /// Sets the maximum frame body size in bytes, which defaults to and is capped at `16 MiB - 1`,
-    /// the most an `RLPx` frame header can describe.
+    /// Sets the maximum frame body size in bytes, which defaults to and is capped at the most an
+    /// `RLPx` frame header can describe: `16 MiB - 1`, or `4 GiB - 1` with the `wide-rlpx-frames`
+    /// feature.
     ///
     /// The limit applies to every frame sent and to every frame received after the first, which
     /// is capped at 2 KiB instead. An incoming frame over the limit fails at its header, so it
@@ -208,10 +209,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::MAX_FRAME_SIZE;
     use futures::StreamExt;
     use reth_network_peers::pk2id;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[cfg(not(feature = "wide-rlpx-frames"))]
+    use crate::codec::MAX_FRAME_SIZE;
 
     #[reth_concurrency::test]
     async fn can_write_and_read() {
@@ -280,6 +283,8 @@ mod tests {
         );
     }
 
+    // A wide frame header describes frames up to 4 GiB, too large to send in a test.
+    #[cfg(not(feature = "wide-rlpx-frames"))]
     #[reth_concurrency::test]
     async fn rejects_frame_larger_than_header_can_describe() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

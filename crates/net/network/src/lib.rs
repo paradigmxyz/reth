@@ -109,6 +109,8 @@
 //!
 //! - `serde` (default): Enable serde support for configuration types.
 //! - `test-utils`: Various utilities helpful for writing tests
+//! - `wide-rlpx-frames`: Enables `wide-rlpx-frames` of `reth-ecies`, a non-standard `RLPx` frame
+//!   header that standard devp2p peers cannot decode.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",

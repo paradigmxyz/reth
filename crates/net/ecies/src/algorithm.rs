@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 use crate::{
-    codec::MAX_FRAME_SIZE,
+    codec::{FRAME_SIZE_BYTES, MAX_FRAME_SIZE},
     error::ECIESErrorImpl,
     mac::MAC,
     util::{hmac_sha256, sha256},
@@ -633,12 +633,13 @@ impl ECIES {
     ///
     /// # Panics
     ///
-    /// Panics if the handshake is incomplete or `size` exceeds the 24-bit frame size limit.
+    /// Panics if the handshake is incomplete or `size` exceeds what the `frame-size` field can
+    /// describe.
     pub fn write_header(&mut self, out: &mut BytesMut, size: usize) {
-        assert!(size <= MAX_FRAME_SIZE, "frame size exceeds the 24-bit header field");
+        assert!(size <= MAX_FRAME_SIZE, "frame size exceeds the frame-size header field");
         let mut header = [0u8; 16];
-        header.as_mut_slice().put_uint(size as u64, 3);
-        header[3..6].copy_from_slice(&[194, 128, 128]);
+        header.as_mut_slice().put_uint(size as u64, FRAME_SIZE_BYTES);
+        header[FRAME_SIZE_BYTES..FRAME_SIZE_BYTES + 3].copy_from_slice(&[194, 128, 128]);
 
         self.egress_aes.as_mut().unwrap().apply_keystream(&mut header);
         self.egress_mac.as_mut().unwrap().update_header(&header);
@@ -670,7 +671,7 @@ impl ECIES {
         }
 
         self.ingress_aes.as_mut().unwrap().apply_keystream(header);
-        let body_size = usize::try_from(header.as_slice().get_uint(3))?;
+        let body_size = usize::try_from(header.as_slice().get_uint(FRAME_SIZE_BYTES))?;
 
         self.body_size = Some(body_size);
 
@@ -829,7 +830,11 @@ mod tests {
 
         let mut header = server_ecies.create_header(0x01_0203);
         assert_eq!(client_ecies.read_header(&mut header).unwrap(), 0x01_0203);
-        assert_eq!(&header[..3], &[1, 2, 3]);
+        assert_eq!(
+            &header[..FRAME_SIZE_BYTES],
+            &0x01_0203_u32.to_be_bytes()[4 - FRAME_SIZE_BYTES..]
+        );
+        assert_eq!(&header[FRAME_SIZE_BYTES..FRAME_SIZE_BYTES + 3], &[194, 128, 128]);
     }
 
     fn eip8_test_server_key() -> SecretKey {
@@ -977,12 +982,23 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "frame size exceeds the 24-bit header field")]
+    #[should_panic(expected = "frame size exceeds the frame-size header field")]
     fn write_header_rejects_oversized_frames() {
         let mut client = eip8_test_client();
         let mut server = eip8_test_server();
         server.read_auth(&mut client.create_auth()).unwrap();
         client.read_ack(&mut server.create_ack()).unwrap();
         client.create_header(MAX_FRAME_SIZE + 1);
+    }
+
+    #[cfg(feature = "wide-rlpx-frames")]
+    #[test]
+    fn wide_header_describes_frames_over_16_mib() {
+        let mut client = eip8_test_client();
+        let mut server = eip8_test_server();
+        server.read_auth(&mut client.create_auth()).unwrap();
+        client.read_ack(&mut server.create_ack()).unwrap();
+        let mut header = client.create_header(1 << 24);
+        assert_eq!(server.read_header(&mut header).unwrap(), 1 << 24);
     }
 }
