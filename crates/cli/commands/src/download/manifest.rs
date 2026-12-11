@@ -612,9 +612,8 @@ impl ArchiveSet {
 /// Returns the canonical transaction jar name and range shared by its data file and sidecars.
 pub(super) fn transaction_jar(path: &Path) -> Option<(&str, SegmentRangeInclusive)> {
     let name = path.file_stem()?.to_str()?;
-    let (segment, range) = StaticFileSegment::parse_filename(name)?;
-    (segment == StaticFileSegment::Transactions && segment.filename(&range) == name)
-        .then_some((name, range))
+    let (_, range) = StaticFileSegment::parse_filename(name)?;
+    (StaticFileSegment::Transactions.filename(&range) == name).then_some((name, range))
 }
 
 impl ChunkedArchive {
