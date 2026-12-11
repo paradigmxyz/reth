@@ -655,32 +655,32 @@ where
 
     let blobs_dir = blobs_backup_dir(file_path);
 
-    let saved: Vec<(TransactionOrigin, Recovered<<P::Transaction as PoolTransaction>::Consensus>)> =
-        if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
-            tx_backups
-                .into_iter()
-                .filter_map(|backup| {
-                    let tx_signed =
-                        <P::Transaction as PoolTransaction>::Consensus::decode_2718_exact(
-                            backup.rlp.as_ref(),
-                        )
-                        .ok()?;
-                    Some((backup.origin, tx_signed.try_into_recovered().ok()?))
-                })
-                .collect()
-        } else {
-            let txs_signed: Vec<<P::Transaction as PoolTransaction>::Consensus> =
-                alloy_rlp::Decodable::decode(&mut data.as_slice())?;
+    let mut saved: Vec<(
+        TransactionOrigin,
+        Recovered<<P::Transaction as PoolTransaction>::Consensus>,
+    )> = if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
+        tx_backups
+            .into_iter()
+            .filter_map(|backup| {
+                let tx_signed = <P::Transaction as PoolTransaction>::Consensus::decode_2718_exact(
+                    backup.rlp.as_ref(),
+                )
+                .ok()?;
+                Some((backup.origin, tx_signed.try_into_recovered().ok()?))
+            })
+            .collect()
+    } else {
+        let txs_signed: Vec<<P::Transaction as PoolTransaction>::Consensus> =
+            alloy_rlp::Decodable::decode(&mut data.as_slice())?;
 
-            txs_signed
-                .into_iter()
-                .filter_map(|tx| Some((TransactionOrigin::Local, tx.try_into_recovered().ok()?)))
-                .collect()
-        };
+        txs_signed
+            .into_iter()
+            .filter_map(|tx| Some((TransactionOrigin::Local, tx.try_into_recovered().ok()?)))
+            .collect()
+    };
 
     // The backup is grouped by subpool, so sort by sender nonce to avoid inserting nonce gaps.
     // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
-    let mut saved = saved;
     saved.sort_by_key(|(_, tx)| (tx.signer(), tx.nonce()));
     let mut num_txs = 0;
     let mut saved = saved.into_iter().peekable();
@@ -771,7 +771,14 @@ fn blobs_backup_dir(file_path: &Path) -> PathBuf {
 // Writes the sidecar or sampled cells of blob transaction `hash` into `dir`, returning whether it
 // was saved.
 fn save_sidecar(blob_store: &dyn BlobStore, dir: &Path, hash: TxHash) -> bool {
-    let Ok(Some(sidecar)) = StoredSidecar::load(blob_store, hash) else { return false };
+    // Cells come first, as `load` would rebuild the blobs of a recoverable sample.
+    let cells = blob_store.get_cell_sidecar(hash).ok().flatten();
+    let Some(sidecar) = cells
+        .map(StoredSidecar::Cells)
+        .or_else(|| StoredSidecar::load(blob_store, hash).ok().flatten())
+    else {
+        return false
+    };
     reth_fs_util::create_dir_all(dir)
         .and_then(|_| reth_fs_util::write(dir.join(hash.to_string()), sidecar.encode()))
         .inspect_err(|err| warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar"))
