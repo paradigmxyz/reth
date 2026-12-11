@@ -715,13 +715,13 @@ where
         warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
     }
     let AllPoolTransactions { pending, queued } = pool.all_transactions();
-    let transactions = pending
+    let saved = pending
         .iter()
         .chain(&queued)
-        .filter(|tx| {
-            tx.is_eip4844() && save_sidecar(&*blob_store, &blobs_dir, *tx.hash()) ||
-                tx.origin == TransactionOrigin::Local
-        })
+        .filter(|tx| tx.is_eip4844() || tx.origin == TransactionOrigin::Local)
+        .collect::<Vec<_>>();
+    let transactions = saved
+        .iter()
         .map(|tx| TxBackup { rlp: tx.encoded_2718_consensus(), origin: tx.origin })
         .collect::<Vec<_>>();
     if transactions.is_empty() {
@@ -740,13 +740,16 @@ where
     info!(target: "txpool", txs_file =?file_path, num_txs=%transactions.len(), "Saving current transactions");
     let parent_dir = file_path.parent().map(std::fs::create_dir_all).transpose();
 
-    match parent_dir.map(|_| reth_fs_util::write(file_path, json_data)) {
-        Ok(_) => {
-            info!(target: "txpool", txs_file=?file_path, "Wrote transactions to file");
-        }
-        Err(err) => {
-            warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write transactions to file");
-        }
+    if let Err(err) = parent_dir.map(|_| reth_fs_util::write(file_path, json_data)) {
+        warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write transactions to file");
+        return
+    }
+    info!(target: "txpool", txs_file=?file_path, "Wrote transactions to file");
+
+    // Sidecars go last so a shutdown deadline hit while writing them still keeps the file, whose
+    // blob transactions without a sidecar are skipped on restore.
+    for tx in saved.iter().filter(|tx| tx.is_eip4844()) {
+        save_sidecar(&*blob_store, &blobs_dir, *tx.hash());
     }
 }
 
@@ -768,21 +771,21 @@ fn blobs_backup_dir(file_path: &Path) -> PathBuf {
     file_path.with_extension("blobs")
 }
 
-// Writes the sidecar or sampled cells of blob transaction `hash` into `dir`, returning whether it
-// was saved.
-fn save_sidecar(blob_store: &dyn BlobStore, dir: &Path, hash: TxHash) -> bool {
+// Writes the sidecar or sampled cells of blob transaction `hash` into `dir`.
+fn save_sidecar(blob_store: &dyn BlobStore, dir: &Path, hash: TxHash) {
     // Cells come first, as `load` would rebuild the blobs of a recoverable sample.
     let cells = blob_store.get_cell_sidecar(hash).ok().flatten();
     let Some(sidecar) = cells
         .map(StoredSidecar::Cells)
         .or_else(|| StoredSidecar::load(blob_store, hash).ok().flatten())
     else {
-        return false
+        return
     };
-    reth_fs_util::create_dir_all(dir)
+    if let Err(err) = reth_fs_util::create_dir_all(dir)
         .and_then(|_| reth_fs_util::write(dir.join(hash.to_string()), sidecar.encode()))
-        .inspect_err(|err| warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar"))
-        .is_ok()
+    {
+        warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar");
+    }
 }
 
 /// A transaction backup that is saved as json to a file for
