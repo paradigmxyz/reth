@@ -628,22 +628,6 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
     // rebuilt, then resolves to the account data at that root. Using the real last account hash
     // as the limit forces a hash-limit stop, so a proof is still expected.
     let limit = expected.last().unwrap().0;
-    let unbuilt = reth_concurrency::_async::time::timeout(
-        Duration::from_secs(5),
-        fetch.get_account_range(request(1, retained_root, limit)),
-    )
-    .await
-    .expect("request should not hang")
-    .unwrap()
-    .into_data();
-    assert_eq!(
-        unbuilt,
-        SnapResponse::AccountRange(AccountRangeMessage {
-            request_id: 1,
-            accounts: Vec::new(),
-            proof: Vec::new(),
-        })
-    );
     let response = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
         loop {
             let response = fetch
@@ -651,7 +635,8 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
                 .await
                 .unwrap()
                 .into_data();
-            if response != unbuilt {
+            if !matches!(&response, SnapResponse::AccountRange(range) if range.accounts.is_empty())
+            {
                 break response
             }
         }

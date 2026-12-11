@@ -97,8 +97,8 @@ pub const SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Maximum number of `snap/2` account and storage range requests served at once.
 ///
-/// Serving an old root rewinds its state, so these requests run off the handler task and are capped
-/// to keep them from starving other blocking work.
+/// Serving an old root can rewind the trie block by block, so these requests run off the handler
+/// task and are capped to keep them from starving other blocking work.
 const MAX_CONCURRENT_STATE_RANGE_REQUESTS: usize = 2;
 
 /// Maximum number of `snap/2` range requests waiting for a serving slot, one per peer.
@@ -562,10 +562,9 @@ where
     /// Handles `snap/2` (EIP-8189) requests.
     ///
     /// `GetAccountRange`/`GetStorageRanges` are hash-native throughout and served from retained
-    /// canonical roots via [`StateRangeProviderFactory`], on blocking tasks. A root whose trie
-    /// history must be rebuilt first is answered empty and rebuilt in the background, so that
-    /// peers choosing old roots can't hold the serving slots. `GetByteCodes` is content-addressed
-    /// and independent of any particular state root, so it's served directly.
+    /// canonical roots via [`StateRangeProviderFactory`], on blocking tasks; roots that must be
+    /// rebuilt first are answered empty. `GetByteCodes` is content-addressed and independent of
+    /// any particular state root, so it's served directly.
     /// `GetBlockAccessLists` is answered from the same [`BalProvider`] store eth71's
     /// `GetBlockAccessLists` uses, since both serve the same underlying data.
     fn on_snap_request(
@@ -767,21 +766,18 @@ where
 /// start waits in a queue of at most [`MAX_QUEUED_STATE_RANGE_REQUESTS`], one place per peer, for
 /// at most [`STATE_RANGE_REQUEST_QUEUE_TIMEOUT`].
 ///
-/// A request whose root needs its trie history rebuilt is answered empty, and the root is rebuilt
-/// on a task of its own, one root at a time and oldest first, for the peer's retry to be served.
-/// A rebuild takes seconds, so peers choosing roots no one else serves would otherwise hold every
-/// slot. At most [`MAX_QUEUED_STATE_RANGE_REQUESTS`] roots wait, one per peer.
+/// A root whose trie history must be rebuilt, which takes seconds, is answered empty and rebuilt
+/// on its own task, one at a time, so that peers choosing such roots can't hold the slots.
 #[derive(Debug, Default)]
 struct StateRangeRequests {
-    /// Requests being served on blocking tasks, with the peer each belongs to. A task returns the
-    /// root of a request it answered empty because the root's trie history must be rebuilt.
+    /// Requests being served on blocking tasks, with their peer. A task returns its root if that
+    /// root must be rebuilt.
     tasks: Vec<(PeerId, JoinHandle<Option<B256>>)>,
     /// Requests waiting for a slot in `tasks`, oldest first.
     queue: VecDeque<IncomingStateRangeRequest>,
     /// Wakes the handler when the oldest queued request times out.
     queue_timeout: Option<Pin<Box<Sleep>>>,
-    /// Roots to rebuild, oldest first, with the peer whose request queued each. The front one is
-    /// being rebuilt while `rebuild` runs.
+    /// Roots to rebuild, oldest first and at most one per peer. The front one is being rebuilt.
     rebuilds: VecDeque<(PeerId, B256)>,
     /// Rebuilds the front of `rebuilds` on a blocking task.
     rebuild: Option<JoinHandle<()>>,
@@ -921,8 +917,8 @@ impl StateRangeRequests {
         }
     }
 
-    /// Frees the slots of finished tasks and starts queued requests, oldest first, in their place.
-    /// Queues the roots finished tasks need rebuilt, and advances the rebuilds.
+    /// Frees the slots of finished tasks and starts queued requests, oldest first, in their place,
+    /// and advances the rebuilds.
     ///
     /// Registers `cx` to be woken when a task or rebuild finishes, or the oldest queued request
     /// times out.
@@ -2079,7 +2075,6 @@ mod tests {
                 response_bytes: SOFT_RESPONSE_LIMIT as u64,
             })
         };
-        let served = |response: RequestResult<SnapResponse>| matches!(response, Ok(SnapResponse::AccountRange(AccountRangeMessage { accounts, .. })) if accounts.len() == 1);
 
         // Peers choosing unbuilt roots are answered empty before any rebuild runs.
         for (byte, root) in (1..).zip(unbuilt) {
@@ -2106,13 +2101,11 @@ mod tests {
         .await
         .expect("built root must be served and unbuilt roots rebuilt")
         .unwrap();
-        assert!(served(response));
+        assert!(matches!(
+            response,
+            Ok(SnapResponse::AccountRange(AccountRangeMessage { accounts, .. })) if accounts.len() == 1
+        ));
         assert_eq!(provider.snap_state_rebuilds(), unbuilt);
-
-        // The retry of a rebuilt root is served.
-        let (response, rx) = oneshot::channel();
-        handler.on_snap_request(PeerId::repeat_byte(1), request(unbuilt[0]), response);
-        assert!(served(rx.await.unwrap()));
     }
 
     #[test]

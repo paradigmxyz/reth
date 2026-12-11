@@ -260,10 +260,8 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         self
     }
 
-    /// Retains the trie reverts this builder accumulates in a small set of recently used ranges,
-    /// apart from the changeset cache the engine shares.
-    ///
-    /// Use it for anchors that peers choose and request repeatedly, such as snap range roots.
+    /// Retains accumulated trie reverts in a small set of recently used ranges instead of the
+    /// shared changeset cache, for anchors peers choose such as snap range roots.
     pub const fn with_bounded_trie_revert_caching(mut self) -> Self {
         self.trie_revert_caching = TrieRevertCaching::Bounded;
         self

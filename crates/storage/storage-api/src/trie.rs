@@ -110,14 +110,10 @@ pub trait StateRangeProvider {
 #[auto_impl::auto_impl(&, Arc)]
 pub trait StateRangeProviderFactory {
     /// Returns a view pinned to `state_root`, or `None` if that root is not retained.
-    ///
-    /// The first read of the view rebuilds the trie history it needs, which can take seconds,
-    /// unless [`Self::state_range_rebuild_required`] returns `false`.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>>;
 
-    /// Returns whether reading a view of `state_root` would first rebuild its trie history.
-    ///
-    /// Only the most recently rebuilt roots stay retained, so this can become `true` again.
+    /// Returns whether the first read of a view of `state_root` rebuilds its trie history, which
+    /// can take seconds. Only recently rebuilt roots stay retained.
     fn state_range_rebuild_required(&self, _state_root: B256) -> ProviderResult<bool> {
         Ok(false)
     }
