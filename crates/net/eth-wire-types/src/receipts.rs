@@ -219,8 +219,10 @@ mod tests {
     use super::*;
     use crate::{message::RequestPair, GetReceipts, Receipts};
     use alloy_consensus::{ReceiptEnvelope, TxType};
-    use alloy_eips::eip8141::{FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus};
-    use alloy_primitives::{b256, hex, Address, Bloom, Log};
+    use alloy_eips::eip8141::{
+        ssz::Ssz, FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus,
+    };
+    use alloy_primitives::{b256, hex, Address, Bloom, Log, B256};
     use alloy_rlp::{Decodable, Encodable};
 
     #[test]
@@ -529,6 +531,50 @@ mod tests {
             }
             assert_frame_receipt_length_is_enforced::<Receipts70>(&expected, receipts.len());
         }
+    }
+
+    #[test]
+    fn frame_receipt_matches_spec_vector() {
+        // The receipt of the spec's `test_receipts`, with its eth/69 bytes serialized outside reth.
+        let log = Log::new_unchecked(
+            Address::repeat_byte(0x22),
+            vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+            hex!("0080ff").into(),
+        );
+        let payload = FrameReceiptPayload {
+            cumulative_gas_used: 121_000,
+            payer: Address::repeat_byte(0x11),
+            frame_receipts: [
+                (FrameStatus::Success, 8_000, 0, vec![]),
+                (FrameStatus::Success, 41_000, 32_000, vec![log.clone(), log]),
+                (FrameStatus::Failure, 30_000, 0, vec![]),
+                (FrameStatus::SkippedAtomicBatch, 0, 0, vec![]),
+            ]
+            .into_iter()
+            .map(|(status, execution, state, logs)| FrameReceipt {
+                status,
+                gas_used: FrameGasUsed { execution, state },
+                logs,
+            })
+            .collect(),
+        };
+        assert_eq!(
+            payload.tree_root(),
+            b256!("3f3e7983830488e65ac01775115047df92b1d644a089de428c2235f4124ea779")
+        );
+        let receipt = Receipt::from(ReceiptEnvelope::Eip8141(payload.into()));
+        let expected = hex!(
+            "f9015306b9014f01a8d80100000000001111111111111111111111111111111111111111200000001000000026000000"
+            "02010000180100000101401f000000000000000000000000000015000000010128a0000000000000007d000000000000"
+            "15000000080000006700000022222222222222222222222222222222222222221c0000005c0000000000000000000000"
+            "000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000"
+            "00000000000000020080ff22222222222222222222222222222222222222221c0000005c000000000000000000000000"
+            "000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000"
+            "000000000000020080ff0100307500000000000000000000000000001500000001020000000000000000000000000000"
+            "000015000000"
+        );
+        assert_eq!(alloy_rlp::encode(&receipt), expected);
+        assert_eq!(Receipt::decode(&mut expected.as_slice()).unwrap(), receipt);
     }
 
     // Returns the eth/69 encodings of the frame and ordinary receipts, concatenated.
