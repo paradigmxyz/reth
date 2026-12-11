@@ -11,13 +11,15 @@
 //! change does to individual slots, so other arena operations can reuse them.
 
 use super::{
-    collapse_done, collapse_req,
+    branch_encoded, branch_of, branch_ready, cached_ref, child_shape, collapse_done, collapse_req,
+    is_cached, leaf_step, masks_only, node_shape, same_shape, shape_eq, trie_shape,
     cursor::{branch_idx_spec, head_linked, parent_branch_slot, pop_nodes, pop_req, ArenaCursor, ArenaCursorStackEntry},
     ext_child_slot,
     node_arena::tag_bound,
     node_state_spec, removed_from, short_key_of, split_done, split_req, ArenaSparseNode,
     ArenaSparseNodeState, ExtensionChild, Index, NodeArena,
 };
+use crate::TrieNodeEpoch;
 use crate::verus::cpl;
 use alloy_trie::verus::rlp::small_items;
 use vstd::prelude::*;
@@ -332,6 +334,265 @@ pub(super) proof fn lemma_removed_counts(a: NodeArena, a1: NodeArena, c: ArenaCu
     a.lemma_dom_bound(h);
     assert forall|i: nat| i != h implies #[trigger] leaf_node(a1, i) == leaf_node(a, i) by {}
     lemma_counts_at(a, a1, h);
+}
+
+// Hashing leaves no dirty leaf behind. A dirty node's parent is dirty too (`dirty_up`): an update
+// dirties the nodes on its path when the cursor pops. The hash walk descends into every node that
+// is not cached, and caches a node only after its children, so it keeps `dirty_up` and caches the
+// root. When every node hangs below the root (`rooted`), a dirty node would make the root dirty,
+// so none is left.
+
+/// The node at `i` is dirty.
+pub(super) open spec fn is_dirty(a: NodeArena, i: nat) -> bool {
+    node_state_spec(a.nodes_view()[i]) == Some(ArenaSparseNodeState::Dirty)
+}
+
+/// The arena holds a dirty node at `i`.
+pub(super) open spec fn dirty_in(a: NodeArena, i: nat) -> bool {
+    a.nodes_view().contains_key(i) && is_dirty(a, i)
+}
+
+/// The node at `p` is dirty, or none of its revealed children is.
+pub(super) open spec fn dirty_up_at(a: NodeArena, p: nat) -> bool {
+    is_dirty(a, p) || match a.nodes_view()[p] {
+        ArenaSparseNode::Branch(b) => forall|k: int| 0 <= k < small_items(b.children).len()
+            && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+            ==> !dirty_in(a, small_items(b.children)[k].slot()),
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => !dirty_in(a, c.slot()),
+        _ => true,
+    }
+}
+
+/// Every dirty node's parent is dirty.
+pub(super) open spec fn dirty_up(a: NodeArena) -> bool {
+    forall|p: nat| #[trigger] a.nodes_view().contains_key(p) ==> dirty_up_at(a, p)
+}
+
+/// The node at `x` is a revealed child of the node at `p`.
+pub(super) open spec fn child_of(a: NodeArena, p: nat, x: nat) -> bool {
+    match a.nodes_view()[p] {
+        ArenaSparseNode::Branch(b) => exists|k: int| 0 <= k < small_items(b.children).len()
+            && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+            && small_items(b.children)[k].slot() == x,
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => c.slot() == x,
+        _ => false,
+    }
+}
+
+/// Some node of the arena has the node at `x` as a revealed child.
+pub(super) open spec fn has_parent(a: NodeArena, x: nat) -> bool {
+    exists|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+}
+
+/// Every node but the root is some node's revealed child, so every node hangs below the root.
+pub(super) open spec fn rooted(a: NodeArena, root: nat) -> bool {
+    forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != root ==> has_parent(a, x)
+}
+
+/// A step of the hash walk keeps `dirty_up` when it changes only states, dirties nothing, and
+/// leaves every node it cleans with clean children.
+pub(super) proof fn lemma_dirty_up_step(a: NodeArena, a2: NodeArena)
+    requires
+        same_shape(a, a2),
+        dirty_up(a),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_dirty(a2, i) ==> is_dirty(a, i),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_dirty(a, i) ==> dirty_up_at(a2, i),
+    ensures
+        dirty_up(a2),
+{
+    assert forall|p: nat| #[trigger] a2.nodes_view().contains_key(p) implies dirty_up_at(a2, p) by {
+        assert(a.nodes_view().contains_key(p));
+        if !is_dirty(a2, p) && !is_dirty(a, p) {
+            assert(dirty_up_at(a, p));
+            assert(shape_eq(a.nodes_view()[p], a2.nodes_view()[p]));
+            match a.nodes_view()[p] {
+                ArenaSparseNode::Branch(b) => {
+                    let b2 = a2.nodes_view()[p].branch_spec();
+                    assert forall|k: int| 0 <= k < small_items(b2.children).len()
+                        && !(#[trigger] small_items(b2.children)[k]).is_blinded_spec()
+                        implies !dirty_in(a2, small_items(b2.children)[k].slot()) by {
+                        let x = small_items(b.children)[k].slot();
+                        assert(!dirty_in(a, x));
+                        if a2.nodes_view().contains_key(x) {
+                            assert(a.nodes_view().contains_key(x));
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// Caching a leaf, an empty root or an extension over a blinded branch keeps `dirty_up`.
+pub(super) proof fn lemma_dirty_up_one(a: NodeArena, a2: NodeArena, x: nat)
+    requires
+        dirty_up(a),
+        a.nodes_view().contains_key(x),
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= a.nodes_view().insert(x, a2.nodes_view()[x]),
+        shape_eq(a.nodes_view()[x], a2.nodes_view()[x]),
+        is_cached(a2.nodes_view()[x]) || a2.nodes_view()[x] == a.nodes_view()[x],
+        a.nodes_view()[x] is Leaf || a.nodes_view()[x] is EmptyRoot
+            || a.nodes_view()[x] matches ArenaSparseNode::Extension { child: ExtensionChild::Blinded(_), .. },
+    ensures
+        dirty_up(a2),
+{
+    assert(same_shape(a, a2)) by {
+        assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+            implies shape_eq(a.nodes_view()[i], a2.nodes_view()[i]) by {}
+    }
+    lemma_dirty_up_step(a, a2);
+}
+
+/// Encoding a branch keeps `dirty_up`: the branch and its extension are cached only once every
+/// child is.
+pub(super) proof fn lemma_dirty_up_branch(a: NodeArena, a2: NodeArena, idx: Index, new_epoch: TrieNodeEpoch)
+    requires
+        dirty_up(a),
+        branch_ready(a, idx),
+        branch_encoded(a, a2, idx, new_epoch),
+        a2.blinded_view() =~= a.blinded_view(),
+    ensures
+        dirty_up(a2),
+{
+    let b = branch_of(a, idx);
+    let ob = a.nodes_view()[b.slot()].branch_spec();
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+        implies shape_eq(a.nodes_view()[i], a2.nodes_view()[i])
+        && (is_dirty(a2, i) ==> is_dirty(a, i))
+        && (is_dirty(a, i) ==> dirty_up_at(a2, i)) by {
+        if i != idx.slot() && i != b.slot() {
+            assert(leaf_step(a.nodes_view()[i], a2.nodes_view()[i], new_epoch));
+        } else if i == b.slot() {
+            let nb = a2.nodes_view()[i].branch_spec();
+            assert forall|k: int| 0 <= k < small_items(nb.children).len()
+                && !(#[trigger] small_items(nb.children)[k]).is_blinded_spec()
+                implies !dirty_in(a2, small_items(nb.children)[k].slot()) by {
+                assert(cached_ref(a2, small_items(ob.children)[k]) is Some);
+            }
+        }
+    }
+    assert(same_shape(a, a2));
+    lemma_dirty_up_step(a, a2);
+}
+
+/// Changing a branch's trie-update masks keeps `dirty_up`.
+pub(super) proof fn lemma_dirty_up_masks(a: NodeArena, a2: NodeArena, b: nat)
+    requires
+        dirty_up(a),
+        masks_only(a, a2, b),
+    ensures
+        dirty_up(a2),
+{
+    assert(same_shape(a, a2)) by {
+        assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i)
+            implies shape_eq(a.nodes_view()[i], a2.nodes_view()[i]) by {}
+    }
+    lemma_dirty_up_step(a, a2);
+}
+
+/// Changing only states keeps every node below the root.
+pub(super) proof fn lemma_rooted_shape(a: NodeArena, a2: NodeArena, root: nat)
+    requires
+        rooted(a, root),
+        same_shape(a, a2),
+    ensures
+        rooted(a2, root),
+{
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && x != root implies has_parent(a2, x) by {
+        let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x);
+        assert(shape_eq(a.nodes_view()[p], a2.nodes_view()[p]));
+        match a.nodes_view()[p] {
+            ArenaSparseNode::Branch(b) => {
+                let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                    && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                    && small_items(b.children)[k].slot() == x;
+                let b2 = a2.nodes_view()[p].branch_spec();
+                assert(small_items(b2.children)[k] == small_items(b.children)[k]);
+                assert(child_of(a2, p, x));
+            },
+            _ => {
+                assert(child_of(a2, p, x));
+            },
+        }
+    }
+}
+
+/// How far below the top of the trie the node at `i` sits: a parent always ranks lower than its
+/// revealed child.
+pub(super) open spec fn up_rank(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> nat {
+    2 * dm[i] + if a.nodes_view()[i] is Extension { 0nat } else { 1nat }
+}
+
+/// With every node below a clean root and every dirty node's parent dirty, no node is dirty.
+pub(super) proof fn lemma_none_dirty(a: NodeArena, dm: IMap<nat, nat>, root: nat, x: nat)
+    requires
+        trie_shape(a, dm),
+        rooted(a, root),
+        dirty_up(a),
+        !is_dirty(a, root),
+        a.nodes_view().contains_key(x),
+    ensures
+        !is_dirty(a, x),
+    decreases up_rank(a, dm, x),
+{
+    if x != root {
+        assert(has_parent(a, x));
+        let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x);
+        assert(node_shape(a, dm, p));
+        assert(dirty_up_at(a, p));
+        match a.nodes_view()[p] {
+            ArenaSparseNode::Branch(b) => {
+                let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                    && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                    && small_items(b.children)[k].slot() == x;
+                assert(child_shape(a, dm, p, small_items(b.children)[k]));
+            },
+            _ => {},
+        }
+        lemma_none_dirty(a, dm, root, p);
+    }
+}
+
+/// With every node below a clean root and every dirty node's parent dirty, no leaf is dirty.
+pub(super) proof fn lemma_dirty_count_zero(a: NodeArena, dm: IMap<nat, nat>, root: nat)
+    requires
+        trie_shape(a, dm),
+        rooted(a, root),
+        dirty_up(a),
+        !is_dirty(a, root),
+    ensures
+        dirty_count(a) == 0,
+{
+    assert(slots_where(dirty_pred(a)) =~= Set::<nat>::empty()) by {
+        assert forall|i: nat| !(#[trigger] slots_where(dirty_pred(a)).contains(i)) by {
+            if is_dirty_leaf(a, i) {
+                lemma_none_dirty(a, dm, root, i);
+            }
+        }
+    }
+}
+
+/// What hashing leaves of the counts: a walk that changed only states, kept `dirty_up` and cached
+/// the root keeps every node below the root and leaves no dirty leaf.
+pub(super) proof fn lemma_hash_counts(a0: NodeArena, a: NodeArena, dm: IMap<nat, nat>, root: nat)
+    requires
+        same_shape(a0, a),
+        trie_shape(a, dm),
+        a.nodes_view().contains_key(root),
+        is_cached(a.nodes_view()[root]),
+        dirty_up(a0) ==> dirty_up(a),
+    ensures
+        rooted(a0, root) ==> rooted(a, root),
+        rooted(a0, root) && dirty_up(a0) ==> dirty_count(a) == 0,
+{
+    if rooted(a0, root) {
+        lemma_rooted_shape(a0, a, root);
+        if dirty_up(a0) {
+            lemma_dirty_count_zero(a, dm, root);
+        }
+    }
 }
 
 } // verus!

@@ -61,8 +61,9 @@ use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
     count_proofs::{
-        b2i, collapse_clean_leaf, dirty_count, head_clean_leaf, leaf_count, lemma_collapse_counts,
-        lemma_counts_at, lemma_counts_at2, lemma_removed_counts,
+        b2i, collapse_clean_leaf, dirty_count, dirty_up, head_clean_leaf, leaf_count,
+        lemma_collapse_counts, lemma_counts_at, lemma_counts_at2, lemma_dirty_up_branch,
+        lemma_dirty_up_masks, lemma_dirty_up_one, lemma_hash_counts, lemma_removed_counts, rooted,
     },
     crate::verus::{cpl, lemma_cpl, trace},
     alloy_trie::verus::{
@@ -620,6 +621,9 @@ fn record_branch_update(
         same_shape(*old(arena), *final(arena)),
         sub_inv(*old(arena), root, nibbles(base_path).len())
             ==> sub_inv(*final(arena), root, nibbles(base_path).len()),
+        rooted(*old(arena), root.slot()) ==> rooted(*final(arena), root.slot()),
+        dirty_up(*old(arena)) ==> dirty_up(*final(arena)),
+        rooted(*old(arena), root.slot()) && dirty_up(*old(arena)) ==> dirty_count(*final(arena)) == 0,
 ))]
 fn hash_trie(
     arena: &mut NodeArena,
@@ -651,6 +655,10 @@ fn hash_trie(
             lemma_ext_step(a0, *arena, dm, root, new_epoch);
             lemma_ref_eq(a0, *arena, dm, root.slot());
             lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+            if dirty_up(a0) {
+                lemma_dirty_up_one(a0, *arena, root.slot());
+            }
+            lemma_hash_counts(a0, *arena, dm, root.slot());
         }
         let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
         else {
@@ -674,6 +682,10 @@ fn hash_trie(
                     assert(a0.nodes_view().contains_key(i));
                 }
                 lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                if dirty_up(a0) {
+                    lemma_dirty_up_one(a0, *arena, root.slot());
+                }
+                lemma_hash_counts(a0, *arena, dm, root.slot());
             }
             return rlp_node;
         }
@@ -693,6 +705,10 @@ fn hash_trie(
                 }
                 lemma_ref_eq(a0, *arena, dm, root.slot());
                 lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                if dirty_up(a0) {
+                    lemma_dirty_up_one(a0, *arena, root.slot());
+                }
+                lemma_hash_counts(a0, *arena, dm, root.slot());
             }
             return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
         }
@@ -703,6 +719,7 @@ fn hash_trie(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                    lemma_hash_counts(a0, *arena, dm, root.slot());
                 }
                 return rlp_node;
             }
@@ -730,6 +747,7 @@ fn hash_trie(
             dm[root.slot()] == nibbles(base_path).len(),
             hash_walk(*arena, dm, root, cursor.entries(), cursor.pending_pop()),
             walk_open(*arena, cursor.entries(), cursor.pending_pop()),
+            dirty_up(a0) ==> dirty_up(*arena),
         ensures
             is_cached(arena.nodes_view()[root.slot()]),
         decreases uncached_below(*arena, tag_bound()),
@@ -793,6 +811,9 @@ fn hash_trie(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_ext_step(a1, *arena, dm, idx, new_epoch);
+                    if dirty_up(a0) {
+                        lemma_dirty_up_one(a1, *arena, idx.slot());
+                    }
                     lemma_evolves_trans(a0, a1, *arena);
                     lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
                     lemma_walk_progress(a1, *arena, idx.slot());
@@ -832,6 +853,9 @@ fn hash_trie(
             let ghost a2 = *arena;
             lemma_branch_step(a1, a2, dm, head_idx, new_epoch);
             assert(node_shape(a2, dm, head_idx.slot()));
+            if dirty_up(a0) {
+                lemma_dirty_up_branch(a1, a2, head_idx, new_epoch);
+            }
         }
         record_branch_update(
             arena,
@@ -846,6 +870,9 @@ fn hash_trie(
         proof! {
             let b = branch_idx_spec(a2, head_idx)->Some_0;
             lemma_masks_step(a2, *arena, dm, b.slot());
+            if dirty_up(a0) {
+                lemma_dirty_up_masks(a2, *arena, b.slot());
+            }
             lemma_evolves_trans(a1, a2, *arena);
             lemma_evolves_trans(a0, a1, *arena);
             lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
@@ -869,6 +896,7 @@ fn hash_trie(
     proof! {
         lemma_ref_eq(a0, *arena, dm, root.slot());
         lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+        lemma_hash_counts(a0, *arena, dm, root.slot());
     }
     rlp_node.clone()
 }
