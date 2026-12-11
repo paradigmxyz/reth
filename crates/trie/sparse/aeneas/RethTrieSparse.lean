@@ -9,3 +9,5 @@ import RethTrieSparse.Axioms
 import RethTrieSparse.Spec.UpdAbstract
 import RethTrieSparse.Spec.UpdArena
 import RethTrieSparse.Spec.UpdSeek
+import RethTrieSparse.Spec.UpdLift
+import RethTrieSparse.Spec.UpdLeaf
