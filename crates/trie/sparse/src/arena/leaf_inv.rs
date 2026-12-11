@@ -92,6 +92,7 @@ pub(super) proof fn lemma_update_value_inv(a: NodeArena, a2: NodeArena, c: Arena
         a2.nodes_view()[c.entries().last().idx().slot()] matches ArenaSparseNode::Leaf { key, state, .. }
             && nibbles(key) == short_key_of(a.nodes_view()[c.entries().last().idx().slot()]) && state is Dirty,
     ensures
+        super::update_proofs::real_nodes(a) ==> super::update_proofs::real_nodes(a2),
         upd_inv(a2, c, dm, pm),
 {
     let s = c.entries();
@@ -146,6 +147,7 @@ pub(super) proof fn lemma_empty_root_inv(a: NodeArena, a2: NodeArena, c: ArenaCu
         a2.nodes_view()[c.entries().last().idx().slot()] matches ArenaSparseNode::Leaf { key, state, .. }
             && c.entries().last().plen() + nibbles(key).len() == 64 && state is Dirty,
     ensures
+        super::update_proofs::real_nodes(a) ==> super::update_proofs::real_nodes(a2),
         upd_inv(a2, c, dm, pm),
 {
     let s = c.entries();
@@ -319,6 +321,7 @@ pub(super) proof fn lemma_insert_child_inv(a: NodeArena, a2: NodeArena, c: Arena
                 ==> a2.nodes_view()[i] == a.nodes_view()[i]
         }),
     ensures
+        super::update_proofs::real_nodes(a) ==> super::update_proofs::real_nodes(a2),
         upd_inv_some(a2, c),
 {
     let s = c.entries();

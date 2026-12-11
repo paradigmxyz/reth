@@ -2124,6 +2124,7 @@ pub(super) open spec fn collapse_ctx(
     &&& removed_from(a, a1, c, c1)
     &&& popc(a1.nodes_view()[parent_branch_slot(a, c)].branch_spec().state_mask@) == 1
     &&& super::collapse_req(a1, c1)
+    &&& !(a1.nodes_view()[super::collapse_survivor(a1, c1)] is Subtrie)
     &&& collapse_done(a1, a2, c1, n2, root, root2)
     &&& a2.wf()
 }
@@ -2394,6 +2395,8 @@ proof fn lemma_collapse_r(
     let pf = ek.push(jn as u8);
     let qp = p.skip(s[n - 2].plen() as int);
     let oc = a.nodes_view()[ch];
+    assert(super::collapse_survivor(a1, c1) == ch);
+    assert(!(oc is Subtrie));
     assert(s.last() == s[n - 1]);
     assert(stack_labeled(a, s, dm));
     assert(node_shape(a, dm, pe));
@@ -2640,6 +2643,7 @@ pub(super) proof fn lemma_remove_look(
         nibbles(c.path_spec()).len() == 64,
         super::update_proofs::seek_result(a, c, c.path_spec(), super::cursor::SeekResult::RevealedLeaf),
         remove_req(a, c),
+        super::no_subtrie_sibling(a, c),
         remove_done(a, a2, c, c2, root, root2),
         a2.wf(),
         c.entries()[0].idx() == root,
@@ -2659,6 +2663,7 @@ pub(super) proof fn lemma_remove_look(
         let b = parent_branch_slot(a, c);
         if popc(a1.nodes_view()[b].branch_spec().state_mask@) == 1 {
             let n2 = c2.entries().last().idx();
+            super::lemma_remove_collapse_req(a, a1, c, c1, dm);
             assert(collapse_ctx(a, a1, a2, c, c1, dm, pm, n2, root, root2));
             assert forall|r: Seq<u8>| #[trigger] look(a2, n2.slot(), r) == if r == nibbles(c.path_spec()).skip(s[n - 2].plen() as int) {
                 Ok(None::<Seq<u8>>)

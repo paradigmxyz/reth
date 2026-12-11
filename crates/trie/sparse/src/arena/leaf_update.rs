@@ -76,7 +76,7 @@ pub(super) proof fn lemma_head_facts(a: NodeArena, c: ArenaCursor, dm: IMap<nat,
             &&& dm.contains_key(h)
             &&& dm[h] == s.last().plen()
             &&& node_shape(a, dm, h)
-            &&& !(a.nodes_view()[h] is Subtrie)
+            &&& real_nodes(a) ==> !(a.nodes_view()[h] is Subtrie)
             &&& s.last().plen() <= nibbles(c.path_spec()).len()
             &&& s.len() >= 2 ==> head_linked(a, c)
         }),
@@ -314,11 +314,13 @@ proof fn lemma_split_pre(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: I
         old(cursor).entries()[0].idx() == *old(root),
         seek_result(*old(arena), *old(cursor), *full_path, find_result),
         !(find_result is Blinded),
+        !(find_result is RevealedSubtrie),
         find_result is Diverged ==> !blinded_ext(*old(arena), old(cursor).entries().last().idx().slot()),
         on_path(*old(arena), *old(cursor)),
         canon(*old(arena)),
     ensures
         upd_inv_some(*final(arena), *final(cursor)),
+        real_nodes(*old(arena)) ==> real_nodes(*final(arena)),
         on_path(*final(arena), *final(cursor)),
         canon(*final(arena)),
         new_look(
@@ -505,6 +507,7 @@ pub(super) fn upsert_leaf_at(
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         upd_inv_some(*old(arena), *old(cursor)),
+        real_nodes(*old(arena)),
         old(arena).room() >= 3,
         nibbles(*full_path).len() == 64,
         old(cursor).entries()[0].idx() == *old(root),
@@ -514,6 +517,7 @@ pub(super) fn upsert_leaf_at(
         canon(*old(arena)),
     ensures
         upd_inv_some(*final(arena), *final(cursor)),
+        real_nodes(*final(arena)),
         on_path(*final(arena), *final(cursor)),
         canon(*final(arena)),
         ({
@@ -562,6 +566,7 @@ pub(super) fn apply_leaf_update(
         }
         assert(c1.entries().last() == c1.entries()[c1.entries().len() - 1]);
         assert(super::cursor::stack_labeled(a1, c1.entries(), dm));
+        super::update_proofs::lemma_real_shape(*old(arena), a1);
         assert(real_nodes(a1));
     }
     let blinded = match find_result {
@@ -616,6 +621,7 @@ pub(super) fn apply_leaf_update(
                 remove_revealed_leaf(arena, cursor, root, updates);
             #[cfg(verus_keep_ghost)]
             proof! {
+                super::lemma_real_no_subtrie_sibling(a1, c1);
                 lemma_remove_step(a1, *arena, c1, *cursor, dm, pm, root1, *root);
                 lemma_canon_remove(a1, *arena, c1, *cursor, root1, *root, dm, pm);
                 lemma_remove_on_path(a1, *arena, c1, *cursor, dm, pm, root1, *root);
@@ -704,6 +710,7 @@ pub(super) fn apply_leaf_updates(
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_reset_inv(*arena, *cursor, *root, nibbles(path).len());
+        super::update_proofs::lemma_sub_real(*arena, *root, nibbles(path).len());
         super::update_proofs::lemma_sub_canon(*arena, *root, nibbles(path).len());
         assert(nibbles(path).take(nibbles(path).len() as int) =~= nibbles(path));
     }
@@ -712,6 +719,7 @@ pub(super) fn apply_leaf_updates(
         invariant
             idx <= sorted_updates@.len(),
             upd_inv_some(*arena, *cursor),
+            real_nodes(*arena),
             on_path(*arena, *cursor),
             canon(*arena),
             forall|n: Kv| #[trigger] hid_ok(*old(arena), old(root).slot(), n, (64 - nibbles(path).len()) as nat)
@@ -794,6 +802,7 @@ pub(super) fn apply_leaf_updates(
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_canon_same(a1, *arena);
+        super::update_proofs::lemma_real_shape(a1, *arena);
         lemma_drained_sub(*arena, *cursor, upd_wit(a1, c1).0, upd_wit(a1, c1).1);
         assert forall|k: Seq<u8>| #[trigger] look(*arena, root.slot(), k) == look(a1, root.slot(), k) by {
             lemma_look_shape(a1, *arena, root.slot(), k);

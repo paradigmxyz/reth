@@ -66,7 +66,7 @@ use {
         rlp::*,
     },
     node_arena::tag_bound,
-    update_proofs::{leaves_full, lemma_hash_done, sub_inv},
+    update_proofs::{leaves_full, lemma_hash_done, real_nodes, sub_inv},
     vstd::prelude::*,
 };
 
@@ -2949,6 +2949,33 @@ spec fn ext_key_of(n: ArenaSparseNode) -> Seq<u8> {
     }
 }
 
+/// The slot of the first child of the cursor head's branch: the child a one-child branch
+/// collapses onto.
+spec fn collapse_survivor(a: NodeArena, c: ArenaCursor) -> nat {
+    small_items(a.nodes_view()[branch_idx_spec(a, c.entries().last().idx())->Some_0.slot()].branch_spec().children)[0].slot()
+}
+
+/// No revealed child of the head's parent branch is a subtrie, so removing the head leaf never
+/// collapses the parent onto one. Holds in a subtrie's arena, which holds no subtries.
+spec fn no_subtrie_sibling(a: NodeArena, c: ArenaCursor) -> bool {
+    c.entries().len() > 1 ==> {
+        let br = a.nodes_view()[parent_branch_slot(a, c)].branch_spec();
+        forall|k: int| 0 <= k < small_items(br.children).len()
+            && !(#[trigger] small_items(br.children)[k]).is_blinded_spec()
+            && a.nodes_view().contains_key(small_items(br.children)[k].slot())
+            ==> !(a.nodes_view()[small_items(br.children)[k].slot()] is Subtrie)
+    }
+}
+
+/// An arena without subtries has no subtrie sibling anywhere.
+proof fn lemma_real_no_subtrie_sibling(a: NodeArena, c: ArenaCursor)
+    requires
+        real_nodes(a),
+    ensures
+        no_subtrie_sibling(a, c),
+{
+}
+
 /// [`collapse_branch`] can collapse the head of `c`: a branch, or an extension over a revealed one,
 /// whose only child is a revealed leaf, extension, branch or subtrie, and whose keys fit a path.
 spec fn collapse_req(a: NodeArena, c: ArenaCursor) -> bool {
@@ -3246,6 +3273,7 @@ proof fn lemma_remove_collapse_req(
         collapse_req(a1, c1),
         head_linked(a1, c1),
         c1.entries().len() > 0,
+        no_subtrie_sibling(a, c) ==> !(a1.nodes_view()[collapse_survivor(a1, c1)] is Subtrie),
 {
     lemma_remove_facts(a, c, dm);
     let s = c.entries();
@@ -3304,6 +3332,10 @@ proof fn lemma_remove_collapse_req(
     assert(small_items(ob.children)[ko as int].slot() != small_items(ob.children)[kh as int].slot());
     assert(ch.slot() != h);
     assert(node_shape(a, dm, ch.slot()));
+    assert(collapse_survivor(a1, c1) == ch.slot());
+    if no_subtrie_sibling(a, c) {
+        assert(!(a.nodes_view()[small_items(ob.children)[ko as int].slot()] is Subtrie));
+    }
     if c1.entries().len() > 1 {
         assert(link_at(a, c, n - 2));
         let g = s[n - 3];
