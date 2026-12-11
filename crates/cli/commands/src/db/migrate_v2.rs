@@ -361,6 +361,32 @@ impl Command {
         factory: &ProviderFactory<N>,
     ) -> eyre::Result<()> {
         info!(target: "reth::cli", "Clearing migrated and recomputable MDBX tables");
+
+        // Resolve the sender recovery checkpoint before deleting any rows, so a missing body
+        // index cannot leave the cleared tables behind without their checkpoints reset.
+        let provider = factory.provider()?;
+        let sender_checkpoint = if provider.last_block_number()? > 0 {
+            let first_indices_entry = provider
+                .tx_ref()
+                .cursor_read::<tables::BlockBodyIndices>()?
+                .seek(1)?
+                .map(|(block, _)| block)
+                .ok_or_else(|| eyre::eyre!("no block body indices found"))?;
+            let genesis_block = provider.static_file_provider().genesis_block_number();
+            // Genesis has no senders. Record coverage through it so the checkpoint names a block
+            // the segment can cover even when genesis is on a file boundary. If body indices
+            // instead start after a gap (e.g. from `setup_without_evm`), resume at the first body.
+            let checkpoint = if first_indices_entry == genesis_block {
+                genesis_block
+            } else {
+                first_indices_entry - 1
+            };
+            Some((first_indices_entry, checkpoint)).filter(|(_, checkpoint)| *checkpoint > 0)
+        } else {
+            None
+        };
+        drop(provider);
+
         let db = factory.db_ref();
 
         macro_rules! clear_table {
@@ -394,41 +420,23 @@ impl Command {
         provider_rw.save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(0))?;
         info!(target: "reth::cli", stage = %StageId::SenderRecovery, "Checkpoint reset to 0");
 
-        if provider_rw.last_block_number()? > 0 {
-            let first_indices_entry = provider_rw
-                .tx_ref()
-                .cursor_read::<tables::BlockBodyIndices>()?
-                .seek(1)?
-                .map(|(block, _)| block)
-                .ok_or_else(|| eyre::eyre!("no block body indices found"))?;
-
+        if let Some((first_indices_entry, sender_checkpoint)) = sender_checkpoint {
             let static_file_provider = provider_rw.static_file_provider();
-            let genesis_block = static_file_provider.genesis_block_number();
-            // Genesis has no senders. Record coverage through it so the checkpoint names a block
-            // the segment can cover even when genesis is on a file boundary. If body indices
-            // instead start after a gap (e.g. from `setup_without_evm`), resume at the first body.
-            let sender_checkpoint = if first_indices_entry == genesis_block {
-                genesis_block
-            } else {
-                first_indices_entry - 1
-            };
-            if sender_checkpoint > 0 {
-                let mut senders_writer =
-                    static_file_provider.latest_writer(StaticFileSegment::TransactionSenders)?;
-                senders_writer.ensure_at_block(sender_checkpoint)?;
-                senders_writer.commit()?;
-                provider_rw.save_stage_checkpoint(
-                    StageId::SenderRecovery,
-                    StageCheckpoint::new(sender_checkpoint),
-                )?;
+            let mut senders_writer =
+                static_file_provider.latest_writer(StaticFileSegment::TransactionSenders)?;
+            senders_writer.ensure_at_block(sender_checkpoint)?;
+            senders_writer.commit()?;
+            provider_rw.save_stage_checkpoint(
+                StageId::SenderRecovery,
+                StageCheckpoint::new(sender_checkpoint),
+            )?;
 
-                info!(
-                    target: "reth::cli",
-                    first_indices_entry,
-                    sender_checkpoint,
-                    "Initialized sender recovery checkpoint"
-                );
-            }
+            info!(
+                target: "reth::cli",
+                first_indices_entry,
+                sender_checkpoint,
+                "Initialized sender recovery checkpoint"
+            );
         }
         provider_rw.commit()?;
 
@@ -635,5 +643,37 @@ mod tests {
             provider.get_stage_checkpoint_progress(StageId::MerkleExecute).unwrap(),
             Some(vec![])
         );
+    }
+
+    #[reth_concurrency::test]
+    fn clear_reads_sender_checkpoint_before_clearing_tables() {
+        let factory = create_test_provider_factory_with_genesis_block_number(UNALIGNED_GENESIS);
+
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        // A header tip above block 0 with no body indices row, so the sender recovery checkpoint
+        // read runs and fails.
+        provider_rw.tx_ref().delete::<tables::BlockBodyIndices>(UNALIGNED_GENESIS, None).unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::TransactionSenders>(0, Address::with_last_byte(1))
+            .unwrap();
+        provider_rw
+            .save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(UNALIGNED_GENESIS))
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let error = Command::clear_migrated_and_recomputable_tables(&factory).unwrap_err();
+        assert_eq!(error.to_string(), "no block body indices found");
+
+        // The checkpoint reset shares the failed transaction, so it is rolled back.
+        let provider = factory.provider().unwrap();
+        assert_eq!(
+            provider.get_stage_checkpoint(StageId::SenderRecovery).unwrap(),
+            Some(StageCheckpoint::new(UNALIGNED_GENESIS))
+        );
+        // The clears must be rolled back with it, otherwise SenderRecovery claims coverage
+        // through the tip over an empty table.
+        assert_eq!(provider.tx_ref().entries::<tables::TransactionSenders>().unwrap(), 1);
     }
 }
