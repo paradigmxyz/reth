@@ -664,7 +664,6 @@ interprocess = "2.4.8"
 lz4_flex = { version = "0.12", default-features = false }
 memmap2 = "0.9.11"
 num-traits = "0.2.15"
-page_size = "0.6.0"
 plain_hasher = "0.2"
 ratatui = { version = "0.30", default-features = false }
 rmp-serde = "1.3"
