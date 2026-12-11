@@ -14,7 +14,9 @@ use super::{
         lemma_plen_step, lemma_stack_parents, lemma_under_child, look_rank, on_path, seg_ok,
         stack_has, under,
     },
-    update_proofs::{node_parents, parents_ok, upd_inv},
+    update_proofs::{leaves_full, node_parents, parents_ok, real_node, real_nodes, upd_inv},
+    root_proofs::{canon, node_canon},
+    cached_bytes, is_cached, node_state_spec,
     BranchChild,
     kv_proofs::{look, LookRes},
     leaf_inv::lemma_dense_nibble,
@@ -1297,6 +1299,252 @@ pub(super) proof fn lemma_base_ext(a: NodeArena, a2: NodeArena, h: nat, ci: Inde
     ensures
         sub_look(a, a2, h, super::ext_key_of(a.nodes_view()[h]), |s: Seq<u8>| look(a2, ci.slot(), s)),
 {
+}
+
+
+/// `y` is one of the nodes a reveal added at `ci`: the node itself, or an extension's branch.
+pub(super) open spec fn new_slot(a2: NodeArena, ci: nat, y: nat) -> bool {
+    y == ci || (a2.nodes_view()[ci] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. }
+        && y == xb.slot())
+}
+
+/// The labels after a reveal at `ci` with label `d`: an extension's branch sits its key below.
+pub(super) open spec fn dm_with(a2: NodeArena, dm: IMap<nat, nat>, ci: nat, d: nat) -> IMap<nat, nat> {
+    match a2.nodes_view()[ci] {
+        ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(xb), .. } =>
+            dm.insert(ci, d).insert(xb.slot(), d + nibbles(key).len()),
+        _ => dm.insert(ci, d),
+    }
+}
+
+/// The parents after a reveal at `ci` under `par`.
+pub(super) open spec fn pm_with(a2: NodeArena, pm: IMap<nat, nat>, ci: nat, par: nat) -> IMap<nat, nat> {
+    match a2.nodes_view()[ci] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } =>
+            pm.insert(ci, par).insert(xb.slot(), ci),
+        _ => pm.insert(ci, par),
+    }
+}
+
+/// The nodes a reveal added are new, well placed and canonical, hold their own reference if
+/// cached, and their blinded children use slots `a` did not have.
+pub(super) open spec fn new_ok(a: NodeArena, a2: NodeArena, dm2: IMap<nat, nat>, pm2: IMap<nat, nat>, ci: nat) -> bool {
+    &&& (a2.nodes_view()[ci] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. }
+        ==> xb.slot() != ci)
+    &&& forall|y: nat| #[trigger] new_slot(a2, ci, y) ==> {
+        &&& !a.nodes_view().contains_key(y)
+        &&& a2.nodes_view().contains_key(y)
+        &&& dm2.contains_key(y)
+        &&& node_shape(a2, dm2, y)
+        &&& node_parents(a2, pm2, y)
+        &&& real_node(a2.nodes_view()[y])
+        &&& !(a2.nodes_view()[y] is EmptyRoot)
+        &&& node_canon(a2.nodes_view()[y])
+        &&& (a2.nodes_view()[y] is Leaf ==> dm2[y] + short_key_of(a2.nodes_view()[y]).len() == 64)
+        &&& (is_cached(a2.nodes_view()[y]) ==> cached_bytes(a2.nodes_view()[y]) == ref_spec(a2, dm2, y))
+        &&& (a2.nodes_view()[y] is Branch ==> new_children(a, a2, y))
+        &&& (a2.nodes_view()[y] is Branch ==> forall|z: nat| #[trigger] new_slot(a2, ci, z) && z != y ==> !(a2.nodes_view()[z] is Branch))
+    }
+}
+
+/// The children of the branch at `y` are blinded, in distinct slots `a` did not have.
+pub(super) open spec fn new_children(a: NodeArena, a2: NodeArena, y: nat) -> bool {
+    let cs = small_items(a2.nodes_view()[y].branch_spec().children);
+    &&& forall|k: int| 0 <= k < cs.len() ==> {
+        &&& (#[trigger] cs[k]).is_blinded_spec()
+        &&& !a.blinded_view().contains_key(cs[k].slot())
+        &&& a2.blinded_view().contains_key(cs[k].slot())
+    }
+    &&& forall|k1: int, k2: int| 0 <= k1 < cs.len() && 0 <= k2 < cs.len() && k1 != k2
+        ==> #[trigger] cs[k1].slot() != #[trigger] cs[k2].slot()
+}
+
+/// No two branch children share a blinded slot.
+pub(super) open spec fn blinded_unique(a: NodeArena) -> bool {
+    forall|i: nat, j: nat, k1: int, k2: int|
+        #![trigger small_items(a.nodes_view()[i].branch_spec().children)[k1], small_items(a.nodes_view()[j].branch_spec().children)[k2]]
+        a.nodes_view().contains_key(i) && a.nodes_view().contains_key(j)
+        && a.nodes_view()[i] is Branch && a.nodes_view()[j] is Branch
+        && 0 <= k1 < small_items(a.nodes_view()[i].branch_spec().children).len()
+        && 0 <= k2 < small_items(a.nodes_view()[j].branch_spec().children).len()
+        && small_items(a.nodes_view()[i].branch_spec().children)[k1].is_blinded_spec()
+        && small_items(a.nodes_view()[j].branch_spec().children)[k2].is_blinded_spec()
+        && small_items(a.nodes_view()[i].branch_spec().children)[k1].slot()
+            == small_items(a.nodes_view()[j].branch_spec().children)[k2].slot()
+        ==> i == j && k1 == k2
+}
+
+/// What the invariant step after a reveal at `ci` under `chg` needs.
+pub(super) open spec fn swap_req(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, k0: int,
+    ci: Index, d: nat,
+) -> bool {
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), chg);
+    &&& lift_req(a, a2, c, dm, pm, chg)
+    &&& canon(a)
+    &&& blinded_unique(a)
+    &&& a2.wf()
+    &&& refs_kept_but(a, a2, chg, k0)
+    &&& swap_ok(a, a2, dm, dm2, chg, k0, ci)
+    &&& node_state_spec(a2.nodes_view()[chg]) == node_state_spec(a.nodes_view()[chg])
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) ==> a.nodes_view().contains_key(i) || new_slot(a2, ci.slot(), i)
+    &&& new_ok(a, a2, dm2, pm2, ci.slot())
+}
+
+/// The new nodes are none of `a`'s.
+proof fn lemma_new_fresh(a: NodeArena, a2: NodeArena, dm2: IMap<nat, nat>, pm2: IMap<nat, nat>, ci: nat, x: nat)
+    requires
+        new_ok(a, a2, dm2, pm2, ci),
+        a.nodes_view().contains_key(x),
+    ensures
+        !new_slot(a2, ci, x),
+        x != ci,
+        a2.nodes_view()[ci] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } ==> x != xb.slot(),
+{
+    if new_slot(a2, ci, x) {
+    }
+    assert(new_slot(a2, ci, ci));
+    if let ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } = a2.nodes_view()[ci] {
+        assert(new_slot(a2, ci, xb.slot()));
+    }
+}
+
+/// The labels and parents after the reveal keep the old ones.
+proof fn lemma_with_kept(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, ci: nat, d: nat, par: nat, dm2: IMap<nat, nat>, pm2: IMap<nat, nat>)
+    requires
+        new_ok(a, a2, dm2, pm2, ci),
+        dm2 == dm_with(a2, dm, ci, d),
+        pm2 == pm_with(a2, pm, ci, par),
+        trie_shape(a, dm),
+    ensures
+        labels_kept(a, dm, dm2),
+        forall|x: nat| #[trigger] a.nodes_view().contains_key(x)
+            ==> (pm2.contains_key(x) == pm.contains_key(x)) && (pm.contains_key(x) ==> pm2[x] == pm[x]),
+{
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) implies dm2.contains_key(x) && dm2[x] == dm[x]
+        && (pm2.contains_key(x) == pm.contains_key(x)) && (pm.contains_key(x) ==> pm2[x] == pm[x]) by {
+        lemma_new_fresh(a, a2, dm2, pm2, ci, x);
+    }
+}
+
+/// The trie stays a labelled tree after a reveal.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_swap_shape(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, k0: int,
+    ci: Index, d: nat,
+)
+    requires
+        swap_req(a, a2, c, dm, pm, chg, k0, ci, d),
+    ensures
+        trie_shape(a2, dm_with(a2, dm, ci.slot(), d)),
+        parents_ok(a2, pm_with(a2, pm, ci.slot(), chg)),
+        leaves_full(a2, dm_with(a2, dm, ci.slot(), d)),
+        real_nodes(a2),
+        canon(a2),
+{
+    let dm2 = dm_with(a2, dm, ci.slot(), d);
+    let pm2 = pm_with(a2, pm, ci.slot(), chg);
+    lemma_with_kept(a, a2, dm, pm, ci.slot(), d, chg, dm2, pm2);
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies {
+        &&& dm2.contains_key(i)
+        &&& node_shape(a2, dm2, i)
+        &&& node_parents(a2, pm2, i)
+        &&& real_node(a2.nodes_view()[i])
+        &&& node_canon(a2.nodes_view()[i])
+        &&& (a2.nodes_view()[i] is Leaf ==> dm2[i] + short_key_of(a2.nodes_view()[i]).len() == 64)
+    } by {
+        if new_slot(a2, ci.slot(), i) {
+        } else {
+            assert(a.nodes_view().contains_key(i));
+            lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), i);
+            assert(node_shape(a, dm, i));
+            assert(node_parents(a, pm, i));
+            assert(node_canon(a.nodes_view()[i]));
+            assert(real_node(a.nodes_view()[i]));
+            if i != chg {
+                assert(a2.nodes_view()[i] == a.nodes_view()[i]);
+                match a.nodes_view()[i] {
+                    ArenaSparseNode::Branch(br) => {
+                        assert forall|k: int| 0 <= k < small_items(br.children).len()
+                            implies child_shape(a2, dm2, i, #[trigger] small_items(br.children)[k]) by {
+                            let ch = small_items(br.children)[k];
+                            assert(child_shape(a, dm, i, ch));
+                            if ch.is_blinded_spec() {
+                                assert(small_items(a.nodes_view()[i].branch_spec().children)[k] == ch);
+                            } else {
+                                lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), ch.slot());
+                                if ch.slot() != chg {
+                                    assert(a2.nodes_view()[ch.slot()] == a.nodes_view()[ch.slot()]);
+                                }
+                            }
+                        }
+                        assert forall|k: int| 0 <= k < small_items(br.children).len()
+                            && !(#[trigger] small_items(br.children)[k]).is_blinded_spec()
+                            implies pm2.contains_key(small_items(br.children)[k].slot())
+                                && pm2[small_items(br.children)[k].slot()] == i by {
+                            let ch = small_items(br.children)[k];
+                            assert(child_shape(a, dm, i, ch));
+                        }
+                    },
+                    ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. } => {
+                        lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), b.slot());
+                        if b.slot() != chg {
+                            assert(a2.nodes_view()[b.slot()] == a.nodes_view()[b.slot()]);
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                match (a.nodes_view()[chg], a2.nodes_view()[chg]) {
+                    (ArenaSparseNode::Branch(ob), ArenaSparseNode::Branch(nb)) => {
+                        let ocs = small_items(ob.children);
+                        let ncs = small_items(nb.children);
+                        a2.lemma_dom_bound(ci.slot());
+                        BranchChild::lemma_revealed_spec(ci);
+                        assert(alloy_trie::verus::mask::popc(nb.state_mask@) == alloy_trie::verus::mask::popc(ob.state_mask@));
+                        assert forall|k: int| 0 <= k < ncs.len() implies child_shape(a2, dm2, i, #[trigger] ncs[k]) by {
+                            if k != k0 {
+                                assert(ncs[k] == ocs[k]);
+                                assert(child_shape(a, dm, i, ocs[k]));
+                                if ocs[k].is_blinded_spec() {
+                                    assert(small_items(a.nodes_view()[i].branch_spec().children)[k] == ocs[k]);
+                                } else {
+                                    lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), ocs[k].slot());
+                                    assert(ocs[k].slot() != chg);
+                                    assert(a2.nodes_view()[ocs[k].slot()] == a.nodes_view()[ocs[k].slot()]);
+                                }
+                            } else {
+                                assert(new_slot(a2, ci.slot(), ci.slot()));
+                            }
+                        }
+                        assert forall|k1: int, k2: int| 0 <= k1 < ncs.len() && 0 <= k2 < ncs.len() && k1 != k2
+                            && !ncs[k1].is_blinded_spec() && !ncs[k2].is_blinded_spec()
+                            implies #[trigger] ncs[k1].slot() != #[trigger] ncs[k2].slot() by {
+                            if k1 != k0 && k2 != k0 {
+                                assert(ncs[k1] == ocs[k1] && ncs[k2] == ocs[k2]);
+                            } else if k1 == k0 {
+                                assert(child_shape(a, dm, i, ocs[k2]));
+                                lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), ocs[k2].slot());
+                            } else {
+                                assert(child_shape(a, dm, i, ocs[k1]));
+                                lemma_new_fresh(a, a2, dm2, pm2, ci.slot(), ocs[k1].slot());
+                            }
+                        }
+                        assert forall|k: int| 0 <= k < ncs.len() && !(#[trigger] ncs[k]).is_blinded_spec()
+                            implies pm2.contains_key(ncs[k].slot()) && pm2[ncs[k].slot()] == i by {
+                            if k != k0 {
+                                assert(ncs[k] == ocs[k]);
+                                assert(child_shape(a, dm, i, ocs[k]));
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
 }
 
 } // verus!
