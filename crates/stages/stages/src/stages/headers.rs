@@ -115,6 +115,13 @@ where
         self.hash_collector.clear();
         self.header_collector.clear();
         self.is_etl_ready = false;
+        self.reset_stall();
+    }
+
+    /// Resets the stall tracking once the download delivers headers or ends.
+    fn reset_stall(&mut self) {
+        self.stall_timer = None;
+        self.stall_timeout = STALL_TIMEOUT;
     }
 
     /// Returns the target of the download in progress, or the latest tip if there is none.
@@ -332,8 +339,7 @@ where
             };
             match next {
                 Some(Ok(headers)) => {
-                    self.stall_timer = None;
-                    self.stall_timeout = STALL_TIMEOUT;
+                    self.reset_stall();
                     info!(target: "sync::stages::headers", total = headers.len(), from_block = headers.first().map(|h| h.number()), to_block = headers.last().map(|h| h.number()), "Received headers");
                     for header in headers {
                         let header_number = header.number();
@@ -377,7 +383,7 @@ where
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         let current_checkpoint = input.checkpoint();
         // The next download starts without the backoff of this one.
-        self.stall_timeout = STALL_TIMEOUT;
+        self.reset_stall();
 
         if self.sync_gap.take().ok_or(StageError::MissingSyncGap)?.is_closed() {
             self.is_etl_ready = false;
@@ -1027,6 +1033,16 @@ mod tests {
             wait_pending(&mut stage, input, 2).await;
             assert_eq!(stage.downloader.targets.last(), Some(&tip));
         }
+
+        // An error or unwind clears the download, and the next one starts without the backoff.
+        stage.clear_etl_state();
+        wait_pending(&mut stage, input, 1).await;
+        let tip = B256::random();
+        tip_tx.send_replace(tip);
+        wait_pending(&mut stage, input, 28).await;
+        assert_ne!(stage.downloader.targets.last(), Some(&tip));
+        wait_pending(&mut stage, input, 2).await;
+        assert_eq!(stage.downloader.targets.last(), Some(&tip));
     }
 
     /// A stalled download keeps its target while the tip stays, as there is nothing to move to.
