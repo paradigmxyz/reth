@@ -303,7 +303,7 @@ mod tests {
                 let Some(release) = &this.release
             {
                 let _ = polled.send(());
-                let _ = release.lock().unwrap().recv();
+                let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
             }
             let Some(result) = this.results.pop_front() else { return Poll::Pending };
             this.yielded.notify_one();
@@ -375,9 +375,9 @@ mod tests {
 
         // The error for the old target is queued before the target changes.
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(old_target.hash()));
-        yielded.notified().await;
+        timeout(Duration::from_secs(10), yielded.notified()).await.expect("the task yields");
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(new_target.hash()));
-        yielded.notified().await;
+        timeout(Duration::from_secs(10), yielded.notified()).await.expect("the task yields");
 
         // Setting the same tip again, or its number, keeps the batch queued for it.
         downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
@@ -429,12 +429,12 @@ mod tests {
         };
         let runtime = Runtime::test();
         let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
-        polled.recv().unwrap();
+        polled.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(downloader.sync_progress(), None);
 
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(served.hash()));
         release.send(()).unwrap();
-        polled.recv().unwrap();
+        polled.recv_timeout(Duration::from_secs(10)).unwrap();
         release.send(()).unwrap();
         timeout(Duration::from_secs(10), async {
             while downloader.sync_progress().is_none() {
@@ -447,12 +447,12 @@ mod tests {
 
         // Switch targets while a poll for the served one is in flight.
         downloader.update_local_head(head.clone());
-        polled.recv().unwrap();
+        polled.recv_timeout(Duration::from_secs(10)).unwrap();
         downloader.update_sync_gap(head, SyncTarget::Tip(unserved.hash()));
         release.send(()).unwrap();
 
         // The next poll starts after the old one reported.
-        polled.recv().unwrap();
+        polled.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(downloader.sync_progress(), None);
         release.send(()).unwrap();
     }
