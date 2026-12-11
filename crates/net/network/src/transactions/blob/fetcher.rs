@@ -262,9 +262,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
             Err(StoreError::Invalid) => Err(StoreError::Invalid),
             Err(StoreError::Mismatched(bytes)) => {
-                // Its sender is disconnected, so the body is fetched again from the others.
+                // Its sender is disconnected, so a body not held yet is fetched again from the
+                // others, keeping a refetch already asked.
                 pending.excluded.push(peer);
-                pending.declined = Some(DeclinedBody { bytes, asked: None });
+                if !pending.holds_body() {
+                    pending.declined.get_or_insert(DeclinedBody { bytes, asked: None });
+                }
                 Err(StoreError::Mismatched(bytes))
             }
             Err(StoreError::NoRoom(bytes)) => {
@@ -2011,6 +2014,25 @@ mod tests {
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
         assert_eq!(fetcher.body(id, tx.clone()), Err(StoreError::Invalid));
         assert!(fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[reth_concurrency::test]
+    fn mismatched_body_of_a_held_tx_is_not_fetched_again() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let (holder, other) = (PeerId::random(), PeerId::random());
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), holder, BlobCellMask::ALL);
+        fetcher.announce(*tx.hash(), other, BlobCellMask::ALL);
+        assert!(fetcher.body(holder, tx.clone()).is_ok());
+
+        // A late body whose commitments don't match is the sender's fault, but the held body stays.
+        let mut mismatched = tx;
+        let mut sidecar = cells.without_blobs();
+        sidecar.commitments[0] = Default::default();
+        let sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
+        assert!(mismatched.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
+        assert!(matches!(fetcher.body(other, mismatched), Err(StoreError::Mismatched(_))));
+        assert!(fetcher.refetches(time::Instant::now()).is_empty());
     }
 
     #[reth_concurrency::test]
