@@ -336,6 +336,98 @@ proof fn lemma_route_deferred(
     }
 }
 
+
+/// `a` comes no later than `b` in lexicographic nibble order, where a path sorts before
+/// every longer path it starts. This is the order of `Nibbles`.
+pub(super) open spec fn lex_le(a: Seq<u8>, b: Seq<u8>) -> bool
+    decreases a.len(),
+{
+    if a.len() == 0 {
+        true
+    } else if b.len() == 0 {
+        false
+    } else if a[0] != b[0] {
+        a[0] < b[0]
+    } else {
+        lex_le(a.skip(1), b.skip(1))
+    }
+}
+
+/// The sorted updates' paths are in lexicographic order.
+pub(super) open spec fn paths_sorted(s: Seq<SortedUpdate>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len()
+        ==> lex_le(nibbles(#[trigger] s[i].1), nibbles(#[trigger] s[j].1))
+}
+
+/// No update after a forwarded run has the run's subtrie path, so the run holds every update from
+/// its start on under that path: a subtrie taken out for parallel processing is never reached by
+/// a later update.
+pub(super) open spec fn runs_complete(s: Seq<SortedUpdate>, r: Seq<Route>) -> bool {
+    forall|i: int, j: int| #![trigger r[i], s[j]]
+        0 <= i < r.len() && r[i] is Forwarded && r[i]->Forwarded_end <= j < s.len()
+        ==> !has_prefix_spec(nibbles(s[j].1), r[i]->Forwarded_path)
+}
+
+/// A path that sorts between two paths starting with `p` starts with `p` too.
+proof fn lemma_lex_between(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, p: Seq<u8>)
+    requires
+        lex_le(a, b),
+        lex_le(b, c),
+        has_prefix_spec(a, p),
+        has_prefix_spec(c, p),
+    ensures
+        has_prefix_spec(b, p),
+    decreases p.len(),
+{
+    if p.len() > 0 {
+        let n = p.len() as int;
+        assert(a[0] == p[0]) by { assert(a.take(n)[0] == a[0]); }
+        assert(c[0] == p[0]) by { assert(c.take(n)[0] == c[0]); }
+        assert(b.len() > 0);
+        assert(b[0] == p[0]);
+        assert(a.skip(1).take(n - 1) =~= a.take(n).skip(1));
+        assert(c.skip(1).take(n - 1) =~= c.take(n).skip(1));
+        assert(p.skip(1) =~= p.skip(1));
+        lemma_lex_between(a.skip(1), b.skip(1), c.skip(1), p.skip(1));
+        assert(b.skip(1).take(n - 1) == p.skip(1));
+        assert forall|k: int| 0 <= k < n implies #[trigger] b.take(n)[k] == p[k] by {
+            if k > 0 {
+                assert(b.skip(1).take(n - 1)[k - 1] == p.skip(1)[k - 1]);
+            }
+        }
+        assert(b.take(n) =~= p);
+    } else {
+        assert(b.take(0) =~= p);
+    }
+}
+
+/// With the paths sorted, every forwarded run of a routing is complete (`runs_complete`).
+proof fn lemma_runs_complete(s0: Seq<SortedUpdate>, s: Seq<SortedUpdate>, t: Seq<TakenSubtrie>, r: Seq<Route>)
+    requires
+        routed(s0, s, t, r),
+        paths_sorted(s0),
+    ensures
+        runs_complete(s, r),
+{
+    assert forall|i: int, j: int| #![trigger r[i], s[j]]
+        0 <= i < r.len() && r[i] is Forwarded && r[i]->Forwarded_end <= j < s.len()
+        implies !has_prefix_spec(nibbles(s[j].1), r[i]->Forwarded_path) by {
+        assert(route_ok(s0, s, t, r, i));
+        let start = r[i]->Forwarded_start;
+        let end = r[i]->Forwarded_end;
+        let path = r[i]->Forwarded_path;
+        assert(prefix_run(s, start, end, path));
+        assert(!has_prefix_spec(nibbles(s[end].1), path));
+        if j > end && has_prefix_spec(nibbles(s[j].1), path) {
+            assert(has_prefix_spec(nibbles(s[start].1), path));
+            assert(s[start].1 == s0[start].1 && s[end].1 == s0[end].1 && s[j].1 == s0[j].1);
+            assert(lex_le(nibbles(s0[start].1), nibbles(s0[end].1)));
+            assert(lex_le(nibbles(s0[end].1), nibbles(s0[j].1)));
+            lemma_lex_between(nibbles(s[start].1), nibbles(s[end].1), nibbles(s[j].1), path);
+        }
+    }
+}
+
 } // verus!
 
 /// Whether `path` starts with `prefix`.
@@ -668,8 +760,10 @@ fn apply_upper(
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires
         old(taken)@.len() == 0,
+        paths_sorted(old(sorted)@),
     ensures
-        exists|r: Seq<Route>| #[trigger] routed(old(sorted)@, final(sorted)@, final(taken)@, r),
+        exists|r: Seq<Route>| #[trigger] routed(old(sorted)@, final(sorted)@, final(taken)@, r)
+            && runs_complete(final(sorted)@, r),
 ))]
 pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
     trie: &mut ArenaParallelSparseTrie,
@@ -846,5 +940,6 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(routed(old(sorted)@, sorted@, taken@, routes));
+        lemma_runs_complete(old(sorted)@, sorted@, taken@, routes);
     }
 }
