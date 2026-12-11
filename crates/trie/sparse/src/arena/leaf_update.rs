@@ -21,8 +21,9 @@ use reth_trie_common::Nibbles;
 use {
     super::{
         count_proofs::{
-            dirty_count, dirty_up, leaf_count, lemma_counts_at, lemma_counts_bound, lemma_same_leaves_counts,
-            lemma_split_counts, lemma_up_end, lemma_up_start, rooted, up_ok,
+            dirty_count, dirty_up, leaf_count, lemma_counts_at, lemma_counts_bound,
+            lemma_same_leaves_counts, lemma_split_counts, lemma_up_end, lemma_up_start, rooted,
+            up_ok,
         },
         cursor::{
             branch_idx_spec, ext_key_len, head_linked, head_nibble, link_at, parent_branch_slot,

@@ -1,34 +1,41 @@
 //! The leaf counters of a subtrie, checked by Verus.
 //!
 //! A subtrie keeps `num_leaves` and `num_dirty_leaves` next to its arena so it can tell how many
-//! leaves it holds without walking it. `leaf_count` and `dirty_count` count the leaves and the dirty
-//! leaves (modified since the last hash) over every occupied slot of the arena. Each leaf-update
-//! step returns counter deltas equal to how these counts moved, and cursor moves change no leaf,
-//! so `apply_leaf_updates` keeps the counters equal to the counts. Counts never exceed the number
-//! of slots below the tag bit, so the counters cannot wrap.
+//! leaves it holds without walking it. `leaf_count` and `dirty_count` count the leaves and the
+//! dirty leaves (modified since the last hash) over every occupied slot of the arena. Each
+//! leaf-update step returns counter deltas equal to how these counts moved, and cursor moves change
+//! no leaf, so `apply_leaf_updates` keeps the counters equal to the counts. Counts never exceed the
+//! number of slots below the tag bit, so the counters cannot wrap.
 //!
-//! The per-slot lemmas (`lemma_counts_at`, `lemma_counts_at2`) and `same_leaves` only look at what a
-//! change does to individual slots, so other arena operations can reuse them.
+//! The per-slot lemmas (`lemma_counts_at`, `lemma_counts_at2`) and `same_leaves` only look at what
+//! a change does to individual slots, so other arena operations can reuse them.
+//!
+//! Hashing leaves no dirty leaf when every node hangs below the root (`rooted`) and every dirty
+//! node's parent is dirty (`dirty_up`). `apply_leaf_updates` keeps both. While it runs they hold up
+//! to the cursor (`up_ok`): a node on the stack below a dirty entry may still be clean, since
+//! popping that entry dirties it. Seeking, popping and each update step keep `up_ok`, and draining
+//! the cursor gives back `rooted` and `dirty_up`. With `rooted`, every occupied slot hangs below
+//! the root, which is what `count_leaves_and_dirty` walks.
 
 use super::{
     branch_encoded, branch_of, branch_ready, cached_ref, child_shape, collapse_done, collapse_req,
-    is_cached, leaf_step, masks_only, node_shape, same_shape, shape_eq, trie_shape,
     cursor::{
-        branch_idx_spec, head_linked, link_at, parent_branch_slot, pop_dirties, pop_nodes, pop_req, stack_labeled, stack_linked, ArenaCursor,
-        ArenaCursorStackEntry,
+        branch_idx_spec, head_linked, link_at, parent_branch_slot, pop_dirties, pop_nodes, pop_req,
+        stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry,
     },
+    ext_child_slot, is_cached,
     leaf_inv::{lemma_dense_nibble, lemma_nibble_dense},
-    update_proofs::{
-        entry_dirty, entry_has, lemma_inv_pop_req, lemma_pop_same_shape, node_parents, nodes_outside, on_stack, parents_ok, stale_ok,
-        upd_inv,
-    },
-    ext_child_slot,
+    leaf_step, masks_only,
     node_arena::tag_bound,
-    node_state_spec, removed_from, short_key_of, split_done, split_req, ArenaSparseNode,
-    ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
+    node_shape, node_state_spec, removed_from, same_shape, shape_eq, short_key_of, split_done,
+    split_req, trie_shape,
+    update_proofs::{
+        entry_dirty, entry_has, lemma_inv_pop_req, lemma_pop_same_shape, node_parents,
+        nodes_outside, on_stack, parents_ok, stale_ok, upd_inv,
+    },
+    ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
-use crate::TrieNodeEpoch;
-use crate::verus::cpl;
+use crate::{verus::cpl, TrieNodeEpoch};
 use alloy_trie::verus::rlp::{nibbles, small_items};
 use vstd::prelude::*;
 
@@ -603,9 +610,37 @@ pub(super) proof fn lemma_hash_counts(a0: NodeArena, a: NodeArena, dm: IMap<nat,
     }
 }
 
-// Leaf updates keep every node below the root and every dirty node's parent dirty (up_ok), up to
+// Leaf updates keep every node below the root and every dirty node's parent dirty (`up_ok`), up to
 // the cursor: while an update runs, a node on the stack below a dirty entry may still be clean,
 // since popping that entry dirties the entry below it, and so on down to the node.
+
+/// An arena holding only its root has every node below the root and no dirty node under a clean one,
+/// as a new subtrie does.
+pub(super) proof fn lemma_lone_root(a: NodeArena, r: nat)
+    requires
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> i == r,
+    ensures
+        rooted(a, r),
+        dirty_up(a),
+{
+    assert forall|p: nat| #[trigger] a.nodes_view().contains_key(p) implies dirty_up_at(a, p) by {
+        assert(p == r);
+        if !is_dirty(a, p) {
+            match a.nodes_view()[p] {
+                ArenaSparseNode::Branch(b) => {
+                    assert forall|k: int| 0 <= k < small_items(b.children).len()
+                        && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                        implies !dirty_in(a, small_items(b.children)[k].slot()) by {
+                        if dirty_in(a, small_items(b.children)[k].slot()) {
+                            assert(small_items(b.children)[k].slot() == r);
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
 
 /// The node at x is a revealed child of a node of the arena that is dirty whenever x is, or that
 /// sits on the stack s below a dirty entry.
@@ -614,13 +649,13 @@ pub(super) open spec fn up_at(a: NodeArena, s: Seq<ArenaCursorStackEntry>, x: na
         && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p))
 }
 
-/// Every node but the stack's root satisfies up_at.
+/// Every node but the stack's root satisfies `up_at`.
 #[verifier::opaque]
 pub(super) open spec fn up_ok(a: NodeArena, s: Seq<ArenaCursorStackEntry>) -> bool {
     forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s[0].idx().slot() ==> up_at(a, s, x)
 }
 
-/// p witnesses up_at for x.
+/// p witnesses `up_at` for x.
 pub(super) proof fn lemma_up_at(a: NodeArena, s: Seq<ArenaCursorStackEntry>, x: nat, p: nat)
     requires
         a.nodes_view().contains_key(p),
@@ -733,7 +768,7 @@ pub(super) proof fn lemma_parent_unique(a: NodeArena, pm: IMap<nat, nat>, p: nat
 }
 
 /// A trie whose nodes all hang below the root with every dirty node's parent dirty starts an
-/// update with up_ok.
+/// update with `up_ok`.
 pub(super) proof fn lemma_up_start(a: NodeArena, s: Seq<ArenaCursorStackEntry>)
     requires
         s.len() >= 1,
@@ -760,7 +795,7 @@ pub(super) proof fn lemma_up_start(a: NodeArena, s: Seq<ArenaCursorStackEntry>)
     }
 }
 
-/// With the cursor drained to its root, up_ok means every node hangs below the root and every
+/// With the cursor drained to its root, `up_ok` means every node hangs below the root and every
 /// dirty node's parent is dirty.
 pub(super) proof fn lemma_up_end(a: NodeArena, s: Seq<ArenaCursorStackEntry>, pm: IMap<nat, nat>)
     requires
@@ -807,7 +842,7 @@ pub(super) proof fn lemma_up_end(a: NodeArena, s: Seq<ArenaCursorStackEntry>, pm
     }
 }
 
-/// Every node on a linked stack whose head is dirty satisfies up_at: its parent is on the stack
+/// Every node on a linked stack whose head is dirty satisfies `up_at`: its parent is on the stack
 /// below a dirty entry, or is the dirty head.
 pub(super) proof fn lemma_up_stack(a: NodeArena, c: ArenaCursor)
     requires
@@ -848,7 +883,7 @@ pub(super) proof fn lemma_up_stack(a: NodeArena, c: ArenaCursor)
     }
 }
 
-/// up_ok carries over a change confined to a set m holding the old stack, given up_at in the
+/// `up_ok` carries over a change confined to a set m holding the old stack, given `up_at` in the
 /// new arena for the nodes of m and for each node outside m whose parent is in m.
 pub(super) proof fn lemma_up_frame(
     a: NodeArena,
@@ -896,7 +931,7 @@ pub(super) proof fn lemma_up_frame(
     }
 }
 
-/// Pushing an entry keeps up_ok: a node below a dirty entry still is.
+/// Pushing an entry keeps `up_ok`: a node below a dirty entry still is.
 pub(super) proof fn lemma_up_push(a: NodeArena, s: Seq<ArenaCursorStackEntry>, s2: Seq<ArenaCursorStackEntry>)
     requires
         s.len() >= 1,
@@ -951,7 +986,7 @@ proof fn lemma_pop_facts(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<n
     }
 }
 
-/// The facts about a pop that lemma_up_pop_at uses.
+/// The facts about a pop that `lemma_up_pop_at` uses.
 pub(super) open spec fn pop_ok(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStackEntry>) -> bool {
     &&& same_shape(a, a2)
     &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && is_dirty(a, i) ==> is_dirty(a2, i)
@@ -1048,7 +1083,7 @@ proof fn lemma_pop_new(
     }
 }
 
-/// Popping keeps up_at for one node.
+/// Popping keeps `up_at` for one node.
 #[verifier::spinoff_prover]
 proof fn lemma_up_pop_at(
     a: NodeArena,
@@ -1091,7 +1126,7 @@ proof fn lemma_up_pop_at(
     lemma_up_at(a2, s2, x, p);
 }
 
-/// Popping keeps up_ok: a dirty head dirties the entry below it.
+/// Popping keeps `up_ok`: a dirty head dirties the entry below it.
 pub(super) proof fn lemma_up_pop(
     a: NodeArena,
     a2: NodeArena,

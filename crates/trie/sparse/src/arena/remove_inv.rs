@@ -9,8 +9,8 @@ use super::{
     child_shape,
     collapse_inv::{lemma_collapse_inv, lemma_collapse_up},
     count_proofs::{
-        child_of, dirty_in, is_dirty, lemma_child_moved, lemma_child_nibble, lemma_up_at, lemma_up_frame,
-        lemma_up_stack, up_at, up_ok,
+        child_of, dirty_in, is_dirty, lemma_child_moved, lemma_child_nibble, lemma_up_at,
+        lemma_up_frame, lemma_up_stack, up_at, up_ok,
     },
     cursor::{
         branch_idx_spec, head_nibble, link_at, parent_branch_slot, stack_labeled, stack_linked,
@@ -459,7 +459,7 @@ pub(super) proof fn lemma_remove_step(
     }
 }
 
-/// Removing a leaf below the root keeps up_ok: its parent branch drops it and becomes the dirty
+/// Removing a leaf below the root keeps `up_ok`: its parent branch drops it and becomes the dirty
 /// head with its entry.
 pub(super) proof fn lemma_removed_up(
     a: NodeArena,
@@ -549,7 +549,7 @@ pub(super) proof fn lemma_removed_up(
     lemma_up_frame(a, a1, s, s1, m);
 }
 
-/// Removing the root leaf keeps up_ok: the new empty root is the only node that hangs nowhere.
+/// Removing the root leaf keeps `up_ok`: the new empty root is the only node that hangs nowhere.
 pub(super) proof fn lemma_remove_root_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, root2: Index)
     requires
         c.entries().len() == 1,
@@ -590,7 +590,7 @@ pub(super) proof fn lemma_remove_root_up(a: NodeArena, a2: NodeArena, c: ArenaCu
     lemma_up_frame(a, a2, s, s2, m);
 }
 
-/// remove_revealed_leaf keeps up_ok.
+/// `remove_revealed_leaf` keeps `up_ok`.
 pub(super) proof fn lemma_remove_step_up(
     a: NodeArena,
     a2: NodeArena,

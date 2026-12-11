@@ -9,8 +9,8 @@
 use super::{
     child_shape, collapse_done, collapse_req,
     count_proofs::{
-        child_of, dirty_in, is_dirty, lemma_child_moved, lemma_child_nibble, lemma_child_shape, lemma_up_at,
-        lemma_up_frame, lemma_up_stack, up_at, up_ok,
+        child_of, dirty_in, is_dirty, lemma_child_moved, lemma_child_nibble, lemma_child_shape,
+        lemma_up_at, lemma_up_frame, lemma_up_stack, up_at, up_ok,
     },
     cursor::{
         branch_idx_spec, head_nibble, link_at, parent_branch_slot, stack_labeled, stack_linked,
@@ -21,9 +21,9 @@ use super::{
     update_proofs::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame,
         lemma_kinds_frame, lemma_parents_frame, lemma_shape_frame, lemma_stack_closed,
-        lemma_stack_dm, lemma_upd_some, node_parents, nodes_outside, on_stack, parents_ok,
-        real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
-        lemma_upd_wit, upd_wit,
+        lemma_stack_dm, lemma_upd_some, lemma_upd_wit, node_parents, nodes_outside, on_stack,
+        parents_ok, real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
@@ -1030,7 +1030,7 @@ proof fn lemma_collapse_up_new(
     }
 }
 
-/// A collapse keeps up_ok: the child moves into the head's place below the same parent, dirty, and
+/// A collapse keeps `up_ok`: the child moves into the head's place below the same parent, dirty, and
 /// its children follow it.
 pub(super) proof fn lemma_collapse_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: Index, root2: Index)
     requires

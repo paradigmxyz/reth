@@ -11,22 +11,22 @@ use super::{
     child_shape,
     collapse_inv::{lemma_moved_branch, lemma_pb_ok},
     count_proofs::{
-        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble, lemma_child_shape,
-        lemma_up_at, lemma_up_frame, lemma_up_stack, up_at, up_ok,
+        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble,
+        lemma_child_shape, lemma_up_at, lemma_up_frame, lemma_up_stack, up_at, up_ok,
     },
-    leaf_inv::lemma_nibble_dense,
     cursor::{
         branch_idx_spec, head_nibble, link_at, parent_branch_slot, stack_labeled, stack_linked,
         ArenaCursor,
     },
-    ext_child_of, ext_child_slot, is_cached, node_shape, node_state_spec, short_key_of, split_done,
-    split_req, trie_shape,
+    ext_child_of, ext_child_slot, is_cached,
+    leaf_inv::lemma_nibble_dense,
+    node_shape, node_state_spec, short_key_of, split_done, split_req, trie_shape,
     update_proofs::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame,
         lemma_kinds_frame, lemma_parents_frame, lemma_shape_frame, lemma_stack_closed,
-        lemma_stack_dm, lemma_upd_some, node_parents, nodes_outside, on_stack, parents_ok,
-        real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
-        lemma_upd_wit, upd_wit,
+        lemma_stack_dm, lemma_upd_some, lemma_upd_wit, node_parents, nodes_outside, on_stack,
+        parents_ok, real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
@@ -1207,7 +1207,7 @@ proof fn lemma_split_up_new(
     }
 }
 
-/// A split keeps up_ok: the new nodes hang below the new, dirty head, and every other node keeps
+/// A split keeps `up_ok`: the new nodes hang below the new, dirty head, and every other node keeps
 /// its parent or moves with it.
 pub(super) proof fn lemma_split_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, p: Seq<u8>, v: Seq<u8>, root: Index, root2: Index)
     requires

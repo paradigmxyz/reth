@@ -60,16 +60,16 @@ use tracing::instrument;
 use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
-    count_proofs::{
-        b2i, collapse_clean_leaf, dirty_count, dirty_up, head_clean_leaf, leaf_count,
-        lemma_collapse_counts, lemma_counts_at, lemma_counts_at2, lemma_dirty_up_branch,
-        lemma_dirty_up_masks, lemma_dirty_up_one, lemma_hash_counts, lemma_removed_counts, rooted,
-    },
     crate::verus::{cpl, lemma_cpl, trace},
     alloy_trie::verus::{
         mask::{bit, popc, popc_below},
         mpt::*,
         rlp::*,
+    },
+    count_proofs::{
+        b2i, collapse_clean_leaf, dirty_count, dirty_up, head_clean_leaf, leaf_count,
+        lemma_collapse_counts, lemma_counts_at, lemma_counts_at2, lemma_dirty_up_branch,
+        lemma_dirty_up_masks, lemma_dirty_up_one, lemma_hash_counts, lemma_removed_counts, rooted,
     },
     node_arena::tag_bound,
     update_proofs::{leaves_full, lemma_hash_done, sub_inv},

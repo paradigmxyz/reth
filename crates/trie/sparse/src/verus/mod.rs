@@ -32,11 +32,11 @@
 //!   the root it computes after any sequence of updates is the MPT reference of the updated trie.
 //! - A subtrie's `update_leaves` (`apply_leaf_updates`) and hashing keep `sub_inv`: the subtrie is
 //!   a labelled tree rooted at its path, every leaf is complete and the cache is coherent. So the
-//!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
-//!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
-//!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
-//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
-//!   also wraps and unwraps subtries, is not covered.
+//!   update → hash cycle can repeat any number of times. Trusted around it: the proof-request
+//!   helpers, the runtime room check `assert_room`, and the caller's promise that every update path
+//!   is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed, not proven, for
+//!   new subtries and after reveal and prune. The upper trie's update path, which also wraps and
+//!   unwraps subtries, is not covered.
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -54,6 +54,15 @@
 //!   update step keeps it (a split makes a two-child branch and nonempty extension keys, and a
 //!   removal that leaves one child collapses the branch). Each update changes `view` by exactly its
 //!   key, and `apply_leaf_updates` keeps `hid_ok`.
+//! - The leaf counters (`count_proofs`): `leaf_count` and `dirty_count` count the leaves and the
+//!   dirty leaves in the arena's occupied slots. Each leaf-update step's `SubtrieCounterDeltas`
+//!   (empty-root fill, value update, split, child insert, removal with or without a collapse) is
+//!   how these counts move, cursor moves change no leaf, and `add_counter_deltas` cannot wrap, so
+//!   `apply_leaf_updates` keeps `num_leaves` and `num_dirty_leaves` equal to the counts. Hashing
+//!   leaves `dirty_count` at 0, matching `num_dirty_leaves = 0`, when every node hangs below the
+//!   root and every dirty node's parent is dirty; `apply_leaf_updates` and `hash_trie` keep both.
+//!   Not covered: the counter updates in reveal and prune, and these two properties for new,
+//!   revealed or pruned subtries.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

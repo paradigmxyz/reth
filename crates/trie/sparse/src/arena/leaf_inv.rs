@@ -9,16 +9,18 @@
 use super::{
     child_shape,
     count_proofs::{
-        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble, lemma_up_at,
-        lemma_up_frame, lemma_up_stack, up_at, up_ok,
+        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble,
+        lemma_up_at, lemma_up_frame, lemma_up_stack, up_at, up_ok,
     },
-    cursor::{branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry},
+    cursor::{
+        branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry,
+    },
     is_cached, node_shape, short_key_of,
     update_proofs::{
         entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame, lemma_kinds_frame,
-        lemma_parents_frame, lemma_shape_frame, lemma_stack_closed, lemma_upd_some, node_parents,
-        nodes_outside, on_stack, parents_ok, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
-        lemma_upd_wit, upd_wit,
+        lemma_parents_frame, lemma_shape_frame, lemma_stack_closed, lemma_upd_some, lemma_upd_wit,
+        node_parents, nodes_outside, on_stack, parents_ok, same_kind, stale_ok, up_closed, upd_inv,
+        upd_inv_some, upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChild, Index, NodeArena,
 };
@@ -437,7 +439,7 @@ proof fn lemma_entries_same(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStack
     }
 }
 
-/// Setting the value of the head leaf keeps up_ok: the head is dirty, so every node on the stack
+/// Setting the value of the head leaf keeps `up_ok`: the head is dirty, so every node on the stack
 /// below it is stale.
 pub(super) proof fn lemma_update_value_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
     requires
@@ -491,7 +493,7 @@ pub(super) proof fn lemma_update_value_up(a: NodeArena, a2: NodeArena, c: ArenaC
     lemma_up_frame(a, a2, s, s, m);
 }
 
-/// Writing a leaf over an empty root keeps up_ok: the root is the only node that changes, and it
+/// Writing a leaf over an empty root keeps `up_ok`: the root is the only node that changes, and it
 /// has no children.
 pub(super) proof fn lemma_empty_root_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
     requires
@@ -530,7 +532,7 @@ pub(super) proof fn lemma_empty_root_up(a: NodeArena, a2: NodeArena, c: ArenaCur
     lemma_up_frame(a, a2, s, s, m);
 }
 
-/// Inserting a dirty leaf as a new child of the head's branch keeps up_ok: the leaf hangs from the
+/// Inserting a dirty leaf as a new child of the head's branch keeps `up_ok`: the leaf hangs from the
 /// dirty branch, and the head is dirty.
 pub(super) proof fn lemma_insert_child_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, child_nibble: u8, r: Index, key: Nibbles)
     requires

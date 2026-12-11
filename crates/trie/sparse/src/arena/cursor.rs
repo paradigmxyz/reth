@@ -11,7 +11,10 @@ use tracing::trace;
 use {
     super::{
         child_shape, coherent,
-        count_proofs::{lemma_pop_leaves, lemma_same_leaves_trans, lemma_up_pop, lemma_up_push, same_leaves, up_ok},
+        count_proofs::{
+            lemma_pop_leaves, lemma_same_leaves_trans, lemma_up_pop, lemma_up_push, same_leaves,
+            up_ok,
+        },
         kv_proofs::{
             lemma_plen_step, lemma_pop_on_path, lemma_pop_same, lemma_same_shape_refl,
             lemma_same_shape_trans, on_path, seg_ok,
