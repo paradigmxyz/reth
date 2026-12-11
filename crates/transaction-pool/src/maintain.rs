@@ -765,14 +765,7 @@ impl BlobsBackup {
 
     // Writes the sidecar or sampled cells of blob transaction `hash`.
     fn save(&self, blob_store: &dyn BlobStore, hash: TxHash) {
-        // Cells come first, as `load` would rebuild the blobs of a recoverable sample.
-        let cells = blob_store.get_cell_sidecar(hash).ok().flatten();
-        let Some(sidecar) = cells
-            .map(StoredSidecar::Cells)
-            .or_else(|| StoredSidecar::load(blob_store, hash).ok().flatten())
-        else {
-            return
-        };
+        let Ok(Some(sidecar)) = StoredSidecar::load(blob_store, hash) else { return };
         if let Err(err) = reth_fs_util::create_dir_all(&self.0)
             .and_then(|_| reth_fs_util::write(self.path(hash), sidecar.encode()))
         {
@@ -1014,30 +1007,6 @@ mod tests {
         assert!(restored.get_blob(full_hash).unwrap().is_some());
         assert!(!path.exists());
         assert!(!BlobsBackup::new(&path).0.exists());
-    }
-
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
-    async fn backup_saves_recoverable_cells_without_rebuilding_blobs() {
-        let (tx, cells) = blob_tx_without_blobs(1);
-        let hash = *tx.hash();
-        let mask = BlobCellMask::DATA_COLUMNS;
-        let sample = BlobTransactionCellSidecar::new(
-            cells.commitments().to_vec(),
-            cells.proofs().to_vec(),
-            cells.matching_cells(mask).unwrap(),
-            mask,
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let blob_store =
-            DiskFileBlobStore::open(dir.path().join("store"), Default::default()).unwrap();
-        blob_store.insert_cells(hash, sample).unwrap();
-
-        let blobs = BlobsBackup::new(&dir.path().join("backup"));
-        blobs.save(&blob_store, hash);
-        let saved = StoredSidecar::decode(&fs::read(blobs.path(hash)).unwrap()).unwrap();
-        assert!(matches!(saved, StoredSidecar::Cells(cells) if cells.mask() == mask));
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
