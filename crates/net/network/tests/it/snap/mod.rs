@@ -624,25 +624,17 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
         .collect();
     expected.sort_by_key(|(hash, _)| *hash);
 
-    // An older root inside the retention window is answered empty until its trie history is
-    // rebuilt, then resolves to the account data at that root. Using the real last account hash
-    // as the limit forces a hash-limit stop, so a proof is still expected.
-    let limit = expected.last().unwrap().0;
-    let response = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let response = fetch
-                .get_account_range(request(1, retained_root, limit))
-                .await
-                .unwrap()
-                .into_data();
-            if !matches!(&response, SnapResponse::AccountRange(range) if range.accounts.is_empty())
-            {
-                break response
-            }
-        }
-    })
+    // An older root inside the retention window resolves to the account data at that root.
+    // Using the real last account hash as the limit forces a hash-limit stop, so a proof is
+    // still expected.
+    let response = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        fetch.get_account_range(request(1, retained_root, expected.last().unwrap().0)),
+    )
     .await
-    .expect("rebuilt root must be served");
+    .expect("request should not hang")
+    .unwrap()
+    .into_data();
     let SnapResponse::AccountRange(AccountRangeMessage { request_id, accounts, proof }) = response
     else {
         panic!("expected an account range response");
