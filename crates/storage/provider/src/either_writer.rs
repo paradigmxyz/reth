@@ -100,11 +100,8 @@ impl<'a> EitherWriter<'a, (), ()> {
     /// finishes.
     pub fn staged_import_start(tx: &impl DbTx) -> ProviderResult<Option<BlockNumber>> {
         tx.get::<tables::Metadata>(STRICT_IMPORT_START.into())?
-            .map(|bytes| {
-                <[u8; 8]>::try_from(bytes.as_slice())
-                    .map(u64::from_be_bytes)
-                    .map_err(ProviderError::other)
-            })
+            .as_deref()
+            .map(|bytes| bytes.try_into().map(u64::from_be_bytes).map_err(ProviderError::other))
             .transpose()
     }
 

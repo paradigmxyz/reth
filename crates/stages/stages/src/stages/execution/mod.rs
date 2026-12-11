@@ -237,14 +237,13 @@ where
                     static_file_producer.current_block_number() != Some(checkpoint)
                 {
                     static_file_producer.prune_receipts(excess_receipts, checkpoint)?;
-                }
-                if static_file_producer.will_prune_on_commit() {
-                    // Persist the repair before execution resumes.
-                    static_file_producer.commit()?;
-                } else {
+                } else if !static_file_producer.will_prune_on_commit() {
                     // Finalize pending appends. A clean receipt writer needs no sync.
-                    static_file_producer.finalize()?;
+                    return Ok(static_file_producer.finalize()?)
                 }
+                // Since this is a database <-> static file inconsistency, we commit the change
+                // straight away.
+                static_file_producer.commit()?;
             }
             Ordering::Less => {
                 // If we are already in the process of unwind, this might be fine because we will

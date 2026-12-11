@@ -411,6 +411,18 @@ fn import_strict_with_filtered_receipts() {
     assert!(tx.get::<tables::Receipts>(11).unwrap().is_some());
 }
 
+fn strict_import_ok(count: usize, storage: &str) -> tempfile::TempDir {
+    let (dir, output) = strict_import(count, None, storage, |_| {});
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    dir
+}
+
+fn strict_import_args<'a>(genesis: &'a Path, dir: &'a Path, storage: &'a str) -> [&'a str; 6] {
+    let chain = genesis.to_str().unwrap();
+    let datadir = dir.to_str().unwrap();
+    ["--chain", chain, "--datadir", datadir, "--db.growth-step=2MB", storage]
+}
+
 fn table_rows<T: Table>(tx: &impl DbTx) -> Vec<TableRawRow<T>> {
     tx.cursor_read::<RawTable<T>>().unwrap().walk(None).unwrap().collect::<Result<_, _>>().unwrap()
 }
@@ -418,19 +430,18 @@ fn table_rows<T: Table>(tx: &impl DbTx) -> Vec<TableRawRow<T>> {
 #[test]
 fn import_strict_resumes_after_process_kill() {
     let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
-    for (storage, published_receipts) in
-        [("--storage.v2=false", false), ("--storage.v2=true", false), ("--storage.v2=true", true)]
+    let v1 = "--storage.v2=false";
+    let v2 = "--storage.v2=true";
+    let [v1_control, v2_control] = [v1, v2].map(|storage| strict_import_ok(33, storage));
+    let blocks = fs::read(v1_control.path().join("blocks.rlp")).unwrap();
+    for (storage, reference, published_receipts) in
+        [(v1, &v1_control, false), (v2, &v2_control, false), (v2, &v2_control, true)]
     {
-        let (reference, output) = strict_import(33, None, storage, |_| {});
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let blocks = fs::read(reference.path().join("blocks.rlp")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_import_blocks(dir.path(), 32, |_| {});
         let file = dir.path().join("blocks.rlp");
         let tail = &blocks[fs::read(&file).unwrap().len()..];
-        let chain = genesis.to_str().unwrap();
-        let datadir = dir.path().to_str().unwrap();
-        let common = ["--chain", chain, "--datadir", datadir, "--db.growth-step=2MB", storage];
+        let common = strict_import_args(&genesis, dir.path(), storage);
         reth_ok(&[&["init"][..], &common].concat());
         let args = [&["import", "--fail-on-invalid-block"][..], &common, &[file.to_str().unwrap()]]
             .concat();
@@ -439,14 +450,9 @@ fn import_strict_resumes_after_process_kill() {
         let db = open_db_read_only(dir.path().join("db"), DatabaseArguments::test()).unwrap();
         let mut child = Command::new(RETH).args(&args).stdout(Stdio::null()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        let verified = || {
-            db.tx()
-                .unwrap()
-                .get::<tables::StageCheckpoints>("MerkleExecute".into())
-                .unwrap()
-                .unwrap_or_default()
-                .block_number
-        };
+        let checkpoint =
+            |stage: &str| db.tx().unwrap().get::<tables::StageCheckpoints>(stage.into()).unwrap();
+        let verified = || checkpoint("MerkleExecute").unwrap_or_default().block_number;
         // Block 2 is the first block after genesis with storage changes in this fixture.
         while verified() < 2 && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
             thread::sleep(Duration::from_millis(1));
@@ -454,24 +460,21 @@ fn import_strict_resumes_after_process_kill() {
         assert!(child.try_wait().unwrap().is_none(), "strict import exited before interruption");
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
-        let checkpoint = verified();
-        assert!((2..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
+        let height = verified();
+        assert!((2..32).contains(&height), "interrupted at Merkle checkpoint {height}");
+        let executed = checkpoint("Execution").unwrap();
         let tx = db.tx().unwrap();
-        let executed = tx.get::<tables::StageCheckpoints>("Execution".into()).unwrap().unwrap();
         assert!(tx.entries::<tables::Receipts>().unwrap() > 0);
-        if storage == "--storage.v2=true" {
+        if storage == v2 {
             assert!(tx.entries::<tables::AccountChangeSets>().unwrap() > 0);
             assert!(tx.entries::<tables::StorageChangeSets>().unwrap() > 0);
         }
         drop(tx);
         drop(db);
 
+        // Model a restart after only the receipts segment was published.
         if published_receipts {
-            // Model interruption after the receipts jar committed, with changesets and the
-            // publication marker still in MDBX.
-            let (prefix, output) =
-                strict_import(executed.block_number.try_into().unwrap(), None, storage, |_| {});
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let prefix = strict_import_ok(executed.block_number.try_into().unwrap(), storage);
             copy_receipt_files(prefix.path(), dir.path());
         }
 
@@ -482,6 +485,11 @@ fn import_strict_resumes_after_process_kill() {
         let state = |dir: &Path| {
             let db = open_db_read_only(dir.join("db"), DatabaseArguments::test()).unwrap();
             let tx = db.tx().unwrap();
+            assert_eq!(tx.entries::<tables::Receipts>().unwrap(), 0);
+            if storage == v2 {
+                assert_eq!(tx.entries::<tables::AccountChangeSets>().unwrap(), 0);
+                assert_eq!(tx.entries::<tables::StorageChangeSets>().unwrap(), 0);
+            }
             (
                 table_rows::<tables::HashedAccounts>(&tx),
                 table_rows::<tables::HashedStorages>(&tx),
@@ -490,36 +498,23 @@ fn import_strict_resumes_after_process_kill() {
             )
         };
         assert_eq!(state(dir.path()), state(reference.path()));
-        let db = open_db_read_only(dir.path().join("db"), DatabaseArguments::test()).unwrap();
-        let tx = db.tx().unwrap();
-        assert_eq!(tx.entries::<tables::Receipts>().unwrap(), 0);
-        if storage == "--storage.v2=true" {
-            assert_eq!(tx.entries::<tables::AccountChangeSets>().unwrap(), 0);
-            assert_eq!(tx.entries::<tables::StorageChangeSets>().unwrap(), 0);
-        }
-
-        let open_files = |dir: &Path| {
+        let files = [dir.path(), reference.path()].map(|dir| {
             StaticFileProvider::<EthPrimitives>::read_only(dir.join("static_files")).unwrap()
-        };
-        let recovered = open_files(dir.path());
-        let expected = open_files(reference.path());
-        let receipts = |files: &StaticFileProvider<EthPrimitives>| {
+        });
+        let [actual, expected] = files.each_ref().map(|files| {
             let last_tx = files.get_highest_static_file_tx(StaticFileSegment::Receipts).unwrap();
             files.receipts_by_tx_range(0..=last_tx).unwrap()
-        };
-        assert_eq!(receipts(&recovered), receipts(&expected), "{storage} receipts");
-        if storage == "--storage.v2=true" {
+        });
+        assert_eq!(actual, expected, "{storage} receipts");
+        if storage == v2 {
             for block in 1..=33 {
-                assert_eq!(
-                    recovered.account_block_changeset(block).unwrap(),
-                    expected.account_block_changeset(block).unwrap(),
-                    "account changeset at block {block}",
-                );
-                assert_eq!(
-                    recovered.storage_changeset(block).unwrap(),
-                    expected.storage_changeset(block).unwrap(),
-                    "storage changeset at block {block}",
-                );
+                let [actual, expected] = files.each_ref().map(|files| {
+                    (
+                        files.account_block_changeset(block).unwrap(),
+                        files.storage_changeset(block).unwrap(),
+                    )
+                });
+                assert_eq!(actual, expected, "changesets at block {block}");
             }
         }
     }
@@ -537,22 +532,14 @@ fn copy_receipt_files(from: &Path, to: &Path) {
 #[test]
 fn import_strict_unwinds_when_receipts_lag() {
     let storage = "--storage.v2=true";
-    let (prefix, output) = strict_import(8, None, storage, |_| {});
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let (dir, output) = strict_import(20, None, storage, |_| {});
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let prefix = strict_import_ok(8, storage);
+    let dir = strict_import_ok(20, storage);
 
     // Model lost receipt writes with the changesets needed to unwind still available.
     copy_receipt_files(prefix.path(), dir.path());
-    reth_ok(&[
-        "init",
-        "--chain",
-        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
-        "--datadir",
-        dir.path().to_str().unwrap(),
-        storage,
-        "--db.growth-step=2MB",
-    ]);
+    let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
+    let common = strict_import_args(&genesis, dir.path(), storage);
+    reth_ok(&[&["init"][..], &common].concat());
     assert_stage_heights(dir.path(), &["Headers", "Execution", "MerkleExecute", "Finish"], 8);
 }
 
