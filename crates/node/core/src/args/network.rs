@@ -20,7 +20,7 @@ use reth_cli_util::{get_secret_key, load_secret_key::SecretKeyError};
 use reth_config::Config;
 use reth_discv4::{NodeRecord, DEFAULT_DISCOVERY_ADDR, DEFAULT_DISCOVERY_PORT};
 use reth_discv5::{
-    discv5::ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
+    ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
 use reth_net_banlist::IpFilter;
@@ -1096,19 +1096,19 @@ impl DiscoveryArgs {
             SocketAddr::V6(addr) => Some(*addr.ip()),
         });
 
-        let mut discv5_config_builder =
-            reth_discv5::discv5::ConfigBuilder::new(ListenConfig::from_two_sockets(
+        let mut builder = reth_discv5::Config::builder(rlpx_tcp_socket).listen_config(
+            ListenConfig::from_two_sockets(
                 discv5_addr_ipv4.map(|addr| SocketAddrV4::new(addr, discv5_port.unwrap_or(*port))),
                 discv5_addr_ipv6
                     .map(|addr| SocketAddrV6::new(addr, discv5_port_ipv6.unwrap_or(*port), 0, 0)),
-            ));
+            ),
+        );
 
         if has_discv5_addr_args || self.disable_nat {
             // disable native enr update if addresses manually set or nat disabled
-            discv5_config_builder.disable_enr_update();
+            builder = builder.disable_enr_update();
         }
-        reth_discv5::Config::builder(rlpx_tcp_socket)
-            .discv5_config(discv5_config_builder.build())
+        builder
             .add_unsigned_boot_nodes(boot_nodes)
             .lookup_interval(*discv5_lookup_interval)
             .bootstrap_lookup_interval(*discv5_bootstrap_lookup_interval)

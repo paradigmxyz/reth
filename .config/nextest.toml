@@ -98,7 +98,8 @@ not (
   )) or
   (binary_id(=reth-discv5) and (
     test(=test::discv5) or
-    test(=test::discv5_releases_port_on_drop)
+    test(=test::discv5_releases_port_on_drop) or
+    test(=test::unrecognized_frames_are_surfaced)
   )) or
   (binary_id(=reth-dns-discovery) and (
     test(=resolver::tests::lookup_txt_reads_record_split_over_character_strings)

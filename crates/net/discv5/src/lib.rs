@@ -1,4 +1,9 @@
-//! Wrapper around [`discv5::Discv5`].
+//! Discovery v5.1 node for reth.
+//!
+//! [`Discv5`] runs a native [discv5.1](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+//! node: the [`wire`] codec, the sans-IO [`service`] holding all protocol state, and a task that
+//! connects it to the UDP sockets. On top of the node it filters discovered peers for `RLPx` and
+//! keeps the routing table populated with periodic lookups.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
@@ -12,21 +17,24 @@ use std::{
     collections::HashSet,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc, Weak},
     time::Duration,
 };
 
 use alloy_primitives::bytes::Bytes;
-use enr::{discv4_id_to_discv5_id, EnrCombinedKeyWrapper};
-use futures::future::join_all;
+use enr::discv4_id_to_discv5_id;
 use itertools::Itertools;
 use rand::{Rng, RngCore};
-use reth_concurrency::_async::task;
+use reth_concurrency::{_async::task, sync::time::Instant};
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
-use reth_network_peers::{NodeRecord, PeerId};
+use reth_net_kbucket::{
+    BucketInsertResult, ConnectionDirection, ConnectionState, Entry, FailureReason, NodeStatus,
+};
+use reth_network_peers::{id2pk, NodeRecord, PeerId};
 use secp256k1::SecretKey;
-use tokio::sync::mpsc;
-use tracing::{debug, error, trace};
+use service::{kbucket_key, subnet_has_room, Command, Service, Shared};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, error, trace, Instrument};
 
 pub mod config;
 pub mod enr;
@@ -34,53 +42,52 @@ pub mod error;
 pub mod filter;
 pub mod metrics;
 pub mod network_stack_id;
+pub mod service;
+pub mod wire;
 
-pub use ::enr::{CombinedKey, Enr, EnrKey, NodeId};
-pub use discv5::{self, IpMode};
-pub use libp2p_identity;
+mod driver;
+
+pub use ::enr::{Enr, EnrKey, NodeId};
 
 pub use config::{
-    BootNode, Config, ConfigBuilder, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_ADDR,
-    DEFAULT_DISCOVERY_V5_ADDR_IPV6, DEFAULT_DISCOVERY_V5_LISTEN_CONFIG, DEFAULT_DISCOVERY_V5_PORT,
+    BootNode, Config, ConfigBuilder, IpMode, ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION,
+    DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_ADDR, DEFAULT_DISCOVERY_V5_ADDR_IPV6,
+    DEFAULT_DISCOVERY_V5_LISTEN_CONFIG, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
 pub use enr::enr_to_discv4_id;
-pub use error::Error;
+pub use error::{Error, RequestError};
 pub use filter::{FilterOutcome, MustNotIncludeKeys};
 pub use network_stack_id::NetworkStackId;
+pub use service::{Event, Pong, TalkRequest};
 
 use metrics::{DiscoveredPeersMetrics, Discv5Metrics};
 
 /// Max kbucket index is 255.
 ///
-/// This is the max log2distance for 32 byte [`NodeId`] - 1. See <https://github.com/sigp/discv5/blob/e9e0d4f93ec35591832a9a8d937b4161127da87b/src/kbucket.rs#L586-L587>.
+/// This is the max log2distance for 32 byte [`NodeId`] - 1.
 pub const MAX_KBUCKET_INDEX: usize = 255;
 
 /// Default lowest kbucket index to attempt filling, in periodic look up query to populate kbuckets.
 ///
-/// The peer at the 0th kbucket index is at log2distance 1 from the local node ID. See <https://github.com/sigp/discv5/blob/e9e0d4f93ec35591832a9a8d937b4161127da87b/src/kbucket.rs#L586-L587>.
+/// The peer at the 0th kbucket index is at log2distance 1 from the local node ID.
 ///
 /// Default is 0th index.
 pub const DEFAULT_MIN_TARGET_KBUCKET_INDEX: usize = 0;
 
-/// Transparent wrapper around [`discv5::Discv5`].
+/// Capacity of the event channel returned by [`Discv5::start`]. Events are dropped when it is
+/// full.
+const EVENT_CHANNEL_SIZE: usize = 1024;
+
+/// Capacity of the command channel of the service.
+const COMMAND_CHANNEL_SIZE: usize = 1024;
+
+/// Handle to a running discv5 node.
+///
+/// The node runs until every clone of the handle is dropped, which also releases its sockets.
 #[derive(Clone)]
 pub struct Discv5 {
-    /// sigp/discv5 node.
-    discv5: Arc<discv5::Discv5>,
-    /// [`IpMode`] of the `RLPx` network.
-    rlpx_ip_mode: IpMode,
-    /// Key used in kv-pair to ID chain, e.g. 'opstack' or 'eth'.
-    fork_key: Option<&'static [u8]>,
-    /// Filter applied to a discovered peers before passing it up to app.
-    discovered_peer_filter: MustNotIncludeKeys,
-    /// Metrics for underlying [`discv5::Discv5`] node and filtered discovered peers.
-    metrics: Discv5Metrics,
-    /// Returns the _local_ [`NodeRecord`] this service was started with.
-    // Note: we must track this separately because the `discv5::Discv5` does not necessarily
-    // provide this via its [`local_enr`](discv5::Discv5::local_enr()). This is intended for
-    // obtaining the port this service was launched at
-    local_node_record: NodeRecord,
+    inner: Arc<Inner>,
 }
 
 impl Discv5 {
@@ -88,10 +95,58 @@ impl Discv5 {
     // Minimal interface with `reth_network::discovery`
     ////////////////////////////////////////////////////////////////////////////////////////////////
 
-    /// Adds the node to the table, if it is not already present.
+    /// Adds the node to the table as disconnected, if it is not already present, and pings it.
+    /// It counts as connected once it answers from the socket its record advertises.
+    ///
+    /// Returns [`Error::NotContactable`] if the record has no UDP socket the node can send to,
+    /// [`Error::Banned`] for banned nodes, [`Error::SubnetLimit`] if the subnet of its address
+    /// holds as many table nodes as allowed and [`Error::AddNodeFailed`] if its bucket is full.
     pub fn add_node(&self, node_record: Enr<SecretKey>) -> Result<(), Error> {
-        let EnrCombinedKeyWrapper(enr) = node_record.try_into().map_err(Error::InvalidEnr)?;
-        self.discv5.add_enr(enr).map_err(Error::AddNodeFailed)
+        let shared = &self.inner.shared;
+        let Some(socket) = shared.ip_mode.get_contactable_addr(&node_record) else {
+            return Err(Error::NotContactable)
+        };
+        let node_id = node_record.node_id();
+        let now = Instant::now();
+        {
+            let bans = shared.bans.read();
+            if bans.is_node_banned(&node_id, now) || bans.is_ip_banned(socket.ip(), now) {
+                return Err(Error::Banned)
+            }
+        }
+        let key = kbucket_key(node_id);
+        let mut kbuckets = shared.kbuckets.write();
+        let has_room = subnet_has_room(&kbuckets, shared.ip_mode, &key, socket.ip());
+        let result = match kbuckets.entry(&key) {
+            Entry::Absent(_) if !has_room => return Err(Error::SubnetLimit),
+            Entry::Absent(entry) => entry.insert(
+                node_record.clone(),
+                NodeStatus {
+                    direction: ConnectionDirection::Outgoing,
+                    state: ConnectionState::Disconnected,
+                },
+                // A disconnected node never becomes pending, so `now` is never stored.
+                now,
+            ),
+            Entry::Present(..) | Entry::Pending(..) | Entry::SelfEntry => return Ok(()),
+        };
+        drop(kbuckets);
+        match result {
+            BucketInsertResult::Inserted => {}
+            BucketInsertResult::TooManyIncoming => {
+                return Err(Error::AddNodeFailed(FailureReason::TooManyIncoming))
+            }
+            BucketInsertResult::Full | BucketInsertResult::Pending { .. } => {
+                return Err(Error::AddNodeFailed(FailureReason::BucketFull))
+            }
+            BucketInsertResult::NodeExists => return Ok(()),
+        }
+        if let Err(err) =
+            self.inner.commands.try_send(Command::Ping { enr: node_record, callback: None })
+        {
+            debug!(target: "net::discv5", %err, "failed to ping added node");
+        }
+        Ok(())
     }
 
     /// Sets the pair in the EIP-868 [`Enr`] of the node.
@@ -100,14 +155,8 @@ impl Discv5 {
     ///
     /// CAUTION: The value **must** be rlp encoded
     pub fn set_eip868_in_local_enr(&self, key: Vec<u8>, rlp: Bytes) {
-        let Ok(key_str) = std::str::from_utf8(&key) else {
-            error!(target: "net::discv5",
-                err="key not utf-8",
-                "failed to update local enr"
-            );
-            return
-        };
-        if let Err(err) = self.discv5.enr_insert(key_str, &rlp) {
+        let shared = &self.inner.shared;
+        if let Err(err) = shared.local_enr.write().insert_raw_rlp(key, rlp, &shared.secret_key) {
             error!(target: "net::discv5",
                 %err,
                 "failed to update local enr"
@@ -123,9 +172,7 @@ impl Discv5 {
         key: Vec<u8>,
         value: impl alloy_rlp::Encodable,
     ) {
-        let mut buf = Vec::new();
-        value.encode(&mut buf);
-        self.set_eip868_in_local_enr(key, buf.into())
+        self.set_eip868_in_local_enr(key, alloy_rlp::encode(value).into())
     }
 
     /// Adds the peer and id to the ban list.
@@ -142,13 +189,16 @@ impl Discv5 {
         self.ban_ip_with(ip, None)
     }
 
-    /// Adds the peer and ip to the ban list for the given duration, or indefinitely if `None`.
+    /// Adds the peer and ip to the ban list for the given duration, or indefinitely if `None`,
+    /// and removes the peer from the table.
     ///
     /// This replaces any existing ban of the peer or ip, including an indefinite one.
     pub fn ban_with(&self, peer_id: PeerId, ip: IpAddr, duration: Option<Duration>) {
         match discv4_id_to_discv5_id(peer_id) {
             Ok(node_id) => {
-                self.discv5.ban_node(&node_id, duration);
+                let shared = &self.inner.shared;
+                shared.bans.write().ban_node(node_id, ban_expiry(duration));
+                shared.kbuckets.write().remove(&kbucket_key(node_id));
                 self.ban_ip_with(ip, duration);
             }
             Err(err) => error!(target: "net::discv5",
@@ -162,7 +212,7 @@ impl Discv5 {
     ///
     /// This replaces any existing ban of the ip, including an indefinite one.
     pub fn ban_ip_with(&self, ip: IpAddr, duration: Option<Duration>) {
-        self.discv5.ban_ip(ip, duration);
+        self.inner.shared.bans.write().ban_ip(ip, ban_expiry(duration));
     }
 
     /// Returns the [`NodeRecord`] of the local node.
@@ -171,39 +221,46 @@ impl Discv5 {
     ///
     /// Returns `None` if the local ENR does not contain the required fields.
     pub fn node_record(&self) -> Option<NodeRecord> {
-        let enr: Enr<_> = EnrCombinedKeyWrapper(self.discv5.local_enr()).into();
-        enr.try_into().ok()
+        NodeRecord::try_from(&*self.inner.shared.local_enr.read()).ok()
     }
 
     /// Returns the local [`Enr`] of the service.
-    pub fn local_enr(&self) -> Enr<CombinedKey> {
-        self.discv5.local_enr()
+    pub fn local_enr(&self) -> Enr<SecretKey> {
+        self.inner.shared.local_enr.read().clone()
     }
 
     /// The port the discv5 service is listening on.
-    pub const fn local_port(&self) -> u16 {
-        self.local_node_record.udp_port
+    pub fn local_port(&self) -> u16 {
+        self.inner.local_node_record.udp_port
     }
 
-    /// Spawns [`discv5::Discv5`]. Returns [`discv5::Discv5`] handle in reth compatible wrapper type
-    /// [`Discv5`], a receiver of [`discv5::Event`]s from the underlying node, and the local
-    /// [`Enr`](discv5::Enr) converted into the reth compatible [`NodeRecord`] type.
+    /// Binds the sockets of `discv5_config`, starts the node and returns its handle and the
+    /// receiver of its [`Event`]s.
+    ///
+    /// Adds the configured boot nodes and spawns the periodic lookups that populate the table.
     pub async fn start(
         sk: &SecretKey,
-        discv5_config: Config,
-    ) -> Result<(Self, mpsc::Receiver<discv5::Event>), Error> {
+        mut discv5_config: Config,
+    ) -> Result<(Self, mpsc::Receiver<Event>), Error> {
         //
-        // 1. make local enr from listen config
+        // 1. bind sockets and make local enr from the bound ports
         //
-        let (enr, local_node_record, fork_key, rlpx_ip_mode) = build_local_enr(sk, &discv5_config);
+        let sockets = driver::Sockets::bind(&discv5_config.listen_config).await?;
+        discv5_config.listen_config = sockets.listen_config();
+        let (enr, local_node_record, fork_key, rlpx_ip_mode) = build_local_enr(sk, &discv5_config)?;
 
         trace!(target: "net::discv5", ?enr, "local ENR");
 
         //
-        // 2. start discv5
+        // 2. start the service
         //
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_SIZE);
+        let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_SIZE);
+        let service = Service::new(*sk, enr, &discv5_config, event_tx, command_tx.downgrade());
+        let shared = service.shared();
+        task::spawn(driver::run(service, sockets, command_rx).in_current_span());
+
         let Config {
-            discv5_config,
             bootstrap_nodes,
             lookup_interval,
             bootstrap_lookup_interval,
@@ -212,25 +269,23 @@ impl Discv5 {
             ..
         } = discv5_config;
 
-        let EnrCombinedKeyWrapper(enr) = enr.try_into().map_err(Error::InvalidEnr)?;
-        let sk = CombinedKey::secp256k1_from_bytes(&mut sk.to_secret_bytes()).unwrap();
-        let mut discv5 = match discv5::Discv5::new(enr, sk, discv5_config) {
-            Ok(discv5) => discv5,
-            Err(err) => return Err(Error::InitFailure(err)),
+        let metrics = Discv5Metrics::default();
+        let discv5 = Self {
+            inner: Arc::new(Inner {
+                commands: command_tx,
+                shared,
+                rlpx_ip_mode,
+                fork_key,
+                discovered_peer_filter,
+                metrics: metrics.clone(),
+                local_node_record,
+            }),
         };
-        discv5.start().await.map_err(Error::Discv5Error)?;
-
-        // start discv5 updates stream
-        let discv5_updates = discv5.event_stream().await.map_err(Error::Discv5Error)?;
-
-        let discv5 = Arc::new(discv5);
 
         //
         // 3. add boot nodes
         //
         bootstrap(bootstrap_nodes, &discv5).await?;
-
-        let metrics = Discv5Metrics::default();
 
         //
         // 4. start bg kbuckets maintenance
@@ -239,43 +294,32 @@ impl Discv5 {
             lookup_interval,
             bootstrap_lookup_interval,
             bootstrap_lookup_countdown,
-            metrics.clone(),
-            Arc::downgrade(&discv5),
+            metrics,
+            &discv5,
         );
 
-        Ok((
-            Self {
-                discv5,
-                rlpx_ip_mode,
-                fork_key,
-                discovered_peer_filter,
-                metrics,
-                local_node_record,
-            },
-            discv5_updates,
-        ))
+        Ok((discv5, event_rx))
     }
 
-    /// Process an event from the underlying [`discv5::Discv5`] node.
-    pub fn on_discv5_update(&self, update: discv5::Event) -> Option<DiscoveredPeer> {
-        #[expect(clippy::match_same_arms)]
+    /// Process an event from the node.
+    pub fn on_discv5_update(&self, update: Event) -> Option<DiscoveredPeer> {
+        let metrics = &self.inner.metrics;
         match update {
-            discv5::Event::SocketUpdated(_) | discv5::Event::TalkRequest(_) |
-            // `Discovered` not unique discovered peers
-            discv5::Event::Discovered(_) |
+            // A dropped talk request is answered with an empty response.
+            Event::SocketUpdated(_) | Event::TalkRequest(_) |
             // Unrecognized frames are handled separately by the discovery layer
-            discv5::Event::UnrecognizedFrame(_) => None,
-            discv5::Event::NodeInserted { .. } => {
+            Event::UnrecognizedFrame { .. } => None,
+            Event::NodeInserted { .. } => {
 
                 // node has been inserted into kbuckets
 
                 // `replaced` partly covers `reth_discv4::DiscoveryUpdate::Removed(_)`
 
-                self.metrics.discovered_peers.increment_kbucket_insertions(1);
+                metrics.discovered_peers.increment_kbucket_insertions(1);
 
                 None
             }
-            discv5::Event::SessionEstablished(enr, remote_socket) => {
+            Event::SessionEstablished(enr, remote_socket) => {
                 // this branch is semantically similar to branches of
                 // `reth_discv4::DiscoveryUpdate`: `DiscoveryUpdate::Added(_)` and
                 // `DiscoveryUpdate::DiscoveredAtCapacity(_)
@@ -283,17 +327,17 @@ impl Discv5 {
                 // peer has been discovered as part of query, or, by incoming session (peer has
                 // discovered us)
 
-                self.metrics.discovered_peers.increment_established_sessions_raw(1);
+                metrics.discovered_peers.increment_established_sessions_raw(1);
 
                 self.on_discovered_peer(&enr, remote_socket)
             }
-            discv5::Event::UnverifiableEnr {
+            Event::UnverifiableEnr {
                 enr,
                 socket,
                 node_id,
             } => {
-                // `discv5` also emits this event when a peer answers our ENR request with another
-                // node's record. That record's identity is not reachable at the peer's socket.
+                // The service only emits this event for the session's own record, keep the check
+                // as a guard: another node's record is not reachable at the peer's socket.
                 if enr.node_id() != node_id {
                     debug!(target: "net::discv5",
                         ?enr,
@@ -311,12 +355,12 @@ impl Discv5 {
                 // peer has been discovered as part of query, or, by an outgoing session (but peer
                 // is behind NAT and responds from a different socket)
 
-                // NOTE: `discv5::Discv5` won't initiate a session with any peer with an
-                // unverifiable node record, for example one that advertises a reserved LAN IP
-                // address on a WAN network. This is in order to prevent DoS attacks, where some
-                // malicious peers may advertise a victim's socket. We will still try and connect
-                // to them over RLPx, to be compatible with EL discv5 implementations that don't
-                // enforce this security measure.
+                // NOTE: the service won't initiate a session with any peer with an unverifiable
+                // node record, for example one that advertises a reserved LAN IP address on a WAN
+                // network. This is in order to prevent DoS attacks, where some malicious peers may
+                // advertise a victim's socket. We will still try and connect to them over RLPx, to
+                // be compatible with EL discv5 implementations that don't enforce this security
+                // measure.
 
                 trace!(target: "net::discv5",
                     ?enr,
@@ -324,36 +368,23 @@ impl Discv5 {
                     "discovered unverifiable enr, source socket doesn't match socket advertised in ENR"
                 );
 
-                self.metrics.discovered_peers.increment_unverifiable_enrs_raw_total(1);
+                metrics.discovered_peers.increment_unverifiable_enrs_raw_total(1);
 
                 self.on_discovered_peer(&enr, socket)
             }
-            _ => None
         }
     }
 
-    /// Processes a discovered peer. Returns `true` if peer is added to
+    /// Processes a discovered peer. Returns the peer if it passes the filters.
     pub fn on_discovered_peer(
         &self,
-        enr: &discv5::Enr,
+        enr: &Enr<SecretKey>,
         socket: SocketAddr,
     ) -> Option<DiscoveredPeer> {
-        self.metrics.discovered_peers_advertised_networks.increment_once_by_network_type(enr);
+        let metrics = &self.inner.metrics;
+        metrics.discovered_peers_advertised_networks.increment_once_by_network_type(enr);
 
-        let node_record = match self.try_into_reachable(enr, socket) {
-            Ok(enr_bc) => enr_bc,
-            Err(err) => {
-                trace!(target: "net::discv5",
-                    %err,
-                    ?enr,
-                    "discovered peer is unreachable"
-                );
-
-                self.metrics.discovered_peers.increment_established_sessions_unreachable_enr(1);
-
-                return None
-            }
-        };
+        let node_record = self.try_into_reachable(enr, socket);
         if let FilterOutcome::Ignore { reason } = self.filter_discovered_peer(enr) {
             trace!(target: "net::discv5",
                 ?enr,
@@ -361,7 +392,7 @@ impl Discv5 {
                 "filtered out discovered peer"
             );
 
-            self.metrics.discovered_peers.increment_established_sessions_filtered(1);
+            metrics.discovered_peers.increment_established_sessions_filtered(1);
 
             return None
         }
@@ -377,8 +408,9 @@ impl Discv5 {
         Some(DiscoveredPeer { node_record, fork_id })
     }
 
-    /// Tries to recover an unreachable [`Enr`](discv5::Enr) received via
-    /// [`discv5::Event::UnverifiableEnr`], into a [`NodeRecord`] usable by `RLPx`.
+    /// Builds the [`NodeRecord`] usable by `RLPx` from the [`Enr`] of a session and the socket
+    /// the session runs on, which may differ from the socket the record advertises, see
+    /// [`Event::UnverifiableEnr`].
     ///
     /// NOTE: Fallback solution to be compatible with Geth which includes peers into the discv5
     /// WAN topology which, for example, advertise in their ENR that localhost is their UDP IP
@@ -386,16 +418,12 @@ impl Discv5 {
     /// such means learn their reachable IP address. If we receive their ENR from any other peer
     /// as part of a lookup query, we won't find a reachable IP address on which to dial them by
     /// reading their ENR.
-    pub fn try_into_reachable(
-        &self,
-        enr: &discv5::Enr,
-        socket: SocketAddr,
-    ) -> Result<NodeRecord, Error> {
+    pub fn try_into_reachable(&self, enr: &Enr<SecretKey>, socket: SocketAddr) -> NodeRecord {
         // Use the sender's address as received so discovery IP bans match source sockets.
         let address = socket.ip();
         let udp_port = socket.port();
 
-        let id = enr_to_discv4_id(enr).ok_or(Error::IncompatibleKeyType)?;
+        let id = enr_to_discv4_id(enr);
 
         // The port must pair with the session socket's address, so select the
         // ENR field by the socket's address family, not by the local node's
@@ -415,19 +443,19 @@ impl Discv5 {
             udp_port,
         );
 
-        Ok(NodeRecord { address, tcp_port, udp_port, id })
+        NodeRecord { address, tcp_port, udp_port, id }
     }
 
     /// Applies filtering rules on an ENR. Returns [`Ok`](FilterOutcome::Ok) if peer should be
     /// passed up to app, and [`Ignore`](FilterOutcome::Ignore) if peer should instead be dropped.
-    pub fn filter_discovered_peer(&self, enr: &discv5::Enr) -> FilterOutcome {
-        self.discovered_peer_filter.filter(enr)
+    pub fn filter_discovered_peer(&self, enr: &Enr<SecretKey>) -> FilterOutcome {
+        self.inner.discovered_peer_filter.filter(enr)
     }
 
-    /// Returns the [`ForkId`] of the given [`Enr`](discv5::Enr) w.r.t. the local node's network
-    /// stack, if field is set.
+    /// Returns the [`ForkId`] of the given [`Enr`] w.r.t. the local node's network stack, if field
+    /// is set.
     pub fn get_fork_id<K: EnrKey>(&self, enr: &Enr<K>) -> Result<ForkId, Error> {
-        let Some(key) = self.fork_key else { return Err(Error::NetworkStackIdNotConfigured) };
+        let Some(key) = self.inner.fork_key else { return Err(Error::NetworkStackIdNotConfigured) };
         let fork_id = enr
             .get_decodable::<EnrForkIdEntry>(key)
             .or_else(|| {
@@ -442,7 +470,7 @@ impl Discv5 {
                     })
                     .flatten()
             })
-            .ok_or({
+            .ok_or_else(|| {
                 trace!(target: "net::discv5", "Fork id not found for 'eth' network stack id");
                 Error::ForkMissing(key)
             })?
@@ -452,15 +480,76 @@ impl Discv5 {
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////
-    // Interface with sigp/discv5
+    // Node operations
     ////////////////////////////////////////////////////////////////////////////////////////////////
 
-    /// Exposes API of [`discv5::Discv5`].
-    pub fn with_discv5<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&discv5::Discv5) -> R,
-    {
-        f(&self.discv5)
+    /// Inserts the RLP encoding of `value` under `key` into the local ENR, re-signing it and
+    /// incrementing its sequence number.
+    pub fn enr_insert<T: alloy_rlp::Encodable>(&self, key: &str, value: &T) -> Result<(), Error> {
+        let shared = &self.inner.shared;
+        shared.local_enr.write().insert(key, value, &shared.secret_key)?;
+        Ok(())
+    }
+
+    /// Looks up the nodes closest to `target`. Returns up to 16 records of the closest nodes that
+    /// answered, closest first, or an empty list if the table has no connected node to start
+    /// from.
+    pub async fn find_node(&self, target: NodeId) -> Result<Vec<Enr<SecretKey>>, Error> {
+        self.request(|callback| Command::FindNode { target, callback }).await
+    }
+
+    /// Requests the record of a node known only by its enode.
+    pub async fn request_enr(&self, node_record: NodeRecord) -> Result<Enr<SecretKey>, Error> {
+        let public_key = id2pk(node_record.id).map_err(|_| RequestError::InvalidResponse)?;
+        self.request(|callback| Command::RequestEnr {
+            node_id: public_key.into(),
+            public_key,
+            socket: node_record.udp_addr(),
+            callback,
+        })
+        .await
+    }
+
+    /// Pings a node.
+    pub async fn send_ping(&self, enr: Enr<SecretKey>) -> Result<Pong, Error> {
+        self.request(|callback| Command::Ping { enr, callback: Some(callback) }).await
+    }
+
+    /// Sends a TALKREQ to a node and returns the payload of its TALKRESP.
+    pub async fn talk_req(
+        &self,
+        enr: Enr<SecretKey>,
+        protocol: Vec<u8>,
+        request: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        self.request(|callback| Command::TalkReq { enr, protocol, request, callback }).await
+    }
+
+    /// Returns the node ids of all routing table members.
+    pub fn table_entries_id(&self) -> Vec<NodeId> {
+        self.inner
+            .shared
+            .kbuckets
+            .read()
+            .iter_ref()
+            .map(|entry| *entry.node.key.preimage())
+            .collect()
+    }
+
+    /// Returns the number of connected routing table members.
+    pub fn connected_peers(&self) -> usize {
+        self.inner
+            .shared
+            .kbuckets
+            .read()
+            .iter_ref()
+            .filter(|entry| entry.status.is_connected())
+            .count()
+    }
+
+    /// Returns the number of sessions.
+    pub fn active_sessions(&self) -> usize {
+        self.inner.shared.active_sessions.load(Ordering::Relaxed)
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -468,13 +557,23 @@ impl Discv5 {
     ////////////////////////////////////////////////////////////////////////////////////////////////
 
     /// Returns the `RLPx` [`IpMode`] of the local node.
-    pub const fn ip_mode(&self) -> IpMode {
-        self.rlpx_ip_mode
+    pub fn ip_mode(&self) -> IpMode {
+        self.inner.rlpx_ip_mode
     }
 
-    /// Returns the key to use to identify the [`ForkId`] kv-pair on the [`Enr`](discv5::Enr).
-    pub const fn fork_key(&self) -> Option<&[u8]> {
-        self.fork_key
+    /// Returns the key to use to identify the [`ForkId`] kv-pair on the [`Enr`].
+    pub fn fork_key(&self) -> Option<&[u8]> {
+        self.inner.fork_key
+    }
+
+    /// Sends a command whose callback is built by `command` and waits for the result.
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, RequestError>>) -> Command,
+    ) -> Result<T, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.commands.send(command(tx)).await.map_err(|_| RequestError::ServiceStopped)?;
+        Ok(rx.await.map_err(|_| RequestError::ServiceStopped)??)
     }
 }
 
@@ -484,7 +583,25 @@ impl fmt::Debug for Discv5 {
     }
 }
 
-/// Result of successfully processing a peer discovered by [`discv5::Discv5`].
+/// State of the [`Discv5`] handle.
+struct Inner {
+    /// Command channel of the service. The service stops once every sender is dropped.
+    commands: mpsc::Sender<Command>,
+    /// State shared with the service.
+    shared: Arc<Shared>,
+    /// [`IpMode`] of the `RLPx` network.
+    rlpx_ip_mode: IpMode,
+    /// Key used in kv-pair to ID chain, e.g. 'opstack' or 'eth'.
+    fork_key: Option<&'static [u8]>,
+    /// Filter applied to a discovered peers before passing it up to app.
+    discovered_peer_filter: MustNotIncludeKeys,
+    /// Metrics for the node and filtered discovered peers.
+    metrics: Discv5Metrics,
+    /// The _local_ [`NodeRecord`] this service was started with, with the bound UDP port.
+    local_node_record: NodeRecord,
+}
+
+/// Result of successfully processing a peer discovered by [`Discv5`].
 #[derive(Debug)]
 pub struct DiscoveredPeer {
     /// A discovery v4 backwards compatible ENR.
@@ -494,14 +611,18 @@ pub struct DiscoveredPeer {
 }
 
 /// Builds the local ENR with the supplied key.
+///
+/// Returns [`Error::Enr`] if the record exceeds the maximum record size, e.g. because of large
+/// additional kv-pairs.
+#[expect(clippy::type_complexity, reason = "callers destructure the tuple")]
 pub fn build_local_enr(
     sk: &SecretKey,
     config: &Config,
-) -> (Enr<SecretKey>, NodeRecord, Option<&'static [u8]>, IpMode) {
+) -> Result<(Enr<SecretKey>, NodeRecord, Option<&'static [u8]>, IpMode), Error> {
     let mut builder = Enr::builder();
 
     let Config {
-        discv5_config,
+        listen_config,
         fork,
         tcp_socket,
         advertised_ipv4,
@@ -511,8 +632,8 @@ pub fn build_local_enr(
     } = config;
 
     let socket = {
-        let v4 = crate::config::ipv4(&discv5_config.listen_config);
-        let v6 = crate::config::ipv6(&discv5_config.listen_config);
+        let v4 = crate::config::ipv4(listen_config);
+        let v6 = crate::config::ipv6(listen_config);
 
         // Prefer an explicit advertised IP for ENR IP fields. Listen sockets still supply UDP
         // ports and determine which address-family fields are emitted.
@@ -560,26 +681,24 @@ pub fn build_local_enr(
 
     // enr v4 not to get confused with discv4, independent versioning enr and
     // discovery
-    let enr = builder.build(sk).expect("should build enr v4");
+    let enr = builder.build(sk)?;
 
     // backwards compatible enr
     let bc_enr = NodeRecord::from_secret_key(socket, sk);
 
-    (enr, bc_enr, network_stack_id, rlpx_ip_mode)
+    Ok((enr, bc_enr, network_stack_id, rlpx_ip_mode))
 }
 
-/// Bootstraps underlying [`discv5::Discv5`] node with configured peers.
+/// Bootstraps the node with configured peers.
 ///
-/// Boot nodes given as an ENR are added to the kbuckets right away. Boot nodes given as an enode
-/// need their ENR requested over the wire first, which is driven in the background: an unreachable
-/// boot node only answers after the discv5 request timeout, and waiting for that would stall node
-/// startup.
+/// Boot nodes given as an ENR are added to the kbuckets right away, skipping those whose subnet is
+/// full, see [`Error::SubnetLimit`]. Boot nodes given as an enode need their ENR requested over the
+/// wire first, which is driven in the background: an unreachable boot node only answers after the
+/// request timeout, and waiting for that would stall node startup. A boot node that answers enters
+/// the table like any node that answered a request.
 ///
 /// Stays `async` because spawning those requests requires a tokio runtime context.
-pub async fn bootstrap(
-    bootstrap_nodes: HashSet<BootNode>,
-    discv5: &Arc<discv5::Discv5>,
-) -> Result<(), Error> {
+pub async fn bootstrap(bootstrap_nodes: HashSet<BootNode>, discv5: &Discv5) -> Result<(), Error> {
     trace!(target: "net::discv5",
         ?bootstrap_nodes,
         "adding bootstrap nodes .."
@@ -589,104 +708,131 @@ pub async fn bootstrap(
     for node in bootstrap_nodes {
         match node {
             BootNode::Enr(node) => {
-                if let Err(err) = discv5.add_enr(node) {
-                    return Err(Error::AddNodeFailed(err))
+                let node_id = node.node_id();
+                match discv5.add_node(node) {
+                    Err(err @ Error::SubnetLimit) => {
+                        debug!(target: "net::discv5", %node_id, %err, "failed adding boot node")
+                    }
+                    result => result?,
                 }
             }
             BootNode::Enode(enode) => {
-                let discv5 = discv5.clone();
-                enr_requests.push(async move {
-                    if let Err(err) = discv5.request_enr(enode.to_string()).await {
-                        debug!(target: "net::discv5",
-                            ?enode,
-                            %err,
-                            "failed adding boot node"
-                        );
+                let Ok(public_key) = id2pk(enode.id) else { continue };
+                let (callback, rx) = oneshot::channel();
+                let command = Command::RequestEnr {
+                    node_id: public_key.into(),
+                    public_key,
+                    socket: enode.udp_addr(),
+                    callback,
+                };
+                match discv5.inner.commands.try_send(command) {
+                    Ok(()) => enr_requests.push((enode, rx)),
+                    Err(err) => {
+                        debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
                     }
-                })
+                }
             }
         }
     }
 
-    // If a session is established, the ENR is added straight away to discv5 kbuckets
+    // Only the result receivers move into the task, so it does not keep the node alive.
     if !enr_requests.is_empty() {
-        task::spawn(join_all(enr_requests));
+        task::spawn(
+            async move {
+                for (enode, rx) in enr_requests {
+                    match rx.await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+            .in_current_span(),
+        );
     }
 
     Ok(())
 }
 
 /// Backgrounds regular look up queries, in order to keep kbuckets populated.
+///
+/// The task holds a weak reference to the node and stops once every handle is dropped.
 pub fn spawn_populate_kbuckets_bg(
     lookup_interval: u64,
     bootstrap_lookup_interval: u64,
     bootstrap_lookup_countdown: u64,
     metrics: Discv5Metrics,
-    discv5: std::sync::Weak<discv5::Discv5>,
+    discv5: &Discv5,
 ) {
     let lookup_interval = Duration::from_secs(lookup_interval);
     let metrics = metrics.discovered_peers;
     let mut kbucket_index = MAX_KBUCKET_INDEX;
     let pulse_lookup_interval = Duration::from_secs(bootstrap_lookup_interval);
-    task::spawn(async move {
-        let Some(discv5_handle) = discv5.upgrade() else {
-            return;
-        };
-        let local_node_id = discv5_handle.local_enr().node_id();
-        drop(discv5_handle);
+    let local_node_id = discv5.local_enr().node_id();
+    let discv5 = Arc::downgrade(&discv5.inner);
+    task::spawn(
+        async move {
+            // make many fast lookup queries at bootstrap, trying to fill kbuckets at furthest
+            // log2distance from local node
+            for i in (0..bootstrap_lookup_countdown).rev() {
+                let target = NodeId::random();
 
-        // make many fast lookup queries at bootstrap, trying to fill kbuckets at furthest
-        // log2distance from local node
-        for i in (0..bootstrap_lookup_countdown).rev() {
-            let target = NodeId::random();
+                trace!(target: "net::discv5",
+                    %target,
+                    bootstrap_boost_runs_countdown=i,
+                    lookup_interval=format!("{:#?}", pulse_lookup_interval),
+                    "starting bootstrap boost lookup query"
+                );
 
-            trace!(target: "net::discv5",
-                %target,
-                bootstrap_boost_runs_countdown=i,
-                lookup_interval=format!("{:#?}", pulse_lookup_interval),
-                "starting bootstrap boost lookup query"
-            );
+                if !lookup_weak(target, &discv5, &metrics).await {
+                    return
+                }
 
-            {
-                let Some(discv5_handle) = discv5.upgrade() else {
-                    return;
-                };
-                lookup(target, &discv5_handle, &metrics).await;
+                reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
             }
 
-            reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
+            // initiate regular lookups to populate kbuckets
+            loop {
+                // make sure node is connected to each subtree in the network by target
+                // selection (ref kademlia)
+                let target = get_lookup_target(kbucket_index, local_node_id);
+
+                trace!(target: "net::discv5",
+                    %target,
+                    lookup_interval=format!("{:#?}", lookup_interval),
+                    "starting periodic lookup query"
+                );
+
+                if !lookup_weak(target, &discv5, &metrics).await {
+                    return
+                }
+
+                if kbucket_index > DEFAULT_MIN_TARGET_KBUCKET_INDEX {
+                    // try to populate bucket one step closer
+                    kbucket_index -= 1
+                } else {
+                    // start over with bucket furthest away
+                    kbucket_index = MAX_KBUCKET_INDEX
+                }
+
+                reth_concurrency::_async::time::sleep(lookup_interval).await;
+            }
         }
+        .in_current_span(),
+    );
+}
 
-        // initiate regular lookups to populate kbuckets
-        loop {
-            // make sure node is connected to each subtree in the network by target
-            // selection (ref kademlia)
-            let target = get_lookup_target(kbucket_index, local_node_id);
-
-            trace!(target: "net::discv5",
-                %target,
-                lookup_interval=format!("{:#?}", lookup_interval),
-                "starting periodic lookup query"
-            );
-
-            {
-                let Some(discv5_handle) = discv5.upgrade() else {
-                    return;
-                };
-                lookup(target, &discv5_handle, &metrics).await;
-            }
-
-            if kbucket_index > DEFAULT_MIN_TARGET_KBUCKET_INDEX {
-                // try to populate bucket one step closer
-                kbucket_index -= 1
-            } else {
-                // start over with bucket furthest away
-                kbucket_index = MAX_KBUCKET_INDEX
-            }
-
-            reth_concurrency::_async::time::sleep(lookup_interval).await;
-        }
-    });
+/// Runs a lookup if the node is still running. Returns `false` once every handle is dropped.
+async fn lookup_weak(
+    target: NodeId,
+    discv5: &Weak<Inner>,
+    metrics: &DiscoveredPeersMetrics,
+) -> bool {
+    let Some(inner) = discv5.upgrade() else { return false };
+    lookup(target, &Discv5 { inner }, metrics).await;
+    true
 }
 
 /// Gets the next lookup target, based on which bucket is currently being targeted.
@@ -717,12 +863,10 @@ pub fn get_lookup_target(kbucket_index: usize, local_node_id: NodeId) -> NodeId 
     target.into()
 }
 
-/// Runs a [`discv5::Discv5`] lookup query.
-pub async fn lookup(target: NodeId, discv5: &discv5::Discv5, metrics: &DiscoveredPeersMetrics) {
-    metrics.set_total_sessions(discv5::Discv5::metrics().active_sessions);
-    metrics.set_total_kbucket_peers(
-        discv5.with_kbuckets(|kbuckets| kbuckets.read().iter_ref().count()),
-    );
+/// Runs a lookup query.
+pub async fn lookup(target: NodeId, discv5: &Discv5, metrics: &DiscoveredPeersMetrics) {
+    metrics.set_total_sessions(discv5.active_sessions());
+    metrics.set_total_kbucket_peers(discv5.inner.shared.kbuckets.read().iter_ref().count());
 
     match discv5.find_node(target).await {
         Err(err) => trace!(target: "net::discv5",
@@ -748,69 +892,46 @@ pub async fn lookup(target: NodeId, discv5: &discv5::Discv5, metrics: &Discovere
     );
 }
 
+/// Returns the expiry of a ban of `duration`, `None` for an indefinite ban.
+fn ban_expiry(duration: Option<Duration>) -> Option<Instant> {
+    duration.and_then(|duration| Instant::now().checked_add(duration))
+}
+
 #[cfg(test)]
 mod test {
-    #![allow(deprecated)]
     use super::*;
-    use ::enr::{CombinedKey, EnrKey};
-    use discv5::ListenConfig;
+    use alloy_primitives::B512;
     use rand::rng;
     use reth_chainspec::MAINNET;
-    use std::{
-        net::UdpSocket,
-        time::{Duration, Instant},
+    use reth_net_kbucket::Key;
+    use service::{
+        tests::{key_at_distance, start_service_shared},
+        MAX_NODES_PER_SUBNET_BUCKET,
     };
-    use tracing::trace;
+    use std::net::UdpSocket;
 
-    fn discv5_noop() -> Discv5 {
-        let sk = CombinedKey::generate_secp256k1();
+    fn discv5_noop(rlpx_ip_mode: IpMode, fork_key: Option<&'static [u8]>) -> Discv5 {
+        let (commands, _) = mpsc::channel(1);
         Discv5 {
-            discv5: Arc::new(
-                discv5::Discv5::new(
-                    Enr::empty(&sk).unwrap(),
-                    sk,
-                    discv5::ConfigBuilder::new(DEFAULT_DISCOVERY_V5_LISTEN_CONFIG).build(),
-                )
-                .unwrap(),
-            ),
-            rlpx_ip_mode: IpMode::Ip4,
-            fork_key: None,
-            discovered_peer_filter: MustNotIncludeKeys::default(),
-            metrics: Discv5Metrics::default(),
-            local_node_record: NodeRecord::new(
-                (Ipv4Addr::LOCALHOST, 30303).into(),
-                PeerId::random(),
-            ),
+            inner: Arc::new(Inner {
+                commands,
+                shared: start_service_shared(),
+                rlpx_ip_mode,
+                fork_key,
+                discovered_peer_filter: MustNotIncludeKeys::default(),
+                metrics: Discv5Metrics::default(),
+                local_node_record: NodeRecord::new(
+                    (Ipv4Addr::LOCALHOST, 30303).into(),
+                    PeerId::random(),
+                ),
+            }),
         }
     }
 
-    async fn start_discovery_node(udp_port_discv5: u16) -> (Discv5, mpsc::Receiver<discv5::Event>) {
-        let secret_key = SecretKey::new(&mut rng());
-
-        let discv5_addr: SocketAddr = format!("127.0.0.1:{udp_port_discv5}").parse().unwrap();
+    fn local_config(udp_port: u16) -> Config {
+        let discv5_addr: SocketAddr = (Ipv4Addr::LOCALHOST, udp_port).into();
         let rlpx_addr: SocketAddr = "127.0.0.1:30303".parse().unwrap();
-
-        let discv5_listen_config = ListenConfig::from(discv5_addr);
-        let discv5_config = Config::builder(rlpx_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
-            .build();
-
-        Discv5::start(&secret_key, discv5_config).await.expect("should build discv5")
-    }
-
-    async fn start_discovery_node_with_key(
-        secret_key: &SecretKey,
-        udp_port_discv5: u16,
-    ) -> Result<(Discv5, mpsc::Receiver<discv5::Event>), Error> {
-        let discv5_addr: SocketAddr = format!("127.0.0.1:{udp_port_discv5}").parse().unwrap();
-        let rlpx_addr: SocketAddr = "127.0.0.1:30303".parse().unwrap();
-
-        let discv5_listen_config = ListenConfig::from(discv5_addr);
-        let discv5_config = Config::builder(rlpx_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
-            .build();
-
-        Discv5::start(secret_key, discv5_config).await
+        Config::builder(rlpx_addr).listen_config(ListenConfig::from(discv5_addr)).build()
     }
 
     fn unused_udp_port() -> u16 {
@@ -835,6 +956,33 @@ mod test {
         }
     }
 
+    async fn next_event(events: &mut mpsc::Receiver<Event>, f: impl Fn(&Event) -> bool) -> Event {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.expect("event channel open");
+                if f(&event) {
+                    return event
+                }
+            }
+        })
+        .await
+        .expect("event before timeout")
+    }
+
+    /// Returns one more record of 8.8.8.0/24 than fits the farthest bucket of `discv5`.
+    fn full_subnet_records(discv5: &Discv5) -> Vec<Enr<SecretKey>> {
+        let local = discv5.local_enr().node_id();
+        (1..=MAX_NODES_PER_SUBNET_BUCKET as u8 + 1)
+            .map(|host| {
+                Enr::builder()
+                    .ip4(Ipv4Addr::new(8, 8, 8, host))
+                    .udp4(30303)
+                    .build(&key_at_distance(local, 256))
+                    .unwrap()
+            })
+            .collect()
+    }
+
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5_releases_port_on_drop() {
         reth_tracing::init_test_tracing();
@@ -843,13 +991,13 @@ mod test {
         let port = unused_udp_port();
 
         let (node, updates) =
-            start_discovery_node_with_key(&secret_key, port).await.expect("should start discv5");
+            Discv5::start(&secret_key, local_config(port)).await.expect("should start discv5");
         drop(updates);
         drop(node);
 
         wait_for_udp_port_release(port, Duration::from_secs(1)).await;
 
-        let restarted = start_discovery_node_with_key(&secret_key, port).await;
+        let restarted = Discv5::start(&secret_key, local_config(port)).await;
         assert!(restarted.is_ok(), "discv5 failed to rebind dropped port: {restarted:?}");
     }
 
@@ -857,51 +1005,140 @@ mod test {
     async fn discv5() {
         reth_tracing::init_test_tracing();
 
-        // rig test
+        let (node_1, mut stream_1) =
+            Discv5::start(&SecretKey::new(&mut rng()), local_config(0)).await.unwrap();
+        let node_1_enr = node_1.local_enr();
+        let (node_2, mut stream_2) =
+            Discv5::start(&SecretKey::new(&mut rng()), local_config(0)).await.unwrap();
+        let node_2_enr = node_2.local_enr();
+        assert_ne!(node_1.local_port(), 0);
+        assert_eq!(node_1_enr.udp4(), Some(node_1.local_port()));
 
-        // rig node_1
-        let (node_1, mut stream_1) = start_discovery_node(30344).await;
-        let node_1_enr = node_1.with_discv5(|discv5| discv5.local_enr());
-
-        // rig node_2
-        let (node_2, mut stream_2) = start_discovery_node(30355).await;
-        let node_2_enr = node_2.with_discv5(|discv5| discv5.local_enr());
-
-        trace!(target: "net::discv5::test",
-            node_1_node_id=format!("{:#}", node_1_enr.node_id()),
-            node_2_node_id=format!("{:#}", node_2_enr.node_id()),
-            "started nodes"
-        );
-
-        // test
-
-        // add node_2 to discovery handle of node_1 (should add node to discv5 kbuckets)
-        let node_2_enr_reth_compatible_ty: Enr<SecretKey> =
-            EnrCombinedKeyWrapper(node_2_enr.clone()).into();
-        node_1.add_node(node_2_enr_reth_compatible_ty).unwrap();
-
-        // verify node_2 is in KBuckets of node_1:discv5
-        assert!(
-            node_1.with_discv5(|discv5| discv5.table_entries_id().contains(&node_2_enr.node_id()))
-        );
+        // add node_2 to node_1's table
+        node_1.add_node(node_2_enr.clone()).unwrap();
+        assert!(node_1.table_entries_id().contains(&node_2_enr.node_id()));
 
         // manually trigger connection from node_1 to node_2
-        node_1.with_discv5(|discv5| discv5.send_ping(node_2_enr.clone())).await.unwrap();
+        let pong = node_1.send_ping(node_2_enr.clone()).await.unwrap();
+        assert_eq!(pong.recipient, node_1_enr.udp4_socket().unwrap().into());
 
-        // verify node_1:discv5 is connected to node_2:discv5 and vv
-        let event_1_v5 = stream_1.recv().await.unwrap();
-
+        let event_1 =
+            next_event(&mut stream_1, |e| matches!(e, Event::SessionEstablished(..))).await;
         assert!(matches!(
-            event_1_v5,
-            discv5::Event::SessionEstablished(node, socket) if node == node_2_enr && socket == node_2_enr.udp4_socket().unwrap().into()
+            event_1,
+            Event::SessionEstablished(node, socket) if node == node_2_enr && socket == node_2_enr.udp4_socket().unwrap().into()
         ));
 
-        // verify node_1 is in KBuckets of node_2:discv5
-        let event_2_v5 = stream_2.recv().await.unwrap();
+        // node_2 pings node_1 back and inserts it once it answers
+        let event_2 = next_event(&mut stream_2, |e| matches!(e, Event::NodeInserted { .. })).await;
         assert!(matches!(
-            event_2_v5,
-            discv5::Event::NodeInserted { node_id, replaced } if node_id == node_1_enr.node_id() && replaced.is_none()
+            event_2,
+            Event::NodeInserted { node_id, replaced } if node_id == node_1_enr.node_id() && replaced.is_none()
         ));
+        assert_eq!(node_2.connected_peers(), 1);
+        assert_eq!(node_1.connected_peers(), 1);
+
+        // both nodes find each other
+        let found = node_2.find_node(NodeId::random()).await.unwrap();
+        assert_eq!(found.iter().map(Enr::node_id).collect::<Vec<_>>(), [node_1_enr.node_id()]);
+        assert_eq!(
+            node_1.request_enr(NodeRecord::try_from(&node_2_enr).unwrap()).await.unwrap(),
+            node_2_enr
+        );
+        // Without anyone handling node 2's events, its TALKREQ is dropped and answered empty.
+        drop(stream_2);
+        assert_eq!(
+            node_1.talk_req(node_2_enr, b"proto".to_vec(), b"hi".to_vec()).await.unwrap(),
+            b""
+        );
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn unrecognized_frames_are_surfaced() {
+        reth_tracing::init_test_tracing();
+
+        let (node, mut events) =
+            Discv5::start(&SecretKey::new(&mut rng()), local_config(0)).await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let frame = [0xab; 98];
+        sender.send_to(&frame, ("127.0.0.1", node.local_port())).unwrap();
+
+        let event = next_event(&mut events, |e| matches!(e, Event::UnrecognizedFrame { .. })).await;
+        let Event::UnrecognizedFrame { src_address, packet } = event else { unreachable!() };
+        assert_eq!(src_address, sender.local_addr().unwrap());
+        assert_eq!(packet, frame);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn add_node_rejects_uncontactable_and_banned() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let sk = SecretKey::new(&mut rng());
+        let no_socket = Enr::builder().tcp4(30303).build(&sk).unwrap();
+        assert!(matches!(discv5.add_node(no_socket), Err(Error::NotContactable)));
+
+        let enr = Enr::builder().ip4(Ipv4Addr::new(1, 2, 3, 4)).udp4(30303).build(&sk).unwrap();
+        discv5.ban_ip(Ipv4Addr::new(1, 2, 3, 4).into());
+        assert!(matches!(discv5.add_node(enr.clone()), Err(Error::Banned)));
+
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        discv5.add_node(enr.clone()).unwrap();
+        assert_eq!(discv5.table_entries_id(), [enr.node_id()]);
+        assert_eq!(discv5.connected_peers(), 0);
+        discv5.ban(enr_to_discv4_id(&enr), Ipv4Addr::new(1, 2, 3, 4).into());
+        assert!(discv5.table_entries_id().is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn add_node_rejects_full_subnet() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let records = full_subnet_records(&discv5);
+        let (over, members) = records.split_last().unwrap();
+        for enr in members {
+            discv5.add_node(enr.clone()).unwrap();
+        }
+        assert!(matches!(discv5.add_node(over.clone()), Err(Error::SubnetLimit)));
+        // Members are present already.
+        discv5.add_node(members[0].clone()).unwrap();
+        assert_eq!(
+            discv5.table_entries_id().into_iter().collect::<HashSet<_>>(),
+            members.iter().map(Enr::node_id).collect()
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn bootstrap_skips_boot_nodes_of_full_subnets() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let boot_nodes = full_subnet_records(&discv5).into_iter().map(BootNode::Enr).collect();
+        bootstrap(boot_nodes, &discv5).await.unwrap();
+        assert_eq!(discv5.table_entries_id().len(), MAX_NODES_PER_SUBNET_BUCKET);
+
+        // Other errors still abort startup.
+        let no_socket = Enr::builder().tcp4(30303).build(&SecretKey::new(&mut rng())).unwrap();
+        let boot_nodes = HashSet::from([BootNode::Enr(no_socket)]);
+        assert!(matches!(bootstrap(boot_nodes, &discv5).await, Err(Error::NotContactable)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn eip868_value_is_stored_as_rlp() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let fork_id = MAINNET.latest_fork_id();
+        let seq = discv5.local_enr().seq();
+        discv5.encode_and_set_eip868_in_local_enr(
+            NetworkStackId::ETH.to_vec(),
+            EnrForkIdEntry::from(fork_id),
+        );
+        let enr = discv5.local_enr();
+        assert_eq!(enr.seq(), seq + 1);
+        assert!(enr.verify());
+        let decoded: ForkId =
+            enr.get_decodable::<EnrForkIdEntry>(NetworkStackId::ETH).unwrap().unwrap().into();
+        assert_eq!(decoded, fork_id);
+
+        discv5.enr_insert("ip", &Ipv4Addr::new(5, 6, 7, 8)).unwrap();
+        assert_eq!(discv5.local_enr().ip4(), Some(Ipv4Addr::new(5, 6, 7, 8)));
     }
 
     #[test]
@@ -911,10 +1148,10 @@ mod test {
         // rig test
         const REMOTE_RLPX_PORT: u16 = 30303;
         let remote_socket = "104.28.44.25:9000".parse().unwrap();
-        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().tcp4(REMOTE_RLPX_PORT).build(&remote_key).unwrap();
 
-        let discv5 = discv5_noop();
+        let discv5 = discv5_noop(IpMode::Ip4, None);
 
         // test
         let filtered_peer = discv5.on_discovered_peer(&remote_enr, remote_socket);
@@ -924,7 +1161,7 @@ mod test {
                 address: remote_socket.ip(),
                 udp_port: remote_socket.port(),
                 tcp_port: REMOTE_RLPX_PORT,
-                id: enr_to_discv4_id(&remote_enr).unwrap(),
+                id: enr_to_discv4_id(&remote_enr),
             },
             filtered_peer.unwrap().node_record
         )
@@ -932,17 +1169,17 @@ mod test {
 
     #[test]
     fn unverifiable_enr_of_another_node_is_dropped() {
-        let discv5 = discv5_noop();
+        let discv5 = discv5_noop(IpMode::Ip4, None);
         let socket: SocketAddr = "104.28.44.25:9000".parse().unwrap();
-        let session_enr = Enr::empty(&CombinedKey::generate_secp256k1()).unwrap();
+        let session_enr = Enr::empty(&SecretKey::new(&mut rng())).unwrap();
         let other_enr = Enr::builder()
             .ip4(Ipv4Addr::new(203, 0, 113, 7))
             .udp4(30303)
             .tcp4(30303)
-            .build(&CombinedKey::generate_secp256k1())
+            .build(&SecretKey::new(&mut rng()))
             .unwrap();
 
-        let foreign = discv5::Event::UnverifiableEnr {
+        let foreign = Event::UnverifiableEnr {
             enr: other_enr.clone(),
             socket,
             node_id: session_enr.node_id(),
@@ -950,18 +1187,15 @@ mod test {
         assert!(discv5.on_discv5_update(foreign).is_none());
 
         // A peer behind NAT still gets its session socket as the dial address.
-        let nat = discv5::Event::UnverifiableEnr {
-            enr: other_enr.clone(),
-            socket,
-            node_id: other_enr.node_id(),
-        };
+        let nat =
+            Event::UnverifiableEnr { enr: other_enr.clone(), socket, node_id: other_enr.node_id() };
         assert_eq!(
             discv5.on_discv5_update(nat).unwrap().node_record,
             NodeRecord {
                 address: socket.ip(),
                 udp_port: socket.port(),
                 tcp_port: 30303,
-                id: enr_to_discv4_id(&other_enr).unwrap(),
+                id: enr_to_discv4_id(&other_enr),
             }
         );
     }
@@ -974,17 +1208,16 @@ mod test {
         // RLPx listen family.
         const TCP4_PORT: u16 = 30304;
         const TCP6_PORT: u16 = 30306;
-        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().tcp4(TCP4_PORT).tcp6(TCP6_PORT).build(&remote_key).unwrap();
 
         let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
         for local_mode in [IpMode::Ip4, IpMode::Ip6] {
-            let mut discv5 = discv5_noop();
-            discv5.rlpx_ip_mode = local_mode;
+            let discv5 = discv5_noop(local_mode, None);
 
-            let record = discv5.try_into_reachable(&remote_enr, v4_socket).unwrap();
+            let record = discv5.try_into_reachable(&remote_enr, v4_socket);
             assert_eq!(
                 record.tcp_port, TCP4_PORT,
                 "v4 session with local mode {local_mode:?} must dial the tcp4 port"
@@ -992,7 +1225,7 @@ mod test {
             assert_eq!(record.address, v4_socket.ip());
             assert_eq!(record.udp_port, v4_socket.port());
 
-            let record = discv5.try_into_reachable(&remote_enr, v6_socket).unwrap();
+            let record = discv5.try_into_reachable(&remote_enr, v6_socket);
             assert_eq!(
                 record.tcp_port, TCP6_PORT,
                 "v6 session with local mode {local_mode:?} must dial the tcp6 port"
@@ -1006,15 +1239,14 @@ mod test {
     fn reachable_ipv4_mapped_session_uses_tcp4() {
         const TCP4_PORT: u16 = 30304;
         const TCP6_PORT: u16 = 30306;
-        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().tcp4(TCP4_PORT).tcp6(TCP6_PORT).build(&remote_key).unwrap();
         let mapped_socket: SocketAddr = "[::ffff:104.28.44.25]:9000".parse().unwrap();
 
         for local_mode in [IpMode::Ip4, IpMode::Ip6] {
-            let mut discv5 = discv5_noop();
-            discv5.rlpx_ip_mode = local_mode;
+            let discv5 = discv5_noop(local_mode, None);
 
-            let record = discv5.try_into_reachable(&remote_enr, mapped_socket).unwrap();
+            let record = discv5.try_into_reachable(&remote_enr, mapped_socket);
             assert_eq!(record.tcp_port, TCP4_PORT);
             assert_eq!(record.address, mapped_socket.ip());
             assert_eq!(record.udp_port, mapped_socket.port());
@@ -1029,14 +1261,13 @@ mod test {
         // A v6 session whose ENR carries only a `tcp` (v4) port uses that port
         // rather than the session's UDP port.
         const TCP4_PORT: u16 = 30304;
-        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().tcp4(TCP4_PORT).build(&remote_key).unwrap();
 
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
-        let mut discv5 = discv5_noop();
-        discv5.rlpx_ip_mode = IpMode::Ip6;
-        let record = discv5.try_into_reachable(&remote_enr, v6_socket).unwrap();
+        let discv5 = discv5_noop(IpMode::Ip6, None);
+        let record = discv5.try_into_reachable(&remote_enr, v6_socket);
         assert_eq!(record.tcp_port, TCP4_PORT);
     }
 
@@ -1044,106 +1275,24 @@ mod test {
     fn reachable_tcp_port_missing_falls_back_to_udp_port() {
         // No TCP port in the ENR at all: keep the long-standing fallback to
         // the session's UDP port, for either session family.
-        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().build(&remote_key).unwrap();
 
-        let discv5 = discv5_noop();
+        let discv5 = discv5_noop(IpMode::Ip4, None);
         let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
-        assert_eq!(discv5.try_into_reachable(&remote_enr, v4_socket).unwrap().tcp_port, 30305);
+        assert_eq!(discv5.try_into_reachable(&remote_enr, v4_socket).tcp_port, 30305);
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
-        assert_eq!(discv5.try_into_reachable(&remote_enr, v6_socket).unwrap().tcp_port, 30307);
-    }
-
-    // Copied from sigp/discv5 with slight modification (U256 type)
-    // <https://github.com/sigp/discv5/blob/master/src/kbucket/key.rs#L89-L101>
-    #[expect(unreachable_pub)]
-    #[expect(unused)]
-    mod sigp {
-        use alloy_primitives::U256;
-        use enr::NodeId;
-
-        /// A `Key` is a cryptographic hash, identifying both the nodes participating in
-        /// the Kademlia DHT, as well as records stored in the DHT.
-        ///
-        /// The set of all `Key`s defines the Kademlia keyspace.
-        ///
-        /// `Key`s have an XOR metric as defined in the Kademlia paper, i.e. the bitwise XOR of
-        /// the hash digests, interpreted as an integer. See [`Key::distance`].
-        ///
-        /// A `Key` preserves the preimage of type `T` of the hash function. See [`Key::preimage`].
-        #[derive(Clone, Debug)]
-        pub struct Key<T> {
-            preimage: T,
-            hash: [u8; 32],
-        }
-
-        impl<T> PartialEq for Key<T> {
-            fn eq(&self, other: &Self) -> bool {
-                self.hash == other.hash
-            }
-        }
-
-        impl<T> Eq for Key<T> {}
-
-        impl<TPeerId> AsRef<Self> for Key<TPeerId> {
-            fn as_ref(&self) -> &Self {
-                self
-            }
-        }
-
-        impl<T> Key<T> {
-            /// Construct a new `Key` by providing the raw 32 byte hash.
-            pub const fn new_raw(preimage: T, hash: [u8; 32]) -> Self {
-                Self { preimage, hash }
-            }
-
-            /// Borrows the preimage of the key.
-            pub const fn preimage(&self) -> &T {
-                &self.preimage
-            }
-
-            /// Converts the key into its preimage.
-            pub fn into_preimage(self) -> T {
-                self.preimage
-            }
-
-            /// Computes the distance of the keys according to the XOR metric.
-            pub fn distance<U>(&self, other: &Key<U>) -> Distance {
-                let a = U256::from_be_slice(self.hash.as_slice());
-                let b = U256::from_be_slice(other.hash.as_slice());
-                Distance(a ^ b)
-            }
-
-            // Used in the FINDNODE query outside of the k-bucket implementation.
-            /// Computes the integer log-2 distance between two keys, assuming a 256-bit
-            /// key. The output returns None if the key's are identical. The range is 1-256.
-            pub fn log2_distance<U>(&self, other: &Key<U>) -> Option<u64> {
-                let xor_dist = self.distance(other);
-                let log_dist = (256 - xor_dist.0.leading_zeros() as u64);
-                (log_dist != 0).then_some(log_dist)
-            }
-        }
-
-        impl From<NodeId> for Key<NodeId> {
-            fn from(node_id: NodeId) -> Self {
-                Self { preimage: node_id, hash: node_id.raw() }
-            }
-        }
-
-        /// A distance between two `Key`s.
-        #[derive(Copy, Clone, PartialEq, Eq, Default, PartialOrd, Ord, Debug)]
-        pub struct Distance(pub(super) U256);
+        assert_eq!(discv5.try_into_reachable(&remote_enr, v6_socket).tcp_port, 30307);
     }
 
     #[test]
     fn select_lookup_target() {
         for bucket_index in 0..=MAX_KBUCKET_INDEX {
-            let sk = CombinedKey::generate_secp256k1();
-            let local_node_id = NodeId::from(sk.public());
+            let local_node_id = NodeId::random();
             let target = get_lookup_target(bucket_index, local_node_id);
 
-            let local_node_id = sigp::Key::from(local_node_id);
-            let target = sigp::Key::from(target);
+            let local_node_id = Key::new_raw(local_node_id, local_node_id.raw());
+            let target = Key::new_raw(target, target.raw());
 
             assert_eq!(local_node_id.log2_distance(&target), Some(bucket_index as u64 + 1));
         }
@@ -1159,7 +1308,7 @@ mod test {
             .build();
 
         let sk = SecretKey::new(&mut rng());
-        let (enr, _, _, _) = build_local_enr(&sk, &config);
+        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
 
         let decoded_fork_id = enr
             .get_decodable::<EnrForkIdEntry>(NetworkStackId::ETH)
@@ -1169,6 +1318,18 @@ mod test {
 
         assert_eq!(fork_id, decoded_fork_id);
         assert_eq!(TCP_PORT, enr.tcp4().unwrap()); // listen config is defaulting to ip mode ipv4
+    }
+
+    #[test]
+    fn build_enr_rejects_oversized_record() {
+        let config = Config::builder((Ipv4Addr::UNSPECIFIED, 30303).into())
+            .add_enr_kv_pair(b"big", alloy_rlp::encode(B512::ZERO.repeat(5)).into())
+            .build();
+        let sk = SecretKey::new(&mut rng());
+        assert!(matches!(
+            build_local_enr(&sk, &config),
+            Err(Error::Enr(::enr::Error::ExceedsMaxSize))
+        ));
     }
 
     #[test]
@@ -1185,8 +1346,7 @@ mod test {
             .build(&sk)
             .unwrap();
 
-        let mut discv5 = discv5_noop();
-        discv5.fork_key = Some(NetworkStackId::OPEL);
+        let discv5 = discv5_noop(IpMode::Ip4, Some(NetworkStackId::OPEL));
         assert_eq!(discv5.get_fork_id(&enr_with_opel).unwrap(), fork_id);
 
         // Test 2: ENR with ETH fork ID, Discv5 configured for OPEL (fallback to ETH)
@@ -1198,19 +1358,17 @@ mod test {
             .build(&sk)
             .unwrap();
 
-        discv5.fork_key = Some(NetworkStackId::OPEL);
         assert_eq!(discv5.get_fork_id(&enr_with_eth).unwrap(), fork_id);
 
         // Test 3: ENR with neither OPEL nor ETH fork ID (should fail)
         let enr_without_network_stack_id = Enr::empty(&sk).unwrap();
-        discv5.fork_key = Some(NetworkStackId::OPEL);
         assert!(matches!(
             discv5.get_fork_id(&enr_without_network_stack_id),
             Err(Error::ForkMissing(NetworkStackId::OPEL))
         ));
 
         // Test 4: discv5 without network stack id configured (should fail)
-        let discv5 = discv5_noop();
+        let discv5 = discv5_noop(IpMode::Ip4, None);
         assert!(matches!(
             discv5.get_fork_id(&enr_without_network_stack_id),
             Err(Error::NetworkStackIdNotConfigured)

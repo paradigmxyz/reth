@@ -16,24 +16,30 @@ reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-ethereum-forks.workspace = true
+reth-lru.workspace = true
 reth-metrics.workspace = true
+reth-net-kbucket.workspace = true
 reth-network-peers = { workspace = true, features = ["secp256k1"] }
 
 # ethereum
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-discv5 = { workspace = true, features = ["libp2p"] }
-enr.workspace = true
-libp2p-identity = { workspace = true, features = ["secp256k1"] }
-multiaddr.workspace = true
-secp256k1.workspace = true
+enr = { workspace = true, features = ["rust-secp256k1"] }
+secp256k1 = { workspace = true, features = ["rand"] }
+
+# crypto
+aes.workspace = true
+aes-gcm.workspace = true
+ctr.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 
 # async/futures
-tokio.workspace = true
-futures.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
 
 # io
 rand.workspace = true
+socket2.workspace = true
 
 # misc
 derive_more.workspace = true
@@ -48,6 +54,19 @@ reth-tracing.workspace = true
 alloy-primitives = { workspace = true, features = ["rand"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 secp256k1 = { workspace = true, features = ["std", "rand"] }
+criterion.workspace = true
+proptest.workspace = true
+test-fuzz.workspace = true
+serde = { workspace = true, features = ["derive"] }
+reth-discv4.workspace = true
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = ["reth-concurrency/fuzz", "reth-discv4/fuzz", "reth-net-kbucket/fuzz"]
+
+[[bench]]
+name = "wire"
+harness = false
+
+[[bench]]
+name = "service"
+harness = false

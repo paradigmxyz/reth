@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use derive_more::Constructor;
+use enr::Enr;
 use itertools::Itertools;
+use secp256k1::SecretKey;
 
 /// Outcome of applying filtering rules on node record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +34,8 @@ pub struct MustIncludeKey {
 }
 
 impl MustIncludeKey {
-    /// Returns [`FilterOutcome::Ok`] if [`Enr`](discv5::Enr) contains the configured kv-pair key.
-    pub fn filter(&self, enr: &discv5::Enr) -> FilterOutcome {
+    /// Returns [`FilterOutcome::Ok`] if [`Enr`] contains the configured kv-pair key.
+    pub fn filter(&self, enr: &Enr<SecretKey>) -> FilterOutcome {
         if enr.get_raw_rlp(self.key).is_none() {
             return FilterOutcome::Ignore {
                 reason: format!("{} fork required", String::from_utf8_lossy(self.key)),
@@ -63,8 +65,8 @@ impl MustNotIncludeKeys {
 }
 
 impl MustNotIncludeKeys {
-    /// Returns `true` if [`Enr`](discv5::Enr) passes filtering rules.
-    pub fn filter(&self, enr: &discv5::Enr) -> FilterOutcome {
+    /// Returns `true` if [`Enr`] passes filtering rules.
+    pub fn filter(&self, enr: &Enr<SecretKey>) -> FilterOutcome {
         for key in &self.keys {
             if key.filter(enr).is_ok() {
                 return FilterOutcome::Ignore {
@@ -92,7 +94,6 @@ mod tests {
     use super::*;
     use crate::NetworkStackId;
     use alloy_rlp::Bytes;
-    use enr::{CombinedKey, Enr};
 
     #[test]
     fn must_not_include_key_filter() {
@@ -101,14 +102,14 @@ mod tests {
         let filter = MustNotIncludeKeys::new(&[NetworkStackId::ETH, NetworkStackId::ETH2]);
 
         // enr_1 advertises a fork from one of the keys configured in filter
-        let sk = CombinedKey::generate_secp256k1();
+        let sk = SecretKey::new(&mut rand::rng());
         let enr_1 = Enr::builder()
             .add_value_rlp(NetworkStackId::ETH as &[u8], Bytes::from("cancun"))
             .build(&sk)
             .unwrap();
 
         // enr_2 advertises a fork from one the other key configured in filter
-        let sk = CombinedKey::generate_secp256k1();
+        let sk = SecretKey::new(&mut rand::rng());
         let enr_2 = Enr::builder()
             .add_value_rlp(NetworkStackId::ETH2, Bytes::from("deneb"))
             .build(&sk)

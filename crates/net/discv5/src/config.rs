@@ -1,24 +1,27 @@
-//! Wrapper around [`discv5::Config`].
+//! Configuration of the discv5 node: listen sockets, local node record and lookup schedule.
 
 use std::{
     collections::HashSet,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    sync::Arc,
+    time::Duration,
 };
 
 use alloy_primitives::Bytes;
 use derive_more::Display;
-use discv5::ListenConfig;
-use multiaddr::{Multiaddr, Protocol};
+use enr::Enr;
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
-use reth_network_peers::NodeRecord;
+use reth_network_peers::{id2pk, NodeRecord};
+use secp256k1::SecretKey;
+use tokio::net::UdpSocket;
 use tracing::debug;
 
-use crate::{enr::discv4_id_to_multiaddr_id, filter::MustNotIncludeKeys, NetworkStackId};
+use crate::{filter::MustNotIncludeKeys, NetworkStackId};
 
 /// The default address for discv5 via UDP is IPv4.
 ///
-/// Default is 0.0.0.0, all interfaces. See [`discv5::ListenConfig`] default.
+/// Default is 0.0.0.0, all interfaces.
 pub const DEFAULT_DISCOVERY_V5_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// The default IPv6 address for discv5 via UDP.
@@ -31,9 +34,7 @@ pub const DEFAULT_DISCOVERY_V5_ADDR_IPV6: Ipv6Addr = Ipv6Addr::UNSPECIFIED;
 /// Default is port 9200.
 pub const DEFAULT_DISCOVERY_V5_PORT: u16 = 9200;
 
-/// The default [`discv5::ListenConfig`].
-///
-/// This is different from the upstream default.
+/// The default [`ListenConfig`].
 pub const DEFAULT_DISCOVERY_V5_LISTEN_CONFIG: ListenConfig =
     ListenConfig::Ipv4 { ip: DEFAULT_DISCOVERY_V5_ADDR, port: DEFAULT_DISCOVERY_V5_PORT };
 
@@ -53,11 +54,19 @@ pub const DEFAULT_COUNT_BOOTSTRAP_LOOKUPS: u64 = 200;
 /// Default is 5 seconds.
 pub const DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL: u64 = 5;
 
+/// Default time to wait for incoming sessions after peer votes changed the advertised UDP socket,
+/// see [`ConfigBuilder::auto_nat_listen_duration`].
+pub const DEFAULT_AUTO_NAT_LISTEN_DURATION: Duration = Duration::from_secs(300);
+
 /// Builds a [`Config`].
 #[derive(Debug)]
 pub struct ConfigBuilder {
-    /// Config used by [`discv5::Discv5`]. Contains the discovery listen socket.
-    discv5_config: Option<discv5::Config>,
+    /// Sockets to listen on.
+    listen_config: Option<ListenConfig>,
+    /// Whether peer votes on the external address may update the local ENR.
+    enr_update: bool,
+    /// Time to wait for incoming sessions after a vote-driven ENR update.
+    auto_nat_listen_duration: Option<Duration>,
     /// Nodes to boot from.
     bootstrap_nodes: HashSet<BootNode>,
     /// Fork kv-pair to set in local node record. Identifies which network/chain/fork the node
@@ -68,11 +77,11 @@ pub struct ConfigBuilder {
     /// `RLPx` TCP socket to advertise.
     ///
     /// NOTE: IP address of `RLPx` socket overwrites IP address of same IP version in
-    /// [`discv5::ListenConfig`].
+    /// [`ListenConfig`].
     tcp_socket: SocketAddr,
     /// IPv4 address to advertise in the local ENR instead of the listen socket address.
     ///
-    /// This is separate from [`discv5::ListenConfig`] because the listen address describes where
+    /// This is separate from [`ListenConfig`] because the listen address describes where
     /// discv5 binds its UDP socket. Nodes commonly bind to an unspecified address like `0.0.0.0`
     /// while advertising an externally reachable address from NAT configuration.
     advertised_ipv4: Option<Ipv4Addr>,
@@ -96,9 +105,11 @@ pub struct ConfigBuilder {
 
 impl ConfigBuilder {
     /// Returns a new builder, with all fields set like given instance.
-    pub fn new_from(discv5_config: Config) -> Self {
+    pub fn new_from(config: Config) -> Self {
         let Config {
-            discv5_config,
+            listen_config,
+            enr_update,
+            auto_nat_listen_duration,
             bootstrap_nodes,
             fork,
             tcp_socket,
@@ -109,10 +120,12 @@ impl ConfigBuilder {
             bootstrap_lookup_interval,
             bootstrap_lookup_countdown,
             discovered_peer_filter,
-        } = discv5_config;
+        } = config;
 
         Self {
-            discv5_config: Some(discv5_config),
+            listen_config: Some(listen_config),
+            enr_update,
+            auto_nat_listen_duration,
             bootstrap_nodes,
             fork: fork.map(|(key, fork_id)| (key, fork_id.fork_id)),
             tcp_socket,
@@ -126,24 +139,46 @@ impl ConfigBuilder {
         }
     }
 
-    /// Set [`discv5::Config`], which contains the [`discv5::Discv5`] listen socket.
-    pub fn discv5_config(mut self, discv5_config: discv5::Config) -> Self {
-        self.discv5_config = Some(discv5_config);
+    /// Sets the sockets to listen on. Defaults to [`DEFAULT_DISCOVERY_V5_LISTEN_CONFIG`].
+    pub fn listen_config(mut self, listen_config: ListenConfig) -> Self {
+        self.listen_config = Some(listen_config);
         self
     }
 
-    /// Adds multiple boot nodes from a list of [`Enr`](discv5::Enr)s.
-    pub fn add_signed_boot_nodes(mut self, nodes: impl IntoIterator<Item = discv5::Enr>) -> Self {
+    /// Stops peer votes on the external address from updating the local ENR.
+    ///
+    /// Enabled by default. [`Self::build`] disables it when an advertised IP is configured.
+    pub const fn disable_enr_update(mut self) -> Self {
+        self.enr_update = false;
+        self
+    }
+
+    /// Sets how long to wait for incoming sessions after peer votes changed the advertised UDP
+    /// socket of an address family. If fewer than two arrive in that time, the socket is removed
+    /// from the local ENR again and votes for that family are ignored for six hours. `None`
+    /// disables the check.
+    ///
+    /// Defaults to [`DEFAULT_AUTO_NAT_LISTEN_DURATION`].
+    pub const fn auto_nat_listen_duration(mut self, duration: Option<Duration>) -> Self {
+        self.auto_nat_listen_duration = duration;
+        self
+    }
+
+    /// Adds multiple boot nodes from a list of [`Enr`]s.
+    pub fn add_signed_boot_nodes(
+        mut self,
+        nodes: impl IntoIterator<Item = Enr<SecretKey>>,
+    ) -> Self {
         self.bootstrap_nodes.extend(nodes.into_iter().map(BootNode::Enr));
         self
     }
 
-    /// Parses a comma-separated list of serialized [`Enr`](discv5::Enr)s, signed node records, and
-    /// adds any successfully deserialized records to boot nodes. Note: this type is serialized in
-    /// CL format since [`discv5`] is originally a CL library.
+    /// Parses a comma-separated list of serialized [`Enr`]s, signed node records, and adds any
+    /// successfully deserialized records to boot nodes. Note: this type is serialized in CL
+    /// format, base64 with an `enr:` prefix.
     pub fn add_cl_serialized_signed_boot_nodes(mut self, enrs: &str) -> Self {
         let bootstrap_nodes = &mut self.bootstrap_nodes;
-        for node in enrs.split(&[',']).flat_map(|record| record.trim().parse::<discv5::Enr>()) {
+        for node in enrs.split(&[',']).flat_map(|record| record.trim().parse::<Enr<SecretKey>>()) {
             bootstrap_nodes.insert(BootNode::Enr(node));
         }
         self
@@ -173,8 +208,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set fork ID kv-pair to set in local [`Enr`](enr::Enr). This lets peers on discovery
-    /// network know which chain this node belongs to.
+    /// Set fork ID kv-pair to set in local [`Enr`]. This lets peers on discovery network know
+    /// which chain this node belongs to.
     pub const fn fork(mut self, fork_key: &'static [u8], fork_id: ForkId) -> Self {
         self.fork = Some((fork_key, fork_id));
         self
@@ -188,16 +223,15 @@ impl ConfigBuilder {
         self
     }
 
-    /// Sets the tcp socket to advertise in the local [`Enr`](enr::Enr). The IP address of
-    /// this socket will overwrite the discovery address of the same IP version, if one is
-    /// configured.
+    /// Sets the tcp socket to advertise in the local [`Enr`]. The IP address of this socket will
+    /// overwrite the discovery address of the same IP version, if one is configured.
     pub const fn tcp_socket(mut self, socket: SocketAddr) -> Self {
         self.tcp_socket = socket;
         self
     }
 
-    /// Sets the IP address to advertise in the local [`Enr`](enr::Enr), without changing
-    /// the discv5 listen socket.
+    /// Sets the IP address to advertise in the local [`Enr`], without changing the discv5 listen
+    /// socket.
     ///
     /// Routed to the matching address family, so calling this once per family yields a dual-stack
     /// advertisement.
@@ -209,8 +243,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// Adds an additional kv-pair to include in the local [`Enr`](enr::Enr). Takes the key
-    /// to use for the kv-pair and the rlp encoded value.
+    /// Adds an additional kv-pair to include in the local [`Enr`]. Takes the key to use for the
+    /// kv-pair and the rlp encoded value.
     pub fn add_enr_kv_pair(mut self, key: &'static [u8], value: Bytes) -> Self {
         self.other_enr_kv_pairs.push((key, value));
         self
@@ -249,7 +283,9 @@ impl ConfigBuilder {
     /// Returns a new [`Config`].
     pub fn build(self) -> Config {
         let Self {
-            discv5_config,
+            listen_config,
+            mut enr_update,
+            auto_nat_listen_duration,
             bootstrap_nodes,
             fork,
             tcp_socket,
@@ -262,17 +298,15 @@ impl ConfigBuilder {
             discovered_peer_filter,
         } = self;
 
-        let mut discv5_config = discv5_config.unwrap_or_else(|| {
-            discv5::ConfigBuilder::new(DEFAULT_DISCOVERY_V5_LISTEN_CONFIG).build()
-        });
-
-        discv5_config.listen_config =
-            amend_listen_config_wrt_rlpx(&discv5_config.listen_config, tcp_socket.ip());
+        let listen_config = amend_listen_config_wrt_rlpx(
+            &listen_config.unwrap_or(DEFAULT_DISCOVERY_V5_LISTEN_CONFIG),
+            tcp_socket.ip(),
+        );
         if advertised_ipv4.is_some() || advertised_ipv6.is_some() {
-            // The upstream discv5 service can update local ENR IP fields from peer-observed
-            // socket addresses. When the operator configured a NAT address, that address is
-            // intentional advertisement state and must not be replaced by peer observations.
-            discv5_config.enr_update = false;
+            // Peer votes can update the local ENR IP fields from observed socket addresses. When
+            // the operator configured a NAT address, that address is intentional advertisement
+            // state and must not be replaced by peer observations.
+            enr_update = false;
         }
 
         let fork = fork.map(|(key, fork_id)| (key, fork_id.into()));
@@ -287,7 +321,9 @@ impl ConfigBuilder {
             .unwrap_or_else(|| MustNotIncludeKeys::new(&[NetworkStackId::ETH2]));
 
         Config {
-            discv5_config,
+            listen_config,
+            enr_update,
+            auto_nat_listen_duration,
             bootstrap_nodes,
             fork,
             tcp_socket,
@@ -302,12 +338,16 @@ impl ConfigBuilder {
     }
 }
 
-/// Config used to bootstrap [`discv5::Discv5`].
+/// Config used to start [`Discv5`](crate::Discv5).
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Config used by [`discv5::Discv5`]. Contains the [`ListenConfig`], with the discovery listen
-    /// socket.
-    pub(super) discv5_config: discv5::Config,
+    /// Sockets to listen on.
+    pub(super) listen_config: ListenConfig,
+    /// Whether peer votes on the external address may update the local ENR.
+    pub(super) enr_update: bool,
+    /// Time to wait for incoming sessions after a vote-driven ENR update, `None` disables the
+    /// check.
+    pub(super) auto_nat_listen_duration: Option<Duration>,
     /// Nodes to boot from.
     pub(super) bootstrap_nodes: HashSet<BootNode>,
     /// Fork kv-pair to set in local node record. Identifies which network/chain/fork the node
@@ -316,7 +356,7 @@ pub struct Config {
     /// `RLPx` TCP socket to advertise.
     ///
     /// NOTE: IP address of `RLPx` socket overwrites IP address of same IP version in
-    /// [`discv5::ListenConfig`].
+    /// [`ListenConfig`].
     pub(super) tcp_socket: SocketAddr,
     /// IPv4 address to advertise in the local ENR instead of the listen socket address.
     pub(super) advertised_ipv4: Option<Ipv4Addr>,
@@ -342,7 +382,9 @@ impl Config {
     /// the given socket.
     pub fn builder(rlpx_tcp_socket: SocketAddr) -> ConfigBuilder {
         ConfigBuilder {
-            discv5_config: None,
+            listen_config: None,
+            enr_update: true,
+            auto_nat_listen_duration: Some(DEFAULT_AUTO_NAT_LISTEN_DURATION),
             bootstrap_nodes: HashSet::default(),
             fork: None,
             tcp_socket: rlpx_tcp_socket,
@@ -356,16 +398,32 @@ impl Config {
         }
     }
 
-    /// Returns a mutable reference to the inner [`discv5::Config`]. This allows overriding
-    /// the listen config after the config has been built.
-    pub const fn discv5_config_mut(&mut self) -> &mut discv5::Config {
-        &mut self.discv5_config
+    /// Returns the sockets to listen on.
+    pub const fn listen_config(&self) -> &ListenConfig {
+        &self.listen_config
+    }
+
+    /// Returns a mutable reference to the sockets to listen on. This allows handing over already
+    /// bound sockets after the config has been built.
+    pub const fn listen_config_mut(&mut self) -> &mut ListenConfig {
+        &mut self.listen_config
+    }
+
+    /// Returns whether peer votes on the external address may update the local ENR.
+    pub const fn enr_update(&self) -> bool {
+        self.enr_update
+    }
+
+    /// Returns how long to wait for incoming sessions after a vote-driven ENR update, `None` if
+    /// the check is disabled.
+    pub const fn auto_nat_listen_duration(&self) -> Option<Duration> {
+        self.auto_nat_listen_duration
     }
 
     /// Returns `true` if any socket in the discv5 listen config matches the given address.
     pub fn has_matching_socket(&self, addr: SocketAddr) -> bool {
-        ipv4(&self.discv5_config.listen_config).is_some_and(|v4| SocketAddr::V4(v4) == addr) ||
-            ipv6(&self.discv5_config.listen_config).is_some_and(|v6| SocketAddr::V6(v6) == addr)
+        ipv4(&self.listen_config).is_some_and(|v4| SocketAddr::V4(v4) == addr) ||
+            ipv6(&self.listen_config).is_some_and(|v6| SocketAddr::V6(v6) == addr)
     }
 
     /// Inserts a new boot node to the list of boot nodes.
@@ -373,10 +431,12 @@ impl Config {
         self.bootstrap_nodes.insert(boot_node);
     }
 
-    /// Inserts a new unsigned enode boot node to the list of boot nodes if it can be parsed, see
-    /// also [`BootNode::from_unsigned`].
+    /// Inserts a new unsigned enode boot node to the list of boot nodes if its node id is a valid
+    /// public key, see also [`BootNode::from_unsigned`].
     pub fn insert_unsigned_boot_node(&mut self, node_record: NodeRecord) {
-        let _ = BootNode::from_unsigned(node_record).map(|node| self.insert_boot_node(node));
+        if let Ok(node) = BootNode::from_unsigned(node_record) {
+            self.insert_boot_node(node);
+        }
     }
 
     /// Extends the list of boot nodes with a list of enode boot nodes if they can be parsed.
@@ -389,19 +449,18 @@ impl Config {
         }
     }
 
-    /// Returns the discovery (UDP) socket contained in the [`discv5::Config`]. Returns the IPv6
-    /// socket, if both IPv4 and v6 are configured. This socket will be advertised to peers in the
-    /// local [`Enr`](enr::Enr).
+    /// Returns the discovery (UDP) socket of the [`ListenConfig`]. Returns the IPv6 socket, if both
+    /// IPv4 and v6 are configured. This socket will be advertised to peers in the local [`Enr`].
     pub fn discovery_socket(&self) -> SocketAddr {
-        // Prefer v6 when both are configured (matches original `DualStack` behavior).
-        ipv6(&self.discv5_config.listen_config)
+        // Prefer v6 when both are configured.
+        ipv6(&self.listen_config)
             .map(SocketAddr::V6)
-            .or_else(|| ipv4(&self.discv5_config.listen_config).map(SocketAddr::V4))
-            .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
+            .or_else(|| ipv4(&self.listen_config).map(SocketAddr::V4))
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
     }
 
-    /// Returns the `RLPx` (TCP) socket contained in the [`discv5::Config`]. This socket will be
-    /// advertised to peers in the local [`Enr`](enr::Enr).
+    /// Returns the `RLPx` (TCP) socket. This socket will be advertised to peers in the local
+    /// [`Enr`].
     pub const fn rlpx_socket(&self) -> &SocketAddr {
         &self.tcp_socket
     }
@@ -410,6 +469,126 @@ impl Config {
     /// bound listener port when the configured port was 0 (OS-assigned).
     pub const fn set_rlpx_port(&mut self, port: u16) {
         self.tcp_socket.set_port(port);
+    }
+}
+
+/// The UDP sockets discv5 listens on.
+#[derive(Clone, Debug)]
+pub enum ListenConfig {
+    /// Listen on one IPv4 socket.
+    Ipv4 {
+        /// IP address to bind.
+        ip: Ipv4Addr,
+        /// Port to bind, 0 lets the OS pick one.
+        port: u16,
+    },
+    /// Listen on one IPv6 socket, bound IPv6-only.
+    Ipv6 {
+        /// IP address to bind.
+        ip: Ipv6Addr,
+        /// Port to bind, 0 lets the OS pick one.
+        port: u16,
+    },
+    /// Listen on one IPv4 and one IPv6-only socket.
+    DualStack {
+        /// IPv4 address to bind.
+        ipv4: Ipv4Addr,
+        /// IPv4 port to bind, 0 lets the OS pick one.
+        ipv4_port: u16,
+        /// IPv6 address to bind.
+        ipv6: Ipv6Addr,
+        /// IPv6 port to bind, 0 lets the OS pick one.
+        ipv6_port: u16,
+    },
+    /// Use already bound sockets, e.g. a socket shared with discv4. Datagrams that are not
+    /// discv5 packets are surfaced as [`Event::UnrecognizedFrame`](crate::Event).
+    FromSockets {
+        /// The IPv4 socket.
+        ipv4: Option<Arc<UdpSocket>>,
+        /// The IPv6 socket.
+        ipv6: Option<Arc<UdpSocket>>,
+    },
+}
+
+impl ListenConfig {
+    /// Listens on one socket of the address family of `ip`.
+    pub const fn from_ip(ip: IpAddr, port: u16) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Self::Ipv4 { ip, port },
+            IpAddr::V6(ip) => Self::Ipv6 { ip, port },
+        }
+    }
+
+    /// Listens on the given sockets, dual-stack if both are given.
+    ///
+    /// Falls back to [`DEFAULT_DISCOVERY_V5_LISTEN_CONFIG`] if neither is given.
+    pub const fn from_two_sockets(ipv4: Option<SocketAddrV4>, ipv6: Option<SocketAddrV6>) -> Self {
+        match (ipv4, ipv6) {
+            (Some(v4), Some(v6)) => Self::DualStack {
+                ipv4: *v4.ip(),
+                ipv4_port: v4.port(),
+                ipv6: *v6.ip(),
+                ipv6_port: v6.port(),
+            },
+            (Some(v4), None) => Self::Ipv4 { ip: *v4.ip(), port: v4.port() },
+            (None, Some(v6)) => Self::Ipv6 { ip: *v6.ip(), port: v6.port() },
+            (None, None) => DEFAULT_DISCOVERY_V5_LISTEN_CONFIG,
+        }
+    }
+}
+
+impl From<SocketAddr> for ListenConfig {
+    fn from(socket: SocketAddr) -> Self {
+        Self::from_ip(socket.ip(), socket.port())
+    }
+}
+
+/// The address families discv5 can reach peers on, derived from the [`ListenConfig`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IpMode {
+    /// IPv4 only.
+    #[default]
+    Ip4,
+    /// IPv6 only.
+    Ip6,
+    /// IPv4 and IPv6. IPv6 is preferred when a node advertises both.
+    DualStack,
+}
+
+impl IpMode {
+    /// Returns the address families of the sockets in `listen_config`.
+    pub fn new_from_listen_config(listen_config: &ListenConfig) -> Self {
+        match (ipv4(listen_config), ipv6(listen_config)) {
+            (Some(_), Some(_)) => Self::DualStack,
+            (None, Some(_)) => Self::Ip6,
+            _ => Self::Ip4,
+        }
+    }
+
+    /// Returns `true` for [`IpMode::Ip4`].
+    pub const fn is_ipv4(&self) -> bool {
+        matches!(self, Self::Ip4)
+    }
+
+    /// Returns the UDP socket of `enr` that this mode can send to.
+    ///
+    /// Returns `None` if the record has no UDP socket of a supported family, or if that socket
+    /// has port 0, an unspecified IP or, for IPv6, an IPv4-mapped IP.
+    pub fn get_contactable_addr(&self, enr: &Enr<SecretKey>) -> Option<SocketAddr> {
+        // Filtered per family, so that dual stack falls back to an IPv4 socket.
+        let usable = |socket: &SocketAddr| socket.port() != 0 && !socket.ip().is_unspecified();
+        let v4 = || enr.udp4_socket().map(SocketAddr::V4).filter(usable);
+        let v6 = || {
+            enr.udp6_socket()
+                .filter(|socket| socket.ip().to_ipv4_mapped().is_none())
+                .map(SocketAddr::V6)
+                .filter(usable)
+        };
+        match self {
+            Self::Ip4 => v4(),
+            Self::Ip6 => v6(),
+            Self::DualStack => v6().or_else(v4),
+        }
     }
 }
 
@@ -460,9 +639,9 @@ pub fn sibling_addr(
     Some(addr)
 }
 
-/// Returns the amended [`discv5::ListenConfig`] based on the `RLPx` IP address. The ENR is limited
-/// to one IP address per IP version (atm, may become spec'd how to advertise different addresses).
-/// The `RLPx` address overwrites the discv5 address w.r.t. IP version.
+/// Returns the amended [`ListenConfig`] based on the `RLPx` IP address. The ENR is limited to one
+/// IP address per IP version (atm, may become spec'd how to advertise different addresses). The
+/// `RLPx` address overwrites the discv5 address w.r.t. IP version.
 pub fn amend_listen_config_wrt_rlpx(
     listen_config: &ListenConfig,
     rlpx_addr: IpAddr,
@@ -539,34 +718,22 @@ pub fn discv5_sockets_wrt_rlpx_addr(
     }
 }
 
-/// A boot node can be added either as a string in either 'enode' URL scheme or serialized from
-/// [`Enr`](discv5::Enr) type.
+/// A boot node, given either as an unsigned enode or as a signed [`Enr`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Display)]
 pub enum BootNode {
-    /// An unsigned node record.
+    /// An unsigned node record. Its ENR is requested from the node at startup.
     #[display("{_0}")]
-    Enode(Multiaddr),
+    Enode(NodeRecord),
     /// A signed node record.
     #[display("{_0:?}")]
-    Enr(discv5::Enr),
+    Enr(Enr<SecretKey>),
 }
 
 impl BootNode {
-    /// Parses a [`NodeRecord`] and serializes according to CL format. Note: [`discv5`] is
-    /// originally a CL library hence needs this format to add the node.
+    /// Returns a boot node for an enode, checking that its node id is a valid public key.
     pub fn from_unsigned(node_record: NodeRecord) -> Result<Self, secp256k1::Error> {
-        let NodeRecord { address, udp_port, id, .. } = node_record;
-        let mut multi_address = Multiaddr::empty();
-        match address {
-            IpAddr::V4(ip) => multi_address.push(Protocol::Ip4(ip)),
-            IpAddr::V6(ip) => multi_address.push(Protocol::Ip6(ip)),
-        }
-
-        multi_address.push(Protocol::Udp(udp_port));
-        let id = discv4_id_to_multiaddr_id(id)?;
-        multi_address.push(Protocol::P2p(id));
-
-        Ok(Self::Enode(multi_address))
+        id2pk(node_record.id)?;
+        Ok(Self::Enode(node_record))
     }
 }
 
@@ -576,7 +743,6 @@ mod test {
     use alloy_primitives::hex;
     use std::net::SocketAddrV4;
 
-    const MULTI_ADDRESSES: &str = "/ip4/184.72.129.189/udp/30301/p2p/16Uiu2HAmSG2hdLwyQHQmG4bcJBgD64xnW63WMTLcrNq6KoZREfGb,/ip4/3.231.11.52/udp/30301/p2p/16Uiu2HAmMy4V8bi3XP7KDfSLQcLACSvTLroRRwEsTyFUKo8NCkkp,/ip4/54.198.153.150/udp/30301/p2p/16Uiu2HAmSVsb7MbRf1jg3Dvd6a3n5YNqKQwn1fqHCFgnbqCsFZKe,/ip4/3.220.145.177/udp/30301/p2p/16Uiu2HAm74pBDGdQ84XCZK27GRQbGFFwQ7RsSqsPwcGmCR3Cwn3B,/ip4/3.231.138.188/udp/30301/p2p/16Uiu2HAmMnTiJwgFtSVGV14ZNpwAvS1LUoF4pWWeNtURuV6C3zYB";
     const BOOT_NODES_OP_MAINNET_AND_BASE_MAINNET: &[&str] = &[
         "enode://ca2774c3c401325850b2477fd7d0f27911efbf79b1e8b335066516e2bd8c4c9e0ba9696a94b1cb030a88eac582305ff55e905e64fb77fe0edcd70a4e5296d3ec@34.65.175.185:30305",
         "enode://dd751a9ef8912be1bfa7a5e34e2c3785cc5253110bd929f385e07ba7ac19929fb0e0c5d93f77827291f4da02b2232240fbc47ea7ce04c46e333e452f8656b667@34.65.107.0:30305",
@@ -599,6 +765,7 @@ mod test {
         let socket_1 = "18.210.176.114:9222".parse::<SocketAddrV4>().unwrap();
         let socket_2 = "107.21.251.55:9222".parse::<SocketAddrV4>().unwrap();
 
+        assert_eq!(config.bootstrap_nodes.len(), 2);
         for node in config.bootstrap_nodes {
             let BootNode::Enr(node) = node else { panic!() };
             assert!(
@@ -619,9 +786,18 @@ mod test {
         let bootstrap_nodes =
             config.bootstrap_nodes.into_iter().map(|node| format!("{node}")).collect::<Vec<_>>();
 
-        for node in MULTI_ADDRESSES.split(&[',']) {
-            assert!(bootstrap_nodes.iter().any(|n| n == node));
+        assert_eq!(bootstrap_nodes.len(), BOOT_NODES_OP_MAINNET_AND_BASE_MAINNET.len());
+        for node in BOOT_NODES_OP_MAINNET_AND_BASE_MAINNET {
+            assert!(bootstrap_nodes.iter().any(|n| n == node), "missing {node}");
         }
+    }
+
+    #[test]
+    fn unsigned_boot_node_with_invalid_id_is_skipped() {
+        let mut config = Config::builder((Ipv4Addr::UNSPECIFIED, 30303).into()).build();
+        let invalid = NodeRecord::new((Ipv4Addr::LOCALHOST, 30303).into(), Default::default());
+        config.insert_unsigned_boot_node(invalid);
+        assert!(config.bootstrap_nodes.is_empty());
     }
 
     #[test]
@@ -669,5 +845,56 @@ mod test {
 
         let listen_config = ListenConfig::Ipv4 { ip: Ipv4Addr::UNSPECIFIED, port: 30303 };
         assert_eq!(sibling_addr(&listen_config, primary, 30303), None);
+    }
+
+    #[test]
+    fn advertised_ip_disables_enr_update() {
+        let builder = || Config::builder((Ipv4Addr::UNSPECIFIED, 30303).into());
+        assert!(builder().build().enr_update());
+        assert!(!builder().disable_enr_update().build().enr_update());
+        assert!(!builder().advertised_ip(Ipv4Addr::new(1, 2, 3, 4).into()).build().enr_update());
+    }
+
+    #[test]
+    fn contactable_addr_by_ip_mode() {
+        let sk = SecretKey::new(&mut rand::rng());
+        let v4: SocketAddrV4 = "1.2.3.4:30303".parse().unwrap();
+        let v6: SocketAddrV6 = "[2001:db8::1]:30304".parse().unwrap();
+        let both = Enr::builder()
+            .ip4(*v4.ip())
+            .udp4(v4.port())
+            .ip6(*v6.ip())
+            .udp6(v6.port())
+            .build(&sk)
+            .unwrap();
+        assert_eq!(IpMode::Ip4.get_contactable_addr(&both), Some(v4.into()));
+        assert_eq!(IpMode::Ip6.get_contactable_addr(&both), Some(v6.into()));
+        assert_eq!(IpMode::DualStack.get_contactable_addr(&both), Some(v6.into()));
+
+        let zero_port = Enr::builder().ip4(*v4.ip()).udp4(0).build(&sk).unwrap();
+        assert_eq!(IpMode::Ip4.get_contactable_addr(&zero_port), None);
+        let unspecified = Enr::builder().ip4(Ipv4Addr::UNSPECIFIED).udp4(1).build(&sk).unwrap();
+        assert_eq!(IpMode::DualStack.get_contactable_addr(&unspecified), None);
+        let mapped = Enr::builder().ip6(v4.ip().to_ipv6_mapped()).udp6(1).build(&sk).unwrap();
+        assert_eq!(IpMode::Ip6.get_contactable_addr(&mapped), None);
+
+        // Dual stack falls back to IPv4 when the IPv6 socket is unusable.
+        let unusable_v6 = [
+            (*v6.ip(), 0),
+            (Ipv6Addr::UNSPECIFIED, v6.port()),
+            (v4.ip().to_ipv6_mapped(), v6.port()),
+        ];
+        for (ip6, udp6) in unusable_v6 {
+            let enr = Enr::builder()
+                .ip4(*v4.ip())
+                .udp4(v4.port())
+                .ip6(ip6)
+                .udp6(udp6)
+                .build(&sk)
+                .unwrap();
+            assert_eq!(IpMode::Ip4.get_contactable_addr(&enr), Some(v4.into()));
+            assert_eq!(IpMode::Ip6.get_contactable_addr(&enr), None);
+            assert_eq!(IpMode::DualStack.get_contactable_addr(&enr), Some(v4.into()));
+        }
     }
 }
