@@ -155,10 +155,7 @@ impl PlannedDownloads {
         for path in &files {
             let extension = path.extension().and_then(|ext| ext.to_str());
             if matches!(extension, None | Some(CONFIG_FILE_EXTENSION | OFFSETS_FILE_EXTENSION)) &&
-                let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) &&
-                let Some((StaticFileSegment::Transactions, range)) =
-                    StaticFileSegment::parse_filename(name) &&
-                StaticFileSegment::Transactions.filename(&range) == name
+                let Some((name, _)) = transaction_jar(path)
             {
                 eyre::ensure!(
                     path.parent() == Some(Path::new("static_files")),
@@ -983,6 +980,64 @@ mod tests {
         ] {
             plan.archives[0].archive.output_files[0].path = path.into();
             assert_eq!(plan.transaction_jars().unwrap_err().to_string(), expected, "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_range_keeps_split_jar_companions() -> Result<()> {
+        let mut manifest = test_manifest_with_component_tip(44, 45);
+        let txs = SnapshotComponentType::Transactions;
+        let archive = |name: &str, members: &[&str]| SingleArchive {
+            file: name.to_owned(),
+            size: 10,
+            decompressed_size: 0,
+            blake3: None,
+            output_files: members
+                .iter()
+                .map(|member| OutputFileChecksum {
+                    path: format!("./static_files/static_file_transactions_{member}"),
+                    size: 1,
+                    blake3: String::new(),
+                })
+                .collect(),
+        };
+        // The tip jar is bundled with part of 20–29, whose companions also pull in 10–19.
+        let set = ArchiveSet {
+            archives: vec![
+                archive("a", &["10_19.conf", "10_19.off"]),
+                archive("b", &["10_19", "20_29.conf", "20_29.off"]),
+                archive("c", &["30_39", "30_39.conf", "30_39.off", "30_39.idx"]),
+                archive("d", &["20_29", "40_49", "40_49.conf", "40_49.off"]),
+                // Publishers may declare outputs whose range cannot be inferred.
+                archive("e", &["0_9_extra"]),
+            ],
+        };
+        manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set));
+        for (distance, expected, output_size) in [
+            (0, vec![], 0),
+            (1, vec!["a", "b", "d", "e"], 10),
+            (5, vec!["a", "b", "d", "e"], 10),
+            (6, vec!["a", "b", "c", "d", "e"], 14),
+            (u64::MAX, vec!["a", "b", "c", "d", "e"], 14),
+        ] {
+            let selections = BTreeMap::from([(txs, ComponentSelection::Distance(distance))]);
+            let plan = collect_planned_archives(&manifest, &selections)?;
+            plan.transaction_jars()?;
+            assert_eq!(
+                plan.archives.iter().map(|a| a.archive.file_name.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(plan.total_download_size, 10 * expected.len() as u64);
+            assert_eq!(plan.total_output_size, output_size);
+            assert_eq!(manifest.chunks_for_distance(txs, Some(distance)), expected.len() as u64);
+            assert_eq!(
+                manifest.archive_urls_for_distance(txs, Some(distance)),
+                expected
+                    .iter()
+                    .map(|file| format!("https://example.com/{file}"))
+                    .collect::<Vec<_>>()
+            );
         }
         Ok(())
     }

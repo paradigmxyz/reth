@@ -3,7 +3,7 @@ use eyre::{Result, WrapErr};
 use reqwest::Client;
 use reth_concurrency::sync::rayon::prelude::*;
 use reth_db::static_file::{iter_static_files, StaticFileEntry};
-use reth_static_file_types::StaticFileSegment;
+use reth_static_file_types::{SegmentRangeInclusive, StaticFileSegment};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,9 +21,9 @@ fn is_zero(value: &u64) -> bool {
 /// A snapshot manifest describes available components for a snapshot at a given block height.
 ///
 /// Each component is either a single archive (state), a set of chunked archives (static file
-/// segments like transactions, receipts, etc), or a set of per-file archives (RocksDB indices).
-/// Chunked components use `blocks_per_file` to define the block range per archive, matching
-/// reth's static file segment boundaries.
+/// segments like transactions, receipts, etc), or an explicit set of archives (retained
+/// transactions or RocksDB indices). Chunked components use `blocks_per_file` to define the block
+/// range per archive, matching reth's static file segment boundaries.
 ///
 /// Archive paths are resolved relative to [`SnapshotManifest::base_url`] via URL joining.
 /// Single archives use [`SingleArchive::file`]; chunked archives default to
@@ -73,7 +73,7 @@ pub enum ComponentManifest {
     Single(SingleArchive),
     /// A set of chunked archives split by block range (used for static file segments).
     Chunked(ChunkedArchive),
-    /// A set of independent archives (used for RocksDB indices).
+    /// An explicit set of archives (used for retained transactions and RocksDB indices).
     Files(ArchiveSet),
 }
 
@@ -367,8 +367,7 @@ impl SnapshotManifest {
                 vec![resolve_archive_url(self.base_url_or_empty(), &single.file)]
             }
             ComponentManifest::Files(set) => set
-                .archives
-                .iter()
+                .for_distance(ty, self.block, distance)
                 .map(|archive| resolve_archive_url(self.base_url_or_empty(), &archive.file))
                 .collect(),
             ComponentManifest::Chunked(chunked) => {
@@ -405,8 +404,7 @@ impl SnapshotManifest {
                 vec![single.snapshot_archive(self.base_url_or_empty())]
             }
             ComponentManifest::Files(set) => set
-                .archives
-                .iter()
+                .for_distance(ty, self.block, distance)
                 .map(|archive| archive.snapshot_archive(self.base_url_or_empty()))
                 .collect(),
             ComponentManifest::Chunked(chunked) => {
@@ -459,14 +457,17 @@ impl SnapshotManifest {
 
     /// Returns the exact download size for a component given a distance ending at [`Self::block`].
     ///
-    /// For single archives and archive sets, returns the full size. For chunked archives, sums
-    /// the sizes of the selected tail chunks from [`ChunkedArchive::chunk_sizes`].
+    /// For chunked archives, sums the sizes of the selected tail chunks from
+    /// [`ChunkedArchive::chunk_sizes`].
     pub fn size_for_distance(&self, ty: SnapshotComponentType, distance: Option<u64>) -> u64 {
         let Some(component) = self.component(ty) else {
             return 0;
         };
         match component {
-            ComponentManifest::Single(_) | ComponentManifest::Files(_) => component.total_size(),
+            ComponentManifest::Single(single) => single.size,
+            ComponentManifest::Files(set) => {
+                set.for_distance(ty, self.block, distance).map(|archive| archive.size).sum()
+            }
             ComponentManifest::Chunked(chunked) => {
                 if chunked.chunk_sizes.is_empty() {
                     return 0;
@@ -489,8 +490,9 @@ impl SnapshotManifest {
         };
 
         match component {
-            ComponentManifest::Single(_) | ComponentManifest::Files(_) => {
-                component.total_output_size()
+            ComponentManifest::Single(single) => single.output_size(),
+            ComponentManifest::Files(set) => {
+                set.for_distance(ty, self.block, distance).map(SingleArchive::output_size).sum()
             }
             ComponentManifest::Chunked(chunked) => {
                 let num_chunks = chunked.num_chunks();
@@ -509,7 +511,9 @@ impl SnapshotManifest {
         match self.component(ty) {
             None => 0,
             Some(ComponentManifest::Single(_)) => 1,
-            Some(ComponentManifest::Files(set)) => set.archives.len() as u64,
+            Some(ComponentManifest::Files(set)) => {
+                set.for_distance(ty, self.block, distance).count() as u64
+            }
             Some(ComponentManifest::Chunked(chunked)) => {
                 chunked.num_chunks() - self.start_chunk_for_distance(chunked, distance)
             }
@@ -562,6 +566,84 @@ impl ComponentManifest {
             Self::Files(set) => set.archives.iter().map(SingleArchive::output_size).sum(),
         }
     }
+}
+
+impl ArchiveSet {
+    /// Includes every archive needed to restore the selected transaction jars intact.
+    fn for_distance(
+        &self,
+        ty: SnapshotComponentType,
+        tip: u64,
+        distance: Option<u64>,
+    ) -> impl Iterator<Item = &SingleArchive> {
+        let selection = distance
+            .filter(|_| ty == SnapshotComponentType::Transactions)
+            .map(|distance| self.transaction_selection(tip, distance));
+        self.archives.iter().enumerate().filter_map(move |(index, archive)| {
+            selection.as_ref().is_none_or(|selected| selected[index]).then_some(archive)
+        })
+    }
+
+    fn transaction_selection(&self, tip: u64, distance: u64) -> Vec<bool> {
+        let mut selected = vec![false; self.archives.len()];
+        if distance == 0 {
+            return selected
+        }
+        let first = tip.saturating_sub(distance - 1);
+        let mut outside = HashMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
+        for (index, archive) in self.archives.iter().enumerate() {
+            // Keep unknown layouts and let the planner report missing or misplaced outputs.
+            let mut include = archive.output_files.is_empty();
+            let mut has_outside_jar = false;
+            for output in &archive.output_files {
+                let path = Path::new(&output.path);
+                let path = path.strip_prefix(".").unwrap_or(path);
+                if path.parent() == Some(Path::new("static_files")) &&
+                    let Some((name, range)) = transaction_jar(path)
+                {
+                    if range.start() <= tip && first <= range.end() {
+                        include = true;
+                    } else {
+                        outside.entry(name).or_default().push(index);
+                        has_outside_jar = true;
+                    }
+                } else {
+                    include = true;
+                }
+            }
+            selected[index] = include;
+            if include && has_outside_jar {
+                pending.push(index);
+            }
+        }
+
+        // A selected bundle can contain part of an older jar. Include its other members,
+        // even if those archives bring in more split jars of their own.
+        while let Some(index) = pending.pop() {
+            for output in &self.archives[index].output_files {
+                if let Some((name, _)) = transaction_jar(Path::new(&output.path)) &&
+                    let Some(companions) = outside.remove(name)
+                {
+                    for companion in companions {
+                        if !selected[companion] {
+                            selected[companion] = true;
+                            pending.push(companion);
+                        }
+                    }
+                }
+            }
+        }
+        selected
+    }
+}
+
+/// Returns the canonical transaction jar name and range shared by its data file and sidecars.
+pub(super) fn transaction_jar(path: &Path) -> Option<(&str, SegmentRangeInclusive)> {
+    let name = path.file_stem()?.to_str()?;
+    let (segment, range) = StaticFileSegment::parse_filename(name)?;
+    (segment == StaticFileSegment::Transactions && segment.filename(&range) == name)
+        .then_some((name, range))
 }
 
 impl ChunkedArchive {
