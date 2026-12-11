@@ -4,6 +4,8 @@ mod cursor;
 #[cfg(verus_keep_ghost)]
 mod collapse_inv;
 #[cfg(verus_keep_ghost)]
+mod count_proofs;
+#[cfg(verus_keep_ghost)]
 mod kv_proofs;
 #[cfg(verus_keep_ghost)]
 mod leaf_inv;
