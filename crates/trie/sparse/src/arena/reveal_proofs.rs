@@ -7,7 +7,15 @@
 //! below them, so the map the subtrie holds is unchanged and its hidden nodes stay right.
 
 use super::{
-    child_ref_of, ext_wrap,
+    child_ref_of, child_shape, ext_wrap, node_shape, short_key_of, trie_shape,
+    cursor::{branch_idx_spec, link_at, stack_labeled, ArenaCursor},
+    kv_proofs::{
+        ancestor, eb, lemma_below_head, lemma_chain, lemma_entry_depth, lemma_offpath_distinct,
+        lemma_plen_step, lemma_stack_parents, lemma_under_child, look_rank, on_path, seg_ok,
+        stack_has, under,
+    },
+    update_proofs::{node_parents, parents_ok, upd_inv},
+    BranchChild,
     kv_proofs::{look, LookRes},
     leaf_inv::lemma_dense_nibble,
     lemma_branch_refs_index, ref_spec,
@@ -679,6 +687,330 @@ pub(super) proof fn lemma_p0_extend(a0: NodeArena, root: nat, n: Kv, l: nat, q: 
     assert(qt.take(h.len() as int) =~= h);
     assert(qt.skip(h.len() as int) =~= d + t);
     assert(p0_at(a0, root, n, l, qt, h));
+}
+
+
+/// `q` is a prefix of `r`.
+pub(super) open spec fn pre(q: Seq<u8>, r: Seq<u8>) -> bool {
+    q.len() <= r.len() && r.take(q.len() as int) == q
+}
+
+/// A prefix made of two parts.
+pub(super) proof fn lemma_pre_cat(e: Seq<u8>, q: Seq<u8>, r: Seq<u8>)
+    ensures
+        pre(e + q, r) == (pre(e, r) && pre(q, r.skip(e.len() as int))),
+        pre(e + q, r) ==> r.skip((e + q).len() as int) == r.skip(e.len() as int).skip(q.len() as int),
+{
+    if pre(e + q, r) {
+        assert(r.take(e.len() as int) =~= (e + q).take(e.len() as int));
+        assert((e + q).take(e.len() as int) =~= e);
+        assert(r.skip(e.len() as int).take(q.len() as int) =~= r.take((e + q).len() as int).skip(e.len() as int));
+        assert((e + q).skip(e.len() as int) =~= q);
+        assert(r.skip((e + q).len() as int) =~= r.skip(e.len() as int).skip(q.len() as int));
+    }
+    if pre(e, r) && pre(q, r.skip(e.len() as int)) {
+        assert(r.take((e + q).len() as int) =~= r.take(e.len() as int) + r.skip(e.len() as int).take(q.len() as int));
+    }
+}
+
+/// Outside `chg`, `a2` holds `a`'s nodes.
+pub(super) open spec fn nodes_kept(a: NodeArena, a2: NodeArena, chg: nat) -> bool {
+    &&& a2.nodes_view().contains_key(chg)
+    &&& forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != chg
+        ==> a2.nodes_view().contains_key(x) && a2.nodes_view()[x] == a.nodes_view()[x]
+}
+
+/// Outside `chg`, the blinded children of `a`'s branches keep their references in `a2`.
+pub(super) open spec fn refs_kept(a: NodeArena, a2: NodeArena, chg: nat) -> bool {
+    forall|x: nat, k: int| #![trigger a.nodes_view()[x], small_items(a.nodes_view()[x].branch_spec().children)[k]]
+        a.nodes_view().contains_key(x) && x != chg && a.nodes_view()[x] is Branch
+        && 0 <= k < small_items(a.nodes_view()[x].branch_spec().children).len()
+        && small_items(a.nodes_view()[x].branch_spec().children)[k].is_blinded_spec()
+        ==> {
+            let sl = small_items(a.nodes_view()[x].branch_spec().children)[k].slot();
+            a2.blinded_view().contains_key(sl) && a2.blinded_view()[sl] == a.blinded_view()[sl]
+        }
+}
+
+/// A subtree that does not hold `chg` looks up the same keys.
+pub(super) proof fn lemma_look_frame2(
+    a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, y: nat, key: Seq<u8>,
+)
+    requires
+        trie_shape(a, dm),
+        parents_ok(a, pm),
+        a.nodes_view().contains_key(y),
+        !under(pm, chg, y),
+        nodes_kept(a, a2, chg),
+        refs_kept(a, a2, chg),
+    ensures
+        look(a2, y, key) == look(a, y, key),
+    decreases key.len(), look_rank(a, y),
+{
+    assert(ancestor(pm, y, y, 0));
+    assert(y != chg);
+    assert(node_shape(a, dm, y));
+    assert(node_parents(a, pm, y));
+    assert(a2.nodes_view()[y] == a.nodes_view()[y]);
+    match a.nodes_view()[y] {
+        ArenaSparseNode::Extension { key: k, child: ExtensionChild::Revealed(b), .. } => {
+            let ek = nibbles(k);
+            if key.len() >= ek.len() && key.take(ek.len() as int) == ek {
+                lemma_under_child(pm, b.slot(), y);
+                assert(ancestor(pm, b.slot(), b.slot(), 0));
+                assert(under(pm, b.slot(), b.slot()));
+                assert(under(pm, b.slot(), y));
+                assert(b.slot() != chg);
+                assert(a2.nodes_view()[b.slot()] == a.nodes_view()[b.slot()]);
+                lemma_look_frame2(a, a2, dm, pm, chg, b.slot(), key.skip(ek.len() as int));
+            }
+            assert(look(a2, y, key) == look(a, y, key));
+        },
+        ArenaSparseNode::Branch(br) => {
+            if key.len() > 0 {
+                match br.child_at(key[0] as nat) {
+                    Some(ch) => {
+                        let kk = super::leaf_inv::lemma_nibble_dense(br, key[0] as nat);
+                        assert(small_items(br.children)[kk] == ch);
+                        if ch.is_blinded_spec() {
+                            assert(small_items(a.nodes_view()[y].branch_spec().children)[kk] == ch);
+                            assert(a2.blinded_view()[ch.slot()] == a.blinded_view()[ch.slot()]);
+                        }
+                        if !ch.is_blinded_spec() {
+                            assert(child_shape(a, dm, y, ch));
+                            lemma_under_child(pm, ch.slot(), y);
+                            assert(ancestor(pm, ch.slot(), ch.slot(), 0));
+                            lemma_look_frame2(a, a2, dm, pm, chg, ch.slot(), key.skip(1));
+                        }
+                        assert(look(a2, y, key) == look(a, y, key));
+                    },
+                    None => {},
+                }
+            }
+            assert(look(a2, y, key) == look(a, y, key));
+        },
+        _ => {
+            assert(look(a2, y, key) == look(a, y, key));
+        },
+    }
+}
+
+/// The node `r` looks up at `x2` in `a2`: `f` of what follows `q` for keys starting with `q`,
+/// otherwise what `x` looked up in `a`.
+pub(super) open spec fn sub_look(
+    a: NodeArena, a2: NodeArena, x: nat, q: Seq<u8>, f: spec_fn(Seq<u8>) -> LookRes,
+) -> bool {
+    forall|r: Seq<u8>| #[trigger] look(a2, x, r) == if pre(q, r) { f(r.skip(q.len() as int)) } else { look(a, x, r) }
+}
+
+/// What the lifting needs: the change is at the head or its branch, and below the change the
+/// trie is the old one.
+pub(super) open spec fn lift_req(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat,
+) -> bool {
+    let s = c.entries();
+    let t = s.len() - 1;
+    &&& upd_inv(a, c, dm, pm)
+    &&& on_path(a, c)
+    &&& nodes_kept(a, a2, chg)
+    &&& refs_kept(a, a2, chg)
+    &&& (chg == s[t].idx().slot() || (branch_idx_spec(a, s[t].idx()) matches Some(b) && chg == b.slot()))
+}
+
+/// The change does not lie under an off-path child of a lower entry's branch.
+proof fn lemma_offpath_not_under(
+    a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat, j: int, kk: int,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        0 <= j < c.entries().len() - 1,
+        (chg == c.entries()[c.entries().len() - 1].idx().slot() || (branch_idx_spec(a, c.entries()[c.entries().len() - 1].idx()) matches Some(b) && chg == b.slot())),
+        0 <= kk < small_items(a.nodes_view()[eb(a, c, j)].branch_spec().children).len(),
+        !small_items(a.nodes_view()[eb(a, c, j)].branch_spec().children)[kk].is_blinded_spec(),
+        small_items(a.nodes_view()[eb(a, c, j)].branch_spec().children)[kk].slot() != c.entries()[j + 1].idx().slot(),
+    ensures
+        !under(pm, chg, small_items(a.nodes_view()[eb(a, c, j)].branch_spec().children)[kk].slot()),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let cp = small_items(a.nodes_view()[eb(a, c, j)].branch_spec().children)[kk].slot();
+    let h = s[t].idx().slot();
+    if under(pm, chg, cp) {
+        let f = choose|f: nat| #[trigger] ancestor(pm, chg, cp, f);
+        if chg == h {
+            lemma_chain(a, c, dm, pm, t, cp, f);
+            let i2 = choose|i2: int| 0 <= i2 <= t && #[trigger] stack_has(a, c, i2, cp);
+            lemma_offpath_distinct(a, c, dm, pm, j, kk, i2);
+        } else {
+            assert(stack_has(a, c, t, chg));
+            if chg == cp {
+                lemma_offpath_distinct(a, c, dm, pm, j, kk, t);
+            } else {
+                assert(stack_labeled(a, s, dm));
+                assert(node_parents(a, pm, h));
+                assert(pm[chg] == h);
+                assert(ancestor(pm, h, cp, (f - 1) as nat));
+                lemma_chain(a, c, dm, pm, t, cp, (f - 1) as nat);
+                let i2 = choose|i2: int| 0 <= i2 <= t && #[trigger] stack_has(a, c, i2, cp);
+                lemma_offpath_distinct(a, c, dm, pm, j, kk, i2);
+            }
+        }
+    }
+}
+
+/// The branch of entry `j` below the head looks up the change through the path's nibble.
+proof fn lemma_lift_sub_branch(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat,
+    qt: Seq<u8>, f: spec_fn(Seq<u8>) -> LookRes, j: int, r: Seq<u8>,
+)
+    requires
+        lift_req(a, a2, c, dm, pm, chg),
+        0 <= j < c.entries().len() - 1,
+        sub_look(a, a2, c.entries()[j + 1].idx().slot(),
+            nibbles(c.path_spec()).subrange(c.entries()[j + 1].plen() as int, c.entries().last().plen() as int) + qt, f),
+    ensures
+        look(a2, eb(a, c, j), r) == ({
+            let qb = nibbles(c.path_spec()).subrange(c.entries()[j + 1].plen() - 1, c.entries().last().plen() as int) + qt;
+            if pre(qb, r) { f(r.skip(qb.len() as int)) } else { look(a, eb(a, c, j), r) }
+        }),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let p = nibbles(c.path_spec());
+    let b = eb(a, c, j);
+    let br = a.nodes_view()[b].branch_spec();
+    let pn = p[s[j + 1].plen() - 1];
+    let q1 = p.subrange(s[j + 1].plen() as int, s.last().plen() as int) + qt;
+    let qb = p.subrange(s[j + 1].plen() - 1, s.last().plen() as int) + qt;
+    c.lemma_wf();
+    c.lemma_plen_increasing();
+    assert(s.last() == s[t]);
+    lemma_stack_parents(a, c, dm, pm, j + 1);
+    assert(link_at(a, c, j + 1));
+    assert(s[j + 1 - 1] == s[j]);
+    assert(qb =~= seq![pn] + q1);
+    lemma_pre_cat(seq![pn], q1, r);
+    // The branch is not the change.
+    lemma_entry_depth(a, c, dm, pm, j, t);
+    lemma_plen_step(a, c, dm, pm, j);
+    assert(node_shape(a, dm, s[j].idx().slot()));
+    assert(stack_labeled(a, s, dm));
+    assert(b != chg) by {
+        if b == s[j].idx().slot() {
+            lemma_below_head(a, c, dm, pm, j);
+        } else {
+            assert(dm[b] < s[j + 1].plen());
+            assert(node_shape(a, dm, s[t].idx().slot()));
+        }
+    }
+    assert(a2.nodes_view()[b] == a.nodes_view()[b]);
+    if r.len() > 0 {
+        let y = r[0] as nat;
+        assert(r.take(1) =~= seq![r[0]]);
+        if y == pn as nat {
+            assert(br.child_at(y) == Some(BranchChild::revealed_spec(s[j + 1].idx())));
+            a.lemma_dom_bound(s[j + 1].idx().slot());
+            BranchChild::lemma_revealed_spec(s[j + 1].idx());
+            assert(look(a2, b, r) == look(a2, s[j + 1].idx().slot(), r.skip(1)));
+            assert(look(a, b, r) == look(a, s[j + 1].idx().slot(), r.skip(1)));
+            assert(pre(seq![pn], r));
+        } else {
+            assert(seq![r[0]][0] == r[0]);
+            assert(seq![pn][0] == pn);
+            assert(!pre(seq![pn], r));
+            match br.child_at(y) {
+                Some(ch) => {
+                    let kk = super::leaf_inv::lemma_nibble_dense(br, y);
+                    assert(small_items(br.children)[kk] == ch);
+                    if ch.is_blinded_spec() {
+                        assert(a.nodes_view()[b] is Branch);
+                        assert(small_items(a.nodes_view()[b].branch_spec().children)[kk] == ch);
+                        assert(a2.blinded_view()[ch.slot()] == a.blinded_view()[ch.slot()]);
+                        assert(look(a2, b, r) == look(a, b, r));
+                    } else {
+                        assert(node_shape(a, dm, b));
+                        assert(child_shape(a, dm, b, ch));
+                        let k2 = super::leaf_inv::lemma_nibble_dense(br, pn as nat);
+                        a.lemma_dom_bound(s[j + 1].idx().slot());
+                        BranchChild::lemma_revealed_spec(s[j + 1].idx());
+                        assert(kk != k2) by {
+                            if y < pn as nat {
+                                alloy_trie::verus::mask::lemma_popc_below_strict(br.state_mask@, y, pn as nat);
+                            } else {
+                                alloy_trie::verus::mask::lemma_popc_below_strict(br.state_mask@, pn as nat, y);
+                            }
+                        }
+                        assert(ch.slot() != s[j + 1].idx().slot());
+                        lemma_offpath_not_under(a, c, dm, pm, chg, j, kk);
+                        lemma_look_frame2(a, a2, dm, pm, chg, ch.slot(), r.skip(1));
+                        assert(look(a2, b, r) == look(a, b, r));
+                    }
+                },
+                None => {
+                    assert(look(a2, b, r) == look(a, b, r));
+                },
+            }
+            assert(!pre(qb, r));
+        }
+    } else {
+        assert(!pre(qb, r));
+        assert(look(a2, b, r) == look(a, b, r));
+    }
+}
+
+/// Lifts a change at the head down to entry `j`: keys through the head's path to the change look
+/// up `f`, every other key what it did.
+pub(super) proof fn lemma_lift_sub(
+    a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, chg: nat,
+    qt: Seq<u8>, f: spec_fn(Seq<u8>) -> LookRes, j: int,
+)
+    requires
+        lift_req(a, a2, c, dm, pm, chg),
+        sub_look(a, a2, c.entries().last().idx().slot(), qt, f),
+        0 <= j < c.entries().len(),
+    ensures
+        sub_look(a, a2, c.entries()[j].idx().slot(),
+            nibbles(c.path_spec()).subrange(c.entries()[j].plen() as int, c.entries().last().plen() as int) + qt, f),
+    decreases c.entries().len() - j,
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let p = nibbles(c.path_spec());
+    c.lemma_wf();
+    c.lemma_plen_increasing();
+    assert(s.last() == s[t]);
+    if j == t {
+        assert(p.subrange(s[j].plen() as int, s.last().plen() as int) + qt =~= qt);
+    } else {
+        lemma_lift_sub(a, a2, c, dm, pm, chg, qt, f, j + 1);
+        let x = s[j].idx().slot();
+        let b = eb(a, c, j);
+        let qj = p.subrange(s[j].plen() as int, s.last().plen() as int) + qt;
+        let qb = p.subrange(s[j + 1].plen() - 1, s.last().plen() as int) + qt;
+        lemma_stack_parents(a, c, dm, pm, j + 1);
+        lemma_plen_step(a, c, dm, pm, j);
+        lemma_below_head(a, c, dm, pm, j);
+        assert(seg_ok(a, c, j));
+        assert(stack_labeled(a, s, dm));
+        assert(node_shape(a, dm, x));
+        assert(a2.nodes_view()[x] == a.nodes_view()[x]);
+        let ek = short_key_of(a.nodes_view()[x]);
+        assert(qj =~= ek + qb) by {
+            assert(p.subrange(s[j].plen() as int, (s[j].plen() + ek.len()) as int) == ek);
+        }
+        assert forall|r: Seq<u8>| #[trigger] look(a2, x, r) == if pre(qj, r) { f(r.skip(qj.len() as int)) } else { look(a, x, r) } by {
+            lemma_pre_cat(ek, qb, r);
+            if x == b {
+                assert(ek =~= Seq::<u8>::empty());
+                assert(r.skip(0) =~= r);
+                lemma_lift_sub_branch(a, a2, c, dm, pm, chg, qt, f, j, r);
+            } else {
+                if r.len() >= ek.len() && r.take(ek.len() as int) == ek {
+                    lemma_lift_sub_branch(a, a2, c, dm, pm, chg, qt, f, j, r.skip(ek.len() as int));
+                }
+            }
+        }
+    }
 }
 
 } // verus!
