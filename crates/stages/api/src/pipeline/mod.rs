@@ -9,9 +9,9 @@ use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, EitherWriter, MetadataProvider,
+    MetadataWriter, PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader,
+    StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -262,7 +262,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// the pipeline (for example the `Finish` stage). Or [`ControlFlow::Unwind`] of the stage
     /// that caused the unwind.
     pub async fn run_loop(&mut self) -> Result<ControlFlow, PipelineError> {
-        self.run_loop_until(None, true).await
+        self.run_loop_until(None).await
     }
 
     /// Runs one pipeline pass through `last_stage`, including that stage.
@@ -279,25 +279,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         &mut self,
         last_stage: StageId,
         target: Option<PipelineTarget>,
-    ) -> Result<ControlFlow, PipelineError> {
-        self.run_until_with_static_file_sync(last_stage, target, true).await
-    }
-
-    /// Runs an intermediate strict-import pass through Merkle verification. Appended static-file
-    /// rows are readable by subsequent stages and after a process restart. The next full pass
-    /// syncs the files to disk. A power loss before then can lose the v2 changesets needed to
-    /// unwind.
-    pub async fn run_until_merkle_without_static_file_sync(
-        &mut self,
-    ) -> Result<ControlFlow, PipelineError> {
-        self.run_until_with_static_file_sync(StageId::MerkleExecute, None, false).await
-    }
-
-    async fn run_until_with_static_file_sync(
-        &mut self,
-        last_stage: StageId,
-        target: Option<PipelineTarget>,
-        sync_static_files: bool,
     ) -> Result<ControlFlow, PipelineError> {
         let _ = self.register_metrics();
         if !self.stages.iter().any(|stage| stage.id() == last_stage) {
@@ -316,20 +297,16 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             None => {}
         }
 
-        self.run_loop_until(Some(last_stage), sync_static_files).await
+        self.run_loop_until(Some(last_stage)).await
     }
 
     // Shared stage loop. `last_stage` stops the pass once that stage has been executed.
     async fn run_loop_until(
         &mut self,
         last_stage: Option<StageId>,
-        sync_static_files: bool,
     ) -> Result<ControlFlow, PipelineError> {
         self.resume_unwind()?;
-        // Legacy backfill commits its pruner and would sync the preceding strict pass.
-        if sync_static_files {
-            self.move_to_static_files()?;
-        }
+        self.move_to_static_files()?;
 
         let mut previous_stage = None;
         for stage_index in 0..self.stages.len() {
@@ -337,9 +314,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
 
             trace!(target: "sync::pipeline", stage = %stage_id, "Executing stage");
-            let next = self
-                .execute_stage_to_completion(previous_stage, stage_index, sync_static_files)
-                .await?;
+            let next = self.execute_stage_to_completion(previous_stage, stage_index).await?;
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
 
@@ -354,6 +329,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     self.unwind(target, Some(bad_block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
+            }
+
+            // Publish only after Execution has committed its checkpoint and staged rows together.
+            if last_stage.is_none() && stage_id == StageId::Execution {
+                self.provider_factory.recover_staged_import()?;
             }
 
             previous_stage = Some(
@@ -389,7 +369,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// CAUTION: This method locks the static file producer Mutex, hence can block the thread if the
     /// lock is occupied.
     pub fn move_to_static_files(&self) -> RethResult<()> {
-        if self.provider_factory.cached_storage_settings().is_v2() {
+        if self.provider_factory.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(self.provider_factory.provider()?.tx_ref())?
+                .is_some()
+        {
             return Ok(())
         }
 
@@ -419,6 +402,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.provider_factory.recover_staged_import()?;
         self.resume_unwind()?;
         self.unwind_stages(PipelineUnwind {
             target: to,
@@ -603,7 +587,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         &mut self,
         previous_stage: Option<BlockNumber>,
         stage_index: usize,
-        sync_static_files: bool,
     ) -> Result<ControlFlow, PipelineError> {
         let total_stages = self.stages.len();
 
@@ -677,7 +660,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
                     // Commit processed data to the database.
-                    provider_rw.commit_with_static_file_sync(sync_static_files)?;
+                    provider_rw.commit()?;
 
                     // Invoke stage post commit hook.
                     self.stage(stage_index).post_execute_commit()?;

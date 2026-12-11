@@ -13,7 +13,7 @@ mod tests {
     use reth_db::{models::AccountBeforeTx, test_utils::create_test_static_files_dir};
     use reth_primitives_traits::Account;
     use reth_static_file_types::{ChangesetOffset, ChangesetOffsetReader, StaticFileSegment};
-    use std::{fs::OpenOptions, io::Write as _, path::PathBuf, time::UNIX_EPOCH};
+    use std::{fs::OpenOptions, io::Write as _, path::PathBuf};
 
     use crate::{
         providers::{
@@ -1206,26 +1206,5 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 10), 2);
         assert_eq!(provider.account_block_changeset(11).unwrap(), generate_test_changeset(11, 2));
         assert!(provider.account_block_changeset(12).unwrap().is_empty());
-    }
-
-    #[reth_concurrency::test]
-    fn deferred_changeset_commit_syncs_without_another_append() {
-        let (static_dir, _) = create_test_static_files_dir();
-        let provider = setup_test_provider(&static_dir, 100);
-        let segment = StaticFileSegment::AccountChangeSets;
-        let rows = generate_test_changeset(0, 2);
-        provider.latest_writer(segment).unwrap().append_account_changeset(rows.clone(), 0).unwrap();
-        provider.finalize_with_sync(false).unwrap();
-        assert_eq!(provider.account_block_changeset(0).unwrap(), rows);
-
-        let path = provider.get_segment_provider_for_block(segment, 0, None).unwrap().config_path();
-        OpenOptions::new().write(true).open(&path).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        // Another intermediate stage has no new rows. The full pass must still commit the jar.
-        provider.finalize_with_sync(false).unwrap();
-        assert_eq!(reth_fs_util::metadata(&path).unwrap().modified().unwrap(), UNIX_EPOCH);
-        provider.finalize().unwrap();
-        assert_ne!(reth_fs_util::metadata(&path).unwrap().modified().unwrap(), UNIX_EPOCH);
-        drop(provider);
-        assert_eq!(setup_test_provider(&static_dir, 100).account_block_changeset(0).unwrap(), rows);
     }
 }

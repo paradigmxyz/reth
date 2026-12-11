@@ -418,7 +418,9 @@ fn table_rows<T: Table>(tx: &impl DbTx) -> Vec<TableRawRow<T>> {
 #[test]
 fn import_strict_resumes_after_process_kill() {
     let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
-    for storage in ["--storage.v2=false", "--storage.v2=true"] {
+    for (storage, published_receipts) in
+        [("--storage.v2=false", false), ("--storage.v2=true", false), ("--storage.v2=true", true)]
+    {
         let (reference, output) = strict_import(33, None, storage, |_| {});
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let blocks = fs::read(reference.path().join("blocks.rlp")).unwrap();
@@ -454,7 +456,24 @@ fn import_strict_resumes_after_process_kill() {
         assert!(!child.wait().unwrap().success());
         let checkpoint = verified();
         assert!((2..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
+        let tx = db.tx().unwrap();
+        let executed = tx.get::<tables::StageCheckpoints>("Execution".into()).unwrap().unwrap();
+        assert!(tx.entries::<tables::Receipts>().unwrap() > 0);
+        if storage == "--storage.v2=true" {
+            assert!(tx.entries::<tables::AccountChangeSets>().unwrap() > 0);
+            assert!(tx.entries::<tables::StorageChangeSets>().unwrap() > 0);
+        }
+        drop(tx);
         drop(db);
+
+        if published_receipts {
+            // Model interruption after the receipts jar committed, with changesets and the
+            // publication marker still in MDBX.
+            let (prefix, output) =
+                strict_import(executed.block_number.try_into().unwrap(), None, storage, |_| {});
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            copy_receipt_files(prefix.path(), dir.path());
+        }
 
         // Startup checks the interrupted database. The remaining RLP starts after its header tip.
         fs::write(&file, tail).unwrap();
@@ -471,6 +490,13 @@ fn import_strict_resumes_after_process_kill() {
             )
         };
         assert_eq!(state(dir.path()), state(reference.path()));
+        let db = open_db_read_only(dir.path().join("db"), DatabaseArguments::test()).unwrap();
+        let tx = db.tx().unwrap();
+        assert_eq!(tx.entries::<tables::Receipts>().unwrap(), 0);
+        if storage == "--storage.v2=true" {
+            assert_eq!(tx.entries::<tables::AccountChangeSets>().unwrap(), 0);
+            assert_eq!(tx.entries::<tables::StorageChangeSets>().unwrap(), 0);
+        }
 
         let open_files = |dir: &Path| {
             StaticFileProvider::<EthPrimitives>::read_only(dir.join("static_files")).unwrap()
@@ -499,6 +525,15 @@ fn import_strict_resumes_after_process_kill() {
     }
 }
 
+fn copy_receipt_files(from: &Path, to: &Path) {
+    for entry in fs::read_dir(from.join("static_files")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_str().unwrap().starts_with("static_file_receipts_") {
+            fs::copy(entry.path(), to.join("static_files").join(entry.file_name())).unwrap();
+        }
+    }
+}
+
 #[test]
 fn import_strict_unwinds_when_receipts_lag() {
     let storage = "--storage.v2=true";
@@ -508,13 +543,7 @@ fn import_strict_unwinds_when_receipts_lag() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
     // Model lost receipt writes with the changesets needed to unwind still available.
-    for entry in fs::read_dir(prefix.path().join("static_files")).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name().to_str().unwrap().starts_with("static_file_receipts_") {
-            fs::copy(entry.path(), dir.path().join("static_files").join(entry.file_name()))
-                .unwrap();
-        }
-    }
+    copy_receipt_files(prefix.path(), dir.path());
     reth_ok(&[
         "init",
         "--chain",

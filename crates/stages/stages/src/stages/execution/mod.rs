@@ -199,7 +199,9 @@ where
     {
         // On old nodes, if there's any receipts pruning configured, receipts are written directly
         // to database and inconsistencies are expected.
-        if EitherWriter::receipts_destination(provider).is_database() {
+        if EitherWriter::receipts_destination(provider).is_database() ||
+            EitherWriter::staged_import_start(provider.tx_ref())?.is_some()
+        {
             return Ok(())
         }
 
@@ -239,7 +241,7 @@ where
                 if static_file_producer.will_prune_on_commit() {
                     // Persist the repair before execution resumes.
                     static_file_producer.commit()?;
-                } else if static_file_producer.has_pending_appends() {
+                } else {
                     // Finalize pending appends. A clean receipt writer needs no sync.
                     static_file_producer.finalize()?;
                 }

@@ -246,10 +246,6 @@ impl<P: AsRef<Path>> StaticFileProviderBuilder<P> {
 }
 
 impl<N: NodePrimitives> StaticFileProvider<N> {
-    pub(crate) fn finalize_with_sync(&self, sync: bool) -> ProviderResult<()> {
-        self.writers.finalize(sync)
-    }
-
     /// Creates a new [`StaticFileProvider`] with the given [`StaticFileAccess`].
     fn new(path: impl AsRef<Path>, access: StaticFileAccess) -> ProviderResult<Self> {
         let provider = Self(Arc::new(StaticFileProviderInner::new(path, access)?));
@@ -2551,7 +2547,7 @@ impl<N: NodePrimitives> StaticFileWriter for StaticFileProvider<N> {
     }
 
     fn finalize(&self) -> ProviderResult<()> {
-        self.finalize_with_sync(true)
+        self.writers.finalize()
     }
 }
 

@@ -330,16 +330,6 @@ where
     F: FnOnce(&mut File) -> std::result::Result<(), E>,
     E: Into<Box<dyn core::error::Error + Send + Sync>>,
 {
-    atomic_write_file_with_sync(file_path, write_fn, true)
-}
-
-/// Replaces a file by renaming a completed temporary file. With `sync` enabled, also syncs the
-/// temporary file before rename and its parent directory afterwards.
-pub fn atomic_write_file_with_sync<F, E>(file_path: &Path, write_fn: F, sync: bool) -> Result<()>
-where
-    F: FnOnce(&mut File) -> std::result::Result<(), E>,
-    E: Into<Box<dyn core::error::Error + Send + Sync>>,
-{
     let mut tmp_path = file_path.to_path_buf();
     tmp_path.set_extension("tmp");
 
@@ -361,15 +351,13 @@ where
     }
 
     // fsync() file
-    if sync {
-        file.sync_all().map_err(|err| FsPathError::fsync(err, &tmp_path))?;
-    }
+    file.sync_all().map_err(|err| FsPathError::fsync(err, &tmp_path))?;
 
     // Rename file, not move
     rename(&tmp_path, file_path)?;
 
     // fsync() directory
-    if sync && let Some(parent) = file_path.parent() {
+    if let Some(parent) = file_path.parent() {
         OpenOptions::new()
             .read(true)
             .open(parent)
