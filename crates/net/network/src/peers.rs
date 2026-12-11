@@ -1006,7 +1006,8 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then the address, kind and `fork_id` will be updated.
+    /// If the peer already exists, then its address is updated, and its `fork_id` if one is
+    /// provided.
     pub(crate) fn add_peer(&mut self, peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId>) {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
@@ -1041,7 +1042,8 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then the address, kind and `fork_id` will be updated.
+    /// If the peer already exists, then its address is updated, and its `fork_id` if one is
+    /// provided.
     /// If the peer exists and a [`PeerKind`] is provided then the peer's kind is updated.
     /// New peers without an explicit kind inherit trust registered for their ID.
     pub(crate) fn add_peer_kind(
@@ -1069,7 +1071,10 @@ impl PeersManager {
                 let peer = entry.get_mut();
                 reset_dial_failures = peer.addr.tcp() != addr.tcp() ||
                     kind.is_some_and(|kind| kind.is_trusted() || kind.is_static());
-                peer.fork_id = fork_id.map(Box::new);
+                // Records without a fork ID, e.g. from discv4, keep the one already known.
+                if let Some(fork_id) = fork_id {
+                    peer.fork_id = Some(Box::new(fork_id));
+                }
                 peer.addr = addr;
 
                 if let Some(kind) = kind {
@@ -4047,6 +4052,22 @@ mod tests {
 
         let (best_id, _) = peers.best_unconnected(false).unwrap();
         assert_eq!(best_id, with_fork, "fork_id should break tie when reputation is equal");
+    }
+
+    #[reth_concurrency::test]
+    async fn test_add_peer_without_fork_id_keeps_known_fork_id() {
+        let mut peers = PeersManager::default();
+        let peer_id = PeerId::random();
+        let fork_id = ForkId { hash: ForkHash([0xaa, 0xbb, 0xcc, 0xdd]), next: 0 };
+        let old = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        let new = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30303));
+
+        peers.add_peer(peer_id, old, Some(fork_id));
+        peers.add_peer(peer_id, new, None);
+
+        let peer = &peers.peers[&peer_id];
+        assert_eq!(peer.addr, new);
+        assert_eq!(peer.fork_id.as_deref(), Some(&fork_id));
     }
 
     #[reth_concurrency::test]

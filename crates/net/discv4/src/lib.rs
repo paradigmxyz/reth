@@ -1260,6 +1260,7 @@ impl Discv4Service {
         let mut is_at_capacity = false;
         let mut needs_bond = !self.has_bond(record.id, record.address);
         let mut is_proven = false;
+        let mut corrected_record = None;
 
         let old_enr = match self.kbuckets.entry(&key) {
             kbucket::Entry::Present(mut entry, _) => {
@@ -1270,6 +1271,9 @@ impl Discv4Service {
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
                 }
+                if entry.value_mut().update_tcp_port(&record) && entry.value().has_endpoint_proof {
+                    corrected_record = Some(entry.value().record);
+                }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
             kbucket::Entry::Pending(mut entry, _) => {
@@ -1279,6 +1283,9 @@ impl Discv4Service {
                     needs_bond = true;
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
+                }
+                if entry.value_mut().update_tcp_port(&record) && entry.value().has_endpoint_proof {
+                    corrected_record = Some(entry.value().record);
                 }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
@@ -1327,6 +1334,11 @@ impl Discv4Service {
             enr_sq: self.enr_seq(),
         });
         self.send_packet(pong, remote_addr);
+
+        // The record was announced with a referred TCP port, so announce the node's own port.
+        if let Some(record) = corrected_record {
+            self.notify(DiscoveryUpdate::Added(record));
+        }
 
         if is_at_capacity {
             self.on_discovered_at_capacity(record);
@@ -2782,6 +2794,22 @@ impl NodeEntry {
     {
         self.last_seen = Instant::now();
         f(self)
+    }
+
+    // Applies the TCP port a node announced in a ping from its stored endpoint, replacing one
+    // learned from a referral. Returns whether the port changed.
+    fn update_tcp_port(&mut self, record: &NodeRecord) -> bool {
+        if !self.matches_udp_endpoint(record) || self.record.tcp_port == record.tcp_port {
+            return false
+        }
+        self.record.tcp_port = record.tcp_port;
+        true
+    }
+
+    // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+    fn matches_udp_endpoint(&self, record: &NodeRecord) -> bool {
+        self.record.udp_port == record.udp_port &&
+            self.record.address.to_canonical() == record.address.to_canonical()
     }
 }
 
@@ -4617,5 +4645,40 @@ mod tests {
         assert!(!bans.is_banned_ip(&expired_ip));
         assert!(!bans.is_banned_ip(&expired_peer_ip));
         assert!(!bans.is_banned_peer(&expired_peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_ping_from_stored_endpoint_corrects_referred_tcp_port() {
+        let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
+        // A referral named the node at its real UDP endpoint with a forged TCP port.
+        let referred = NodeRecord {
+            address: "127.0.0.1".parse().unwrap(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        insert_proven_node(&mut service, referred);
+        let ping_with_tcp = |service: &Discv4Service, udp_port, tcp_port| Ping {
+            from: NodeRecord { udp_port, tcp_port, ..referred }.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+
+        // A ping from another UDP port does not speak for the stored endpoint.
+        let other = SocketAddr::new(referred.address, 30304);
+        service.on_ping(ping_with_tcp(&service, 30304, 30304), other, referred.id, B256::random());
+        assert_eq!(service.on_entry(referred.id, |entry| entry.record.tcp_port), Some(9));
+        assert!(updates.try_recv().is_err());
+
+        let ping = ping_with_tcp(&service, 30303, 30305);
+        service.on_ping(ping, referred.udp_addr(), referred.id, B256::random());
+        let corrected = NodeRecord { tcp_port: 30305, ..referred };
+        assert_eq!(service.on_entry(referred.id, |entry| entry.record), Some(corrected));
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::Added(announced)) if announced == corrected
+        ));
     }
 }
