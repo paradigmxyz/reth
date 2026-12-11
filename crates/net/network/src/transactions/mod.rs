@@ -1620,7 +1620,8 @@ where
         if has_mismatched_sidecar {
             // Unlike an invalid transaction, a sidecar that can't belong to its transaction is
             // wrong under any validation rules, like invalid cells.
-            self.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions)
+            self.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions);
+            self.metrics.reported_bad_transactions.increment(1);
         } else if has_bad_transactions {
             // peer sent us invalid transactions
             self.report_peer_bad_transactions(peer_id)
