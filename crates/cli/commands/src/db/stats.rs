@@ -1,8 +1,9 @@
-use crate::{common::CliNodeTypes, db::checksum::ChecksumViewer};
+use crate::{
+    common::CliNodeTypes,
+    db::{checksum::ChecksumViewer, human_bytes},
+};
 use clap::Parser;
-use comfy_table::{Cell, Row, Table as ComfyTable};
 use eyre::WrapErr;
-use human_bytes::human_bytes;
 use itertools::Itertools;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{
@@ -10,7 +11,7 @@ use reth_db::{
     static_file::{iter_static_files, StaticFileEntry},
     DatabaseEnv,
 };
-use reth_db_api::{database::Database, TableViewer, Tables};
+use reth_db_api::{database::Database, Tables};
 use reth_db_common::DbTool;
 use reth_fs_util as fs;
 use reth_node_builder::{NodePrimitives, NodeTypesWithDB, NodeTypesWithDBAdapter};
@@ -20,7 +21,7 @@ use reth_provider::{
     RocksDBProviderFactory,
 };
 use reth_static_file_types::SegmentRangeInclusive;
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 #[derive(Parser, Debug)]
 /// The arguments for the `reth db stats` command
@@ -79,10 +80,8 @@ impl Command {
     fn db_stats_table<N: NodeTypesWithDB<DB = DatabaseEnv>>(
         &self,
         tool: &DbTool<N>,
-    ) -> eyre::Result<ComfyTable> {
-        let mut table = ComfyTable::new();
-        table.load_preset(comfy_table::presets::ASCII_MARKDOWN);
-        table.set_header([
+    ) -> eyre::Result<Table> {
+        let mut table = Table::new(&[
             "Table Name",
             "# Entries",
             "Branch Pages",
@@ -114,45 +113,40 @@ impl Command {
                 let table_size = page_size * num_pages;
 
                 total_size += table_size;
-                let mut row = Row::new();
-                row.add_cell(Cell::new(db_table))
-                    .add_cell(Cell::new(stats.entries()))
-                    .add_cell(Cell::new(branch_pages))
-                    .add_cell(Cell::new(leaf_pages))
-                    .add_cell(Cell::new(overflow_pages))
-                    .add_cell(Cell::new(human_bytes(table_size as f64)));
-                table.add_row(row);
+                table.add_row(vec![
+                    db_table.to_string(),
+                    stats.entries().to_string(),
+                    branch_pages.to_string(),
+                    leaf_pages.to_string(),
+                    overflow_pages.to_string(),
+                    human_bytes(table_size as f64),
+                ]);
             }
 
-            let max_widths = table.column_max_content_widths();
-            let mut separator = Row::new();
-            for width in max_widths {
-                separator.add_cell(Cell::new("-".repeat(width as usize)));
-            }
-            table.add_row(separator);
+            table.add_separator();
 
-            let mut row = Row::new();
-            row.add_cell(Cell::new("Tables"))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(human_bytes(total_size as f64)));
-            table.add_row(row);
+            table.add_row(vec![
+                "Tables".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                human_bytes(total_size as f64),
+            ]);
 
             let freelist = tx.inner().env().freelist()?;
             let pagesize =
                 tx.inner().db_stat(mdbx::Database::freelist_db().dbi())?.page_size() as usize;
             let freelist_size = freelist * pagesize;
 
-            let mut row = Row::new();
-            row.add_cell(Cell::new("Freelist"))
-                .add_cell(Cell::new(freelist))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(human_bytes(freelist_size as f64)));
-            table.add_row(row);
+            table.add_row(vec![
+                "Freelist".to_string(),
+                freelist.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                human_bytes(freelist_size as f64),
+            ]);
 
             Ok::<(), eyre::Report>(())
         })??;
@@ -160,10 +154,8 @@ impl Command {
         Ok(table)
     }
 
-    fn rocksdb_stats_table<N: NodeTypesWithDB>(&self, tool: &DbTool<N>) -> ComfyTable {
-        let mut table = ComfyTable::new();
-        table.load_preset(comfy_table::presets::ASCII_MARKDOWN);
-        table.set_header([
+    fn rocksdb_stats_table<N: NodeTypesWithDB>(&self, tool: &DbTool<N>) -> Table {
+        let mut table = Table::new(&[
             "RocksDB Table Name",
             "# Entries",
             "SST Size",
@@ -183,42 +175,37 @@ impl Command {
             total_memtable += stat.memtable_size_bytes;
             total_size += stat.estimated_size_bytes;
             total_pending += stat.pending_compaction_bytes;
-            let mut row = Row::new();
-            row.add_cell(Cell::new(&stat.name))
-                .add_cell(Cell::new(stat.estimated_num_keys))
-                .add_cell(Cell::new(human_bytes(stat.sst_size_bytes as f64)))
-                .add_cell(Cell::new(human_bytes(stat.memtable_size_bytes as f64)))
-                .add_cell(Cell::new(human_bytes(stat.estimated_size_bytes as f64)))
-                .add_cell(Cell::new(human_bytes(stat.pending_compaction_bytes as f64)));
-            table.add_row(row);
+            table.add_row(vec![
+                stat.name.clone(),
+                stat.estimated_num_keys.to_string(),
+                human_bytes(stat.sst_size_bytes as f64),
+                human_bytes(stat.memtable_size_bytes as f64),
+                human_bytes(stat.estimated_size_bytes as f64),
+                human_bytes(stat.pending_compaction_bytes as f64),
+            ]);
         }
 
         if !stats.is_empty() {
-            let max_widths = table.column_max_content_widths();
-            let mut separator = Row::new();
-            for width in max_widths {
-                separator.add_cell(Cell::new("-".repeat(width as usize)));
-            }
-            table.add_row(separator);
+            table.add_separator();
 
-            let mut row = Row::new();
-            row.add_cell(Cell::new("RocksDB Total"))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(human_bytes(total_sst as f64)))
-                .add_cell(Cell::new(human_bytes(total_memtable as f64)))
-                .add_cell(Cell::new(human_bytes(total_size as f64)))
-                .add_cell(Cell::new(human_bytes(total_pending as f64)));
-            table.add_row(row);
+            table.add_row(vec![
+                "RocksDB Total".to_string(),
+                String::new(),
+                human_bytes(total_sst as f64),
+                human_bytes(total_memtable as f64),
+                human_bytes(total_size as f64),
+                human_bytes(total_pending as f64),
+            ]);
 
             let wal_size = tool.provider_factory.rocksdb_provider().wal_size_bytes();
-            let mut row = Row::new();
-            row.add_cell(Cell::new("WAL"))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(""))
-                .add_cell(Cell::new(human_bytes(wal_size as f64)))
-                .add_cell(Cell::new(""));
-            table.add_row(row);
+            table.add_row(vec![
+                "WAL".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                human_bytes(wal_size as f64),
+                String::new(),
+            ]);
         }
 
         table
@@ -227,12 +214,9 @@ impl Command {
     fn static_files_stats_table<N: NodePrimitives>(
         &self,
         data_dir: ChainPath<DataDirPath>,
-    ) -> eyre::Result<ComfyTable> {
-        let mut table = ComfyTable::new();
-        table.load_preset(comfy_table::presets::ASCII_MARKDOWN);
-
-        if self.detailed_sizes {
-            table.set_header([
+    ) -> eyre::Result<Table> {
+        let mut table = if self.detailed_sizes {
+            Table::new(&[
                 "Segment",
                 "Block Range",
                 "Transaction Range",
@@ -242,16 +226,16 @@ impl Command {
                 "Offsets Size",
                 "Config Size",
                 "Total Size",
-            ]);
+            ])
         } else {
-            table.set_header([
+            Table::new(&[
                 "Segment",
                 "Block Range",
                 "Transaction Range",
                 "Shape (columns x rows)",
                 "Size",
-            ]);
-        }
+            ])
+        };
 
         let static_files = iter_static_files(&data_dir.static_files())?;
         let static_file_provider = StaticFileProvider::<N>::read_only(data_dir.static_files())?;
@@ -297,22 +281,23 @@ impl Command {
                     .unwrap_or_default();
 
                 if self.detailed_segments {
-                    let mut row = Row::new();
-                    row.add_cell(Cell::new(segment))
-                        .add_cell(Cell::new(format!("{block_range}")))
-                        .add_cell(Cell::new(
-                            header.tx_range().map_or("N/A".to_string(), |range| format!("{range}")),
-                        ))
-                        .add_cell(Cell::new(format!("{columns} x {rows}")));
+                    let mut row = vec![
+                        segment.to_string(),
+                        format!("{block_range}"),
+                        header.tx_range().map_or("N/A".to_string(), |range| format!("{range}")),
+                        format!("{columns} x {rows}"),
+                    ];
                     if self.detailed_sizes {
-                        row.add_cell(Cell::new(human_bytes(data_size as f64)))
-                            .add_cell(Cell::new(human_bytes(index_size as f64)))
-                            .add_cell(Cell::new(human_bytes(offsets_size as f64)))
-                            .add_cell(Cell::new(human_bytes(config_size as f64)));
+                        row.extend([
+                            human_bytes(data_size as f64),
+                            human_bytes(index_size as f64),
+                            human_bytes(offsets_size as f64),
+                            human_bytes(config_size as f64),
+                        ]);
                     }
-                    row.add_cell(Cell::new(human_bytes(
+                    row.push(human_bytes(
                         (data_size + index_size + offsets_size + config_size) as f64,
-                    )));
+                    ));
                     table.add_row(row);
                 } else {
                     if segment_columns > 0 {
@@ -362,92 +347,164 @@ impl Command {
                     end.map(|end| SegmentRangeInclusive::new(start, end))
                 };
 
-                let mut row = Row::new();
-                row.add_cell(Cell::new(segment))
-                    .add_cell(Cell::new(format!("{block_range}")))
-                    .add_cell(Cell::new(
-                        tx_range.map_or("N/A".to_string(), |tx_range| format!("{tx_range}")),
-                    ))
-                    .add_cell(Cell::new(format!("{segment_columns} x {segment_rows}")));
+                let mut row = vec![
+                    segment.to_string(),
+                    format!("{block_range}"),
+                    tx_range.map_or("N/A".to_string(), |tx_range| format!("{tx_range}")),
+                    format!("{segment_columns} x {segment_rows}"),
+                ];
                 if self.detailed_sizes {
-                    row.add_cell(Cell::new(human_bytes(segment_data_size as f64)))
-                        .add_cell(Cell::new(human_bytes(segment_index_size as f64)))
-                        .add_cell(Cell::new(human_bytes(segment_offsets_size as f64)))
-                        .add_cell(Cell::new(human_bytes(segment_config_size as f64)));
+                    row.extend([
+                        human_bytes(segment_data_size as f64),
+                        human_bytes(segment_index_size as f64),
+                        human_bytes(segment_offsets_size as f64),
+                        human_bytes(segment_config_size as f64),
+                    ]);
                 }
-                row.add_cell(Cell::new(human_bytes(
+                row.push(human_bytes(
                     (segment_data_size +
                         segment_index_size +
                         segment_offsets_size +
                         segment_config_size) as f64,
-                )));
+                ));
                 table.add_row(row);
             }
         }
 
-        let max_widths = table.column_max_content_widths();
-        let mut separator = Row::new();
-        for width in max_widths {
-            separator.add_cell(Cell::new("-".repeat(width as usize)));
-        }
-        table.add_row(separator);
+        table.add_separator();
 
-        let mut row = Row::new();
-        row.add_cell(Cell::new("Total"))
-            .add_cell(Cell::new(""))
-            .add_cell(Cell::new(""))
-            .add_cell(Cell::new(""));
+        let mut row = vec!["Total".to_string(), String::new(), String::new(), String::new()];
         if self.detailed_sizes {
-            row.add_cell(Cell::new(human_bytes(total_data_size as f64)))
-                .add_cell(Cell::new(human_bytes(total_index_size as f64)))
-                .add_cell(Cell::new(human_bytes(total_offsets_size as f64)))
-                .add_cell(Cell::new(human_bytes(total_config_size as f64)));
+            row.extend([
+                human_bytes(total_data_size as f64),
+                human_bytes(total_index_size as f64),
+                human_bytes(total_offsets_size as f64),
+                human_bytes(total_config_size as f64),
+            ]);
         }
-        row.add_cell(Cell::new(human_bytes(
+        row.push(human_bytes(
             (total_data_size + total_index_size + total_offsets_size + total_config_size) as f64,
-        )));
+        ));
         table.add_row(row);
 
         Ok(table)
     }
 
-    fn checksum_report<N: ProviderNodeTypes>(&self, tool: &DbTool<N>) -> eyre::Result<ComfyTable> {
-        let mut table = ComfyTable::new();
-        table.load_preset(comfy_table::presets::ASCII_MARKDOWN);
-        table.set_header(vec![Cell::new("Table"), Cell::new("Checksum"), Cell::new("Elapsed")]);
+    fn checksum_report<N: ProviderNodeTypes>(&self, tool: &DbTool<N>) -> eyre::Result<Table> {
+        let mut table = Table::new(&["Table", "Checksum", "Elapsed"]);
 
         let db_tables = Tables::ALL;
         let mut total_elapsed = Duration::default();
 
         for &db_table in db_tables {
-            let (checksum, elapsed) = ChecksumViewer::new(tool).view_rt(db_table).unwrap();
+            let (checksum, elapsed) =
+                tool.view_table(db_table, &ChecksumViewer::new(tool)).unwrap();
 
             // increment duration for final report
             total_elapsed += elapsed;
 
             // add rows containing checksums to the table
-            let mut row = Row::new();
-            row.add_cell(Cell::new(db_table));
-            row.add_cell(Cell::new(format!("{checksum:x}")));
-            row.add_cell(Cell::new(format!("{elapsed:?}")));
-            table.add_row(row);
+            table.add_row(vec![
+                db_table.to_string(),
+                format!("{checksum:x}"),
+                format!("{elapsed:?}"),
+            ]);
         }
 
         // add a separator for the final report
-        let max_widths = table.column_max_content_widths();
-        let mut separator = Row::new();
-        for width in max_widths {
-            separator.add_cell(Cell::new("-".repeat(width as usize)));
-        }
-        table.add_row(separator);
+        table.add_separator();
 
         // add the final report
-        let mut row = Row::new();
-        row.add_cell(Cell::new("Total elapsed"));
-        row.add_cell(Cell::new(""));
-        row.add_cell(Cell::new(format!("{total_elapsed:?}")));
-        table.add_row(row);
+        table.add_row(vec![
+            "Total elapsed".to_string(),
+            String::new(),
+            format!("{total_elapsed:?}"),
+        ]);
 
         Ok(table)
+    }
+}
+
+/// A table that prints as a Markdown table, with each column as wide as its widest cell.
+#[derive(Debug)]
+struct Table {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn new(header: &[&str]) -> Self {
+        Self { header: header.iter().map(|column| column.to_string()).collect(), rows: Vec::new() }
+    }
+
+    /// Adds a row, which must have one cell per column.
+    fn add_row(&mut self, row: Vec<String>) {
+        self.rows.push(row);
+    }
+
+    /// Adds a row of dashes that are as wide as the columns are so far.
+    fn add_separator(&mut self) {
+        let separator = self.column_widths().into_iter().map(|width| "-".repeat(width)).collect();
+        self.rows.push(separator);
+    }
+
+    /// Returns the width of the widest cell of each column, the header included.
+    fn column_widths(&self) -> Vec<usize> {
+        let mut widths = self.header.iter().map(|cell| cell.chars().count()).collect::<Vec<_>>();
+        for row in &self.rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+        widths
+    }
+}
+
+impl fmt::Display for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let widths = self.column_widths();
+        let write_row = |f: &mut fmt::Formatter<'_>, row: &[String]| -> fmt::Result {
+            f.write_str("|")?;
+            for (cell, &width) in row.iter().zip(&widths) {
+                write!(f, " {cell:<width$} |")?;
+            }
+            Ok(())
+        };
+
+        write_row(f, &self.header)?;
+        f.write_str("\n|")?;
+        for width in &widths {
+            write!(f, "{:-<width$}|", "", width = width + 2)?;
+        }
+        for row in &self.rows {
+            f.write_str("\n")?;
+            write_row(f, row)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_prints_as_markdown() {
+        let mut table = Table::new(&["Name", "Size"]);
+        table.add_row(vec!["Headers".to_string(), "1.5 KiB".to_string()]);
+        table.add_separator();
+        table.add_row(vec!["Total elapsed".to_string(), String::new()]);
+
+        assert_eq!(
+            table.to_string(),
+            [
+                "| Name          | Size    |",
+                "|---------------|---------|",
+                "| Headers       | 1.5 KiB |",
+                "| -------       | ------- |",
+                "| Total elapsed |         |",
+            ]
+            .join("\n")
+        );
     }
 }

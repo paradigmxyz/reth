@@ -12,6 +12,7 @@ description = "RPC-based blockchain provider for reth that fetches data via RPC 
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-storage-api.workspace = true
 reth-chain-state.workspace = true
@@ -41,12 +42,17 @@ tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
 
 # other
 tracing.workspace = true
-dashmap = { workspace = true, features = ["inline"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
 
 [features]
+fuzz = [
+    "reth-db-api/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-provider/fuzz",
+    "reth-trie/fuzz",
+    "reth-concurrency/fuzz",
+]
 account-ext = [
     "alloy-rpc-types-eth/account-ext",
     "reth-primitives-traits/account-ext",

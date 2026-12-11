@@ -10,8 +10,9 @@ use crate::{
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
+use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::{Block, Recovered, SealedBlock};
-use std::{fmt, fmt::Debug, future::Future, time::Instant};
+use std::{fmt, fmt::Debug, future::Future};
 
 mod constants;
 mod eth;
@@ -238,6 +239,13 @@ pub trait TransactionValidator: Debug + Send + Sync {
     ///
     /// This can be used to update fork specific values (timestamp).
     fn on_new_head_block(&self, _new_tip_block: &SealedBlock<Self::Block>) {}
+
+    /// Returns the largest transaction data, in bytes, this validator accepts. eth/72 uses it to
+    /// skip blob bodies whose input plus access list is larger, so wrapping validators must
+    /// forward it, or they fall back to the 128 KiB default.
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -285,6 +293,13 @@ where
         match self {
             Self::Left(v) => v.on_new_head_block(new_tip_block),
             Self::Right(v) => v.on_new_head_block(new_tip_block),
+        }
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        match self {
+            Self::Left(v) => v.max_tx_input_bytes(),
+            Self::Right(v) => v.max_tx_input_bytes(),
         }
     }
 }

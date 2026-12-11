@@ -926,7 +926,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn transaction_archives_with_ambiguous_coverage() -> Result<()> {
         let archives = tempdir()?;
         let txs = SnapshotComponentType::Transactions;

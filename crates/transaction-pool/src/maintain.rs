@@ -1,17 +1,20 @@
 //! Support for maintaining the state of the transaction pool
 
 use crate::{
-    blobstore::{BlobStoreCanonTracker, BlobStoreUpdates},
+    blobstore::{disk::StoredSidecar, BlobStore, BlobStoreCanonTracker, BlobStoreUpdates},
     error::PoolError,
     metrics::MaintainPoolMetrics,
-    traits::{CanonicalStateUpdate, EthPoolTransaction, TransactionPool, TransactionPoolExt},
+    traits::{
+        AllPoolTransactions, CanonicalStateUpdate, EthPoolTransaction, TransactionPool,
+        TransactionPoolExt,
+    },
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
-    Address, BlockHash, BlockNumber, Bytes,
+    Address, BlockHash, BlockNumber, Bytes, TxHash,
 };
 use alloy_rlp::Encodable;
 use futures_util::{
@@ -20,10 +23,11 @@ use futures_util::{
 };
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_concurrency::_async::time;
 use reth_execution_types::ChangedAccount;
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
+    transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
 };
 use reth_storage_api::{errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory};
 use reth_tasks::Runtime;
@@ -32,16 +36,16 @@ use std::{
     borrow::Borrow,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    time::Duration,
 };
-use tokio::{
-    sync::oneshot,
-    time::{self, Duration},
-};
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, trace, warn};
 
 /// Maximum amount of time non-executable transaction are queued.
 pub const MAX_QUEUED_TRANSACTION_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
+
+// How many saved transactions are restored at once, bounding the blob sidecars held in memory.
+const BACKUP_RESTORE_BATCH_SIZE: usize = 32;
 
 /// Additional settings for maintaining the transaction pool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,7 +271,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
         // select of account reloads and new canonical state updates which should arrive at the rate
         // of the block time
-        tokio::select! {
+        reth_concurrency::_async::select! {
             res = &mut reload_accounts_fut =>  {
                 reloaded = Some(res);
             }
@@ -290,7 +294,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let queued = pool
                     .queued_transactions();
                 let mut stale_blobs = Vec::new();
-                let now = std::time::Instant::now();
+                let now = reth_concurrency::sync::time::Instant::now();
                 let stale_txs: Vec<_> = queued
                     .into_iter()
                     .filter(|tx| {
@@ -411,20 +415,11 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     .filter_map(|(signer, tx)| {
                         let tx = tx.clone().with_signer(*signer);
                         if tx.is_eip4844() {
-                            // reorged blobs no longer include the blob, which is necessary for
-                            // validating the transaction. Even though the transaction could have
-                            // been validated previously, we still need the blob in order to
-                            // accurately set the transaction's
-                            // encoded-length which is propagated over the network.
-                            pool.get_blob(*tx.tx_hash())
-                                .ok()
-                                .flatten()
-                                .map(Arc::unwrap_or_clone)
-                                .and_then(|sidecar| {
-                                    <P as TransactionPool>::Transaction::try_from_eip4844(
-                                        tx, sidecar,
-                                    )
-                                })
+                            // Restore the sidecar stripped by the block so validation and gossip
+                            // use the actual blob data, encoded length and availability.
+                            let sidecar =
+                                StoredSidecar::load(&*blob_store, *tx.tx_hash()).ok()??;
+                            sidecar.into_pool_transaction(tx)
                         } else {
                             <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
                         }
@@ -645,7 +640,7 @@ async fn load_and_reinsert_transactions<P>(
     file_path: &Path,
 ) -> Result<(), TransactionsBackupError>
 where
-    P: TransactionPool<Transaction: PoolTransaction<Consensus: SignedTransaction>>,
+    P: TransactionPool<Transaction: EthPoolTransaction<Consensus: SignedTransaction>>,
 {
     if !file_path.exists() {
         return Ok(())
@@ -658,81 +653,150 @@ where
         return Ok(())
     }
 
-    let pool_transactions: Vec<(TransactionOrigin, <P as TransactionPool>::Transaction)> =
-        if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
-            tx_backups
-                .into_iter()
-                .filter_map(|backup| {
-                    let tx_signed =
-                        <P::Transaction as PoolTransaction>::Consensus::decode_2718_exact(
-                            backup.rlp.as_ref(),
-                        )
-                        .ok()?;
-                    let recovered = tx_signed.try_into_recovered().ok()?;
-                    let pool_tx =
-                        <P::Transaction as PoolTransaction>::try_from_consensus(recovered).ok()?;
+    let blobs = BlobsBackup::new(file_path);
 
-                    Some((backup.origin, pool_tx))
-                })
-                .collect()
-        } else {
-            let txs_signed: Vec<<P::Transaction as PoolTransaction>::Consensus> =
-                alloy_rlp::Decodable::decode(&mut data.as_slice())?;
+    let mut saved: Vec<(
+        TransactionOrigin,
+        Recovered<<P::Transaction as PoolTransaction>::Consensus>,
+    )> = if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
+        tx_backups
+            .into_iter()
+            .filter_map(|backup| {
+                let tx_signed = <P::Transaction as PoolTransaction>::Consensus::decode_2718_exact(
+                    backup.rlp.as_ref(),
+                )
+                .ok()?;
+                Some((backup.origin, tx_signed.try_into_recovered().ok()?))
+            })
+            .collect()
+    } else {
+        let txs_signed: Vec<<P::Transaction as PoolTransaction>::Consensus> =
+            alloy_rlp::Decodable::decode(&mut data.as_slice())?;
 
-            txs_signed
-                .into_iter()
-                .filter_map(|tx| tx.try_into_recovered().ok())
-                .filter_map(|tx| {
-                    <P::Transaction as PoolTransaction>::try_from_consensus(tx)
-                        .ok()
-                        .map(|pool_tx| (TransactionOrigin::Local, pool_tx))
-                })
-                .collect()
-        };
+        txs_signed
+            .into_iter()
+            .filter_map(|tx| Some((TransactionOrigin::Local, tx.try_into_recovered().ok()?)))
+            .collect()
+    };
 
-    let inserted = futures_util::future::join_all(
-        pool_transactions.into_iter().map(|(origin, tx)| pool.add_transaction(origin, tx)),
-    )
-    .await;
-
-    info!(target: "txpool", txs_file =?file_path, num_txs=%inserted.len(), "Successfully reinserted local transactions from file");
+    // The backup is grouped by subpool, so sort by sender nonce to avoid inserting nonce gaps.
+    // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
+    saved.sort_by_key(|(_, tx)| (tx.signer(), tx.nonce()));
+    let mut num_txs = 0;
+    let mut saved = saved.into_iter().peekable();
+    while saved.peek().is_some() {
+        let batch = saved
+            .by_ref()
+            .take(BACKUP_RESTORE_BATCH_SIZE)
+            .filter_map(|(origin, tx)| Some((origin, blobs.restore(tx)?)))
+            .collect::<Vec<_>>();
+        let inserted = pool.add_transactions_with_origins(batch).await;
+        num_txs += inserted.iter().filter(|res| res.is_ok()).count();
+    }
+    info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
     reth_fs_util::remove_file(file_path)?;
+    blobs.remove()?;
     Ok(())
 }
 
+// Saves the local transactions, and every blob transaction with its sidecar or sampled cells in
+// a folder beside the file, since the blob store is cleared on startup.
 fn save_local_txs_backup<P>(pool: P, file_path: &Path)
 where
     P: TransactionPool<Transaction: PoolTransaction<Consensus: Encodable>>,
 {
-    let local_transactions = pool.get_local_transactions();
-    if local_transactions.is_empty() {
-        trace!(target: "txpool", "no local transactions to save");
+    let blob_store = pool.blob_store();
+    let blobs = BlobsBackup::new(file_path);
+    if let Err(err) = blobs.remove() {
+        warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
+    }
+    let AllPoolTransactions { pending, queued } = pool.all_transactions();
+    let saved = pending
+        .iter()
+        .chain(&queued)
+        .filter(|tx| tx.is_eip4844() || tx.origin == TransactionOrigin::Local)
+        .collect::<Vec<_>>();
+    let transactions = saved
+        .iter()
+        .map(|tx| TxBackup { rlp: tx.encoded_2718_consensus(), origin: tx.origin })
+        .collect::<Vec<_>>();
+    if transactions.is_empty() {
+        trace!(target: "txpool", "no transactions to save");
         return
     }
 
-    let local_transactions = local_transactions
-        .into_iter()
-        .map(|tx| TxBackup { rlp: tx.encoded_2718_consensus(), origin: tx.origin })
-        .collect::<Vec<_>>();
-
-    let json_data = match serde_json::to_string(&local_transactions) {
+    let json_data = match serde_json::to_string(&transactions) {
         Ok(data) => data,
         Err(err) => {
-            warn!(target: "txpool", %err, txs_file=?file_path, "failed to serialize local transactions to json");
+            warn!(target: "txpool", %err, txs_file=?file_path, "failed to serialize transactions to json");
             return
         }
     };
 
-    info!(target: "txpool", txs_file =?file_path, num_txs=%local_transactions.len(), "Saving current local transactions");
+    info!(target: "txpool", txs_file =?file_path, num_txs=%transactions.len(), "Saving current transactions");
     let parent_dir = file_path.parent().map(std::fs::create_dir_all).transpose();
 
-    match parent_dir.map(|_| reth_fs_util::write(file_path, json_data)) {
-        Ok(_) => {
-            info!(target: "txpool", txs_file=?file_path, "Wrote local transactions to file");
+    if let Err(err) = parent_dir.map(|_| reth_fs_util::write(file_path, json_data)) {
+        warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write transactions to file");
+        return
+    }
+    info!(target: "txpool", txs_file=?file_path, "Wrote transactions to file");
+
+    // Sidecars go last so a shutdown deadline hit while writing them still keeps the file, whose
+    // blob transactions without a sidecar are skipped on restore.
+    let mut blob_txs = saved.iter().filter(|tx| tx.is_eip4844()).collect::<Vec<_>>();
+    // Only external blob txs can be fetched again from peers, so the others' are written first.
+    blob_txs.sort_by_key(|tx| tx.origin.is_external());
+    for tx in blob_txs {
+        blobs.save(&*blob_store, *tx.hash());
+    }
+}
+
+// The folder beside a backup file holding the sidecars or sampled cells of its blob transactions,
+// since the blob store is cleared on startup.
+struct BlobsBackup(PathBuf);
+
+impl BlobsBackup {
+    fn new(file_path: &Path) -> Self {
+        Self(file_path.with_extension("blobs"))
+    }
+
+    // Returns the path of the saved sidecar of blob transaction `hash`.
+    fn path(&self, hash: TxHash) -> PathBuf {
+        self.0.join(hash.to_string())
+    }
+
+    // Writes the sidecar or sampled cells of blob transaction `hash`.
+    fn save(&self, blob_store: &dyn BlobStore, hash: TxHash) {
+        let Ok(Some(sidecar)) = StoredSidecar::load(blob_store, hash) else { return };
+        if let Err(err) = reth_fs_util::create_dir_all(&self.0)
+            .and_then(|_| reth_fs_util::write(self.path(hash), sidecar.encode()))
+        {
+            warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar");
         }
-        Err(err) => {
-            warn!(target: "txpool", %err, txs_file=?file_path, "Failed to write local transactions to file");
+    }
+
+    // Converts a saved transaction back into a pool transaction, reattaching its saved sidecar to
+    // a blob transaction.
+    fn restore<T: EthPoolTransaction>(&self, tx: Recovered<T::Consensus>) -> Option<T> {
+        if !tx.is_eip4844() {
+            return T::try_from_consensus(tx).ok()
         }
+        // The backup is best-effort, so a blob tx without a readable sidecar is skipped.
+        let sidecar = reth_fs_util::read(self.path(*tx.tx_hash()))
+            .inspect_err(
+                |err| warn!(target: "txpool", %err, "Skipping blob tx without a saved sidecar"),
+            )
+            .ok()?;
+        StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
+    }
+
+    // Removes the folder with its sidecars, if any.
+    fn remove(&self) -> Result<(), FsPathError> {
+        if self.0.exists() {
+            reth_fs_util::remove_dir_all(&self.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -770,7 +834,7 @@ pub async fn backup_local_transactions_task<P>(
     pool: P,
     config: LocalTransactionBackupConfig,
 ) where
-    P: TransactionPool<Transaction: PoolTransaction<Consensus: SignedTransaction>>,
+    P: TransactionPool<Transaction: EthPoolTransaction<Consensus: SignedTransaction>>,
 {
     let Some(transactions_path) = config.transactions_path else {
         // nothing to do
@@ -793,22 +857,36 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore,
+        blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::TransactionBuilder,
+        test_utils::{blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
-    use alloy_consensus::Header;
-    use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
+    use alloy_consensus::{Header, SignableTransaction};
+    use alloy_eips::{
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
+    };
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, PooledTransactionVariant};
+    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
-    use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+    use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
+    use std::sync::Arc;
+
+    // Returns a blob transaction at `nonce` signed by one key, so a sender can pool a nonce chain.
+    fn signed_blob_tx(
+        blobs: u8,
+        nonce: u64,
+    ) -> (Recovered<TransactionSigned>, BlobTransactionCellSidecar) {
+        let (tx, cells) = blob_tx_without_blobs_at(blobs, nonce);
+        let tx = tx.into_consensus().into_inner().into_typed_transaction();
+        let signature = sign_message(B256::with_last_byte(1), tx.signature_hash()).unwrap();
+        (TransactionSigned::new_unhashed(tx, signature).try_into_recovered().unwrap(), cells)
+    }
 
     #[test]
     fn changed_acc_entry() {
@@ -821,7 +899,7 @@ mod tests {
     const EXTENSION: &str = "json";
     const FILENAME: &str = "test_transactions_backup";
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_save_local_txs_backup() {
         let temp_dir = tempfile::tempdir().unwrap();
         let transactions_path = temp_dir.path().join(FILENAME).with_extension(EXTENSION);
@@ -869,7 +947,65 @@ mod tests {
         temp_dir.close().unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn backup_restores_blob_txs_with_their_sidecars() {
+        let mask = BlobCellMask::from_bits(1 | 1 << 100);
+        let (sampled, cells) = signed_blob_tx(1, 0);
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+        // All cells rebuild the full sidecar on validation.
+        let (full, full_cells) = signed_blob_tx(2, 1);
+        let (sampled_hash, full_hash) = (*sampled.tx_hash(), *full.tx_hash());
+
+        let provider = MockEthProvider::default().with_genesis_block();
+        provider.add_account(sampled.signer(), ExtendedAccount::new(0, U256::MAX));
+        let new_pool = |dir: &Path| {
+            let blob_store = DiskFileBlobStore::open(dir, Default::default()).unwrap();
+            let validator =
+                EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                    .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
+                    .set_cancun(true)
+                    .set_osaka(true)
+                    .build::<EthPooledTransaction, _>(blob_store.clone());
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default())
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = new_pool(&dir.path().join("before"));
+        // A local blob transaction needs its sidecar saved too.
+        for (origin, tx, cells) in [
+            (TransactionOrigin::External, sampled, sample),
+            (TransactionOrigin::Local, full, full_cells),
+        ] {
+            let tx = StoredSidecar::Cells(cells).into_pool_transaction(tx).unwrap();
+            pool.add_transaction(origin, tx).await.unwrap();
+        }
+        let path = dir.path().join(FILENAME).with_extension(EXTENSION);
+        save_local_txs_backup(pool, &path);
+        // The restore must not depend on the saved order, which is grouped by subpool.
+        let mut backup =
+            serde_json::from_slice::<Vec<TxBackup>>(&fs::read(&path).unwrap()).unwrap();
+        backup.reverse();
+        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+
+        let restored = new_pool(&dir.path().join("after"));
+        load_and_reinsert_transactions(restored.clone(), &path).await.unwrap();
+
+        let sampled = restored.get(&sampled_hash).expect("sampled transaction should be restored");
+        assert_eq!(sampled.transaction.blob_cell_availability().unwrap().get(), mask);
+        assert!(restored.get_blob(sampled_hash).unwrap().is_none());
+        assert!(restored.get_blob(full_hash).unwrap().is_some());
+        assert!(!path.exists());
+        assert!(!BlobsBackup::new(&path).0.exists());
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn deep_commit_refreshes_validator_head() {
         // mainnet genesis has a 5,000 gas limit, which the validator picks up from the latest
         // header
@@ -934,6 +1070,72 @@ mod tests {
         let hash = *transaction.hash();
         let added = txpool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         assert_eq!(added.hash, hash);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn reorg_reinserts_a_sample_with_its_stored_mask() {
+        let (transaction, all_cells) = blob_tx_without_blobs(1);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        let mask = BlobCellMask::from_bits(1 | 1 << 100);
+        let sample = BlobTransactionCellSidecar::new(
+            all_cells.commitments().to_vec(),
+            all_cells.proofs().to_vec(),
+            all_cells.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_store = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        blob_store.insert_cells(hash, sample).unwrap();
+
+        let provider = MockEthProvider::default().with_genesis_block();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .set_cancun(true)
+                .set_osaka(true)
+                .build::<EthPooledTransaction, _>(blob_store.clone());
+        let pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+
+        let header =
+            Header { number: 1, gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M, ..Default::default() };
+        let old = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header.clone(), B256::random()),
+                BlockBody {
+                    transactions: vec![transaction.clone_into_consensus().into_inner()],
+                    ..Default::default()
+                },
+            ),
+            vec![sender],
+        );
+        let new = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header, B256::random()),
+                BlockBody::default(),
+            ),
+            Vec::new(),
+        );
+        let event: CanonStateNotification = CanonStateNotification::Reorg {
+            old: Arc::new(Chain::new(vec![old], Default::default(), Default::default())),
+            new: Arc::new(Chain::new(vec![new], Default::default(), Default::default())),
+        };
+        let maintain = maintain_transaction_pool(
+            provider,
+            pool.clone(),
+            futures::stream::iter([event]),
+            Runtime::test(),
+            MaintainPoolConfig::default(),
+        );
+        time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+
+        let reinserted = pool.get(&hash).expect("sampled transaction should be reinserted");
+        assert_eq!(reinserted.transaction.blob_cell_availability().unwrap().get(), mask);
+        assert!(pool.get_blob(hash).unwrap().is_none());
     }
 
     #[test]

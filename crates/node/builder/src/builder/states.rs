@@ -335,7 +335,8 @@ mod test {
     use reth_tasks::Runtime;
     use reth_transaction_pool::noop::NoopTransactionPool;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_noop_components() {
         let components = Components::<
             FullNodeTypesAdapter<EthereumNode, DatabaseMock, NoopProvider>,

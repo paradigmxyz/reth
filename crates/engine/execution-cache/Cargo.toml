@@ -18,7 +18,7 @@ metrics.workspace = true
 reth-errors.workspace = true
 reth-evm = { workspace = true, features = ["std"] }
 reth-metrics = { workspace = true, features = ["common"] }
-reth-primitives-traits = { workspace = true, features = ["std", "dashmap"] }
+reth-primitives-traits = { workspace = true, features = ["std"] }
 reth-storage-api.workspace = true
 reth-concurrency = { workspace = true, features = ["std"] }
 reth-trie-common.workspace = true
@@ -41,5 +41,4 @@ test-utils = [
     "reth-provider/test-utils",
     "reth-evm/test-utils",
     "reth-trie-common/test-utils",
-    "reth-concurrency/test-utils",
 ]

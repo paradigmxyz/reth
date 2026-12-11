@@ -1,4 +1,4 @@
-//! A tokio based CLI runner.
+//! A CLI runner using the selected async primitives.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
@@ -10,15 +10,20 @@
 
 //! Entrypoint for running commands.
 
+use reth_concurrency::{
+    _async::task::JoinHandle,
+    sync::{mpsc, thread},
+};
 use reth_tasks::{PanickedTaskError, TaskExecutor};
 use std::{
     future::Future,
     pin::{pin, Pin},
-    sync::mpsc,
     time::Duration,
 };
-use tokio::task::JoinHandle;
-use tracing::{debug, error, info};
+use tracing::{debug, error};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use tracing::info;
 
 /// Executes CLI commands.
 ///
@@ -125,7 +130,7 @@ impl CliRunner {
 
     /// Executes a command in a blocking context with access to `CliContext`.
     ///
-    /// See [`Runtime::spawn_blocking`](tokio::runtime::Runtime::spawn_blocking).
+    /// See [`Runtime::spawn_blocking`](reth_concurrency::_async::runtime::Runtime::spawn_blocking).
     pub fn run_blocking_command_until_exit<F, E>(
         self,
         command: impl FnOnce(CliContext) -> F + Send + 'static,
@@ -197,7 +202,7 @@ impl CliRunner {
     /// Executes a regular future as a spawned blocking task until completion or until external
     /// signal received.
     ///
-    /// See [`Runtime::spawn_blocking`](tokio::runtime::Runtime::spawn_blocking).
+    /// See [`Runtime::spawn_blocking`](reth_concurrency::_async::runtime::Runtime::spawn_blocking).
     pub fn run_blocking_until_ctrl_c<F, E>(self, fut: F) -> Result<(), E>
     where
         F: Future<Output = Result<(), E>> + Send + 'static,
@@ -211,14 +216,16 @@ impl CliRunner {
         E: Send + Sync + From<std::io::Error> + 'static,
     {
         let handle = self.runtime.handle().clone();
-        let fut = self.runtime.spawn_blocking(move || handle.block_on(fut));
-        self.runtime
-            .handle()
-            .block_on(run_until_ctrl_c(async move { fut.await.expect("Failed to join task") }))?;
+        let mut command = self.runtime.spawn_blocking(move || handle.block_on(fut));
+        let res = self.runtime.handle().block_on(run_until_ctrl_c(async {
+            (&mut command).await.expect("Failed to join task")
+        }));
 
-        runtime_shutdown(self.runtime, false);
+        // A finished command waits so its tasks close the database before exit; a signal exits
+        // right away because the blocking command thread cannot be cancelled.
+        runtime_shutdown(self.runtime, command.is_finished());
 
-        Ok(())
+        res
     }
 }
 
@@ -301,7 +308,7 @@ where
     E: Send + Sync + From<reth_tasks::PanickedTaskError> + 'static,
 {
     let fut = pin!(fut);
-    tokio::select! {
+    reth_concurrency::_async::select! {
         task_manager_result = task_manager_handle => {
             if let Ok(Err(panicked_error)) = task_manager_result {
                 return Err(panicked_error.into());
@@ -334,41 +341,48 @@ where
     F: Future<Output = Result<(), E>>,
     E: Send + Sync + 'static + From<std::io::Error>,
 {
-    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(all(feature = "fuzz", dst))]
+    return fut.await;
 
-    #[cfg(unix)]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     {
-        let mut stream = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let sigterm = stream.recv();
-        let sigterm = pin!(sigterm);
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
+        let ctrl_c = tokio::signal::ctrl_c();
 
-        tokio::select! {
-            _ = ctrl_c => {
-                info!(target: "reth::cli", "Received ctrl-c");
-            },
-            _ = sigterm => {
-                info!(target: "reth::cli", "Received SIGTERM");
-            },
-            res = fut => res?,
+        #[cfg(unix)]
+        {
+            let mut stream =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let sigterm = stream.recv();
+            let sigterm = pin!(sigterm);
+            let ctrl_c = pin!(ctrl_c);
+            let fut = pin!(fut);
+
+            reth_concurrency::_async::select! {
+                _ = ctrl_c => {
+                    info!(target: "reth::cli", "Received ctrl-c");
+                },
+                _ = sigterm => {
+                    info!(target: "reth::cli", "Received SIGTERM");
+                },
+                res = fut => res?,
+            }
         }
-    }
 
-    #[cfg(not(unix))]
-    {
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
+        #[cfg(not(unix))]
+        {
+            let ctrl_c = pin!(ctrl_c);
+            let fut = pin!(fut);
 
-        tokio::select! {
-            _ = ctrl_c => {
-                info!(target: "reth::cli", "Received ctrl-c");
-            },
-            res = fut => res?,
+            reth_concurrency::_async::select! {
+                _ = ctrl_c => {
+                    info!(target: "reth::cli", "Received ctrl-c");
+                },
+                res = fut => res?,
+            }
         }
-    }
 
-    Ok(())
+        Ok(())
+    }
 }
 
 /// Default timeout for waiting on the tokio runtime to shut down.
@@ -377,10 +391,10 @@ const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Shut down the given [`Runtime`](reth_tasks::Runtime), and wait for it if `wait` is set.
 ///
 /// Shuts down the owned tokio runtime even if tasks retain clones of the shared handle.
-/// Pool teardown can block, so it runs on a separate thread.
+/// Pool teardown can block, so it runs on a separate thread, selected logically in DST.
 fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    thread::Builder::new()
         .name("rt-shutdown".to_string())
         .spawn(move || {
             rt.shutdown_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT);
@@ -398,6 +412,20 @@ fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // Sets its flag only after a slow drop, like a task closing the last database handle.
+    struct SlowDrop(Arc<AtomicBool>);
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn runtime_shutdown_stops_tasks_with_live_runtime_clones() {
@@ -433,11 +461,39 @@ mod tests {
                 assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
                 sigterm.recv().await;
                 // Give a runner that handles SIGTERM the chance to drop this command.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
                 ran_after_signal = true;
                 Ok(())
             });
         res.unwrap();
         assert!(ran_after_signal, "runner stopped the command on SIGTERM");
+    }
+
+    #[test]
+    fn blocking_command_returns_after_its_tasks_are_dropped() {
+        for fails in [false, true] {
+            let runner = CliRunner::try_default_runtime().unwrap();
+            let runtime = runner.runtime();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let guard = SlowDrop(dropped.clone());
+            let res = runner.run_blocking_until_ctrl_c(async move {
+                // Tasks keep runtime clones, so dropping the runner alone does not stop them.
+                let task_runtime = runtime.clone();
+                runtime.spawn_task(async move {
+                    let _guard = guard;
+                    let _runtime = task_runtime;
+                    std::future::pending::<()>().await;
+                });
+                if fails {
+                    return Err(std::io::Error::other("command failed"));
+                }
+                Ok(())
+            });
+            assert_eq!(res.is_err(), fails);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "runner returned before its tasks were dropped"
+            );
+        }
     }
 }

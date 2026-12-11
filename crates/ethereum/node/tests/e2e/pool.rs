@@ -18,7 +18,7 @@ use reth_transaction_pool::{
 };
 use std::{sync::Arc, time::Duration};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rpc_enforces_minimum_priority_fee() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -59,7 +59,7 @@ async fn rpc_enforces_minimum_priority_fee() -> eyre::Result<()> {
 }
 
 // Test that stale transactions could be correctly evicted.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn maintain_txpool_stale_eviction() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -111,7 +111,7 @@ async fn maintain_txpool_stale_eviction() -> eyre::Result<()> {
 }
 
 // Test that the pool's maintenance task can correctly handle `CanonStateNotification::Reorg` events
-#[tokio::test]
+#[reth_concurrency::test]
 async fn maintain_txpool_reorg() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -205,7 +205,7 @@ async fn maintain_txpool_reorg() -> eyre::Result<()> {
 }
 
 // Test that the pool processed the new block once `advance_block_synced` returns.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn advance_block_synced_waits_for_pool() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -232,7 +232,7 @@ async fn advance_block_synced_waits_for_pool() -> eyre::Result<()> {
 }
 
 // Test that the pool transaction waits return once the transactions entered and left the pool.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn wait_for_pooled_and_pool_removal() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -259,7 +259,7 @@ async fn wait_for_pooled_and_pool_removal() -> eyre::Result<()> {
 // Test that `advance_until_pool_drained` mines the pending transactions over as many blocks as
 // they need, without a trailing empty block, and does not wait for a transaction behind a nonce
 // gap.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn advance_until_pool_drained_mines_pending_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

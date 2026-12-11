@@ -14,7 +14,6 @@ use alloy_primitives::{
     map::{FbBuildHasher, HashMap},
     B256,
 };
-use rand::seq::SliceRandom;
 use reth_eth_wire::{
     BlockHashNumber, Capabilities, DisconnectReason, EthNetworkPrimitives, EthVersion,
     GetReceipts70, NetworkPrimitives, NewBlockHashes, NewBlockPayload, UnifiedStatus,
@@ -214,7 +213,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
 
         // Shuffle to propagate to a random sample of peers on every block announcement
         let mut peers: Vec<_> = self.active_peers.iter_mut().collect();
-        peers.shuffle(&mut rand::rng());
+        crate::shuffle_peers(&mut peers);
 
         for (peer_id, peer) in peers {
             if peer.blocks.contains(&msg.hash) {
@@ -518,6 +517,14 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         }
     }
 
+    /// Returns the request channel for the peer's active session, if any.
+    pub(crate) fn session_requests(
+        &self,
+        peer_id: &PeerId,
+    ) -> Option<&PeerRequestSender<PeerRequest<N>>> {
+        self.active_peers.get(peer_id).map(|peer| &peer.request_tx)
+    }
+
     /// Advances the state
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StateAction<N>> {
         loop {
@@ -721,7 +728,7 @@ mod tests {
 
     // tests that ongoing requests are answered with connection dropped if the session that received
     // that request is drops the request object.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_dropped_active_session() {
         let mut state = state();
         let client = state.fetch_client();
@@ -748,7 +755,7 @@ mod tests {
         let body_response = body.clone();
 
         // this mimics an active session that receives the requests from the state
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let mut stream = ReceiverStream::new(session_rx);
             let resp = stream.next().await.unwrap();
             match resp {
@@ -763,7 +770,7 @@ mod tests {
         });
 
         // spawn the state as future
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             loop {
                 poll_fn(|cx| state.poll(cx)).await;
             }
