@@ -4021,7 +4021,7 @@ struct ExArenaRequiredProof(ArenaRequiredProof);
     requires
         *old(num_leaves) <= i64::MAX,
         *old(num_dirty_leaves) <= i64::MAX,
-        0 <= *old(num_leaves) + deltas.num_leaves_delta <= i64::MAX,
+        *old(num_leaves) + deltas.num_leaves_delta <= i64::MAX,
         0 <= *old(num_dirty_leaves) + deltas.num_dirty_leaves_delta <= i64::MAX,
     ensures
         *final(num_leaves) == *old(num_leaves) + deltas.num_leaves_delta,
