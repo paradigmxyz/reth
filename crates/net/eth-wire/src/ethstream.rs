@@ -289,7 +289,7 @@ where
         if nested_items_exceed_budget::<N>(
             message_id,
             payload,
-            self.max_message_size * RESPONSE_MEMORY_BUDGET_MULTIPLIER,
+            self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
         )
         .map_err(MessageError::from)?
         {
