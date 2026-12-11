@@ -19,6 +19,7 @@ impl Command {
     /// Returns database access rights required for the command.
     pub fn access_rights(&self) -> AccessRights {
         match &self.command {
+            // Prune checkpoints reside in MDBX and can be inspected before static files are healed.
             Subcommands::Get { .. } => AccessRights::RoInconsistent,
             Subcommands::Set(_) => AccessRights::RW,
         }
