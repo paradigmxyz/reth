@@ -2,6 +2,7 @@
 
 use crate::{EthApiTypes, RpcConvert, RpcLog, RpcNodeCore, RpcReceipt};
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
+use alloy_primitives::map::B256Set;
 use alloy_rpc_types_eth::{pubsub::TransactionReceiptsParams, Filter};
 use futures::StreamExt;
 use reth_chain_state::CanonStateSubscriptions;
@@ -89,6 +90,11 @@ pub trait EthSubscriptions:
         filter: TransactionReceiptsParams,
     ) -> impl futures::Stream<Item = Vec<RpcReceipt<Self::NetworkTypes>>> + Send + Unpin {
         let converter = self.converter();
+        // A set keeps per-block matching linear in the block transactions, not the filter size.
+        let hashes = filter
+            .transaction_hashes
+            .filter(|hashes| !hashes.is_empty())
+            .map(|hashes| hashes.into_iter().collect::<B256Set>());
         self.provider().canonical_state_stream().flat_map(move |new_chain| {
             let results: Vec<_> = new_chain
                 .committed()
@@ -115,10 +121,8 @@ pub trait EthSubscriptions:
                             gas_used = cumulative_gas_used;
                             next_log_index += receipt.logs().len();
 
-                            let matches = match &filter.transaction_hashes {
-                                Some(hashes) if !hashes.is_empty() => hashes.contains(tx.tx_hash()),
-                                _ => true,
-                            };
+                            let matches =
+                                hashes.as_ref().is_none_or(|hashes| hashes.contains(tx.tx_hash()));
 
                             matches.then(|| ConvertReceiptInput {
                                 tx,
