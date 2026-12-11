@@ -1,24 +1,22 @@
 //! The routing table: [`KEY_BITS`] buckets indexed by log2 distance from the local key.
 
 use crate::{
-    bucket::Clock, key::KEY_BITS, AppliedPending, BucketInsertResult, ConnectionDirection,
-    ConnectionState, Entry, FailureReason, KBucket, Key, Node, NodeStatus, UpdateResult,
-    MAX_NODES_PER_BUCKET,
+    key::KEY_BITS, AppliedPending, BucketInsertResult, ConnectionDirection, ConnectionState, Entry,
+    FailureReason, KBucket, Key, Node, NodeStatus, UpdateResult, MAX_NODES_PER_BUCKET,
 };
-use std::{collections::VecDeque, time::Duration};
+use reth_concurrency::sync::time::Instant;
+use std::time::Duration;
 
 /// A Kademlia routing table.
 ///
-/// Bucket `i` holds the nodes at log2 distance `i + 1` from the local key. Pending nodes of full
-/// buckets are applied lazily whenever the table is accessed through a `&mut self` method, and each
-/// application is reported through [`Self::take_applied_pending`].
+/// Bucket `i` holds the nodes at log2 distance `i + 1` from the local key. A full bucket may hold
+/// one pending node waiting to replace a disconnected member. The table reads no clock and never
+/// applies pending nodes on its own: reads and other mutations leave a due pending node pending
+/// until the owner calls [`Self::apply_pending`].
 #[derive(Clone, Debug)]
 pub struct KBucketsTable<TNodeId, TVal> {
     local_key: Key<TNodeId>,
     buckets: Vec<KBucket<TNodeId, TVal>>,
-    /// Pending nodes moved into their buckets since the last [`Self::take_applied_pending`].
-    applied_pending: VecDeque<AppliedPending<TNodeId, TVal>>,
-    clock: Clock,
 }
 
 impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
@@ -38,8 +36,6 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
             buckets: (0..KEY_BITS)
                 .map(|_| KBucket::new(pending_timeout, max_incoming_per_bucket))
                 .collect(),
-            applied_pending: VecDeque::new(),
-            clock: Clock::default(),
         }
     }
 
@@ -52,11 +48,8 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         key: &Key<TNodeId>,
         state: ConnectionState,
         direction: Option<ConnectionDirection>,
-    ) -> UpdateResult
-    where
-        TNodeId: Clone,
-    {
-        let Some(bucket) = self.bucket_applied(key) else { return UpdateResult::NotModified };
+    ) -> UpdateResult {
+        let Some(bucket) = self.bucket_mut(key) else { return UpdateResult::NotModified };
         bucket.update_status(key, state, direction)
     }
 
@@ -71,10 +64,9 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         state: Option<ConnectionState>,
     ) -> UpdateResult
     where
-        TNodeId: Clone,
         TVal: PartialEq,
     {
-        let Some(bucket) = self.bucket_applied(key) else { return UpdateResult::NotModified };
+        let Some(bucket) = self.bucket_mut(key) else { return UpdateResult::NotModified };
         let value_result = bucket.update_value(key, value);
         if let UpdateResult::Failed(_) = value_result {
             return value_result
@@ -95,7 +87,8 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     /// Inserts a node or updates the status and value of an existing node.
     ///
     /// Updating an existing node with an identical value and status reports
-    /// `Updated { promoted_to_connected: false }`.
+    /// `Updated { promoted_to_connected: false }`. `now` only matters if the node becomes
+    /// pending: it may replace a member from `now + pending_timeout` on.
     ///
     /// The pending node of a bucket is not a member, so its key is inserted like a new one: this
     /// fails with [`FailureReason::BucketFull`] and leaves the pending node untouched while the
@@ -105,17 +98,17 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         key: &Key<TNodeId>,
         value: TVal,
         status: NodeStatus,
+        now: Instant,
     ) -> InsertResult<TNodeId>
     where
         TNodeId: Clone,
         TVal: PartialEq,
     {
-        let clock = self.clock;
-        let Some(bucket) = self.bucket_applied(key) else {
+        let Some(bucket) = self.bucket_mut(key) else {
             return InsertResult::Failed(FailureReason::InvalidSelfUpdate)
         };
         let Some(pos) = bucket.position(key) else {
-            return match bucket.insert(Node { key: key.clone(), value, status }, clock) {
+            return match bucket.insert(Node { key: key.clone(), value, status }, now) {
                 BucketInsertResult::Inserted => InsertResult::Inserted,
                 BucketInsertResult::Pending { disconnected } => {
                     InsertResult::Pending { disconnected }
@@ -150,12 +143,11 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     /// Removes a member of the table and returns whether it was present.
     ///
     /// A pending node is not a member, so this returns `false` for it and keeps it pending; use
-    /// [`PendingEntry::remove`](crate::PendingEntry::remove) to drop it.
-    pub fn remove(&mut self, key: &Key<TNodeId>) -> bool
-    where
-        TNodeId: Clone,
-    {
-        if let Some(bucket) = self.bucket_applied(key) &&
+    /// [`PendingEntry::remove`](crate::PendingEntry::remove) to drop it. Removing a member frees a
+    /// slot that the bucket's pending node takes at the next [`Self::apply_pending`] after its
+    /// timeout.
+    pub fn remove(&mut self, key: &Key<TNodeId>) -> bool {
+        if let Some(bucket) = self.bucket_mut(key) &&
             let Some(pos) = bucket.position(key)
         {
             bucket.remove_at(pos);
@@ -165,13 +157,9 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     }
 
     /// Returns the entry for `key`, [`Entry::SelfEntry`] for the local key.
-    pub fn entry<'a>(&'a mut self, key: &'a Key<TNodeId>) -> Entry<'a, TNodeId, TVal>
-    where
-        TNodeId: Clone,
-    {
-        let clock = self.clock;
-        let Some(bucket) = self.bucket_applied(key) else { return Entry::SelfEntry };
-        Entry::new(bucket, key, clock)
+    pub fn entry<'a>(&'a mut self, key: &'a Key<TNodeId>) -> Entry<'a, TNodeId, TVal> {
+        let Some(bucket) = self.bucket_mut(key) else { return Entry::SelfEntry };
+        Entry::new(bucket, key)
     }
 
     /// Returns the bucket index of `key`, `None` for the local key.
@@ -179,56 +167,31 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         self.local_key.log2_distance(key).map(|log2| log2 as usize - 1)
     }
 
-    /// Returns the bucket of `key`, `None` for the local key. Does not apply its pending node.
+    /// Returns the bucket of `key`, `None` for the local key.
     pub fn get_bucket(&self, key: &Key<TNodeId>) -> Option<&KBucket<TNodeId, TVal>> {
         self.get_index(key).map(|index| &self.buckets[index])
     }
 
     /// Returns an iterator over all buckets, ordered by increasing log2 distance from the local
-    /// key. Does not apply pending nodes.
+    /// key.
     pub fn buckets_iter(&self) -> impl Iterator<Item = &KBucket<TNodeId, TVal>> {
         self.buckets.iter()
     }
 
-    /// Applies all due pending nodes, then returns an iterator over all members of the table,
-    /// bucket by bucket in bucket order.
-    pub fn iter(&mut self) -> impl Iterator<Item = EntryRefView<'_, TNodeId, TVal>>
-    where
-        TNodeId: Clone,
-    {
-        self.apply_all_pending();
-        self.iter_ref()
-    }
-
-    /// Returns an iterator over all members of the table without applying pending nodes.
+    /// Returns an iterator over all members of the table, bucket by bucket in bucket order.
     pub fn iter_ref(&self) -> impl Iterator<Item = EntryRefView<'_, TNodeId, TVal>> {
         self.buckets.iter().flat_map(|bucket| bucket.iter().map(EntryRefView::new))
     }
 
-    /// Applies all due pending nodes, then returns the keys of all members ordered by increasing
-    /// distance to `target`.
-    pub fn closest_keys<'a, T>(
-        &'a mut self,
-        target: &'a Key<T>,
-    ) -> impl Iterator<Item = Key<TNodeId>> + 'a
-    where
-        TNodeId: Clone,
-    {
-        self.apply_all_pending();
-        self.closest_nodes(target).map(|node| node.key.clone())
-    }
-
-    /// Applies all due pending nodes, then returns the keys and values of all members ordered by
-    /// increasing distance to `target`.
+    /// Returns the keys and values of all members ordered by increasing distance to `target`.
     pub fn closest_values<'a, T>(
-        &'a mut self,
+        &'a self,
         target: &'a Key<T>,
     ) -> impl Iterator<Item = ClosestValue<TNodeId, TVal>> + 'a
     where
         TNodeId: Clone,
         TVal: Clone,
     {
-        self.apply_all_pending();
         self.closest_nodes(target)
             .map(|node| ClosestValue { key: node.key.clone(), value: node.value.clone() })
     }
@@ -237,16 +200,12 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     /// used to answer a `FINDNODE` request.
     ///
     /// Distances are visited in the given order, skipping repeated ones and those outside
-    /// `1..=256`. Nodes of one distance are returned in bucket order. Pending nodes of the visited
-    /// buckets are applied first.
+    /// `1..=256`. Nodes of one distance are returned in bucket order.
     pub fn nodes_by_distances(
-        &mut self,
+        &self,
         log2_distances: &[u64],
         max_nodes: usize,
-    ) -> Vec<EntryRefView<'_, TNodeId, TVal>>
-    where
-        TNodeId: Clone,
-    {
+    ) -> Vec<EntryRefView<'_, TNodeId, TVal>> {
         let mut seen = [false; KEY_BITS];
         let mut indices = [0; KEY_BITS];
         let mut num_indices = 0;
@@ -260,11 +219,6 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
                 num_indices += 1;
             }
         }
-        for &index in &indices[..num_indices] {
-            if let Some(applied) = self.buckets[index].apply_pending(self.clock) {
-                self.applied_pending.push_back(applied);
-            }
-        }
         indices[..num_indices]
             .iter()
             .flat_map(|&index| self.buckets[index].iter())
@@ -274,38 +228,25 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
             .collect()
     }
 
-    /// Returns the oldest pending node application that was not taken yet.
+    /// Applies every pending node whose timeout has elapsed at `now` and returns the applied
+    /// nodes, buckets in index order. Returns an empty `Vec`, without allocating, if none was due.
     ///
-    /// When a connected node is offered to a full bucket it may become pending, see
-    /// [`InsertResult::Pending`]. Once its timeout elapses and the least-recently connected member
-    /// is still disconnected, the next access to the bucket evicts that member and inserts the
-    /// pending node. Every such application is queued here until taken.
-    pub fn take_applied_pending(&mut self) -> Option<AppliedPending<TNodeId, TVal>> {
-        self.applied_pending.pop_front()
-    }
-
-    /// Returns the bucket of `key` after applying its due pending node, `None` for the local key.
-    fn bucket_applied(&mut self, key: &Key<TNodeId>) -> Option<&mut KBucket<TNodeId, TVal>>
+    /// The owner calls this once the earliest timeout of a node that became pending, see
+    /// [`InsertResult::Pending`], has elapsed. A due pending node fills a free slot of its bucket,
+    /// or replaces the least-recently connected member if that member is still disconnected. It is
+    /// dropped, and not returned, if every member is connected or it would exceed the bucket's
+    /// incoming limit.
+    pub fn apply_pending(&mut self, now: Instant) -> Vec<AppliedPending<TNodeId, TVal>>
     where
         TNodeId: Clone,
     {
+        self.buckets.iter_mut().filter_map(|bucket| bucket.apply_pending(now)).collect()
+    }
+
+    /// Returns the bucket of `key`, `None` for the local key.
+    fn bucket_mut(&mut self, key: &Key<TNodeId>) -> Option<&mut KBucket<TNodeId, TVal>> {
         let index = self.get_index(key)?;
-        let bucket = &mut self.buckets[index];
-        if let Some(applied) = bucket.apply_pending(self.clock) {
-            self.applied_pending.push_back(applied);
-        }
-        Some(bucket)
-    }
-
-    fn apply_all_pending(&mut self)
-    where
-        TNodeId: Clone,
-    {
-        for bucket in &mut self.buckets {
-            if let Some(applied) = bucket.apply_pending(self.clock) {
-                self.applied_pending.push_back(applied);
-            }
-        }
+        Some(&mut self.buckets[index])
     }
 
     /// Returns all members ordered by increasing distance to `target`.
@@ -338,7 +279,8 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
 pub enum InsertResult<TNodeId> {
     /// The node was inserted.
     Inserted,
-    /// The bucket is full and the node is now its pending node.
+    /// The bucket is full and the node is now its pending node. It enters the bucket only through
+    /// [`KBucketsTable::apply_pending`] once its timeout has elapsed.
     Pending {
         /// The least-recently connected disconnected member the pending node will replace.
         ///
@@ -449,10 +391,8 @@ mod tests {
         Key::new_raw(hash, hash)
     }
 
-    fn table(max_incoming: usize, now: Instant) -> Table {
-        let mut table = KBucketsTable::new(Key::new_raw([0; 32], [0; 32]), TIMEOUT, max_incoming);
-        table.clock.fixed = Some(now);
-        table
+    fn table(max_incoming: usize) -> Table {
+        KBucketsTable::new(Key::new_raw([0; 32], [0; 32]), TIMEOUT, max_incoming)
     }
 
     const fn status(state: ConnectionState, direction: ConnectionDirection) -> NodeStatus {
@@ -470,21 +410,28 @@ mod tests {
 
     /// Fills the bucket at log2 distance 256 with one disconnected node `0` and connected nodes
     /// `1..16`.
-    fn full_bucket(table: &mut Table) {
-        assert_eq!(table.insert_or_update(&key(256, 0), 0, DISCONNECTED), InsertResult::Inserted);
+    fn full_bucket(table: &mut Table, now: Instant) {
+        assert_eq!(
+            table.insert_or_update(&key(256, 0), 0, DISCONNECTED, now),
+            InsertResult::Inserted
+        );
         for n in 1..MAX_NODES_PER_BUCKET as u8 {
-            assert_eq!(table.insert_or_update(&key(256, n), 0, CONNECTED), InsertResult::Inserted);
+            assert_eq!(
+                table.insert_or_update(&key(256, n), 0, CONNECTED, now),
+                InsertResult::Inserted
+            );
         }
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn local_key_is_never_inserted() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         let local = Key::new_raw([0; 32], [0; 32]);
         assert!(matches!(table.entry(&local), Entry::SelfEntry));
         assert_eq!(
-            table.insert_or_update(&local, 0, CONNECTED),
+            table.insert_or_update(&local, 0, CONNECTED, now),
             InsertResult::Failed(FailureReason::InvalidSelfUpdate)
         );
         assert_eq!(
@@ -494,13 +441,13 @@ mod tests {
         assert_eq!(table.get_index(&local), None);
         assert!(table.get_bucket(&local).is_none());
         assert!(!table.remove(&local));
-        assert_eq!(table.iter().count(), 0);
+        assert_eq!(table.iter_ref().count(), 0);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bucket_index_is_log2_distance_minus_one() {
-        let table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let table = table(MAX_NODES_PER_BUCKET);
         assert_eq!(table.get_index(&key(9, 0)), Some(8));
         assert_eq!(table.get_index(&key(256, 0)), Some(255));
         let mut hash = [0; 32];
@@ -511,9 +458,13 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bucket_order_follows_connection_status() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         for (n, status) in [(1, CONNECTED), (2, DISCONNECTED), (3, CONNECTED), (4, DISCONNECTED)] {
-            assert_eq!(table.insert_or_update(&key(256, n), 0, status), InsertResult::Inserted);
+            assert_eq!(
+                table.insert_or_update(&key(256, n), 0, status, now),
+                InsertResult::Inserted
+            );
         }
         assert_eq!(bucket_keys(&table, &key(256, 0)), [2, 4, 1, 3]);
 
@@ -554,20 +505,21 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn insert_or_update_results() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         let key = key(256, 1);
-        assert_eq!(table.insert_or_update(&key, 0, DISCONNECTED), InsertResult::Inserted);
+        assert_eq!(table.insert_or_update(&key, 0, DISCONNECTED, now), InsertResult::Inserted);
         assert_eq!(
-            table.insert_or_update(&key, 0, DISCONNECTED),
+            table.insert_or_update(&key, 0, DISCONNECTED, now),
             InsertResult::Updated { promoted_to_connected: false }
         );
-        assert_eq!(table.insert_or_update(&key, 1, DISCONNECTED), InsertResult::ValueUpdated);
+        assert_eq!(table.insert_or_update(&key, 1, DISCONNECTED, now), InsertResult::ValueUpdated);
         assert_eq!(
-            table.insert_or_update(&key, 1, CONNECTED),
+            table.insert_or_update(&key, 1, CONNECTED, now),
             InsertResult::StatusUpdated { promoted_to_connected: true }
         );
         assert_eq!(
-            table.insert_or_update(&key, 2, INCOMING),
+            table.insert_or_update(&key, 2, INCOMING, now),
             InsertResult::Updated { promoted_to_connected: false }
         );
         assert_eq!(table.update_node(&key, 2, None), UpdateResult::NotModified);
@@ -586,163 +538,199 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn full_bucket_rejects_without_disconnected_member() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         for n in 0..MAX_NODES_PER_BUCKET as u8 {
-            assert_eq!(table.insert_or_update(&key(256, n), 0, CONNECTED), InsertResult::Inserted);
+            assert_eq!(
+                table.insert_or_update(&key(256, n), 0, CONNECTED, now),
+                InsertResult::Inserted
+            );
         }
         assert_eq!(
-            table.insert_or_update(&key(256, 100), 0, CONNECTED),
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
             InsertResult::Failed(FailureReason::BucketFull)
         );
         let key_256_101 = key(256, 101);
         let Entry::Absent(entry) = table.entry(&key_256_101) else { panic!("absent") };
-        assert_eq!(entry.insert(0, CONNECTED), BucketInsertResult::Full);
+        assert_eq!(entry.insert(0, CONNECTED, now), BucketInsertResult::Full);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_node_replaces_disconnected_member_after_timeout() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
 
         // A disconnected candidate never becomes pending.
         assert_eq!(
-            table.insert_or_update(&key(256, 99), 0, DISCONNECTED),
+            table.insert_or_update(&key(256, 99), 0, DISCONNECTED, now),
             InsertResult::Failed(FailureReason::BucketFull)
         );
         assert_eq!(
-            table.insert_or_update(&key(256, 100), 7, CONNECTED),
+            table.insert_or_update(&key(256, 100), 7, CONNECTED, now),
             InsertResult::Pending { disconnected: key(256, 0) }
         );
         // Only one node can be pending.
         let key_256_101 = key(256, 101);
         let Entry::Absent(entry) = table.entry(&key_256_101) else { panic!("absent") };
-        assert_eq!(entry.insert(0, CONNECTED), BucketInsertResult::Full);
+        assert_eq!(entry.insert(0, CONNECTED, now), BucketInsertResult::Full);
         // Offering the pending node again does not touch it.
         assert_eq!(
-            table.insert_or_update(&key(256, 100), 8, CONNECTED),
+            table.insert_or_update(&key(256, 100), 8, CONNECTED, now),
             InsertResult::Failed(FailureReason::BucketFull)
         );
         assert!(!table.remove(&key(256, 100)));
 
-        table.clock.fixed = Some(start + TIMEOUT - Duration::from_secs(1));
+        assert!(table.apply_pending(now + TIMEOUT - Duration::from_secs(1)).is_empty());
         let key_256_100 = key(256, 100);
         let Entry::Pending(entry, status) = table.entry(&key_256_100) else { panic!("pending") };
         assert_eq!((*entry.value(), status), (7, CONNECTED));
-        assert!(table.take_applied_pending().is_none());
 
-        table.clock.fixed = Some(start + TIMEOUT);
-        assert!(matches!(table.entry(&key(256, 100)), Entry::Present(_, CONNECTED)));
-        let applied = table.take_applied_pending().unwrap();
-        assert_eq!(applied.inserted, key(256, 100));
         assert_eq!(
-            applied.evicted,
-            Some(Node { key: key(256, 0), value: 0, status: DISCONNECTED })
+            table.apply_pending(now + TIMEOUT),
+            [AppliedPending {
+                inserted: key(256, 100),
+                evicted: Some(Node { key: key(256, 0), value: 0, status: DISCONNECTED }),
+            }]
         );
-        assert!(table.take_applied_pending().is_none());
+        assert!(matches!(table.entry(&key(256, 100)), Entry::Present(_, CONNECTED)));
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert_eq!(bucket_keys(&table, &key(256, 0)).last(), Some(&100));
         assert_eq!(table.get_bucket(&key(256, 0)).unwrap().num_connected(), MAX_NODES_PER_BUCKET);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn only_apply_pending_applies_a_due_pending_node() {
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
+        assert!(matches!(
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
+            InsertResult::Pending { .. }
+        ));
+        let key_100 = key(256, 100);
+        let still_pending = |table: &mut Table| {
+            assert!(matches!(table.entry(&key_100), Entry::Pending(..)));
+            assert_eq!(bucket_keys(table, &key_100).first(), Some(&0));
+        };
+
+        // Reads cannot apply the node, and a mutation at a time it is due does not either.
+        assert_eq!(table.closest_values(&key_100).count(), MAX_NODES_PER_BUCKET);
+        still_pending(&mut table);
+        assert_eq!(table.nodes_by_distances(&[256], MAX_NODES_PER_BUCKET).len(), 15);
+        still_pending(&mut table);
+        assert_eq!(
+            table.insert_or_update(&key(256, 1), 1, CONNECTED, now + TIMEOUT),
+            InsertResult::ValueUpdated
+        );
+        still_pending(&mut table);
+
+        assert_eq!(table.apply_pending(now + TIMEOUT).len(), 1);
+        assert!(matches!(table.entry(&key_100), Entry::Present(..)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_node_dropped_when_member_reconnects() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
         // A second disconnected member that the pending node could still replace.
         assert_eq!(
             table.update_node_status(&key(256, 1), ConnectionState::Disconnected, None),
             UpdateResult::Updated
         );
         assert!(matches!(
-            table.insert_or_update(&key(256, 100), 0, CONNECTED),
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
             InsertResult::Pending { .. }
         ));
         assert_eq!(
             table.update_node_status(&key(256, 0), ConnectionState::Connected, None),
             UpdateResult::UpdatedAndPromoted
         );
-        table.clock.fixed = Some(start + TIMEOUT);
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
-        assert!(table.take_applied_pending().is_none());
         assert_eq!(table.get_bucket(&key(256, 0)).unwrap().num_disconnected(), 1);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_node_dropped_when_all_members_connected() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
         assert!(matches!(
-            table.insert_or_update(&key(256, 100), 0, CONNECTED),
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
             InsertResult::Pending { .. }
         ));
         // The only disconnected member leaves and a connected node takes its slot.
         assert!(table.remove(&key(256, 0)));
-        assert_eq!(table.insert_or_update(&key(256, 50), 0, CONNECTED), InsertResult::Inserted);
-        table.clock.fixed = Some(start + TIMEOUT);
+        assert_eq!(
+            table.insert_or_update(&key(256, 50), 0, CONNECTED, now),
+            InsertResult::Inserted
+        );
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
-        assert!(table.take_applied_pending().is_none());
         assert_eq!(table.get_bucket(&key(256, 0)).unwrap().num_connected(), MAX_NODES_PER_BUCKET);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_node_fills_free_slot_after_timeout() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
         assert!(matches!(
-            table.insert_or_update(&key(256, 100), 0, CONNECTED),
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
             InsertResult::Pending { .. }
         ));
         assert!(table.remove(&key(256, 5)));
         let key_100 = key(256, 100);
         assert!(matches!(table.entry(&key_100), Entry::Pending(..)));
-        table.clock.fixed = Some(start + TIMEOUT);
-        assert!(matches!(table.entry(&key_100), Entry::Present(..)));
         assert_eq!(
-            table.take_applied_pending(),
-            Some(AppliedPending { inserted: key_100, evicted: None })
+            table.apply_pending(now + TIMEOUT),
+            [AppliedPending { inserted: key_100.clone(), evicted: None }]
         );
+        assert!(matches!(table.entry(&key_100), Entry::Present(..)));
         assert_eq!(table.get_bucket(&key(256, 0)).unwrap().num_entries(), MAX_NODES_PER_BUCKET);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_node_inserted_into_free_slot_when_offered_again() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
         assert!(matches!(
-            table.insert_or_update(&key(256, 100), 0, CONNECTED),
+            table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
             InsertResult::Pending { .. }
         ));
         assert!(table.remove(&key(256, 5)));
-        assert_eq!(table.insert_or_update(&key(256, 100), 1, DISCONNECTED), InsertResult::Inserted);
+        assert_eq!(
+            table.insert_or_update(&key(256, 100), 1, DISCONNECTED, now),
+            InsertResult::Inserted
+        );
         let key_100 = key(256, 100);
         let Entry::Present(entry, status) = table.entry(&key_100) else { panic!("present") };
         assert_eq!((*entry.value(), status), (1, DISCONNECTED));
 
         // The pending slot was cleared, so nothing is applied later.
-        table.clock.fixed = Some(start + TIMEOUT);
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert!(matches!(table.entry(&key_100), Entry::Present(..)));
-        assert!(table.take_applied_pending().is_none());
         assert_eq!(table.get_bucket(&key_100).unwrap().num_entries(), MAX_NODES_PER_BUCKET);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_entry_remove_and_update() {
-        let start = Instant::now();
-        let mut table = table(MAX_NODES_PER_BUCKET, start);
-        full_bucket(&mut table);
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        full_bucket(&mut table, now);
         let key_256_100 = key(256, 100);
         let Entry::Absent(entry) = table.entry(&key_256_100) else { panic!("absent") };
-        assert!(matches!(entry.insert(0, CONNECTED), BucketInsertResult::Pending { .. }));
+        assert!(matches!(entry.insert(0, CONNECTED, now), BucketInsertResult::Pending { .. }));
 
         let key_256_100 = key(256, 100);
         let Entry::Pending(entry, _) = table.entry(&key_256_100) else { panic!("pending") };
@@ -753,28 +741,31 @@ mod tests {
         assert_eq!((*entry.value(), status), (5, INCOMING));
         entry.remove();
 
-        table.clock.fixed = Some(start + TIMEOUT);
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
-        assert!(table.take_applied_pending().is_none());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn incoming_limit() {
-        let mut table = table(2, Instant::now());
+        let now = Instant::now();
+        let mut table = table(2);
         for n in 0..2 {
-            assert_eq!(table.insert_or_update(&key(256, n), 0, INCOMING), InsertResult::Inserted);
+            assert_eq!(
+                table.insert_or_update(&key(256, n), 0, INCOMING, now),
+                InsertResult::Inserted
+            );
         }
         assert_eq!(
-            table.insert_or_update(&key(256, 2), 0, INCOMING),
+            table.insert_or_update(&key(256, 2), 0, INCOMING, now),
             InsertResult::Failed(FailureReason::TooManyIncoming)
         );
         // Outgoing and disconnected incoming nodes do not count.
-        assert_eq!(table.insert_or_update(&key(256, 3), 0, CONNECTED), InsertResult::Inserted);
+        assert_eq!(table.insert_or_update(&key(256, 3), 0, CONNECTED, now), InsertResult::Inserted);
         let disconnected_incoming =
             status(ConnectionState::Disconnected, ConnectionDirection::Incoming);
         assert_eq!(
-            table.insert_or_update(&key(256, 4), 0, disconnected_incoming),
+            table.insert_or_update(&key(256, 4), 0, disconnected_incoming, now),
             InsertResult::Inserted
         );
         // Connecting an incoming node beyond the limit removes it.
@@ -797,23 +788,23 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn closest_matches_full_scan() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         for log2 in [9, 10, 200, 255, 256] {
             for n in 0..20 {
-                let _ = table.insert_or_update(&key(log2, n * 7), u32::from(n), CONNECTED);
+                let _ = table.insert_or_update(&key(log2, n * 7), u32::from(n), CONNECTED, now);
             }
         }
         let mut hash = [0; 32];
         hash[31] = 1;
         let bucket_zero = Key::new_raw(hash, hash);
-        assert_eq!(table.insert_or_update(&bucket_zero, 0, CONNECTED), InsertResult::Inserted);
+        assert_eq!(table.insert_or_update(&bucket_zero, 0, CONNECTED, now), InsertResult::Inserted);
 
         let mut all = table.iter_ref().map(|entry| entry.node.key.clone()).collect::<Vec<_>>();
         for target in
             [key(10, 3), key(256, 255), key(200, 1), bucket_zero.clone(), table.local_key.clone()]
         {
             all.sort_by_key(|key| key.distance(&target));
-            assert_eq!(table.closest_keys(&target).collect::<Vec<_>>(), all);
             let values = table.closest_values(&target).map(|value| value.key).collect::<Vec<_>>();
             assert_eq!(values, all);
         }
@@ -822,13 +813,14 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn nodes_by_distances_returns_connected_nodes() {
-        let mut table = table(MAX_NODES_PER_BUCKET, Instant::now());
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
         for n in 0..4 {
-            let _ = table.insert_or_update(&key(256, n), 0, CONNECTED);
-            let _ = table.insert_or_update(&key(255, n), 0, CONNECTED);
-            let _ = table.insert_or_update(&key(254, n), 0, DISCONNECTED);
+            let _ = table.insert_or_update(&key(256, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(255, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(254, n), 0, DISCONNECTED, now);
         }
-        let ids = |table: &mut Table, distances: &[u64], max| {
+        let ids = |table: &Table, distances: &[u64], max| {
             table
                 .nodes_by_distances(distances, max)
                 .iter()
@@ -841,22 +833,22 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ids(&mut table, &[255, 0, 257, 254, 256, 255], 16),
+            ids(&table, &[255, 0, 257, 254, 256, 255], 16),
             [255, 255, 255, 255, 256, 256, 256, 256]
                 .into_iter()
                 .zip([0, 1, 2, 3, 0, 1, 2, 3])
                 .map(|(d, n)| (Some(d), n))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(ids(&mut table, &[256, 255], 3).len(), 3);
-        assert!(ids(&mut table, &[254, u64::MAX], 16).is_empty());
+        assert_eq!(ids(&table, &[256, 255], 3).len(), 3);
+        assert!(ids(&table, &[254, u64::MAX], 16).is_empty());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn table_and_iterators_are_send_sync() {
         const fn assert_send_sync<T: Send + Sync>(_: &T) {}
-        let mut table = KBucketsTable::<[u8; 32], u32>::new(
+        let table = KBucketsTable::<[u8; 32], u32>::new(
             Key::new_raw([0; 32], [0; 32]),
             TIMEOUT,
             MAX_NODES_PER_BUCKET,
@@ -958,7 +950,7 @@ mod tests {
         let mut runner = TestRunner::new(Config { cases: 256, ..Config::default() });
         runner
             .run(&vec(op(), 1..400), |ops| {
-                let mut table = table(MAX_INCOMING, start);
+                let mut table = table(MAX_INCOMING);
                 let mut elapsed = Duration::ZERO;
                 // When each key was last reported pending.
                 let mut pending_since = HashMap::new();
@@ -971,6 +963,7 @@ mod tests {
                                 &key,
                                 value,
                                 node_status(connected, incoming),
+                                now,
                             );
                             if let InsertResult::Pending { disconnected } = &result {
                                 prop_assert!(connected);
@@ -988,7 +981,7 @@ mod tests {
                             let key = key(log2, n);
                             if let Entry::Absent(entry) = table.entry(&key) &&
                                 let BucketInsertResult::Pending { .. } =
-                                    entry.insert(0, node_status(connected, incoming))
+                                    entry.insert(0, node_status(connected, incoming), now)
                             {
                                 pending_since.insert(key, now);
                             }
@@ -1009,13 +1002,23 @@ mod tests {
                         }
                         Op::Advance { secs } => {
                             elapsed += Duration::from_secs(secs);
-                            table.clock.fixed = Some(start + elapsed);
+                            let now = start + elapsed;
+                            for applied in table.apply_pending(now) {
+                                let since = pending_since.get(&applied.inserted).copied();
+                                prop_assert!(
+                                    since.is_some_and(|since| since + TIMEOUT <= now),
+                                    "pending node applied before its timeout"
+                                );
+                                if let Some(evicted) = &applied.evicted {
+                                    prop_assert!(!evicted.status.is_connected());
+                                }
+                            }
                         }
                         Op::Closest { target } => {
                             let target = Key::new_raw(target, target);
                             let distances = table
-                                .closest_keys(&target)
-                                .map(|key| key.distance(&target))
+                                .closest_values(&target)
+                                .map(|closest| closest.key.distance(&target))
                                 .collect::<Vec<_>>();
                             prop_assert!(
                                 distances.is_sorted_by(|a, b| a < b),
@@ -1032,16 +1035,6 @@ mod tests {
                                 let log2 = node.node.key.log2_distance(&local).unwrap();
                                 prop_assert!(distances.contains(&log2));
                             }
-                        }
-                    }
-                    while let Some(applied) = table.take_applied_pending() {
-                        let since = pending_since.get(&applied.inserted).copied();
-                        prop_assert!(
-                            since.is_some_and(|since| since + TIMEOUT <= start + elapsed),
-                            "pending node applied before its timeout"
-                        );
-                        if let Some(evicted) = &applied.evicted {
-                            prop_assert!(!evicted.status.is_connected());
                         }
                     }
                     check_invariants(&table, MAX_INCOMING)?;
