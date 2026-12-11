@@ -10,7 +10,7 @@ use crate::{
     },
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
@@ -678,7 +678,10 @@ where
                 .collect()
         };
 
+    // The backup is grouped by subpool, so sort by sender nonce to avoid inserting nonce gaps.
     // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
+    let mut saved = saved;
+    saved.sort_by_key(|(_, tx)| (tx.signer(), tx.nonce()));
     let mut num_txs = 0;
     let mut saved = saved.into_iter().peekable();
     while saved.peek().is_some() {
@@ -687,10 +690,7 @@ where
             .take(BACKUP_RESTORE_BATCH_SIZE)
             .filter_map(|(origin, tx)| Some((origin, restore_pool_transaction(tx, &blobs_dir)?)))
             .collect::<Vec<_>>();
-        let inserted = futures_util::future::join_all(
-            batch.into_iter().map(|(origin, tx)| pool.add_transaction(origin, tx)),
-        )
-        .await;
+        let inserted = pool.add_transactions_with_origins(batch).await;
         num_txs += inserted.iter().filter(|res| res.is_ok()).count();
     }
     info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
@@ -837,23 +837,34 @@ mod tests {
     use crate::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::{blob_tx_without_blobs, TransactionBuilder},
+        test_utils::{blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
-    use alloy_consensus::Header;
+    use alloy_consensus::{Header, SignableTransaction};
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
     };
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant};
+    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
-    use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+    use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
     use std::sync::Arc;
+
+    // Returns a blob transaction at `nonce` signed by one key, so a sender can pool a nonce chain.
+    fn signed_blob_tx(
+        blobs: u8,
+        nonce: u64,
+    ) -> (Recovered<TransactionSigned>, BlobTransactionCellSidecar) {
+        let (tx, cells) = blob_tx_without_blobs_at(blobs, nonce);
+        let tx = tx.into_consensus().into_inner().into_typed_transaction();
+        let signature = sign_message(B256::with_last_byte(1), tx.signature_hash()).unwrap();
+        (TransactionSigned::new_unhashed(tx, signature).try_into_recovered().unwrap(), cells)
+    }
 
     #[test]
     fn changed_acc_entry() {
@@ -918,7 +929,7 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn backup_restores_blob_txs_with_their_sidecars() {
         let mask = BlobCellMask::from_bits(1 | 1 << 100);
-        let (sampled, cells) = blob_tx_without_blobs(1);
+        let (sampled, cells) = signed_blob_tx(1, 0);
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
             cells.proofs().to_vec(),
@@ -927,13 +938,11 @@ mod tests {
         )
         .unwrap();
         // All cells rebuild the full sidecar on validation.
-        let (full, full_cells) = blob_tx_without_blobs(2);
-        let (sampled_hash, full_hash) = (*sampled.hash(), *full.hash());
+        let (full, full_cells) = signed_blob_tx(2, 1);
+        let (sampled_hash, full_hash) = (*sampled.tx_hash(), *full.tx_hash());
 
         let provider = MockEthProvider::default().with_genesis_block();
-        for sender in [sampled.sender(), full.sender()] {
-            provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
-        }
+        provider.add_account(sampled.signer(), ExtendedAccount::new(0, U256::MAX));
         let new_pool = |dir: &Path| {
             let blob_store = DiskFileBlobStore::open(dir, Default::default()).unwrap();
             let validator =
@@ -952,12 +961,16 @@ mod tests {
             (TransactionOrigin::External, sampled, sample),
             (TransactionOrigin::Local, full, full_cells),
         ] {
-            let tx =
-                StoredSidecar::Cells(cells).into_pool_transaction(tx.into_consensus()).unwrap();
+            let tx = StoredSidecar::Cells(cells).into_pool_transaction(tx).unwrap();
             pool.add_transaction(origin, tx).await.unwrap();
         }
         let path = dir.path().join(FILENAME).with_extension(EXTENSION);
         save_local_txs_backup(pool, &path);
+        // The restore must not depend on the saved order, which is grouped by subpool.
+        let mut backup =
+            serde_json::from_slice::<Vec<TxBackup>>(&fs::read(&path).unwrap()).unwrap();
+        backup.reverse();
+        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
 
         let restored = new_pool(&dir.path().join("after"));
         load_and_reinsert_transactions(restored.clone(), &path).await.unwrap();
