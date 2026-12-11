@@ -2,7 +2,7 @@
 //!
 //! [`reveal_proof_node`] replaces the blinded node at the cursor's head with the proof node for
 //! it: a blinded child of the head's branch, or the blinded branch behind an extension. Verus
-//! proves what it leaves behind ([`reveal_done`]); the subtrie loop's proofs show that revealing
+//! proves what it leaves behind (`reveal_done`); the subtrie loop's proofs show that revealing
 //! keeps the trie's invariants and the map it holds.
 
 use super::{
