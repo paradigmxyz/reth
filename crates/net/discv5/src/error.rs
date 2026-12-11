@@ -15,6 +15,9 @@ pub enum Error {
     /// The routing table refused the node.
     #[error("failed adding node to the routing table, {0:?}")]
     AddNodeFailed(FailureReason),
+    /// The subnet of the node's address holds as many routing table nodes as allowed.
+    #[error("subnet of the node is full in the routing table")]
+    SubnetLimit,
     /// No key used to identify rlpx network is configured.
     #[error("network stack identifier is not configured")]
     NetworkStackIdNotConfigured,

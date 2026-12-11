@@ -11,7 +11,10 @@
 //! Requests to a node with a handshake in flight wait for it. An undecryptable message packet is
 //! answered with a WHOAREYOU, or with the identical bytes of the pending one. Sessions are keyed
 //! by node id and socket, so a session never answers another socket. Nodes enter the routing table
-//! only after answering one of our requests from the socket their record advertises.
+//! only after answering one of our requests from the socket their record advertises, and a newer
+//! record replaces a member's only if it advertises the socket it arrived from. At most 2
+//! members of a bucket and 10 members of the table share an IPv4 /24 or IPv6 /48, local network
+//! addresses exempt, so that one host cannot fill the buckets that seed lookups.
 
 use crate::{
     config::{Config, IpMode},
@@ -29,8 +32,8 @@ use query::{Query, QueryId};
 use reth_concurrency::sync::{parking_lot::RwLock, time::Instant};
 use reth_lru::LruMap;
 use reth_net_kbucket::{
-    ConnectionDirection, ConnectionState, InsertResult, KBucketsTable, Key, NodeStatus,
-    MAX_NODES_PER_BUCKET,
+    ConnectionDirection, ConnectionState, InsertResult, KBucket, KBucketsTable, Key, Node,
+    NodeStatus, MAX_NODES_PER_BUCKET,
 };
 use secp256k1::{PublicKey, SecretKey};
 use std::{
@@ -107,6 +110,18 @@ pub(crate) const MAX_PENDING_DEADLINES: usize = 256;
 
 /// Maximum number of banned node ids, and separately of banned IPs.
 pub(crate) const MAX_BANS: u32 = 10_000;
+
+/// Maximum number of routing table members in one subnet, see [`subnet_has_room`].
+pub(crate) const MAX_NODES_PER_SUBNET_TABLE: usize = 10;
+
+/// Maximum number of members of one bucket in one subnet, see [`subnet_has_room`].
+pub(crate) const MAX_NODES_PER_SUBNET_BUCKET: usize = 2;
+
+/// Length in bytes of the prefix that makes up an IPv4 subnet, a /24.
+pub(crate) const IPV4_SUBNET_PREFIX_BYTES: usize = 3;
+
+/// Length in bytes of the prefix that makes up an IPv6 subnet, a /48.
+pub(crate) const IPV6_SUBNET_PREFIX_BYTES: usize = 6;
 
 /// A node identified by node id and the socket we talk to it on.
 pub(crate) type PeerKey = (NodeId, SocketAddr);
@@ -370,7 +385,29 @@ impl Service {
             pending_due = true;
         }
         if pending_due {
-            let applied = self.shared.kbuckets.write().apply_pending(now);
+            let mut kbuckets = self.shared.kbuckets.write();
+            let mut applied = kbuckets.apply_pending(now);
+            // Inserts and record updates since a node became pending may have filled its subnet.
+            // The member it evicted stays evicted.
+            applied.retain(|applied| {
+                let key = &applied.inserted;
+                let has_room = kbuckets
+                    .get_bucket(key)
+                    .and_then(|bucket| bucket.get(key))
+                    .and_then(|node| self.ip_mode.get_contactable_addr(&node.value))
+                    .is_none_or(|socket| {
+                        subnet_has_room(&kbuckets, self.ip_mode, key, socket.ip())
+                    });
+                if !has_room {
+                    kbuckets.remove(key);
+                    trace!(target: "net::discv5",
+                        node_id = %key.preimage(),
+                        "dropped pending node of a full subnet"
+                    );
+                }
+                has_room
+            });
+            drop(kbuckets);
             for applied in applied {
                 let node_id = *applied.inserted.preimage();
                 let replaced = applied.evicted.map(|node| *node.key.preimage());
@@ -861,8 +898,21 @@ impl Service {
         }
         let enr = enr.clone();
         let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
-        let result =
-            self.shared.kbuckets.write().insert_or_update(&kbucket_key(key.0), enr, status, now);
+        let k = kbucket_key(key.0);
+        let mut kbuckets = self.shared.kbuckets.write();
+        // The record advertises the session's socket, see above.
+        if !subnet_has_room(&kbuckets, self.ip_mode, &k, key.1.ip()) {
+            // Only a member whose new record moved it into a full subnet is removed.
+            let removed = kbuckets.remove(&k);
+            trace!(target: "net::discv5",
+                node_id = %key.0,
+                removed,
+                "subnet of proven node is full"
+            );
+            return
+        }
+        let result = kbuckets.insert_or_update(&k, enr, status, now);
+        drop(kbuckets);
         trace!(target: "net::discv5", node_id = %key.0, ?result, "node proved its endpoint");
         match result {
             InsertResult::Inserted => {
@@ -964,6 +1014,10 @@ impl Service {
     }
 
     /// Stores a record the node sent about itself, if newer than the known one.
+    ///
+    /// The table record of a member is replaced only by a record that advertises the socket of the
+    /// session it arrived on, so a member cannot move to an address it did not answer from, e.g. to
+    /// leave a full subnet. Any other record leaves the member and its proven record untouched.
     fn update_peer_enr(&mut self, now: Instant, key: PeerKey, enr: Enr<SecretKey>) {
         if let Some(peer) = live_peer(&mut self.sessions, &self.shared.active_sessions, &key, now) &&
             peer.enr.as_ref().is_none_or(|known| known.seq() < enr.seq())
@@ -976,9 +1030,17 @@ impl Service {
             .get_bucket(&k)
             .and_then(|bucket| bucket.get(&k))
             .is_some_and(|node| node.value.seq() < enr.seq());
-        if outdated {
-            let result = kbuckets.update_node(&k, enr, None);
-            trace!(target: "net::discv5", node_id = %key.0, ?result, "updated table record");
+        if outdated && self.ip_mode.get_contactable_addr(&enr) == Some(key.1) {
+            if subnet_has_room(&kbuckets, self.ip_mode, &k, key.1.ip()) {
+                let result = kbuckets.update_node(&k, enr, None);
+                trace!(target: "net::discv5", node_id = %key.0, ?result, "updated table record");
+            } else {
+                kbuckets.remove(&k);
+                trace!(target: "net::discv5",
+                    node_id = %key.0,
+                    "removed node that moved into a full subnet"
+                );
+            }
         }
         drop(kbuckets);
         self.announce(key);
@@ -1759,6 +1821,61 @@ pub(crate) const fn kbucket_key(node_id: NodeId) -> Key<NodeId> {
 /// Returns the socket with an IPv4-mapped IPv6 address turned into IPv4.
 pub(crate) const fn canonical(socket: SocketAddr) -> SocketAddr {
     SocketAddr::new(socket.ip().to_canonical(), socket.port())
+}
+
+/// Returns `true` if the node of `key` may be a table member at `ip`, the address the local node
+/// contacts it at, without exceeding the subnet limits: fewer than
+/// [`MAX_NODES_PER_SUBNET_BUCKET`] other members of its bucket and fewer than
+/// [`MAX_NODES_PER_SUBNET_TABLE`] other members of the table share its subnet.
+///
+/// A subnet is an IPv4 /24 or an IPv6 /48. Members count with the address the local node contacts
+/// their record at, see [`IpMode::get_contactable_addr`], and are told apart by node id, so the
+/// node's own entry, whatever its record, never counts against it. Loopback, private and
+/// link-local IPv4 addresses and loopback, unique local and link-local IPv6 addresses are not
+/// restricted: only a node on the local network can prove such an address, and local devnets put
+/// all their nodes in one subnet.
+///
+/// Reads no clock and takes no lock: callers hold the table lock across the check and the
+/// mutation it guards.
+pub(crate) fn subnet_has_room(
+    kbuckets: &KBucketsTable<NodeId, Enr<SecretKey>>,
+    ip_mode: IpMode,
+    key: &Key<NodeId>,
+    ip: IpAddr,
+) -> bool {
+    let local = match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    if local {
+        return true
+    }
+    let in_subnet = |node: &&Node<NodeId, Enr<SecretKey>>| {
+        node.key != *key &&
+            ip_mode.get_contactable_addr(&node.value).is_some_and(|other| {
+                match (ip, other.ip()) {
+                    (IpAddr::V4(ip), IpAddr::V4(other)) => {
+                        ip.octets().get(..IPV4_SUBNET_PREFIX_BYTES) ==
+                            other.octets().get(..IPV4_SUBNET_PREFIX_BYTES)
+                    }
+                    (IpAddr::V6(ip), IpAddr::V6(other)) => {
+                        ip.octets().get(..IPV6_SUBNET_PREFIX_BYTES) ==
+                            other.octets().get(..IPV6_SUBNET_PREFIX_BYTES)
+                    }
+                    _ => false,
+                }
+            })
+    };
+    kbuckets.get_bucket(key).is_none_or(|bucket| {
+        bucket.iter().filter(in_subnet).take(MAX_NODES_PER_SUBNET_BUCKET).count() <
+            MAX_NODES_PER_SUBNET_BUCKET
+    }) && kbuckets
+        .buckets_iter()
+        .flat_map(KBucket::iter)
+        .filter(in_subnet)
+        .take(MAX_NODES_PER_SUBNET_TABLE)
+        .count() <
+        MAX_NODES_PER_SUBNET_TABLE
 }
 
 /// Returns the unexpired session for `key`, removing an expired one and updating the

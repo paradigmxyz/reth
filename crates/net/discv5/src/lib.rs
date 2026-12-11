@@ -32,7 +32,7 @@ use reth_net_kbucket::{
 };
 use reth_network_peers::{id2pk, NodeRecord, PeerId};
 use secp256k1::SecretKey;
-use service::{kbucket_key, Command, Service, Shared};
+use service::{kbucket_key, subnet_has_room, Command, Service, Shared};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, trace, Instrument};
 
@@ -99,7 +99,8 @@ impl Discv5 {
     /// It counts as connected once it answers from the socket its record advertises.
     ///
     /// Returns [`Error::NotContactable`] if the record has no UDP socket the node can send to,
-    /// [`Error::Banned`] for banned nodes and [`Error::AddNodeFailed`] if its bucket is full.
+    /// [`Error::Banned`] for banned nodes, [`Error::SubnetLimit`] if the subnet of its address
+    /// holds as many table nodes as allowed and [`Error::AddNodeFailed`] if its bucket is full.
     pub fn add_node(&self, node_record: Enr<SecretKey>) -> Result<(), Error> {
         let shared = &self.inner.shared;
         let Some(socket) = shared.ip_mode.get_contactable_addr(&node_record) else {
@@ -114,7 +115,10 @@ impl Discv5 {
             }
         }
         let key = kbucket_key(node_id);
-        let result = match shared.kbuckets.write().entry(&key) {
+        let mut kbuckets = shared.kbuckets.write();
+        let has_room = subnet_has_room(&kbuckets, shared.ip_mode, &key, socket.ip());
+        let result = match kbuckets.entry(&key) {
+            Entry::Absent(_) if !has_room => return Err(Error::SubnetLimit),
             Entry::Absent(entry) => entry.insert(
                 node_record.clone(),
                 NodeStatus {
@@ -126,6 +130,7 @@ impl Discv5 {
             ),
             Entry::Present(..) | Entry::Pending(..) | Entry::SelfEntry => return Ok(()),
         };
+        drop(kbuckets);
         match result {
             BucketInsertResult::Inserted => {}
             BucketInsertResult::TooManyIncoming => {
@@ -686,10 +691,11 @@ pub fn build_local_enr(
 
 /// Bootstraps the node with configured peers.
 ///
-/// Boot nodes given as an ENR are added to the kbuckets right away. Boot nodes given as an enode
-/// need their ENR requested over the wire first, which is driven in the background: an unreachable
-/// boot node only answers after the request timeout, and waiting for that would stall node
-/// startup. A boot node that answers enters the table like any node that answered a request.
+/// Boot nodes given as an ENR are added to the kbuckets right away, skipping those whose subnet is
+/// full, see [`Error::SubnetLimit`]. Boot nodes given as an enode need their ENR requested over the
+/// wire first, which is driven in the background: an unreachable boot node only answers after the
+/// request timeout, and waiting for that would stall node startup. A boot node that answers enters
+/// the table like any node that answered a request.
 ///
 /// Stays `async` because spawning those requests requires a tokio runtime context.
 pub async fn bootstrap(bootstrap_nodes: HashSet<BootNode>, discv5: &Discv5) -> Result<(), Error> {
@@ -701,7 +707,15 @@ pub async fn bootstrap(bootstrap_nodes: HashSet<BootNode>, discv5: &Discv5) -> R
     let mut enr_requests = vec![];
     for node in bootstrap_nodes {
         match node {
-            BootNode::Enr(node) => discv5.add_node(node)?,
+            BootNode::Enr(node) => {
+                let node_id = node.node_id();
+                match discv5.add_node(node) {
+                    Err(err @ Error::SubnetLimit) => {
+                        debug!(target: "net::discv5", %node_id, %err, "failed adding boot node")
+                    }
+                    result => result?,
+                }
+            }
             BootNode::Enode(enode) => {
                 let Ok(public_key) = id2pk(enode.id) else { continue };
                 let (callback, rx) = oneshot::channel();
@@ -890,7 +904,10 @@ mod test {
     use rand::rng;
     use reth_chainspec::MAINNET;
     use reth_net_kbucket::Key;
-    use service::tests::start_service_shared;
+    use service::{
+        tests::{key_at_distance, start_service_shared},
+        MAX_NODES_PER_SUBNET_BUCKET,
+    };
     use std::net::UdpSocket;
 
     fn discv5_noop(rlpx_ip_mode: IpMode, fork_key: Option<&'static [u8]>) -> Discv5 {
@@ -950,6 +967,20 @@ mod test {
         })
         .await
         .expect("event before timeout")
+    }
+
+    /// Returns one more record of 8.8.8.0/24 than fits the farthest bucket of `discv5`.
+    fn full_subnet_records(discv5: &Discv5) -> Vec<Enr<SecretKey>> {
+        let local = discv5.local_enr().node_id();
+        (1..=MAX_NODES_PER_SUBNET_BUCKET as u8 + 1)
+            .map(|host| {
+                Enr::builder()
+                    .ip4(Ipv4Addr::new(8, 8, 8, host))
+                    .udp4(30303)
+                    .build(&key_at_distance(local, 256))
+                    .unwrap()
+            })
+            .collect()
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
@@ -1056,6 +1087,37 @@ mod test {
         assert_eq!(discv5.connected_peers(), 0);
         discv5.ban(enr_to_discv4_id(&enr), Ipv4Addr::new(1, 2, 3, 4).into());
         assert!(discv5.table_entries_id().is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn add_node_rejects_full_subnet() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let records = full_subnet_records(&discv5);
+        let (over, members) = records.split_last().unwrap();
+        for enr in members {
+            discv5.add_node(enr.clone()).unwrap();
+        }
+        assert!(matches!(discv5.add_node(over.clone()), Err(Error::SubnetLimit)));
+        // Members are present already.
+        discv5.add_node(members[0].clone()).unwrap();
+        assert_eq!(
+            discv5.table_entries_id().into_iter().collect::<HashSet<_>>(),
+            members.iter().map(Enr::node_id).collect()
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn bootstrap_skips_boot_nodes_of_full_subnets() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let boot_nodes = full_subnet_records(&discv5).into_iter().map(BootNode::Enr).collect();
+        bootstrap(boot_nodes, &discv5).await.unwrap();
+        assert_eq!(discv5.table_entries_id().len(), MAX_NODES_PER_SUBNET_BUCKET);
+
+        // Other errors still abort startup.
+        let no_socket = Enr::builder().tcp4(30303).build(&SecretKey::new(&mut rng())).unwrap();
+        let boot_nodes = HashSet::from([BootNode::Enr(no_socket)]);
+        assert!(matches!(bootstrap(boot_nodes, &discv5).await, Err(Error::NotContactable)));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
