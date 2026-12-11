@@ -126,7 +126,8 @@ const ALPHA: usize = 3;
 const MAX_NODES_PING: usize = 2 * MAX_NODES_PER_BUCKET;
 
 // Number of `MAX_NODES_PING` slots reserved for lookups and pings to proven endpoints, so unproven
-// nodes that never answer our ping can't block lookups or bond renewals.
+// nodes that never answer our ping can't block lookups or bond renewals. Lookups may use only half,
+// since their targets come unproven from `Neighbours`.
 const RESERVED_PINGS: usize = MAX_NODES_PER_BUCKET / 2;
 
 /// Maximum number of pings to keep queued.
@@ -1411,11 +1412,13 @@ impl Discv4Service {
         }
     }
 
-    // Returns how many pings may be in flight before a ping to `node` has to wait. Lookups and
-    // pings to an endpoint the node already proved may also use the `RESERVED_PINGS` slots.
+    // Returns how many pings may be in flight before a ping to `node` has to wait. Pings to an
+    // endpoint the node already proved may use all `RESERVED_PINGS` slots, lookups only half.
     fn max_pending_pings(&mut self, node: &NodeRecord, reason: &PingReason) -> usize {
-        if matches!(reason, PingReason::Lookup(..)) || self.is_proven_endpoint(node) {
+        if self.is_proven_endpoint(node) {
             MAX_NODES_PING
+        } else if matches!(reason, PingReason::Lookup(..)) {
+            MAX_NODES_PING - RESERVED_PINGS / 2
         } else {
             MAX_NODES_PING - RESERVED_PINGS
         }
@@ -3409,6 +3412,26 @@ mod tests {
         let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
         service.try_ping(lookup, PingReason::Lookup(lookup, ctx));
         assert!(service.pending_pings.contains_key(&lookup.id));
+    }
+
+    #[reth_concurrency::test]
+    async fn lookups_leave_reserved_pings_for_proven_renewals() {
+        let (_, mut service) = create_discv4().await;
+        let renewal = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, renewal);
+        fill_unreserved_pings(&mut service);
+
+        // Lookup pings to unproven `Neighbours` records take only half the reserved slots.
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        for _ in 0..RESERVED_PINGS {
+            let lookup = rng_record(&mut rand::rng());
+            service.try_ping(lookup, PingReason::Lookup(lookup, ctx.clone()));
+        }
+        assert_eq!(service.pending_pings.len(), MAX_NODES_PING - RESERVED_PINGS / 2);
+        assert_eq!(service.queued_pings.len(), RESERVED_PINGS / 2);
+
+        service.try_ping(renewal, PingReason::RePing);
+        assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
     }
 
     #[reth_concurrency::test]
