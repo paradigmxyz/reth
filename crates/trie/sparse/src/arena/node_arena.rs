@@ -9,6 +9,7 @@ use reth_trie_common::RlpNode;
 use vstd::prelude::*;
 
 /// Bits per word of a [`BlindedMarks`] bitmap.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const WORD_BITS: usize = u64::BITS as usize;
 
 /// Arena of trie nodes addressed by an [`Index`].
@@ -724,6 +725,15 @@ impl NodeArena {
         ensures
             self.blinded_room() > 0 ==> self.can_insert_blinded(),
             self.blinded_room() >= 0,
+    {
+    }
+
+    /// An occupied slot does not hold a tombstone.
+    pub proof fn lemma_not_free(&self, i: nat)
+        requires
+            self.nodes_view().contains_key(i),
+        ensures
+            !(self.nodes_view()[i] is Free),
     {
     }
 
