@@ -541,4 +541,144 @@ pub(super) proof fn lemma_branch_ref(a: NodeArena, dm: IMap<nat, nat>, x: nat, b
     lemma_slots_eq(mask, cs, m, l, 16);
 }
 
+
+/// Every key with the prefix `q` is hidden below the node at `i` by one node at `q`, which holds
+/// `r`: a blinded node (`kind` 0) or an extension's blinded branch (`kind` 1).
+pub(super) open spec fn hidden_with(a: NodeArena, i: nat, q: Seq<u8>, r: Seq<u8>, kind: u8) -> bool {
+    &&& kind < 2
+    &&& forall|s: Seq<u8>| #[trigger] look(a, i, q + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r, kind))
+}
+
+/// The trie below the node at `i` hides a node at the position `q`.
+pub(super) open spec fn hidden_at(a: NodeArena, i: nat, q: Seq<u8>) -> bool {
+    exists|r: Seq<u8>, kind: u8| #[trigger] hidden_with(a, i, q, r, kind)
+}
+
+/// A hidden position is one a lookup ends at.
+pub(super) proof fn lemma_hidden_look(a: NodeArena, i: nat, q: Seq<u8>) -> (h: (Seq<u8>, Seq<u8>, u8))
+    requires
+        hidden_at(a, i, q),
+    ensures
+        look(a, i, q) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>(h),
+        h.0.len() == 0,
+        h.2 < 2,
+        hidden_with(a, i, q, h.1, h.2),
+{
+    let (r, kind) = choose|r: Seq<u8>, kind: u8| #[trigger] hidden_with(a, i, q, r, kind);
+    assert(q + Seq::<u8>::empty() =~= q);
+    assert(look(a, i, q + Seq::<u8>::empty()) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((Seq::<u8>::empty(), r, kind)));
+    (Seq::<u8>::empty(), r, kind)
+}
+
+/// The nodes the node built from a proof hides are at positions of the canonical MPT of `m`.
+pub(super) proof fn lemma_new_hidden(a: NodeArena, ci: nat, t: TrieNode, ext: Option<ProofTrieNode>, m: Kv, l: nat, q: Seq<u8>)
+    requires
+        new_node_ok(a, ci, t, ext),
+        node_ok(t, m, l),
+        ext_ok(t, ext, m, l),
+        kv_ok(m, l),
+        hidden_at(a, ci, q),
+    ensures
+        npos(m, l, q),
+{
+    let h = lemma_hidden_look(a, ci, q);
+    lemma_new_look(a, ci, t, ext, m, l, q);
+    match t {
+        TrieNode::Branch(br) => {
+            lemma_branch_look(a, ci, br, m, l, q);
+            lemma_branchy(m, l);
+            let x = q[0];
+            assert(q.skip(1).len() == 0);
+            assert(q =~= seq![x]);
+            lemma_sub_empty(m);
+            assert(Seq::<u8>::empty().push(x) =~= seq![x]);
+            assert(q.take(0) =~= Seq::<u8>::empty());
+            assert(q.skip(1) =~= Seq::<u8>::empty());
+            assert(npos(sub(m, Seq::<u8>::empty().push(x)), (l - 0 - 1) as nat, q.skip(1int)));
+            assert(npos(m, l, q));
+        },
+        TrieNode::Extension(e) => {
+            let ek = nibbles(e.key);
+            let l2 = (l - ek.len()) as nat;
+            let m2 = sub(m, ek);
+            lemma_ext_shape(m, l, ek);
+            assert(q.len() >= ek.len() && q.take(ek.len() as int) == ek);
+            let q2 = q.skip(ek.len() as int);
+            match ext {
+                None => {
+                    assert(q =~= ek);
+                    assert(npos(m, l, q));
+                },
+                Some(bp) => {
+                    if let ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } = a.nodes_view()[ci] {
+                        if let TrieNode::Branch(bb) = bp.node {
+                            lemma_kv_sub(m, l, ek);
+                            lemma_branch_look(a, xb.slot(), bb, m2, l2, q2);
+                            let y = q2[0];
+                            assert(q2.skip(1).len() == 0);
+                            assert(q =~= ek.push(y));
+                            assert(ek.push(y) =~= ek + seq![y]);
+                            lemma_sub_sub(m, ek, seq![y]);
+                            assert(q.skip((ek.len() + 1) as int) =~= Seq::<u8>::empty());
+                            assert(q[ek.len() as int] == y);
+                            assert(npos(sub(m, ek.push(y)), (l - ek.len() - 1) as nat, q.skip((ek.len() + 1) as int)));
+                            assert(npos(m, l, q));
+                        }
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+/// `q` lies at or below a node the trie hid at the start: `h` is that node's position, and `q` is
+/// a position of the canonical MPT of the outside map's keys below it.
+pub(super) open spec fn p0_at(a0: NodeArena, root: nat, n: Kv, l: nat, q: Seq<u8>, h: Seq<u8>) -> bool {
+    &&& h.len() <= q.len()
+    &&& q.take(h.len() as int) == h
+    &&& hidden_at(a0, root, h)
+    &&& npos(sub(n, h), (l - h.len()) as nat, q.skip(h.len() as int))
+}
+
+/// `q` is the position of a node of the outside map's MPT that the trie hid at the start, or that
+/// lies below one: a position the proof must cover before revealing anything below it.
+pub(super) open spec fn p0(a0: NodeArena, root: nat, n: Kv, l: nat, q: Seq<u8>) -> bool {
+    exists|h: Seq<u8>| #[trigger] p0_at(a0, root, n, l, q, h)
+}
+
+/// A hidden position at the start is such a position.
+pub(super) proof fn lemma_p0_hidden(a0: NodeArena, root: nat, n: Kv, l: nat, q: Seq<u8>)
+    requires
+        hidden_at(a0, root, q),
+        q.len() <= l,
+        nonempty(sub(n, q), (l - q.len()) as nat),
+    ensures
+        p0(a0, root, n, l, q),
+{
+    assert(q.take(q.len() as int) =~= q);
+    assert(q.skip(q.len() as int) =~= Seq::<u8>::empty());
+    assert(p0_at(a0, root, n, l, q, q));
+}
+
+/// A position of the MPT below such a position is one too.
+pub(super) proof fn lemma_p0_extend(a0: NodeArena, root: nat, n: Kv, l: nat, q: Seq<u8>, t: Seq<u8>)
+    requires
+        p0(a0, root, n, l, q),
+        q.len() <= l,
+        npos(sub(n, q), (l - q.len()) as nat, t),
+    ensures
+        p0(a0, root, n, l, q + t),
+{
+    let h = choose|h: Seq<u8>| #[trigger] p0_at(a0, root, n, l, q, h);
+    let d = q.skip(h.len() as int);
+    assert(h + d =~= q);
+    lemma_sub_sub(n, h, d);
+    lemma_npos_cat(sub(n, h), (l - h.len()) as nat, d, t);
+    let qt = q + t;
+    assert(qt.take(h.len() as int) =~= h);
+    assert(qt.skip(h.len() as int) =~= d + t);
+    assert(p0_at(a0, root, n, l, qt, h));
+}
+
 } // verus!
