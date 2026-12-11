@@ -10,12 +10,9 @@ use tracing::{instrument, trace};
 /// The max size that the initial handshake packet can be. Currently 2KiB.
 const MAX_INITIAL_HANDSHAKE_SIZE: usize = 2048;
 
-/// Whether `RLPx` frame headers use the non-standard 4-byte `frame-size` field of the
-/// `wide-rlpx-frames` feature, which standard devp2p peers cannot decode.
-pub const WIDE_RLPX_FRAMES: bool = cfg!(feature = "wide-rlpx-frames");
-
-/// The size of the `frame-size` field of an `RLPx` frame header, in bytes.
-pub(crate) const FRAME_SIZE_BYTES: usize = if WIDE_RLPX_FRAMES { 4 } else { 3 };
+/// The size of the `frame-size` field of an `RLPx` frame header, in bytes. The `wide-rlpx-frames`
+/// feature uses 4 instead of 3, which standard devp2p peers cannot decode.
+pub(crate) const FRAME_SIZE_BYTES: usize = if cfg!(feature = "wide-rlpx-frames") { 4 } else { 3 };
 
 /// The largest frame body the `frame-size` field of an `RLPx` frame header can describe.
 pub(crate) const MAX_FRAME_SIZE: usize = (1 << (8 * FRAME_SIZE_BYTES)) - 1;

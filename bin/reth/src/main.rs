@@ -29,13 +29,6 @@ fn run() {
         std::process::exit(1);
     }
 
-    // Ethereum peers cannot decode wide RLPx frame headers, so refuse to run a binary that was
-    // built with them, for example through feature unification.
-    if reth_ecies::codec::WIDE_RLPX_FRAMES {
-        eprintln!("Error: this binary was built with the `wide-rlpx-frames` feature");
-        std::process::exit(1);
-    }
-
     #[cfg(feature = "jit")]
     {
         match reth_node_ethereum::node::maybe_run_jit_helper() {
