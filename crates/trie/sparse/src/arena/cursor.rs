@@ -11,7 +11,7 @@ use tracing::trace;
 use {
     super::{
         child_shape, coherent,
-        count_proofs::{lemma_pop_leaves, lemma_same_leaves_trans, same_leaves},
+        count_proofs::{lemma_pop_leaves, lemma_same_leaves_trans, lemma_up_pop, lemma_up_push, same_leaves, up_ok},
         kv_proofs::{
             lemma_plen_step, lemma_pop_on_path, lemma_pop_same, lemma_same_shape_refl,
             lemma_same_shape_trans, on_path, seg_ok,
@@ -400,6 +400,7 @@ impl ArenaCursor {
                 && dm[old(self).entries()[0].idx().slot()] == old(self).entries()[0].plen(),
             super::same_shape(*old(arena), *final(arena)),
             same_leaves(*old(arena), *final(arena)),
+            up_ok(*old(arena), old(self).entries()) ==> up_ok(*final(arena), final(self).entries()),
     ))]
     pub(super) fn drain(&mut self, arena: &mut NodeArena) {
         #[cfg(verus_keep_ghost)]
@@ -421,6 +422,7 @@ impl ArenaCursor {
                 arena.room() == old(arena).room(),
                 super::same_shape(*old(arena), *arena),
                 same_leaves(*old(arena), *arena),
+                up_ok(*old(arena), old(self).entries()) ==> up_ok(*arena, self.entries()),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 {
@@ -438,6 +440,9 @@ impl ArenaCursor {
                 lemma_pop_leaves(a1, *arena, c1.entries());
                 lemma_same_leaves_trans(*old(arena), a1, *arena);
                 lemma_same_shape_trans(*old(arena), a1, *arena);
+                if up_ok(a1, c1.entries()) {
+                    lemma_up_pop(a1, *arena, c1, self.entries(), dm, pm);
+                }
             }
         }
         #[cfg(verus_keep_ghost)]
@@ -890,6 +895,7 @@ impl ArenaCursor {
             final(self).entries()[0] == old(self).entries()[0],
             final(arena).room() == old(arena).room(),
             seek_result(*final(arena), *final(self), *full_path, r),
+            up_ok(*old(arena), old(self).entries()) ==> up_ok(*final(arena), final(self).entries()),
     ))]
     pub(super) fn seek(&mut self, arena: &mut NodeArena, full_path: &Nibbles) -> SeekResult {
         #[cfg(verus_keep_ghost)]
@@ -928,6 +934,7 @@ impl ArenaCursor {
                 on_path(*arena, *self),
                 super::same_shape(*old(arena), *arena),
                 same_leaves(*old(arena), *arena),
+                up_ok(*old(arena), old(self).entries()) ==> up_ok(*arena, self.entries()),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
@@ -946,6 +953,9 @@ impl ArenaCursor {
                 lemma_pop_leaves(a1, *arena, c1.entries());
                 lemma_same_leaves_trans(*old(arena), a1, *arena);
                 lemma_same_shape_trans(*old(arena), a1, *arena);
+                if up_ok(a1, c1.entries()) {
+                    lemma_up_pop(a1, *arena, c1, self.entries(), dm, pm);
+                }
             }
         }
 
@@ -1016,6 +1026,7 @@ impl ArenaCursor {
                 on_path(*arena, *self),
                 super::same_shape(*old(arena), *arena),
                 same_leaves(*old(arena), *arena),
+                up_ok(*old(arena), old(self).entries()) ==> up_ok(*arena, self.entries()),
             decreases 64 - self.stack@.last().path_len,
         ))]
         loop {
@@ -1145,6 +1156,9 @@ impl ArenaCursor {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_push_inv(*arena, c1, *self, dm, pm, child_nibble as nat);
+                if up_ok(*arena, c1.entries()) {
+                    lemma_up_push(*arena, c1.entries(), self.entries());
+                }
                 assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
                 assert forall|j: int| 0 <= j < self.stack@.len() - 1 implies #[trigger] seg_ok(*arena, *self, j) by {
                     assert(self.stack@[j] == c1.stack@[j]);

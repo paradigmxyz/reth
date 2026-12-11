@@ -8,12 +8,17 @@
 
 use super::{
     child_shape,
-    cursor::{branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor},
+    count_proofs::{
+        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble, lemma_up_at,
+        lemma_up_frame, lemma_up_stack, up_at, up_ok,
+    },
+    cursor::{branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry},
     is_cached, node_shape, short_key_of,
     update_proofs::{
         entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame, lemma_kinds_frame,
         lemma_parents_frame, lemma_shape_frame, lemma_stack_closed, lemma_upd_some, node_parents,
         nodes_outside, on_stack, parents_ok, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        lemma_upd_wit, upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChild, Index, NodeArena,
 };
@@ -406,6 +411,231 @@ pub(super) proof fn lemma_insert_child_inv(a: NodeArena, a2: NodeArena, c: Arena
     lemma_coh_frame(a, a2, dm, dm2, pm, m2, s, s);
     assert(upd_inv(a2, c, dm2, pm2));
     lemma_upd_some(a2, c, dm2, pm2);
+}
+
+/// The stack's entries keep their nodes' branches when only nodes off the stack, the head leaf or
+/// nodes keeping their kind change.
+proof fn lemma_entries_same(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStackEntry>)
+    requires
+        forall|j: int| 0 <= j < s.len() ==> #[trigger] branch_idx_spec(a2, s[j].idx()) == branch_idx_spec(a, s[j].idx()),
+    ensures
+        forall|i: nat| #[trigger] on_stack(a2, s, i) == on_stack(a, s, i),
+        forall|j: int, i: nat| 0 <= j < s.len() ==> #[trigger] entry_has(a2, s[j], i) == entry_has(a, s[j], i),
+{
+    assert forall|j: int, i: nat| 0 <= j < s.len() implies #[trigger] entry_has(a2, s[j], i) == entry_has(a, s[j], i) by {
+        assert(branch_idx_spec(a2, s[j].idx()) == branch_idx_spec(a, s[j].idx()));
+    }
+    assert forall|i: nat| #[trigger] on_stack(a2, s, i) == on_stack(a, s, i) by {
+        if on_stack(a2, s, i) {
+            let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a2, s[j], i);
+            assert(entry_has(a, s[j], i));
+        }
+        if on_stack(a, s, i) {
+            let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], i);
+            assert(entry_has(a2, s[j], i));
+        }
+    }
+}
+
+/// Setting the value of the head leaf keeps up_ok: the head is dirty, so every node on the stack
+/// below it is stale.
+pub(super) proof fn lemma_update_value_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        a.nodes_view()[c.entries().last().idx().slot()] is Leaf,
+        a2.wf(),
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= a.nodes_view().insert(c.entries().last().idx().slot(), a2.nodes_view()[c.entries().last().idx().slot()]),
+        a2.nodes_view()[c.entries().last().idx().slot()] matches ArenaSparseNode::Leaf { key, state, .. }
+            && nibbles(key) == short_key_of(a.nodes_view()[c.entries().last().idx().slot()]) && state is Dirty,
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c.entries()),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    lemma_update_value_inv(a, a2, c, dm, pm);
+    lemma_head_entry(a, c, dm, pm);
+    assert(s[t] == s.last());
+    assert forall|j: int| 0 <= j < s.len() implies #[trigger] branch_idx_spec(a2, s[j].idx()) == branch_idx_spec(a, s[j].idx()) by {
+        if j < t {
+            assert(branch_idx_spec(a, s[j].idx()) is Some);
+        }
+    }
+    lemma_entries_same(a, a2, s);
+    assert(stack_labeled(a2, s, dm));
+    lemma_up_stack(a2, c);
+    let m = |x: nat| on_stack(a, s, x);
+    assert(entry_has(a, s[0], s[0].idx().slot()));
+    assert(nodes_outside(a, a2, m)) by {
+        assert(entry_has(a, s[t], h));
+    }
+    assert forall|p: nat, x: nat| #[trigger] child_of(a, p, x) && a.nodes_view().contains_key(p) && m(p)
+        && a.nodes_view().contains_key(x) && !m(x)
+        && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p)) implies up_at(a2, s, x) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], p);
+        assert(p != h);
+        assert(j != t);
+        assert(a2.nodes_view()[p] == a.nodes_view()[p]);
+        assert(child_of(a2, p, x));
+        assert(entry_has(a2, s[j], p));
+        assert(entry_dirty(a2, s[t]));
+        assert(stale_ok(a2, s, p));
+        lemma_up_at(a2, s, x, p);
+    }
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && m(x) && x != s[0].idx().slot()
+        implies up_at(a2, s, x) by {
+        assert(on_stack(a2, s, x));
+    }
+    lemma_up_frame(a, a2, s, s, m);
+}
+
+/// Writing a leaf over an empty root keeps up_ok: the root is the only node that changes, and it
+/// has no children.
+pub(super) proof fn lemma_empty_root_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        a.nodes_view()[c.entries().last().idx().slot()] is EmptyRoot,
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= a.nodes_view().insert(c.entries().last().idx().slot(), a2.nodes_view()[c.entries().last().idx().slot()]),
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c.entries()),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    lemma_head_entry(a, c, dm, pm);
+    if s.len() >= 2 {
+        assert(link_at(a, c, t));
+        let b = branch_idx_spec(a, s[t - 1].idx())->Some_0.slot();
+        let br = a.nodes_view()[b].branch_spec();
+        let nib = nibbles(c.path_spec())[s[t].plen() - 1] as nat;
+        assert(node_shape(a, dm, b));
+        assert(br.child_at(nib) is Some);
+        let kk = lemma_nibble_dense(br, nib);
+        a.lemma_dom_bound(h);
+        BranchChild::lemma_revealed_spec(s[t].idx());
+        assert(child_shape(a, dm, b, small_items(br.children)[kk]));
+        assert(false);
+    }
+    assert(s[0] == s.last());
+    let m = |x: nat| x == h;
+    assert forall|i: nat| #[trigger] on_stack(a, s, i) implies m(i) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], i);
+        assert(j == 0);
+    }
+    assert(nodes_outside(a, a2, m));
+    lemma_up_frame(a, a2, s, s, m);
+}
+
+/// Inserting a dirty leaf as a new child of the head's branch keeps up_ok: the leaf hangs from the
+/// dirty branch, and the head is dirty.
+pub(super) proof fn lemma_insert_child_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, child_nibble: u8, r: Index, key: Nibbles)
+    requires
+        upd_inv(a, c, dm, pm),
+        branch_idx_spec(a, c.entries().last().idx()) matches Some(b)
+            && a.nodes_view().contains_key(b.slot())
+            && a.nodes_view()[b.slot()] is Branch
+            && !bit(a.nodes_view()[b.slot()].branch_spec().state_mask@, child_nibble as nat)
+            && dm[b.slot()] + 1 + nibbles(key).len() == 64,
+        child_nibble < 16,
+        a2.wf(),
+        a2.blinded_view() =~= a.blinded_view(),
+        !a.nodes_view().contains_key(r.slot()),
+        ({
+            let h = c.entries().last().idx().slot();
+            let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+            let ob = a.nodes_view()[b].branch_spec();
+            &&& a2.nodes_view().dom() =~= a.nodes_view().dom().insert(r.slot())
+            &&& a2.nodes_view()[r.slot()] matches ArenaSparseNode::Leaf { key: k, state, .. }
+                && k == key && state is Dirty
+            &&& a2.nodes_view()[b] matches ArenaSparseNode::Branch(nb) && {
+                &&& nb.wf()
+                &&& nb.state is Dirty
+                &&& forall|i: nat| #[trigger] nb.child_at(i) == if i == child_nibble as nat {
+                    Some(BranchChild::revealed_spec(r))
+                } else {
+                    ob.child_at(i)
+                }
+            }
+            &&& h != b ==> a2.nodes_view()[h] == a.nodes_view()[h].with_state(ArenaSparseNodeState::Dirty)
+            &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && i != h && i != b
+                ==> a2.nodes_view()[i] == a.nodes_view()[i]
+        }),
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c.entries()),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let he = s.last();
+    let h = he.idx().slot();
+    let b = branch_idx_spec(a, he.idx())->Some_0.slot();
+    let ob = a.nodes_view()[b].branch_spec();
+    let nb = a2.nodes_view()[b].branch_spec();
+    let rs = r.slot();
+    let cn = child_nibble as nat;
+    lemma_insert_child_inv(a, a2, c, dm, pm, child_nibble, r, key);
+    lemma_head_entry(a, c, dm, pm);
+    assert(s[t] == s.last());
+    assert(node_shape(a, dm, b));
+    lemma_upd_wit(a2, c);
+    let dm2 = upd_wit(a2, c).0;
+    assert(stack_labeled(a2, s, dm2));
+    assert forall|j: int| 0 <= j < s.len() implies #[trigger] branch_idx_spec(a2, s[j].idx()) == branch_idx_spec(a, s[j].idx()) by {
+        assert(stack_labeled(a, s, dm));
+        let q = s[j].idx().slot();
+        if q == h && h != b {
+            assert(a.nodes_view()[h] is Extension);
+        }
+    }
+    lemma_entries_same(a, a2, s);
+    assert(entry_dirty(a2, s[t])) by {
+        if h != b {
+            assert(a.nodes_view()[h] is Extension);
+        }
+    }
+    lemma_up_stack(a2, c);
+    let m = |x: nat| on_stack(a, s, x) || x == rs;
+    assert(entry_has(a, s[0], s[0].idx().slot()));
+    assert(entry_has(a, s[t], h));
+    assert(entry_has(a, s[t], b));
+    assert(nodes_outside(a, a2, m));
+    assert forall|p: nat, x: nat| #[trigger] child_of(a, p, x) && a.nodes_view().contains_key(p) && m(p)
+        && a.nodes_view().contains_key(x) && !m(x)
+        && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p)) implies up_at(a2, s, x) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], p);
+        if p == b {
+            let j0 = lemma_child_nibble(a, b, x);
+            assert(j0 != cn);
+            assert(nb.child_at(j0) == ob.child_at(j0));
+            lemma_child_moved(a, b, a2, b, x, j0);
+            lemma_up_at(a2, s, x, b);
+        } else if p == h {
+            assert(a.nodes_view()[h] is Extension);
+            assert(x == b);
+        } else {
+            assert(j != t);
+            assert(a2.nodes_view()[p] == a.nodes_view()[p]);
+            assert(child_of(a2, p, x));
+            assert(entry_has(a2, s[j], p));
+            assert(stale_ok(a2, s, p));
+            lemma_up_at(a2, s, x, p);
+        }
+    }
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && m(x) && x != s[0].idx().slot()
+        implies up_at(a2, s, x) by {
+        if x == rs {
+            a2.lemma_dom_bound(rs);
+            lemma_child_at(a2, b, cn, r);
+            lemma_up_at(a2, s, x, b);
+        } else {
+            assert(on_stack(a2, s, x));
+        }
+    }
+    lemma_up_frame(a, a2, s, s, m);
 }
 
 } // verus!

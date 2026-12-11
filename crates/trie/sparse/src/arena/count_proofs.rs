@@ -615,6 +615,7 @@ pub(super) open spec fn up_at(a: NodeArena, s: Seq<ArenaCursorStackEntry>, x: na
 }
 
 /// Every node but the stack's root satisfies up_at.
+#[verifier::opaque]
 pub(super) open spec fn up_ok(a: NodeArena, s: Seq<ArenaCursorStackEntry>) -> bool {
     forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s[0].idx().slot() ==> up_at(a, s, x)
 }
@@ -741,6 +742,7 @@ pub(super) proof fn lemma_up_start(a: NodeArena, s: Seq<ArenaCursorStackEntry>)
     ensures
         up_ok(a, s),
 {
+    reveal(up_ok);
     assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s[0].idx().slot()
         implies up_at(a, s, x) by {
         assert(has_parent(a, x));
@@ -770,6 +772,7 @@ pub(super) proof fn lemma_up_end(a: NodeArena, s: Seq<ArenaCursorStackEntry>, pm
         rooted(a, s[0].idx().slot()),
         dirty_up(a),
 {
+    reveal(up_ok);
     let r = s[0].idx().slot();
     assert forall|p: nat, x: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
         && dirty_in(a, x) implies is_dirty(a, p) by {
@@ -869,6 +872,7 @@ pub(super) proof fn lemma_up_frame(
     ensures
         up_ok(a2, s2),
 {
+    reveal(up_ok);
     assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && x != s2[0].idx().slot()
         implies up_at(a2, s2, x) by {
         if !m(x) {
@@ -901,6 +905,7 @@ pub(super) proof fn lemma_up_push(a: NodeArena, s: Seq<ArenaCursorStackEntry>, s
     ensures
         up_ok(a, s2),
 {
+    reveal(up_ok);
     assert(s2[0] == s[0]);
     assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s2[0].idx().slot()
         implies up_at(a, s2, x) by {
@@ -1067,6 +1072,7 @@ proof fn lemma_up_pop_at(
     ensures
         up_at(a2, s2, x),
 {
+    reveal(up_ok);
     let s = c.entries();
     assert(s2[0] == s[0]);
     assert(a.nodes_view().contains_key(x));
@@ -1104,6 +1110,7 @@ pub(super) proof fn lemma_up_pop(
     ensures
         up_ok(a2, s2),
 {
+    reveal(up_ok);
     lemma_pop_facts(a, a2, c, dm, pm);
     assert(pop_ok(a, a2, c.entries())) by {
         assert(stack_labeled(a, c.entries(), dm));
