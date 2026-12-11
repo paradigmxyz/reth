@@ -247,8 +247,11 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
     /// those common updates only once.
     ///
     /// The default calls [`Clone::clone`], so the method is available only when `Self: Clone`.
-    /// Implementations can prepare the source for efficient forking through the mutable receiver
-    /// without changing its logical state. Snapshot cost depends on the implementation.
+    /// An implementation can override this to share unchanged node storage and copy nodes when
+    /// they are modified, rather than eagerly copying all node data. Such sharing can make a
+    /// snapshot cheaper than a deep clone, but can also retain storage held by other live versions.
+    /// The mutable receiver lets an implementation prepare the source for sharing without changing
+    /// its logical state. The time and memory costs depend on the implementation.
     fn snapshot(&mut self) -> Self
     where
         Self: Clone,

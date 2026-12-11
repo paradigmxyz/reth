@@ -5,7 +5,7 @@ use super::{
     split_needs_proof, ArenaCursor, ArenaSparseNode, ArenaSparseNodeState, ArenaSparseSubtrie,
     BranchChild, BranchChildIdx, ExtensionChild, NextResult, NodeArena, NodeIndex,
     PersistentArenaParallelSparseTrie, RemoveLeafResult, SeekResult, UpsertLeafResult,
-    TRACE_TARGET,
+    SNAPSHOT_RETAINED_NODE_FACTOR, TRACE_TARGET,
 };
 use crate::{
     arena::{sort_proof_nodes, take_extension_child, validate_extension_child},
@@ -349,7 +349,7 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
             .upper_arena
             .insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed });
         self.buffers.clear();
-        self.snapshot_node_count = 0;
+        self.snapshot_slot_count = 0;
     }
 
     #[instrument(
@@ -369,6 +369,17 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
         if prune_before == TrieNodeEpoch::UNMODIFIED ||
             branch_idx(&self.upper_arena, self.root).is_none()
         {
+            if self.upper_arena.can_compact() {
+                self.upper_arena.for_each_mut_if(
+                    |node| matches!(node, ArenaSparseNode::Subtrie(subtrie)
+                        if subtrie.arena.can_compact() &&
+                            subtrie.arena.retained_slot_count() > subtrie.arena.live_slot_count().saturating_mul(SNAPSHOT_RETAINED_NODE_FACTOR)),
+                    |_, node| {
+                        let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+                        subtrie.arena.compact(&mut subtrie.root);
+                    },
+                );
+            }
             if self.upper_arena.has_vacant_slots() && self.upper_arena.can_compact() {
                 self.upper_arena.compact(&mut self.root);
             }
@@ -418,15 +429,19 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
                         continue;
                     }
 
-                    let removed = Self::remove_pruned_node(&mut self.upper_arena, &mut cursor);
-                    pruned += 1 + usize::from(removed.extension_child().is_some());
+                    pruned += Self::remove_pruned_node(
+                        &mut self.upper_arena,
+                        &mut cursor,
+                        &mut self.buffers.updates,
+                    );
                 }
                 ArenaSparseNode::Subtrie(subtrie) => {
                     if prune_candidate(&self.upper_arena, head_idx, prune_before).is_some() {
-                        let removed = Self::remove_pruned_node(&mut self.upper_arena, &mut cursor);
-                        let ArenaSparseNode::Subtrie(s) = &removed else { unreachable!() };
-                        pruned += s.arena.len();
-                        self.recycle_subtrie(removed);
+                        pruned += Self::remove_pruned_node(
+                            &mut self.upper_arena,
+                            &mut cursor,
+                            &mut self.buffers.updates,
+                        );
                         continue;
                     }
 
@@ -493,7 +508,7 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
         }
 
         // Vacancies from a shared prune can outlive the last snapshot without new evictions.
-        if (pruned > 0 || self.upper_arena.has_vacant_slots()) && self.upper_arena.can_compact() {
+        if self.upper_arena.has_vacant_slots() && self.upper_arena.can_compact() {
             self.upper_arena.compact(&mut self.root);
         }
 
@@ -809,43 +824,62 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
     }
 
     fn snapshot(&mut self) -> Self {
-        self.snapshot_node_count = self.snapshot_node_count.max(self.revealed_node_count());
+        self.snapshot_slot_count = self.snapshot_slot_count.max(self.retained_slot_count());
         Self {
             upper_arena: self.upper_arena.snapshot(),
             root: self.root,
             buffers: self.buffers.clone(),
             parallelism_thresholds: self.parallelism_thresholds,
-            snapshot_node_count: self.snapshot_node_count,
+            snapshot_slot_count: self.snapshot_slot_count,
         }
     }
 }
 
 impl PersistentArenaParallelSparseTrie {
-    /// Removes the hashed, non-root node at the cursor head and blinds its parent's child slot.
-    ///
-    /// Reclaims same-arena descendants if the caller cannot compact the arena afterward.
+    /// Removes the hashed, non-root cursor node, blinds its parent slot, and returns its count.
+    /// Pending updates in a removed lower subtrie are merged into `updates` before dropping it.
+    /// Same-arena descendants are released when the caller cannot compact afterward.
     pub(super) fn remove_pruned_node(
         arena: &mut NodeArena,
         cursor: &mut ArenaCursor,
-    ) -> ArenaSparseNode {
-        // Entry paths are derived from the cursor's path, so read the head path before popping.
+        updates: &mut Option<SparseTrieUpdates>,
+    ) -> usize {
         let path = cursor.head_path();
         let idx = cursor.head().expect("cursor is non-empty").index;
         let rlp_node = cached_prune_state(arena, idx).0.clone();
-        cursor.pop(arena);
-        let node = arena.remove(idx).expect("node must exist to be pruned");
-        if !arena.can_compact() {
-            release_descendants(arena, &node);
-        } else if let Some(child) = node.extension_child() {
-            arena.discard(child);
-        }
+        let (pruned, discard) = match &arena[idx] {
+            ArenaSparseNode::Subtrie(subtrie) => (
+                subtrie.arena.len(),
+                arena.node_mutation_copies(idx) &&
+                    subtrie.buffers.updates.as_ref().is_none_or(|updates| {
+                        updates.updated_nodes.is_empty() && updates.removed_nodes.is_empty()
+                    }),
+            ),
+            node => (1 + usize::from(node.extension_child().is_some()), false),
+        };
         trace!(
             target: TRACE_TARGET,
             ?path,
-            variant = %AsRef::<str>::as_ref(&node),
+            variant = %AsRef::<str>::as_ref(&arena[idx]),
             cached_rlp_node = ?rlp_node,
             "pruning node",
         );
+        cursor.pop(arena);
+        if discard {
+            // The shared base keeps the old subtrie alive. No owned copy is needed just to
+            // count its nodes, and there are no pending updates to transfer.
+            arena.discard(idx);
+        } else {
+            let node = arena.remove(idx).expect("node must exist to be pruned");
+            if !arena.can_compact() {
+                release_descendants(arena, &node);
+            } else if let Some(child) = node.extension_child() {
+                arena.discard(child);
+            }
+            if let ArenaSparseNode::Subtrie(mut subtrie) = node {
+                Self::merge_subtrie_updates(updates, &mut subtrie.buffers.updates);
+            }
+        }
 
         let parent_idx = cursor.head().expect("pruned child has parent").index;
         let child_nibble = path.last().expect("non-root child");
@@ -854,8 +888,7 @@ impl PersistentArenaParallelSparseTrie {
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
         parent_branch.children[child_idx] = blinded;
-
-        node
+        pruned
     }
 
     /// Applies prepared work to taken subtries and restores their upper slots.
@@ -888,6 +921,43 @@ impl PersistentArenaParallelSparseTrie {
             self.restore_taken_subtrie(idx, subtrie);
         }
         pruned
+    }
+
+    /// Reuses only lower tables with neither holes nor superseded slot values.
+    pub(super) fn compact_oversized_subtries(&mut self) {
+        // Detachment must also release scratch capacity inherited from historical large values.
+        self.upper_arena.for_each_mut_if(
+            |node| matches!(node, ArenaSparseNode::Subtrie(_)),
+            |_, node| {
+                let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+                subtrie.buffers = subtrie.buffers.clone();
+                subtrie.required_proofs.shrink_to_fit();
+            },
+        );
+        let mut taken = Vec::new();
+        self.upper_arena.for_each_mut_if(
+            |node| {
+                matches!(node, ArenaSparseNode::Subtrie(subtrie) if
+                subtrie.arena.retained_slot_count() > subtrie.arena.live_slot_count() ||
+                    subtrie.arena.has_snapshot_overrides())
+            },
+            |idx, node| {
+                let ArenaSparseNode::Subtrie(subtrie) =
+                    mem::replace(node, ArenaSparseNode::TakenSubtrie)
+                else {
+                    unreachable!()
+                };
+                taken.push((idx, subtrie, Some(())));
+            },
+        );
+        self.prune_taken_subtries(taken, |subtrie, ()| {
+            if subtrie.arena.can_compact() {
+                subtrie.arena.compact(&mut subtrie.root);
+            } else {
+                *subtrie = subtrie.clone_compact();
+            }
+            0
+        });
     }
 }
 

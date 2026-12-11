@@ -90,10 +90,40 @@ impl<T> Slots<T> {
     }
 
     /// Copies all logical slots into independent dense storage, preserving their indices.
+    #[cfg(test)]
     pub(super) fn deep_clone(&self, clone_value: impl FnMut(&T) -> T) -> Self {
         let mut values = Vec::with_capacity(self.len());
         values.extend(self.iter().map(clone_value));
         Self(SlotStorage::Dense(values))
+    }
+
+    /// Returns the original values still owned by a layered table, including overridden slots.
+    pub(super) fn base(&self) -> Option<&[T]> {
+        match &self.0 {
+            SlotStorage::Dense(_) => None,
+            SlotStorage::Layered(layered) => Some(&layered.base),
+        }
+    }
+
+    /// Counts backing slots not already covered by `other`. Versions of the same base count
+    /// only excess logical length, not the common base a second time.
+    pub(super) fn retained_slots_outside(&self, other: &Self) -> usize {
+        let shared = core::ptr::eq(self, other) ||
+            matches!(
+                (&self.0, &other.0),
+                (SlotStorage::Layered(left), SlotStorage::Layered(right)) if Arc::ptr_eq(&left.base, &right.base)
+            );
+        if shared {
+            self.len().saturating_sub(other.len())
+        } else {
+            self.len()
+        }
+    }
+
+    /// Returns whether logical replacements still retain superseded values in the base.
+    pub(super) fn has_snapshot_overrides(&self) -> bool {
+        matches!(&self.0, SlotStorage::Layered(layered) if
+            !matches!(layered.overrides, SlotOverrides::Empty))
     }
 
     #[cfg(test)]
@@ -385,11 +415,6 @@ impl<T> LayeredSlots<T> {
         Arc::strong_count(&self.base) > 1
     }
 
-    /// Returns the backing length, including slots past a free list's logical cursor.
-    pub(super) const fn len(&self) -> usize {
-        self.len
-    }
-
     fn get(&self, index: usize) -> Option<&T> {
         (index < self.len).then(|| self.value_at(index))
     }
@@ -419,19 +444,12 @@ impl<T> LayeredSlots<T> {
 }
 
 impl<T: Clone> LayeredSlots<T> {
+    /// Recovers the exclusive base allocation and materializes its overrides.
     #[cold]
     fn into_dense(self) -> Vec<T> {
         let len = self.len;
-        self.into_dense_prefix(len)
-    }
-
-    /// Recovers the exclusive base allocation and materializes only the requested prefix.
-    #[cold]
-    pub(super) fn into_dense_prefix(self, len: usize) -> Vec<T> {
-        debug_assert!(len <= self.len);
         // The base had one strong reference before the move, and no weak references are made.
         let mut values = Arc::into_inner(self.base).expect("slot base must be exclusively owned");
-        values.truncate(len);
         self.overrides.apply(&mut values, 0, self.root_shift, len);
         assert_eq!(values.len(), len, "merged slot count differs from the logical length");
         values
@@ -902,5 +920,41 @@ mod tests {
         }
 
         assert_eq!(peer[0], 0);
+    }
+
+    #[test]
+    fn retained_slots_count_shared_bases_once() {
+        let mut slots = Slots::new();
+        for value in 0..8 {
+            slots.push(value);
+        }
+        assert!(slots.base().is_none());
+        assert_eq!(slots.retained_slots_outside(&slots), 0);
+        let independent = slots.deep_clone(Clone::clone);
+        assert_eq!(slots.retained_slots_outside(&independent), 8);
+        slots.prepare_snapshot();
+        let mut peer = slots.clone();
+        peer.push(8);
+        assert_eq!(slots.base().unwrap(), &(0..8).collect::<Vec<_>>());
+        assert_eq!(slots.retained_slots_outside(&peer), 0);
+        assert_eq!(peer.retained_slots_outside(&slots), 1);
+        assert_eq!(independent.retained_slots_outside(&peer), 8);
+    }
+
+    #[test]
+    fn snapshot_overrides_report_superseded_base_values() {
+        let mut slots = Slots::new();
+        slots.push(vec![1; 1024]);
+        assert!(!slots.has_snapshot_overrides());
+        slots.prepare_snapshot();
+        let peer = slots.clone();
+        assert!(!slots.has_snapshot_overrides());
+        slots.set(0, vec![2]);
+        assert!(slots.has_snapshot_overrides());
+        assert_eq!(peer[0], vec![1; 1024]);
+        drop(peer);
+        slots.reclaim_snapshot_overrides();
+        assert!(!slots.has_snapshot_overrides());
+        assert_eq!(slots[0], vec![2]);
     }
 }
