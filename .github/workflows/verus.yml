@@ -1,0 +1,56 @@
+name: verus
+
+# Formally verifies reth-trie-sparse with Verus. See crates/trie/sparse/src/verus/mod.rs.
+
+on:
+  pull_request:
+    paths:
+      - "crates/trie/sparse/**"
+      - ".github/workflows/verus.yml"
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "crates/trie/sparse/**"
+      - ".github/workflows/verus.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match the `vstd` version in crates/trie/sparse/Cargo.toml.
+  VERUS_VERSION: "0.2026.12.06.d8ac11a"
+  VERUS_SHA256: "48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e"
+
+# Supersede PR runs without cancelling independent main or merge-queue runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  verify:
+    name: verus / reth-trie-sparse
+    runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Verus drives its own pinned compiler through rustup.
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: 1.100.1
+          components: rustc-dev, llvm-tools, rust-src
+      - name: Install Verus
+        run: |
+          archive="verus-${VERUS_VERSION}-x86-linux.zip"
+          curl -fsSL -o "$archive" "https://github.com/verus-lang/verus/releases/download/release%2F${VERUS_VERSION}/$archive"
+          echo "${VERUS_SHA256}  $archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+      - name: Verify
+        run: cargo verus verify -p reth-trie-sparse --features verus --locked

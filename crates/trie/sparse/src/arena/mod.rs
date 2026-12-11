@@ -1,5 +1,7 @@
 mod branch_child_idx;
 mod cursor;
+// The arena spec functions are `pub` because `arena[idx]`'s trait impls mention them.
+#[cfg_attr(verus_keep_ghost, allow(unreachable_pub))]
 mod node_arena;
 mod nodes;
 
@@ -31,6 +33,11 @@ use reth_trie_common::{
 };
 use smallvec::SmallVec;
 use tracing::{instrument, trace};
+#[cfg(verus_keep_ghost)]
+use {
+    crate::verus::{alloy::*, mpt::*},
+    vstd::prelude::*,
+};
 
 const TRACE_TARGET: &str = "trie::arena";
 
@@ -136,6 +143,173 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
 fn node_state_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeState {
     arena[idx].state_mut()
 }
+
+/// Encodes a leaf node's RLP and pushes it onto `rlp_node_buf`.
+///
+/// If the leaf is already cached, its existing `RlpNode` is reused.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        old(arena).nodes_view()[idx.slot()] is Leaf,
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            idx.slot(),
+            final(arena).nodes_view()[idx.slot()],
+        ),
+        final(rlp_node_buf)@.len() == old(rlp_node_buf)@.len() + 1,
+        final(rlp_node_buf)@.drop_last() == old(rlp_node_buf)@,
+        leaf_encoded(
+            old(arena).nodes_view()[idx.slot()],
+            final(arena).nodes_view()[idx.slot()],
+            final(rlp_node_buf)@.last(),
+            new_epoch,
+        ),
+))]
+fn encode_leaf(
+    arena: &mut NodeArena,
+    idx: Index,
+    rlp_buf: &mut Vec<u8>,
+    rlp_node_buf: &mut Vec<RlpNode>,
+    new_epoch: TrieNodeEpoch,
+) {
+    let ArenaSparseNode::Leaf { key, value, state } = &mut arena[idx] else {
+        unreachable!("encode_leaf called on non-Leaf node")
+    };
+
+    let epoch = match state {
+        ArenaSparseNodeState::Cached { rlp_node, .. } => {
+            rlp_node_buf.push(rlp_node.clone());
+            return;
+        }
+        ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
+        ArenaSparseNodeState::Dirty => new_epoch,
+    };
+
+    rlp_buf.clear();
+    let rlp_node = LeafNodeRef { key, value }.rlp(rlp_buf);
+
+    *state = ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch };
+    rlp_node_buf.push(rlp_node);
+}
+
+/// Caches an extension without decoding its backing branch.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        old(arena).nodes_view()[idx.slot()] matches ArenaSparseNode::Extension {
+            child: ExtensionChild::Blinded(_),
+            ..
+        },
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            idx.slot(),
+            final(arena).nodes_view()[idx.slot()],
+        ),
+        blinded_extension_encoded(
+            old(arena).nodes_view()[idx.slot()],
+            final(arena).nodes_view()[idx.slot()],
+            new_epoch,
+        ),
+))]
+fn encode_blinded_extension(
+    arena: &mut NodeArena,
+    idx: Index,
+    rlp_buf: &mut Vec<u8>,
+    new_epoch: TrieNodeEpoch,
+) {
+    let ArenaSparseNode::Extension { key, child: ExtensionChild::Blinded(rlp_node), state } =
+        &mut arena[idx]
+    else {
+        unreachable!("expected extension with blinded branch")
+    };
+    if !matches!(state, ArenaSparseNodeState::Cached { .. }) {
+        rlp_buf.clear();
+        let rlp_node = ExtensionNodeRef::new(key, rlp_node).rlp(rlp_buf);
+        // A deferred collapse can change the key while the backing branch remains opaque.
+        let epoch = if matches!(state, ArenaSparseNodeState::Dirty) {
+            new_epoch
+        } else {
+            TrieNodeEpoch::UNMODIFIED
+        };
+        *state = ArenaSparseNodeState::Cached { rlp_node, epoch };
+    }
+}
+
+// What the node encoders leave behind, checked by Verus: an uncached node becomes cached with its
+// exact MPT encoding (see `crate::verus::mpt`) and the epoch its old state calls for; a cached node
+// keeps its encoding.
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The epoch an uncached node in `state` gets when it is encoded: `new_epoch` if it was modified,
+/// [`TrieNodeEpoch::UNMODIFIED`] otherwise.
+spec fn encoded_epoch(epoch: TrieNodeEpoch, state: ArenaSparseNodeState, new_epoch: TrieNodeEpoch) -> bool {
+    if state is Dirty { epoch == new_epoch } else { epoch.value() == 0 }
+}
+
+/// `new` is the leaf `old` after [`encode_leaf`], which pushed `pushed`.
+spec fn leaf_encoded(
+    old: ArenaSparseNode,
+    new: ArenaSparseNode,
+    pushed: RlpNode,
+    new_epoch: TrieNodeEpoch,
+) -> bool {
+    match (old, new) {
+        (
+            ArenaSparseNode::Leaf { state: old_state, value: old_value, key: old_key },
+            ArenaSparseNode::Leaf { state, value, key },
+        ) => {
+            &&& value == old_value
+            &&& key == old_key
+            &&& match old_state {
+                ArenaSparseNodeState::Cached { rlp_node, .. } => state == old_state && pushed == rlp_node,
+                _ => state matches ArenaSparseNodeState::Cached { rlp_node, epoch } && {
+                    &&& pushed == rlp_node
+                    &&& rlp_node_bytes(rlp_node) == node_ref(leaf_rlp(nibbles(key), value@))
+                    &&& encoded_epoch(epoch, old_state, new_epoch)
+                },
+            }
+        },
+        _ => false,
+    }
+}
+
+/// `new` is the extension `old` over a blinded branch after [`encode_blinded_extension`].
+spec fn blinded_extension_encoded(
+    old: ArenaSparseNode,
+    new: ArenaSparseNode,
+    new_epoch: TrieNodeEpoch,
+) -> bool {
+    match (old, new) {
+        (
+            ArenaSparseNode::Extension { key: old_key, child: old_child, state: old_state },
+            ArenaSparseNode::Extension { key, child, state },
+        ) => {
+            &&& key == old_key
+            &&& child == old_child
+            &&& match old_state {
+                ArenaSparseNodeState::Cached { .. } => state == old_state,
+                _ => state matches ArenaSparseNodeState::Cached { rlp_node, epoch } && {
+                    &&& child matches ExtensionChild::Blinded(branch)
+                    &&& rlp_node_bytes(rlp_node)
+                        == node_ref(extension_rlp(nibbles(key), rlp_node_bytes(branch)))
+                    &&& encoded_epoch(epoch, old_state, new_epoch)
+                },
+            }
+        },
+        _ => false,
+    }
+}
+
+} // verus!
 
 /// Returns whether a node should contribute a bit in its parent's tree mask.
 fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
@@ -359,6 +533,14 @@ impl ArenaTrieBuffers {
         self.rlp_node_buf.clear();
     }
 }
+
+// Verus treats a subtrie as opaque: the arena specification never looks inside one.
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::external_type_specification]
+#[verifier::external_body]
+struct ExArenaSparseSubtrie(ArenaSparseSubtrie);
+} // verus!
 
 /// A subtrie within the arena-based parallel sparse trie.
 ///
@@ -1274,7 +1456,7 @@ impl ArenaParallelSparseTrie {
         // Empty roots and leaves are encoded in place. Already-cached branches need no work.
         // Only dirty branches enter the main loop below.
         if has_blinded_branch(arena, root) {
-            Self::encode_blinded_extension(arena, root, rlp_buf, new_epoch);
+            encode_blinded_extension(arena, root, rlp_buf, new_epoch);
             return node_state_ref(arena, root)
                 .and_then(ArenaSparseNodeState::cached_rlp_node)
                 .expect("extension was encoded")
@@ -1293,7 +1475,7 @@ impl ArenaParallelSparseTrie {
                 return rlp_node
             }
             ArenaSparseNode::Leaf { .. } => {
-                Self::encode_leaf(arena, root, rlp_buf, rlp_node_buf, new_epoch);
+                encode_leaf(arena, root, rlp_buf, rlp_node_buf, new_epoch);
                 return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
             }
             ArenaSparseNode::Branch(_) | ArenaSparseNode::Extension { .. } => {
@@ -1324,7 +1506,7 @@ impl ArenaParallelSparseTrie {
                 NextResult::Done => break,
                 NextResult::NonBranch => {
                     let idx = cursor.head().expect("cursor is non-empty").index;
-                    Self::encode_blinded_extension(arena, idx, rlp_buf, new_epoch);
+                    encode_blinded_extension(arena, idx, rlp_buf, new_epoch);
                     continue;
                 }
                 NextResult::Branch => {}
@@ -1361,13 +1543,7 @@ impl ArenaParallelSparseTrie {
                     Some(child_idx) => {
                         match &arena[child_idx] {
                             ArenaSparseNode::Leaf { .. } => {
-                                Self::encode_leaf(
-                                    arena,
-                                    child_idx,
-                                    rlp_buf,
-                                    rlp_node_buf,
-                                    new_epoch,
-                                );
+                                encode_leaf(arena, child_idx, rlp_buf, rlp_node_buf, new_epoch);
                             }
                             ArenaSparseNode::Branch(child_b) => {
                                 let ArenaSparseNodeState::Cached { rlp_node, .. } = &child_b.state
@@ -1471,31 +1647,6 @@ impl ArenaParallelSparseTrie {
             panic!("root must be cached after update_cached_rlp");
         };
         rlp_node.clone()
-    }
-
-    /// Caches an extension without decoding its backing branch.
-    fn encode_blinded_extension(
-        arena: &mut NodeArena,
-        idx: Index,
-        rlp_buf: &mut Vec<u8>,
-        new_epoch: TrieNodeEpoch,
-    ) {
-        let ArenaSparseNode::Extension { key, child: ExtensionChild::Blinded(rlp_node), state } =
-            &mut arena[idx]
-        else {
-            unreachable!("expected extension with blinded branch")
-        };
-        if !matches!(state, ArenaSparseNodeState::Cached { .. }) {
-            rlp_buf.clear();
-            let rlp_node = ExtensionNodeRef::new(key, rlp_node).rlp(rlp_buf);
-            // A deferred collapse can change the key while the backing branch remains opaque.
-            let epoch = if matches!(state, ArenaSparseNodeState::Dirty) {
-                new_epoch
-            } else {
-                TrieNodeEpoch::UNMODIFIED
-            };
-            *state = ArenaSparseNodeState::Cached { rlp_node, epoch };
-        }
     }
 
     /// Immutable traversal to find a leaf value at `full_path` starting from `root` in `arena`.
@@ -1638,38 +1789,6 @@ impl ArenaParallelSparseTrie {
                 }
             }
         }
-    }
-
-    /// Encodes a leaf node's RLP and pushes it onto `rlp_node_buf`.
-    ///
-    /// If the leaf is already cached, its existing `RlpNode` is reused.
-    fn encode_leaf(
-        arena: &mut NodeArena,
-        idx: Index,
-        rlp_buf: &mut Vec<u8>,
-        rlp_node_buf: &mut Vec<RlpNode>,
-        new_epoch: TrieNodeEpoch,
-    ) {
-        let (key, value, state) = match &arena[idx] {
-            ArenaSparseNode::Leaf { key, value, state } => (key, value, state),
-            _ => unreachable!("encode_leaf called on non-Leaf node"),
-        };
-
-        let epoch = match state {
-            ArenaSparseNodeState::Cached { rlp_node, .. } => {
-                rlp_node_buf.push(rlp_node.clone());
-                return;
-            }
-            ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
-            ArenaSparseNodeState::Dirty => new_epoch,
-        };
-
-        rlp_buf.clear();
-        let rlp_node = LeafNodeRef { key, value }.rlp(rlp_buf);
-
-        *arena[idx].state_mut() =
-            ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch };
-        rlp_node_buf.push(rlp_node);
     }
 
     /// Creates a new leaf and a new branch that splits an existing child from the new leaf at

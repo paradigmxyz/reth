@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 extern crate alloc;
 
@@ -25,6 +26,14 @@ pub use arena::*;
 
 #[cfg(feature = "metrics")]
 mod metrics;
+
+// Formal verification with Verus, see `verus.rs`.
+#[cfg(any(test, verus_keep_ghost))]
+mod mpt_reference;
+#[cfg(verus_keep_ghost)]
+mod verus;
+#[cfg(all(feature = "verus", not(verus_keep_ghost)))]
+use vstd as _;
 
 /// Re-export sparse trie error types.
 pub mod errors {

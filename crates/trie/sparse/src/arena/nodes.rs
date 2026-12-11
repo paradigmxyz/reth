@@ -10,8 +10,11 @@ use smallvec::SmallVec;
 use strum::AsRefStr;
 
 use crate::TrieNodeEpoch;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// Tracks whether a node's RLP encoding is cached or needs recomputation.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ArenaSparseNodeState {
     /// The node has been revealed but its RLP encoding is not cached.
@@ -51,6 +54,7 @@ impl ArenaSparseNodeState {
 }
 
 /// The branch-specific data stored in an [`ArenaSparseNode::Branch`].
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone)]
 pub(super) struct ArenaSparseNodeBranch {
     /// Cached or dirty state of this node.
@@ -140,6 +144,7 @@ impl ArenaSparseNodeBranch {
 }
 
 /// A node in the arena-based sparse trie.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, AsRefStr)]
 pub(super) enum ArenaSparseNode {
     /// Indicates a trie with no nodes.
@@ -344,6 +349,7 @@ impl ArenaSparseNode {
 }
 
 /// The branch referenced by an extension, without allocating an arena slot until revealed.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone)]
 pub(super) enum ExtensionChild {
     /// The index of a revealed branch in the same arena.

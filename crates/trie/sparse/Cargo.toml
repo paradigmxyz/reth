@@ -27,6 +27,9 @@ reth-concurrency = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }
 
+# formal verification, see `src/verus.rs`
+vstd = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+
 # metrics
 reth-metrics = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
@@ -45,6 +48,8 @@ proptest.workspace = true
 rand.workspace = true
 
 [features]
+# Enables the Verus annotations. Verify with `cargo verus verify -p reth-trie-sparse --features verus`.
+verus = ["std", "dep:vstd"]
 fuzz = ["reth-concurrency?/fuzz", "reth-trie-common/fuzz", "reth-trie/fuzz"]
 default = ["std", "metrics"]
 std = [
@@ -78,3 +83,6 @@ arbitrary = [
     "reth-trie-common/arbitrary",
     "smallvec/arbitrary",
 ]
+
+[package.metadata.verus]
+verify = true
