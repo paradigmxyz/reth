@@ -646,10 +646,18 @@ mod tests {
             writer.append_header(&Header { number, ..Default::default() }, &B256::ZERO).unwrap();
         }
         writer.commit().unwrap();
-        drop(writer);
         assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), None);
 
         provider_rw.tx_ref().put::<tables::BlockBodyIndices>(3, Default::default()).unwrap();
         assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), Some(2));
+
+        // A nonzero genesis with no body after it still covers genesis.
+        let factory = create_test_provider_factory_with_genesis_block_number(UNALIGNED_GENESIS);
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        assert_eq!(
+            Command::sender_recovery_checkpoint(&provider_rw).unwrap(),
+            Some(UNALIGNED_GENESIS)
+        );
     }
 }
