@@ -76,10 +76,7 @@ pub enum EthStreamError {
         /// The number of items the request asked for.
         max_items: usize,
     },
-    /// Received a response whose nested transactions or receipts would exceed the decode memory
-    /// budget.
-    ///
-    /// The response is rejected before its items are decoded.
+    /// Received a response whose nested items exceed the decode memory budget.
     #[error(
         "{message_id:?} response with request id {request_id} exceeds the decode memory budget"
     )]

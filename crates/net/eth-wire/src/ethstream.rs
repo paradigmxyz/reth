@@ -103,13 +103,8 @@ where
     }
 }
 
-/// Multiplier applied to the max message size to bound the decoded transactions or receipts of a
-/// single `BlockBodies` or `Receipts` response.
-///
-/// Every item is charged its inline size, so the smallest item a full-size response may carry on
-/// average is that size divided by this multiplier: about 67 bytes for a 336-byte transaction,
-/// below the ~77 bytes of the smallest validly signed one, and 8 bytes for a 40-byte receipt,
-/// which only a response of mostly near-empty blocks could undercut.
+/// Multiplier on the max message size that bounds the decoded transactions or receipts of a
+/// response, leaving room for full-size responses of the smallest valid transactions.
 const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
 
 /// Contains eth protocol specific logic for processing messages
@@ -172,10 +167,9 @@ where
 
     /// Decodes incoming bytes into an [`EthMessage`].
     ///
-    /// A response is only decoded if it answers a request sent through [`Self::encode_message`],
-    /// carries at most as many items as that request asked for, and its nested transactions or
-    /// receipts fit the decode memory budget, see [`EthStreamError::UnsolicitedResponse`],
-    /// [`EthStreamError::ResponseExceedsRequest`], and
+    /// A response is only decoded if it answers a request sent through [`Self::encode_message`]
+    /// and carries at most as many items as that request asked for, see
+    /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
     /// [`EthStreamError::ResponseExceedsMemoryBudget`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
@@ -239,10 +233,9 @@ where
     /// items.
     ///
     /// Decoding allocates per item, and an item can be a single RLP byte, so a few hundred KiB of
-    /// compressed frame can decode into hundreds of MiB. Responses nobody asked for, responses
-    /// with more items than requested, and responses whose nested transactions or receipts exceed
-    /// the decode memory budget are rejected before any of that happens. Messages that are not
-    /// responses pass through.
+    /// compressed frame can decode into hundreds of MiB. Responses nobody asked for, and responses
+    /// with more items than requested or allowed by the memory budget, are rejected before any of
+    /// that happens. Messages that are not responses pass through.
     fn take_pending_response(&mut self, bytes: &[u8]) -> Result<(), EthStreamError> {
         let mut buf = bytes;
         let message_id = EthMessageID::decode(&mut buf).map_err(MessageError::from)?;
@@ -504,7 +497,8 @@ impl PendingResponse {
     }
 }
 
-/// Returns whether the response items following the request id are more than `max_items`.
+/// Returns whether the response payload following the request id holds more than `max_items`
+/// items.
 fn response_exceeds_items(
     message_id: EthMessageID,
     mut payload: &[u8],
@@ -518,13 +512,8 @@ fn response_exceeds_items(
     list_exceeds_items(&mut payload, max_items)
 }
 
-/// Returns whether the transactions in a `BlockBodies` response, or the receipts in a `Receipts`
-/// response, would take more than `memory_budget` bytes once decoded, without decoding them.
-///
-/// The request bounds only the number of bodies or receipt lists, not the items inside each one.
-/// Each item is charged the inline size of the transaction or receipt type, which leaves out the
-/// bloom of eth/68 receipts, and a body is assumed to start with its transaction list, as the eth
-/// protocol encodes it.
+/// Returns whether the transactions of a `BlockBodies` response, or the receipts of a `Receipts`
+/// response, would take more than `memory_budget` bytes of inline size once decoded.
 fn nested_items_exceed_budget<N: NetworkPrimitives>(
     message_id: EthMessageID,
     mut payload: &[u8],
