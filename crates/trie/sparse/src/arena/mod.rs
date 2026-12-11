@@ -573,7 +573,7 @@ fn record_branch_update(
 /// [`ArenaParallelSparseTrie::update_cached_rlp`].
 ///
 /// Verus proves that the returned reference is the MPT reference of the trie at `root`, computed
-/// from its structure ([`ref_spec`]), and that every cached node still holds its own reference.
+/// from its structure (`ref_spec`), and that every cached node still holds its own reference.
 /// It assumes the walk ends: termination is not proved.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
@@ -1908,14 +1908,14 @@ spec fn subtries_cached(a: NodeArena) -> bool {
         ==> is_cached(a.nodes_view()[i])
 }
 
-/// The termination measure of [`ref_spec`]: an extension sits just above the branch it wraps.
+/// The termination measure of `ref_spec`: an extension sits just above the branch it wraps.
 spec fn ref_measure(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> int {
     2 * (64 - dm[i]) + if a.nodes_view()[i] is Extension { 1int } else { 0int }
 }
 
 /// The MPT node reference of the node at `i`, computed from the trie's structure rather than its
 /// cache: a blinded child contributes the RLP it was revealed with, a subtrie its cached root
-/// reference. The labelling `dm` only bounds the recursion; under [`trie_shape`] its guards hold.
+/// reference. The labelling `dm` only bounds the recursion; under `trie_shape` its guards hold.
 spec fn ref_spec(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> Seq<u8>
     decreases ref_measure(a, dm, i), 17int,
 {
@@ -2136,12 +2136,12 @@ spec fn done(a: NodeArena, c: BranchChild) -> bool {
 /// `i + 1`, are done.
 spec fn link_ok(a: NodeArena, s: Seq<ArenaCursorStackEntry>, i: int) -> bool {
     let e = s[i];
-    let nd = e.next_dense() as int;
+    let next = e.next_dense() as int;
     &&& branch_idx_spec(a, e.idx()) is Some
-    &&& 1 <= nd <= num_children(a, e)
-    &&& !dense_child(a, e, nd - 1).is_blinded_spec()
-    &&& s[i + 1].idx().slot() == dense_child(a, e, nd - 1).slot()
-    &&& forall|k: int| 0 <= k < nd - 1 ==> done(a, #[trigger] dense_child(a, e, k))
+    &&& 1 <= next <= num_children(a, e)
+    &&& !dense_child(a, e, next - 1).is_blinded_spec()
+    &&& s[i + 1].idx().slot() == dense_child(a, e, next - 1).slot()
+    &&& forall|k: int| 0 <= k < next - 1 ==> done(a, #[trigger] dense_child(a, e, k))
 }
 
 /// The state of the hashing walk in [`hash_trie`] between two calls to [`ArenaCursor::next`].

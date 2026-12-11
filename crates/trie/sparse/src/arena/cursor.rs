@@ -1082,13 +1082,13 @@ pub(super) open spec fn pushed_link<F: Fn(usize, &ArenaSparseNode) -> bool>(
     start: int,
 ) -> bool {
     let e = s[i];
-    let nd = e.next_dense() as int;
+    let next = e.next_dense() as int;
     &&& branch_idx_spec(arena, e.idx()) is Some
-    &&& start < nd <= num_children(arena, e)
-    &&& !dense_child(arena, e, nd - 1).is_blinded_spec()
-    &&& s[i + 1].idx().slot() == dense_child(arena, e, nd - 1).slot()
+    &&& start < next <= num_children(arena, e)
+    &&& !dense_child(arena, e, next - 1).is_blinded_spec()
+    &&& s[i + 1].idx().slot() == dense_child(arena, e, next - 1).slot()
     &&& f.ensures(((i + 1) as usize, &arena.nodes_view()[s[i + 1].idx().slot()]), true)
-    &&& declined(f, arena, e, i + 1, start, nd - 1)
+    &&& declined(f, arena, e, i + 1, start, next - 1)
     &&& s[i + 1].plen() == e.plen() + ext_key_len(arena.nodes_view()[e.idx().slot()]) + 1
 }
 
