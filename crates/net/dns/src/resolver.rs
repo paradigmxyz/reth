@@ -1,12 +1,12 @@
 //! Perform DNS lookups
 
 use crate::tree::has_entry_prefix;
-use dashmap::DashMap;
 pub use hickory_resolver::{net::NetError, TokioResolver};
 use hickory_resolver::{
     proto::rr::{rdata::TXT, RData, Record},
     ConnectionProvider,
 };
+use reth_concurrency::sync::dashmap::DashMap;
 use std::future::Future;
 use tracing::trace;
 
