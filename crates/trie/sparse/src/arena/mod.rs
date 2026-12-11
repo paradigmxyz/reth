@@ -151,11 +151,41 @@ pub(crate) fn observe_blind_root_proof_target() {
 }
 
 /// Returns the branch data for a branch or extension node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        arena.wf(),
+        arena.nodes_view().contains_key(idx.slot()),
+        branch_idx_spec(*arena, idx) is Some,
+        arena.nodes_view().contains_key(branch_idx_spec(*arena, idx)->Some_0.slot()),
+        arena.nodes_view()[branch_idx_spec(*arena, idx)->Some_0.slot()] is Branch,
+    ensures
+        *r == arena.nodes_view()[branch_idx_spec(*arena, idx)->Some_0.slot()].branch_spec(),
+))]
 fn branch_data(arena: &NodeArena, idx: Index) -> &ArenaSparseNodeBranch {
     arena[branch_idx(arena, idx).expect("node must be a branch or extension")].branch_ref()
 }
 
 /// Returns the mutable branch data for a branch or extension node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        branch_idx_spec(*old(arena), idx) is Some,
+        old(arena).nodes_view().contains_key(branch_idx_spec(*old(arena), idx)->Some_0.slot()),
+        old(arena).nodes_view()[branch_idx_spec(*old(arena), idx)->Some_0.slot()] is Branch,
+    ensures
+        *r == old(arena).nodes_view()[branch_idx_spec(*old(arena), idx)->Some_0.slot()].branch_spec(),
+        final(arena).wf(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            branch_idx_spec(*old(arena), idx)->Some_0.slot(),
+            ArenaSparseNode::Branch(*final(r)),
+        ),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).room() == old(arena).room(),
+        final(arena).blinded_room() == old(arena).blinded_room(),
+))]
 fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBranch {
     let idx = branch_idx(arena, idx).expect("node must be a branch or extension");
     arena[idx].branch_mut()
@@ -180,6 +210,23 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
 }
 
 /// Returns mutable cached or dirty state for a branch, extension, leaf, or empty root node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        old(arena).nodes_view()[idx.slot()].has_own_state(),
+    ensures
+        Some(*r) == node_state_spec(old(arena).nodes_view()[idx.slot()]),
+        final(arena).wf(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            idx.slot(),
+            old(arena).nodes_view()[idx.slot()].with_state(*final(r)),
+        ),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).room() == old(arena).room(),
+        final(arena).blinded_room() == old(arena).blinded_room(),
+))]
 fn node_state_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeState {
     arena[idx].state_mut()
 }

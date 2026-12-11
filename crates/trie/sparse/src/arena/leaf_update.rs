@@ -479,6 +479,11 @@ pub(super) fn upsert_leaf_at(
             }
 
             // Re-seek to position the cursor on the newly inserted leaf.
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_upd_wit(*arena, *cursor);
+                cursor.lemma_wf();
+            }
             cursor.seek(arena, full_path);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -545,6 +550,11 @@ pub(super) fn apply_leaf_update(
     value: Option<&[u8]>,
     updates: &mut Option<SparseTrieUpdates>,
 ) -> LeafUpdateStep {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_upd_wit(*arena, *cursor);
+        cursor.lemma_wf();
+    }
     let find_result = cursor.seek(arena, full_path);
     #[cfg(verus_keep_ghost)]
     proof_decl! {
