@@ -199,7 +199,9 @@ where
     {
         // On old nodes, if there's any receipts pruning configured, receipts are written directly
         // to database and inconsistencies are expected.
-        if EitherWriter::receipts_destination(provider).is_database() {
+        if EitherWriter::receipts_destination(provider).is_database() ||
+            EitherWriter::staged_import_start(provider.tx_ref())?.is_some()
+        {
             return Ok(())
         }
 

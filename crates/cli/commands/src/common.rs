@@ -225,10 +225,16 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
         .with_minimum_pruning_distance(config.prune.minimum_pruning_distance)
         .with_bal_store(bal_store);
 
+        if matches!(access, AccessRights::RW) {
+            factory.recover_staged_import()?;
+        }
         // Check for consistency between database and static files.
         if !access.skips_consistency_check() &&
-            let Some(unwind_target) =
-                factory.static_file_provider().check_consistency(&factory.provider()?)?
+            let Some(unwind_target) = {
+                // Unwind waits for readers of the pre-commit state.
+                let provider = factory.provider()?;
+                factory.static_file_provider().check_consistency(&provider)?
+            }
         {
             if factory.db_ref().is_read_only()? {
                 warn!(target: "reth::cli", ?unwind_target, "Inconsistent storage. Restart node to heal.");
