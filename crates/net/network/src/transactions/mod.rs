@@ -1475,7 +1475,7 @@ where
                 let Some(peer) = self.peers.get(&peer_id) else { return };
                 (peer.version(), peer.client_version.clone())
             }
-            TransactionSource::Response { version, client_version } => {
+            TransactionSource::Response { version, client_version, .. } => {
                 (*version, client_version.clone())
             }
         };
@@ -1617,12 +1617,14 @@ where
             trace!(target: "net::tx", num_txs=%num_already_seen_by_peer, ?peer_id, client=%client_version, "Peer sent already seen transactions");
         }
 
-        if has_mismatched_sidecar {
-            // Unlike an invalid transaction, a sidecar that can't belong to its transaction is
-            // wrong under any validation rules, like invalid cells.
+        // Unlike an invalid transaction, a sidecar that can't belong to its transaction is wrong
+        // under any validation rules, like invalid cells. A closed session's breach only reports.
+        let session_closed =
+            matches!(source, TransactionSource::Response { session_closed: true, .. });
+        if has_mismatched_sidecar && !session_closed {
             self.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions);
             self.metrics.reported_bad_transactions.increment(1);
-        } else if has_bad_transactions {
+        } else if has_bad_transactions || has_mismatched_sidecar {
             // peer sent us invalid transactions
             self.report_peer_bad_transactions(peer_id)
         }
@@ -1775,11 +1777,12 @@ where
                 report_peer,
                 version,
                 client_version,
+                session_closed,
             } => {
                 self.import_transactions(
                     peer_id,
                     transactions,
-                    TransactionSource::Response { version, client_version },
+                    TransactionSource::Response { version, client_version, session_closed },
                 );
                 if report_peer {
                     self.report_peer(peer_id, ReputationChangeKind::BadTransactions);
@@ -2548,6 +2551,8 @@ enum TransactionSource {
         /// Session metadata remains available after the responding peer disconnects.
         version: EthVersion,
         client_version: Arc<str>,
+        // Whether the session that served the response closed before it was processed.
+        session_closed: bool,
     },
 }
 
@@ -3357,6 +3362,59 @@ mod tests {
             network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
                 if peer == ids[1]
+        ));
+        assert!(network.try_recv_handle_message().is_err());
+    }
+
+    #[reth_concurrency::test]
+    async fn mismatched_body_from_a_closed_session_keeps_the_new_one() {
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        let ids = [1, 2].map(PeerId::repeat_byte);
+        let mut rxs = ids.map(|id| {
+            let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
+            manager.peers.insert(id, peer);
+            rx
+        });
+        let (mut tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let EthBlobTransactionSidecar::Present(_) = tx.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let mut sidecar = cells.without_blobs();
+        sidecar.commitments[0] = Default::default();
+        let body = tx
+            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)))
+            .unwrap()
+            .into_inner();
+        let announcement = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![body.encode_2718_len()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        };
+        for id in ids {
+            manager.on_new_pooled_transaction_hashes(id, announcement.clone().into());
+        }
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
+            panic!("expected a body request")
+        };
+
+        // The sender reconnects before its mismatched body is processed, so the new session is
+        // only reported, not disconnected.
+        manager.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
+            peer_id: ids[0],
+            reason: None,
+        }));
+        let (peer, _rx) = new_mock_session(ids[0], EthVersion::Eth72);
+        manager.peers.insert(ids[0], peer);
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        poll_once(&mut manager).await;
+        assert!(manager.peers.contains_key(&ids[0]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[0]
         ));
         assert!(network.try_recv_handle_message().is_err());
     }

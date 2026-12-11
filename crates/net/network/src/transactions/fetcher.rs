@@ -856,6 +856,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         client_version,
                         transactions,
                         report_peer: unsolicited > 0,
+                        session_closed: self.peer_keys.get(&peer_id) != Some(&key),
                     }
                 } else if unsolicited > 0 {
                     // the peer only sent transactions we didn't ask for
@@ -1252,6 +1253,9 @@ pub enum FetchEvent<T = PooledTransaction> {
         /// Whether the peer should be penalized for sending unsolicited transactions or for
         /// misbehavior.
         report_peer: bool,
+        /// Whether the session that served the response closed before it was processed, so a
+        /// breach in it must not disconnect the peer's current session.
+        session_closed: bool,
     },
     /// Triggered when there is an error in fetching transactions.
     FetchError {
