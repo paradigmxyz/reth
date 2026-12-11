@@ -1338,7 +1338,7 @@ mod tests {
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x00001d5a7fefed30f9d0c889bc8c7936b6a96258",
+                "0x0000a087e18201adfab5f03b33cb571f7e158344",
             ),
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",

@@ -664,17 +664,20 @@ mod tests {
             );
             let mut transactions = Vec::new();
             let mut expected = Requests::default();
+            let builder_input = include_bytes!("testdata/eip8483/builder.calldata").as_slice();
+            let validator_input =
+                [&builder_input[..84], &[0x11; 36], &builder_input[84..]].concat();
             for (address, kind, input, record_size) in [
                 (
                     VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
                     VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
-                    include_bytes!("testdata/eip8483/validator.calldata").as_slice(),
-                    116,
+                    validator_input.as_slice(),
+                    120,
                 ),
                 (
                     BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
                     BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
-                    include_bytes!("testdata/eip8483/builder.calldata").as_slice(),
+                    builder_input,
                     84,
                 ),
             ] {
@@ -766,7 +769,7 @@ mod tests {
         .unwrap();
         assert_eq!(output.result.requests.len(), 2);
         for (request, kind, size) in [
-            (&output.result.requests[0], VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE, 136),
+            (&output.result.requests[0], VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE, 140),
             (&output.result.requests[1], BUILDER_PQ_REGISTRATION_REQUEST_TYPE, 104),
         ] {
             assert_eq!(request[0], kind);

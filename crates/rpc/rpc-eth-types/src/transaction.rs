@@ -126,7 +126,10 @@ pub fn frame_proof_padding_gas(
     let bytes = frames
         .iter()
         .try_fold(0u64, |sum, frame| {
-            sum.checked_add(u64::try_from(frame.missing_protocol_proof_bytes()).ok()?)
+            let missing = u64::try_from(frame.missing_protocol_proof_bytes()).ok()?;
+            // Completing a claim can grow both the data-string and frame-list RLP prefixes.
+            let padded = if missing == 0 { 0 } else { missing.checked_add(2)? };
+            sum.checked_add(padded)
         })
         .ok_or_else(overflow)?;
     if bytes == 0 {
@@ -158,7 +161,7 @@ mod tests {
 
     #[test]
     fn frame_proof_padding_covers_native_gas_for_completed_witnesses() {
-        for custom in [false, true] {
+        for (custom, execution_gas) in [(false, 0), (false, 30000), (true, 0)] {
             let mut version = Version::new(SpecId::BOGOTA);
             if custom {
                 version.gas_params.set(GasId::TxTokenNonZeroByteMultiplier, 1);
@@ -170,7 +173,7 @@ mod tests {
                     .map(|target| FrameRequest {
                         mode: FrameMode::Proof,
                         target: target.into(),
-                        execution_gas: Some(30000),
+                        execution_gas: Some(execution_gas),
                         state_gas: Some(0),
                         data: Bytes::from(vec![1; 64]),
                         ..Default::default()
