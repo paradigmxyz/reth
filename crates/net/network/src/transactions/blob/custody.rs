@@ -1,0 +1,306 @@
+//! Fetches the custody columns that blob transactions already sampled into the pool lack.
+//!
+//! EIP-8070 requires an execution client to request the delta columns when the consensus client's
+//! custody set expands. Each pooled sample is asked for the custody columns it lacks whenever the
+//! custody changes or the sample is imported, so columns an earlier fetch missed are asked again.
+//! The columns are asked from connected peers in batched `GetCells` requests, checked against the
+//! stored proofs, and added to the stored sample, so `engine_getBlobsV4` and peers' `GetCells`
+//! serve them.
+
+use super::fetcher::REQUEST_TIMEOUT;
+use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
+use alloy_primitives::{map::B256Map, B256};
+use reth_concurrency::_async::{spawn_blocking, time::timeout};
+use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
+use reth_network_api::{PeerRequest, PeerRequestSender};
+use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
+use tokio::sync::oneshot;
+use tracing::error;
+
+/// Most eth/72 peers asked for the columns samples lack. At least 15% of peers fetch a transaction
+/// in full, so this many reach one 93% of the time.
+pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
+
+/// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
+/// adds them to the stored samples once they pass the check.
+pub(crate) async fn fetch_missing_columns<P, N>(
+    pool: P,
+    samples: Vec<(B256, BlobCellMask)>,
+    providers: Vec<PeerRequestSender<PeerRequest<N>>>,
+) where
+    P: TransactionPool + 'static,
+    N: NetworkPrimitives,
+{
+    let order = samples.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
+    let mut missing = B256Map::from_iter(samples);
+    'providers: for peer in providers {
+        let mut pending = order.clone();
+        loop {
+            pending.retain(|hash| missing.contains_key(hash));
+            let Some(first) = pending.first() else { break };
+            // Samples asked the same columns share a request, as eth/72 peers only take one mask.
+            let mask = next_columns(missing[first]);
+            let hashes = pending
+                .iter()
+                .filter(|hash| next_columns(missing[*hash]) == mask)
+                .take(MAX_INDEXED_CELL_HASHES)
+                .copied()
+                .collect::<Vec<_>>();
+            let request = GetCells { hashes: hashes.clone(), cell_mask: mask.to_b128().into() };
+            let (tx, rx) = oneshot::channel();
+            if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
+                continue 'providers
+            }
+            let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
+            let pool = pool.clone();
+            let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
+            let mut served = false;
+            let stored = stored.await.unwrap_or_else(|err| {
+                error!(target: "net::tx", %err, "checking delta columns failed");
+                Vec::new()
+            });
+            for SampleCells { hash, columns } in stored {
+                let Some(lacking) = missing.get_mut(&hash) else { continue };
+                // A sample that left the pool needs nothing more.
+                let rest = columns
+                    .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
+                served |= rest.intersection(mask).count() == 0;
+                *lacking = rest;
+                if rest.count() == 0 {
+                    missing.remove(&hash);
+                }
+            }
+            // A reply cut at the peer's limits has it asked for the rest, but only once it served
+            // every column asked of a sample, at most twice per sample, so a stalling peer can't
+            // hold the fetch.
+            if !served {
+                pending.retain(|hash| !hashes.contains(hash));
+            }
+        }
+        if missing.is_empty() {
+            break
+        }
+    }
+}
+
+// Returns the columns asked next of a sample `lacking` them: its data columns first, which peers
+// serve without computing parity cells, then the rest.
+const fn next_columns(lacking: BlobCellMask) -> BlobCellMask {
+    let data = lacking.intersection(BlobCellMask::DATA_COLUMNS);
+    if data.count() > 0 {
+        data
+    } else {
+        lacking
+    }
+}
+
+// What a reply's cells left one sample with.
+struct SampleCells {
+    // The sample's transaction.
+    hash: B256,
+    // The columns the sample holds after the merge, `None` once it left the pool.
+    columns: Option<BlobCellMask>,
+}
+
+impl SampleCells {
+    // Checks the cells of `reply` against the stored samples' proofs and adds them to the
+    // samples. Skips samples whose cells fail the check.
+    fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
+        let Cells { hashes, cells, cell_mask } = reply;
+        let store = pool.blob_store();
+        let settings = EnvKzgSettings::Default.get();
+        hashes
+            .into_iter()
+            .zip(cells)
+            .enumerate()
+            .filter_map(|(index, (hash, cells))| {
+                let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
+                let stored = store.get_cell_sidecar(hash).ok()??;
+                let cells = BlobTransactionCellSidecar::new(
+                    stored.commitments().to_vec(),
+                    stored.proofs().to_vec(),
+                    cells,
+                    mask,
+                )?;
+                let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
+                cells.validate(&versioned_hashes, settings).ok()?;
+                Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_concurrency::_async::spawn;
+    use reth_eth_wire::EthNetworkPrimitives;
+    use reth_network_p2p::error::RequestResult;
+    use reth_network_peers::PeerId;
+    use reth_transaction_pool::{
+        blobstore::{BlobStore, InMemoryBlobStore, PooledBlobSidecar},
+        test_utils::{blob_tx_without_blobs_at, OkValidator},
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction,
+    };
+    use tokio::sync::mpsc::{self, error::TryRecvError};
+
+    // The pool samples are stored in.
+    type SamplePool = Pool<
+        OkValidator<EthPooledTransaction>,
+        CoinbaseTipOrdering<EthPooledTransaction>,
+        InMemoryBlobStore,
+    >;
+
+    // Returns an empty pool for samples.
+    fn sample_pool() -> SamplePool {
+        Pool::new(
+            OkValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        )
+    }
+
+    // Stores the `kept` columns of a two-blob sample at `nonce` in `pool`, pooling it if `pooled`.
+    // Returns its hash and all of its cells.
+    async fn add_sample(
+        pool: &SamplePool,
+        nonce: u64,
+        kept: BlobCellMask,
+        pooled: bool,
+    ) -> (B256, BlobTransactionCellSidecar) {
+        let (mut tx, cells) = blob_tx_without_blobs_at(2, nonce);
+        let hash = *tx.hash();
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(kept).unwrap(),
+            kept,
+        )
+        .unwrap();
+        pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+        if pooled {
+            // Its columns are available, as once admission stored the sample.
+            tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
+            pool.add_external_transaction(tx).await.unwrap();
+        }
+        (hash, cells)
+    }
+
+    // Returns a peer with its request receiver.
+    fn peer() -> (PeerRequestSender<PeerRequest>, mpsc::Receiver<PeerRequest>) {
+        let (tx, rx) = mpsc::channel(1);
+        (PeerRequestSender::new(PeerId::random(), tx), rx)
+    }
+
+    // Waits for the next `GetCells` request of `rx`, expecting it to ask for each sample's mask.
+    async fn next_request(
+        rx: &mut mpsc::Receiver<PeerRequest>,
+        samples: &[(B256, BlobCellMask)],
+    ) -> oneshot::Sender<RequestResult<Cells>> {
+        // Bounded, so a fetch that stops waiting for its peers fails here.
+        let Ok(Some(PeerRequest::GetCells { request, response })) =
+            timeout(2 * REQUEST_TIMEOUT, rx.recv()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        let asked = request
+            .hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| (*hash, request.cell_mask(index).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(asked, samples);
+        response
+    }
+
+    // Returns a reply for the columns in `mask` of `samples` with the cells at `columns`.
+    fn reply(
+        samples: &[(B256, &BlobTransactionCellSidecar)],
+        mask: BlobCellMask,
+        columns: BlobCellMask,
+    ) -> RequestResult<Cells> {
+        let hashes = samples.iter().map(|(hash, _)| *hash).collect();
+        let cells = samples.iter().map(|(_, cells)| cells.matching_cells(columns).unwrap());
+        Ok(Cells { hashes, cells: cells.collect(), cell_mask: mask.to_b128().into() })
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn pooled_samples_store_the_delta_columns() {
+        let pool = sample_pool();
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        // The gained columns lie on both sides of the kept ones, so the cells merge in order.
+        let gained = BlobCellMask::from_bits(1 << 69 | 1 << 80);
+        let low = gained.first(1);
+        let (first, first_cells) = add_sample(&pool, 0, kept, true).await;
+        let (second, second_cells) = add_sample(&pool, 1, kept, true).await;
+        let (closed, _) = peer();
+        let (invalid, mut invalid_rx) = peer();
+        let (silent, mut silent_rx) = peer();
+        let (short, mut short_rx) = peer();
+        let (rest, mut rest_rx) = peer();
+        let (unused, mut unused_rx) = peer();
+        let high = gained.difference(low);
+        // Samples lacking the same columns share a request.
+        let both = [(first, gained), (second, gained)];
+        let providers = vec![closed, invalid, silent, short, rest, unused];
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            both.to_vec(),
+            providers,
+        ));
+
+        // A closed peer, a reply naming one sample with cells failing the check and a peer that
+        // doesn't answer have the next peer asked, and so does a short reply completing no sample,
+        // even one bringing a new column.
+        let samples = [(first, &first_cells), (second, &second_cells)];
+        let response = next_request(&mut invalid_rx, &both).await;
+        response.send(reply(&samples[..1], gained, BlobCellMask::from_bits(0b11))).unwrap();
+        let _unanswered = next_request(&mut silent_rx, &both).await;
+        assert!(matches!(invalid_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        let response = next_request(&mut short_rx, &both).await;
+        response.send(reply(&samples, low, low)).unwrap();
+        // A reply cut at the peer's limits has the same peer asked for the rest, once it completed
+        // a sample.
+        let response = next_request(&mut rest_rx, &[(first, high), (second, high)]).await;
+        assert!(matches!(short_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        response.send(reply(&samples[..1], high, high)).unwrap();
+        let response = next_request(&mut rest_rx, &[(second, high)]).await;
+        response.send(reply(&samples[1..], high, high)).unwrap();
+        fetch.await.unwrap();
+
+        // Once every gained column is stored, no other peer is asked.
+        assert!(matches!(unused_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        let columns = kept.union(gained);
+        for (hash, cells) in samples {
+            let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
+            assert_eq!(stored.mask(), columns);
+            assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn sample_that_left_the_pool_is_not_stored_again() {
+        // The transaction isn't pooled, as if it left after its sample was read.
+        let pool = sample_pool();
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        let (hash, cells) = add_sample(&pool, 0, kept, false).await;
+        let (sender, mut rx) = peer();
+        let gained = BlobCellMask::from_bits(0b11 << 80);
+        // It comes after a full batch the peer can't serve, which doesn't stop its first request.
+        let unserved =
+            (0..MAX_INDEXED_CELL_HASHES).map(|_| (B256::random(), gained)).collect::<Vec<_>>();
+        let samples = [unserved.as_slice(), &[(hash, gained)]].concat();
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            samples,
+            vec![sender],
+        ));
+        let response = next_request(&mut rx, &unserved).await;
+        response.send(reply(&[], gained, gained)).unwrap();
+        let response = next_request(&mut rx, &[(hash, gained)]).await;
+        response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
+        fetch.await.unwrap();
+        assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);
+    }
+}

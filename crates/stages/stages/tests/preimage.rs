@@ -50,8 +50,10 @@ use reth_storage_api::{
     StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
 };
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::sync::watch;
 
@@ -80,7 +82,7 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 ///    wipe.
 /// 3. Run block 3 (post-Cancun) and assert `preimage/` is removed, since this auxiliary DB is no
 ///    longer needed after Cancun semantics are active.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -168,7 +170,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
 /// Prefunding ensures the CREATE2 target has original account state, while its init code performs
 /// no `SSTORE`. This verifies that destruction alone does not create an otherwise-empty
 /// [`reth_trie::HashedStorage`] update.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_prefunded_create2_selfdestruct_does_not_create_storage_update(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -205,7 +207,7 @@ async fn test_pipeline_v2_prefunded_create2_selfdestruct_does_not_create_storage
 /// 2. Block-by-block storage changesets still contain plain keys for destroyed entries.
 ///
 /// Regression coverage for single execution-batch behavior.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_slots(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -252,7 +254,7 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
 ///
 /// Covers the edge case where a slot appears in intermediate block reverts but not in the final
 /// bundle state, then is destroyed by a later selfdestruct in the same execution batch.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_single_batch_reverted_slot_then_selfdestruct_changesets_plain_slots(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -287,7 +289,7 @@ async fn test_pipeline_v2_single_batch_reverted_slot_then_selfdestruct_changeset
 /// 1. Same address is destroyed, recreated via CREATE2, then destroyed again in one execution
 ///    batch.
 /// 2. Both wipe blocks emit plain storage keys for the destroyed account.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain_slots(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -330,7 +332,7 @@ async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain
 /// 2. In block N+1, it is recreated and writes new storage in the same block (multi-tx block).
 /// 3. At block N+2, it is destroyed again.
 /// 4. Both wipe blocks emit plain storage keys for the destroyed account.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_single_batch_same_address_recreate_and_write_same_block_then_wipe_plain_slots(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -371,7 +373,7 @@ async fn test_pipeline_v2_single_batch_same_address_recreate_and_write_same_bloc
 /// 1. Intra-block multi-tx net-zero path: tx1 writes slots, tx2 wipes in the same block.
 /// 2. Intra-tx net-zero path: one tx writes, restores, and wipes.
 /// 3. Net-zero wipe paths emit no storage changeset rows for those accounts.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_single_block_intra_block_and_intra_tx_wipes_use_plain_slots(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1126,15 +1128,17 @@ fn execute_and_commit_block(
 
     let gas_used = output.gas_used;
     let hashed_state = provider.latest().hashed_post_state(&output.state)?;
-    type TestStateRoot<'a, TX, A> = StateRoot<
-        reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-        reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
-    >;
+    let sorted = hashed_state.clone().into_sorted();
     let (state_root, _trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-        TestStateRoot::<_, A>::overlay_root_with_updates(
-            provider.tx_ref(),
-            &hashed_state.clone().into_sorted(),
+        StateRoot::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &sorted,
+            ),
         )
+        .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+        .root_with_updates()
     })?;
 
     let receipts: Vec<_> = output.receipts.iter().map(|r| r.with_bloom_ref()).collect();

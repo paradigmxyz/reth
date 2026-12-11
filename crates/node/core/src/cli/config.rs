@@ -3,7 +3,7 @@
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_36M;
 use alloy_primitives::Bytes;
 use reth_chainspec::{Chain, ChainKind, NamedChain};
-use reth_network::{protocol::IntoRlpxSubProtocol, NetworkPrimitives};
+use reth_network::{error::NetworkError, protocol::IntoRlpxSubProtocol, NetworkPrimitives};
 use reth_transaction_pool::PoolConfig;
 use std::time::Duration;
 
@@ -59,8 +59,13 @@ pub trait RethNetworkConfig {
     /// If both peers share the same protocol, the corresponding handler will be included alongside
     /// the `eth` protocol.
     ///
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](reth_network::NetworkProtocols::add_rlpx_sub_protocol).
+    ///
     /// See also [`ProtocolHandler`](reth_network::protocol::ProtocolHandler)
-    fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol);
+    fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError>;
 
     /// Returns the secret key used for authenticating sessions.
     fn secret_key(&self) -> secp256k1::SecretKey;
@@ -69,8 +74,11 @@ pub trait RethNetworkConfig {
 }
 
 impl<N: NetworkPrimitives> RethNetworkConfig for reth_network::NetworkManager<N> {
-    fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        Self::add_rlpx_sub_protocol(self, protocol);
+    fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError> {
+        Self::add_rlpx_sub_protocol(self, protocol)
     }
 
     fn secret_key(&self) -> secp256k1::SecretKey {

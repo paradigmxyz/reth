@@ -9,7 +9,8 @@ use reth_db_api::{
     transaction::DbTx,
 };
 use reth_libmdbx::{
-    DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags, RO,
+    default_page_size, DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode,
+    WriteFlags, RO,
 };
 use reth_provider::{DBProvider, ExecutionOutcome};
 use reth_stages_api::StageError;
@@ -49,7 +50,7 @@ impl SlotPreimages {
 
         let mut builder = Environment::builder();
         builder.set_max_dbs(1);
-        let os_page_size = page_size::get().clamp(4096, 0x10000);
+        let os_page_size = default_page_size().max(4096);
         builder.set_geometry(Geometry {
             size: Some(0..(8 * TERABYTE)),
             growth_step: Some(4 * GIGABYTE as isize),

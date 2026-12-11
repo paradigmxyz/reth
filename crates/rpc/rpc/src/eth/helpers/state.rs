@@ -52,9 +52,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::eth::helpers::types::EthRpcConverter;
-
     use super::*;
+    use crate::eth::helpers::types::EthRpcConverter;
     use alloy_consensus::Transaction as _;
     use alloy_eips::{eip1559::INITIAL_BASE_FEE, BlockId};
     use alloy_genesis::{Genesis, GenesisAccount};
@@ -98,7 +97,7 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         TransactionOrigin, TransactionPool,
     };
-    use std::{future::Future, sync::Arc, time::Duration};
+    use std::{future::Future, sync::Arc};
     use tokio::sync::{Mutex, Semaphore};
 
     fn noop_eth_api() -> EthApi<
@@ -159,7 +158,8 @@ mod tests {
         assert!(account.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_get_proof_key_cap() {
         let eth_api = noop_eth_api();
         let address = Address::random();
@@ -173,7 +173,8 @@ mod tests {
         assert_eq!(err.to_string(), "storage key count 1025 exceeds limit 1024");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_get_multi_proof_cap() {
         let eth_api = noop_eth_api();
         let address = Address::random();
@@ -210,7 +211,7 @@ mod tests {
     }
 
     #[cfg(feature = "account-ext")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_get_account_extension() {
         let address = Address::random();
         let extension = reth_primitives_traits::AccountExtension::copy_from_slice(&[0x01]);
@@ -237,8 +238,11 @@ mod tests {
         assert!(serde_json::to_value(missing).unwrap().get("extension").is_none());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_state_and_access_list_do_not_deadlock() {
+        use std::time::Duration;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -375,7 +379,7 @@ mod tests {
 
     impl Call for CustomPendingState {}
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_state_reads_use_existing_override() {
         let address = Address::random();
         let chain = AddressMap::from_iter([(address, ExtendedAccount::new(0, U256::from(1337)))]);
@@ -393,7 +397,7 @@ mod tests {
         assert_eq!(eth_api.balance(address, None).await.unwrap(), U256::from(1337));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_call_uses_local_pending_block() {
         // Stores 42 in slot 0 when called with calldata, otherwise returns slot 0.
         let code = "0x3615600b57602a600055005b60005460005260206000f3".parse().unwrap();
@@ -442,7 +446,7 @@ mod tests {
         assert_eq!(output[..], stored[..]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_call_uses_existing_override() {
         let address = Address::random();
         // Returns slot 0.
@@ -567,7 +571,7 @@ mod tests {
 
     impl Call for WithdrawnPending {}
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_call_does_not_mix_withdrawn_pending_block_with_other_state() {
         // Stores 42 in slot 0 when called with calldata, otherwise returns slot 0 and the block
         // number.

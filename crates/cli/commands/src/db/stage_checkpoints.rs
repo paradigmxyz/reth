@@ -21,7 +21,8 @@ impl Command {
     /// Returns database access rights required for the command.
     pub fn access_rights(&self) -> AccessRights {
         match &self.command {
-            Subcommands::Get { .. } => AccessRights::RO,
+            // Checkpoints reside in MDBX and can be inspected before static files are healed.
+            Subcommands::Get { .. } => AccessRights::RoInconsistent,
             Subcommands::Set(_) => AccessRights::RW,
         }
     }
@@ -179,7 +180,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn set_overwrites_block_number() {
         let provider_factory = create_test_provider_factory();
         let tool = DbTool::new(provider_factory.clone()).expect("db tool");
@@ -211,7 +213,8 @@ mod tests {
         assert_eq!(checkpoint.block_number, 42);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn set_preserves_stage_unit_checkpoint_unless_cleared() {
         let provider_factory = create_test_provider_factory();
         let tool = DbTool::new(provider_factory.clone()).expect("db tool");
@@ -261,7 +264,8 @@ mod tests {
         assert!(checkpoint.stage_checkpoint.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn set_preserves_checkpoint_progress() {
         let provider_factory = create_test_provider_factory();
         let tool = DbTool::new(provider_factory.clone()).expect("db tool");

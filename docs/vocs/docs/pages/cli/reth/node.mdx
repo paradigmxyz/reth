@@ -139,7 +139,10 @@ Networking:
           [default: 200]
 
       --snap.v2
-          Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists
+          Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists. Can't be combined with custom `RLPx` subprotocols
+
+      --eth.v72
+          Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs Osaka: legacy EIP-4844 sidecars can't travel over eth/72
 
       --trusted-peers <TRUSTED_PEERS>
           Comma separated enode URLs or ENRs of trusted peers for P2P connections.
@@ -266,6 +269,13 @@ Networking:
 
           [default: 1073741824]
 
+      --tx-blob-fetch-probability <PERCENT>
+          Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling the consensus client's custody columns, at least EIP-8070's minimum of 15.
+
+          A sampled transaction can't be included in a locally built block, so a node fetches every one in full once the consensus client asks it to build a payload. Builders that don't build through the engine API should set this to 100.
+
+          [default: 15]
+
       --net-if.experimental <IF_NAME>
           Name of network interface used to communicate with peers.
 
@@ -361,6 +371,11 @@ RPC:
       --http.corsdomain <HTTP_CORSDOMAIN>
           Http Corsdomain to allow request from
 
+      --http.vhosts <HOSTS>
+          Comma-separated list of `Host` names the HTTP server accepts requests for. Use `*` to accept any host.
+
+          IP addresses are always accepted. By default, a server on a loopback address accepts only `localhost`, and a server on any other address accepts any host. Set this when clients or a reverse proxy reach a loopback server under another name, such as `host.docker.internal`. The list replaces the default on any address. Names are matched without the port. Entries other than a host with an optional port, such as URLs or `*` inside a list, fail startup.
+
       --ws
           Enable the WS-RPC server
 
@@ -377,7 +392,7 @@ RPC:
       --ws.origins <ws.origins>
           Allowed `WebSocket` origins. Defaults to HTTP(S) origins on `localhost`, `127.0.0.1`, or `[::1]` at any port. Use `*` to allow any origin.
 
-          When HTTP and `WebSocket` share a listener, either `--http.corsdomain` or `--ws.origins` sets the allowed origins for both. If both flags are set, their values must match.
+          When HTTP and `WebSocket` share a listener, either `--http.corsdomain` or `--ws.origins` sets the allowed origins for both. If both flags are set, they must allow the same set of origins.
 
       --ws.api <WS_API>
           Rpc Modules to be configured for the WS server
@@ -498,6 +513,16 @@ RPC:
           Maximum number of filters that can be installed at the same time, across all `eth_newFilter`, `eth_newBlockFilter` and `eth_newPendingTransactionFilter` filters. (0 = no limit)
 
           [default: 10000]
+
+      --rpc.max-filter-addresses <COUNT>
+          Maximum number of distinct addresses in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
+
+      --rpc.max-filter-topics <COUNT>
+          Maximum number of distinct alternatives per topic position in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
 
       --rpc.gascap <GAS_CAP>
           Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.

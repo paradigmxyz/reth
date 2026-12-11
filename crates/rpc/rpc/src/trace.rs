@@ -1,4 +1,4 @@
-use alloy_consensus::BlockHeader as _;
+use alloy_consensus::{BlockHeader as _, Transaction as _};
 use alloy_eips::{BlockId, BlockNumHash};
 use alloy_primitives::{
     map::{HashMap, HashSet},
@@ -23,7 +23,7 @@ use evm2_inspectors::{
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, EvmEnv};
 use reth_primitives_traits::{BlockBody, BlockHeader};
 use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
@@ -32,7 +32,10 @@ use reth_rpc_eth_api::{
     BoundedCallMany, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
-    cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
+    cache::db::apply_block_overrides,
+    error::{EthApiError, RpcInvalidTransactionError},
+    utils::CallManyBudget,
+    EthConfig,
 };
 use reth_storage_api::{BlockNumReader, BlockReader};
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
@@ -131,12 +134,22 @@ where
             .recover_raw_pooled_transaction(&tx)?
             .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
 
+        // The signed gas limit is executed as is, so reject it above the configured RPC gas cap
+        // instead of capping it like the gas of an unsigned call.
+        let call_gas_limit = self.eth_api().call_gas_limit();
+        if call_gas_limit != 0 && tx.gas_limit() > call_gas_limit {
+            return Err(
+                EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooHigh).into()
+            )
+        }
+
         let at = block_id.unwrap_or_default();
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
 
         let tx_env = self.eth_api().evm_config().tx_env(tx);
         self.eth_api()
-            .spawn_with_state_and_env_at_block(at, move |this, mut db, evm_env| {
+            .spawn_with_state_and_env_at_block(at, move |this, mut db, mut evm_env| {
+                evm_env.version_mut().memory_limit = this.evm_memory_limit();
                 let (inspector, res) =
                     this.inspect(&mut db, evm_env, &tx_env, this.tracing_inspector(config))?;
                 inspector
@@ -906,6 +919,7 @@ mod tests {
     use super::*;
     use crate::EthApiBuilder;
     use alloy_consensus::{Header, TxLegacy};
+    use alloy_eips::eip2718::Encodable2718;
     use alloy_genesis::Genesis;
     use alloy_primitives::{bytes, Signature, TxKind};
     use alloy_rpc_types_eth::TransactionRequest;
@@ -924,10 +938,13 @@ mod tests {
         },
         BlockWriter, StageCheckpointWriter,
     };
-    use reth_rpc_eth_types::{builder::config::PendingBlockKind, cache::cache_new_blocks_task};
+    use reth_rpc_eth_types::{
+        builder::config::PendingBlockKind, cache::cache_new_blocks_task, GasCap,
+    };
+    use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_defaults_to_latest() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -971,7 +988,7 @@ mod tests {
         assert_eq!(response["result"], serde_json::to_value(latest).unwrap());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_applies_overrides() {
         let provider = MockEthProvider::default();
         let number = Address::with_last_byte(0x42);
@@ -1035,7 +1052,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_created_account_ignores_seeded_storage() {
         let provider = MockEthProvider::default();
         let sender = Address::with_last_byte(0x11);
@@ -1076,7 +1093,7 @@ mod tests {
         assert_eq!(U256::from_be_slice(&results[1].output), U256::ZERO);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn vm_trace_halts_past_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1110,7 +1127,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_vm_trace_halts_past_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1127,7 +1144,7 @@ mod tests {
             Signature::test_signature(),
         );
         provider.add_account(tx.recover_signer().unwrap(), ExtendedAccount::new(0, U256::ZERO));
-        let raw = Bytes::from(alloy_eips::eip2718::Encodable2718::encoded_2718(&tx));
+        let raw = Bytes::from(tx.encoded_2718());
 
         for max_trace_bytes in [None, Some(1 << 16)] {
             let eth_api = EthApiBuilder::new(
@@ -1162,7 +1179,7 @@ mod tests {
         limit
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_shares_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1207,7 +1224,7 @@ mod tests {
         assert_eq!(err.to_string(), "fatal error: trace recorded byte limit exceeded");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_block_shares_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1298,7 +1315,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_filter_defaults_to_latest() {
         let provider = MockEthProvider::default();
         for number in [1, 2] {
@@ -1339,7 +1356,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_get_selects_tree_paths() {
         let provider = MockEthProvider::default();
         // The root calls 0x43 (which calls 0x44), then calls 0x45.
@@ -1449,7 +1466,7 @@ mod tests {
         assert_eq!(api.trace_get_index(hash, 2).await.unwrap().as_ref(), Some(&traces[2]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_missing_transaction_returns_null() {
         let provider = MockEthProvider::default();
         let eth_api = EthApiBuilder::new(
@@ -1474,7 +1491,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_transaction_includes_transaction_hash() {
         let provider = MockEthProvider::default();
         let tx = TransactionSigned::new_unhashed(
@@ -1542,7 +1559,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn genesis_block_has_no_reward_trace() {
         // Paris is not active at genesis, so blocks after genesis carry block rewards.
         let coinbase = Address::repeat_byte(0x11);
@@ -1661,7 +1678,7 @@ mod tests {
         assert_eq!(trace_order(&paginated), vec![(1, None, true)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_block_vmtrace_includes_root_and_callcode_bytecode() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1765,5 +1782,51 @@ mod tests {
                 assert_eq!(trace.full_trace, individual.full_trace);
             }
         }
+    }
+
+    /// A signed transaction executes with its signed gas limit, so `trace_rawTransaction` rejects
+    /// one above the RPC gas cap. A zero cap disables the check, as it does for calls.
+    #[reth_concurrency::test]
+    async fn trace_raw_transaction_rejects_gas_above_cap() {
+        let gas_limit = 100_001;
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut generators::rng()),
+            reth_ethereum_primitives::Transaction::Legacy(TxLegacy {
+                gas_limit,
+                gas_price: 1,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            }),
+        );
+        let provider = MockEthProvider::default();
+        provider.add_account(
+            tx.recover_signer().unwrap(),
+            ExtendedAccount::new(0, U256::from(10u128.pow(18))),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let trace = |gas_cap| {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_cap(GasCap(gas_cap))
+            .build();
+            let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
+            let raw = tx.encoded_2718().into();
+            async move {
+                api.trace_raw_transaction(raw, HashSet::from_iter([TraceType::Trace]), None).await
+            }
+        };
+
+        let err = trace(gas_limit - 1).await.unwrap_err();
+        assert!(
+            matches!(err.as_invalid_transaction(), Some(RpcInvalidTransactionError::GasTooHigh)),
+            "{err:?}"
+        );
+        trace(gas_limit).await.unwrap();
+        trace(0).await.unwrap();
     }
 }

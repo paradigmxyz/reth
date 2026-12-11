@@ -5,7 +5,10 @@ use crate::{
     Metrics, PruneLimiter, PrunerError, PrunerEvent,
 };
 use alloy_primitives::BlockNumber;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_exex_types::FinishedExExHeight;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_primitives_traits::FastInstant as Instant;
 use reth_provider::{
     DBProvider, DatabaseProviderFactory, PruneCheckpointReader, PruneCheckpointWriter,
@@ -387,7 +390,8 @@ mod tests {
     use reth_provider::test_utils::create_test_provider_factory;
     use reth_prune_types::{PruneMode, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn is_pruning_needed() {
         let provider_factory = create_test_provider_factory();
 
@@ -436,7 +440,8 @@ mod tests {
         assert_eq!(pruner.previous_tip_block_number, Some(0));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn exex_height_preserves_pruning_distance() {
         let tip = 20_000;
         for (finished_height, expected_tip) in [(15_000, 15_000), (tip, tip), (40_000, tip)] {

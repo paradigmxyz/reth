@@ -2,16 +2,16 @@
 
 use alloy_eips::eip7594::BlobCellMask;
 use std::sync::{
-    atomic::{AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 
 /// Shared blob cell custody bitmap for [EIP-8070] sparse blobpool sampling.
 ///
 /// This stores the latest `custodyColumns` value received from
-/// `engine_forkchoiceUpdatedV4`, so network components can align blob cell sampling with the
-/// consensus client's custody set. The value is a lightweight hint for sampling decisions, not a
-/// consensus-critical guard.
+/// `engine_forkchoiceUpdatedV4`, with the data columns once [`Self::latch_data_columns`] is called,
+/// so network components can align blob cell sampling with the consensus client's custody set. The
+/// value is a lightweight hint for sampling decisions, not a consensus-critical guard.
 ///
 /// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
 #[derive(Debug, Clone, Default)]
@@ -26,7 +26,7 @@ impl CellCustody {
     /// updates may briefly expose an in-flight bitmap, which is acceptable because custody is only
     /// used to steer future sampling requests.
     pub fn get(&self) -> BlobCellMask {
-        match self.inner.state.load(Ordering::Relaxed) {
+        let custody = match self.inner.state.load(Ordering::Relaxed) {
             CELL_CUSTODY_NONE => BlobCellMask::default(),
             CELL_CUSTODY_FULL => BlobCellMask::ALL,
             _ => {
@@ -34,20 +34,34 @@ impl CellCustody {
                 let low = self.inner.low.load(Ordering::Relaxed) as u128;
                 BlobCellMask::from_bits((high << 64) | low)
             }
+        };
+        if self.inner.latched.load(Ordering::Relaxed) {
+            return custody.union(BlobCellMask::DATA_COLUMNS)
         }
+        custody
     }
 
-    /// Updates the blob cell custody bitmap.
+    /// Updates the blob cell custody bitmap, which keeps the data columns once
+    /// [`Self::latch_data_columns`] was called.
     pub fn set(&self, custody_columns: BlobCellMask) {
-        match custody_columns.bits() {
-            0 => self.inner.state.store(CELL_CUSTODY_NONE, Ordering::Relaxed),
-            u128::MAX => self.inner.state.store(CELL_CUSTODY_FULL, Ordering::Relaxed),
+        let state = match custody_columns.bits() {
+            0 => CELL_CUSTODY_NONE,
+            u128::MAX => CELL_CUSTODY_FULL,
             custody_columns => {
                 self.inner.high.store((custody_columns >> 64) as u64, Ordering::Relaxed);
                 self.inner.low.store(custody_columns as u64, Ordering::Relaxed);
-                self.inner.state.store(CELL_CUSTODY_CUSTOM, Ordering::Relaxed);
+                CELL_CUSTODY_CUSTOM
             }
-        }
+        };
+        self.inner.state.store(state, Ordering::Relaxed);
+    }
+
+    /// Adds the data columns to the custody for good, whatever [`Self::set`] stores later.
+    /// Called once the consensus client asks the node to build a payload, as EIP-8070 has block
+    /// builders fetch every blob transaction in full: the data columns hold the blobs, which peers
+    /// serve without computing parity cells.
+    pub fn latch_data_columns(&self) {
+        self.inner.latched.store(true, Ordering::Relaxed);
     }
 }
 
@@ -60,6 +74,8 @@ struct CellCustodyInner {
     state: AtomicU8,
     high: AtomicU64,
     low: AtomicU64,
+    // Whether the data columns are added to the stored custody.
+    latched: AtomicBool,
 }
 
 #[cfg(test)]
@@ -73,5 +89,15 @@ mod tests {
             custody.set(mask);
             assert_eq!(custody.get(), mask);
         }
+    }
+
+    #[test]
+    fn latched_custody_keeps_the_data_columns() {
+        let custody = CellCustody::default();
+        custody.latch_data_columns();
+        // A later parity column still counts, with the data columns kept.
+        let parity = BlobCellMask::ALL.difference(BlobCellMask::DATA_COLUMNS).first(1);
+        custody.set(parity);
+        assert_eq!(custody.get(), parity.union(BlobCellMask::DATA_COLUMNS));
     }
 }

@@ -22,7 +22,10 @@ use alloy_rlp::{encode_fixed_size, Decodable};
 use alloy_trie::EMPTY_ROOT_HASH;
 use reth_trie::test_utils::TrieTestHarness;
 use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2Target, TrieNode};
-use reth_trie_sparse::{LeafLookup, LeafLookupError, LeafUpdate, SparseTrie, TrieNodeEpoch};
+use reth_trie_sparse::{
+    LeafLookup, LeafLookupError, LeafUpdate, PersistentArenaParallelSparseTrie,
+    PersistentArenaParallelismThresholds, SparseTrie, TrieNodeEpoch,
+};
 use std::{collections::BTreeMap, iter::once};
 
 mod find_leaf;
@@ -118,9 +121,8 @@ impl SuiteTestHarness {
         retain_updates: bool,
         new_trie: fn() -> T,
     ) -> T {
-        let mut root_nodes = self.root_nodes();
         let mut trie = (new_trie)();
-        trie.set_root(&mut root_nodes, retain_updates).expect("set_root should succeed");
+        trie.set_root(self.root_node(), retain_updates).expect("set_root should succeed");
 
         if !target_keys.is_empty() {
             let mut targets: Vec<ProofV2Target> =
@@ -181,6 +183,37 @@ macro_rules! sparse_trie_tests {
                 }
             )*
         }
+
+        mod persistent_arena_parallel_sparse_trie {
+            use super::*;
+
+            $(
+                #[reth_concurrency::test]
+                fn $test_fn() {
+                    super::$test_fn(PersistentArenaParallelSparseTrie::default);
+                }
+            )*
+        }
+
+        mod persistent_arena_parallel_sparse_trie_always_parallel {
+            use super::*;
+
+            $(
+                #[reth_concurrency::test]
+                fn $test_fn() {
+                    super::$test_fn(|| {
+                        PersistentArenaParallelSparseTrie::default().with_parallelism_thresholds(
+                            PersistentArenaParallelismThresholds {
+                                min_dirty_leaves: 1,
+                                min_revealed_nodes: 1,
+                                min_updates: 1,
+                                min_leaves_for_prune: 1,
+                            },
+                        )
+                    });
+                }
+            )*
+        }
     };
 }
 
@@ -215,7 +248,7 @@ sparse_trie_tests! {
 
     // reveal_nodes
     test_reveal_nodes_empty_slice,
-    test_reveal_nodes_rejects_missing_extension_branch,
+    test_reveal_nodes_rejects_nonbranch_extension_child,
     test_reveal_nodes_single_leaf,
     test_reveal_nodes_idempotent,
     test_reveal_nodes_with_branch_masks,
@@ -227,6 +260,16 @@ sparse_trie_tests! {
     test_insert_then_reveal_does_not_overwrite_branch,
 
     // standard_proofs
+    test_standalone_extensions,
+    test_standalone_extension_embedded_branch,
+    test_standalone_extension_boundary_hydration,
+    test_standalone_extension_pending_update_collapse,
+    test_standalone_extension_parallel_collapse_requires_proof,
+    test_standalone_extension_snapshot_isolation,
+    test_standalone_extension_pending_subtrie_collapse,
+    test_standalone_extension_collapse_across_arenas,
+    test_standalone_extension_prune_and_reveal,
+    test_standalone_extension_split_and_collapse,
     root_extension_branch_pair_preserves_updates,
     nonroot_extension_branch_pair_preserves_updates,
     duplicate_calculator_extension_pairs_preserve_updates,

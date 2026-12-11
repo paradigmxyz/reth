@@ -66,25 +66,19 @@ impl LeafUpdate {
 /// This trait provides a unified interface for the core trie operations needed by
 /// `RevealableSparseTrie`.
 pub trait SparseTrie: Sized + Debug + Send + Sync {
-    /// Reveals the root from a batch produced by the V2 proof calculator.
+    /// Reveals a single root node produced by the V2 proof calculator.
     ///
-    /// `nodes` must contain a node at the empty path. An extension root must be accompanied by
-    /// its branch child in the same batch, including that branch's persistence masks.
-    /// Root nodes may be consumed; remaining nodes can be passed to [`Self::reveal_nodes`].
+    /// `root` must be at the empty path. Descendants, including an extension's branch child,
+    /// are revealed separately with [`Self::reveal_nodes`].
     /// `retain_updates` controls whether trie updates should be tracked.
     ///
-    /// Returns an error if the root cannot be revealed. Standalone hashed extensions are not
-    /// supported.
+    /// Returns an error if the root cannot be revealed.
     ///
     /// # Panics
     ///
-    /// May panic if the trie is not new/cleared, and has already revealed nodes, or if the batch
-    /// does not contain a root at the empty path.
-    fn set_root(
-        &mut self,
-        nodes: &mut [ProofTrieNode],
-        retain_updates: bool,
-    ) -> SparseTrieResult<()>;
+    /// May panic if the trie is not new/cleared, and has already revealed nodes, or if `root`
+    /// is not at the empty path.
+    fn set_root(&mut self, root: ProofTrieNode, retain_updates: bool) -> SparseTrieResult<()>;
 
     /// Configures the trie to retain information about updates.
     ///
@@ -99,10 +93,9 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
 
     /// Reveals one or more trie nodes if they have not been revealed before.
     ///
-    /// The batch must come from the V2 proof calculator, with every extension accompanied by
-    /// its branch child. Attaches nodes where their paths identify blinded nodes in the current
-    /// trie. Nodes already revealed, paths diverging from the trie, and paths naming absent
-    /// children may be skipped.
+    /// The batch must come from the V2 proof calculator. Attaches nodes where their paths
+    /// identify blinded nodes in the current trie. Nodes already revealed, paths diverging from
+    /// the trie, and paths naming absent children may be skipped.
     ///
     /// # Arguments
     ///
@@ -230,8 +223,8 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
     ///
     /// The callback receives `(key, parent)` where `key` is the full 32-byte hashed key
     /// (right-padded with zeros from the blinded path) and `parent` identifies the revealed logical
-    /// parent branch. No known parent indicates that the trie is entirely blind and the proof
-    /// must include the root.
+    /// parent branch. No known parent requests a root-inclusive proof, including when a revealed
+    /// root extension has an opaque backing branch. It does not imply that the trie is blind.
     ///
     /// The callback may be invoked multiple times for the same target across retry loops.
     /// Callers should deduplicate if needed.
@@ -242,6 +235,29 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
         updates: &mut B256Map<LeafUpdate>,
         proof_required_fn: impl FnMut(B256, ProofV2TargetParent),
     ) -> SparseTrieResult<()>;
+
+    /// Returns an independently writable snapshot of the current trie.
+    ///
+    /// Use this before applying different changes to two tries that start from the same state.
+    /// This does not hash the trie: a dirty root stays dirty, and a cached root retains its hash
+    /// and modification epoch. Subsequent changes to either trie do not affect the other.
+    ///
+    /// Both tries start with the same accumulated updates. Taking updates from one does not drain
+    /// the other. When persisting updates from a shared history with [`Self::take_updates`], apply
+    /// those common updates only once.
+    ///
+    /// The default calls [`Clone::clone`], so the method is available only when `Self: Clone`.
+    /// An implementation can override this to share unchanged node storage and copy nodes when
+    /// they are modified, rather than eagerly copying all node data. Such sharing can make a
+    /// snapshot cheaper than a deep clone, but can also retain storage held by other live versions.
+    /// The mutable receiver lets an implementation prepare the source for sharing without changing
+    /// its logical state. The time and memory costs depend on the implementation.
+    fn snapshot(&mut self) -> Self
+    where
+        Self: Clone,
+    {
+        self.clone()
+    }
 }
 
 /// Tracks modifications to the sparse trie structure.

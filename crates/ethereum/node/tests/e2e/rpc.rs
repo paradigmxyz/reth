@@ -18,11 +18,11 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     error::EthRpcErrorCode,
     state::{AccountOverride, StateOverride},
-    AccessListResult, TransactionRequest,
+    AccessListResult, TransactionReceipt, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
     CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethDefaultTracingOptions,
-    GethTrace,
+    GethTrace, TraceResult,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
@@ -80,7 +80,7 @@ alloy_sol_types::sol! {
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rpc_shares_sender_recovery_cache_with_execution() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
     let (node, _) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
@@ -111,7 +111,7 @@ async fn inject_blob_transaction(
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_block_access_list_lookup_semantics() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -136,7 +136,7 @@ async fn test_block_access_list_lookup_semantics() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
     for (cache_computed, prewarm) in [(false, false), (true, false), (false, true)] {
         let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
@@ -203,7 +203,7 @@ async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_fee_history() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -275,7 +275,7 @@ async fn test_fee_history() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -315,7 +315,8 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     let mut subscription =
         client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
 
-    let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    let traced =
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(traced.block, U256::from(2));
     let expected = provider
         .debug_trace_block_by_number(
@@ -326,14 +327,108 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     assert_eq!(expected.len(), 2, "both transactions must be traced");
     assert_eq!(traced.traces, expected.into_iter().map(Some).collect::<Vec<_>>());
 
-    let terminal = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    let terminal =
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(terminal.block, U256::from(3));
     assert!(terminal.traces.is_empty());
 
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
+async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_node_config_modifier(|mut config| {
+            config.rpc.rpc_state_cache.cache_computed_bals = true;
+            config
+        })
+        .with_rpc_modifier(|rpc| rpc.with_ws().with_ws_api(RpcModuleSelection::All))
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // Init code made of `PUSH0 PUSH0 LOG0` repeats and `STOP` emits logs and deploys no code. Two
+    // logs in the first transaction keep log indices apart from transaction indices.
+    let emit_logs = |code: &'static [u8]| {
+        TransactionRequest::default()
+            .with_deploy_code(Bytes::from_static(code))
+            .with_gas_limit(100_000)
+    };
+    let first =
+        provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xa0, 0x00])).await?;
+    let second = provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x00])).await?;
+    node.advance_block().await?;
+    let first = first.successful_receipt().await?;
+    let second = second.successful_receipt().await?;
+    assert_eq!(first.block_hash, second.block_hash);
+    let log_indices = |receipt: &TransactionReceipt| {
+        receipt.inner.logs().iter().map(|log| log.log_index.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(log_indices(&first), [0, 1]);
+    assert_eq!(log_indices(&second), [2]);
+
+    let block_hash = second.block_hash.unwrap();
+    let cache = node.rpc.inner.eth_api().cache();
+    for use_bal in [false, true] {
+        if use_bal {
+            assert!(provider.get_block_access_list(block_hash.into()).await?.is_some());
+        }
+        assert_eq!(
+            cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap().1.is_some(),
+            use_bal
+        );
+
+        for receipt in [&first, &second] {
+            let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+            let GethTrace::CallTracer(frame) =
+                provider.debug_trace_transaction(receipt.transaction_hash, opts).await?
+            else {
+                panic!("expected call trace")
+            };
+            let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+            assert_eq!(indices, log_indices(receipt), "BAL: {use_bal}");
+        }
+    }
+
+    let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let block_number = second.block_number.unwrap();
+    let traces = provider
+        .debug_trace_block_by_number(BlockNumberOrTag::Number(block_number), opts.clone())
+        .await?;
+    assert_eq!(traces.len(), 2);
+    for (trace, receipt) in traces.iter().zip([first, second]) {
+        let TraceResult::Success { result: GethTrace::CallTracer(frame), .. } = trace else {
+            panic!("expected call trace")
+        };
+        let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+        assert_eq!(indices, log_indices(&receipt));
+    }
+
+    // `traceChain` traces the blocks after the start block with its own replay loop.
+    let client = node.inner.rpc_server_handle().ws_client().await.unwrap();
+    let mut subscribe = client.request::<_, B256>(
+        "debug_subscribe",
+        (
+            "traceChain",
+            BlockNumberOrTag::Number(block_number - 1),
+            BlockNumberOrTag::Number(block_number),
+            opts,
+        ),
+    );
+    subscribe.set_is_subscription();
+    let mut subscription =
+        client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
+    let traced =
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    assert_eq!(traced.block, U256::from(block_number));
+    assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -380,7 +475,7 @@ async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> 
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -437,7 +532,7 @@ async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -525,7 +620,7 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_flashbots_validate_v3() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -592,7 +687,7 @@ async fn test_flashbots_validate_v3() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_flashbots_validate_v4() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -661,7 +756,7 @@ async fn test_flashbots_validate_v4() -> eyre::Result<()> {
 }
 
 // Keep blob JSON decoding off the test thread's deeper debug stack.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_flashbots_validate_v5() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -726,7 +821,7 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
 }
 
 // Keep blob JSON decoding off the test thread's deeper debug stack.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_flashbots_validate_v6() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -834,7 +929,7 @@ async fn test_flashbots_validate_v6() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_estimate_gas_basic_transfers_post_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -921,7 +1016,7 @@ fn update_block_hash_v6(request: &mut BuilderBlockValidationRequestV6) -> eyre::
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_eth_config() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -953,7 +1048,7 @@ async fn test_eth_config() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
     // eth_config reads the canonical header, and a node starts with the head stored in its
     // database: store a head on each side of the fork without syncing the testnet. The head is
@@ -1035,7 +1130,7 @@ async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/19765>
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_admin_external_ip() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1070,7 +1165,7 @@ async fn test_admin_external_ip() -> eyre::Result<()> {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/27867>
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1096,7 +1191,7 @@ async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1138,7 +1233,7 @@ async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled() -> eyre::Result<()>
 {
     reth_tracing::init_test_tracing();
@@ -1182,7 +1277,7 @@ async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled(
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_advance_until_receipt() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1204,7 +1299,7 @@ async fn test_advance_until_receipt() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_advance_while_send_raw_transaction_sync() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1225,7 +1320,7 @@ async fn test_advance_while_send_raw_transaction_sync() -> eyre::Result<()> {
 /// Calls never go into a block, so `eth_call` and the call tracers lift the EIP-7825 transaction
 /// gas cap, which Amsterdam's EIP-8037 turns into an execution gas cap. `eth_createAccessList`
 /// prepares a transaction, so it keeps the execution gas cap under Amsterdam.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn eth_call_lifts_execution_gas_cap_under_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1295,7 +1390,7 @@ async fn eth_call_lifts_execution_gas_cap_under_amsterdam() -> eyre::Result<()> 
 
 /// The EIP-8037 total transaction gas cap of `2^32 - 1` does not apply to calls either, so the
 /// default gas limit is the RPC gas cap.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn eth_call_without_gas_with_max_rpc_gas_cap() -> eyre::Result<()> {
     let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Amsterdam)
         .with_rpc_modifier(|mut rpc| {
@@ -1327,7 +1422,7 @@ async fn eth_call_without_gas_with_max_rpc_gas_cap() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_test_account_tx_builder() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1366,7 +1461,7 @@ async fn test_test_account_tx_builder() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_mine() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1449,7 +1544,7 @@ async fn test_mine() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_mine_signed() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -1500,7 +1595,7 @@ async fn test_mine_signed() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
     let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
     let provider = node.rpc_provider();

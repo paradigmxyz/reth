@@ -40,6 +40,7 @@ pub trait EstimateCall: Call {
     ///  - `disable_eip3607` is set to `true`
     ///  - `disable_base_fee` is set to `true`
     ///  - `disable_fee_charge` is set to `true`
+    ///  - `memory_limit` is set to [`Call::evm_memory_limit`]
     ///  - `nonce` is set to `None`
     fn estimate_gas_with<S>(
         &self,
@@ -65,6 +66,8 @@ pub trait EstimateCall: Call {
         evm_env.version_mut().features.remove(
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
+
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
 
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.as_mut().take_nonce();
@@ -274,6 +277,11 @@ pub trait EstimateCall: Call {
     }
 
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the estimate is done,
+    /// even if the returned future is dropped. `eth_estimateGas`, `eth_fillTransaction` and
+    /// `eth_sendTransaction` take no permit of their own, so overrides must do the same to stay
+    /// under `--rpc.max-blocking-io-requests`.
     fn estimate_gas_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -284,7 +292,12 @@ pub trait EstimateCall: Call {
         Self: LoadPendingBlock,
     {
         async move {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
             self.spawn_blocking_io_with_state_and_env(at, move |this, state, evm_env| {
+                let _permit = permit;
                 EstimateCall::estimate_gas_with(
                     &this,
                     evm_env,

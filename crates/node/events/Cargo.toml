@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-storage-api = { workspace = true, features = ["std"] }
 reth-network-api.workspace = true
@@ -38,3 +39,8 @@ tracing.workspace = true
 # misc
 pin-project.workspace = true
 derive_more.workspace = true
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-stages/fuzz",
+]

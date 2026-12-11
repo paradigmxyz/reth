@@ -19,7 +19,9 @@ pub mod ext;
 pub mod filter;
 pub mod helpers;
 pub mod node;
+mod proof_params;
 pub mod pubsub;
+mod reward_percentiles;
 mod simulate;
 pub mod types;
 
@@ -30,11 +32,13 @@ pub use ext::L2EthApiExtServer;
 pub use filter::{EngineEthFilter, EthFilterApiServer, QueryLimits};
 pub use helpers::config::EthConfigApiServer;
 pub use node::{RpcNodeCore, RpcNodeCoreExt};
+pub use proof_params::{BoundedProofTargets, BoundedStorageKeys, BoundedStorageRequests};
 pub use pubsub::EthPubSubApiServer;
 pub use reth_rpc_convert::*;
 pub use reth_rpc_eth_types::error::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError,
 };
+pub use reward_percentiles::BoundedRewardPercentiles;
 pub use types::{EthApiTypes, FullEthApiTypes, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction};
 
 use reth_trie_common as _;

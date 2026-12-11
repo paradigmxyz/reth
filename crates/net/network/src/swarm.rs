@@ -23,7 +23,6 @@ use std::{
 };
 use tracing::trace;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// Contains the connectivity related state of the network.
 ///
 /// A swarm emits [`SwarmEvent`]s when polled.
@@ -46,7 +45,26 @@ use tracing::trace;
 /// [`StateFetcher`], which receives request objects from the client interfaces responsible for
 /// downloading headers and bodies.
 ///
-/// `include_mmd!("docs/mermaid/swarm.mmd`")
+/// ```mermaid
+/// graph TB
+///    connections(TCP Listener)
+///    Discovery[(Discovery)]
+///    fetchRequest(Client Interfaces)
+///    Sessions[(SessionManager)]
+///    SessionTask[(Peer Session)]
+///    State[(State)]
+///    StateFetch[(State Fetcher)]
+///  connections --> |incoming| Sessions
+///  State --> |initiate outgoing| Sessions
+///  Discovery --> |update peers| State
+///  Sessions --> |spawns| SessionTask
+///  SessionTask <--> |handle state requests| State
+///  fetchRequest --> |request Headers, Bodies| StateFetch
+///  State --> |poll pending requests| StateFetch
+/// ```
+///
+/// [`TcpStream`]: tokio::net::TcpStream
+/// [`StateFetcher`]: crate::fetch::StateFetcher
 #[derive(Debug)]
 #[must_use = "Swarm does nothing unless polled"]
 pub(crate) struct Swarm<N: NetworkPrimitives = EthNetworkPrimitives> {

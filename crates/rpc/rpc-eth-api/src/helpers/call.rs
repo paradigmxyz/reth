@@ -51,6 +51,11 @@ pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, 
 /// the `eth_` namespace.
 pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the estimate is done,
+    /// even if the returned future is dropped. `eth_estimateGas`, `eth_fillTransaction` and
+    /// `eth_sendTransaction` take no permit of their own, so overrides must do the same to stay
+    /// under `--rpc.max-blocking-io-requests`.
     fn estimate_gas_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -148,9 +153,11 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // Always disable EIP-3607
                     evm_env.version_mut().features.remove(evm2::EvmFeatures::EIP3607);
 
-                    // EIP-7825's transaction gas cap is only active with Amsterdam's
-                    // regular/state-gas accounting, and only in validation mode. Without
-                    // validation the whole gas limit is execution gas.
+                    evm_env.version_mut().memory_limit = this.evm_memory_limit();
+
+                    // EIP-7825 caps the transaction gas limit from Osaka. Before Amsterdam, it is
+                    // lifted so the default gas limit, the remaining block gas, is valid. From
+                    // Amsterdam, EIP-8037 limits it to execution gas, and validation keeps it.
                     if !validation || !evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
                         evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
                     }
@@ -382,7 +389,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     }
 
                     let mut bundle_results = Vec::with_capacity(transactions.len());
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     // transact all transactions in the bundle
                     for (tx_index, tx) in transactions.into_iter().enumerate() {
@@ -392,11 +404,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                         // Apply overrides, state overrides are only applied for the first tx in the
                         // request
-                        let overrides =
-                            EvmOverrides::new(state_override.take(), block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_override.take());
 
                         let (current_evm_env, mut prepared_tx) = this
-                            .prepare_call_env(evm_env.clone(), tx, &mut db, overrides)
+                            .prepare_call_env(bundle_evm_env.clone(), tx, &mut db, overrides)
                             .map_err(|err| {
                                 Self::Error::from_eth_err(EthApiError::call_many_error(
                                     bundle_index,

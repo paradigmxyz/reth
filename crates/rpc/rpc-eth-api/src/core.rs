@@ -5,7 +5,8 @@ use crate::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
     simulate::parse_simulate_payload,
-    BoundedCallMany, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, BoundedProofTargets, BoundedRewardPercentiles, BoundedStorageKeys,
+    BoundedStorageRequests, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -193,7 +194,10 @@ pub trait EthApi<
     ) -> RpcResult<Option<T>>;
 
     /// Returns all transactions in the local pending pool.
-    #[method(name = "pendingTransactions")]
+    ///
+    /// Converting and serializing the whole pending subpool scales with its size, so the call runs
+    /// on the blocking pool instead of an async worker.
+    #[method(name = "pendingTransactions", blocking)]
     fn pending_transactions(&self) -> RpcResult<Vec<T>>;
 
     /// Returns the receipt of a transaction by transaction hash.
@@ -217,7 +221,7 @@ pub trait EthApi<
     #[method(name = "getStorageValues")]
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>>;
 
@@ -341,12 +345,14 @@ pub trait EthApi<
     /// Returns transaction base fee per gas and effective priority fee per gas for the
     /// requested/supported block range. The returned Fee history for the returned block range
     /// can be a subsection of the requested range if not all blocks are available.
+    /// [`BoundedRewardPercentiles`] applies the RPC decoding cap before block-range handling,
+    /// including when `block_count` is zero.
     #[method(name = "feeHistory")]
     async fn fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory>;
 
     /// Returns whether the client is actively mining new blocks.
@@ -413,7 +419,7 @@ pub trait EthApi<
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -421,7 +427,7 @@ pub trait EthApi<
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 
@@ -716,11 +722,11 @@ where
     /// Handler for: `eth_getStorageValues`
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_getStorageValues");
-        Ok(EthState::storage_values(self, requests, block_number).await?)
+        Ok(EthState::storage_values(self, requests.0, block_number).await?)
     }
 
     /// Handler for: `eth_getTransactionCount`
@@ -793,7 +799,6 @@ where
         request: RpcTxReq<T::NetworkTypes>,
     ) -> RpcResult<FillTransaction<TxTy<T::Primitives>>> {
         trace!(target: "rpc::eth", ?request, "Serving eth_fillTransaction");
-        let _permit = self.acquire_owned_blocking_io().await;
         Ok(EthTransactions::fill_transaction(self, request).await?)
     }
 
@@ -828,7 +833,6 @@ where
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<U256> {
         trace!(target: "rpc::eth", ?request, ?block_number, "Serving eth_estimateGas");
-        let _permit = self.acquire_owned_blocking_io().await;
         Ok(EthCall::estimate_gas_at(
             self,
             request,
@@ -885,8 +889,9 @@ where
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory> {
+        let reward_percentiles = reward_percentiles.map(|percentiles| percentiles.0);
         trace!(target: "rpc::eth", ?block_count, ?newest_block, ?reward_percentiles, "Serving eth_feeHistory");
         Ok(EthFees::fee_history(self, block_count.to(), newest_block, reward_percentiles).await?)
     }
@@ -965,21 +970,21 @@ where
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse> {
         trace!(target: "rpc::eth", ?address, ?keys, ?block_number, "Serving eth_getProof");
-        Ok(EthState::get_proof(self, address, keys, block_number)?.await?)
+        Ok(EthState::get_proof(self, address, keys.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getMultiProof`
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>> {
         trace!(target: "rpc::eth", ?targets, ?block_number, "Serving eth_getMultiProof");
-        Ok(EthState::get_multi_proof(self, targets, block_number)?.await?)
+        Ok(EthState::get_multi_proof(self, targets.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getAccountInfo`

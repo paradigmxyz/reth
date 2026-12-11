@@ -107,7 +107,7 @@ where
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_inspect) for more details
     ///
     /// Handler for `txpool_inspect`
-    async fn txpool_inspect(&self) -> RpcResult<TxpoolInspect> {
+    fn txpool_inspect(&self) -> RpcResult<TxpoolInspect> {
         trace!(target: "rpc::eth", "Serving txpool_inspect");
 
         #[inline]
@@ -152,7 +152,7 @@ where
     ///
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_content) for more details
     /// Handler for `txpool_content`
-    async fn txpool_content(&self) -> RpcResult<TxpoolContent<RpcTransaction<Eth::Network>>> {
+    fn txpool_content(&self) -> RpcResult<TxpoolContent<RpcTransaction<Eth::Network>>> {
         trace!(target: "rpc::eth", "Serving txpool_content");
         self.content().map_err(Into::into)
     }
@@ -175,7 +175,7 @@ mod tests {
         TransactionOrigin,
     };
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn content_from_matches_content() {
         let senders = [Address::with_last_byte(1), Address::with_last_byte(2)];
 

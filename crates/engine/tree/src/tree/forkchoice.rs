@@ -111,12 +111,25 @@ where
 
         if !self.backfill_sync_state.is_idle() {
             // Forward the head and finalized block, since a long-running backfill such as snap
-            // must follow them. A run awaiting revalidation has not started and reads the latest
-            // forkchoice when it does.
+            // must follow them, and the backfill target, which a stalled pipeline moves to. A run
+            // awaiting revalidation has not started and reads the latest forkchoice when it does.
             if self.backfill_sync_state.is_pending() || self.backfill_sync_state.is_active() {
-                self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(
-                    state.head_block_hash,
-                )));
+                // Without finality a run starts at the head (optimistic sync), so it follows the
+                // head too.
+                let target = self.backfill_target_hash(state);
+                let mut backfill_target =
+                    if target.is_zero() { state.head_block_hash } else { target };
+                // The engine starts no run for a block the node already has, and a repair run
+                // must finish the blocks on disk first, so a running one keeps its target.
+                if self.backfill_repair ||
+                    self.provider.header_by_hash_or_number(backfill_target.into())?.is_some()
+                {
+                    backfill_target = B256::ZERO;
+                }
+                self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets {
+                    head: state.head_block_hash,
+                    backfill_target,
+                }));
                 self.forward_finalized(state.finalized_block_hash);
             }
             // We can only process new forkchoice updates if the pipeline is idle, since it requires
