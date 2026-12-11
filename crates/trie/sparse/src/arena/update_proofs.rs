@@ -6,6 +6,10 @@
 //! cached node holds its MPT reference, except for nodes on the cursor's stack that sit below a
 //! dirty entry. Popping that dirty entry dirties its parent, so once the cursor is drained the
 //! cache is coherent everywhere ([`coherent`]), which is what [`super::hash_trie`] requires.
+//!
+//! [`sub_inv`] is what holds between calls: the subtrie is a labelled tree rooted at its path with
+//! complete leaves and a coherent cache. The update loop turns it into [`upd_inv`] by resetting
+//! the cursor and back by draining it, and hashing keeps it.
 
 use super::{
     cached_bytes, child_ref_of, child_shape, coherent,
@@ -13,9 +17,9 @@ use super::{
         branch_idx_spec, ext_key_len, lemma_pop_shape, link_at, pop_dirties, pop_nodes, pop_req,
         stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry, SeekResult,
     },
-    is_cached, node_shape, node_state_spec, ref_measure, ref_spec, same_shape, shape_eq,
+    evolves, is_cached, node_shape, node_state_spec, ref_measure, ref_spec, same_shape, shape_eq,
     short_key_of, trie_shape, ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild,
-    NodeArena,
+    Index, NodeArena,
 };
 use alloy_trie::verus::{
     mask::{bit, lemma_popc_below_strict, popc_below},
@@ -760,6 +764,125 @@ pub(super) open spec fn seek_result(a: NodeArena, c: ArenaCursor, fp: Nibbles, r
         SeekResult::RevealedSubtrie => node is Subtrie,
         SeekResult::Blinded => true,
     }
+}
+
+/// What holds of a subtrie's arena between operations, for its root at slot `root` whose path is
+/// `plen` nibbles long: [`upd_inv`]'s conditions on the nodes, with a coherent cache.
+pub(super) open spec fn sub_inv_at(a: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: nat, plen: nat) -> bool {
+    &&& a.wf()
+    &&& a.nodes_view().contains_key(root)
+    &&& trie_shape(a, dm)
+    &&& dm[root] == plen
+    &&& parents_ok(a, pm)
+    &&& !pm.contains_key(root)
+    &&& leaves_full(a, dm)
+    &&& real_nodes(a)
+    &&& coherent(a, dm)
+}
+
+/// [`sub_inv_at`] holds for some labelling and parent map. [`super::leaf_update::apply_leaf_updates`]
+/// and [`super::hash_trie`] keep it.
+pub(super) open spec fn sub_inv(a: NodeArena, root: Index, plen: nat) -> bool {
+    exists|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a, w.0, w.1, root.slot(), plen)
+}
+
+pub(super) proof fn lemma_sub_some(a: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: Index, plen: nat)
+    requires
+        sub_inv_at(a, dm, pm, root.slot(), plen),
+    ensures
+        sub_inv(a, root, plen),
+{
+    assert(sub_inv_at(a, (dm, pm).0, (dm, pm).1, root.slot(), plen));
+}
+
+/// A cursor reset onto the root of a subtrie that keeps [`sub_inv`] starts the update loop with
+/// [`upd_inv`].
+pub(super) proof fn lemma_reset_inv(a: NodeArena, c: ArenaCursor, root: Index, plen: nat)
+    requires
+        sub_inv(a, root, plen),
+        c.wf(),
+        !c.pending_pop(),
+        c.entries().len() == 1,
+        c.entries()[0].idx() == root,
+        c.entries()[0].plen() == plen,
+    ensures
+        upd_inv_some(a, c),
+{
+    let w = choose|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a, w.0, w.1, root.slot(), plen);
+    let dm = w.0;
+    let pm = w.1;
+    let s = c.entries();
+    assert(stack_labeled(a, s, dm));
+    assert(stack_linked(a, c));
+    assert(coh(a, dm, s));
+    lemma_upd_some(a, c, dm, pm);
+}
+
+/// Once the cursor is drained, the subtrie keeps [`sub_inv`] again.
+pub(super) proof fn lemma_drained_sub(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        c.entries().len() == 1,
+    ensures
+        sub_inv(a, c.entries()[0].idx(), c.entries()[0].plen()),
+{
+    lemma_drained_coherent(a, c, dm, pm);
+    assert(stack_labeled(a, c.entries(), dm));
+    assert(c.entries()[0] == c.entries()[0]);
+    lemma_sub_some(a, dm, pm, c.entries()[0].idx(), c.entries()[0].plen());
+}
+
+/// Changing only states and trie-update masks keeps every leaf full.
+pub(super) proof fn lemma_leaves_shape(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>)
+    requires
+        leaves_full(a, dm),
+        same_shape(a, a2),
+    ensures
+        leaves_full(a2, dm),
+{
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && a2.nodes_view()[i] is Leaf
+        implies dm[i] + short_key_of(a2.nodes_view()[i]).len() == 64 by {
+        assert(a.nodes_view().contains_key(i));
+        assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    }
+}
+
+/// What [`super::hash_trie`] ensures about the shape once its walk is done: it changed only states
+/// and trie-update masks, so leaves stay full, and a subtrie that kept [`sub_inv`] still does.
+pub(super) proof fn lemma_hash_done(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, root: Index, plen: nat)
+    requires
+        evolves(a, a2),
+        leaves_full(a, dm),
+        a2.wf(),
+        a2.nodes_view().contains_key(root.slot()),
+        trie_shape(a2, dm),
+        coherent(a2, dm),
+        dm[root.slot()] == plen,
+    ensures
+        same_shape(a, a2),
+        leaves_full(a2, dm),
+        sub_inv(a, root, plen) ==> sub_inv(a2, root, plen),
+{
+    lemma_leaves_shape(a, a2, dm);
+    if sub_inv(a, root, plen) {
+        let w = choose|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a, w.0, w.1, root.slot(), plen);
+        let pm = w.1;
+        assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies node_parents(a2, pm, i)
+            && real_node(a2.nodes_view()[i]) by {
+            assert(a.nodes_view().contains_key(i));
+            assert(node_parents(a, pm, i));
+            assert(real_node(a.nodes_view()[i]));
+            assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+        }
+        assert(!pm.contains_key(root.slot()));
+        lemma_sub_some(a2, dm, pm, root, plen);
+    }
+}
+
+/// A leaf update's path is 64 nibbles long and starts with the subtrie's path.
+pub(super) open spec fn update_path_ok(full_path: Nibbles, path: Nibbles) -> bool {
+    &&& nibbles(full_path).len() == 64
+    &&& nibbles(full_path).take(nibbles(path).len() as int) == nibbles(path)
 }
 
 } // verus!

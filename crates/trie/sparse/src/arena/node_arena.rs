@@ -144,6 +144,18 @@ impl NodeArena {
         self.get(idx).is_some()
     }
 
+    /// Returns whether [`Self::insert`] can hand out `n` more slots.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+        ensures
+            r == (self.room() >= n),
+    ))]
+    pub(super) const fn has_room(&self, n: usize) -> bool {
+        let free = self.free.len();
+        free >= n || BranchChild::BLINDED as usize - self.nodes.len() >= n - free
+    }
+
     /// Returns the number of occupied slots.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires

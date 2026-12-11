@@ -6,13 +6,16 @@
 //! the cache coherent, which is what [`super::hash_trie`] requires.
 
 use super::{
-    bytes_to_vec,
+    add_counter_deltas, bytes_to_vec,
     cursor::{branch_idx, ArenaCursor, SeekResult},
-    has_blinded_branch, insert_leaf_child, remove_revealed_leaf, split_and_insert_leaf,
-    update_leaf_value, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena,
-    SubtrieCounterDeltas, UpsertLeafResult,
+    has_blinded_branch, insert_leaf_child, remove_revealed_leaf, request_blinded_proof,
+    request_sibling_proof, split_and_insert_leaf, update_leaf_value, ArenaRequiredProof,
+    ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena, SubtrieCounterDeltas,
+    UpsertLeafResult,
 };
-use crate::SparseTrieUpdates;
+use crate::{LeafUpdate, SparseTrieUpdates};
+use alloc::vec::Vec;
+use alloy_primitives::B256;
 use reth_trie_common::Nibbles;
 #[cfg(verus_keep_ghost)]
 use {
@@ -27,8 +30,8 @@ use {
         split_inv::lemma_split_inv,
         split_req, trie_shape,
         update_proofs::{
-            leaves_full, lemma_upd_some, lemma_upd_wit, real_nodes, seek_result, upd_inv,
-            upd_inv_some, upd_wit,
+            leaves_full, lemma_drained_sub, lemma_reset_inv, lemma_upd_some, lemma_upd_wit,
+            real_nodes, seek_result, sub_inv, upd_inv, upd_inv_some, upd_wit, update_path_ok,
         },
         ExtensionChild,
     },
@@ -491,5 +494,119 @@ pub(super) fn apply_leaf_update(
             num_leaves_delta: 0,
             num_dirty_leaves_delta: 0,
         }),
+    }
+}
+
+/// The value a leaf update writes: the new value (empty to remove the leaf), or `None` for a
+/// leaf that is only touched.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+const fn leaf_update_value(update: &LeafUpdate) -> Option<&[u8]> {
+    match update {
+        LeafUpdate::Changed(value) => Some(value.as_slice()),
+        LeafUpdate::Touched => None,
+    }
+}
+
+/// Panics unless [`NodeArena::insert`] can hand out `n` more slots.
+///
+/// TRUSTED: Verus requires every panic to be unreachable, so this check, a call to the verified
+/// [`NodeArena::has_room`], is external.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        arena.wf(),
+    ensures
+        arena.room() >= n,
+))]
+fn assert_room(arena: &NodeArena, n: usize) {
+    assert!(arena.has_room(n), "arena has no room for {n} more nodes");
+}
+
+/// Applies a subtrie's sorted leaf updates in order with [`apply_leaf_update`], adding each one's
+/// counter deltas or recording the proof it needs, then drains the cursor.
+///
+/// Verus proves the loop keeps [`sub_inv`]: a subtrie whose revealed nodes form a labelled tree
+/// with a coherent cache still does afterwards, which is what [`super::hash_trie`] requires and
+/// keeps.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        sub_inv(*old(arena), *old(root), nibbles(path).len()),
+        old(cursor).wf(),
+        old(cursor).entries().len() <= 1,
+        !old(cursor).pending_pop(),
+        forall|k: int| 0 <= k < sorted_updates@.len()
+            ==> #[trigger] update_path_ok(sorted_updates@[k].1, path),
+    ensures
+        sub_inv(*final(arena), *final(root), nibbles(path).len()),
+))]
+pub(super) fn apply_leaf_updates(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: &mut Index,
+    path: Nibbles,
+    sorted_updates: &[(B256, Nibbles, LeafUpdate)],
+    updates: &mut Option<SparseTrieUpdates>,
+    required_proofs: &mut Vec<(usize, ArenaRequiredProof)>,
+    num_leaves: &mut u64,
+    num_dirty_leaves: &mut u64,
+) {
+    cursor.reset(arena, *root, path);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_reset_inv(*arena, *cursor, *root, nibbles(path).len());
+        assert(nibbles(path).take(nibbles(path).len() as int) =~= nibbles(path));
+    }
+    let mut idx = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            idx <= sorted_updates@.len(),
+            upd_inv_some(*arena, *cursor),
+            cursor.entries()[0].idx() == *root,
+            cursor.entries()[0].plen() == nibbles(path).len(),
+            nibbles(cursor.path_spec()).take(nibbles(path).len() as int) == nibbles(path),
+            forall|k: int| 0 <= k < sorted_updates@.len()
+                ==> #[trigger] update_path_ok(sorted_updates@[k].1, path),
+        decreases sorted_updates@.len() - idx,
+    ))]
+    while idx < sorted_updates.len() {
+        let update = &sorted_updates[idx];
+        let full_path = &update.1;
+        assert_room(arena, 3);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(update_path_ok(sorted_updates@[idx as int].1, path));
+        }
+        let step = apply_leaf_update(
+            arena,
+            cursor,
+            root,
+            full_path,
+            leaf_update_value(&update.2),
+            updates,
+        );
+        match step {
+            LeafUpdateStep::Applied(deltas) => {
+                add_counter_deltas(num_leaves, num_dirty_leaves, deltas);
+            }
+            LeafUpdateStep::NeedsProof(find_result) => {
+                request_blinded_proof(arena, cursor, idx, update, find_result, required_proofs);
+            }
+            LeafUpdateStep::NeedsSiblingProof => {
+                request_sibling_proof(arena, cursor, idx, full_path, required_proofs);
+            }
+        }
+        idx += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a1 = *arena;
+        let ghost c1 = *cursor;
+    }
+    cursor.drain(arena);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_drained_sub(*arena, *cursor, upd_wit(a1, c1).0, upd_wit(a1, c1).1);
     }
 }

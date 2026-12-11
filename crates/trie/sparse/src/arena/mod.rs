@@ -30,7 +30,6 @@ use cursor::{
     link_at, num_children, parent_branch_slot, pop_dirties, pop_req, pushed_link, stack_labeled,
     stack_linked, start_of, walked, ArenaCursorStackEntry,
 };
-use leaf_update::LeafUpdateStep;
 use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
 
@@ -62,6 +61,7 @@ use {
         rlp::*,
     },
     node_arena::tag_bound,
+    update_proofs::{leaves_full, lemma_hash_done, sub_inv},
     vstd::prelude::*,
 };
 
@@ -599,15 +599,18 @@ fn record_branch_update(
         !(old(arena).nodes_view()[root.slot()] is Free),
         subtries_cached(*old(arena)),
         exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm) && coherent(*old(arena), dm)
-            && dm[root.slot()] == nibbles(base_path).len(),
+            && dm[root.slot()] == nibbles(base_path).len() && leaves_full(*old(arena), dm),
         old(cursor).entries().len() <= 1,
         !old(cursor).pending_pop(),
     ensures
         final(arena).wf(),
         subtries_cached(*final(arena)),
         exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*final(arena), dm) && coherent(*final(arena), dm)
-            && dm[root.slot()] == nibbles(base_path).len()
+            && dm[root.slot()] == nibbles(base_path).len() && leaves_full(*final(arena), dm)
             && rlp_node_bytes(r) == ref_spec(*old(arena), dm, root.slot()),
+        same_shape(*old(arena), *final(arena)),
+        sub_inv(*old(arena), root, nibbles(base_path).len())
+            ==> sub_inv(*final(arena), root, nibbles(base_path).len()),
 ))]
 fn hash_trie(
     arena: &mut NodeArena,
@@ -622,7 +625,8 @@ fn hash_trie(
     #[cfg(verus_keep_ghost)]
     proof_decl! {
         let ghost dm = choose|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm)
-            && coherent(*old(arena), dm) && dm[root.slot()] == nibbles(base_path).len();
+            && coherent(*old(arena), dm) && dm[root.slot()] == nibbles(base_path).len()
+            && leaves_full(*old(arena), dm);
         let ghost a0 = *old(arena);
         assert(evolves(a0, a0));
     }
@@ -637,6 +641,7 @@ fn hash_trie(
         proof! {
             lemma_ext_step(a0, *arena, dm, root, new_epoch);
             lemma_ref_eq(a0, *arena, dm, root.slot());
+            lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
         }
         let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
         else {
@@ -659,6 +664,7 @@ fn hash_trie(
                     implies is_cached(arena.nodes_view()[i]) by {
                     assert(a0.nodes_view().contains_key(i));
                 }
+                lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
             }
             return rlp_node;
         }
@@ -677,6 +683,7 @@ fn hash_trie(
                     assert(a0.nodes_view().contains_key(i));
                 }
                 lemma_ref_eq(a0, *arena, dm, root.slot());
+                lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
             }
             return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
         }
@@ -684,6 +691,10 @@ fn hash_trie(
             if let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
             {
                 let rlp_node = rlp_node.clone();
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                }
                 return rlp_node;
             }
         }
@@ -824,6 +835,7 @@ fn hash_trie(
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_ref_eq(a0, *arena, dm, root.slot());
+        lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
     }
     rlp_node.clone()
 }
@@ -3683,68 +3695,17 @@ impl ArenaSparseSubtrie {
             "subtrie root must not be EmptyRoot at start of update_leaves"
         );
 
-        self.buffers.cursor.reset(&self.arena, self.root, self.path);
-
-        for (idx, &(key, ref full_path, ref update)) in sorted_updates.iter().enumerate() {
-            let value = match update {
-                LeafUpdate::Changed(value) => Some(value.as_slice()),
-                LeafUpdate::Touched => None,
-            };
-            let step = leaf_update::apply_leaf_update(
-                &mut self.arena,
-                &mut self.buffers.cursor,
-                &mut self.root,
-                full_path,
-                value,
-                &mut self.buffers.updates,
-            );
-            match step {
-                LeafUpdateStep::Applied(deltas) => {
-                    self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
-                    self.num_dirty_leaves =
-                        (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
-                }
-                // The path hits a blinded node: request a proof regardless of update type.
-                LeafUpdateStep::NeedsProof(find_result) => {
-                    let proof_key = if matches!(find_result, SeekResult::Diverged) {
-                        ArenaParallelSparseTrie::nibbles_to_padded_b256(
-                            &self.buffers.cursor.head_logical_branch_path(&self.arena),
-                        )
-                    } else {
-                        key
-                    };
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                    let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                    observe_proof_target(
-                        &self.arena,
-                        self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
-                        full_path,
-                        &[],
-                    );
-                    self.required_proofs.push((
-                        idx,
-                        ArenaRequiredProof {
-                            key: proof_key,
-                            parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
-                        },
-                    ));
-                }
-                // The removed leaf is already revealed, so only the blinded sibling needs a
-                // proof. The caller retries the update once that sibling is revealed.
-                LeafUpdateStep::NeedsSiblingProof => {
-                    let (proof_key, parent) = ArenaParallelSparseTrie::sibling_proof(
-                        &self.arena,
-                        &self.buffers.cursor,
-                        full_path,
-                    );
-                    self.required_proofs.push((idx, ArenaRequiredProof { key: proof_key, parent }));
-                }
-            }
-        }
-
-        // Drain remaining cursor entries, propagating dirty state.
-        self.buffers.cursor.drain(&mut self.arena);
+        leaf_update::apply_leaf_updates(
+            &mut self.arena,
+            &mut self.buffers.cursor,
+            &mut self.root,
+            self.path,
+            sorted_updates,
+            &mut self.buffers.updates,
+            &mut self.required_proofs,
+            &mut self.num_leaves,
+            &mut self.num_dirty_leaves,
+        );
 
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         self.debug_assert_counters();
@@ -3851,6 +3812,72 @@ enum RemoveLeafResult {
     /// The branch collapse requires revealing a blinded sibling. The caller must request a
     /// proof for the given key below the revealed logical parent branch.
     NeedsProof { key: B256, proof_key: B256, parent: ProofV2TargetParent },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::external_type_specification]
+#[verifier::external_body]
+struct ExArenaRequiredProof(ArenaRequiredProof);
+} // verus!
+
+/// Adds a leaf update's counter deltas to a subtrie's leaf counters.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+const fn add_counter_deltas(
+    num_leaves: &mut u64,
+    num_dirty_leaves: &mut u64,
+    deltas: SubtrieCounterDeltas,
+) {
+    *num_leaves = (*num_leaves as i64 + deltas.num_leaves_delta) as u64;
+    *num_dirty_leaves = (*num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
+}
+
+/// Requests the proof the leaf update at `idx` needs because its path reaches a blinded node, or a
+/// split would move a blinded branch.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn request_blinded_proof(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    idx: usize,
+    update: &(B256, Nibbles, LeafUpdate),
+    find_result: SeekResult,
+    required_proofs: &mut Vec<(usize, ArenaRequiredProof)>,
+) {
+    let (key, full_path, _) = update;
+    let proof_key = if matches!(find_result, SeekResult::Diverged) {
+        ArenaParallelSparseTrie::nibbles_to_padded_b256(&cursor.head_logical_branch_path(arena))
+    } else {
+        *key
+    };
+    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+    let logical_len = cursor.head_logical_branch_path_len(arena);
+    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+    observe_proof_target(
+        arena,
+        cursor.head().map(|entry| (entry.index, logical_len)),
+        full_path,
+        &[],
+    );
+    #[cfg(not(all(feature = "fuzz", reth_sparse_trie_coverage)))]
+    let _ = full_path;
+    required_proofs.push((
+        idx,
+        ArenaRequiredProof { key: proof_key, parent: blinded_proof_parent(arena, cursor) },
+    ));
+}
+
+/// Requests the proof of the blinded sibling that removing the leaf at `idx` would collapse its
+/// parent branch onto. The caller retries the update once that sibling is revealed.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn request_sibling_proof(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    idx: usize,
+    full_path: &Nibbles,
+    required_proofs: &mut Vec<(usize, ArenaRequiredProof)>,
+) {
+    let (proof_key, parent) = ArenaParallelSparseTrie::sibling_proof(arena, cursor, full_path);
+    required_proofs.push((idx, ArenaRequiredProof { key: proof_key, parent }));
 }
 
 /// A proof request generated during leaf updates when a blinded node is encountered.

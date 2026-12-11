@@ -29,8 +29,13 @@
 //!   and every cached node holds its MPT reference, except nodes on the cursor's stack below a
 //!   dirty entry. `drain` then leaves the cache coherent, which is what `hash_trie` requires, so
 //!   the root it computes after any sequence of updates is the MPT reference of the updated trie.
-//!   The loop around `apply_leaf_update` (counters and proof requests) is not verified, and the
-//!   upper trie's update path, which also handles subtries, is not covered.
+//! - A subtrie's `update_leaves` (`apply_leaf_updates`) and hashing keep `sub_inv`: the subtrie is
+//!   a labelled tree rooted at its path, every leaf is complete and the cache is coherent. So the
+//!   update → hash cycle can repeat any number of times. Trusted around it: the counter and
+//!   proof-request helpers, the runtime room check `assert_room`, and the caller's promise that
+//!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
+//!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
+//!   also wraps and unwraps subtries, is not covered.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
@@ -57,6 +62,16 @@ verus! {
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExBranchNodeMasks(BranchNodeMasks);
+
+/// Opaque: fixed-size byte strings such as `B256` keys, which verified code only passes on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExFixedBytes<const N: usize>(alloy_primitives::FixedBytes<N>);
+
+/// Opaque: a leaf update, read only through `leaf_update_value`.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExLeafUpdate(crate::LeafUpdate);
 
 /// Opaque: the trie updates recorded while hashing.
 #[verifier::external_type_specification]
