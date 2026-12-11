@@ -447,7 +447,13 @@ impl ArenaSparseNode {
     }
 
     /// Returns the revealed branch index of this extension, or `None` for a blinded child.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Extension { child: ExtensionChild::Revealed(index), .. } => Some(index),
+                _ => None,
+            },
+    ))]
     pub(super) const fn extension_child(&self) -> Option<Index> {
         match self {
             Self::Extension { child, .. } => child.revealed_index(),
