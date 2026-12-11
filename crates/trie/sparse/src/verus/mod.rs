@@ -80,13 +80,19 @@
 //!   still rules them out, and every step keeps a subtrie-free arena subtrie-free. So `seek`,
 //!   `pop`, `drain`, `upsert_leaf_at` and `remove_leaf_at` (the bodies of the upper trie's
 //!   `upsert_leaf` and `remove_leaf`) keep the invariant on the upper arena too, change the lookups
-//!   by exactly the updated key, and change nothing when a removal asks for a proof. A removal must
-//!   not collapse its parent onto a subtrie (`no_subtrie_sibling`): the upper layout, with subtries
-//!   only at depth 2 and leaves above it, gives this, but it is a precondition, not proved. The
-//!   placeholder a taken subtrie leaves behind is outside `upd_inv`, so this covers the upper arena
-//!   until a subtrie is taken out. Wrapping, unwrapping and collapsing subtries, the inline subtrie
-//!   update and taking subtries out reach inside subtries, which Verus treats as opaque, so the
-//!   upper trie's invariant across the whole loop, and its combined key/value view, are not proved.
+//!   by exactly the updated key, and change nothing when a removal asks for a proof.
+//! - The upper trie's sibling layout (`layout_inv::sib_homog`): no branch mixes subtrie children
+//!   with leaf, extension or branch children, which follows from subtries sitting only at depth 2.
+//!   An arena without subtries has it, cursor moves keep it (`lemma_homog_shape`), and
+//!   `remove_leaf_at` requires and keeps it through the removal and the collapse that may follow
+//!   (`lemma_homog_remove`). It rules out collapsing a branch onto a subtrie
+//!   (`lemma_homog_no_sibling`), which was a precondition before. Upserts break it until the new
+//!   child is wrapped in a subtrie, and wrapping is not verified, so the routing loop does not
+//!   carry it yet. The placeholder a taken subtrie leaves behind is outside `upd_inv`, so this
+//!   covers the upper arena until a subtrie is taken out. Wrapping, unwrapping and collapsing
+//!   subtries, the inline subtrie update and taking subtries out reach inside subtries, which Verus
+//!   treats as opaque, so the upper trie's invariant across the whole loop, and its combined
+//!   key/value view, are not proved.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

@@ -9,13 +9,12 @@
 use super::{
     child_shape, collapse_done, collapse_req, collapse_survivor,
     cursor::{branch_idx_spec, head_linked, head_nibble, parent_branch_slot, ArenaCursor},
-    ext_child_of, lemma_remove_collapse_req,
+    ext_child_of,
     leaf_inv::lemma_dense_nibble,
     leaf_update::lemma_head_facts,
-    no_subtrie_sibling, node_shape,
-    remove_done, remove_req, remove_tail, removed_from,
+    lemma_remove_collapse_req, no_subtrie_sibling, node_shape, remove_done,
     remove_inv::lemma_removed_inv,
-    same_shape, shape_eq, trie_shape,
+    remove_req, remove_tail, removed_from, same_shape, shape_eq, trie_shape,
     update_proofs::{lemma_upd_wit, real_nodes, upd_inv, upd_wit},
     ArenaSparseNode, ArenaSparseNodeBranch, BranchChild, ExtensionChild, Index, NodeArena,
 };
