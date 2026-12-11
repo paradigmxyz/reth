@@ -9,7 +9,9 @@ use std::{
 pub const DB_VERSION_FILE_NAME: &str = "database.version";
 /// The version of the database stored in the [`DB_VERSION_FILE_NAME`] file in the same directory as
 /// database.
-pub const DB_VERSION: u64 = 2;
+///
+/// Version 3 stores EIP-8141 frame transactions and receipts as SSZ.
+pub const DB_VERSION: u64 = 3;
 
 /// Error when checking a database version using [`check_db_version_file`]
 #[derive(thiserror::Error, Debug)]
