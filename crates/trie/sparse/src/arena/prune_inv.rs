@@ -295,6 +295,7 @@ pub(super) open spec fn cinv(
             && gone.contains(pm[y as nat] as int))
     }
     &&& frames_ok(a, dm, g, rm, st)
+    &&& forall|x: nat| #[trigger] rm.contains_key(x) ==> a.nodes_view().contains_key(x)
     &&& a.room() == tag_bound() - k
     &&& a.blinded_room() == br0 - p
     &&& k + p <= gone.len()
@@ -915,6 +916,314 @@ pub(super) proof fn lemma_branch_nrel(
     ensures
         nrel(a, s, a0, g, rm, mk, y),
 {
+}
+
+
+/// The old nodes copying or pruning the node at `o` drains: it, and an extension's revealed branch.
+pub(super) open spec fn drained(a0: NodeArena, o: nat) -> Set<nat> {
+    match a0.nodes_view()[o] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => set![o, e.slot()],
+        _ => set![o],
+    }
+}
+
+/// [`drained`] as a set of integers.
+pub(super) open spec fn drained_i(a0: NodeArena, o: nat) -> Set<int> {
+    match a0.nodes_view()[o] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => set![o as int, e.slot() as int],
+        _ => set![o as int],
+    }
+}
+
+/// `s`'s nodes once the node at `o`, which is `n`, and an extension's revealed branch are drained.
+pub(super) open spec fn drain_view(s: NodeArena, n: ArenaSparseNode, o: nat) -> IMap<nat, ArenaSparseNode> {
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => s.nodes_view().remove(o).remove(e.slot()),
+        _ => s.nodes_view().remove(o),
+    }
+}
+
+/// `a2` is `a` with the child at dense position `pos` of the branch at `fb` replaced by `nc`.
+pub(super) open spec fn branch_updated(a: NodeArena, a2: NodeArena, fb: nat, pos: usize, nc: BranchChild) -> bool {
+    let nb = a.nodes_view()[fb].branch_spec();
+    &&& a2.nodes_view()[fb] matches ArenaSparseNode::Branch(nb2) && {
+        &&& nb2.state == nb.state
+        &&& nb2.state_mask == nb.state_mask
+        &&& nb2.branch_masks == nb.branch_masks
+        &&& small_items(nb2.children) == small_items(nb.children).update(pos as int, nc)
+    }
+    &&& a2.nodes_view() =~= a.nodes_view().insert(fb, a2.nodes_view()[fb])
+}
+
+/// A pending child is in `s`.
+pub(super) proof fn lemma_pending_ok(a: NodeArena, s: NodeArena, a0: NodeArena, g: IMap<nat, nat>, rm: IMap<nat, u16>, mk: BlindedMarks, x: nat, j: nat)
+    requires
+        nrel(a, s, a0, g, rm, mk, x),
+        pending_kid(a0, g, rm, x, j),
+    ensures
+        pend_ok(s, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()),
+{
+}
+
+/// After the update at nibble `nib`, the branch at `fb` holds `nc` there and its old children
+/// at every other nibble.
+pub(super) proof fn lemma_updated_kids(a: NodeArena, a2: NodeArena, fb: nat, pos: usize, nc: BranchChild, nib: nat)
+    requires
+        branch_updated(a, a2, fb, pos, nc),
+        a.nodes_view()[fb] is Branch,
+        a.nodes_view()[fb].branch_spec().wf(),
+        bit(a.nodes_view()[fb].branch_spec().state_mask@, nib),
+        pos == popc_below(a.nodes_view()[fb].branch_spec().state_mask@, nib),
+    ensures
+        a2.nodes_view()[fb].branch_spec().child_at(nib) == Some(nc),
+        forall|j: nat| #[trigger] bit(a.nodes_view()[fb].branch_spec().state_mask@, j) && j != nib
+            ==> a2.nodes_view()[fb].branch_spec().child_at(j) == a.nodes_view()[fb].branch_spec().child_at(j),
+        a2.nodes_view()[fb].branch_spec().wf(),
+{
+    let m = a.nodes_view()[fb].branch_spec().state_mask@;
+    lemma_popc_below_strict(m, nib, 16);
+    assert forall|j: nat| #[trigger] bit(m, j) && j != nib
+        implies a2.nodes_view()[fb].branch_spec().child_at(j) == a.nodes_view()[fb].branch_spec().child_at(j) by {
+        if j < nib {
+            lemma_popc_below_strict(m, j, nib);
+        } else {
+            lemma_popc_below_strict(m, nib, j);
+        }
+        lemma_popc_below_strict(m, j, 16);
+    }
+}
+
+/// The walk reached a blinded child: it is marked and needs no rewrite.
+pub(super) proof fn lemma_step_blinded(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    mk2: BlindedMarks,
+)
+    requires
+        copy_base(a0, dm, pm, root, plen, br0),
+        cinv(a0, dm, pm, root, br0, a, s, mk, g, h, rm, gone, k, p, st),
+        st.len() > 0,
+        next_child_done(a, st.last(), f1, Some((pos, nib, child))),
+        child.is_blinded_spec(),
+        mk2.has(child.slot()),
+        marks_le(mk, mk2),
+    ensures
+        cinv(
+            a0,
+            dm,
+            pm,
+            root,
+            br0,
+            a,
+            s,
+            mk2,
+            g,
+            h,
+            rm.insert(frame_branch(a, st.last()), f1.remaining_child_mask@),
+            gone,
+            k,
+            p,
+            st.update(st.len() - 1, f1),
+        ),
+        weight(st.update(st.len() - 1, f1)) < weight(st),
+{
+    let fb = frame_branch(a, st.last());
+    let rm2 = rm.insert(fb, f1.remaining_child_mask@);
+    lemma_take(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child);
+    lemma_frames_take(a, dm, g, rm, st, f1, nib);
+    lemma_weight_take(st, f1, nib);
+    assert(frame_ok(a, dm, g, rm, st[st.len() - 1]));
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) implies nrel(a, s, a0, g, rm2, mk2, x) by {
+        assert(nrel(a, s, a0, g, rm, mk, x));
+        if x != fb {
+            assert forall|j: nat| #[trigger] pending_kid(a0, g, rm, x, j)
+                implies pend_ok(s, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()) by {
+                lemma_pending_ok(a, s, a0, g, rm, mk, x, j);
+            }
+            lemma_nrel_keep(a, s, a0, g, rm, mk, a, s, g, rm2, mk2, x);
+        } else {
+            let mb = a0.nodes_view()[g[x]].branch_spec();
+            let nb = a.nodes_view()[x].branch_spec();
+            assert forall|j: nat| #[trigger] bit(mb.state_mask@, j) implies crel(
+                a, s, a0, g, mk2, bit(rm2[x], j), nb.child_at(j)->Some_0, mb.child_at(j)->Some_0,
+            ) by {
+                lemma_bit_unset(rm[fb], nib, j);
+                lemma_crel_keep(a, s, a0, g, mk, a, s, g, mk2, bit(rm[x], j), nb.child_at(j)->Some_0, mb.child_at(j)->Some_0);
+            }
+        }
+    }
+}
+
+/// The walk pruned a revealed child: the copy's branch now holds a marked stub with the child's
+/// cached reference, and the child is drained.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_step_prune(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a2: NodeArena,
+    s2: NodeArena,
+    mk2: BlindedMarks,
+    nc: BranchChild,
+)
+    requires
+        copy_base(a0, dm, pm, root, plen, br0),
+        cinv(a0, dm, pm, root, br0, a, s, mk, g, h, rm, gone, k, p, st),
+        st.len() > 0,
+        next_child_done(a, st.last(), f1, Some((pos, nib, child))),
+        !child.is_blinded_spec(),
+        a2.wf(),
+        s2.wf(),
+        nc.is_blinded_spec(),
+        !a.blinded_view().contains_key(nc.slot()),
+        a2.blinded_view() =~= a.blinded_view().insert(nc.slot(), a2.blinded_view()[nc.slot()]),
+        rlp_node_bytes(a2.blinded_view()[nc.slot()]) == cached_bytes(a0.nodes_view()[child.slot()]),
+        a2.room() == a.room(),
+        a2.blinded_room() + 1 == a.blinded_room(),
+        branch_updated(a, a2, frame_branch(a, st.last()), pos, nc),
+        s2.nodes_view() =~= drain_view(s, a0.nodes_view()[child.slot()], child.slot()),
+        mk2.has(nc.slot()),
+        marks_le(mk, mk2),
+    ensures
+        cinv(
+            a0,
+            dm,
+            pm,
+            root,
+            br0,
+            a2,
+            s2,
+            mk2,
+            g,
+            h,
+            rm.insert(frame_branch(a, st.last()), f1.remaining_child_mask@),
+            gone + drained_i(a0, child.slot()),
+            k,
+            p + 1,
+            st.update(st.len() - 1, f1),
+        ),
+        weight(st.update(st.len() - 1, f1)) < weight(st),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+
+    let fb = frame_branch(a, st.last());
+    let rm2 = rm.insert(fb, f1.remaining_child_mask@);
+    let st2 = st.update(st.len() - 1, f1);
+    let o = child.slot();
+    let gone2 = gone + drained_i(a0, o);
+    let rmv = drained(a0, o);
+    lemma_take(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child);
+    lemma_frames_take(a, dm, g, rm, st, f1, nib);
+    lemma_weight_take(st, f1, nib);
+    assert(frame_ok(a, dm, g, rm, st[st.len() - 1]));
+    let mb = a0.nodes_view()[g[fb]].branch_spec();
+    let nb = a.nodes_view()[fb].branch_spec();
+    lemma_kid(a0, dm, pm, root, plen, g[fb], nib as nat);
+    assert(nrel(a, s, a0, g, rm, mk, fb));
+    lemma_updated_kids(a, a2, fb, pos, nc, nib as nat);
+    assert(drained_i(a0, o).len() >= 1);
+    assert(gone2.len() >= gone.len() + 1) by {
+        assert(!gone.contains(o as int));
+        vstd::set_lib::lemma_len_subset(gone.insert(o as int), gone2);
+    }
+    assert forall|y: nat| #[trigger] s2.nodes_view().contains_key(y) <==> s.nodes_view().contains_key(y) && !rmv.contains(y) by {}
+    assert forall|y: nat| #[trigger] rmv.contains(y) ==> y == o || pm.contains_key(y) && pm[y] == o by {}
+    // Nodes.
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) implies nrel(a2, s2, a0, g, rm2, mk2, x) by {
+        assert(a.nodes_view().contains_key(x));
+        assert(nrel(a, s, a0, g, rm, mk, x));
+        assert forall|j: nat| #[trigger] pending_kid(a0, g, rm2, x, j)
+            implies pend_ok(s2, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()) by {
+            if x == fb {
+                lemma_bit_unset(rm[fb], nib, j);
+            }
+            assert(pending_kid(a0, g, rm, x, j));
+            lemma_pend_keep(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, fb, nib as nat, s2, rmv, x, j);
+        }
+        if x != fb {
+            assert forall|j: nat| #[trigger] pending_kid(a0, g, rm, x, j)
+                implies pend_ok(s2, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()) by {
+                assert(pending_kid(a0, g, rm2, x, j));
+            }
+            lemma_nrel_keep(a, s, a0, g, rm, mk, a2, s2, g, rm2, mk2, x);
+        } else {
+            let nb2 = a2.nodes_view()[fb].branch_spec();
+            assert forall|j: nat| #[trigger] bit(mb.state_mask@, j) implies crel(
+                a2, s2, a0, g, mk2, bit(rm2[x], j), nb2.child_at(j)->Some_0, mb.child_at(j)->Some_0,
+            ) by {
+                lemma_bit_unset(rm[fb], nib, j);
+                if j != nib as nat {
+                    if bit(rm2[x], j) && !mb.child_at(j)->Some_0.is_blinded_spec() {
+                        assert(pending_kid(a0, g, rm2, x, j));
+                    }
+                    lemma_crel_keep(a, s, a0, g, mk, a2, s2, g, mk2, bit(rm[x], j), nb.child_at(j)->Some_0, mb.child_at(j)->Some_0);
+                } else {
+                    assert(crel(a, s, a0, g, mk, true, nb.child_at(j)->Some_0, mb.child_at(j)->Some_0));
+                }
+            }
+        }
+    }
+    // Frames.
+    lemma_frames_grow(a, a2, dm, g, g, rm2, rm2, st2, fb);
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && a2.nodes_view()[x] is Branch
+        implies rm2.contains_key(x) && (rm2[x] != 0 ==> on_stack(a2, st2, x)) by {
+        assert(a.nodes_view().contains_key(x));
+    }
+    assert forall|x: nat| #[trigger] rm2.contains_key(x) implies a2.nodes_view().contains_key(x) by {}
+    // The rest.
+    assert forall|y: int| #[trigger] gone2.contains(y) implies y == root || {
+        &&& pm.contains_key(y as nat)
+        &&& h.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+            && gone2.contains(pm[y as nat] as int))
+    } by {
+        if !gone.contains(y) {
+            assert(g.contains_key(fb));
+        }
+    }
+    assert forall|q: nat| #[trigger] a0.blinded_view().contains_key(q)
+        implies a2.blinded_view().contains_key(q) && a2.blinded_view()[q] == a0.blinded_view()[q] by {}
+    assert forall|x: nat| #[trigger] g.contains_key(x) implies {
+        &&& a0.nodes_view().contains_key(g[x])
+        &&& gone2.contains(g[x] as int)
+        &&& h.contains_key(g[x])
+        &&& h[g[x]] == x
+    } by {}
 }
 
 } // verus!
