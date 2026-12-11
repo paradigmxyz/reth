@@ -5,7 +5,8 @@ use crate::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
     simulate::parse_simulate_payload,
-    BoundedCallMany, BoundedRewardPercentiles, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, BoundedProofTargets, BoundedRewardPercentiles, BoundedStorageKeys,
+    BoundedStorageRequests, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -220,7 +221,7 @@ pub trait EthApi<
     #[method(name = "getStorageValues")]
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>>;
 
@@ -430,7 +431,7 @@ pub trait EthApi<
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -438,7 +439,7 @@ pub trait EthApi<
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 
@@ -733,11 +734,11 @@ where
     /// Handler for: `eth_getStorageValues`
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_getStorageValues");
-        Ok(EthState::storage_values(self, requests, block_number).await?)
+        Ok(EthState::storage_values(self, requests.0, block_number).await?)
     }
 
     /// Handler for: `eth_getTransactionCount`
@@ -992,21 +993,21 @@ where
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse> {
         trace!(target: "rpc::eth", ?address, ?keys, ?block_number, "Serving eth_getProof");
-        Ok(EthState::get_proof(self, address, keys, block_number)?.await?)
+        Ok(EthState::get_proof(self, address, keys.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getMultiProof`
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>> {
         trace!(target: "rpc::eth", ?targets, ?block_number, "Serving eth_getMultiProof");
-        Ok(EthState::get_multi_proof(self, targets, block_number)?.await?)
+        Ok(EthState::get_multi_proof(self, targets.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getAccountInfo`

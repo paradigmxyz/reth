@@ -1021,6 +1021,11 @@ where
             }
         }
 
+        if payload_attrs.is_some() {
+            // EIP-8070 has a block builder fetch every blob tx in full for good, which adding the
+            // data columns to the custody makes the network do.
+            self.inner.cell_custody.latch_data_columns();
+        }
         Ok(self.inner.beacon_consensus.fork_choice_updated(state, payload_attrs).await?)
     }
 
@@ -2456,7 +2461,7 @@ mod tests {
         let network = NoopNetwork::default();
         let cell_custody = network.cell_custody().clone();
 
-        let api = EngineApi::new(
+        let api = Arc::new(EngineApi::new(
             provider,
             chain_spec.clone(),
             ConsensusEngineHandle::new(to_engine),
@@ -2473,7 +2478,7 @@ mod tests {
             EthereumEngineValidator::new(chain_spec),
             false,
             network,
-        );
+        ));
 
         let state = ForkchoiceState {
             head_block_hash: B256::repeat_byte(0x33),
@@ -2483,8 +2488,9 @@ mod tests {
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
         let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
+        let fcu = api.clone();
         let api_task = reth_concurrency::_async::spawn(async move {
-            api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
+            fcu.fork_choice_updated_v4(state, None, Some(custody_columns)).await
         });
 
         let request = time::timeout(std::time::Duration::from_secs(1), engine_rx.recv())
@@ -2511,6 +2517,37 @@ mod tests {
             .expect("api task should not panic")
             .expect("forkchoiceUpdatedV4 should succeed");
         assert_eq!(cell_custody.get(), expected_custody_columns);
+
+        // Once asked to build a payload, the node also fetches the data columns, whatever custody
+        // follows.
+        let payload_attributes = PayloadAttributes {
+            timestamp: 1,
+            prev_randao: B256::ZERO,
+            suggested_fee_recipient: Address::ZERO,
+            withdrawals: Some(vec![]),
+            parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: Some(1),
+            target_gas_limit: Some(30_000_000),
+        };
+        for payload_attrs in [Some(payload_attributes), None] {
+            let fcu = api.clone();
+            let api_task = reth_concurrency::_async::spawn(async move {
+                fcu.fork_choice_updated_v4(state, payload_attrs, Some(custody_columns)).await
+            });
+            let Some(BeaconEngineMessage::ForkchoiceUpdated { tx, .. }) = engine_rx.recv().await
+            else {
+                panic!("expected forkchoiceUpdated request")
+            };
+            tx.send(Ok(OnForkChoiceUpdated::valid(PayloadStatus::from_status(
+                PayloadStatusEnum::Valid,
+            ))))
+            .expect("send valid response");
+            api_task.await.unwrap().unwrap();
+            assert_eq!(
+                cell_custody.get(),
+                expected_custody_columns.union(BlobCellMask::DATA_COLUMNS)
+            );
+        }
     }
 
     #[reth_concurrency::test]

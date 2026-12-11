@@ -2908,7 +2908,8 @@ mod tests {
                 validity: None,
                 privacy: None,
             };
-            let sim_bundle = sim_bundle_api.sim_bundle(bundle, SimBundleOverrides::default()).await;
+            let sim_bundle =
+                sim_bundle_api.sim_bundle(bundle.into(), SimBundleOverrides::default()).await;
             assert_eq!(
                 sim_bundle.err().map(|err| err.message().to_string()),
                 limited.then(|| EthSimBundleError::BundleTransactionFailed.to_string())
