@@ -118,13 +118,7 @@ where
         // One response's chunks commit together.
         let committed = self
             .context
-            .commit(move |provider| {
-                let mut progress = StorageProgress::START;
-                for chunk in chunks {
-                    progress = provider.commit_storage_chunk(write, origin, chunk)?;
-                }
-                Ok(progress)
-            })
+            .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
             .await?;
         Ok(StorageRangeStep::Committed(committed))
     }
@@ -321,7 +315,7 @@ mod tests {
         stored_slots(&factory.database_provider_ro().unwrap(), account)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_contract_spanning_responses_is_committed_response_by_response() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -362,7 +356,7 @@ mod tests {
         assert_eq!(slots_of(&factory, key(3)), small);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unavailable_response_leaves_the_progress_in_place() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -388,7 +382,7 @@ mod tests {
         assert_eq!(origins, [B256::ZERO, key(2), key(2)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn requests_ask_for_at_most_the_configured_contracts() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -410,7 +404,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_range_without_contracts_requests_no_storage() {
         let accounts = vec![(key(1), account(1)), (FAR, account(2))];
         let (factory, range) = started(&accounts);
@@ -420,7 +414,7 @@ mod tests {
         assert!(client.storage_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn storage_fetched_before_the_pivot_moved_is_not_resumed() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -436,7 +430,7 @@ mod tests {
         assert_eq!(client.storage_requests().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn storage_part_way_through_resumes_at_the_new_root() {
         let accounts = accounts();
         let (large, small) = (large(), small());
@@ -490,7 +484,7 @@ mod tests {
         assert_eq!(slots_of(&factory, key(2)), large);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_page_ending_before_a_carried_contract_hands_it_to_the_next_range() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -532,7 +526,7 @@ mod tests {
         (factory, VerifiedRange::new(write, range))
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repair_slots_read_zero_where_the_pivot_holds_none() {
         let accounts = accounts();
         let (factory, range) = repairing(&accounts, &[key(1), key(5)]);
@@ -550,7 +544,7 @@ mod tests {
         assert_eq!(*client.storage_requests(), [(vec![key(2)], key(1)), (vec![key(2)], key(5))]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_contract_scheduled_without_slots_fetches_none() {
         let accounts = accounts();
         let (factory, range) = repairing(&accounts, &[]);
@@ -565,7 +559,7 @@ mod tests {
         assert!(client.storage_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unserved_repair_slot_fetches_nothing() {
         let accounts = accounts();
         let (factory, range) = repairing(&accounts, &[key(1)]);
@@ -574,7 +568,7 @@ mod tests {
         assert_eq!(download.repair_slots(&range).await.unwrap(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn served_repair_slots_survive_an_unserved_one() {
         let accounts = accounts();
         let (factory, range) = repairing(&accounts, &[key(1), key(5)]);
@@ -591,7 +585,7 @@ mod tests {
         assert_eq!(values, Some(vec![(key(1), U256::from(11))]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repair_slots_are_fetched_in_bounded_batches() {
         let accounts = accounts();
         let (factory, range) = repairing(&accounts, &[key(1), key(5)]);
@@ -605,5 +599,26 @@ mod tests {
         // Key 5 waits for the next batch, after the account commits this one.
         assert_eq!(values, Some(vec![(key(1), U256::from(11))]));
         assert_eq!(*client.storage_requests(), [(vec![key(2)], key(1))]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_multi_contract_response_resumes_at_its_partial_tail() {
+        let (small, large) = (small(), large());
+        let accounts = [(key(1), contract(1, &small)), (key(2), contract(2, &large))];
+        let (factory, range) = started(&accounts);
+        let first = storage_ranges(1, &[&small, &large[..1]], &large, &[B256::ZERO, key(1)]);
+        let (_, mut first_download) = download([first], factory.clone());
+
+        let progress = committed(&mut first_download, &range).await;
+        assert!(progress.is_complete(key(1)));
+        assert_eq!(progress.resume_at(key(2)), Some(key(2)));
+        assert_eq!(slots_of(&factory, key(1)), small);
+        assert_eq!(slots_of(&factory, key(2)), large[..1]);
+
+        let rest = storage_ranges(1, &[&large[1..]], &large, &[key(2), key(3)]);
+        let (client, mut resumed) = download([rest], factory.clone());
+        assert!(committed(&mut resumed, &range).await.is_complete(key(2)));
+        assert_eq!(*client.storage_requests(), [(vec![key(2)], key(2))]);
+        assert_eq!(slots_of(&factory, key(2)), large);
     }
 }

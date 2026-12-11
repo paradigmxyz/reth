@@ -170,3 +170,55 @@ fn db_drop_clears_rocksdb_history() {
     run("init", "dev", &["--storage.v2=true"]);
     assert_eq!(run("db", "dev", &history), "");
 }
+
+#[test]
+fn db_list_trie_rows_across_storage_layouts() {
+    let dirs = ["--storage.v2=false", "--storage.v2=true"].map(|layout| {
+        let dir = tempfile::tempdir().unwrap();
+        reth_ok(&["init", "--chain", "hoodi", "--datadir", dir.path().to_str().unwrap(), layout]);
+        dir
+    });
+
+    for table in ["StoragesTrie", "AccountsTrie"] {
+        let [legacy, packed] = dirs.each_ref().map(|dir| {
+            let datadir = dir.path().to_str().unwrap();
+            let rows =
+                reth_ok(&["db", "--chain", "hoodi", "--datadir", datadir, "list", table, "--json"]);
+            serde_json::from_str::<Vec<Value>>(&rows).unwrap()
+        });
+        assert!(!legacy.is_empty(), "{table}");
+        assert_eq!(packed, legacy, "{table}");
+    }
+}
+
+#[test]
+fn db_get_static_file_storage_changesets_by_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let first = Address::ZERO;
+    let second = Address::with_last_byte(2);
+    let genesis = json!({
+        "config": { "chainId": DEV.chain.id() },
+        "alloc": {
+            (first.to_string()): { "balance": "0x0", "storage": { "0x00": "0x01", "0x01": "0x02", "0x02": "0x03" } },
+            (second.to_string()): { "balance": "0x0", "storage": { "0x00": "0x04" } }
+        }
+    })
+    .to_string();
+    let run = |cmd, args: &[&str]| {
+        reth_ok(&[&[cmd, "--chain", &genesis, "--datadir", datadir], args].concat())
+    };
+    run("init", &["--storage.v2=true"]);
+
+    let get = |address| {
+        let key = json!([0, address]).to_string();
+        let rows = run("db", &["get", "static-file", "storage-change-sets", &key]);
+        serde_json::from_str::<Value>(&rows).unwrap()
+    };
+    let row = |address, slot| {
+        json!([[0, address], StorageEntry::new(B256::with_last_byte(slot), U256::ZERO)])
+    };
+    assert_eq!(get(first), json!([row(first, 0), row(first, 1), row(first, 2)]));
+    assert_eq!(get(second), json!([row(second, 0)]));
+    assert_eq!(get(Address::with_last_byte(3)), json!([]));
+}

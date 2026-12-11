@@ -57,7 +57,10 @@ use crate::{
         state::SubPool, BestTransactionFilter, NewTransactionEvent, TransactionEvents,
         TransactionListenerKind,
     },
-    validate::{TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction},
+    validate::{
+        TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction,
+        DEFAULT_MAX_TX_INPUT_BYTES,
+    },
     AddedTransactionOutcome, AllTransactionsEvents, PriceBumpConfig,
 };
 use alloy_consensus::{error::ValueError, transaction::TxHashRef, BlockHeader, Signed, Typed2718};
@@ -69,8 +72,8 @@ use alloy_eips::{
         BlobTransactionValidationError, BYTES_PER_BLOB,
     },
     eip7594::{
-        BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
-        BlobTransactionSidecarVariant, Encodable7594,
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -788,6 +791,26 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Returns the blob store used by the pool.
     fn blob_store(&self) -> Box<dyn BlobStore>;
+
+    /// Returns the largest transaction data, in bytes, the pool accepts, see
+    /// [`TransactionValidator::max_tx_input_bytes`].
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
+
+    /// Adds the `cells` of a sampled blob transaction to the cells stored for it, and marks them
+    /// available. The cells must already be checked against the stored proofs.
+    ///
+    /// Returns the columns the transaction holds afterwards, unchanged if it isn't pooled with the
+    /// stored cells it advertises. Returns `None` if it isn't pooled, and by default for pools that
+    /// don't store samples. Calls for one transaction must not overlap.
+    fn add_sample_cells(
+        &self,
+        _hash: TxHash,
+        _cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
+        None
+    }
 }
 
 /// Extension for [`TransactionPool`] trait that allows to set the current block info.
@@ -1531,7 +1554,7 @@ pub trait PoolTransaction:
     }
 
     /// Returns the transaction as served to eth/72 peers, without its blobs, or `None` if it can't
-    /// be served. Must return `Some` exactly when [`Self::encoded_length_eth72`] does.
+    /// be served. Must return `Some` whenever [`Self::encoded_length_eth72`] does.
     fn pooled_without_blobs(pooled: Self::Pooled) -> Option<Self::Pooled> {
         (!pooled.is_eip4844()).then_some(pooled)
     }
@@ -1600,6 +1623,13 @@ pub trait PoolTransaction:
     /// Allows to communicate to the pool that the transaction doesn't require a nonce check.
     fn requires_nonce_check(&self) -> bool {
         true
+    }
+
+    /// Returns the memory retained while this transaction waits for validation, including
+    /// attached payloads. Implementations whose [`InMemorySize::size`] excludes such payloads
+    /// must include them here. Network size estimates may count data that is not present.
+    fn admission_size(&self) -> usize {
+        self.size()
     }
 }
 
@@ -1849,7 +1879,11 @@ impl PoolTransaction for EthPooledTransaction {
 
     fn encoded_length_eth72(&self) -> Option<usize> {
         if self.is_eip4844() {
-            self.blobless_encoded_length.map(NonZeroUsize::get)
+            self.blobless_encoded_length
+                .filter(|_| {
+                    self.blob_cell_availability().is_some_and(|cells| cells.get().bits() != 0)
+                })
+                .map(NonZeroUsize::get)
         } else {
             Some(self.encoded_length)
         }
@@ -1881,6 +1915,12 @@ impl PoolTransaction for EthPooledTransaction {
         }
         self.attach_blob_sidecar(sidecar);
         true
+    }
+
+    fn admission_size(&self) -> usize {
+        self.size().saturating_add(self.blob_sidecar().map_or(0, |sidecar| {
+            sidecar.sidecar().size().saturating_add(sidecar.cells().map_or(0, |cells| cells.size()))
+        }))
     }
 }
 
@@ -2300,7 +2340,7 @@ mod tests {
         assert_eq!(pooled_tx.cost, U256::from(100) + U256::from(10 * 1000));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_eth_pooled_transaction_new_eip4844() {
         // Create an EIP-4844 transaction with specific parameters
         let tx = EthereumTxEnvelope::Eip4844(
@@ -2378,7 +2418,7 @@ mod tests {
         assert!(size_limit_2mb.exceeds(3 * 1024 * 1024));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eth72_announced_transactions_are_served() {
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
@@ -2427,7 +2467,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
         let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
         let cells =
@@ -2455,14 +2495,25 @@ mod tests {
         ));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), BlobCellMask::from_bits(0));
         assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
+        assert_eq!(pooled.admission_size(), pooled.size() + cells.without_blobs().size());
 
         assert!(pooled.set_blob_sidecar(PooledBlobSidecar::from_cells(cells.clone())));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), cells.mask());
         assert_eq!(pooled.blob_sidecar().and_then(PooledBlobSidecar::cells), Some(&cells));
+        assert_eq!(
+            pooled.admission_size(),
+            pooled.size() + cells.without_blobs().size() + cells.size()
+        );
 
         // Both sizes follow the attached sidecar, however the transaction was built.
         let full = BlobTransactionSidecarVariant::Eip7594(full);
-        for sidecar in [PooledBlobSidecar::from_cells(cells.clone()), full.into()] {
+        for (sidecar, retained) in [
+            (
+                PooledBlobSidecar::from_cells(cells.clone()),
+                cells.without_blobs().size() + cells.size(),
+            ),
+            (full.clone().into(), full.size()),
+        ] {
             let built = EthPooledTransaction::new(
                 Recovered::new_unchecked(with_blobs.clone().into(), Default::default()),
                 0,
@@ -2471,6 +2522,7 @@ mod tests {
                 assert!(pooled.set_blob_sidecar(sidecar.clone()));
                 assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
                 assert_eq!(pooled.encoded_length_eth72(), Some(without_blobs.encode_2718_len()));
+                assert_eq!(pooled.admission_size(), pooled.size() + retained);
             }
         }
 
@@ -2481,8 +2533,11 @@ mod tests {
             vec![Bytes48::default(); 2],
         ));
         assert!(pooled.set_blob_sidecar(legacy.clone().into()));
+        assert_eq!(pooled.admission_size(), pooled.size() + legacy.size());
         assert_eq!(pooled.encoded_length(), blob_tx(legacy).encode_2718_len());
         assert_eq!(pooled.encoded_length_eth72(), None);
+        drop(pooled.take_blob());
+        assert_eq!(pooled.admission_size(), pooled.size());
 
         // Blobs without commitments still count, so pending imports are charged for them.
         let malformed = blob_tx(

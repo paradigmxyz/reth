@@ -5,7 +5,7 @@ use alloy_eips::{
     eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
     eip7594::{
         blob_from_data_cells, BlobCellMask, BlobCellRecoveryError, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB,
+        BlobTransactionSidecarEip7594,
     },
 };
 use alloy_primitives::{map::B256Set, B256};
@@ -43,7 +43,7 @@ pub(crate) fn to_full_sidecar(
     cells: &BlobTransactionCellSidecar,
     settings: &KzgSettings,
 ) -> Result<BlobTransactionSidecarEip7594, BlobTransactionValidationError> {
-    let blobs = if BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2).is_subset_of(cells.mask()) {
+    let blobs = if BlobCellMask::DATA_COLUMNS.is_subset_of(cells.mask()) {
         // Every blob keeps at least the data columns, so joining them always succeeds.
         cells.cells().chunks_exact(cells.mask().count()).filter_map(blob_from_data_cells).collect()
     } else {
@@ -59,6 +59,38 @@ pub(crate) fn to_full_sidecar(
         cells.commitments().to_vec(),
         cells.proofs().to_vec(),
     ))
+}
+
+// Adds the columns of `added` that `stored` lacks, both cells of the same transaction. Returns
+// `None` if they belong to other blobs, were checked against other proofs, or bring no new column.
+pub(crate) fn add_columns(
+    stored: &BlobTransactionCellSidecar,
+    added: &BlobTransactionCellSidecar,
+) -> Option<BlobTransactionCellSidecar> {
+    let (kept, new) = (stored.mask(), added.mask().difference(stored.mask()));
+    if new.count() == 0 ||
+        stored.commitments() != added.commitments() ||
+        stored.proofs() != added.proofs()
+    {
+        return None
+    }
+    let columns = kept.union(new);
+    let new_cells = added.matching_cells(new)?;
+    let blobs = stored.commitments().len();
+    let mut cells = Vec::with_capacity(blobs * columns.count());
+    for blob in 0..blobs {
+        let mut old = stored.cells().get(blob * kept.count()..)?.iter();
+        let mut new = new_cells.get(blob * new.count()..)?.iter();
+        for column in columns.selected_indices() {
+            cells.push(*if kept.contains(column) { old.next() } else { new.next() }?);
+        }
+    }
+    BlobTransactionCellSidecar::new(
+        stored.commitments().to_vec(),
+        stored.proofs().to_vec(),
+        cells,
+        columns,
+    )
 }
 
 #[cfg(test)]

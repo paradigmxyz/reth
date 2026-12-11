@@ -1,24 +1,24 @@
 //! Startup tests
-
-use alloy_rpc_types_engine::Claims;
-use http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
-use reth_rpc_layer::JwtSecret;
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-use jsonrpsee::Methods;
-use reth_rpc_builder::{
-    error::{RpcError, ServerKind, WsHttpSamePortError},
-    RpcServerConfig, TransportRpcModuleConfig,
-};
-use reth_rpc_server_types::RethRpcModule;
-use reth_tokio_util::EventSender;
+#![cfg(not(all(feature = "fuzz", dst)))]
 
 use crate::utils::{
     launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
+};
+use alloy_rpc_types_engine::Claims;
+use http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+use jsonrpsee::Methods;
+use reth_rpc_builder::{
+    error::{RpcError, ServerKind, WsHttpSamePortError},
+    CorsDomainError, RpcServerConfig, TransportRpcModuleConfig,
+};
+use reth_rpc_layer::JwtSecret;
+use reth_rpc_server_types::RethRpcModule;
+use reth_tokio_util::EventSender;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn is_addr_in_use_kind(err: &RpcError, kind: ServerKind) -> bool {
@@ -123,28 +123,6 @@ async fn test_launch_same_port_different_modules() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_launch_same_port_same_cors() {
-    let builder = test_rpc_builder();
-    let eth_api = builder.bootstrap_eth_api();
-    let server = builder.build(
-        TransportRpcModuleConfig::set_ws(vec![RethRpcModule::Eth])
-            .with_http(vec![RethRpcModule::Eth]),
-        eth_api,
-        EventSender::new(1),
-    );
-    let addr = test_address();
-    let res = RpcServerConfig::ws(Default::default())
-        .with_ws_address(addr)
-        .with_http(Default::default())
-        .with_cors(Some("*".to_string()))
-        .with_http_cors(Some("*".to_string()))
-        .with_http_address(addr)
-        .start(&server)
-        .await;
-    assert!(res.is_ok());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_launch_same_port_different_cors() {
     let builder = test_rpc_builder();
     let eth_api = builder.bootstrap_eth_api();
@@ -154,29 +132,54 @@ async fn test_launch_same_port_different_cors() {
         eth_api,
         EventSender::new(1),
     );
-    let addr = test_address();
-    let res = RpcServerConfig::ws(Default::default())
-        .with_ws_address(addr)
-        .with_http(Default::default())
-        .with_cors(Some("*".to_string()))
-        .with_http_cors(Some("example".to_string()))
-        .with_http_address(addr)
-        .start(&server)
-        .await;
-    let err = res.unwrap_err();
-    assert!(matches!(
-        err,
-        RpcError::WsHttpSamePortError(WsHttpSamePortError::ConflictingCorsDomains { .. })
-    ));
+    for (http, ws) in [
+        ("example", "*"),
+        ("https://a.example,https://b.example", "https://a.example,https://c.example"),
+    ] {
+        let addr = test_address();
+        let err = RpcServerConfig::ws(Default::default())
+            .with_ws_address(addr)
+            .with_http(Default::default())
+            .with_cors(Some(ws.to_string()))
+            .with_http_cors(Some(http.to_string()))
+            .with_http_address(addr)
+            .start(&server)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RpcError::WsHttpSamePortError(WsHttpSamePortError::ConflictingCorsDomains { .. })
+        ));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ws_upgrade_origin_allowlist() {
+    let any = Some("*");
+    let allowed = Some("https://allowed.example");
+    let ws_only = [(None, None), (None, any), (None, allowed)];
+    let shared = [
+        (None, None),
+        (any, None),
+        (None, any),
+        (any, Some(" * ")),
+        (allowed, None),
+        (None, allowed),
+        (
+            Some("https://allowed.example,http://localhost:3000"),
+            Some("http://localhost:3000, https://allowed.example,http://localhost:3000"),
+        ),
+    ];
     for with_jwt in [false, true] {
-        for domains in [None, Some("*"), Some("https://allowed.example")] {
-            for (same_port, http_domains, ws_domains) in
-                [(false, None, domains), (true, domains, None), (true, None, domains)]
-            {
+        for (same_port, cases) in [(false, ws_only.as_slice()), (true, shared.as_slice())] {
+            for &(http_domains, ws_domains) in cases {
+                let domains = http_domains.or(ws_domains);
+                // The HTTP fixture supplies the canonical list when both flags are set.
+                let cors_header = |origin| match domains {
+                    Some("*") => Some("*"),
+                    Some(list) => list.split(',').find(|&entry| entry == origin),
+                    None => None,
+                };
                 let secret = with_jwt.then(JwtSecret::random);
                 let token = secret.map(|secret| {
                     secret
@@ -250,7 +253,10 @@ async fn test_ws_upgrade_origin_allowlist() {
                     let allowed = match domains {
                         None => allowed_by_default,
                         Some("*") => true,
-                        Some(domain) => origins.is_empty() || origins == [domain],
+                        Some(_) => {
+                            origins.is_empty() ||
+                                matches!(origins.as_slice(), [origin] if cors_header(*origin).is_some())
+                        }
                     };
                     assert_eq!(
                         response.status(),
@@ -286,7 +292,7 @@ async fn test_ws_upgrade_origin_allowlist() {
                                 .headers()
                                 .get(ACCESS_CONTROL_ALLOW_ORIGIN)
                                 .map(|v| v.to_str().unwrap()),
-                            domains.filter(|&domain| domain == "*" || domain == origin),
+                            cors_header(origin),
                             "http={http_domains:?}, ws={ws_domains:?}, origin={origin}"
                         );
                     }
@@ -295,4 +301,66 @@ async fn test_ws_upgrade_origin_allowlist() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_http_host_allowlist() {
+    for same_port in [false, true] {
+        for (ip, vhosts, host, allowed) in [
+            (Ipv4Addr::LOCALHOST, None, "rpc.example.com", false),
+            (Ipv4Addr::UNSPECIFIED, None, "rpc.example.com", true),
+            (Ipv4Addr::LOCALHOST, Some("rpc.example.com"), "rpc.example.com", true),
+            (Ipv4Addr::UNSPECIFIED, Some("rpc.example.com"), "unknown.example", false),
+        ] {
+            let builder = test_rpc_builder();
+            let eth_api = builder.bootstrap_eth_api();
+            let modules = builder.build(
+                TransportRpcModuleConfig::set_http(vec![RethRpcModule::Web3])
+                    .with_ws(vec![RethRpcModule::Web3]),
+                eth_api,
+                EventSender::new(1),
+            );
+            let addr = SocketAddr::from((ip, 0));
+            let mut config = RpcServerConfig::http(Default::default())
+                .with_http_address(addr)
+                .with_http_vhosts(vhosts.map(str::to_string));
+            if same_port {
+                config = config.with_ws(Default::default()).with_ws_address(addr);
+            }
+            let handle = config.start(&modules).await.unwrap();
+            let port = handle.http_local_addr().unwrap().port();
+            let response = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}"))
+                .header("host", host)
+                .header("content-type", "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed { http::StatusCode::OK } else { http::StatusCode::FORBIDDEN },
+                "same_port={same_port}, ip={ip}, vhosts={vhosts:?}, host={host}"
+            );
+            handle.stop().unwrap();
+        }
+    }
+
+    let builder = test_rpc_builder();
+    let eth_api = builder.bootstrap_eth_api();
+    let modules = builder.build(
+        TransportRpcModuleConfig::set_http(vec![RethRpcModule::Web3]),
+        eth_api,
+        EventSender::new(1),
+    );
+    let err = RpcServerConfig::http(Default::default())
+        .with_http_address(test_address())
+        .with_http_vhosts(Some("https://rpc.example.com".to_string()))
+        .start(&modules)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RpcError::Cors(CorsDomainError::InvalidHost { host }) if host == "https://rpc.example.com"
+    ));
 }

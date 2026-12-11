@@ -178,6 +178,50 @@ jobs:
           RUSTFLAGS: --cfg dst
           RUSTUP_TOOLCHAIN: nightly-2026-10-31
 
+      # Only replay boundaries apply workspace-wide: native spawning, runtime context,
+      # clocks and select RNG, not Tokio synchronization or channel stream adapters.
+      # Include every target; host boundaries need item-scoped reasons.
+      - name: Reject native replay boundaries in DST workspace targets
+        run: |
+          status=0
+          report=$(mktemp)
+          trap 'rm -f "$report"' EXIT
+          for profile in fuzz all-features; do
+            args=(--features fuzz)
+            if [[ "$profile" == all-features ]]; then args=(--all-features); fi
+            cargo clippy --no-deps --workspace --all-targets \
+              "${args[@]}" --locked --message-format=json -- \
+              --warn clippy::disallowed_types --warn clippy::disallowed_methods \
+              --warn clippy::disallowed_macros > "$report" || status=1
+            python3 - "$report" <<'PYTHON' || status=1
+          import json
+          import sys
+
+          forbidden = {"clippy::disallowed_types", "clippy::disallowed_methods",
+                       "clippy::disallowed_macros"}
+          failed = False
+          finished = False
+          with open(sys.argv[1]) as report:
+              for line in report:
+                  item = json.loads(line)
+                  if item["reason"] == "build-finished":
+                      finished = item["success"]
+                  if item["reason"] != "compiler-message":
+                      continue
+                  diagnostic = item["message"]
+                  if diagnostic.get("rendered"):
+                      print(diagnostic["rendered"], end="", file=sys.stderr)
+                  lint = (diagnostic.get("code") or {}).get("code", "")
+                  failed |= lint in forbidden or diagnostic["level"] == "error"
+          sys.exit(failed or not finished)
+          PYTHON
+          done
+          exit "$status"
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.config/async-primitives
+          RUSTFLAGS: --cfg dst
+          RUSTUP_TOOLCHAIN: nightly-2026-10-31
+
   wasm:
     runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest' || 'ubuntu-latest' }}
     permissions:
@@ -273,7 +317,10 @@ jobs:
           checksum: true
           fallback: none
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - run: cargo hack check --workspace --partition ${{ matrix.partition }}/${{ matrix.total_partitions }}
+      - run: cargo hack check --workspace --exclude reth --partition ${{ matrix.partition }}/${{ matrix.total_partitions }}
+      # The first partition builds reth-bb, which shares most of reth's dependencies.
+      - if: matrix.partition == 1
+        run: cargo hack check -p reth
 
   msrv:
     name: MSRV

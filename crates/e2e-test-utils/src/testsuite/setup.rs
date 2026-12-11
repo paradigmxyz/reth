@@ -37,7 +37,7 @@ pub struct Setup<I> {
     /// Tracks instance generic.
     _phantom: PhantomData<I>,
     /// Holds the import result to keep nodes alive when using imported chain
-    /// This is stored as an option to avoid lifetime issues with `tokio::spawn`
+    /// This is stored as an option to avoid lifetime issues with `reth_concurrency::_async::spawn`
     #[cfg(feature = "chain-import")]
     import_result_holder: Option<crate::setup_import::ChainImportResult>,
     /// Path to RLP file to import during setup
@@ -211,7 +211,7 @@ where
                 }
 
                 // spawn a separate task just to handle the shutdown
-                tokio::spawn(async move {
+                reth_concurrency::_async::spawn(async move {
                     // keep nodes in scope to ensure they're not dropped
                     let _nodes = nodes;
                     // Wait for shutdown signal

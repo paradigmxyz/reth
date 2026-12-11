@@ -3,7 +3,7 @@
 //! Payload codecs are flattened: `RequestPair` supplies the outer RLP list and request id.
 
 use alloc::vec::Vec;
-use alloy_eips::eip7594::{BlobCellMask, Cell};
+use alloy_eips::eip7594::{BlobCellMask, Cell, MAX_BLOBS_PER_TX_FUSAKA};
 use alloy_primitives::{map::B256Map, Bytes, B128, B256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error, Header};
 use reth_primitives_traits::InMemorySize;
@@ -391,10 +391,14 @@ impl Cells {
                 return Err(Error::Custom("unrequested cell index"))
             }
             let count = mask.count();
+            // A transaction has at most `MAX_BLOBS_PER_TX_FUSAKA` blobs, so longer lists can't be
+            // used and would sit outside the blob fetcher's byte budget until it rejects them.
             if (count == 0 && !self.cells[index].is_empty()) ||
                 (count != 0 &&
                     (self.cells[index].is_empty() ||
-                        !self.cells[index].len().is_multiple_of(count)))
+                        !self.cells[index].len().is_multiple_of(count) ||
+                        self.cells[index].len() >
+                            count * MAX_BLOBS_PER_TX_FUSAKA as usize))
             {
                 return Err(Error::Custom("invalid cell response dimensions"))
             }
@@ -794,6 +798,13 @@ mod tests {
             masks: vec![B128::from(3u128.to_le_bytes())],
             mask_ids: Bytes::from_static(&[0]),
         };
+        assert_eq!(
+            response.validate_response(&request),
+            Err(Error::Custom("invalid cell response dimensions"))
+        );
+        response.cells[0] = vec![Cell::ZERO; 2 * MAX_BLOBS_PER_TX_FUSAKA as usize];
+        assert_eq!(response.validate_response(&request), Ok(()));
+        response.cells[0].extend([Cell::ZERO; 2]);
         assert_eq!(
             response.validate_response(&request),
             Err(Error::Custom("invalid cell response dimensions"))

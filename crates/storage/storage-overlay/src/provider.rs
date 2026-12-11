@@ -24,8 +24,7 @@ use reth_trie::{
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
-    proof::{Proof, StorageProof as TrieStorageProof},
-    proof_v2::ProofCursorMetrics,
+    proof_v2::{MultiProofCalculator, ProofCursorMetrics},
     trie_cursor::{
         InMemoryTrieCursor, InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory,
         TrieStorageCursor,
@@ -33,13 +32,11 @@ use reth_trie::{
     updates::TrieUpdates,
     witness::TrieWitness,
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
-    HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProof, MultiProofTargets,
-    MultiProofTargetsV2, StateRoot, StorageMultiProof, StorageProof, StorageRoot, TrieInput,
-    TrieInputSorted,
+    HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProofTargetsV2, StateRoot,
+    StorageMultiProof, StorageProof, StorageRoot, TrieInputSorted,
 };
 use reth_trie_db::{
-    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot,
-    DatabaseStorageProof, DatabaseStorageRoot, DatabaseStorageTrieCursor,
+    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseStorageTrieCursor,
     DatabaseTrieCursorFactory, LegacyKeyAdapter, PackedAccountsTrie, PackedKeyAdapter,
     PackedStoragesTrie,
 };
@@ -50,9 +47,14 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::Arc,
-    time::Instant,
 };
 use tracing::instrument;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::time::Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 
 /// Factory for creating overlay state providers with optional reverts and overlays.
 ///
@@ -642,17 +644,18 @@ where
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let input =
                 self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), false)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes(self.provider().tx(), input)?)
-        })
-    }
-
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            Ok(<DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes(
-                self.provider().tx(),
-                input,
-            )?)
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root()?)
         })
     }
 
@@ -663,26 +666,37 @@ where
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let input =
                 self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), true)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes_with_updates(
-                self.provider().tx(),
-                input,
-            )?)
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root_with_updates()?)
         })
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        mut input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), true)?;
-            Ok(
-                <DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
-                    self.provider().tx(),
-                    input,
-                )?,
-            )
-        })
+        let overlay = self.state_trie_overlay(true)?;
+        if overlay.skipped_for_reused_sparse_trie() {
+            return Err(ProviderError::UnsupportedProvider)
+        }
+        input.prefix_sets.extend_ref(&overlay.input().prefix_sets);
+        // Layer cursor factories to avoid copying the accumulated simulation overlay each block.
+        Ok(StateRoot::new(
+            InMemoryTrieCursorFactory::new(self, &input.nodes),
+            HashedPostStateCursorFactory::new(self, &input.state),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()?)
     }
 }
 
@@ -704,15 +718,32 @@ where
     ) -> ProviderResult<B256> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let hashed_address = alloy_primitives::keccak256(address);
-            let input = self.build_overlay(
+            let mut input = self.build_overlay(
                 TrieInputSorted::from_state(
                     HashedPostState::from_hashed_storage(hashed_address, hashed_storage)
                         .into_sorted(),
                 ),
                 false,
             )?;
-            <DbStorageRoot<'_, _, A>>::overlay_root(self.provider().tx(), address, input)
-                .map_err(|err| ProviderError::Database(err.into()))
+            StorageRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+                address,
+                input
+                    .prefix_sets
+                    .storage_prefix_sets
+                    .remove(&alloy_primitives::keccak256(address))
+                    .unwrap_or_default()
+                    .freeze(),
+            )
+            .root()
+            .map_err(|err| ProviderError::Database(err.into()))
         })
     }
 
@@ -742,11 +773,21 @@ where
                 ),
                 false,
             )?;
-            <DbStorageProof<'_, _, A>>::overlay_storage_multiproof(
-                self.provider().tx(),
-                address,
-                slots,
-                input,
+            MultiProofCalculator::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+                input.prefix_sets.freeze(),
+                Default::default(),
+            )
+            .storage_multiproof(
+                alloy_primitives::keccak256(address),
+                slots.iter().map(alloy_primitives::keccak256),
             )
             .map_err(ProviderError::from)
         })
@@ -764,28 +805,25 @@ where
         + BlockNumReader
         + StorageSettingsCache,
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.provider().tx());
-            proof.overlay_account_proof(input, address, slots).map_err(ProviderError::from)
-        })
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.provider().tx());
-            proof.overlay_multiproof(input, targets).map_err(ProviderError::from)
+            let TrieInputSorted { nodes, state, prefix_sets } =
+                self.build_overlay(TrieInputSorted::default(), false)?;
+            let tx = self.provider().tx();
+            MultiProofCalculator::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(tx),
+                    nodes.as_ref(),
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(tx),
+                    state.as_ref(),
+                ),
+                prefix_sets.freeze(),
+                Default::default(),
+            )
+            .account_proof(address, slots)
+            .map_err(ProviderError::from)
         })
     }
 
@@ -827,13 +865,12 @@ where
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<alloy_primitives::Bytes>> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let TrieInputSorted { nodes, state, prefix_sets } =
-                self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
+                self.build_overlay(TrieInputSorted::default(), false)?;
             let witness = TrieWitness::new(
                 InMemoryTrieCursorFactory::new(
                     DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
@@ -1104,15 +1141,6 @@ struct HistoricalFallback {
     account_history_block_number: Option<BlockNumber>,
     storage_history_block_number: Option<BlockNumber>,
 }
-
-type DbStateRoot<'a, TX, A> =
-    StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageRoot<'a, TX, A> =
-    StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageProof<'a, TX, A> =
-    TrieStorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbProof<'a, TX, A> =
-    Proof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -1409,6 +1437,10 @@ mod tests {
         assert!(state_provider_factory.state_trie_overlay_cache.is_empty());
         assert!(matches!(
             provider.state_root(HashedPostState::default()),
+            Err(ProviderError::UnsupportedProvider)
+        ));
+        assert!(matches!(
+            provider.state_root_from_nodes_with_updates(TrieInputSorted::default()),
             Err(ProviderError::UnsupportedProvider)
         ));
         assert!(state_provider_factory.state_trie_overlay_cache.is_empty());

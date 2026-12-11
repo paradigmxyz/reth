@@ -1,8 +1,10 @@
-use crate::{common::CliNodeTypes, db::checksum::ChecksumViewer};
+use crate::{
+    common::CliNodeTypes,
+    db::{checksum::ChecksumViewer, human_bytes},
+};
 use clap::Parser;
 use comfy_table::{Cell, Row, Table as ComfyTable};
 use eyre::WrapErr;
-use human_bytes::human_bytes;
 use itertools::Itertools;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{
@@ -10,7 +12,7 @@ use reth_db::{
     static_file::{iter_static_files, StaticFileEntry},
     DatabaseEnv,
 };
-use reth_db_api::{database::Database, TableViewer, Tables};
+use reth_db_api::{database::Database, Tables};
 use reth_db_common::DbTool;
 use reth_fs_util as fs;
 use reth_node_builder::{NodePrimitives, NodeTypesWithDB, NodeTypesWithDBAdapter};
@@ -420,7 +422,8 @@ impl Command {
         let mut total_elapsed = Duration::default();
 
         for &db_table in db_tables {
-            let (checksum, elapsed) = ChecksumViewer::new(tool).view_rt(db_table).unwrap();
+            let (checksum, elapsed) =
+                tool.view_table(db_table, &ChecksumViewer::new(tool)).unwrap();
 
             // increment duration for final report
             total_elapsed += elapsed;

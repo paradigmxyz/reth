@@ -44,8 +44,10 @@ use reth_storage_api::{
 };
 use reth_storage_overlay::OverlayManager;
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -362,15 +364,17 @@ async fn run_pipeline_forward_and_unwind(
         // Convert bundle state to hashed post state and compute state root
         let hashed_state =
             HashedPostState::from_bundle_state::<KeccakKeyHasher>(output.state.state());
-        type TestStateRoot<'a, TX, A> = StateRoot<
-            reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-            reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
-        >;
+        let sorted = hashed_state.clone().into_sorted();
         let (state_root, _trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-            TestStateRoot::<_, A>::overlay_root_with_updates(
-                provider.tx_ref(),
-                &hashed_state.clone().into_sorted(),
+            StateRoot::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                    &sorted,
+                ),
             )
+            .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+            .root_with_updates()
         })?;
 
         // Create receipts for receipt root calculation (one per transaction)
@@ -689,7 +693,7 @@ async fn run_pipeline_forward_and_unwind(
 /// 4. Forward syncs to block 5, unwinds to block 2, then re-syncs to block 5
 ///
 /// This exercises both account and storage hashing/history stages.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(None, 5, 2, false).await
 }
@@ -702,13 +706,13 @@ async fn test_pipeline() -> eyre::Result<()> {
 /// - `AccountHashingStage` and `StorageHashingStage` are no-ops during forward execution
 /// - Changesets are stored in static files with pre-hashed storage keys
 /// - Unwind must still revert hashed state via the hashing stages before `MerkleUnwind` validates
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(Some(StorageSettings::v2()), 5, 2, false).await
 }
 
 /// A fresh pipeline must finish the durable unwind before trusting Execution's checkpoint.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn interrupted_storage_v2_unwind_recovers() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(Some(StorageSettings::v2()), 5, 2, true).await
 }
@@ -747,7 +751,7 @@ async fn reopen_provider_factory(
     let db = factory.db_ref().clone();
     let datadir = db.path().to_path_buf();
     drop(factory);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
         while Arc::strong_count(&db) != 1 {
             tokio::task::yield_now().await;
         }
@@ -757,20 +761,24 @@ async fn reopen_provider_factory(
     drop(db.into_inner_db());
     let db = reth_db::init_db(datadir.join("db"), reth_db::mdbx::DatabaseArguments::test())?;
     // A downloader can release its MDBX handle just before its RocksDB handle finishes closing.
-    let rocksdb = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match RocksDBProvider::builder(datadir.join("rocksdb")).with_default_tables().build() {
-                Ok(provider) => break Ok(provider),
-                Err(reth_provider::ProviderError::Database(reth_db::DatabaseError::Open(
-                    error,
-                ))) if error.message.contains("lock hold by current process") => {
-                    tokio::task::yield_now().await;
+    let rocksdb =
+        reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match RocksDBProvider::builder(datadir.join("rocksdb"))
+                    .with_default_tables()
+                    .build()
+                {
+                    Ok(provider) => break Ok(provider),
+                    Err(reth_provider::ProviderError::Database(reth_db::DatabaseError::Open(
+                        error,
+                    ))) if error.message.contains("lock hold by current process") => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => break Err(error),
                 }
-                Err(error) => break Err(error),
             }
-        }
-    })
-    .await??;
+        })
+        .await??;
     ProviderFactory::new(
         Arc::new(reth_db::test_utils::TempDatabase::new(db, datadir.clone())),
         chain_spec,

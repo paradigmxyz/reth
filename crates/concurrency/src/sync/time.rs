@@ -7,13 +7,6 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
 
 pub use std::time::{Duration, SystemTimeError};
 
-/// Uses the native fast clock outside simulation and the virtual clock under `fuzz` plus
-/// `--cfg dst`.
-#[cfg(all(feature = "fuzz", dst))]
-pub use self::Instant as FastInstant;
-
-#[cfg(not(all(feature = "fuzz", dst)))]
-pub use reth_primitives_traits::FastInstant;
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
