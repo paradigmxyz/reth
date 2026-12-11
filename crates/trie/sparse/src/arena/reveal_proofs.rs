@@ -2783,4 +2783,107 @@ pub(super) proof fn lemma_seek_ok_look(a: NodeArena, c: ArenaCursor, dm: IMap<na
     }
 }
 
+
+/// A blinded seek result for proof node `i` names a node hidden exactly at `i`'s position: a
+/// hidden position above it would have had its own proof node earlier, and been revealed.
+pub(super) proof fn lemma_stuck(
+    a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, a0: NodeArena, ns: Seq<ProofTrieNode>,
+    i: int, plen: nat, n0: Kv,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+        0 <= i < ns.len(),
+        c.path_spec() == ns[i].path,
+        c.entries()[0].plen() == plen,
+        plen <= nibbles(ns[i].path).len(),
+        batch_ok(a0, c.entries()[0].idx().slot(), plen, n0, ns),
+        inv_n(a, a0, c.entries()[0].idx().slot(), plen, n0),
+        i2(a, c.entries()[0].idx().slot(), ns, plen, i),
+    ensures
+        hq(a, c) == rel(ns, i, plen),
+        hq_len(a, c) == nibbles(ns[i].path).len(),
+        hidden_at(a, c.entries()[0].idx().slot(), rel(ns, i, plen)),
+        is_nibbles(rel(ns, i, plen)),
+        rel(ns, i, plen).len() <= 64 - plen,
+        forall|n: Kv| batch_ok(a0, c.entries()[0].idx().slot(), plen, n, ns)
+            && #[trigger] inv_n(a, a0, c.entries()[0].idx().slot(), plen, n)
+            ==> p0(a0, c.entries()[0].idx().slot(), n, (64 - plen) as nat, rel(ns, i, plen))
+                && node_ok(ns[i].node, sub(n, rel(ns, i, plen)), (64 - plen - rel(ns, i, plen).len()) as nat),
+{
+    let root = c.entries()[0].idx().slot();
+    let l = (64 - plen) as nat;
+    let q = hq(a, c);
+    let r = rel(ns, i, plen);
+    let p = nibbles(ns[i].path);
+    lemma_seek_hidden(a, c, dm, pm);
+    lemma_hq_nibbles(a, c);
+    let rk = hq_ref(a, c);
+    assert(hidden_at(a, root, q));
+    assert(pre(q, r)) by {
+        assert(r.take(q.len() as int) =~= q);
+    }
+    assert(p0(a0, root, n0, l, q));
+    if q.len() < r.len() {
+        let j = choose|j: int| 0 <= j < i && #[trigger] rel(ns, j, plen) == q;
+        assert(pre(q, rel(ns, j, plen))) by {
+            assert(q.take(q.len() as int) =~= q);
+        }
+        assert(!hidden_at(a, root, q));
+    }
+    assert(q =~= r);
+    assert forall|n: Kv| batch_ok(a0, root, plen, n, ns) && #[trigger] inv_n(a, a0, root, plen, n)
+        implies p0(a0, root, n, l, r) && node_ok(ns[i].node, sub(n, r), (64 - plen - r.len()) as nat) by {
+        assert(p0(a0, root, n, l, q));
+    }
+}
+
+/// An extension's position covered, the position of its branch is one too.
+pub(super) proof fn lemma_npos_ext(e: alloy_trie::nodes::ExtensionNode, m: Kv, l: nat)
+    requires
+        node_ok(TrieNode::Extension(e), m, l),
+    ensures
+        npos(m, l, nibbles(e.key)),
+{
+    lemma_ext_shape(m, l, nibbles(e.key));
+}
+
+/// The branch proof that comes with an extension at proof node `i` is the extension's branch.
+pub(super) proof fn lemma_ext_child(
+    a0: NodeArena, root: nat, plen: nat, n: Kv, ns: Seq<ProofTrieNode>, i: int,
+)
+    requires
+        batch_ok(a0, root, plen, n, ns),
+        0 <= i,
+        i + 1 < ns.len(),
+        p0(a0, root, n, (64 - plen) as nat, rel(ns, i, plen)),
+        rel(ns, i, plen).len() <= 64 - plen,
+        plen <= nibbles(ns[i].path).len(),
+        node_ok(ns[i].node, sub(n, rel(ns, i, plen)), (64 - plen - rel(ns, i, plen).len()) as nat),
+        ns[i].node matches TrieNode::Extension(e) && nibbles(ns[i + 1].path) == nibbles(ns[i].path) + nibbles(e.key),
+        ns[i + 1].node is Branch,
+    ensures
+        ext_ok(ns[i].node, Some(ns[i + 1]), sub(n, rel(ns, i, plen)), (64 - plen - rel(ns, i, plen).len()) as nat),
+        stack_ok_spec(ns[i + 1].node),
+{
+    let l = (64 - plen) as nat;
+    let r = rel(ns, i, plen);
+    let l2 = (64 - plen - r.len()) as nat;
+    if let TrieNode::Extension(e) = ns[i].node {
+        let ek = nibbles(e.key);
+        lemma_npos_ext(e, sub(n, r), l2);
+        lemma_p0_extend(a0, root, n, l, r, ek);
+        assert(rel(ns, i + 1, plen) =~= r + ek);
+        assert(p0(a0, root, n, l, rel(ns, i + 1, plen)));
+        lemma_sub_sub(n, r, ek);
+        assert((l - rel(ns, i + 1, plen).len()) as nat == (l2 - ek.len()) as nat);
+    }
+}
+
+/// [`super::nodes::stack_ok`], for this module.
+pub(super) open spec fn stack_ok_spec(t: TrieNode) -> bool {
+    super::nodes::stack_ok(t)
+}
+
 } // verus!
