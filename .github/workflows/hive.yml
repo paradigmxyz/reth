@@ -94,15 +94,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario:
-          - sim: ethereum/eels/consume-enginex
-            limit: .*(tests/bogota/|fork_.*Bogota).*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*(tests/bogota/|fork_.*Bogota).*
+        sim:
+          - ethereum/eels/consume-enginex
+          - ethereum/eels/consume-wirex
+        fork:
+          - bogota
+          - amsterdam
+          - osaka
+          - prague
+          - cancun
+          - shanghai
+          - berlin
+          - istanbul
+          - homestead
+          - frontier
+          - paris
+          - byzantium
+          - constantinople
+          - london
+          - mpt
+          - ported_static
+          - spurious_dragon
+          - tangerine_whistle
     needs:
       - build-reth
       - prepare-hive
-    name: Hive / Hegota / ${{ matrix.scenario.sim }}
+    name: Hive / Hegota / ${{ matrix.sim }} / ${{ matrix.fork }}
     runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest-8' || 'ubuntu-latest' }}
     permissions:
       id-token: write
@@ -148,8 +165,8 @@ jobs:
 
       - name: Run simulator
         env:
-          SCENARIO_SIM: ${{ matrix.scenario.sim }}
-          SCENARIO_LIMIT: ${{ matrix.scenario.limit }}
+          SCENARIO_SIM: ${{ matrix.sim }}
+          SCENARIO_LIMIT: .*tests/${{ matrix.fork }}/.*
         run: |
           FILTER="${SCENARIO_LIMIT:-.*}"
           echo "filter: $FILTER"
