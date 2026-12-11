@@ -10,8 +10,12 @@ use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
     super::{
-        child_shape, coherent, lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq,
-        trie_shape,
+        child_shape, coherent,
+        kv_proofs::{
+            lemma_plen_step, lemma_pop_on_path, lemma_pop_same, lemma_same_shape_refl,
+            lemma_same_shape_trans, on_path, seg_ok,
+        },
+        lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq, trie_shape,
         update_proofs::{
             leaves_full, lemma_drained_coherent, lemma_inv_pop_req, lemma_pop_inv, lemma_push_inv,
             lemma_upd_wit, seek_result, upd_inv, upd_inv_some, upd_wit,
@@ -393,10 +397,12 @@ impl ArenaCursor {
             final(arena).room() == old(arena).room(),
             exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*final(arena), dm) && coherent(*final(arena), dm)
                 && dm[old(self).entries()[0].idx().slot()] == old(self).entries()[0].plen(),
+            super::same_shape(*old(arena), *final(arena)),
     ))]
     pub(super) fn drain(&mut self, arena: &mut NodeArena) {
         #[cfg(verus_keep_ghost)]
         proof_decl! {
+            lemma_same_shape_refl(*arena);
             lemma_upd_wit(*old(arena), *old(self));
             let ghost dm = upd_wit(*old(arena), *old(self)).0;
             let ghost pm = upd_wit(*old(arena), *old(self)).1;
@@ -411,6 +417,7 @@ impl ArenaCursor {
                 self.stack@.len() >= 1,
                 self.stack@[0] == e0,
                 arena.room() == old(arena).room(),
+                super::same_shape(*old(arena), *arena),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 {
@@ -424,6 +431,8 @@ impl ArenaCursor {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
+                lemma_pop_same(a1, *arena, c1.entries());
+                lemma_same_shape_trans(*old(arena), a1, *arena);
             }
         }
         #[cfg(verus_keep_ghost)]
@@ -863,8 +872,11 @@ impl ArenaCursor {
             nibbles(*full_path).len() == 64,
             nibbles(*full_path).take(old(self).entries()[0].plen() as int)
                 == nibbles(old(self).path_spec()).take(old(self).entries()[0].plen() as int),
+            on_path(*old(arena), *old(self)),
         ensures
             upd_inv(*final(arena), *final(self), upd_wit(*old(arena), *old(self)).0, upd_wit(*old(arena), *old(self)).1),
+            on_path(*final(arena), *final(self)),
+            super::same_shape(*old(arena), *final(arena)),
             final(self).path_spec() == *full_path,
             final(self).entries().len() >= 1,
             final(self).wf(),
@@ -892,6 +904,7 @@ impl ArenaCursor {
         proof! {
             lemma_cpl(op, fp);
             self.lemma_wf();
+            lemma_same_shape_refl(*arena);
             if (common as nat) < e0.plen() {
                 assert(op.take(e0.plen() as int)[common as int] == op[common as int]);
                 assert(fp.take(e0.plen() as int)[common as int] == fp[common as int]);
@@ -906,6 +919,8 @@ impl ArenaCursor {
                 arena.room() == old(arena).room(),
                 common as nat == cpl(op, fp),
                 e0.plen() <= common,
+                on_path(*arena, *self),
+                super::same_shape(*old(arena), *arena),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
@@ -919,6 +934,9 @@ impl ArenaCursor {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
+                lemma_pop_on_path(a1, c1, *arena, *self);
+                lemma_pop_same(a1, *arena, c1.entries());
+                lemma_same_shape_trans(*old(arena), a1, *arena);
             }
         }
 
@@ -962,6 +980,16 @@ impl ArenaCursor {
                     assert(link_at(*arena, c1, j));
                 }
             }
+            assert forall|j: int| 0 <= j < self.stack@.len() - 1 implies #[trigger] seg_ok(*arena, *self, j) by {
+                assert(seg_ok(*arena, c1, j));
+                lemma_plen_step(*arena, c1, dm, pm, j);
+                assert(self.stack@[j].path_len < self.stack@[j + 1].path_len);
+                assert(self.stack@[j + 1].path_len <= common);
+                let e = self.stack@[j];
+                let kl = super::short_key_of(arena.nodes_view()[e.idx().slot()]).len();
+                assert(fp.subrange(e.plen() as int, (e.plen() + kl) as int)
+                    =~= op.subrange(e.plen() as int, (e.plen() + kl) as int));
+            }
         }
 
         #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -976,6 +1004,8 @@ impl ArenaCursor {
                 arena.room() == old(arena).room(),
                 fp == nibbles(*full_path),
                 fp.len() == 64,
+                on_path(*arena, *self),
+                super::same_shape(*old(arena), *arena),
             decreases 64 - self.stack@.last().path_len,
         ))]
         loop {
@@ -1074,6 +1104,11 @@ impl ArenaCursor {
             }
 
             let child_nibble = full_path.get_unchecked(logical_len);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                assert(fp.subrange(head_path_len as int, logical_len as int) =~= nibbles(short_key));
+            }
             let Some(branch_child_idx) = BranchChildIdx::new(head_branch.state_mask, child_nibble)
             else {
                 return SeekResult::NoChild { child_nibble };
@@ -1100,6 +1135,17 @@ impl ArenaCursor {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_push_inv(*arena, c1, *self, dm, pm, child_nibble as nat);
+                assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                assert forall|j: int| 0 <= j < self.stack@.len() - 1 implies #[trigger] seg_ok(*arena, *self, j) by {
+                    assert(self.stack@[j] == c1.stack@[j]);
+                    if j < c1.stack@.len() - 1 {
+                        assert(seg_ok(*arena, c1, j));
+                    } else {
+                        assert(c1.stack@[j] == s.last());
+                        assert(s.last() == s[s.len() - 1]);
+                        assert(fp.subrange(head_path_len as int, logical_len as int) =~= nibbles(short_key));
+                    }
+                }
             }
         }
     }

@@ -37,6 +37,14 @@
 //!   every update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed,
 //!   not proven, for new subtries and after reveal and prune. The upper trie's update path, which
 //!   also wraps and unwraps subtries, is not covered.
+//! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
+//!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
+//!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
+//!   did, for a touched leaf), every other key looks up what it did, and a step that asks for a
+//!   proof changes no lookup. Across `apply_leaf_updates`, keys that no update names keep their
+//!   lookup. This rests on `seek` keeping the stack on the path (`on_path`): the extension keys of
+//!   the entries spell out the path down to the head. Not yet: that `root()` is the MPT root of the
+//!   key/value map, which also needs the trie to be in canonical form.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by

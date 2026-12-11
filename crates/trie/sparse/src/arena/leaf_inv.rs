@@ -30,7 +30,7 @@ use alloy_trie::verus::{
 broadcast use alloy_trie::verus::rlp::axiom_nibbles;
 
 /// The child at dense position `k` of a well-formed branch sits at some nibble `j`.
-proof fn lemma_dense_nibble(br: ArenaSparseNodeBranch, k: int) -> (j: nat)
+pub(super) proof fn lemma_dense_nibble(br: ArenaSparseNodeBranch, k: int) -> (j: nat)
     requires
         br.wf(),
         0 <= k < small_items(br.children).len(),
@@ -45,7 +45,7 @@ proof fn lemma_dense_nibble(br: ArenaSparseNodeBranch, k: int) -> (j: nat)
 }
 
 /// The child at a set nibble `j` of a well-formed branch sits at a dense position.
-proof fn lemma_nibble_dense(br: ArenaSparseNodeBranch, j: nat) -> (k: int)
+pub(super) proof fn lemma_nibble_dense(br: ArenaSparseNodeBranch, j: nat) -> (k: int)
     requires
         br.wf(),
         bit(br.state_mask@, j),

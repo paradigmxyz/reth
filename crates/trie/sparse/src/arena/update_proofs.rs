@@ -747,7 +747,7 @@ pub(super) open spec fn seek_result(a: NodeArena, c: ArenaCursor, fp: Nibbles, r
     let k = short_key_of(node);
     match r {
         SeekResult::EmptyRoot => node is EmptyRoot,
-        SeekResult::RevealedLeaf => node is Leaf,
+        SeekResult::RevealedLeaf => node is Leaf && pl <= p.len() && p.skip(pl as int) == k,
         SeekResult::Diverged => {
             &&& node is Leaf || node is Extension
             &&& pl + k.len() <= p.len()
@@ -760,6 +760,7 @@ pub(super) open spec fn seek_result(a: NodeArena, c: ArenaCursor, fp: Nibbles, r
             &&& l < p.len()
             &&& child_nibble as nat == p[l as int]
             &&& child_nibble < 16
+            &&& p.subrange(pl as int, l as int) == k
         },
         SeekResult::RevealedSubtrie => node is Subtrie,
         SeekResult::Blinded => true,
