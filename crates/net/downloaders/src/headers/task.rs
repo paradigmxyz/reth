@@ -25,6 +25,12 @@ use tokio::sync::{mpsc, mpsc::UnboundedSender};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::sync::PollSender;
 
+// A batch of downloaded headers, or the error that ended the download.
+type HeadersResult<H> = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
+
+// The progress the task reports while the downloader has validated nothing for its target.
+const NO_PROGRESS: u64 = u64::MAX;
+
 /// The maximum number of header results to hold in the buffer.
 pub const HEADERS_TASK_BUFFER_SIZE: usize = 8;
 
@@ -217,12 +223,6 @@ struct TargetResults<H: Sealable> {
     headers_tx: mpsc::Sender<HeadersResult<H>>,
     sync_progress: Arc<AtomicU64>,
 }
-
-// A batch of downloaded headers, or the error that ended the download.
-type HeadersResult<H> = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
-
-// The progress the task reports while the downloader has validated nothing for its target.
-const NO_PROGRESS: u64 = u64::MAX;
 
 #[cfg(test)]
 mod tests {
