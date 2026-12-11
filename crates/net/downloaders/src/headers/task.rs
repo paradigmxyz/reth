@@ -7,6 +7,7 @@ use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::Stream;
 use futures_util::StreamExt;
 use pin_project::pin_project;
+use reth_concurrency::sync::atomic::{AtomicU64, Ordering};
 use reth_network_p2p::headers::{
     downloader::{HeaderDownloader, SyncTarget},
     error::HeadersDownloaderResult,
@@ -17,10 +18,7 @@ use std::{
     fmt::Debug,
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc, mpsc::UnboundedSender};
