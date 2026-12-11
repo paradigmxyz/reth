@@ -587,7 +587,7 @@ impl ArchiveSet {
                 let path = path.strip_prefix(".").unwrap_or(path);
                 path.parent() != Some(Path::new("static_files")) ||
                     transaction_jar(path)
-                        .is_none_or(|(_, range)| range.start() <= tip && first <= range.end())
+                        .is_some_and(|(_, range)| range.start() <= tip && first <= range.end())
             };
             let mut files = archive.output_files.iter();
             let Some(skipped) = files.position(|file| !keep(file)) else {

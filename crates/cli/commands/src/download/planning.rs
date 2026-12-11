@@ -1015,10 +1015,10 @@ mod tests {
         manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set.clone()));
         for (distance, expected, output_size) in [
             (0, vec![], 0),
-            (1, vec!["b", "d", "e"], 4),
-            (5, vec!["b", "d", "e"], 4),
-            (6, vec!["b", "c", "d", "e"], 8),
-            (u64::MAX, vec!["a", "b", "c", "d", "e"], 11),
+            (1, vec!["b", "d"], 3),
+            (5, vec!["b", "d"], 3),
+            (6, vec!["b", "c", "d"], 7),
+            (u64::MAX, vec!["a", "b", "c", "d"], 10),
         ] {
             let selections = BTreeMap::from([(txs, ComponentSelection::Distance(distance))]);
             let plan = collect_planned_archives(&manifest, &selections)?;
@@ -1048,8 +1048,12 @@ mod tests {
             &BTreeMap::from([(txs, ComponentSelection::Distance(1))]),
         )?;
         assert_eq!(plan.transaction_jars()?, ["static_file_transactions_40_49"]);
-        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 3);
-        assert_eq!((plan.total_download_size, plan.total_output_size), (30, 4));
+        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 2);
+        assert_eq!((plan.total_download_size, plan.total_output_size), (20, 3));
+
+        manifest.block = 50;
+        assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 0);
+        assert_eq!(manifest.chunks_for_distance(txs, None), 5);
         Ok(())
     }
 }
