@@ -17,8 +17,8 @@ use reth_db_api::{
 };
 use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockNumReader, DBProvider, DatabaseProviderFactory,
-    MetadataProvider, MetadataWriter, ProviderFactory, PruneCheckpointReader,
+    providers::ProviderNodeTypes, DBProvider, DatabaseProviderFactory, MetadataProvider,
+    MetadataWriter, ProviderError, ProviderFactory, ProviderResult, PruneCheckpointReader,
     RocksDBProviderFactory, StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
     StorageSettings,
 };
@@ -76,6 +76,8 @@ impl Command {
             }
         }
 
+        // Read before any phase writes, so a failure leaves the v1 database untouched.
+        let sender_checkpoint = Self::sender_recovery_checkpoint(&provider)?;
         drop(provider);
 
         // === Phase 1: Migrate changesets → static files ===
@@ -96,7 +98,7 @@ impl Command {
         info!(target: "reth::cli", "Storage settings updated to v2");
 
         // === Phase 5: Clear migrated and recomputable MDBX tables ===
-        Self::clear_migrated_and_recomputable_tables(&provider_factory)?;
+        Self::clear_migrated_and_recomputable_tables(&provider_factory, sender_checkpoint)?;
 
         // === Phase 6: Compact MDBX (before pipeline, so it runs on a smaller DB) ===
         let db_path = provider_factory.db_ref().path();
@@ -129,6 +131,31 @@ impl Command {
             .and_then(|cp| cp.block_number)
             .map_or(0, |b| b.saturating_add(1))
             .max(genesis_block))
+    }
+
+    /// The block that `SenderRecovery` resumes after once `TransactionSenders` is cleared, or
+    /// `None` to restart from block 0.
+    fn sender_recovery_checkpoint(
+        provider: &(impl DBProvider + StageCheckpointReader + StaticFileProviderFactory),
+    ) -> ProviderResult<Option<BlockNumber>> {
+        let genesis_block = provider.static_file_provider().genesis_block_number();
+        let first_body = provider
+            .tx_ref()
+            .cursor_read::<tables::BlockBodyIndices>()?
+            .seek(genesis_block + 1)?
+            .map(|(block, _)| block);
+        let Some(first_body) = first_body else {
+            // Synced bodies without their indices would fail `SenderRecovery` on restart.
+            let bodies =
+                provider.get_stage_checkpoint(StageId::Bodies)?.map_or(0, |cp| cp.block_number);
+            if bodies > genesis_block {
+                return Err(ProviderError::BlockBodyIndicesNotFound(genesis_block + 1))
+            }
+            // Genesis has no senders, so cover through it while headers are ahead of bodies.
+            return Ok(Some(genesis_block).filter(|block| *block > 0))
+        };
+        // Bodies after a gap (e.g. `setup_without_evm`) resume there.
+        Ok(Some(first_body - 1).filter(|block| *block > 0))
     }
 
     fn migrate_account_changesets<N: ProviderNodeTypes>(
@@ -359,6 +386,7 @@ impl Command {
     /// and resets only the recomputed stage checkpoints.
     fn clear_migrated_and_recomputable_tables<N: ProviderNodeTypes>(
         factory: &ProviderFactory<N>,
+        sender_checkpoint: Option<BlockNumber>,
     ) -> eyre::Result<()> {
         info!(target: "reth::cli", "Clearing migrated and recomputable MDBX tables");
         let db = factory.db_ref();
@@ -394,41 +422,18 @@ impl Command {
         provider_rw.save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(0))?;
         info!(target: "reth::cli", stage = %StageId::SenderRecovery, "Checkpoint reset to 0");
 
-        if provider_rw.last_block_number()? > 0 {
-            let first_indices_entry = provider_rw
-                .tx_ref()
-                .cursor_read::<tables::BlockBodyIndices>()?
-                .seek(1)?
-                .map(|(block, _)| block)
-                .ok_or_else(|| eyre::eyre!("no block body indices found"))?;
-
+        if let Some(sender_checkpoint) = sender_checkpoint {
             let static_file_provider = provider_rw.static_file_provider();
-            let genesis_block = static_file_provider.genesis_block_number();
-            // Genesis has no senders. Record coverage through it so the checkpoint names a block
-            // the segment can cover even when genesis is on a file boundary. If body indices
-            // instead start after a gap (e.g. from `setup_without_evm`), resume at the first body.
-            let sender_checkpoint = if first_indices_entry == genesis_block {
-                genesis_block
-            } else {
-                first_indices_entry - 1
-            };
-            if sender_checkpoint > 0 {
-                let mut senders_writer =
-                    static_file_provider.latest_writer(StaticFileSegment::TransactionSenders)?;
-                senders_writer.ensure_at_block(sender_checkpoint)?;
-                senders_writer.commit()?;
-                provider_rw.save_stage_checkpoint(
-                    StageId::SenderRecovery,
-                    StageCheckpoint::new(sender_checkpoint),
-                )?;
+            let mut senders_writer =
+                static_file_provider.latest_writer(StaticFileSegment::TransactionSenders)?;
+            senders_writer.ensure_at_block(sender_checkpoint)?;
+            senders_writer.commit()?;
+            provider_rw.save_stage_checkpoint(
+                StageId::SenderRecovery,
+                StageCheckpoint::new(sender_checkpoint),
+            )?;
 
-                info!(
-                    target: "reth::cli",
-                    first_indices_entry,
-                    sender_checkpoint,
-                    "Initialized sender recovery checkpoint"
-                );
-            }
+            info!(target: "reth::cli", sender_checkpoint, "Initialized sender recovery checkpoint");
         }
         provider_rw.commit()?;
 
@@ -501,20 +506,23 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::Header;
     use alloy_primitives::{B256, U256};
-    use reth_db::models::AccountBeforeTx;
+    use reth_chainspec::MAINNET;
+    use reth_db::{init_db, mdbx::DatabaseArguments, models::AccountBeforeTx};
     use reth_db_common::init::insert_genesis_header;
+    use reth_node_ethereum::EthereumNode;
     use reth_primitives_traits::StorageEntry;
     use reth_provider::{
-        providers::BlockchainProvider,
+        providers::{BlockchainProvider, RocksDBProvider, StaticFileProviderBuilder},
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
         },
-        ChainSpecProvider, ChangeSetReader, ProviderError, StorageChangeSetReader,
-        StorageSettingsCache,
+        ChainSpecProvider, ChangeSetReader, StorageChangeSetReader, StorageSettingsCache,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_storage_api::PruneCheckpointWriter;
+    use reth_tasks::Runtime;
     use reth_trie::{
         BranchNodeCompact, Nibbles, StorageTrieEntry, StoredNibbles, StoredNibblesSubKey,
     };
@@ -634,6 +642,88 @@ mod tests {
         assert_eq!(
             provider.get_stage_checkpoint_progress(StageId::MerkleExecute).unwrap(),
             Some(vec![])
+        );
+    }
+
+    // Headers synced ahead of bodies must not fail the migration, and a later first body still
+    // sets where recovery resumes.
+    #[reth_concurrency::test]
+    fn sender_checkpoint_without_bodies_past_genesis() {
+        let factory = create_test_provider_factory();
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        let static_files = factory.static_file_provider();
+        let mut writer = static_files.latest_writer(StaticFileSegment::Headers).unwrap();
+        for number in 1..=3 {
+            writer.append_header(&Header { number, ..Default::default() }, &B256::ZERO).unwrap();
+        }
+        writer.commit().unwrap();
+        assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), None);
+
+        provider_rw.save_stage_checkpoint(StageId::Bodies, StageCheckpoint::new(3)).unwrap();
+        assert!(matches!(
+            Command::sender_recovery_checkpoint(&provider_rw),
+            Err(ProviderError::BlockBodyIndicesNotFound(1))
+        ));
+
+        provider_rw.tx_ref().put::<tables::BlockBodyIndices>(3, Default::default()).unwrap();
+        assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), Some(2));
+
+        // A nonzero genesis with no body after it still covers genesis.
+        let factory = create_test_provider_factory_with_genesis_block_number(UNALIGNED_GENESIS);
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        assert_eq!(
+            Command::sender_recovery_checkpoint(&provider_rw).unwrap(),
+            Some(UNALIGNED_GENESIS)
+        );
+    }
+
+    // A failed preflight leaves the v1 database untouched, so the migration can be rerun.
+    #[reth_concurrency::test]
+    async fn failed_preflight_leaves_v1_database_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ProviderFactory::<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>::new(
+                init_db(dir.path().join("db"), DatabaseArguments::test()).unwrap(),
+                MAINNET.clone(),
+                StaticFileProviderBuilder::read_write(dir.path().join("static_files"))
+                    .build()
+                    .unwrap(),
+                RocksDBProvider::builder(dir.path().join("rocksdb"))
+                    .with_default_tables()
+                    .build()
+                    .unwrap(),
+                Default::default(),
+                Runtime::test(),
+            )
+            .unwrap()
+        };
+        let factory = open();
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        provider_rw.save_stage_checkpoint(StageId::Bodies, StageCheckpoint::new(3)).unwrap();
+        provider_rw
+            .save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(3))
+            .unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::TransactionSenders>(0, Address::with_last_byte(1))
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let error = Command.execute::<EthereumNode>(factory).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(ProviderError::BlockBodyIndicesNotFound(1))),
+            "{error}"
+        );
+
+        let provider = open().provider().unwrap();
+        assert_eq!(provider.storage_settings().unwrap(), None);
+        assert_eq!(provider.tx_ref().entries::<tables::TransactionSenders>().unwrap(), 1);
+        assert_eq!(
+            provider.get_stage_checkpoint(StageId::SenderRecovery).unwrap(),
+            Some(StageCheckpoint::new(3))
         );
     }
 }
