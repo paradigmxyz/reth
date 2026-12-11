@@ -232,15 +232,15 @@ where
             match result {
                 Ok(ControlFlow::Unwind { target, bad_block }) => {
                     // An invalid block was encountered; stop at last valid block
-                    let bad = bad_block.block.number;
+                    let bad = bad_block.map(|block| block.block.number);
                     warn!(
                         target: "reth::import",
-                        bad_block = bad,
+                        bad_block = ?bad,
                         last_valid_block = target,
                         "Invalid block encountered during import; stopping at last valid block"
                     );
                     stopped_on_invalid_block = true;
-                    bad_block_number = Some(bad);
+                    bad_block_number = bad;
                     last_valid_block_number = Some(target);
                     break;
                 }
@@ -319,7 +319,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
     let mut rejected = None::<Box<BlockWithParent>>;
     loop {
         match pipeline.run_loop().await? {
-            ControlFlow::Unwind { target, bad_block }
+            ControlFlow::Unwind { target, bad_block: Some(bad_block) }
                 if (chunk_parent..bad_block.block.number).contains(&target) &&
                     rejected
                         .as_ref()
@@ -340,7 +340,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
                 // After replay, report the retained parent as the chunk's final height.
                 return Ok(rejected.map_or(done, |bad_block| ControlFlow::Unwind {
                     target: bad_block.block.number - 1,
-                    bad_block,
+                    bad_block: Some(bad_block),
                 }))
             }
         }

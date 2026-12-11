@@ -118,9 +118,11 @@ where
         // Pipeline unwound, memorize the invalid block.
         let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
-            warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
-            // update the `invalid_headers` cache with the new invalid header
-            self.state.invalid_headers.insert(**bad_block);
+            if let Some(bad_block) = bad_block {
+                warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
+                // update the `invalid_headers` cache with the new invalid header
+                self.state.invalid_headers.insert(**bad_block);
+            }
 
             // Stages below the unwind target are not unwound, and an import without state leaves
             // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
