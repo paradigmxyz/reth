@@ -61,8 +61,10 @@ impl NodeArena {
     }
 
     /// Removes the node at `idx`, returning it if the slot was occupied.
+    // Aeneas (see `aeneas/`) cannot translate `?` on an `Option<&mut _>`.
+    #[allow(clippy::question_mark)]
     pub(super) fn remove(&mut self, idx: Index) -> Option<ArenaSparseNode> {
-        let slot = self.nodes.get_mut(idx.get())?;
+        let Some(slot) = self.nodes.get_mut(idx.get()) else { return None };
         if matches!(slot, ArenaSparseNode::Free) {
             return None;
         }
