@@ -110,7 +110,8 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
                     let stats = tx.inner().db_stat(table_db.dbi()).wrap_err(format!("Could not find table: {}", self.args.table.name()))?;
             let total_entries = stats.entries();
             let final_entry_idx = total_entries.saturating_sub(1);
-            if self.args.skip > final_entry_idx {
+            let non_interactive = self.args.json || self.args.count;
+            if !non_interactive && self.args.skip > final_entry_idx {
                 error!(
                     target: "reth::cli",
                     "Start index {start} is greater than the final entry index ({final_entry_idx}) in the table {table}",
@@ -124,7 +125,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
 
             let mut list_filter = self.args.list_filter()?;
 
-            if self.args.json || self.args.count {
+            if non_interactive {
                 let (list, count) = json(&list_filter)?;
 
                 if self.args.count {

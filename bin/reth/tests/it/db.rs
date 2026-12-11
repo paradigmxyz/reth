@@ -269,3 +269,25 @@ fn db_checkpoints_and_settings_before_static_file_repair() {
         assert_eq!(fs::metadata(path).unwrap().len(), len);
     }
 }
+
+#[test]
+fn db_list_empty_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    reth_ok(&["init", "--chain", "dev", "--datadir", datadir, "--storage.v2=false"]);
+    let args = ["db", "--chain", "dev", "--datadir", datadir, "list", "HeaderNumbers", "--skip"];
+    let list = |skip, mode| reth_ok(&[args.as_slice(), &[skip, mode]].concat());
+    assert_eq!(list("0", "--count"), "1 entries found.\n");
+    for skip in ["1", "2"] {
+        assert_eq!(list(skip, "--json"), "[]\n");
+        assert_eq!(list(skip, "--count"), "0 entries found.\n");
+    }
+
+    let invalid =
+        Command::new(RETH).args(args).args(["1", "--json", "--search", "0xzz"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&invalid.stderr).lines().find(|line| line.starts_with("Error:")),
+        Some("Error: Invalid hex content after 0x prefix in --search (expected valid hex like 0xdeadbeef).")
+    );
+}
