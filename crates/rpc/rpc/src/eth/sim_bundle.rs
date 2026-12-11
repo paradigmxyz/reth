@@ -2,7 +2,7 @@
 
 use crate::eth::bundle::{BundleBlockGas, EthBundleError};
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction as _};
-use alloy_primitives::U256;
+use alloy_primitives::{Bytes, U256};
 use alloy_rpc_types_eth::{BlockId, Log};
 use alloy_rpc_types_mev::{
     BundleItem, Inclusion, MevSendBundle, SimBundleLogs, SimBundleOverrides, SimBundleResponse,
@@ -10,7 +10,6 @@ use alloy_rpc_types_mev::{
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
-use reth_primitives_traits::Recovered;
 use reth_rpc_api::{BoundedMevSendBundle, MevSimApiServer};
 use reth_rpc_eth_api::{
     helpers::{block::LoadBlock, Call, EthTransactions},
@@ -20,7 +19,6 @@ use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, EthApiError, RpcInvalidTransactionError,
 };
 use reth_rpc_server_types::constants::{MAX_SIM_BUNDLE_DEPTH, MAX_SIM_BUNDLE_ITEMS};
-use reth_storage_api::ProviderTx;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use std::{sync::Arc, time::Duration};
@@ -37,9 +35,9 @@ const SBUNDLE_PAYOUT_MAX_COST: u64 = 30_000;
 
 /// A flattened representation of a bundle item containing transaction and associated metadata.
 #[derive(Clone, Debug)]
-pub struct FlattenedBundleItem<T> {
-    /// The signed transaction
-    pub tx: Recovered<T>,
+pub struct FlattenedBundleItem {
+    /// The raw signed transaction, decoded and recovered when the simulation reaches it
+    pub tx: Bytes,
     /// Whether the transaction is allowed to revert
     pub can_revert: bool,
     /// Item-level inclusion constraints
@@ -138,11 +136,11 @@ where
     /// Flattens a potentially nested bundle into a list of individual transactions in a
     /// `FlattenedBundleItem` with their associated metadata. This handles recursive bundle
     /// processing up to `MAX_SIM_BUNDLE_DEPTH` and `MAX_SIM_BUNDLE_ITEMS`, preserving
-    /// inclusion and refund settings from parent bundles.
+    /// inclusion and refund settings from parent bundles. The transactions are not decoded here.
     fn parse_and_flatten_bundle(
         &self,
         request: &MevSendBundle,
-    ) -> Result<Vec<FlattenedBundleItem<ProviderTx<Eth::Provider>>>, EthApiError> {
+    ) -> Result<Vec<FlattenedBundleItem>, EthApiError> {
         let mut items = Vec::new();
 
         // Stack for processing bundles
@@ -220,11 +218,6 @@ where
             while idx < body.len() {
                 match &body[idx] {
                     BundleItem::Tx { tx, can_revert } => {
-                        let recovered_tx = self.eth_api().recover_raw_pooled_transaction(tx)?;
-                        let tx = recovered_tx.map(
-                            <Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus,
-                        );
-
                         let refund_percent =
                             validity.as_ref().and_then(|v| v.refund.as_ref()).and_then(|refunds| {
                                 refunds.iter().find_map(|refund| {
@@ -234,7 +227,7 @@ where
 
                         // Create FlattenedBundleItem with current inclusion and refund settings
                         let flattened_item = FlattenedBundleItem {
-                            tx,
+                            tx: tx.clone(),
                             can_revert: *can_revert,
                             inclusion: inclusion.clone(),
                             refund_percent,
@@ -361,14 +354,21 @@ where
                         .into());
                     }
 
-                    if !block_gas.admits(item.tx.gas_limit()) {
+                    // Decode and recover a transaction only when the loop reaches it, so that the
+                    // timeout and the gas limit also bound this work.
+                    let tx = eth_api
+                        .recover_raw_pooled_transaction(&item.tx)?
+                        .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
+
+                    if !block_gas.admits(tx.gas_limit()) {
                         return Err(EthApiError::InvalidParams(
                             EthBundleError::BundleGasLimitExceeded(block_gas_limit).to_string(),
                         )
                         .into())
                     }
 
-                    let tx_env = eth_api.evm_config().tx_env(item.tx.clone());
+                    let tx_hash = *tx.tx_hash();
+                    let tx_env = eth_api.evm_config().tx_env(tx);
                     let result = evm.transact_commit(&tx_env).map_err(Eth::Error::from_evm_err)?;
 
                     if !result.status && !item.can_revert {
@@ -411,7 +411,7 @@ where
                                     block_hash: None,
                                     block_number: Some(simulated_block_number),
                                     block_timestamp: Some(simulated_block_timestamp),
-                                    transaction_hash: Some(*item.tx.tx_hash()),
+                                    transaction_hash: Some(tx_hash),
                                     transaction_index: Some(tx_index as u64),
                                     log_index: Some(log_index),
                                     removed: false,
@@ -983,6 +983,64 @@ mod tests {
         let response =
             api(0).sim_bundle(bundle.into(), SimBundleOverrides::default()).await.unwrap();
         assert_eq!(response.gas_used, 42_000);
+    }
+
+    /// A transaction is decoded and its sender recovered only when the loop reaches it, so the
+    /// gas limit rejects the bundle before it looks at the transactions that follow.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn sim_bundle_recovers_transactions_as_it_reaches_them() {
+        let mut rng = generators::rng();
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut rng),
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                gas_limit: 21_000,
+                max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                to: TxKind::Call(Address::random()),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+            )]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthSimBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        // The second transaction does not decode.
+        let bundle = create_test_bundle(vec![tx.encoded_2718().into(), vec![0xff].into()]);
+
+        let overrides = SimBundleOverrides {
+            block_overrides: BlockOverrides { gas_limit: Some(20_999), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            api.sim_bundle(bundle.clone().into(), overrides).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                EthBundleError::BundleGasLimitExceeded(20_999).to_string()
+            ))
+        );
+
+        assert_eq!(
+            api.sim_bundle(bundle.into(), SimBundleOverrides::default()).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::FailedToDecodeSignedTransaction)
+        );
     }
 
     /// Refunds charge one payout per refund config, or a single payout to the signer without one.
