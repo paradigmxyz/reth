@@ -262,7 +262,7 @@ mod tests {
     use crate::{
         init_db,
         mdbx::DatabaseArguments,
-        open_db, tables,
+        open_db, open_db_read_only, tables,
         version::{db_version_file_path, DatabaseVersionError},
     };
     use assert_matches::assert_matches;
@@ -325,12 +325,23 @@ mod tests {
         // Database is not empty, version file contains not matching version
         {
             reth_fs_util::write(path.path().join(db_version_file_path(&path)), "0").unwrap();
-            let db = init_db(&path, args);
+            let db = init_db(&path, args.clone());
             assert!(db.is_err());
             assert_matches!(
                 db.unwrap_err().downcast_ref::<DatabaseVersionError>(),
                 Some(DatabaseVersionError::VersionMismatch { version: 0 })
             )
+        }
+
+        // Opening an existing database also rejects one written by an earlier version
+        {
+            reth_fs_util::write(path.path().join(db_version_file_path(&path)), "2").unwrap();
+            for db in [open_db_read_only(&path, args.clone()), open_db(&path, args)] {
+                assert_matches!(
+                    db.unwrap_err().downcast_ref::<DatabaseVersionError>(),
+                    Some(DatabaseVersionError::VersionMismatch { version: 2 })
+                )
+            }
         }
     }
 

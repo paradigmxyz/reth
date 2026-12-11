@@ -115,6 +115,16 @@ pub fn init_db_for<P: AsRef<Path>, TS: TableSet>(
     Ok(db)
 }
 
+/// Rejects a database whose version file names another version, so its records are never decoded
+/// with an incompatible codec. A missing version file is accepted, as when opening other tools'
+/// databases.
+fn reject_other_db_version(path: &Path) -> std::result::Result<(), DatabaseVersionError> {
+    match check_db_version_file(path) {
+        Err(err @ DatabaseVersionError::VersionMismatch { .. }) => Err(err),
+        _ => Ok(()),
+    }
+}
+
 /// Drops orphaned tables that are no longer part of the schema.
 fn drop_orphan_tables(db: &DatabaseEnv) {
     for table_name in ORPHAN_TABLES {
@@ -141,6 +151,7 @@ pub fn open_db_read_only(
     args: DatabaseArguments,
 ) -> eyre::Result<DatabaseEnv> {
     let path = path.as_ref();
+    reject_other_db_version(path)?;
     DatabaseEnv::open(path, DatabaseEnvKind::RO, args)
         .with_context(|| format!("Could not open database at path: {}", path.display()))
 }
@@ -149,6 +160,7 @@ pub fn open_db_read_only(
 /// create tables if missing.
 pub fn open_db(path: impl AsRef<Path>, args: DatabaseArguments) -> eyre::Result<DatabaseEnv> {
     fn open(path: &Path, args: DatabaseArguments) -> eyre::Result<DatabaseEnv> {
+        reject_other_db_version(path)?;
         let client_version = args.client_version().clone();
         let db = DatabaseEnv::open(path, DatabaseEnvKind::RW, args)
             .with_context(|| format!("Could not open database at path: {}", path.display()))?;
