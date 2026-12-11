@@ -115,13 +115,13 @@ pub fn init_db_for<P: AsRef<Path>, TS: TableSet>(
     Ok(db)
 }
 
-/// Rejects a database whose version file names another version, so its records are never decoded
-/// with an incompatible codec. A missing version file is accepted, as when opening other tools'
-/// databases.
+/// Rejects a database whose version file names another version or can't be read, so its records
+/// are never decoded with an incompatible codec. A missing version file is accepted, as when
+/// opening other tools' databases.
 fn reject_other_db_version(path: &Path) -> std::result::Result<(), DatabaseVersionError> {
     match check_db_version_file(path) {
-        Err(err @ DatabaseVersionError::VersionMismatch { .. }) => Err(err),
-        _ => Ok(()),
+        Err(DatabaseVersionError::MissingFile) => Ok(()),
+        result => result,
     }
 }
 

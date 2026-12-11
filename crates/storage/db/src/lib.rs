@@ -333,13 +333,21 @@ mod tests {
             )
         }
 
-        // Opening an existing database also rejects one written by an earlier version
+        // Opening an existing database also rejects an earlier version or a malformed version file
         {
-            reth_fs_util::write(path.path().join(db_version_file_path(&path)), "2").unwrap();
-            for db in [open_db_read_only(&path, args.clone()), open_db(&path, args)] {
+            let version_file = path.path().join(db_version_file_path(&path));
+            reth_fs_util::write(&version_file, "2").unwrap();
+            for db in [open_db_read_only(&path, args.clone()), open_db(&path, args.clone())] {
                 assert_matches!(
                     db.unwrap_err().downcast_ref::<DatabaseVersionError>(),
                     Some(DatabaseVersionError::VersionMismatch { version: 2 })
+                )
+            }
+            reth_fs_util::write(&version_file, "invalid-version").unwrap();
+            for db in [open_db_read_only(&path, args.clone()), open_db(&path, args)] {
+                assert_matches!(
+                    db.unwrap_err().downcast_ref::<DatabaseVersionError>(),
+                    Some(DatabaseVersionError::MalformedFile)
                 )
             }
         }
