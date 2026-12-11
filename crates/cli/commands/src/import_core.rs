@@ -20,7 +20,8 @@ use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
-    ProviderError, ProviderFactory, StageCheckpointReader,
+    ProviderError, ProviderFactory, StageCheckpointReader, StaticFileProviderFactory,
+    StaticFileWriter,
 };
 use reth_prune::PruneModes;
 use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
@@ -195,16 +196,11 @@ where
                         .get_stage_checkpoint(StageId::MerkleExecute)?
                         .unwrap_or_default()
                         .block_number;
-                    if executed.saturating_add(1) < tip.number {
-                        let provider = provider_factory.provider_rw()?;
-                        provider.begin_staged_import(executed + 1)?;
-                        provider.commit()?;
-                    }
                     // Merkle checks the last root in its range. Start at the executed tip if it
                     // still needs verification, then advance one block per pass through Merkle.
                     for block in executed.max(verified.saturating_add(1))..tip.number {
                         pipeline.set_max_block(block);
-                        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+                        if pipeline.run_until_merkle_without_static_file_sync().await?.is_unwind() {
                             return Err(PipelineError::UnexpectedUnwind)
                         }
                     }
@@ -215,7 +211,7 @@ where
             reth_concurrency::_async::select! {
                 res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
-                    provider_factory.recover_staged_import()?;
+                    provider_factory.static_file_provider().finalize()?;
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },

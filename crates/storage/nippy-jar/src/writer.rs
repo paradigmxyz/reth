@@ -447,16 +447,15 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     ///
     /// This function flushes the buffered data to the data file and commits the offsets,
     /// but it does not guarantee that all data is synchronized to persistent storage.
-    #[cfg(feature = "test-utils")]
     pub fn commit_without_sync_all(&mut self) -> Result<(), NippyJarError> {
         self.data_file.flush()?;
-
-        self.commit_offsets_without_sync_all()?;
-
-        // Flushes `max_row_size` and total `rows` to disk.
-        self.jar.freeze_config()?;
+        self.commit_offsets_inner()?;
+        reth_fs_util::atomic_write_file_with_sync(
+            &self.jar.config_path(),
+            |file| self.jar.save_to_writer(file),
+            false,
+        )?;
         self.dirty = false;
-
         Ok(())
     }
 
@@ -466,11 +465,6 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         self.offsets_file.get_ref().sync_all()?;
 
         Ok(())
-    }
-
-    #[cfg(feature = "test-utils")]
-    fn commit_offsets_without_sync_all(&mut self) -> Result<(), NippyJarError> {
-        self.commit_offsets_inner()
     }
 
     /// Flushes offsets to disk.

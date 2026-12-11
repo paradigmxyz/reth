@@ -507,6 +507,34 @@ fn import_strict_resumes_after_process_kill() {
 }
 
 #[test]
+fn import_strict_unwinds_when_receipts_lag() {
+    let storage = "--storage.v2=true";
+    let (prefix, output) = strict_import(8, None, storage, |_| {});
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (dir, output) = strict_import(20, None, storage, |_| {});
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // Model lost receipt writes with the changesets needed to unwind still available.
+    for entry in fs::read_dir(prefix.path().join("static_files")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_str().unwrap().starts_with("static_file_receipts_") {
+            fs::copy(entry.path(), dir.path().join("static_files").join(entry.file_name()))
+                .unwrap();
+        }
+    }
+    reth_ok(&[
+        "init",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        dir.path().to_str().unwrap(),
+        storage,
+        "--db.growth-step=2MB",
+    ]);
+    assert_stage_heights(dir.path(), &["Headers", "Execution", "MerkleExecute", "Finish"], 8);
+}
+
+#[test]
 fn import_era_help() {
     let stdout = reth_ok(&["import-era", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");

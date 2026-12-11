@@ -2,7 +2,6 @@ use super::SaveBlocksInput;
 use crate::{
     changeset_walker::changeset_block_range,
     changesets_utils::StorageRevertsIter,
-    either_writer::{STRICT_IMPORT_RECEIPTS, STRICT_IMPORT_START},
     providers::{
         database::{chain::ChainStorage, metrics, DatabaseProviderMetrics},
         rocksdb::{
@@ -475,57 +474,6 @@ impl<TX, N: NodeTypes> AsRef<Self> for DatabaseProvider<TX, N> {
 }
 
 impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
-    /// Marks the start of temporary MDBX outputs before a strict chunk's first execution.
-    pub fn begin_staged_import(&self, first: BlockNumber) -> ProviderResult<()> {
-        if EitherWriter::receipts_destination(self).is_static_file() {
-            self.write_metadata(STRICT_IMPORT_RECEIPTS, Vec::new())?;
-        }
-        self.write_metadata(STRICT_IMPORT_START, first.to_be_bytes().to_vec())
-    }
-
-    /// Moves committed strict-import outputs to their configured jars. A jar already published by
-    /// an interrupted commit skips those blocks. The caller commits the static files before MDBX.
-    pub fn publish_staged_import(&self) -> ProviderResult<()> {
-        let Some(start) = EitherWriter::staged_import_start(&self.tx)? else { return Ok(()) };
-        let tip = self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
-        let sf = &self.static_file_provider;
-        let remaining = |segment| {
-            start.max(
-                sf.get_highest_static_file_block(segment).map_or(start, |n| n.saturating_add(1)),
-            )..=tip
-        };
-        if self.tx.delete::<tables::Metadata>(STRICT_IMPORT_RECEIPTS.into(), None)? {
-            let receipt_tip = sf.get_highest_static_file_block(StaticFileSegment::Receipts);
-            for block in start..=tip {
-                let indices = self
-                    .block_body_indices(block)?
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(block))?;
-                let entries =
-                    self.take::<tables::Receipts<ReceiptTy<N>>>(indices.tx_num_range())?;
-                if receipt_tip.is_none_or(|height| height < block) {
-                    let mut writer = sf.get_writer(block, StaticFileSegment::Receipts)?;
-                    writer.increment_block(block)?;
-                    writer.append_receipts(entries.into_iter().map(Ok))?;
-                }
-            }
-        }
-        if self.cached_storage_settings().is_v2() {
-            let accounts = StaticFileSegment::AccountChangeSets;
-            for block in remaining(accounts) {
-                sf.get_writer(block, accounts)?
-                    .append_account_changeset(self.account_block_changeset(block)?, block)?;
-            }
-            let storage = StaticFileSegment::StorageChangeSets;
-            for block in remaining(storage) {
-                sf.get_writer(block, storage)?
-                    .append_storage_changeset(self.storage_block_changeset(block)?, block)?;
-            }
-            self.remove::<tables::AccountChangeSets>(start..=tip)?;
-            self.remove::<tables::StorageChangeSets>(BlockNumberAddressRange::from(start..=tip))?;
-        }
-        self.delete_metadata(STRICT_IMPORT_START)
-    }
-
     /// Executes a closure with a `RocksDB` batch, automatically registering it for commit.
     ///
     /// This helper encapsulates all the cfg-gated `RocksDB` batch handling.
@@ -1587,21 +1535,6 @@ impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
             _ => Ok(()),
         }
     }
-
-    fn changesets_in_static_files(&self, block: BlockNumber) -> ProviderResult<bool> {
-        Ok(self.cached_storage_settings().is_v2() &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block < start))
-    }
-
-    /// Mixed ranges read the published prefix and staged suffix through the per-block reader.
-    fn staged_changeset_tip(&self) -> ProviderResult<Option<BlockNumber>> {
-        if !self.cached_storage_settings().is_v2() ||
-            EitherWriter::staged_import_start(&self.tx)?.is_none()
-        {
-            return Ok(None)
-        }
-        Ok(Some(self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number))
-    }
 }
 
 impl<TX: DbTx, N: NodeTypes> AccountReader for DatabaseProvider<TX, N> {
@@ -1699,7 +1632,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
-        if self.changesets_in_static_files(block_number)? {
+        if self.cached_storage_settings().storage_v2 {
             self.static_file_provider.storage_changeset(block_number)
         } else {
             let range = block_number..=block_number;
@@ -1721,7 +1654,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
-        if self.changesets_in_static_files(block_number)? {
+        if self.cached_storage_settings().storage_v2 {
             self.static_file_provider.get_storage_before_block(block_number, address, storage_key)
         } else {
             Ok(self
@@ -1748,14 +1681,6 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         range: impl RangeBounds<BlockNumber>,
         mut f: impl FnMut(BlockNumberAddress, StorageEntry),
     ) -> ProviderResult<()> {
-        if let Some(tip) = self.staged_changeset_tip()? {
-            for block in changeset_block_range(range, tip) {
-                for (key, change) in self.storage_changeset(block)? {
-                    f(key, change);
-                }
-            }
-            return Ok(())
-        }
         if self.cached_storage_settings().storage_v2 {
             self.static_file_provider.for_each_storage_changeset(range, f)
         } else {
@@ -1785,7 +1710,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<AccountBeforeTx>> {
-        if self.changesets_in_static_files(block_number)? {
+        if self.cached_storage_settings().storage_v2 {
             let static_changesets =
                 self.static_file_provider.account_block_changeset(block_number)?;
             Ok(static_changesets)
@@ -1807,7 +1732,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         block_number: BlockNumber,
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
-        if self.changesets_in_static_files(block_number)? {
+        if self.cached_storage_settings().storage_v2 {
             Ok(self.static_file_provider.get_account_before_block(block_number, address)?)
         } else {
             self.tx
@@ -1835,14 +1760,6 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         range: impl RangeBounds<BlockNumber>,
         mut f: impl FnMut(BlockNumber, AccountBeforeTx),
     ) -> ProviderResult<()> {
-        if let Some(tip) = self.staged_changeset_tip()? {
-            for block in changeset_block_range(range, tip) {
-                for change in self.account_block_changeset(block)? {
-                    f(block, change);
-                }
-            }
-            return Ok(())
-        }
         if self.cached_storage_settings().storage_v2 {
             self.static_file_provider.for_each_account_changeset(range, f)
         } else {
@@ -4249,22 +4166,29 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
         self.prune_modes_ref()
     }
 
+    fn commit(self) -> ProviderResult<()> {
+        self.commit_with_static_file_sync(true)
+    }
+}
+
+impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
     /// Commit database transaction, static files, and pending `RocksDB` batches.
+    /// Forward commits can defer static-file durability until the next synced commit. Unwind
+    /// commits always use the durable unwind ordering.
     #[instrument(
         name = "DatabaseProvider::commit",
         level = "debug",
         target = "providers::db",
         skip_all
     )]
-    fn commit(self) -> ProviderResult<()> {
+    pub fn commit_with_static_file_sync(self, sync_static_files: bool) -> ProviderResult<()> {
         if self.static_file_provider.has_unwind_queued() || self.commit_order.is_unwind() {
             self.commit_unwind()?;
         } else {
-            // Normal path: finalize() will call sync_all() if not already synced
             let mut timings = metrics::CommitTimings::default();
 
             let start = Instant::now();
-            self.static_file_provider.finalize()?;
+            self.static_file_provider.finalize_with_sync(sync_static_files)?;
             timings.sf = start.elapsed();
 
             let start = Instant::now();

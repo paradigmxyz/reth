@@ -114,22 +114,6 @@ impl<N: NodeTypesForProvider> ProviderFactory<NodeTypesWithDBAdapter<N, Database
 }
 
 impl<N: ProviderNodeTypes> ProviderFactory<N> {
-    /// Finishes an interrupted strict chunk using the execution checkpoint committed with its rows.
-    pub fn recover_staged_import(&self) -> ProviderResult<()> {
-        let provider = self.database_provider_ro()?;
-        if crate::EitherWriter::staged_import_start(provider.tx_ref())?.is_some() {
-            if self.static_file_provider().is_read_only() {
-                return Err(ProviderError::ReadOnlyStaticFileAccess)
-            }
-            self.static_file_provider().check_file_consistency(&provider)?;
-            drop(provider);
-            let provider = self.database_provider_rw()?;
-            provider.publish_staged_import()?;
-            provider.commit()?;
-        }
-        Ok(())
-    }
-
     /// Create new database provider factory.
     ///
     /// `overlay_manager` carries the in-memory state that [`Self::in_memory_state`] returns. A
@@ -524,7 +508,6 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
     /// consistency. I.e. this MAY result in writes to the static files.
     #[instrument(err, skip(self))]
     pub fn check_consistency(&self) -> ProviderResult<(Option<u64>, Option<u64>)> {
-        self.recover_staged_import()?;
         let provider_ro = self
             .database_provider_ro()?
             // Healing can run long-lived read transactions (e.g., iterating changesets

@@ -92,22 +92,7 @@ pub enum EitherWriter<'a, CURSOR, N> {
     RocksDB(RocksDBBatch<'a>),
 }
 
-pub(crate) const STRICT_IMPORT_START: &str = "strict_import_start";
-pub(crate) const STRICT_IMPORT_RECEIPTS: &str = "strict_import_receipts";
-
 impl<'a> EitherWriter<'a, (), ()> {
-    /// Returns the first block whose strict-import outputs are held in MDBX until the chunk
-    /// finishes.
-    pub fn staged_import_start(tx: &impl DbTx) -> ProviderResult<Option<BlockNumber>> {
-        tx.get::<tables::Metadata>(STRICT_IMPORT_START.into())?
-            .map(|bytes| {
-                <[u8; 8]>::try_from(bytes.as_slice())
-                    .map(u64::from_be_bytes)
-                    .map_err(ProviderError::other)
-            })
-            .transpose()
-    }
-
     /// Creates a new [`EitherWriter`] for receipts based on storage settings and prune modes.
     pub fn new_receipts<P>(
         provider: &'a P,
@@ -118,9 +103,7 @@ impl<'a> EitherWriter<'a, (), ()> {
         P::Tx: DbTxMut,
         ReceiptTy<P::Primitives>: Value,
     {
-        if Self::receipts_destination(provider).is_static_file() &&
-            Self::staged_import_start(provider.tx_ref())?.is_none()
-        {
+        if Self::receipts_destination(provider).is_static_file() {
             Ok(EitherWriter::StaticFile(
                 provider.get_static_file_writer(block_number, StaticFileSegment::Receipts)?,
             ))
@@ -162,9 +145,7 @@ impl<'a> EitherWriter<'a, (), ()> {
         P: DBProvider + StorageSettingsCache + StaticFileProviderFactory,
         P::Tx: DbTxMut,
     {
-        if provider.cached_storage_settings().storage_v2 &&
-            Self::staged_import_start(provider.tx_ref())?.is_none()
-        {
+        if provider.cached_storage_settings().storage_v2 {
             Ok(EitherWriter::StaticFile(
                 provider
                     .get_static_file_writer(block_number, StaticFileSegment::AccountChangeSets)?,
@@ -185,9 +166,7 @@ impl<'a> EitherWriter<'a, (), ()> {
         P: DBProvider + StorageSettingsCache + StaticFileProviderFactory,
         P::Tx: DbTxMut,
     {
-        if provider.cached_storage_settings().storage_v2 &&
-            Self::staged_import_start(provider.tx_ref())?.is_none()
-        {
+        if provider.cached_storage_settings().storage_v2 {
             Ok(EitherWriter::StaticFile(
                 provider
                     .get_static_file_writer(block_number, StaticFileSegment::StorageChangeSets)?,

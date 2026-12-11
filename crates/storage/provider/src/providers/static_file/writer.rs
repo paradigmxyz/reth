@@ -181,7 +181,7 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
 
     /// Finalizes all writers by committing their configuration to disk and updating indices.
     ///
-    /// Must be called after `sync_all` was called on individual writers.
+    /// With `sync` enabled, includes appends flushed by earlier intermediate passes.
     /// Returns an error if any writer has prune queued.
     #[instrument(
         name = "StaticFileWriters::finalize",
@@ -189,7 +189,7 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
         target = "providers::static_file",
         skip_all
     )]
-    pub(crate) fn finalize(&self) -> ProviderResult<()> {
+    pub(crate) fn finalize(&self, sync: bool) -> ProviderResult<()> {
         debug!(target: "providers::static_file", "Finalizing all static file segments into disk");
 
         for writer_lock in [
@@ -202,7 +202,11 @@ impl<N: NodePrimitives> StaticFileWriters<N> {
         ] {
             let mut writer = writer_lock.write();
             if let Some(writer) = writer.as_mut() {
-                writer.finalize()?;
+                if sync {
+                    writer.finalize()?;
+                } else if writer.has_pending_appends() {
+                    writer.commit_without_sync_all()?;
+                }
             }
         }
 
@@ -253,6 +257,8 @@ pub struct StaticFileProviderRW<N> {
     prune_on_commit: Option<PruneStrategy>,
     /// Whether `sync_all()` has been called. Used by `finalize()` to avoid redundant syncs.
     synced: bool,
+    /// Published appends in the current jar still need a durable commit.
+    sync_pending: bool,
     /// Changeset offsets sidecar writer (only for changeset segments).
     changeset_offsets: Option<ChangesetOffsetWriter>,
     /// Current block's changeset offset being written.
@@ -281,6 +287,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             metrics,
             prune_on_commit: None,
             synced: false,
+            sync_pending: false,
             changeset_offsets: None,
             current_changeset_offset: None,
         };
@@ -541,6 +548,11 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         Ok(())
     }
 
+    /// Returns whether appended rows or header changes still need to be published to readers.
+    pub const fn has_pending_appends(&self) -> bool {
+        self.writer.is_dirty()
+    }
+
     /// Syncs all data (rows, offsets, and changeset offsets sidecar) to disk.
     ///
     /// This does NOT commit the configuration. Call [`Self::finalize`] after to write the
@@ -560,7 +572,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             self.writer.user_header_mut().set_changeset_offsets_len(writer.len());
         }
 
-        if self.writer.is_dirty() {
+        if self.writer.is_dirty() || self.sync_pending {
             self.writer.sync_all().map_err(ProviderError::other)?;
         }
         self.synced = true;
@@ -582,7 +594,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         if self.prune_on_commit.is_some() {
             return Err(StaticFileWriterError::FinalizeWithPruneQueued.into());
         }
-        if self.writer.is_dirty() {
+        if self.writer.is_dirty() || self.sync_pending {
             if !self.synced {
                 // Must call self.sync_all() to flush changeset offsets and update
                 // the header's changeset_offsets_len, not just the inner writer
@@ -591,6 +603,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
 
             self.writer.finalize().map_err(ProviderError::other)?;
             self.update_index()?;
+            self.sync_pending = false;
         }
         self.synced = false;
         Ok(())
@@ -642,7 +655,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             self.writer.user_header_mut().set_changeset_offsets_len(writer.len());
         }
 
-        if self.writer.is_dirty() {
+        if self.writer.is_dirty() || self.sync_pending {
             debug!(
                 target: "providers::static_file",
                 segment = ?self.writer.user_header().segment(),
@@ -671,6 +684,8 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             self.update_index()?;
         }
 
+        self.sync_pending = false;
+
         // Pruned rows are cut from the files only now. Both the cached jar `update_index` just
         // replaced and the one it installed may still map the uncut length: the replaced one waits
         // for its readers, and the installed one never reads past its row count. Indexing again
@@ -693,10 +708,8 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         Ok(truncated)
     }
 
-    /// Commits configuration changes to disk and updates the reader index with the new changes.
-    ///
-    /// CAUTION: does not call `sync_all` on the files.
-    #[cfg(feature = "test-utils")]
+    /// Flushes appended rows, offsets and the header for readers. A subsequent durable commit
+    /// must sync the jar before it is closed or replaced.
     pub fn commit_without_sync_all(&mut self) -> ProviderResult<()> {
         let start = Instant::now();
 
@@ -706,8 +719,16 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             "Committing writer to disk (without sync)"
         );
 
-        // Commits offsets and new user_header to disk
+        if self.prune_on_commit.is_some() {
+            return Err(StaticFileWriterError::FinalizeWithPruneQueued.into())
+        }
+        self.flush_current_changeset_offset()?;
+        if let Some(offsets) = &self.changeset_offsets {
+            self.writer.user_header_mut().set_changeset_offsets_len(offsets.len());
+        }
         self.writer.commit_without_sync_all().map_err(ProviderError::other)?;
+        self.sync_pending = true;
+        self.synced = false;
 
         if let Some(metrics) = &self.metrics {
             metrics.record_segment_operation(
