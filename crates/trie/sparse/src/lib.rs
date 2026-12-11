@@ -28,8 +28,6 @@ pub use arena::*;
 mod metrics;
 
 // Formal verification with Verus, see `verus.rs`.
-#[cfg(any(test, verus_keep_ghost))]
-mod mpt_reference;
 #[cfg(verus_keep_ghost)]
 mod verus;
 #[cfg(all(feature = "verus", not(verus_keep_ghost)))]

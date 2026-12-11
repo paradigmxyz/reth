@@ -684,3 +684,7 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+# Verus proofs and specs for the trie node encoding: https://github.com/alloy-rs/trie/pull/220
+alloy-trie = { git = "https://github.com/alloy-rs/trie", branch = "alexey/verus" }

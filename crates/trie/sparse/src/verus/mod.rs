@@ -9,12 +9,10 @@
 //! Ordinary builds never see these modules or the `vstd` dependency, and the `verus_spec`
 //! annotations on verified functions compile to nothing.
 //!
-//! - [`mpt`] specifies the Merkle-Patricia trie node encoding (RLP, hex-prefix paths, node
-//!   references) as mathematical functions.
-//! - [`alloy`] is the trusted boundary to `alloy-trie`: what its node encoders and `RlpNode`
-//!   produce, stated in terms of [`mpt`]. `crate::mpt_reference` is an executable encoder that
-//!   Verus proves equal to [`mpt`]; its tests compare it with `alloy-trie`'s encoders, which backs
-//!   these trusted specs with evidence.
+//! The Merkle-Patricia trie node encoding spec (`alloy_trie::verus::mpt`) and the specs of
+//! `alloy-trie`'s node encoders come from `alloy-trie` itself, which proves `LeafNodeRef::rlp` and
+//! `ExtensionNodeRef::rlp` against that spec (`RlpNode::from_rlp`, `Clone` and `Deref` are still
+//! trusted there).
 //!
 //! What is verified so far, in `arena`:
 //!
@@ -26,12 +24,10 @@
 //!   MPT node reference and the epoch its old state calls for; a cached node keeps its encoding.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, `core::mem` specs `vstd` lacks, and bit-vector facts.
+//!   `SmallVec`, `Nibbles` and `RlpNode` are declared by `alloy-trie`.
 
 // External specs must be as visible as the items they describe.
 #![allow(unreachable_pub)]
-
-pub mod alloy;
-pub mod mpt;
 
 use alloy_trie::TrieMask;
 use reth_trie_common::BranchNodeMasks;
@@ -48,20 +44,6 @@ pub struct ExTrieMask(TrieMask);
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExBranchNodeMasks(BranchNodeMasks);
-
-/// The inline storage of a [`smallvec::SmallVec`], declared so Verus accepts its bound.
-#[verifier::external_trait_specification]
-pub trait ExArray {
-    type ExternalTraitSpecificationFor: smallvec::Array;
-
-    type Item;
-}
-
-/// Opaque: a small vector with inline storage.
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(A)]
-pub struct ExSmallVec<A: smallvec::Array>(smallvec::SmallVec<A>);
 
 /// TRUSTED: `core::mem::replace` moves `src` into `*dest` and returns the old value.
 pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> (r: T)

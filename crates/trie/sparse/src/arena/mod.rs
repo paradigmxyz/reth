@@ -35,7 +35,7 @@ use smallvec::SmallVec;
 use tracing::{instrument, trace};
 #[cfg(verus_keep_ghost)]
 use {
-    crate::verus::{alloy::*, mpt::*},
+    alloy_trie::verus::{mpt::*, rlp::*},
     vstd::prelude::*,
 };
 
@@ -244,8 +244,8 @@ fn encode_blinded_extension(
 }
 
 // What the node encoders leave behind, checked by Verus: an uncached node becomes cached with its
-// exact MPT encoding (see `crate::verus::mpt`) and the epoch its old state calls for; a cached node
-// keeps its encoding.
+// exact MPT encoding (see `alloy_trie::verus::mpt`) and the epoch its old state calls for; a cached
+// node keeps its encoding.
 #[cfg(verus_keep_ghost)]
 verus! {
 

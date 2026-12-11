@@ -27,7 +27,7 @@ reth-concurrency = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }
 
-# formal verification, see `src/verus.rs`
+# formal verification, see `src/verus.rs`; the node encoding specs come from alloy-trie
 vstd = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 # metrics
@@ -49,7 +49,7 @@ rand.workspace = true
 
 [features]
 # Enables the Verus annotations. Verify with `cargo verus verify -p reth-trie-sparse --features verus`.
-verus = ["std", "dep:vstd"]
+verus = ["std", "dep:vstd", "alloy-trie/verus"]
 fuzz = ["reth-concurrency?/fuzz", "reth-trie-common/fuzz", "reth-trie/fuzz"]
 default = ["std", "metrics"]
 std = [
@@ -67,6 +67,7 @@ std = [
     "strum/std",
     "reth-tracing/std",
     "either/std",
+    "vstd?/std",
 ]
 metrics = ["dep:reth-metrics", "dep:metrics", "std"]
 test-utils = [
