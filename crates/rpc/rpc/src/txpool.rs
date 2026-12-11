@@ -107,7 +107,7 @@ where
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_inspect) for more details
     ///
     /// Handler for `txpool_inspect`
-    async fn txpool_inspect(&self) -> RpcResult<TxpoolInspect> {
+    fn txpool_inspect(&self) -> RpcResult<TxpoolInspect> {
         trace!(target: "rpc::eth", "Serving txpool_inspect");
 
         #[inline]
@@ -152,7 +152,7 @@ where
     ///
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_content) for more details
     /// Handler for `txpool_content`
-    async fn txpool_content(&self) -> RpcResult<TxpoolContent<RpcTransaction<Eth::Network>>> {
+    fn txpool_content(&self) -> RpcResult<TxpoolContent<RpcTransaction<Eth::Network>>> {
         trace!(target: "rpc::eth", "Serving txpool_content");
         self.content().map_err(Into::into)
     }
@@ -200,6 +200,35 @@ mod tests {
         // the unknown sender must yield the same empty result as the whole-pool path
         for sender in senders.into_iter().chain([Address::with_last_byte(3)]) {
             assert_eq!(api.content_from(sender).unwrap(), content.remove_from(&sender));
+        }
+    }
+
+    /// `txpool_inspect` and `txpool_content` walk the whole pool, so they run off the async workers
+    /// and still return the pooled transactions.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn whole_pool_methods_run_on_blocking_pool() {
+        let pool = testing_pool();
+        let tx = MockTransaction::legacy().with_gas_price(100);
+        pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+
+        let api =
+            TxPoolApi::new(pool, EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone())));
+        let inspect = serde_json::to_value(api.txpool_inspect().unwrap()).unwrap();
+        let content = serde_json::to_value(api.txpool_content().unwrap()).unwrap();
+        // guards the fixture: the pool must not be empty for the comparison to mean anything
+        assert_eq!(content["pending"].as_object().unwrap().len(), 1);
+
+        let module = api.into_rpc();
+        for (method, expected) in [("txpool_inspect", inspect), ("txpool_content", content)] {
+            // Blocking methods are registered as async callbacks that move the work to the
+            // blocking pool; inline methods are registered as sync callbacks.
+            let callback = module.method(method).unwrap();
+            assert_eq!(format!("{callback:?}"), "Async", "{method}");
+
+            let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+            let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"], expected, "{method}");
         }
     }
 }
