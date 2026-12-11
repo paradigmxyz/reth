@@ -653,7 +653,7 @@ where
         return Ok(())
     }
 
-    let blobs_dir = blobs_backup_dir(file_path);
+    let blobs = BlobsBackup::new(file_path);
 
     let mut saved: Vec<(
         TransactionOrigin,
@@ -688,16 +688,14 @@ where
         let batch = saved
             .by_ref()
             .take(BACKUP_RESTORE_BATCH_SIZE)
-            .filter_map(|(origin, tx)| Some((origin, restore_pool_transaction(tx, &blobs_dir)?)))
+            .filter_map(|(origin, tx)| Some((origin, blobs.restore(tx)?)))
             .collect::<Vec<_>>();
         let inserted = pool.add_transactions_with_origins(batch).await;
         num_txs += inserted.iter().filter(|res| res.is_ok()).count();
     }
     info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
     reth_fs_util::remove_file(file_path)?;
-    if blobs_dir.exists() {
-        reth_fs_util::remove_dir_all(&blobs_dir)?;
-    }
+    blobs.remove()?;
     Ok(())
 }
 
@@ -708,10 +706,8 @@ where
     P: TransactionPool<Transaction: PoolTransaction<Consensus: Encodable>>,
 {
     let blob_store = pool.blob_store();
-    let blobs_dir = blobs_backup_dir(file_path);
-    if blobs_dir.exists() &&
-        let Err(err) = reth_fs_util::remove_dir_all(&blobs_dir)
-    {
+    let blobs = BlobsBackup::new(file_path);
+    if let Err(err) = blobs.remove() {
         warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
     }
     let AllPoolTransactions { pending, queued } = pool.all_transactions();
@@ -749,52 +745,69 @@ where
     // Sidecars go last so a shutdown deadline hit while writing them still keeps the file, whose
     // blob transactions without a sidecar are skipped on restore.
     for tx in saved.iter().filter(|tx| tx.is_eip4844()) {
-        save_sidecar(&*blob_store, &blobs_dir, *tx.hash());
+        blobs.save(&*blob_store, *tx.hash());
     }
 }
 
-// Converts a saved transaction back into a pool transaction, reattaching the sidecar saved in
-// `blobs_dir` to a blob transaction.
-fn restore_pool_transaction<T: EthPoolTransaction>(
-    tx: Recovered<T::Consensus>,
-    blobs_dir: &Path,
-) -> Option<T> {
-    if !tx.is_eip4844() {
-        return T::try_from_consensus(tx).ok()
+// The folder beside a backup file holding the sidecars or sampled cells of its blob transactions,
+// since the blob store is cleared on startup.
+struct BlobsBackup(PathBuf);
+
+impl BlobsBackup {
+    fn new(file_path: &Path) -> Self {
+        Self(file_path.with_extension("blobs"))
     }
-    let sidecar = match reth_fs_util::read(blobs_dir.join(tx.tx_hash().to_string())) {
-        Ok(sidecar) => sidecar,
-        // A sidecar is missing if the shutdown ended before it was written.
-        Err(FsPathError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return None
-        }
-        Err(err) => {
-            warn!(target: "txpool", %err, "Failed to read saved blob sidecar");
-            return None
-        }
-    };
-    StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
-}
 
-// Returns the folder holding the sidecars of the blob transactions in the backup at `file_path`.
-fn blobs_backup_dir(file_path: &Path) -> PathBuf {
-    file_path.with_extension("blobs")
-}
+    // Returns the path of the saved sidecar of blob transaction `hash`.
+    fn path(&self, hash: TxHash) -> PathBuf {
+        self.0.join(hash.to_string())
+    }
 
-// Writes the sidecar or sampled cells of blob transaction `hash` into `dir`.
-fn save_sidecar(blob_store: &dyn BlobStore, dir: &Path, hash: TxHash) {
-    // Cells come first, as `load` would rebuild the blobs of a recoverable sample.
-    let cells = blob_store.get_cell_sidecar(hash).ok().flatten();
-    let Some(sidecar) = cells
-        .map(StoredSidecar::Cells)
-        .or_else(|| StoredSidecar::load(blob_store, hash).ok().flatten())
-    else {
-        return
-    };
-    if let Err(err) = reth_fs_util::create_dir_all(dir)
-        .and_then(|_| reth_fs_util::write(dir.join(hash.to_string()), sidecar.encode()))
-    {
-        warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar");
+    // Writes the sidecar or sampled cells of blob transaction `hash`.
+    fn save(&self, blob_store: &dyn BlobStore, hash: TxHash) {
+        // Cells come first, as `load` would rebuild the blobs of a recoverable sample.
+        let cells = blob_store.get_cell_sidecar(hash).ok().flatten();
+        let Some(sidecar) = cells
+            .map(StoredSidecar::Cells)
+            .or_else(|| StoredSidecar::load(blob_store, hash).ok().flatten())
+        else {
+            return
+        };
+        if let Err(err) = reth_fs_util::create_dir_all(&self.0)
+            .and_then(|_| reth_fs_util::write(self.path(hash), sidecar.encode()))
+        {
+            warn!(target: "txpool", %err, %hash, "Failed to save blob sidecar");
+        }
+    }
+
+    // Converts a saved transaction back into a pool transaction, reattaching its saved sidecar to
+    // a blob transaction.
+    fn restore<T: EthPoolTransaction>(&self, tx: Recovered<T::Consensus>) -> Option<T> {
+        if !tx.is_eip4844() {
+            return T::try_from_consensus(tx).ok()
+        }
+        let sidecar = match reth_fs_util::read(self.path(*tx.tx_hash())) {
+            Ok(sidecar) => sidecar,
+            // A sidecar is missing if the shutdown ended before it was written.
+            Err(FsPathError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return None
+            }
+            Err(err) => {
+                warn!(target: "txpool", %err, "Failed to read saved blob sidecar");
+                return None
+            }
+        };
+        StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
+    }
+
+    // Removes the folder with its sidecars, if any.
+    fn remove(&self) -> Result<(), FsPathError> {
+        if self.0.exists() {
+            reth_fs_util::remove_dir_all(&self.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -1000,7 +1013,7 @@ mod tests {
         assert!(restored.get_blob(sampled_hash).unwrap().is_none());
         assert!(restored.get_blob(full_hash).unwrap().is_some());
         assert!(!path.exists());
-        assert!(!blobs_backup_dir(&path).exists());
+        assert!(!BlobsBackup::new(&path).0.exists());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1021,10 +1034,9 @@ mod tests {
             DiskFileBlobStore::open(dir.path().join("store"), Default::default()).unwrap();
         blob_store.insert_cells(hash, sample).unwrap();
 
-        let backup = dir.path().join("backup");
-        save_sidecar(&blob_store, &backup, hash);
-        let saved =
-            StoredSidecar::decode(&fs::read(backup.join(hash.to_string())).unwrap()).unwrap();
+        let blobs = BlobsBackup::new(&dir.path().join("backup"));
+        blobs.save(&blob_store, hash);
+        let saved = StoredSidecar::decode(&fs::read(blobs.path(hash)).unwrap()).unwrap();
         assert!(matches!(saved, StoredSidecar::Cells(cells) if cells.mask() == mask));
     }
 
