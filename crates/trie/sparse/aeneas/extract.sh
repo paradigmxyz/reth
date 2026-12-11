@@ -25,6 +25,12 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --start-from 'crate::arena::_::encode_leaf' \
   --start-from 'crate::arena::_::encode_blinded_extension' \
   --start-from 'crate::arena::_::update_cached_rlp' \
+  --start-from 'crate::arena::_::upsert_leaf' \
+  --start-from 'crate::arena::_::remove_leaf' \
+  --start-from 'crate::arena::_::split_and_insert_leaf' \
+  --start-from 'crate::arena::_::collapse_branch' \
+  --start-from 'crate::arena::_::maybe_collapse_or_remove_branch' \
+  --start-from 'crate::arena::cursor::_::seek' \
   --start-from '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' \
   --opaque '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::update_subtrie_hashes' \
   --opaque 'crate::arena::_::hash_subtries_in_parallel' \

@@ -19,8 +19,6 @@ axiom alloy_primitives.map.hasher.DefaultHashBuilder : Type
 @[rust_type "alloy_primitives::map::hasher::DefaultHasher"]
 axiom alloy_primitives.map.hasher.DefaultHasher : Type
 
-@[rust_type "reth_trie_common::target_v2::ProofV2TargetParent"]
-axiom reth_trie_common.target_v2.ProofV2TargetParent : Type
 
 /-! The collections of trie updates are not modelled: no specification here is about them. -/
 
@@ -47,6 +45,11 @@ def std.collections.hash.set.Iter (K : Type _) : Type := Unit
 /-- `Arc<T>` is its contents: nothing here depends on sharing. -/
 @[rust_type "alloc::rcs::arc::Arc", reducible]
 def alloc.rcs.arc.Arc (T : Type _) : Type _ := T
+
+/-- `ProofV2TargetParent`: the length of the path of the branch a proof is requested below. -/
+@[rust_type "reth_trie_common::target_v2::ProofV2TargetParent"]
+structure reth_trie_common.target_v2.ProofV2TargetParent where
+  len : Std.Usize
 
 /-! Types whose contents the specifications talk about. -/
 
@@ -85,3 +88,8 @@ structure alloy_trie.nodes.rlp.RlpNode where
   length_le : bytes.length ≤ 33
 
 instance : Inhabited alloy_trie.nodes.rlp.RlpNode := ⟨⟨[], by simp⟩⟩
+
+/-- `smallvec::IntoIter`: the elements not yet yielded. -/
+@[rust_type "smallvec::IntoIter"]
+structure smallvec.IntoIter (A : Type _) (Clause0_Item : Type _) where
+  items : List Clause0_Item

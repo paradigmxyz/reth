@@ -5,6 +5,7 @@ module
 public import Aeneas
 public import RethTrieSparse.Types
 public import RethTrieSparse.Model
+import all Init.Internal.Order.Basic
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -16,6 +17,42 @@ set_option linter.style.longLine false
 set_option linter.internalConstructors false
 
 open reth_trie_sparse
+
+/-! ## Monotonicity of `loop`
+
+Lets `partial_fixpoint` accept a recursive function whose recursive call sits inside a loop body
+(for example a `for` loop over a branch's children that recurses into each child). -/
+
+section LoopMono
+open Lean.Order
+
+theorem loop_le {α β : Type} (b1 b2 : α → Result (ControlFlow α β))
+    (h : ∀ x, b1 x ⊑ b2 x) : ∀ x, loop b1 x ⊑ loop b2 x := by
+  refine loop.fixpoint_induct b1 (fun g => ∀ x, g x ⊑ loop b2 x) ?_ ?_
+  · apply admissible_pi_apply (P := fun x y => y ⊑ loop b2 x)
+    intro x
+    unfold admissible
+    intro c hc hP
+    exact csup_le hc hP
+  · intro g ih x
+    rw [loop]
+    dsimp only
+    apply PartialOrder.rel_trans
+    · exact MonoBind.bind_mono_left (h x)
+    · apply MonoBind.bind_mono_right
+      intro r
+      cases r with
+      | cont y => exact ih y
+      | done y => exact PartialOrder.rel_refl
+
+@[partial_fixpoint_monotone]
+theorem loop_mono {α β : Type} {γ : Sort w} [PartialOrder γ]
+    (body : γ → α → Result (ControlFlow α β)) (x : α) (h : monotone body) :
+    monotone (fun g => loop (body g) x) := by
+  intro g1 g2 hg
+  exact loop_le _ _ (fun y => h g1 g2 hg y) x
+
+end LoopMono
 
 /-! ## `core` and `alloc` -/
 
@@ -647,3 +684,234 @@ opaque arena.ArenaParallelSparseTrie.hash_subtries_in_parallel :
     alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) → traits.TrieNodeEpoch →
       Result (alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie)) :=
   fun _ _ => fail .panic
+
+
+/-! ## Used by the leaf updates -/
+
+@[rust_fun "core::num::{u16}::count_ones"]
+def core.num.U16.count_ones (x : Std.U16) : Result Std.U32 :=
+  ok ⟨BitVec.ofNat 32 (popcount16 x.val)⟩
+
+@[rust_fun "core::ops::range::{core::ops::range::RangeBounds<core::ops::range::RangeFrom<@T>, @T>}::start_bound"]
+def core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound {T : Type _}
+    (r : core.ops.range.RangeFrom T) : Result (core.ops.range.Bound T) := ok (.Included r.start)
+
+@[rust_fun "core::ops::range::{core::ops::range::RangeBounds<core::ops::range::RangeFrom<@T>, @T>}::end_bound"]
+def core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound {T : Type _}
+    (_ : core.ops.range.RangeFrom T) : Result (core.ops.range.Bound T) := ok .Unbounded
+
+@[rust_fun "core::ops::range::{core::ops::range::RangeBounds<core::ops::range::RangeTo<@T>, @T>}::start_bound"]
+def core.ops.range.RangeTo.Insts.CoreOpsRangeRangeBounds.start_bound {T : Type _}
+    (_ : core.ops.range.RangeTo T) : Result (core.ops.range.Bound T) := ok .Unbounded
+
+@[rust_fun "core::ops::range::{core::ops::range::RangeBounds<core::ops::range::RangeTo<@T>, @T>}::end_bound"]
+def core.ops.range.RangeTo.Insts.CoreOpsRangeRangeBounds.end_bound {T : Type _}
+    (r : core.ops.range.RangeTo T) : Result (core.ops.range.Bound T) := ok (.Excluded r.end)
+
+@[rust_fun "core::option::{core::option::Option<@T>}::is_none_or"]
+def core.option.Option.is_none_or {T : Type _} {T1 : Type _}
+    (FnOnceInst : core.ops.function.FnOnce T1 T Bool) (o : Option T) (f : T1) : Result Bool :=
+  match o with
+  | none => ok true
+  | some x => FnOnceInst.call_once f x
+
+@[rust_fun "core::option::{core::default::Default<core::option::Option<@T>>}::default"]
+def core.option.Option.Insts.CoreDefaultDefault.default (T : Type _) : Result (Option T) := ok none
+
+@[rust_fun "core::option::{core::cmp::PartialEq<core::option::Option<@T>, core::option::Option<@T>>}::eq"]
+def core.option.Option.Insts.CoreCmpPartialEqOption.eq {T : Type _} (PartialEqInst : core.cmp.PartialEq T T)
+    (a b : Option T) : Result Bool :=
+  match a, b with
+  | none, none => ok true
+  | some x, some y => PartialEqInst.eq x y
+  | _, _ => ok false
+
+@[rust_fun "std::collections::hash::map::{core::default::Default<std::collections::hash::map::HashMap<@K, @V, @S, alloc::alloc::Global>>}::default"]
+def std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default (K : Type _) (V : Type _) {S : Type _}
+    (_ : core.default.Default S) : Result (std.collections.hash.map.HashMap K V S alloc.alloc.Global) := ok ()
+
+@[rust_fun "std::collections::hash::set::{core::default::Default<std::collections::hash::set::HashSet<@T, @S, alloc::alloc::Global>>}::default"]
+def std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default (T : Type _) {S : Type _}
+    (_ : core.default.Default S) : Result (std.collections.hash.set.HashSet T S alloc.alloc.Global) := ok ()
+
+@[rust_fun "alloy_primitives::bits::fixed::{core::convert::From<alloy_primitives::bits::fixed::FixedBytes<@N>, [u8; @N]>}::from"]
+def alloy_primitives.bits.fixed.FixedBytes.Insts.CoreConvertFromArrayU8N.from {N : Std.Usize}
+    (a : Array Std.U8 N) : Result (alloy_primitives.bits.fixed.FixedBytes N) := ok a
+
+/-- `find` calls the predicate on each item in order and stops at the first match. The model
+gives up (`div`) after `2^16` items; the only iterator it is used with (`TrieMaskIter`) yields at
+most 16. -/
+def model.findFuel {Self : Type _} {P : Type _} {Item : Type _}
+    (IteratorInst : core.iter.traits.iterator.Iterator Self Item)
+    (FnMutInst : core.ops.function.FnMut P Item Bool) : Nat → Self → P → Result ((Option Item) × Self)
+  | 0, _, _ => div
+  | n + 1, it, p => do
+    let (o, it) ← IteratorInst.next it
+    match o with
+    | none => ok (none, it)
+    | some x =>
+      let (b, p) ← FnMutInst.call_mut p x
+      if b then ok (some x, it) else model.findFuel IteratorInst FnMutInst n it p
+
+@[trait_default, rust_fun "core::iter::traits::iterator::Iterator::find"]
+def core.iter.traits.iterator.Iterator.find.default {Self : Type _} {P : Type _} {Clause0_Item : Type _}
+    (IteratorInst : core.iter.traits.iterator.Iterator Self Clause0_Item)
+    (FnMutInst : core.ops.function.FnMut P Clause0_Item Bool) (it : Self) (p : P) :
+    Result ((Option Clause0_Item) × Self) :=
+  model.findFuel IteratorInst FnMutInst (2 ^ 16) it p
+
+/-! ### `TrieMask` -/
+
+@[rust_fun "alloy_trie::mask::{core::ops::bit::BitOr<alloy_trie::mask::TrieMask, alloy_trie::mask::TrieMask, alloy_trie::mask::TrieMask>}::bitor"]
+def alloy_trie.mask.TrieMask.Insts.CoreOpsBitBitOrTrieMaskTrieMask.bitor (a b : alloy_trie.mask.TrieMask) :
+    Result alloy_trie.mask.TrieMask :=
+  ok ⟨⟨a.bits.bv ||| b.bits.bv⟩⟩
+
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::get"]
+def alloy_trie.mask.TrieMask.get (m : alloy_trie.mask.TrieMask) : Result Std.U16 := ok m.bits
+
+/-- `1u16 << nibble`: a shift by 16 or more overflows (a panic in debug builds); the model fails. -/
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::from_nibble"]
+def alloy_trie.mask.TrieMask.from_nibble (nibble : Std.U8) : Result alloy_trie.mask.TrieMask :=
+  if h : nibble.val < 16 then ok (setBitIf zeroMask nibble.val h true) else fail integerOverflow
+
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::set_bit"]
+def alloy_trie.mask.TrieMask.set_bit (m : alloy_trie.mask.TrieMask) (i : Std.U8) : Result alloy_trie.mask.TrieMask :=
+  if h : i.val < 16 then ok (setBitIf m i.val h true) else fail integerOverflow
+
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::unset_bit"]
+def alloy_trie.mask.TrieMask.unset_bit (m : alloy_trie.mask.TrieMask) (i : Std.U8) : Result alloy_trie.mask.TrieMask :=
+  if h : i.val < 16 then ok ⟨⟨m.bits.bv &&& ~~~(BitVec.ofNat 16 (2 ^ i.val))⟩⟩ else fail integerOverflow
+
+/-! ### `Nibbles` -/
+
+def model.nibbleU8 (x : Fin 16) : Std.U8 := u8OfNat x.val (by omega)
+
+/-- `get_unchecked(i)`: out of range is undefined behaviour; the model fails. -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::get_unchecked"]
+def nybbles.nibbles.Nibbles.get_unchecked (n : nybbles.nibbles.Nibbles) (i : Std.Usize) : Result Std.U8 :=
+  if h : i.val < n.nibbles.length then ok (model.nibbleU8 n.nibbles[i.val]) else fail undef
+
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::last"]
+def nybbles.nibbles.Nibbles.last (n : nybbles.nibbles.Nibbles) : Result (Option Std.U8) :=
+  ok (n.nibbles.getLast?.map model.nibbleU8)
+
+def model.commonPrefix : List (Fin 16) → List (Fin 16) → Nat
+  | x :: xs, y :: ys => if x = y then model.commonPrefix xs ys + 1 else 0
+  | _, _ => 0
+
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::common_prefix_length"]
+def nybbles.nibbles.Nibbles.common_prefix_length (a b : nybbles.nibbles.Nibbles) : Result Std.Usize :=
+  ok ⟨BitVec.ofNat _ (model.commonPrefix a.nibbles b.nibbles)⟩
+
+/-- `slice(range)`: the nibbles in `range`; out of range panics. -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::slice"]
+def nybbles.nibbles.Nibbles.slice {T0 : Type _} (RangeBoundsInst : core.ops.range.RangeBounds T0 Std.Usize)
+    (n : nybbles.nibbles.Nibbles) (r : T0) : Result nybbles.nibbles.Nibbles := do
+  let s ← RangeBoundsInst.start_bound r
+  let e ← RangeBoundsInst.end_bound r
+  let start := match s with
+    | .Included k => k.val | .Excluded k => k.val + 1 | .Unbounded => 0
+  let stop := match e with
+    | .Included k => k.val + 1 | .Excluded k => k.val | .Unbounded => n.nibbles.length
+  if start ≤ stop ∧ stop ≤ n.nibbles.length then
+    ok ⟨(n.nibbles.take stop).drop start, by have := n.length_le; simp; omega⟩
+  else fail panic
+
+/-- Two nibbles per byte, high nibble first; an odd last nibble fills the high half. -/
+def model.packNibbles : List (Fin 16) → List Std.U8
+  | [] => []
+  | [x] => [u8OfNat (x.val * 16) (by omega)]
+  | x :: y :: rest => u8OfNat (x.val * 16 + y.val) (by omega) :: model.packNibbles rest
+
+theorem model.packNibbles_length (l : List (Fin 16)) : (model.packNibbles l).length = (l.length + 1) / 2 := by
+  induction l using model.packNibbles.induct <;> simp_all [model.packNibbles] <;> omega
+
+/-- `pack_to(out)` writes the packed nibbles to the front of `out`; `out` too short panics. -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::pack_to"]
+def nybbles.nibbles.Nibbles.pack_to (n : nybbles.nibbles.Nibbles) (out : Slice Std.U8) : Result (Slice Std.U8) :=
+  if h : (n.nibbles.length + 1) / 2 ≤ out.val.length then
+    ok (Slice.from (model.packNibbles n.nibbles ++ out.val.drop ((n.nibbles.length + 1) / 2)) (by
+      have := Slice.length_ineq out; simp [model.packNibbles_length]; omega))
+  else fail panic
+
+@[rust_fun "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new"]
+def reth_trie_common.target_v2.ProofV2TargetParent.new (len : Std.Usize) :
+    Result reth_trie_common.target_v2.ProofV2TargetParent := ok ⟨len⟩
+
+/-! ### `SmallVec` -/
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::new"]
+def smallvec.SmallVec.new {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item) :
+    Result (smallvec.SmallVec A Clause0_Item) := ok ⟨Slice.from [] (by simp)⟩
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::push"]
+def smallvec.SmallVec.push {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) (x : Clause0_Item) : Result (smallvec.SmallVec A Clause0_Item) :=
+  if h : v.items.val.length < Std.Usize.max then ok ⟨Slice.from (v.items.val ++ [x]) (by simp; omega)⟩
+  else fail panic
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::as_mut_slice"]
+def smallvec.SmallVec.as_mut_slice {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) :
+    Result ((Slice Clause0_Item) × (Slice Clause0_Item → smallvec.SmallVec A Clause0_Item)) :=
+  ok (v.items, fun s => ⟨s⟩)
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::remove"]
+def smallvec.SmallVec.remove {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) (i : Std.Usize) :
+    Result (Clause0_Item × (smallvec.SmallVec A Clause0_Item)) :=
+  if h : i.val < v.items.val.length then
+    ok (v.items.val[i.val], ⟨Slice.from (v.items.val.eraseIdx i.val) (Nat.le_trans (List.length_eraseIdx_le _ _) (Slice.length_ineq v.items))⟩)
+  else fail panic
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::insert"]
+def smallvec.SmallVec.insert {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) (i : Std.Usize) (x : Clause0_Item) :
+    Result (smallvec.SmallVec A Clause0_Item) :=
+  if h : i.val ≤ v.items.val.length ∧ v.items.val.length < Std.Usize.max then
+    ok ⟨Slice.from (v.items.val.insertIdx i.val x) (by rw [List.length_insertIdx_of_le_length h.1]; omega)⟩
+  else fail panic
+
+@[rust_fun "smallvec::{core::ops::index::Index<smallvec::SmallVec<@A, @Clause0_Item>, @I, @Clause1_Output>}::index"]
+def smallvec.SmallVec.Insts.CoreOpsIndexIndex.index {A : Type _} {I : Type _} {Clause0_Item : Type _}
+    {Clause1_Output : Type _} (ArrayInst : smallvec.Array A Clause0_Item)
+    (SliceIndexInst : core.slice.index.SliceIndex I (Slice Clause0_Item) Clause1_Output)
+    (v : smallvec.SmallVec A Clause0_Item) (i : I) : Result Clause1_Output :=
+  SliceIndexInst.index i v.items
+
+@[rust_fun "smallvec::{core::iter::traits::iterator::Iterator<smallvec::IntoIter<@A, @Clause0_Item>, @Clause0_Item>}::next"]
+def smallvec.IntoIter.Insts.CoreIterTraitsIteratorIterator.next {A : Type _} {Clause0_Item : Type _}
+    (ArrayInst : smallvec.Array A Clause0_Item) (it : smallvec.IntoIter A Clause0_Item) :
+    Result ((Option Clause0_Item) × (smallvec.IntoIter A Clause0_Item)) :=
+  match it.items with
+  | [] => ok (none, it)
+  | x :: xs => ok (some x, ⟨xs⟩)
+
+@[rust_fun "smallvec::{core::iter::traits::collect::IntoIterator<smallvec::SmallVec<@A, @Clause0_Item>, @Clause0_Item, smallvec::IntoIter<@A, @Clause0_Item>>}::into_iter"]
+def smallvec.SmallVec.Insts.CoreIterTraitsCollectIntoIteratorClause0_ItemIntoIter.into_iter {A : Type _}
+    {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item) (v : smallvec.SmallVec A Clause0_Item) :
+    Result (smallvec.IntoIter A Clause0_Item) := ok ⟨v.items.val⟩
+
+@[rust_fun "smallvec::{core::iter::traits::collect::IntoIterator<&'a smallvec::SmallVec<@A, @Clause0_Item>, &'a @Clause0_Item, core::slice::iter::Iter<'a, @Clause0_Item>>}::into_iter"]
+def SharedASmallVec.Insts.CoreIterTraitsCollectIntoIteratorSharedAClause0_ItemIter.into_iter {A : Type _}
+    {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item) (v : smallvec.SmallVec A Clause0_Item) :
+    Result (core.slice.iter.Iter Clause0_Item) := ok ⟨v.items, 0⟩
+
+@[rust_fun "smallvec::{core::iter::traits::collect::IntoIterator<&'a mut smallvec::SmallVec<@A, @Clause0_Item>, &'a mut @Clause0_Item, core::slice::iter::IterMut<'a, @Clause0_Item>>}::into_iter"]
+def MutASmallVec.Insts.CoreIterTraitsCollectIntoIteratorMutAClause0_ItemIterMut.into_iter {A : Type _}
+    {Clause0_Item : Type _} (ArrayInst : smallvec.Array A Clause0_Item) (v : smallvec.SmallVec A Clause0_Item) :
+    Result ((core.slice.iter.IterMut Clause0_Item) × (core.slice.iter.IterMut Clause0_Item → smallvec.SmallVec A Clause0_Item)) :=
+  ok ({ slice := v.items }, fun it => ⟨it.slice⟩)
+
+/-! ### Formatting (only on panic and logging paths) -/
+
+@[rust_fun "core::option::{core::fmt::Debug<core::option::Option<@T>>}::fmt"]
+axiom core.option.Option.Insts.CoreFmtDebug.fmt
+  {T : Type _} (fmtDebugInst : core.fmt.Debug T) :
+  Option T → core.fmt.Formatter → Result ((core.result.Result Unit
+    core.fmt.Error) × core.fmt.Formatter)
+
+@[rust_fun "alloy_primitives::map::hasher::{core::default::Default<alloy_primitives::map::hasher::DefaultHashBuilder>}::default"]
+axiom alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreDefaultDefault.default
+  : Result alloy_primitives.map.hasher.DefaultHashBuilder

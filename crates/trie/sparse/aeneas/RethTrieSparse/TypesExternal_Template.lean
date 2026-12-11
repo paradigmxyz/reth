@@ -127,3 +127,10 @@ axiom reth_trie_common.target_v2.ProofV2TargetParent : Type
 @[rust_type "smallvec::SmallVec"]
 axiom smallvec.SmallVec (A : Type _) (Clause0_Item : Type _) : Type
 
+/-- [smallvec::IntoIter]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 2458:0-2458:29
+    Name pattern: [smallvec::IntoIter]
+    Visibility: public -/
+@[rust_type "smallvec::IntoIter"]
+axiom smallvec.IntoIter (A : Type _) (Clause0_Item : Type _) : Type
+
