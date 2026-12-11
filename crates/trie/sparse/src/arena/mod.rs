@@ -6,6 +6,8 @@ mod collapse_inv;
 #[cfg(verus_keep_ghost)]
 mod kv_proofs;
 #[cfg(verus_keep_ghost)]
+mod layout_inv;
+#[cfg(verus_keep_ghost)]
 mod leaf_inv;
 mod leaf_update;
 #[cfg_attr(verus_keep_ghost, allow(unreachable_pub))]
