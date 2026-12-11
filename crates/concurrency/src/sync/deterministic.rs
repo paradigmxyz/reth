@@ -427,9 +427,8 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
 }
 
 /// Reports whether this host thread has an active reth deterministic execution.
-#[cfg(feature = "async")]
 pub(crate) fn is_running() -> bool {
-    CLOCK.with(|slot| slot.borrow().is_some())
+    CLOCK.try_with(|slot| slot.borrow().is_some()).unwrap_or(false)
 }
 
 #[cfg(feature = "async")]
