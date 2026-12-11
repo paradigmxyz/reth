@@ -96,6 +96,12 @@ pub struct ExLeafUpdate(crate::LeafUpdate);
 #[verifier::external_body]
 pub struct ExProofV2TargetParent(reth_trie_common::ProofV2TargetParent);
 
+/// Opaque: the hasher of maps keyed by fixed-size byte strings, such as the caller's map of leaf
+/// updates, which verified code only passes on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExFbBuildHasher<const N: usize>(alloy_primitives::map::FbBuildHasher<N>);
+
 /// Opaque: the trie updates recorded while hashing.
 #[verifier::external_type_specification]
 #[verifier::external_body]

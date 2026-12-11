@@ -94,16 +94,16 @@ pub(super) open spec fn route_ok(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
     t: Seq<TakenSubtrie>,
-    r: Map<int, Route>,
+    r: Seq<Route>,
     i: int,
 ) -> bool {
     match r[i] {
         Route::Deferred => true,
         Route::Upper => s[i] == s0[i],
         Route::Forwarded { start, end, path, slot, taken } => {
-            &&& start <= i < end
+            &&& 0 <= start <= i < end <= r.len()
             &&& prefix_run(s, start, end, path)
-            &&& forall|j: int| start <= j < end ==> r.contains_key(j) && #[trigger] r[j] == r[i]
+            &&& forall|j: int| start <= j < end ==> #[trigger] r[j] == r[i]
             &&& s[i] == s0[i]
             &&& taken ==> taken_run(t, slot, start, end)
         },
@@ -111,35 +111,36 @@ pub(super) open spec fn route_ok(
 }
 
 /// Taken subtrie \x60k\x60 holds a run forwarded to it, or no updates.
-pub(super) open spec fn taken_ok(t: Seq<TakenSubtrie>, r: Map<int, Route>, k: int) -> bool {
+pub(super) open spec fn taken_ok(t: Seq<TakenSubtrie>, r: Seq<Route>, k: int) -> bool {
     let range = t[k].2;
-    &&& range.start <= range.end
-    &&& range.start < range.end ==> r.contains_key(range.start as int)
-        && r[range.start as int] matches Route::Forwarded { start, end, slot, taken, .. }
-        && start == range.start && end == range.end && slot == t[k].0.slot() && taken
+    &&& range.start <= range.end <= r.len()
+    &&& range.start < range.end ==> (r[range.start as int] matches Route::Forwarded { start, end, slot, taken, .. }
+        && start == range.start && end == range.end && slot == t[k].0.slot() && taken)
 }
 
-/// The upper update loop routed the first \x60u\x60 sorted updates, each exactly once (\x60r\x60), and
-/// left the rest alone. Keys and paths never change; taken subtries hold disjoint runs, in order.
+/// The upper update loop routed the first \x60u\x60 sorted updates, each exactly once (\x60r[i]\x60 for
+/// update \x60i\x60), and left the rest alone. Keys and paths never change; taken subtries hold
+/// disjoint runs, in order.
 pub(super) open spec fn routed_upto(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
     t: Seq<TakenSubtrie>,
-    r: Map<int, Route>,
+    r: Seq<Route>,
     u: int,
 ) -> bool {
     &&& s.len() == s0.len()
     &&& 0 <= u <= s.len()
+    &&& r.len() == u
     &&& forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).0 == s0[i].0 && s[i].1 == s0[i].1
     &&& forall|i: int| u <= i < s.len() ==> #[trigger] s[i] == s0[i]
-    &&& forall|i: int| #[trigger] r.contains_key(i) <==> 0 <= i < u
-    &&& forall|i: int| #[trigger] r.contains_key(i) ==> route_ok(s0, s, t, r, i)
-    &&& forall|k: int| 0 <= k < t.len() ==> #[trigger] taken_ok(t, r, k) && t[k].2.end <= u
+    &&& forall|i: int| 0 <= i < u ==> #[trigger] route_ok(s0, s, t, r, i)
+    &&& forall|k: int| #![trigger taken_ok(t, r, k)] #![trigger t[k]]
+        0 <= k < t.len() ==> taken_ok(t, r, k)
     &&& forall|k1: int, k2: int| 0 <= k1 < k2 < t.len() ==> (#[trigger] t[k1]).2.end <= (#[trigger] t[k2]).2.start
 }
 
 /// The upper update loop routed every sorted update exactly once.
-pub(super) open spec fn routed(s0: Seq<SortedUpdate>, s: Seq<SortedUpdate>, t: Seq<TakenSubtrie>, r: Map<int, Route>) -> bool {
+pub(super) open spec fn routed(s0: Seq<SortedUpdate>, s: Seq<SortedUpdate>, t: Seq<TakenSubtrie>, r: Seq<Route>) -> bool {
     routed_upto(s0, s, t, r, s0.len() as int)
 }
 
@@ -150,7 +151,7 @@ proof fn lemma_route_one(
     s: Seq<SortedUpdate>,
     s2: Seq<SortedUpdate>,
     t: Seq<TakenSubtrie>,
-    r: Map<int, Route>,
+    r: Seq<Route>,
     u: int,
     x: Route,
 )
@@ -163,24 +164,24 @@ proof fn lemma_route_one(
         x is Upper ==> s2[u] == s[u],
         forall|i: int| 0 <= i < s.len() && i != u ==> s2[i] == s[i],
     ensures
-        routed_upto(s0, s2, t, r.insert(u, x), u + 1),
+        routed_upto(s0, s2, t, r.push(x), u + 1),
 {
-    let r2 = r.insert(u, x);
+    let r2 = r.push(x);
     assert forall|i: int| 0 <= i < s2.len() implies (#[trigger] s2[i]).0 == s0[i].0 && s2[i].1 == s0[i].1 by {
         assert(s[i].0 == s0[i].0);
     }
     assert forall|i: int| u + 1 <= i < s2.len() implies #[trigger] s2[i] == s0[i] by {
         assert(s[i] == s0[i]);
     }
-    assert forall|i: int| #[trigger] r2.contains_key(i) implies route_ok(s0, s2, t, r2, i) by {
+    assert forall|i: int| 0 <= i < u + 1 implies #[trigger] route_ok(s0, s2, t, r2, i) by {
         if i == u {
             assert(s[u] == s0[u]);
         } else {
-            assert(r.contains_key(i));
             assert(route_ok(s0, s, t, r, i));
+            assert(r2[i] == r[i]);
             if let Route::Forwarded { start, end, path, slot, taken } = r[i] {
-                assert forall|j: int| start <= j < end implies r2.contains_key(j) && #[trigger] r2[j] == r2[i] by {
-                    assert(r.contains_key(j) && r[j] == r[i]);
+                assert forall|j: int| start <= j < end implies #[trigger] r2[j] == r2[i] by {
+                    assert(r[j] == r[i]);
                 }
                 assert(prefix_run(s2, start, end, path)) by {
                     assert forall|j: int| start <= j < end implies has_prefix_spec(nibbles(#[trigger] s2[j].1), path) by {
@@ -193,12 +194,17 @@ proof fn lemma_route_one(
             }
         }
     }
-    assert forall|k: int| 0 <= k < t.len() implies #[trigger] taken_ok(t, r2, k) && t[k].2.end <= u + 1 by {
+    assert forall|k: int| 0 <= k < t.len() implies #[trigger] taken_ok(t, r2, k) by {
         assert(taken_ok(t, r, k));
         if t[k].2.start < t[k].2.end {
-            assert(r.contains_key(t[k].2.start as int));
+            assert(r2[t[k].2.start as int] == r[t[k].2.start as int]);
         }
     }
+}
+
+/// The routes \x60r\x60 followed by \x60n\x60 copies of \x60x\x60.
+pub(super) open spec fn extend_routes(r: Seq<Route>, n: int, x: Route) -> Seq<Route> {
+    r + Seq::new(n as nat, |_j: int| x)
 }
 
 /// Forwarding the run \x60u..e\x60 to the subtrie at \x60slot\x60 with path \x60path\x60, inline or by
@@ -208,13 +214,13 @@ proof fn lemma_route_run(
     s: Seq<SortedUpdate>,
     t: Seq<TakenSubtrie>,
     t2: Seq<TakenSubtrie>,
-    r: Map<int, Route>,
+    r: Seq<Route>,
     u: int,
     e: int,
     path: Seq<u8>,
     slot: nat,
     taken: bool,
-) -> (r2: Map<int, Route>)
+)
     requires
         routed_upto(s0, s, t, r, u),
         prefix_run(s, u, e, path),
@@ -222,28 +228,30 @@ proof fn lemma_route_run(
             && t2.last().2.start == u && t2.last().2.end == e,
         !taken ==> t2 == t,
     ensures
-        routed_upto(s0, s, t2, r2, e),
+        routed_upto(s0, s, t2, extend_routes(r, e - u, Route::Forwarded { start: u, end: e, path, slot, taken }), e),
 {
     let x = Route::Forwarded { start: u, end: e, path, slot, taken };
-    let r2 = r.union_prefer_right(Map::new(|j: int| u <= j < e, |j: int| x));
-    assert forall|i: int| #[trigger] r2.contains_key(i) <==> 0 <= i < e by {}
+    let r2 = extend_routes(r, e - u, x);
+    assert(r2.len() == e);
+    assert forall|i: int| 0 <= i < r.len() implies #[trigger] r2[i] == r[i] by {}
+    assert forall|i: int| u <= i < e implies #[trigger] r2[i] == x by {}
     assert forall|i: int| e <= i < s.len() implies #[trigger] s[i] == s0[i] by {}
-    assert forall|i: int| #[trigger] r2.contains_key(i) implies route_ok(s0, s, t2, r2, i) by {
-        if u <= i < e {
+    assert forall|i: int| 0 <= i < e implies #[trigger] route_ok(s0, s, t2, r2, i) by {
+        if u <= i {
             assert(r2[i] == x);
             assert(s[i] == s0[i]);
-            assert forall|j: int| u <= j < e implies r2.contains_key(j) && #[trigger] r2[j] == r2[i] by {}
+            assert forall|j: int| u <= j < e implies #[trigger] r2[j] == r2[i] by {}
             if taken {
                 assert(t2[t.len() as int] == t2.last());
                 assert(taken_run(t2, slot, u, e));
             }
         } else {
-            assert(r.contains_key(i));
             assert(route_ok(s0, s, t, r, i));
             assert(r2[i] == r[i]);
             if let Route::Forwarded { start, end, path: p, slot: sl, taken: tk } = r[i] {
-                assert forall|j: int| start <= j < end implies r2.contains_key(j) && #[trigger] r2[j] == r2[i] by {
-                    assert(r.contains_key(j) && r[j] == r[i]);
+                assert forall|j: int| start <= j < end implies #[trigger] r2[j] == r2[i] by {
+                    assert(r[j] == r[i]);
+                    assert(r2[j] == r[j]);
                 }
                 if tk {
                     assert(taken_run(t, sl, start, end));
@@ -257,20 +265,18 @@ proof fn lemma_route_run(
             }
         }
     }
-    assert forall|k: int| 0 <= k < t2.len() implies #[trigger] taken_ok(t2, r2, k) && t2[k].2.end <= e by {
+    assert forall|k: int| 0 <= k < t2.len() implies #[trigger] taken_ok(t2, r2, k) by {
         if k < t.len() {
             if taken {
                 assert(t2[k] == t2.drop_last()[k]);
             }
-            assert(taken_ok(t, r, k) && t[k].2.end <= u);
+            assert(taken_ok(t, r, k));
             if t[k].2.start < t[k].2.end {
-                assert(r.contains_key(t[k].2.start as int));
                 assert(r2[t[k].2.start as int] == r[t[k].2.start as int]);
             }
         } else {
             assert(t2[k] == t2.last());
             if u < e {
-                assert(r2.contains_key(u));
                 assert(r2[u] == x);
             }
         }
@@ -278,7 +284,7 @@ proof fn lemma_route_run(
     assert forall|k1: int, k2: int| 0 <= k1 < k2 < t2.len() implies (#[trigger] t2[k1]).2.end <= (#[trigger] t2[k2]).2.start by {
         if taken {
             assert(t2[k1] == t2.drop_last()[k1]);
-            assert(taken_ok(t, r, k1) && t[k1].2.end <= u);
+            assert(taken_ok(t, r, k1));
             if k2 < t.len() {
                 assert(t2[k2] == t2.drop_last()[k2]);
             } else {
@@ -286,46 +292,48 @@ proof fn lemma_route_run(
             }
         }
     }
-    r2
 }
 
-/// Deferring the run `u..e` routes the first `e`.
+/// Deferring the run \x60u..e\x60 routes the first \x60e\x60.
 proof fn lemma_route_deferred(
     s0: Seq<SortedUpdate>,
     s: Seq<SortedUpdate>,
     t: Seq<TakenSubtrie>,
-    r: Map<int, Route>,
+    r: Seq<Route>,
     u: int,
     e: int,
-) -> (r2: Map<int, Route>)
+)
     requires
         routed_upto(s0, s, t, r, u),
         u <= e <= s.len(),
     ensures
-        routed_upto(s0, s, t, r2, e),
+        routed_upto(s0, s, t, extend_routes(r, e - u, Route::Deferred), e),
 {
-    let r2 = r.union_prefer_right(Map::new(|j: int| u <= j < e, |j: int| Route::Deferred));
-    assert forall|i: int| #[trigger] r2.contains_key(i) <==> 0 <= i < e by {}
+    let r2 = extend_routes(r, e - u, Route::Deferred);
+    assert(r2.len() == e);
+    assert forall|i: int| 0 <= i < r.len() implies #[trigger] r2[i] == r[i] by {}
+    assert forall|i: int| u <= i < e implies #[trigger] r2[i] == Route::Deferred by {}
     assert forall|i: int| e <= i < s.len() implies #[trigger] s[i] == s0[i] by {}
-    assert forall|i: int| #[trigger] r2.contains_key(i) implies route_ok(s0, s, t, r2, i) by {
+    assert forall|i: int| 0 <= i < e implies #[trigger] route_ok(s0, s, t, r2, i) by {
         if i < u {
-            assert(r.contains_key(i));
             assert(route_ok(s0, s, t, r, i));
             assert(r2[i] == r[i]);
             if let Route::Forwarded { start, end, .. } = r[i] {
-                assert forall|j: int| start <= j < end implies r2.contains_key(j) && #[trigger] r2[j] == r2[i] by {
-                    assert(r.contains_key(j) && r[j] == r[i]);
+                assert forall|j: int| start <= j < end implies #[trigger] r2[j] == r2[i] by {
+                    assert(r[j] == r[i]);
+                    assert(r2[j] == r[j]);
                 }
             }
+        } else {
+            assert(r2[i] == Route::Deferred);
         }
     }
-    assert forall|k: int| 0 <= k < t.len() implies #[trigger] taken_ok(t, r2, k) && t[k].2.end <= e by {
+    assert forall|k: int| 0 <= k < t.len() implies #[trigger] taken_ok(t, r2, k) by {
         assert(taken_ok(t, r, k));
         if t[k].2.start < t[k].2.end {
-            assert(r.contains_key(t[k].2.start as int));
+            assert(r2[t[k].2.start as int] == r[t[k].2.start as int]);
         }
     }
-    r2
 }
 
 } // verus!
@@ -661,7 +669,7 @@ fn apply_upper(
     requires
         old(taken)@.len() == 0,
     ensures
-        exists|r: Map<int, Route>| #[trigger] routed(old(sorted)@, final(sorted)@, final(taken)@, r),
+        exists|r: Seq<Route>| #[trigger] routed(old(sorted)@, final(sorted)@, final(taken)@, r),
 ))]
 pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
     trie: &mut ArenaParallelSparseTrie,
@@ -676,7 +684,7 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
     #[cfg(verus_keep_ghost)]
     proof_decl! {
         let ghost s0 = old(sorted)@;
-        let ghost mut routes: Map<int, Route> = Map::empty();
+        let ghost mut routes: Seq<Route> = Seq::empty();
         assert(routed_upto(s0, sorted@, taken@, routes, 0));
     }
     let mut update_idx = 0;
@@ -694,7 +702,7 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_route_one(s0, sorted@, sorted@, taken@, routes, update_idx as int, Route::Deferred);
-                    routes = routes.insert(update_idx as int, Route::Deferred);
+                    routes = routes.push(Route::Deferred);
                 }
             }
             // Subtrie — forward all consecutive updates under this subtrie's prefix.
@@ -744,7 +752,8 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                     }
                     #[cfg(verus_keep_ghost)]
                     proof! {
-                        routes = lemma_route_deferred(s0, sorted@, taken@, routes, subtrie_start as int, update_idx as int);
+                        lemma_route_deferred(s0, sorted@, taken@, routes, subtrie_start as int, update_idx as int);
+                        routes = extend_routes(routes, update_idx - subtrie_start, Route::Deferred);
                     }
                     // Pop the subtrie entry before continuing.
                     continue;
@@ -774,8 +783,11 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         assert(taken@.drop_last() =~= t0);
-                        routes = lemma_route_run(s0, sorted@, t0, taken@, routes, subtrie_start as int,
+                        lemma_route_run(s0, sorted@, t0, taken@, routes, subtrie_start as int,
                             update_idx as int, nibbles(subtrie_root_path), child_idx.slot(), true);
+                        routes = extend_routes(routes, update_idx - subtrie_start, Route::Forwarded {
+                            start: subtrie_start as int, end: update_idx as int, path: nibbles(subtrie_root_path),
+                            slot: child_idx.slot(), taken: true });
                     }
                 } else {
                     // Update inline.
@@ -792,8 +804,11 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                     );
                     #[cfg(verus_keep_ghost)]
                     proof! {
-                        routes = lemma_route_run(s0, sorted@, taken@, taken@, routes, subtrie_start as int,
+                        lemma_route_run(s0, sorted@, taken@, taken@, routes, subtrie_start as int,
                             update_idx as int, nibbles(subtrie_root_path), child_idx.slot(), false);
+                        routes = extend_routes(routes, update_idx - subtrie_start, Route::Forwarded {
+                            start: subtrie_start as int, end: update_idx as int, path: nibbles(subtrie_root_path),
+                            slot: child_idx.slot(), taken: false });
                     }
                 }
 
@@ -814,13 +829,13 @@ pub(super) fn route_updates<F: FnMut(B256, ProofV2TargetParent)>(
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         lemma_route_one(s0, sp, sorted@, taken@, routes, update_idx as int, Route::Deferred);
-                        routes = routes.insert(update_idx as int, Route::Deferred);
+                        routes = routes.push(Route::Deferred);
                     }
                 } else {
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         lemma_route_one(s0, sorted@, sorted@, taken@, routes, update_idx as int, Route::Upper);
-                        routes = routes.insert(update_idx as int, Route::Upper);
+                        routes = routes.push(Route::Upper);
                     }
                 }
             }
