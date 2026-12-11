@@ -10,13 +10,17 @@ use super::{
     cursor::{branch_idx, ArenaCursor, SeekResult},
     has_blinded_branch, insert_leaf_child, remove_revealed_leaf, request_blinded_proof,
     request_sibling_proof, split_and_insert_leaf, update_leaf_value, ArenaRequiredProof,
-    ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena, SubtrieCounterDeltas,
-    UpsertLeafResult,
+    ArenaParallelSparseTrie, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena,
+    RemoveLeafResult, SubtrieCounterDeltas, UpsertLeafResult, TRACE_TARGET,
 };
 use crate::{LeafUpdate, SparseTrieUpdates};
 use alloc::vec::Vec;
 use alloy_primitives::B256;
-use reth_trie_common::Nibbles;
+use reth_trie_common::{Nibbles, ProofV2TargetParent};
+#[cfg(not(verus_keep_ghost))]
+use tracing::trace;
+#[cfg(verus_keep_ghost)]
+use crate::verus::trace;
 #[cfg(verus_keep_ghost)]
 use {
     super::{
@@ -644,6 +648,135 @@ pub(super) fn apply_leaf_update(
             num_dirty_leaves_delta: 0,
         }),
     }
+}
+
+/// Removes the leaf at `full_path` from `arena`, given the [`SeekResult`] of seeking it; see
+/// [`super::ArenaParallelSparseTrie::remove_leaf`]. A leaf whose removal would collapse its parent
+/// onto a blinded sibling is left in place, and the proof that sibling needs is returned instead.
+///
+/// Verus proves it on any arena the leaf-update loop runs on, including the upper trie's, which
+/// holds subtries: the loop's invariant is kept, the removed key looks up nothing afterwards and
+/// every other key what it did, and a step that asks for a proof changes nothing. The upper trie
+/// must not have a subtrie next to the leaf (`no_subtrie_sibling`); a subtrie's arena has none.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        upd_inv_some(*old(arena), *old(cursor)),
+        old(arena).room() >= 1,
+        nibbles(*full_path).len() == 64,
+        old(cursor).path_spec() == *full_path,
+        old(cursor).entries()[0].idx() == *old(root),
+        seek_result(*old(arena), *old(cursor), *full_path, find_result),
+        !(find_result is Blinded),
+        !(find_result is RevealedSubtrie),
+        on_path(*old(arena), *old(cursor)),
+        canon(*old(arena)),
+        super::no_subtrie_sibling(*old(arena), *old(cursor)),
+    ensures
+        upd_inv_some(*final(arena), *final(cursor)),
+        real_nodes(*old(arena)) ==> real_nodes(*final(arena)),
+        on_path(*final(arena), *final(cursor)),
+        canon(*final(arena)),
+        !(r.0 is NeedsProof) ==> new_look(
+            *old(arena),
+            *final(arena),
+            final(root).slot(),
+            nibbles(*full_path).skip(old(cursor).entries()[0].plen() as int),
+            Ok(None),
+            old(root).slot(),
+        ),
+        r.0 is NeedsProof ==> *final(arena) == *old(arena) && *final(cursor) == *old(cursor)
+            && *final(root) == *old(root),
+        r.0 matches RemoveLeafResult::NeedsProof { key: k, .. } ==> k == key,
+        nibbles(final(cursor).path_spec()).take(old(cursor).entries()[0].plen() as int)
+            == nibbles(*full_path).take(old(cursor).entries()[0].plen() as int),
+        final(cursor).entries()[0].idx() == *final(root),
+        final(cursor).entries()[0].plen() == old(cursor).entries()[0].plen(),
+))]
+pub(super) fn remove_leaf_at(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: &mut Index,
+    key: B256,
+    full_path: &Nibbles,
+    find_result: SeekResult,
+    updates: &mut Option<SparseTrieUpdates>,
+) -> (RemoveLeafResult, SubtrieCounterDeltas) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        lemma_upd_wit(*old(arena), *old(cursor));
+        let ghost dm = upd_wit(*old(arena), *old(cursor)).0;
+        let ghost pm = upd_wit(*old(arena), *old(cursor)).1;
+        let ghost a0 = *old(arena);
+        let ghost c0 = *old(cursor);
+        let ghost root0 = *old(root);
+        lemma_head_facts(a0, c0, dm, pm);
+        assert(c0.entries().last() == c0.entries()[c0.entries().len() - 1]);
+        assert(super::cursor::stack_labeled(a0, c0.entries(), dm));
+    }
+    match find_result {
+        SeekResult::Blinded | SeekResult::RevealedSubtrie => {
+            unreachable!("Blinded/RevealedSubtrie must be handled by caller")
+        }
+        SeekResult::EmptyRoot | SeekResult::Diverged | SeekResult::NoChild { .. } => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_absent_root(a0, c0, dm, pm, find_result);
+            }
+            (RemoveLeafResult::NotFound, SubtrieCounterDeltas { num_leaves_delta: 0, num_dirty_leaves_delta: 0 })
+        }
+        SeekResult::RevealedLeaf => {
+            // RevealedLeaf guarantees the leaf's full path matches the target exactly.
+            let head_path = cursor.head_path();
+
+            trace!(
+                target: TRACE_TARGET,
+                path = ?head_path,
+                ?full_path,
+                "Removing leaf",
+            );
+
+            // Before mutating, check if removing this leaf would leave the parent
+            // branch with a single blinded sibling (requiring a proof to collapse).
+            if remove_needs_sibling_proof(arena, cursor) {
+                let (proof_key, parent) = sibling_proof(arena, cursor, full_path);
+                return (
+                    RemoveLeafResult::NeedsProof { key, proof_key, parent },
+                    SubtrieCounterDeltas { num_leaves_delta: 0, num_dirty_leaves_delta: 0 },
+                );
+            }
+
+            let (removed_was_dirty, collapse_dirtied_leaf) =
+                remove_revealed_leaf(arena, cursor, root, updates);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_remove_step(a0, *arena, c0, *cursor, dm, pm, root0, *root);
+                lemma_canon_remove(a0, *arena, c0, *cursor, root0, *root, dm, pm);
+                lemma_remove_on_path(a0, *arena, c0, *cursor, dm, pm, root0, *root);
+                lemma_remove_look(a0, *arena, c0, *cursor, dm, pm, root0, *root);
+            }
+            (
+                RemoveLeafResult::Removed,
+                SubtrieCounterDeltas {
+                    num_leaves_delta: -1,
+                    num_dirty_leaves_delta: (collapse_dirtied_leaf as i64) -
+                        (removed_was_dirty as i64),
+                },
+            )
+        }
+    }
+}
+
+/// The proof target of the blinded sibling that removing the leaf at the cursor head would
+/// collapse its parent onto; see [`super::ArenaParallelSparseTrie::sibling_proof`].
+// Opaque to Verus: it only reads the arena and the cursor.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn sibling_proof(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    full_path: &Nibbles,
+) -> (B256, ProofV2TargetParent) {
+    ArenaParallelSparseTrie::sibling_proof(arena, cursor, full_path)
 }
 
 /// The value a leaf update writes: the new value (empty to remove the leaf), or `None` for a

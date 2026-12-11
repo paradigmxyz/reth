@@ -3979,6 +3979,7 @@ enum UpsertLeafResult {
 
 /// Result of `remove_leaf` indicating whether a proof is needed to complete a branch
 /// collapse.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
 enum RemoveLeafResult {
     /// No proof needed — the removal (and any collapse) completed fully.
@@ -4734,46 +4735,7 @@ impl ArenaParallelSparseTrie {
         find_result: SeekResult,
         updates: &mut Option<SparseTrieUpdates>,
     ) -> (RemoveLeafResult, SubtrieCounterDeltas) {
-        match find_result {
-            SeekResult::Blinded | SeekResult::RevealedSubtrie => {
-                unreachable!("Blinded/RevealedSubtrie must be handled by caller")
-            }
-            SeekResult::EmptyRoot | SeekResult::Diverged | SeekResult::NoChild { .. } => {
-                (RemoveLeafResult::NotFound, SubtrieCounterDeltas::default())
-            }
-            SeekResult::RevealedLeaf => {
-                // RevealedLeaf guarantees the leaf's full path matches the target exactly.
-                let head_path = cursor.head_path();
-
-                trace!(
-                    target: TRACE_TARGET,
-                    path = ?head_path,
-                    ?full_path,
-                    "Removing leaf",
-                );
-
-                // Before mutating, check if removing this leaf would leave the parent
-                // branch with a single blinded sibling (requiring a proof to collapse).
-                if leaf_update::remove_needs_sibling_proof(arena, cursor) {
-                    let (proof_key, parent) = Self::sibling_proof(arena, cursor, full_path);
-                    return (
-                        RemoveLeafResult::NeedsProof { key, proof_key, parent },
-                        SubtrieCounterDeltas::default(),
-                    );
-                }
-
-                let (removed_was_dirty, collapse_dirtied_leaf) =
-                    remove_revealed_leaf(arena, cursor, root, updates);
-                (
-                    RemoveLeafResult::Removed,
-                    SubtrieCounterDeltas {
-                        num_leaves_delta: -1,
-                        num_dirty_leaves_delta: (collapse_dirtied_leaf as i64) -
-                            (removed_was_dirty as i64),
-                    },
-                )
-            }
-        }
+        leaf_update::remove_leaf_at(arena, cursor, root, key, full_path, find_result, updates)
     }
 
     /// The proof target for the blinded sibling that removing the leaf at the cursor head would
