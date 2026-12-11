@@ -15,7 +15,9 @@ use super::{
         stack_has, under,
     },
     update_proofs::{leaves_full, node_parents, parents_ok, real_node, real_nodes, upd_inv},
-    root_proofs::{canon, node_canon},
+    root_proofs::{canon, hid_ok, node_canon, view},
+    cursor::SeekResult,
+    update_proofs::seek_found,
     cached_bytes, is_cached, node_state_spec,
     BranchChild,
     kv_proofs::{look, LookRes},
@@ -1757,6 +1759,313 @@ proof fn lemma_unique_pair(
     }
     if !old_i && !old_j && i != j {
         assert(new_slot(a2, ci.slot(), j));
+    }
+}
+
+
+/// The length of the path to the node the seek's blinded result names: the head's blinded branch,
+/// or the blinded child of the head's branch.
+pub(super) open spec fn hq_len(a: NodeArena, c: ArenaCursor) -> nat {
+    if super::reveal::hd_blinded_ext(a, c) { super::reveal::hd_l(a, c) } else { super::reveal::hd_l(a, c) + 1 }
+}
+
+/// The position of that node, relative to the root entry.
+pub(super) open spec fn hq(a: NodeArena, c: ArenaCursor) -> Seq<u8> {
+    nibbles(c.path_spec()).subrange(c.entries()[0].plen() as int, hq_len(a, c) as int)
+}
+
+/// The reference the seek's blinded node holds, and its kind.
+pub(super) open spec fn hq_ref(a: NodeArena, c: ArenaCursor) -> (Seq<u8>, u8) {
+    let h = c.entries().last().idx().slot();
+    match a.nodes_view()[h] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Blinded(r), .. } => (rlp_node_bytes(r), 1u8),
+        _ => {
+            let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+            let x = nibbles(c.path_spec())[super::reveal::hd_l(a, c) as int] as nat;
+            (rlp_node_bytes(a.blinded_view()[a.nodes_view()[b].branch_spec().child_at(x)->Some_0.slot()]), 0u8)
+        },
+    }
+}
+
+/// The head leads keys along the path to it: what the root looks up for a key through the head is
+/// what the head looks up for the rest.
+pub(super) proof fn lemma_root_to_head(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+    ensures
+        sub_look(a, a, c.entries()[0].idx().slot(),
+            nibbles(c.path_spec()).subrange(c.entries()[0].plen() as int, c.entries().last().plen() as int),
+            |r: Seq<u8>| look(a, c.entries().last().idx().slot(), r)),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    let f = |r: Seq<u8>| look(a, h, r);
+    assert(s.last() == s[t]);
+    assert(stack_labeled(a, s, dm));
+    assert(nodes_kept(a, a, h));
+    assert(refs_kept(a, a, h)) by {
+        assert forall|x: nat, k: int| #![trigger a.nodes_view()[x], small_items(a.nodes_view()[x].branch_spec().children)[k]]
+            a.nodes_view().contains_key(x) && x != h && a.nodes_view()[x] is Branch
+            && 0 <= k < small_items(a.nodes_view()[x].branch_spec().children).len()
+            && small_items(a.nodes_view()[x].branch_spec().children)[k].is_blinded_spec()
+            implies a.blinded_view().contains_key(small_items(a.nodes_view()[x].branch_spec().children)[k].slot()) by {
+            assert(node_shape(a, dm, x));
+            assert(child_shape(a, dm, x, small_items(a.nodes_view()[x].branch_spec().children)[k]));
+        }
+    }
+    assert forall|r: Seq<u8>| #[trigger] look(a, h, r) == if pre(Seq::<u8>::empty(), r) { f(r.skip(0)) } else { look(a, h, r) } by {
+        assert(r.skip(0) =~= r);
+        assert(r.take(0) =~= Seq::<u8>::empty());
+    }
+    assert(sub_look(a, a, h, Seq::<u8>::empty(), f));
+    lemma_lift_sub(a, a, c, dm, pm, h, Seq::<u8>::empty(), f, 0);
+    assert(nibbles(c.path_spec()).subrange(s[0].plen() as int, s.last().plen() as int) + Seq::<u8>::empty()
+        =~= nibbles(c.path_spec()).subrange(s[0].plen() as int, s.last().plen() as int));
+}
+
+/// A blinded seek result names a node the trie hides at a prefix of the path.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_seek_hidden(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+    ensures
+        c.entries()[0].plen() <= c.entries().last().plen(),
+        c.entries().last().plen() <= super::reveal::hd_l(a, c),
+        hq_len(a, c) <= nibbles(c.path_spec()).len(),
+        hidden_with(a, c.entries()[0].idx().slot(), hq(a, c), hq_ref(a, c).0, hq_ref(a, c).1),
+        !super::reveal::hd_blinded_ext(a, c) ==> ({
+            let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+            let x = nibbles(c.path_spec())[super::reveal::hd_l(a, c) as int] as nat;
+            &&& branch_idx_spec(a, c.entries().last().idx()) is Some
+            &&& a.nodes_view().contains_key(b)
+            &&& a.nodes_view()[b] is Branch
+            &&& dm[b] == super::reveal::hd_l(a, c)
+            &&& x < 16
+            &&& a.nodes_view()[b].branch_spec().child_at(x) matches Some(ch) && ch.is_blinded_spec()
+        }),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    let p = nibbles(c.path_spec());
+    let pl = s.last().plen();
+    let l = super::reveal::hd_l(a, c);
+    let root = s[0].idx().slot();
+    super::leaf_update::lemma_head_facts(a, c, dm, pm);
+    c.lemma_wf();
+    c.lemma_plen_increasing();
+    assert(s.last() == s[t]);
+    if t > 0 {
+        assert(s[0].plen() < s[t].plen());
+    }
+    lemma_root_to_head(a, c, dm, pm);
+    let pr = p.subrange(s[0].plen() as int, pl as int);
+    let ek = super::ext_key_of(a.nodes_view()[h]);
+    let q = hq(a, c);
+    let (r, kind) = hq_ref(a, c);
+    assert(node_shape(a, dm, h));
+    if super::reveal::hd_blinded_ext(a, c) {
+        assert(p.subrange(pl as int, l as int) == ek);
+        assert(q =~= pr + ek);
+        assert forall|k: Seq<u8>| #[trigger] look(a, root, q + k) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((k, r, kind)) by {
+            assert(q + k =~= pr + (ek + k));
+            lemma_pre_cat(pr, ek + k, q + k);
+            assert(pre(pr, q + k)) by {
+                assert((q + k).take(pr.len() as int) =~= pr);
+            }
+            assert((q + k).skip(pr.len() as int) =~= ek + k);
+            assert((ek + k).take(ek.len() as int) =~= ek);
+            assert((ek + k).skip(ek.len() as int) =~= k);
+        }
+    } else {
+        lemma_seek_hidden_branch(a, c, dm, pm);
+    }
+}
+
+/// The branch case of [`lemma_seek_hidden`].
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_seek_hidden_branch(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        on_path(a, c),
+        seek_found(a, c, c.path_spec(), SeekResult::Blinded),
+        !super::reveal::hd_blinded_ext(a, c),
+        sub_look(a, a, c.entries()[0].idx().slot(),
+            nibbles(c.path_spec()).subrange(c.entries()[0].plen() as int, c.entries().last().plen() as int),
+            |r: Seq<u8>| look(a, c.entries().last().idx().slot(), r)),
+        c.entries()[0].plen() <= c.entries().last().plen(),
+        c.entries().last().plen() <= nibbles(c.path_spec()).len(),
+    ensures
+        hidden_with(a, c.entries()[0].idx().slot(), hq(a, c), hq_ref(a, c).0, hq_ref(a, c).1),
+        ({
+            let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+            let x = nibbles(c.path_spec())[super::reveal::hd_l(a, c) as int] as nat;
+            &&& branch_idx_spec(a, c.entries().last().idx()) is Some
+            &&& a.nodes_view().contains_key(b)
+            &&& a.nodes_view()[b] is Branch
+            &&& dm[b] == super::reveal::hd_l(a, c)
+            &&& x < 16
+            &&& a.nodes_view()[b].branch_spec().child_at(x) matches Some(ch) && ch.is_blinded_spec()
+        }),
+{
+    let s = c.entries();
+    let h = s.last().idx().slot();
+    let p = nibbles(c.path_spec());
+    let pl = s.last().plen();
+    let l = super::reveal::hd_l(a, c);
+    let root = s[0].idx().slot();
+    let pr = p.subrange(s[0].plen() as int, pl as int);
+    let ek = super::ext_key_of(a.nodes_view()[h]);
+    let q = hq(a, c);
+    let (r, kind) = hq_ref(a, c);
+    let b = branch_idx_spec(a, s.last().idx())->Some_0.slot();
+    let x = p[l as int];
+    let br = a.nodes_view()[b].branch_spec();
+    let ch = br.child_at(x as nat)->Some_0;
+    super::leaf_update::lemma_head_facts(a, c, dm, pm);
+    assert(node_shape(a, dm, h));
+    assert(node_shape(a, dm, b));
+    assert(p.subrange(pl as int, l as int) == ek) by {
+        if !(a.nodes_view()[h] is Extension) {
+            assert(p.subrange(pl as int, l as int) =~= Seq::<u8>::empty());
+        }
+    }
+    assert(q =~= pr + (ek + seq![x]));
+    assert(r == rlp_node_bytes(a.blinded_view()[ch.slot()]) && kind == 0);
+    assert forall|k: Seq<u8>| #[trigger] look(a, root, q + k) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((k, r, kind)) by {
+        let xk = seq![x] + k;
+        let ex = ek + xk;
+        assert(q + k =~= pr + ex);
+        assert(pre(pr, q + k)) by {
+            assert((q + k).take(pr.len() as int) =~= pr);
+        }
+        assert((q + k).skip(pr.len() as int) =~= ex);
+        assert(look(a, root, q + k) == look(a, h, ex));
+        assert(xk[0] == x);
+        assert(xk.skip(1) =~= k);
+        assert(look(a, b, xk) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((k, r, kind)));
+        if h == b {
+            assert(ek =~= Seq::<u8>::empty());
+            assert(ex =~= xk);
+        } else {
+            assert(ex.take(ek.len() as int) =~= ek);
+            assert(ex.skip(ek.len() as int) =~= xk);
+        }
+    }
+}
+
+/// What a reveal at `q` does to the map the subtrie holds, to its hidden nodes and to where they are.
+pub(super) proof fn lemma_reveal_kv(
+    a: NodeArena, a2: NodeArena, root: nat, n: Kv, l: nat, q: Seq<u8>, r: Seq<u8>, kind: u8,
+    ci: nat, t: TrieNode, ext: Option<ProofTrieNode>,
+)
+    requires
+        sub_look(a, a2, root, q, |s: Seq<u8>| look(a2, ci, s)),
+        hidden_with(a, root, q, r, kind),
+        new_node_ok(a2, ci, t, ext),
+        node_ok(t, sub(n, q), (l - q.len()) as nat),
+        ext_ok(t, ext, sub(n, q), (l - q.len()) as nat),
+        kv_ok(n, l),
+        hid_ok(a, root, n, l),
+        q.len() <= l,
+        is_nibbles(q),
+    ensures
+        hid_ok(a2, root, n, l),
+        view(a2, root, n) == view(a, root, n),
+        look(a2, root, q) is Ok,
+        forall|q2: Seq<u8>| #[trigger] hidden_at(a2, root, q2) ==> hidden_at(a, root, q2)
+            || (pre(q, q2) && npos(sub(n, q), (l - q.len()) as nat, q2.skip(q.len() as int))),
+{
+    let m = sub(n, q);
+    let l2 = (l - q.len()) as nat;
+    let f = |s: Seq<u8>| look(a2, ci, s);
+    lemma_kv_sub(n, l, q);
+    assert(q + Seq::<u8>::empty() =~= q);
+    assert(pre(q, q)) by { assert(q.take(q.len() as int) =~= q); }
+    assert(q.skip(q.len() as int) =~= Seq::<u8>::empty());
+    lemma_new_look(a2, ci, t, ext, m, l2, Seq::<u8>::empty());
+    assert(look(a2, root, q) == f(Seq::<u8>::empty()));
+    // Keys through `q` look up what the new node does.
+    assert forall|k: Seq<u8>| pre(q, k) implies {
+        &&& #[trigger] look(a2, root, k) == look(a2, ci, k.skip(q.len() as int))
+        &&& look(a, root, k) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((k.skip(q.len() as int), r, kind))
+        &&& k == q + k.skip(q.len() as int)
+        &&& (n.contains_key(k) == m.contains_key(k.skip(q.len() as int)))
+        &&& (n.contains_key(k) ==> n[k] == m[k.skip(q.len() as int)])
+    } by {
+        let k2 = k.skip(q.len() as int);
+        assert(k =~= q + k2);
+        assert(look(a, root, q + k2) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((k2, r, kind)));
+    }
+    assert(hid_ok(a2, root, n, l)) by {
+        assert forall|k: Seq<u8>| k.len() == l && is_nibbles(k) && (#[trigger] look(a2, root, k)) is Err
+            implies hid_fact(n, k, look(a2, root, k)->Err_0) by {
+            if pre(q, k) {
+                let k2 = k.skip(q.len() as int);
+                lemma_new_look(a2, ci, t, ext, m, l2, k2);
+                assert(is_nibbles(k2)) by {
+                    assert forall|i: int| 0 <= i < k2.len() implies #[trigger] k2[i] < 16 by {
+                        assert(k2[i] == k[i + q.len()]);
+                    }
+                }
+                let h = look(a2, ci, k2)->Err_0;
+                assert(hid_fact(m, k2, h));
+                let p2 = k2.take(k2.len() - h.0.len());
+                assert(k.take(k.len() - h.0.len()) =~= q + p2);
+                lemma_sub_sub(n, q, p2);
+            } else {
+                assert(look(a2, root, k) == look(a, root, k));
+            }
+        }
+    }
+    assert(view(a2, root, n) =~= view(a, root, n)) by {
+        assert forall|k: Seq<u8>| #[trigger] view(a2, root, n).contains_key(k) == view(a, root, n).contains_key(k)
+            && (view(a, root, n).contains_key(k) ==> view(a2, root, n)[k] == view(a, root, n)[k]) by {
+            if pre(q, k) {
+                lemma_new_look(a2, ci, t, ext, m, l2, k.skip(q.len() as int));
+            } else {
+                assert(look(a2, root, k) == look(a, root, k));
+            }
+        }
+    }
+    assert forall|q2: Seq<u8>| #[trigger] hidden_at(a2, root, q2) implies hidden_at(a, root, q2)
+        || (pre(q, q2) && npos(m, l2, q2.skip(q.len() as int))) by {
+        let (r2, kind2) = choose|r2: Seq<u8>, kind2: u8| #[trigger] hidden_with(a2, root, q2, r2, kind2);
+        if pre(q, q2) {
+            let d = q2.skip(q.len() as int);
+            assert(q2 =~= q + d);
+            assert forall|s: Seq<u8>| #[trigger] look(a2, ci, d + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r2, kind2)) by {
+                assert(q2 + s =~= q + (d + s));
+                assert(pre(q, q2 + s)) by { assert((q2 + s).take(q.len() as int) =~= q); }
+                assert((q2 + s).skip(q.len() as int) =~= d + s);
+                assert(look(a2, root, q2 + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r2, kind2)));
+            }
+            assert(hidden_with(a2, ci, d, r2, kind2));
+            lemma_new_hidden(a2, ci, t, ext, m, l2, d);
+        } else if pre(q2, q) {
+            let s = q.skip(q2.len() as int);
+            assert(q2 + s =~= q);
+            assert(look(a2, root, q2 + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r2, kind2)));
+        } else {
+            assert forall|s: Seq<u8>| #[trigger] look(a, root, q2 + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r2, kind2)) by {
+                assert(look(a2, root, q2 + s) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((s, r2, kind2)));
+                if pre(q, q2 + s) {
+                    if q.len() <= q2.len() {
+                        assert(q2.take(q.len() as int) =~= (q2 + s).take(q.len() as int));
+                    } else {
+                        assert(q.take(q2.len() as int) =~= (q2 + s).take(q.len() as int).take(q2.len() as int));
+                        assert(q.take(q2.len() as int) =~= q2);
+                    }
+                }
+            }
+            assert(hidden_with(a, root, q2, r2, kind2));
+        }
     }
 }
 
