@@ -18,7 +18,8 @@ use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
 use tokio_stream::StreamExt;
 use tracing::{debug, trace};
 
-/// Default [`EthRlpxHandshake::max_message_size`], well above any `eth` Status message.
+/// Default [`EthRlpxHandshake::max_message_size`]: a Status is a few hundred bytes, so 64 KiB
+/// leaves headroom for custom handshakes while staying 256 times below the 16 MiB p2p cap.
 pub const MAX_HANDSHAKE_MESSAGE_SIZE: usize = 64 * 1024;
 
 /// A trait that knows how to perform the P2P handshake.
