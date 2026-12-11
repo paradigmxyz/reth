@@ -572,6 +572,16 @@ impl BranchChild {
     {
     }
 
+    /// A revealed child is the child referencing its node.
+    pub proof fn lemma_revealed_eq(c: BranchChild, idx: Index)
+        requires
+            !c.is_blinded_spec(),
+            c.slot() == idx.slot(),
+        ensures
+            c == Self::revealed_spec(idx),
+    {
+    }
+
     /// Whether this child is blinded (the tag bit is set).
     pub closed spec fn is_blinded_spec(self) -> bool {
         self.0 >= 0x8000_0000

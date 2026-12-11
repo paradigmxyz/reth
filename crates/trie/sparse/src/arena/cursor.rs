@@ -11,11 +11,16 @@ use tracing::trace;
 use {
     super::{
         child_shape, lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq, trie_shape,
+        update_proofs::{
+            leaves_full, lemma_inv_pop_req, lemma_pop_inv, lemma_push_inv, lemma_upd_wit,
+            seek_result, upd_inv, upd_inv_some, upd_wit,
+        },
     },
     crate::verus::trace,
+    crate::verus::{cpl, lemma_cpl},
     alloy_trie::verus::{
         mask::{bit, lemma_popc_below_strict, popc, popc_below},
-        rlp::{nibbles, small_items},
+        rlp::{axiom_nibbles, nibbles, small_items},
     },
     vstd::prelude::*,
 };
@@ -168,7 +173,13 @@ impl ArenaCursor {
     }
 
     /// Returns the absolute path of the node at the top of the stack.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+            self.entries().len() > 0,
+        ensures
+            nibbles(r) == nibbles(self.path_spec()).take(self.entries().last().plen() as int),
+    ))]
     pub(super) fn head_path(&self) -> Nibbles {
         self.entry_path(self.head_entry())
     }
@@ -224,6 +235,7 @@ impl ArenaCursor {
             final(self).entries()[0].plen() == nibbles(path).len(),
             final(self).entries()[0].next_dense() == 0,
             !final(self).pending_pop(),
+            final(self).path_spec() == path,
     ))]
     pub(super) fn reset(&mut self, arena: &NodeArena, idx: Index, path: Nibbles) {
         debug_assert!(
@@ -368,13 +380,48 @@ impl ArenaCursor {
 
     /// Drains the stack down to the root, propagating dirty state from each popped entry
     /// to its parent. The root entry remains on the stack (there is no parent to propagate to).
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
-    #[instrument(level = "trace", target = TRACE_TARGET, skip_all)]
+    #[cfg_attr(not(verus_keep_ghost), instrument(level = "trace", target = TRACE_TARGET, skip_all))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            upd_inv_some(*old(arena), *old(self)),
+        ensures
+            upd_inv(*final(arena), *final(self), upd_wit(*old(arena), *old(self)).0, upd_wit(*old(arena), *old(self)).1),
+            final(self).entries().len() == 1,
+            final(self).entries()[0] == old(self).entries()[0],
+            final(self).path_spec() == old(self).path_spec(),
+            final(arena).room() == old(arena).room(),
+    ))]
     pub(super) fn drain(&mut self, arena: &mut NodeArena) {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            lemma_upd_wit(*old(arena), *old(self));
+            let ghost dm = upd_wit(*old(arena), *old(self)).0;
+            let ghost pm = upd_wit(*old(arena), *old(self)).1;
+            let ghost e0 = old(self).entries()[0];
+        }
         trace!(target: TRACE_TARGET, "Draining stack");
         self.needs_pop = false;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                upd_inv(*arena, *self, dm, pm),
+                self.path == old(self).path,
+                self.stack@.len() >= 1,
+                self.stack@[0] == e0,
+                arena.room() == old(arena).room(),
+            decreases self.stack@.len(),
+        ))]
         while self.stack.len() > 1 {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost a1 = *arena;
+                let ghost c1 = *self;
+                lemma_inv_pop_req(a1, c1, dm, pm);
+            }
             self.pop(arena);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
+            }
         }
     }
 
@@ -387,10 +434,22 @@ impl ArenaCursor {
 
     /// Returns the length of the logical path of the branch at the top of the stack.
     /// Equivalent to `head_logical_branch_path(arena).len()` but avoids constructing the path.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.entries().len() > 0,
+            arena.wf(),
+            arena.nodes_view().contains_key(self.entries().last().idx().slot()),
+        ensures
+            r == self.entries().last().plen()
+                + ext_key_len(arena.nodes_view()[self.entries().last().idx().slot()]),
+    ))]
     pub(super) fn head_logical_branch_path_len(&self, arena: &NodeArena) -> usize {
         let head = self.head_entry();
-        head.path_len as usize + arena[head.index].extension_key().map_or(0, Nibbles::len)
+        head.path_len as usize +
+            match arena[head.index].extension_key() {
+                Some(key) => key.len(),
+                None => 0,
+            }
     }
 
     /// Returns the logical path of the parent branch entry (second from top of the stack).
@@ -790,21 +849,77 @@ impl ArenaCursor {
     /// deepest ancestor is reached.
     ///
     /// Returns a [`SeekResult`] describing the state at the stack head.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
-    #[instrument(level = "trace", target = TRACE_TARGET, skip(self, arena), ret)]
+    #[cfg_attr(not(verus_keep_ghost), instrument(level = "trace", target = TRACE_TARGET, skip(self, arena), ret))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            upd_inv_some(*old(arena), *old(self)),
+            nibbles(*full_path).len() == 64,
+            nibbles(*full_path).take(old(self).entries()[0].plen() as int)
+                == nibbles(old(self).path_spec()).take(old(self).entries()[0].plen() as int),
+        ensures
+            upd_inv(*final(arena), *final(self), upd_wit(*old(arena), *old(self)).0, upd_wit(*old(arena), *old(self)).1),
+            final(self).path_spec() == *full_path,
+            final(self).entries().len() >= 1,
+            final(self).wf(),
+            final(self).entries()[0].idx() == old(self).entries()[0].idx(),
+            final(self).entries()[0] == old(self).entries()[0],
+            final(arena).room() == old(arena).room(),
+            seek_result(*final(arena), *final(self), *full_path, r),
+    ))]
     pub(super) fn seek(&mut self, arena: &mut NodeArena, full_path: &Nibbles) -> SeekResult {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            lemma_upd_wit(*old(arena), *old(self));
+            let ghost dm = upd_wit(*old(arena), *old(self)).0;
+            let ghost pm = upd_wit(*old(arena), *old(self)).1;
+            let ghost e0 = old(self).entries()[0];
+            let ghost op = nibbles(old(self).path);
+            let ghost fp = nibbles(*full_path);
+            broadcast use axiom_nibbles;
+        }
         // Every entry's path is a prefix of `self.path`, so an entry is an ancestor of
         // `full_path` exactly when its length fits within the common prefix of the previous
         // target and this one.
         let common = self.path.common_prefix_length(full_path);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_cpl(op, fp);
+            self.lemma_wf();
+            if (common as nat) < e0.plen() {
+                assert(op.take(e0.plen() as int)[common as int] == op[common as int]);
+                assert(fp.take(e0.plen() as int)[common as int] == fp[common as int]);
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                upd_inv(*arena, *self, dm, pm),
+                self.path == old(self).path,
+                self.stack@.len() >= 1,
+                self.stack@[0] == e0,
+                arena.room() == old(arena).room(),
+                common as nat == cpl(op, fp),
+                e0.plen() <= common,
+            decreases self.stack@.len(),
+        ))]
         while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost a1 = *arena;
+                let ghost c1 = *self;
+                lemma_inv_pop_req(a1, c1, dm, pm);
+            }
             self.pop(arena);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
+            }
         }
 
         if self.head_entry().path_len as usize > common {
             // The target is not below the walk's root. Callers only seek within the root's
             // prefix, so this cannot happen for a revealed root; leaving `self.path` alone
             // keeps the entry paths derivable.
+            #[cfg(not(verus_keep_ghost))]
             debug_assert!(
                 false,
                 "seek target {full_path:?} is not below the walk's root {:?}",
@@ -812,14 +927,71 @@ impl ArenaCursor {
             );
             return SeekResult::Diverged;
         }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a1 = *arena;
+            let ghost c1 = *self;
+            self.lemma_wf();
+            assert(forall|i: int| 0 <= i < self.stack@.len() ==> (#[trigger] self.stack@[i]).path_len <= common) by {
+                assert forall|i: int| 0 <= i < self.stack@.len() implies (#[trigger] self.stack@[i]).path_len <= common by {
+                    if i < self.stack@.len() - 1 {
+                        assert(self.stack@[i].path_len < self.stack@.last().path_len);
+                    }
+                }
+            }
+        }
         self.path = *full_path;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.wf());
+            assert(forall|t: int| 0 <= t < common ==> op[t] == fp[t]) by {
+                assert forall|t: int| 0 <= t < common implies op[t] == fp[t] by {
+                    assert(op.take(common as int)[t] == op[t]);
+                    assert(fp.take(common as int)[t] == fp[t]);
+                }
+            }
+            assert(stack_linked(*arena, *self)) by {
+                assert forall|j: int| 1 <= j < self.stack@.len() implies #[trigger] link_at(*arena, *self, j) by {
+                    assert(link_at(*arena, c1, j));
+                }
+            }
+        }
 
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                upd_inv(*arena, *self, dm, pm),
+                self.path == *full_path,
+                self.stack@.len() >= 1,
+                self.stack@[0] == e0,
+                e0 == old(self).entries()[0],
+                dm == upd_wit(*old(arena), *old(self)).0,
+                pm == upd_wit(*old(arena), *old(self)).1,
+                arena.room() == old(arena).room(),
+                fp == nibbles(*full_path),
+                fp.len() == 64,
+            decreases 64 - self.stack@.last().path_len,
+        ))]
         loop {
-            let head = self.head_entry();
-            let head_idx = head.index;
-            let head_path_len = head.path_len as usize;
+            let head_idx = self.head_entry().index;
+            let head_path_len = self.head_entry().path_len as usize;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost s = self.stack@;
+                let ghost h = head_idx.slot();
+                let ghost cc = *self;
+                cc.lemma_wf();
+                assert(stack_labeled(*arena, s, dm));
+                assert(s[s.len() - 1] == s.last());
+                assert(arena.nodes_view().contains_key(h));
+                assert(node_shape(*arena, dm, h));
+                assert(dm[h] == head_path_len);
+                assert(upd_inv(*arena, *self, dm, pm));
+            }
 
-            let short_key = arena[head_idx].extension_key().copied().unwrap_or_default();
+            let short_key = match &arena[head_idx] {
+                ArenaSparseNode::Extension { key, .. } => *key,
+                _ => Nibbles::default(),
+            };
             let logical_len = head_path_len + short_key.len();
 
             // Paths inside or diverging from the extension key prove exclusion. The exact
@@ -828,14 +1000,38 @@ impl ArenaCursor {
                 (!short_key.is_empty() &&
                     full_path.slice_unchecked(head_path_len, logical_len) != short_key)
             {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(upd_inv(*arena, *self, dm, pm));
+                    assert(self.stack@[0] == e0);
+                    assert(head_path_len <= fp.len());
+                    if !(arena.nodes_view()[h] is Extension) {
+                        assert(nibbles(short_key).len() == 0);
+                        assert(false);
+                    }
+                    assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                    assert(logical_len < 64);
+                }
                 return SeekResult::Diverged;
             }
 
             let head_branch = match &arena[head_idx] {
                 ArenaSparseNode::EmptyRoot { .. } => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(self.stack@[0] == old(self).entries()[0]);
+                        assert(self.entries()[0] == old(self).entries()[0]);
+                    }
                     return SeekResult::EmptyRoot;
                 }
                 ArenaSparseNode::Leaf { key, .. } => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(leaves_full(*arena, dm));
+                        assert(dm[h] + super::short_key_of(arena.nodes_view()[h]).len() == 64);
+                        assert(nibbles(*key) == super::short_key_of(arena.nodes_view()[h]));
+                        assert(head_path_len + nibbles(*key).len() == 64);
+                    }
                     return if full_path.slice_unchecked(head_path_len, full_path.len()) == *key {
                         SeekResult::RevealedLeaf
                     } else {
@@ -850,10 +1046,23 @@ impl ArenaCursor {
                 ArenaSparseNode::Subtrie(_) => {
                     return SeekResult::RevealedSubtrie;
                 }
-                _ => unreachable!("unexpected node type on stack: {:?}", arena[head_idx]),
+                _ => unreachable!("unexpected node type on stack"),
             };
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost b = branch_idx_spec(*arena, head_idx)->Some_0.slot();
+                assert(arena.nodes_view().contains_key(b));
+                assert(node_shape(*arena, dm, b));
+                assert(*head_branch == arena.nodes_view()[b].branch_spec());
+                assert(logical_len == head_path_len + ext_key_len(arena.nodes_view()[h]));
+            }
 
             if full_path.len() == logical_len {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(logical_len < 64);
+                    assert(false);
+                }
                 return SeekResult::Diverged;
             }
 
@@ -862,11 +1071,29 @@ impl ArenaCursor {
             else {
                 return SeekResult::NoChild { child_nibble };
             };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_popc_below_strict(head_branch.state_mask@, child_nibble as nat, 16);
+            }
 
-            let Some(child_idx) = head_branch.children[branch_child_idx].revealed_index() else {
+            let Some(child_idx) =
+                head_branch.children.as_slice()[branch_child_idx.get()].revealed_index()
+            else {
                 return SeekResult::Blinded;
             };
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost child = small_items(head_branch.children)[branch_child_idx.pos() as int];
+                assert(child_shape(*arena, dm, b, child));
+                arena.lemma_dom_bound(child_idx.slot());
+                BranchChild::lemma_revealed_eq(child, child_idx);
+                let ghost c1 = *self;
+            }
             self.push(arena, child_idx, logical_len + 1);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_push_inv(*arena, c1, *self, dm, pm, child_nibble as nat);
+            }
         }
     }
 
@@ -882,7 +1109,12 @@ impl ArenaCursor {
     }
 
     /// Returns the absolute path of a stack entry.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            entry.plen() <= nibbles(self.path_spec()).len(),
+        ensures
+            nibbles(r) == nibbles(self.path_spec()).take(entry.plen() as int),
+    ))]
     fn entry_path(&self, entry: &ArenaCursorStackEntry) -> Nibbles {
         self.path.slice_unchecked(0, entry.path_len as usize)
     }
@@ -1161,7 +1393,7 @@ pub(super) open spec fn pop_nodes(
 }
 
 /// Popping keeps the trie shape, and the remaining entries keep their labels.
-proof fn lemma_pop_shape(
+pub(super) proof fn lemma_pop_shape(
     a: NodeArena,
     a2: NodeArena,
     s: Seq<ArenaCursorStackEntry>,

@@ -184,6 +184,21 @@ pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::as_mut_slice ](v: &
 /// TRUSTED: the default trie-update masks. Verified code does not look at them.
 pub assume_specification[ <BranchNodeMasks as Default>::default ]() -> (r: BranchNodeMasks);
 
+/// TRUSTED: `Nibbles::slice_unchecked` returns the nibbles from `start` up to `end`; it only
+/// checks the bounds in debug builds.
+pub assume_specification[ Nibbles::slice_unchecked ](n: &Nibbles, start: usize, end: usize) -> (r: Nibbles)
+    requires
+        start <= end <= nibbles(*n).len(),
+    ensures
+        nibbles(r) == nibbles(*n).subrange(start as int, end as int),
+;
+
+/// TRUSTED: two paths are equal when they hold the same nibbles.
+pub assume_specification[ <Nibbles as PartialEq>::eq ](a: &Nibbles, b: &Nibbles) -> (r: bool)
+    ensures
+        r == (nibbles(*a) == nibbles(*b)),
+;
+
 /// TRUSTED: `Nibbles::is_empty` tests for the empty path.
 pub assume_specification[ Nibbles::is_empty ](n: &Nibbles) -> (r: bool)
     ensures

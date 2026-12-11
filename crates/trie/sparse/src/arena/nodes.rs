@@ -432,7 +432,13 @@ impl ArenaSparseNode {
     }
 
     /// Returns the extension key, if this is an extension node.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Extension { key, .. } => Some(&key),
+                _ => None,
+            },
+    ))]
     pub(super) const fn extension_key(&self) -> Option<&Nibbles> {
         match self {
             Self::Extension { key, .. } => Some(key),
