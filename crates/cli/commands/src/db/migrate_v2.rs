@@ -508,11 +508,13 @@ mod tests {
     use super::*;
     use alloy_consensus::Header;
     use alloy_primitives::{B256, U256};
-    use reth_db::models::AccountBeforeTx;
+    use reth_chainspec::MAINNET;
+    use reth_db::{init_db, mdbx::DatabaseArguments, models::AccountBeforeTx};
     use reth_db_common::init::insert_genesis_header;
+    use reth_node_ethereum::EthereumNode;
     use reth_primitives_traits::StorageEntry;
     use reth_provider::{
-        providers::BlockchainProvider,
+        providers::{BlockchainProvider, RocksDBProvider, StaticFileProviderBuilder},
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
         },
@@ -520,6 +522,7 @@ mod tests {
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_storage_api::PruneCheckpointWriter;
+    use reth_tasks::Runtime;
     use reth_trie::{
         BranchNodeCompact, Nibbles, StorageTrieEntry, StoredNibbles, StoredNibblesSubKey,
     };
@@ -673,6 +676,54 @@ mod tests {
         assert_eq!(
             Command::sender_recovery_checkpoint(&provider_rw).unwrap(),
             Some(UNALIGNED_GENESIS)
+        );
+    }
+
+    // A failed preflight leaves the v1 database untouched, so the migration can be rerun.
+    #[reth_concurrency::test]
+    async fn failed_preflight_leaves_v1_database_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ProviderFactory::<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>::new(
+                init_db(dir.path().join("db"), DatabaseArguments::test()).unwrap(),
+                MAINNET.clone(),
+                StaticFileProviderBuilder::read_write(dir.path().join("static_files"))
+                    .build()
+                    .unwrap(),
+                RocksDBProvider::builder(dir.path().join("rocksdb"))
+                    .with_default_tables()
+                    .build()
+                    .unwrap(),
+                Default::default(),
+                Runtime::test(),
+            )
+            .unwrap()
+        };
+        let factory = open();
+        let provider_rw = factory.database_provider_rw().unwrap();
+        insert_genesis_header(&provider_rw, factory.chain_spec().as_ref()).unwrap();
+        provider_rw.save_stage_checkpoint(StageId::Bodies, StageCheckpoint::new(3)).unwrap();
+        provider_rw
+            .save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(3))
+            .unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::TransactionSenders>(0, Address::with_last_byte(1))
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let error = Command.execute::<EthereumNode>(factory).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(ProviderError::BlockBodyIndicesNotFound(1))),
+            "{error}"
+        );
+
+        let provider = open().provider().unwrap();
+        assert_eq!(provider.storage_settings().unwrap(), None);
+        assert_eq!(provider.tx_ref().entries::<tables::TransactionSenders>().unwrap(), 1);
+        assert_eq!(
+            provider.get_stage_checkpoint(StageId::SenderRecovery).unwrap(),
+            Some(StageCheckpoint::new(3))
         );
     }
 }
