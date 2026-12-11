@@ -449,7 +449,8 @@ mod tests {
 
     // A running pipeline follows the backfill target the engine sends, so a header download that
     // stalls can move to it. The head and finalized block are for other backfills.
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn running_pipeline_follows_the_backfill_target() {
         let (pipeline, tip_rx) = pipeline_with_tip();
         let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
@@ -469,7 +470,8 @@ mod tests {
     }
 
     // Target updates leave the tip of an idle pipeline alone: the next run sets its own.
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn idle_pipeline_ignores_target_updates() {
         let (pipeline, tip_rx) = pipeline_with_tip();
         let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());

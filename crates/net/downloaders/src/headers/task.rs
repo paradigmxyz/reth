@@ -227,6 +227,7 @@ mod tests {
     use crate::headers::{
         reverse_headers::ReverseHeadersDownloaderBuilder, test_utils::child_header,
     };
+    use reth_concurrency::_async::time::timeout;
     use reth_consensus::{test_utils::TestConsensus, ConsensusError};
     use reth_network_p2p::{headers::error::HeadersDownloaderError, test_utils::TestHeadersClient};
     use std::{
@@ -338,7 +339,7 @@ mod tests {
 
     // Results the task produced for an earlier target are dropped after the target changes, an
     // error that would unwind the pipeline as well as headers.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn drops_results_for_an_earlier_target() {
         let head = SealedHeader::default();
         let old_target = child_header(&head);
@@ -369,12 +370,14 @@ mod tests {
         // Setting the same tip again, or its number, keeps the batch queued for it.
         downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
         downloader.update_sync_target(SyncTarget::TipNum(new_target.number));
-        let next = tokio::time::timeout(Duration::from_secs(10), downloader.next()).await;
+        let next = timeout(Duration::from_secs(10), downloader.next()).await;
         assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }
 
     // Progress is only reported for the current target: a poll for the old target that ends after
-    // the switch does not show for the new one.
+    // the switch does not show for the new one. The script blocks worker threads, which DST can't
+    // schedule.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn reports_the_progress_of_the_current_target() {
         let head = SealedHeader::default();
@@ -397,7 +400,7 @@ mod tests {
         release.send(()).unwrap();
         polled.recv().unwrap();
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(10), async {
             while downloader.sync_progress().is_none() {
                 tokio::task::yield_now().await;
             }

@@ -330,7 +330,8 @@ async fn test_reorg_through_backfill() -> eyre::Result<()> {
 
 // A backfill run whose target no peer serves moves to the finalized block of a later forkchoice
 // update once its header download stalls, instead of waiting for its target forever.
-#[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
 async fn test_stalled_backfill_moves_to_new_finalized_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
