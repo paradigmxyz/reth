@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-ethereum = { workspace = true, features = ["node", "test-utils"] }
 reth-engine-tree.workspace = true
 reth-evm.workspace = true
@@ -15,7 +16,6 @@ reth-storage-overlay.workspace = true
 reth-trie.workspace = true
 
 eyre.workspace = true
-tokio.workspace = true
 serde_json.workspace = true
 
 alloy-genesis.workspace = true
@@ -24,3 +24,13 @@ alloy-network.workspace = true
 alloy-rpc-types-engine.workspace = true
 
 [lints]
+
+[features]
+fuzz = [
+    "reth-engine-tree/fuzz",
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-trie/fuzz",
+    "reth-concurrency/fuzz",
+]

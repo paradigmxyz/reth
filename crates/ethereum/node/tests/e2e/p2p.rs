@@ -6,7 +6,9 @@ use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 use futures::StreamExt;
 use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
 use reth_chainspec::EthereumHardfork;
-use reth_e2e_test_utils::{test_chain_spec, transaction::TransactionTestContext, E2ETestSetupExt};
+use reth_e2e_test_utils::{
+    test_chain_spec, transaction::TransactionTestContext, wait::poll_until, E2ETestSetupExt,
+};
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_ethereum_primitives::EthPrimitives;
 use reth_network::{test_utils::Testnet, NetworkInfo, Peers, PeersInfo};
@@ -14,11 +16,12 @@ use reth_node_builder::{NodeBuilder, NodeHandle};
 use reth_node_core::{args::NetworkArgs, node_config::NodeConfig};
 use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::SealedBlock;
-use reth_provider::test_utils::MockEthProvider;
+use reth_provider::{test_utils::MockEthProvider, StageCheckpointReader};
+use reth_stages_types::StageId;
 use reth_tasks::Runtime;
 use std::{net::UdpSocket, sync::Arc, time::Duration};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_launch_with_net_if_and_shared_discovery_port() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -85,7 +88,7 @@ fn unused_udp_port() -> u16 {
         .port()
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_sync() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -109,7 +112,7 @@ async fn can_sync() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -156,7 +159,7 @@ async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
         node.inner.add_ons_handle.beacon_engine_handle.fork_choice_updated(state, None).await?;
     assert_eq!(response.payload_status.status, PayloadStatusEnum::Syncing);
 
-    let error = tokio::time::timeout(Duration::from_secs(20), async {
+    let error = reth_concurrency::_async::time::timeout(Duration::from_secs(20), async {
         while let Some(event) = engine_events.next().await {
             match event {
                 ConsensusEngineEvent::InvalidBlock { block, error }
@@ -182,7 +185,7 @@ async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn e2e_test_send_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -209,7 +212,7 @@ async fn e2e_test_send_transactions() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_long_reorg() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -250,7 +253,7 @@ async fn test_long_reorg() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_pipeline_sync_target_head_becomes_finalized() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -291,7 +294,7 @@ async fn test_pipeline_sync_target_head_becomes_finalized() -> eyre::Result<()> 
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_reorg_through_backfill() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -325,7 +328,63 @@ async fn test_reorg_through_backfill() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A backfill run whose target no peer serves moves to the finalized block of a later forkchoice
+/// update once its header download stalls, instead of waiting for its target forever.
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+async fn test_stalled_backfill_moves_to_new_finalized_block() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, _) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        // Nodes then start idle, and only a backfill run marks them as syncing.
+        .with_node_config_modifier(|mut config| {
+            config.debug.startup_sync_state_idle = true;
+            config
+        })
+        .build()
+        .await?;
+    let syncing_node = nodes.pop().unwrap();
+    let mut producer = nodes.pop().unwrap();
+
+    // More blocks than the backfill threshold of 32.
+    let head = producer.advance_blocks(64).await?.pop().unwrap().block().hash();
+    const FINALIZED: u64 = 50;
+    let finalized = producer.block_hash(FINALIZED);
+
+    let network = &syncing_node.inner.network;
+    poll_until("node to start idle", || async { Ok((!network.is_syncing()).then_some(())) })
+        .await?;
+
+    // The head is served, the finalized block is not, so the backfill run stalls.
+    let unserved = ForkchoiceState {
+        head_block_hash: head,
+        safe_block_hash: head,
+        finalized_block_hash: B256::random(),
+    };
+    let response = syncing_node.engine.forkchoice_updated(unserved).await?;
+    assert_eq!(response.payload_status.status, PayloadStatusEnum::Syncing);
+    poll_until("backfill run to start", || async { Ok(network.is_syncing().then_some(())) })
+        .await?;
+
+    // Forkchoice updates with a served finalized block let the stalled run move to it.
+    syncing_node
+        .sync_to_forkchoice(ForkchoiceState {
+            head_block_hash: head,
+            safe_block_hash: head,
+            finalized_block_hash: finalized,
+        })
+        .await?;
+
+    // The run stopped at the finalized block, not the head: live sync added the blocks above it,
+    // and too few to be persisted, which would move the checkpoint.
+    let headers = syncing_node.inner.provider.get_stage_checkpoint(StageId::Headers)?;
+    assert_eq!(headers.map(|checkpoint| checkpoint.block_number), Some(FINALIZED));
+
+    Ok(())
+}
+
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_propagation() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

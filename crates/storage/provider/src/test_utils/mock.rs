@@ -18,9 +18,13 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotifications, CanonStateSubscriptions, ExecutedBlock};
 use reth_chainspec::{ChainInfo, EthChainSpec};
+use reth_concurrency::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_db::transaction::DbTx;
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
@@ -42,17 +46,14 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ConsistentViewError, ProviderError, ProviderResult};
 use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, StorageMultiProof,
+    StorageProof,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
     ops::{RangeBounds, RangeInclusive},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 use tokio::sync::broadcast;
 
@@ -1115,21 +1116,9 @@ where
         Ok(self.state_roots.lock().pop().unwrap_or_default())
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        Ok(self.state_roots.lock().pop().unwrap_or_default())
-    }
-
     fn state_root_with_updates(
         &self,
         _state: HashedPostState,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        let state_root = self.state_roots.lock().pop().unwrap_or_default();
-        Ok((state_root, Default::default()))
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         let state_root = self.state_roots.lock().pop().unwrap_or_default();
         Ok((state_root, Default::default()))
@@ -1173,21 +1162,8 @@ where
     T: NodePrimitives,
     ChainSpec: Send + Sync,
 {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         Ok(AccountProof::new(address))
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Ok(MultiProof::default())
     }
 
     fn multiproof_v2(
@@ -1200,7 +1176,6 @@ where
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
@@ -1432,7 +1407,8 @@ mod tests {
     use alloy_primitives::BlockHash;
     use reth_ethereum_primitives::Receipt;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 
@@ -1463,7 +1439,8 @@ mod tests {
         assert_eq!(empty_range, Vec::<Vec<Receipt>>::new());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts_multiple_blocks() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 

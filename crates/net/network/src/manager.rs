@@ -42,7 +42,10 @@ use crate::{
 use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
-use reth_eth_wire::{DisconnectReason, EthNetworkPrimitives, NetworkPrimitives};
+use reth_eth_wire::{
+    errors::P2PHandshakeError, protocol::Protocol, DisconnectReason, EthNetworkPrimitives,
+    NetworkPrimitives, ProtocolVersion,
+};
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
 use reth_network_api::{
@@ -71,10 +74,6 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, trace, warn};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-// TODO: Inlined diagram due to a bug in aquamarine library, should become an include when it's
-// fixed. See https://github.com/mersinvald/aquamarine/issues/50
-// include_mmd!("docs/mermaid/network-manager.mmd")
 /// Manages the _entire_ state of the network.
 ///
 /// This is an endless [`Future`] that consistently drives the state of the entire network forward.
@@ -201,8 +200,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
-    pub fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        self.swarm.add_rlpx_sub_protocol(protocol)
+    ///
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](crate::NetworkProtocols::add_rlpx_sub_protocol).
+    pub fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError> {
+        self.handle.ensure_subprotocols_allowed()?;
+        self.swarm.add_rlpx_sub_protocol(protocol);
+        Ok(())
     }
 
     /// Returns the [`NetworkHandle`] that can be cloned and shared.
@@ -210,6 +216,13 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// The [`NetworkHandle`] can be used to interact with this [`NetworkManager`]
     pub const fn handle(&self) -> &NetworkHandle<N> {
         &self.handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv_handle_message(
+        &mut self,
+    ) -> Result<NetworkHandleMessage<N>, mpsc::error::TryRecvError> {
+        self.from_handle_rx.as_mut().try_recv()
     }
 
     /// Returns the secret key used for authenticating sessions.
@@ -264,6 +277,26 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             p2p_max_payload_size,
             required_block_hashes,
         } = config;
+
+        // Sessions always compress with snappy, which needs `p2p` version 5 (EIP-706), so a lower
+        // version fails here instead of on every dial.
+        if hello_message.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                hello_message.protocol_version,
+            )
+            .into())
+        }
+
+        // Only the dedicated `eth` + `snap/2` stream serves `snap/2`, so any other advertised
+        // capability could put a session that negotiated `snap/2` on a stream that can't serve it.
+        let snap = Protocol::snap_2();
+        let snap_enabled = hello_message.contains_protocol(&snap);
+        if snap_enabled &&
+            (!extra_protocols.is_empty() ||
+                hello_message.protocols.iter().any(|p| p.cap != snap.cap && !p.cap.is_eth()))
+        {
+            return Err(NetworkError::SnapWithSubprotocols)
+        }
 
         let peers_manager = PeersManager::new(peers_config);
         let peers_handle = peers_manager.handle();
@@ -350,6 +383,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             discv5,
             event_sender.clone(),
             nat,
+            snap_enabled,
         );
 
         // Spawn required block peer filter if configured
@@ -386,7 +420,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// use reth_storage_api::noop::NoopProvider;
     /// use reth_tasks::Runtime;
     /// use reth_transaction_pool::TransactionPool;
-    /// async fn launch<Pool: TransactionPool>(pool: Pool) {
+    /// async fn launch<Pool: TransactionPool + 'static>(pool: Pool) {
     ///     // This block provider implementation is used for testing purposes.
     ///     let client = NoopProvider::default();
     ///
@@ -416,7 +450,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
     /// Create a [`NetworkBuilder`] to configure all components of the network
     pub const fn into_builder(self) -> NetworkBuilder<(), (), N> {
-        NetworkBuilder { network: self, transactions: (), request_handler: () }
+        NetworkBuilder { network: self, transactions: (), request_handler: (), cell_source: None }
     }
 
     /// Returns the [`SocketAddr`] that listens for incoming tcp connections.
@@ -741,6 +775,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::DisconnectPeer(peer_id, reason) => {
                 self.swarm.sessions_mut().disconnect(peer_id, reason);
             }
+            NetworkHandleMessage::DisconnectSession(requests, reason) => {
+                let peer_id = *requests.peer_id();
+                // A reconnect gets a fresh request channel even when the peer ID stays the same.
+                if self.swarm.state().session_requests(&peer_id).is_some_and(|active| {
+                    active.to_session_tx.same_channel(&requests.to_session_tx)
+                }) {
+                    self.swarm.sessions().disconnect(peer_id, Some(reason));
+                }
+            }
             NetworkHandleMessage::BanPeer(peer_id) => {
                 self.swarm.peers_mut().ban_peer_by_admin(peer_id);
             }
@@ -796,7 +839,10 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 let peer_ids = self.swarm.peers().peers_by_kind(kind);
                 let _ = tx.send(self.get_peer_infos_by_ids(peer_ids));
             }
-            NetworkHandleMessage::AddRlpxSubProtocol(proto) => self.add_rlpx_sub_protocol(proto),
+            // The handle rejects the protocol before sending it if built-in `snap/2` is enabled.
+            NetworkHandleMessage::AddRlpxSubProtocol(proto) => {
+                self.swarm.add_rlpx_sub_protocol(proto)
+            }
             NetworkHandleMessage::GetTransactionsHandle(tx) => {
                 if let Some(ref tx_inner) = self.to_transactions_manager {
                     let _ = tx_inner.try_send(NetworkTransactionEvent::GetTransactionsHandle(tx));
@@ -1109,7 +1155,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         F: FnOnce(Self) -> R,
     {
         let mut graceful_guard = None;
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = &mut self => {},
             guard = shutdown => {
                 graceful_guard = Some(guard);
@@ -1220,12 +1266,13 @@ mod tests {
     use crate::{NetworkConfigBuilder, PeersConfig, SessionsConfig};
     use futures::{future::poll_fn, task::noop_waker_ref};
     use metrics::{atomics::AtomicU64, Gauge};
+    use reth_network_api::NetworkEventListenerProvider;
     use reth_network_types::{PeerAddr, PeerKind, SessionLimits};
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use tokio::net::{TcpListener, TcpStream};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejected_dials_release_slots_and_refill() {
         for limit in [Some(0), Some(1), None] {
             let mut networks = Vec::new();
@@ -1268,7 +1315,7 @@ mod tests {
                 continue
             }
 
-            tokio::time::timeout(
+            reth_concurrency::_async::time::timeout(
                 Duration::from_secs(5),
                 poll_fn(|cx| {
                     assert!(Pin::new(&mut *local).poll(cx).is_pending());
@@ -1288,7 +1335,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_replacement_refreshes_pending_connection_metrics() {
         let config = || {
             NetworkConfigBuilder::<EthNetworkPrimitives>::new(
@@ -1321,7 +1368,7 @@ mod tests {
             PeerAddr::from_tcp(local.local_addr()),
             None,
         );
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut local).poll(cx).is_pending());
@@ -1340,7 +1387,7 @@ mod tests {
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_handshake_failure_refreshes_pending_connection_metrics() {
         let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
             SecretKey::new(&mut rand::rng()),
@@ -1354,7 +1401,7 @@ mod tests {
         let total_pending = Arc::new(AtomicU64::new(0));
         network.metrics.total_pending_connections = Gauge::from_arc(total_pending.clone());
         let stream = TcpStream::connect(network.local_addr()).await.unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut network).poll(cx).is_pending());
@@ -1369,7 +1416,7 @@ mod tests {
         .unwrap();
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 1.0);
         drop(stream);
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut network).poll(cx).is_pending());
@@ -1383,5 +1430,90 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn queued_disconnect_only_closes_its_target_session() {
+        let config = || {
+            NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                SecretKey::new(&mut rand::rng()),
+                Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig {
+                incoming_ip_throttle_duration: Duration::ZERO,
+                ..PeersConfig::test()
+            })
+            .build(NoopProvider::default())
+        };
+        let mut local = NetworkManager::new(config()).await.unwrap();
+        let mut remote = NetworkManager::new(config()).await.unwrap();
+        let local_peer = *local.peer_id();
+        let remote_peer = *remote.peer_id();
+
+        let mut queued_disconnect = None;
+        for connected in [true, false, true] {
+            if connected {
+                remote.swarm.sessions_mut().dial_outbound(local.local_addr(), local_peer);
+            } else {
+                let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+                local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+                    requests.clone(),
+                    DisconnectReason::ProtocolBreach,
+                ));
+                // Pause command handling until the remote has reconnected under the same ID.
+                let Poll::Ready(Some(command)) = futures::poll!(local.from_handle_rx.next()) else {
+                    panic!("expected a queued disconnect")
+                };
+                queued_disconnect = Some(command);
+                local.swarm.sessions().disconnect(remote_peer, None);
+            }
+
+            reth_concurrency::_async::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut local).poll(cx).is_pending());
+                    assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                    if local.swarm.state().session_requests(&remote_peer).is_some() == connected &&
+                        remote.swarm.state().session_requests(&local_peer).is_some() == connected
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("both managers must observe the connection change");
+        }
+
+        let mut events = remote.handle().event_listener();
+        local.on_handle_message(queued_disconnect.unwrap());
+        let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+        // A distinct reason distinguishes this disconnect from the stale one.
+        local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+            requests.clone(),
+            DisconnectReason::DisconnectRequested,
+        ));
+
+        let closed = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut local).poll(cx).is_pending());
+                assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                while let Some(event) = std::task::ready!(events.poll_next_unpin(cx)) {
+                    if let NetworkEvent::Peer(PeerEvent::SessionClosed { peer_id, reason }) = event
+                    {
+                        return Poll::Ready((peer_id, reason))
+                    }
+                }
+                panic!("network events closed")
+            }),
+        )
+        .await
+        .expect("the replacement session must close only for its own disconnect");
+        assert_eq!(closed, (local_peer, Some(DisconnectReason::DisconnectRequested)));
     }
 }

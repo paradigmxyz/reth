@@ -1045,7 +1045,8 @@ mod tests {
     /// While the bug was masked by error handling, it caused:
     /// 1. Unnecessary iteration/lookup for non-existent blocks
     /// 2. Potential overflow when `highest == u64::MAX`
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_changed_accounts_with_range_caps_at_static_file_tip() {
         let factory = create_test_provider_factory();
         let highest_block = 5u64;
@@ -1090,7 +1091,8 @@ mod tests {
         assert_eq!(result, expected);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_reader_senders_by_tx_range() {
         let factory = create_test_provider_factory();
 
@@ -1172,7 +1174,8 @@ mod rocksdb_tests {
     /// Test that `EitherWriter::new_transaction_hash_numbers` creates a `RocksDB` writer
     /// when the storage setting is enabled, and that put operations followed by commit
     /// persist the data to `RocksDB`.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_either_writer_transaction_hash_numbers_with_rocksdb() {
         let factory = create_test_provider_factory();
 
@@ -1214,7 +1217,8 @@ mod rocksdb_tests {
     }
 
     /// Test that `EitherWriter::delete_transaction_hash_number` works with `RocksDB`.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_either_writer_delete_transaction_hash_number_with_rocksdb() {
         let factory = create_test_provider_factory();
 
@@ -1599,7 +1603,8 @@ mod rocksdb_tests {
     /// 2. Multiple shards - `prev()` shard detection and transitions
     /// 3. No history - query address with no entries
     /// 4. Pruning boundary - `lowest_available` boundary behavior (block at/after boundary)
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_account_history_info_both_backends() {
         let address = Address::repeat_byte(0x42);
 
@@ -1712,7 +1717,8 @@ mod rocksdb_tests {
     }
 
     /// Tests storage history lookups across both MDBX and `RocksDB` backends.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_storage_history_info_both_backends() {
         let address = Address::repeat_byte(0x42);
         let storage_key = B256::repeat_byte(0x01);
@@ -1762,7 +1768,8 @@ mod rocksdb_tests {
 
     /// Test that `RocksDB` batches created via `EitherWriter` are only made visible when
     /// `provider.commit()` is called, not when the writer is dropped.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_rocksdb_commits_at_provider_level() {
         let factory = create_test_provider_factory();
 
@@ -1820,7 +1827,8 @@ mod rocksdb_tests {
     /// Test that `EitherReader::new_accounts_history` panics when settings require
     /// `RocksDB` but no snapshot is given (`None`). This is an invariant violation that
     /// indicates a bug - `with_rocksdb_snapshot` should always provide a snapshot when needed.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     #[should_panic(expected = "account_history_in_rocksdb requires rocksdb snapshot")]
     fn test_settings_mismatch_panics() {
         let factory = create_test_provider_factory();

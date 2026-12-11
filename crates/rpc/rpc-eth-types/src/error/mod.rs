@@ -16,9 +16,12 @@ use reth_rpc_convert::{CallFeesError, EthTxEnvError, TransactionConversionError}
 use reth_rpc_server_types::result::{
     internal_rpc_err, invalid_params_rpc_err, rpc_err, rpc_error_with_code,
 };
-use reth_transaction_pool::error::{
-    Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
-    PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+use reth_transaction_pool::{
+    error::{
+        Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
+        PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+    },
+    BatchTxSendError,
 };
 use std::convert::Infallible;
 use tokio::sync::oneshot::error::RecvError;
@@ -984,6 +987,10 @@ impl std::fmt::Display for RevertError {
         if !self.output.is_empty() &&
             let Some(reason) = RevertReason::decode(&self.output)
         {
+            // Match geth's panic messages, such as `assert(false)` for panic code 0x01.
+            if let Some(panic) = reason.as_contract_error().and_then(|err| err.as_panic()) {
+                return write!(f, ": {}", panic.as_geth_str())
+            }
             let error = reason.to_string();
             let mut error = error.as_str();
             if reason.is_revert() {
@@ -1173,11 +1180,27 @@ pub enum SignError {
     NoChainId,
 }
 
+impl From<BatchTxSendError> for EthApiError {
+    fn from(error: BatchTxSendError) -> Self {
+        match error {
+            BatchTxSendError::Closed => Self::BatchTxSendError,
+            BatchTxSendError::Busy => Self::other(rpc_error_with_code(
+                jsonrpsee_types::error::SERVER_IS_BUSY_CODE,
+                error.to_string(),
+            )),
+            BatchTxSendError::TooLarge { .. } => Self::other(rpc_error_with_code(
+                EthRpcErrorCode::TransactionRejected.code(),
+                error.to_string(),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_primitives::b256;
-    use alloy_sol_types::{Revert, SolError};
+    use alloy_sol_types::{Panic, Revert, SolError};
     use reth_errors::ProviderError;
 
     #[test]
@@ -1395,5 +1418,18 @@ mod tests {
         assert_eq!(err.code(), 3);
         assert_eq!(err.message(), "execution reverted");
         assert_eq!(err.data().unwrap().get(), "\"0x\"");
+    }
+
+    #[test]
+    fn revert_err_display_panic_matches_geth() {
+        for (code, message) in [
+            (0x01, "execution reverted: assert(false)"),
+            (0x11, "execution reverted: arithmetic underflow or overflow"),
+            (0x99, "execution reverted: unknown panic code: 0x99"),
+        ] {
+            let panic = Panic { code: U256::from(code) };
+            let err = RevertError::new(panic.abi_encode().into());
+            assert_eq!(err.to_string(), message);
+        }
     }
 }

@@ -622,7 +622,7 @@ mod tests {
     stage_test_suite_ext!(MerkleTestRunner, merkle);
 
     /// Execute from genesis so as to merkelize whole state
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_clean_merkle() {
         let (previous_stage, stage_progress) = (500, 0);
 
@@ -663,7 +663,7 @@ mod tests {
     }
 
     /// Update small trie
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_small_merkle() {
         let (previous_stage, stage_progress) = (2, 1);
 
@@ -702,7 +702,7 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_chunked_merkle() {
         for incremental_threshold in [0, 10, u64::MAX] {
             execute_chunked_merkle_with(incremental_threshold).await;

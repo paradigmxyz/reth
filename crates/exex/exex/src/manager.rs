@@ -7,6 +7,7 @@ use futures::StreamExt;
 use itertools::Itertools;
 use metrics::Gauge;
 use reth_chain_state::ForkChoiceStream;
+use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
@@ -19,10 +20,7 @@ use std::{
     future::{poll_fn, Future},
     ops::Not,
     pin::Pin,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 use tokio::sync::{
@@ -799,7 +797,7 @@ mod tests {
         ForkChoiceStream::new(rx)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_delivers_events() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -819,7 +817,7 @@ mod tests {
         assert_eq!(received_event, event);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_has_exexs() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -841,7 +839,7 @@ mod tests {
             .has_exexs());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_has_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -924,7 +922,7 @@ mod tests {
         assert_eq!(exex_manager.next_id, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_update_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -973,7 +971,7 @@ mod tests {
         assert_eq!(exex_manager.current_capacity.load(Ordering::Relaxed), max_capacity);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1027,7 +1025,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_lower() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1084,7 +1082,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(10));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_greater() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1148,7 +1146,7 @@ mod tests {
         // assert_eq!(updated_exex_handle.finished_height, Some(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_exex_manager_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1215,7 +1213,7 @@ mod tests {
         assert_eq!(pinned_manager.buffer.len(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_handle_new() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1270,7 +1268,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_notification_if_finished_height_gt_chain_tip() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1320,7 +1318,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sends_commit_on_other_branch_below_finished_height() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1376,7 +1374,7 @@ mod tests {
 
     /// A `FinishedHeight` the ExEx sent before receiving a reorg names a reverted block, so the
     /// manager must rewind or ignore it rather than skip the next commit of the new branch.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ignores_finished_height_sent_before_revert_received() -> eyre::Result<()> {
         // The ExEx reports A4 either while the reorg waits for a slot or after it's sent.
         for report_while_reorg_waits in [true, false] {
@@ -1469,7 +1467,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sends_chain_reorged_notification() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1512,7 +1510,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sends_chain_reverted_notification() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1552,7 +1550,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_exex_wal() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -1668,7 +1666,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_deadlock_manager_wakes_after_buffer_clears() {
         // This test simulates the scenario where the buffer fills up, ingestion pauses,
         // and then space clears. We verify the manager wakes up to process pending items.
@@ -1700,7 +1698,7 @@ mod tests {
         let manager_handle = exex_manager.handle();
 
         // Spawn manager in background so it runs continuously
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             exex_manager.await.ok();
         });
 
@@ -1733,8 +1731,11 @@ mod tests {
         // We expect Notification #100 next.
         // If the wake_by_ref fix is missing, this will Time Out because the manager is sleeping
         // despite having empty buffer.
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(1), notifications.next()).await;
+        let result = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            notifications.next(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -1769,7 +1770,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_notifications_survive_backpressure() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
@@ -1836,8 +1837,8 @@ mod tests {
 
         // No further canonical update is needed to drain the entire queue.
         let mut finished_height = manager.handle().finished_height();
-        tokio::spawn(manager);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::spawn(manager);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             for (index, notification) in expected.iter().enumerate() {
                 if index > 0 {
                     assert_eq!(first_notifications.try_next().await?, Some(notification.clone()));
@@ -1860,7 +1861,7 @@ mod tests {
         let live_head = live.tip().num_hash();
         canonical.send(ExExNotificationSource::BlockchainTree, live.clone().into())?;
         let live = ExExNotification::from(live);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             assert_eq!(first_notifications.try_next().await?, Some(live.clone()));
             assert_eq!(second_notifications.try_next().await?, Some(live));
             eyre::Ok(())
@@ -1873,7 +1874,7 @@ mod tests {
         assert_eq!(*finished_height.borrow(), FinishedExExHeight::NotReady);
         first_events.send(ExExEvent::FinishedHeight(live_head))?;
         second_events.send(ExExEvent::FinishedHeight(live_head))?;
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             finished_height
                 .wait_for(|height| *height == FinishedExExHeight::Height(live_head.number)),
@@ -1882,7 +1883,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_notifications_follow_queued_handle_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
@@ -1910,8 +1911,8 @@ mod tests {
         canonical.send(ExExNotificationSource::BlockchainTree, updates[2].clone().into())?;
         assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
 
-        tokio::spawn(manager);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::spawn(manager);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             for notification in expected {
                 assert_eq!(notifications.try_next().await?, Some(notification));
             }
@@ -1921,7 +1922,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_finalization_keeps_queued_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::<EthPrimitives>::new(temp_dir.path())?;
@@ -1961,7 +1962,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_commit_error() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let directory = temp_dir.path().join("wal");
@@ -1981,7 +1982,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_missing_entry() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let mut manager = canonical_manager(Wal::new(temp_dir.path())?);
@@ -2000,7 +2001,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_capacity_accounts_for_queued_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;

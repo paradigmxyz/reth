@@ -29,7 +29,7 @@ reth-evm.workspace = true
 reth-eth-wire.workspace = true
 reth-eth-wire-types.workspace = true
 reth-ecies.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-transaction-pool.workspace = true
 reth-storage-api.workspace = true
@@ -67,7 +67,6 @@ metrics.workspace = true
 
 # misc
 auto_impl.workspace = true
-aquamarine.workspace = true
 tracing.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
@@ -79,6 +78,7 @@ itertools.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-discv4 = { workspace = true, features = ["test-utils"] }
 
@@ -109,6 +109,10 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 fuzz = [
+    "reth-net-banlist/fuzz",
+    "reth-network-types/fuzz",
+    "reth-discv5/fuzz",
+    "reth-net-nat/fuzz",
     "reth-tasks/fuzz",
     "reth-concurrency/fuzz",
     "reth-evm-ethereum?/fuzz",
@@ -116,6 +120,11 @@ fuzz = [
     "reth-network/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-discv4/fuzz",
+    "reth-dns-discovery/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 serde = [
     "dep:serde",
@@ -160,7 +169,6 @@ test-utils = [
     "dep:reth-evm-ethereum",
     "reth-evm-ethereum?/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
     "reth-stages-types/test-utils",
     "reth-trie/test-utils",
     "reth-evm/test-utils",

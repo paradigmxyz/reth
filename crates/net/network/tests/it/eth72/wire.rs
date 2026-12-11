@@ -4,17 +4,10 @@
 //! announcement cell mask in both directions as well as a blob-elided `PooledTransactions`
 //! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070).
 
-use crate::utils::funded_transaction;
-use alloy_consensus::{
-    constants::EIP4844_TX_TYPE_ID, transaction::TxEip4844WithSidecar, Header, SignableTransaction,
-    TxEip4844,
-};
-use alloy_eips::{
-    eip2718::Encodable2718,
-    eip4844::VERSIONED_HASH_VERSION_KZG,
-    eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
-};
-use alloy_primitives::{Address, B128, B256, U256};
+use crate::utils::{funded_transaction, osaka_provider};
+use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
+use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
+use alloy_primitives::{B128, B256, U256};
 use futures::{SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_ecies::stream::ECIESStream;
@@ -24,7 +17,6 @@ use reth_eth_wire::{
 };
 use reth_eth_wire_types::{message::RequestPair, CellMasks, Cells, GetCells, PooledTransactions};
 use reth_ethereum_forks::EthereumHardfork;
-use reth_ethereum_primitives::{Block, PooledTransactionVariant};
 use reth_network::{
     config::rng_secret_key,
     test_utils::{PeerConfig, Testnet},
@@ -33,9 +25,10 @@ use reth_network::{
 };
 use reth_network_p2p::error::RequestError;
 use reth_network_peers::pk2id;
-use reth_primitives_traits::{crypto::secp256k1::sign_message, SignerRecoverable};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-use reth_transaction_pool::TransactionPool;
+use reth_transaction_pool::{
+    test_utils::blob_tx_without_blobs, EthPoolTransaction, PoolTransaction, TransactionPool,
+};
 use std::time::Duration;
 use test_case::test_case;
 use tokio::net::TcpStream;
@@ -46,70 +39,26 @@ type RawEthStream = EthStream<P2PStream<ECIESStream<TcpStream>>, EthNetworkPrimi
 /// block range updates.
 async fn next_message(stream: &mut RawEthStream) -> EthMessage<EthNetworkPrimitives> {
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(30), stream.next())
-            .await
-            .expect("timed out awaiting eth message")
-            .expect("stream terminated")
-            .expect("stream errored");
+        let message =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("timed out awaiting eth message")
+                .expect("stream terminated")
+                .expect("stream errored");
         if !matches!(message, EthMessage::BlockRangeUpdate(_)) {
             return message
         }
     }
 }
 
-/// A signed EIP-4844 pooled transaction in the eth/72 shape: the sidecar keeps commitments and
-/// cell proof metadata while the blob payloads are elided (fetched separately via `GetCells`).
-fn blob_tx_without_blobs() -> PooledTransactionVariant {
-    let mut versioned_hash = B256::random();
-    versioned_hash.0[0] = VERSIONED_HASH_VERSION_KZG;
-
-    let tx = TxEip4844 {
-        chain_id: 1,
-        nonce: 0,
-        gas_limit: 100_000,
-        max_fee_per_gas: 20_000_000_000,
-        max_priority_fee_per_gas: 1_000_000_000,
-        to: Address::random(),
-        value: U256::ZERO,
-        access_list: Default::default(),
-        blob_versioned_hashes: vec![versioned_hash],
-        max_fee_per_blob_gas: 20_000_000_000,
-        input: Default::default(),
-    };
-
-    let signature = sign_message(B256::random(), tx.signature_hash()).unwrap();
-    let sidecar = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594 {
-        blobs: vec![],
-        commitments: vec![Default::default()],
-        cell_proofs: vec![],
-    });
-
-    PooledTransactionVariant::Eip4844(
-        TxEip4844WithSidecar::from_tx_and_sidecar(tx, sidecar).into_signed(signature),
-    )
-}
-
 #[test_case(EthVersion::Eth72; "eth72")]
 #[test_case(EthVersion::Eth73; "eth73")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: EthVersion) {
     reth_tracing::init_test_tracing();
 
-    let provider = MockEthProvider::default().with_genesis_block();
-
-    // A recent tip so the pool validator activates the blob fork checks; the network status
-    // itself stays at the genesis head.
-    let tip = Header {
-        number: 1,
-        parent_hash: MAINNET.genesis_hash(),
-        timestamp: 1_750_000_000,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(7),
-        excess_blob_gas: Some(0),
-        blob_gas_used: Some(0),
-        ..Default::default()
-    };
-    provider.add_block(tip.hash_slow(), Block { header: tip, body: Default::default() });
+    // The network status stays at the genesis head.
+    let provider = osaka_provider();
 
     // Announce hashes to every peer instead of broadcasting transactions in full, so the raw
     // peer receives `NewPooledTransactionHashes` for non-blob transactions as well.
@@ -163,40 +112,67 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
     assert_eq!(announcement.cell_mask, None);
 
     // 2) raw peer -> node: a geth style blob announcement carrying the custody mask
-    let pooled = blob_tx_without_blobs();
-    let blob_tx_hash = *pooled.tx_hash();
-    let sender = pooled.recover_signer().unwrap();
+    let (tx, cells) = blob_tx_without_blobs(1);
+    let blob_tx_hash = *tx.hash();
+    let sender = tx.sender();
+    let sidecar = BlobTransactionSidecarVariant::Eip7594(cells.without_blobs());
+    let pooled = tx.try_into_pooled_eip4844(sidecar.into()).unwrap().into_inner();
     provider.add_account(sender, ExtendedAccount::new(0, U256::from(10u128.pow(19))));
+    let mut without_blobs = pooled.clone();
+    without_blobs.clear_eip7594_blobs();
 
     let announcement = NewPooledTransactionHashes72 {
         types: vec![EIP4844_TX_TYPE_ID],
-        sizes: vec![pooled.encode_2718_len()],
+        sizes: vec![without_blobs.encode_2718_len()],
         hashes: vec![blob_tx_hash],
         cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
     };
+    let mut added = node_pool.new_transactions_listener();
     eth_stream.send(EthMessage::NewPooledTransactionHashes72(announcement)).await.unwrap();
 
-    // the node must fetch the announced blob transaction
-    let request = match next_message(&mut eth_stream).await {
+    // 3) raw peer -> node: the node fetches the body, an eth/72 body without blobs, first
+    let body_request = match next_message(&mut eth_stream).await {
         EthMessage::GetPooledTransactions(request) => request,
         message => panic!("unexpected message {message:?}"),
     };
-    assert_eq!(request.message.0, vec![blob_tx_hash]);
-
-    // 3) raw peer -> node: the eth/72 response elides the blob payloads
+    assert_eq!(body_request.message.0, vec![blob_tx_hash]);
     eth_stream
         .send(EthMessage::PooledTransactions(RequestPair {
-            request_id: request.request_id,
+            request_id: body_request.request_id,
             message: PooledTransactions(vec![pooled]),
         }))
         .await
         .unwrap();
 
-    // The blob-elided body is dropped before the pool import (cell fetching is not implemented
-    // yet), and the eth/72 peer served a spec compliant response so it must not be penalized.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // 4) raw peer -> node: then the cells, which are only requested once the body arrived
+    let cell_request = match next_message(&mut eth_stream).await {
+        EthMessage::GetCells(request) => request,
+        message => panic!("unexpected message {message:?}"),
+    };
+    assert_eq!(cell_request.message.hashes, vec![blob_tx_hash]);
+    // Without custody columns the node fetches the 64 cells needed to rebuild the blob.
+    let mask = cell_request.message.cell_mask(0).unwrap();
+    assert_eq!(mask.count(), 64);
 
-    assert!(!node_pool.contains(&blob_tx_hash));
+    eth_stream
+        .send(EthMessage::Cells(RequestPair {
+            request_id: cell_request.request_id,
+            message: Cells {
+                hashes: vec![blob_tx_hash],
+                cells: vec![cells.matching_cells(mask).unwrap()],
+                cell_mask: cell_request.message.cell_mask,
+            },
+        }))
+        .await
+        .unwrap();
+
+    let event = reth_concurrency::_async::time::timeout(Duration::from_secs(10), added.recv())
+        .await
+        .expect("verified body and cells must be admitted")
+        .unwrap();
+    assert_eq!(*event.transaction.hash(), blob_tx_hash);
+    // Half of the cells are enough to rebuild the blob.
+    assert!(node_pool.get_blob(blob_tx_hash).unwrap().is_some());
     let reputation = node.peer_handle().peer_by_id(raw_id).await.unwrap().reputation();
     assert_eq!(reputation, baseline_reputation);
     // the session survives serving the blob-elided response
@@ -206,7 +182,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
 #[test_case(EthVersion::Eth72, false; "eth72_shared")]
 #[test_case(EthVersion::Eth73, false; "eth73_shared")]
 #[test_case(EthVersion::Eth73, true; "eth73_indexed")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
     let provider = MockEthProvider::default().with_genesis_block();
     let net = Testnet::from_configs([PeerConfig::new(provider).with_protocols([eth_version])])
@@ -265,10 +241,9 @@ async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
         let handle = node.transactions().unwrap().clone();
         let hashes = hashes.clone();
         let masks = masks.clone();
-        let fetch =
-            tokio::spawn(
-                async move { handle.get_cells_with_masks_from(raw_id, hashes, masks).await },
-            );
+        let fetch = reth_concurrency::_async::spawn(async move {
+            handle.get_cells_with_masks_from(raw_id, hashes, masks).await
+        });
         let EthMessage::GetCells(outgoing) = next_message(&mut stream).await else {
             panic!("expected get cells")
         };
@@ -292,7 +267,10 @@ async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
             }))
             .await
             .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(30), fetch).await.unwrap().unwrap();
+        let result = reth_concurrency::_async::time::timeout(Duration::from_secs(30), fetch)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             result,
             if valid_form { Ok(Some(reply)) } else { Err(RequestError::BadResponse) }

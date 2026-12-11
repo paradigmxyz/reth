@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 100_000;
 /// The default maximum number of filters that can be installed at the same time.
 pub const DEFAULT_MAX_ACTIVE_FILTERS: usize = 10_000;
 
+/// The default maximum number of addresses or alternatives in one log-filter topic position.
+pub const DEFAULT_MAX_LOG_FILTER_VALUES: usize = 1_000;
+
 /// The default maximum of logs in a single response.
 pub const DEFAULT_MAX_LOGS_PER_RESPONSE: usize = 20_000;
 
@@ -91,6 +94,13 @@ pub const MAX_ETH_PROOF_WINDOW: u64 = 28 * 24 * 60 * 60 / 2;
 /// Default timeout for send raw transaction sync in seconds.
 pub const RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS: Duration = Duration::from_secs(30);
 
+/// Maximum nesting depth of a `mev_simBundle` bundle, counting the top-level bundle as 1.
+pub const MAX_SIM_BUNDLE_DEPTH: usize = 5;
+
+/// Maximum number of items in a `mev_simBundle` bundle. RPC decoding counts the items of all
+/// nested bodies together, and the handler checks each body on its own.
+pub const MAX_SIM_BUNDLE_ITEMS: usize = 50;
+
 /// GPO specific constants
 pub mod gas_oracle {
     use alloy_primitives::U256;
@@ -101,7 +111,8 @@ pub mod gas_oracle {
     /// The default maximum number of blocks to use for the gas price oracle.
     pub const MAX_HEADER_HISTORY: u64 = 1024;
 
-    /// The default maximum number of allowed reward percentiles
+    /// The default maximum number of allowed reward percentiles, and the fixed cap
+    /// `eth_feeHistory` applies while decoding them.
     pub const MAX_REWARD_PERCENTILE_COUNT: u64 = 100;
 
     /// Number of recent blocks to check for gas price

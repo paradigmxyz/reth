@@ -130,12 +130,12 @@ mod tests {
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
     use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
     use alloy_eips::{
-        eip2718::Encodable2718,
+        eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::request::TransactionRequest;
-    use reth_chainspec::{ChainSpec, ChainSpecBuilder};
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
     use reth_evm_ethereum::EthEvmConfig;
@@ -145,7 +145,7 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
-    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter};
+    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter, RpcTxReq};
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
@@ -217,7 +217,7 @@ mod tests {
         bytes!("02f871018303579880850555633d1b82520894eee27662c2b8eba3cd936a23f039f3189633e4c887ad591c62bdaeb180c080a07ea72c68abfb8fca1bd964f0f99132ed9280261bdca3e549546c0205e800f7d0a05b4ef3039e9c9b9babc179a1878fb825b5aaf5aed2fa8744854150157b08d6f3")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_shares_sender_cache() {
         let cache = SenderRecoveryCache::new(16);
         let eth_api = mock_eth_api_builder(Default::default())
@@ -249,7 +249,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_uses_pool_overrides() {
         let raw = raw_transfer_tx();
         for enabled in [false, true] {
@@ -267,7 +267,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_preserves_errors() {
         let invalid = TransactionSigned::new_unhashed(
             alloy_consensus::TxLegacy::default().into(),
@@ -300,7 +300,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cached_raw_transaction_preserves_blob_sidecar() {
         let cache = SenderRecoveryCache::new(16);
         let provider = MockEthProvider::default();
@@ -337,7 +337,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction() {
         let eth_api = mock_eth_api(Default::default());
         let pool = eth_api.pool();
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(pool.get(&tx_2_result).unwrap().origin, TransactionOrigin::Local);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_request_timeout() {
         let eth_api = mock_eth_api(Default::default());
 
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_configured_timeout_when_omitted() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_configured_timeout_when_zero() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_caps_request_timeout() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(filled.tx.nonce(), nonce);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_preserves_provided_fields() {
         let address = Address::random();
         let provided_nonce = 100u64;
@@ -892,5 +892,45 @@ mod tests {
             filled.tx.max_fee_per_blob_gas().is_none(),
             "max_fee_per_blob_gas should not be set for non-blob tx"
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn sign_transaction_binds_to_node_chain_id() {
+        // Signing must remain available to callers bounded only by EthTransactions.
+        async fn sign<T: EthTransactions>(
+            api: &T,
+            request: RpcTxReq<T::NetworkTypes>,
+        ) -> Result<Bytes, T::Error> {
+            api.sign_transaction(request).await
+        }
+
+        let chain_id = DEV.chain().id();
+        let eth_api = EthApi::builder(
+            MockEthProvider::default().with_chain_spec(DEV.as_ref().clone()),
+            testing_pool(),
+            NoopNetwork::default().with_chain_id(chain_id),
+            EthEvmConfig::new(DEV.clone()),
+        )
+        .build();
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        eth_api.signers().write().extend(signers);
+
+        let request =
+            TransactionRequest::default().from(address).to(address).nonce(0).gas_limit(21_000);
+        for mut request in
+            [request.clone().gas_price(1), request.max_fee_per_gas(2).max_priority_fee_per_gas(1)]
+        {
+            for requested in [None, Some(chain_id)] {
+                request.chain_id = requested;
+                let raw = sign(&eth_api, request.clone()).await.unwrap();
+                let tx = TransactionSigned::decode_2718_exact(&raw).unwrap();
+                assert_eq!(tx.chain_id(), Some(chain_id));
+            }
+            request.chain_id = Some(1);
+            let err = sign(&eth_api, request).await.unwrap_err();
+            assert!(matches!(err, EthApiError::InvalidParams(message)
+                if message == format!("chainId does not match node's (have=1, want={chain_id})")));
+        }
     }
 }

@@ -22,7 +22,7 @@ use reth_trie::{
 ///
 /// The provider streams the changesets of the range. Addresses and storage slots are deduplicated
 /// across blocks before they are hashed.
-pub fn load_prefix_sets_with_provider<Provider>(
+pub(crate) fn load_prefix_sets_with_provider<Provider>(
     provider: &Provider,
     range: RangeInclusive<BlockNumber>,
 ) -> Result<TriePrefixSets, ProviderError>
@@ -236,6 +236,11 @@ mod tests {
             storage_blocks in storage_blocks_strategy(),
             existing in btree_set(0u8..12, 0..12),
         ) {
+            #[cfg(all(feature = "fuzz", dst))]
+            reth_concurrency::Runtime::new().run(move || {
+                check_against_fixture(&account_blocks, &storage_blocks, &existing, false);
+            });
+            #[cfg(not(all(feature = "fuzz", dst)))]
             check_against_fixture(&account_blocks, &storage_blocks, &existing, false);
         }
 
@@ -245,6 +250,11 @@ mod tests {
             storage_blocks in storage_blocks_strategy(),
             existing in btree_set(0u8..12, 0..12),
         ) {
+            #[cfg(all(feature = "fuzz", dst))]
+            reth_concurrency::Runtime::new().run(move || {
+                check_against_fixture(&account_blocks, &storage_blocks, &existing, true);
+            });
+            #[cfg(not(all(feature = "fuzz", dst)))]
             check_against_fixture(&account_blocks, &storage_blocks, &existing, true);
         }
     }
