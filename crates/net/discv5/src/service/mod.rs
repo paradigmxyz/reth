@@ -101,6 +101,10 @@ pub(crate) const MAX_SCHEDULED_PINGS: usize = 256 * MAX_NODES_PER_BUCKET;
 /// How long a node offered to a full bucket waits before it may replace a disconnected member.
 pub(crate) const KBUCKET_PENDING_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum number of pending node deadlines. Each bucket has at most one pending node, but
+/// deadlines of pending nodes dropped meanwhile keep their entries until they expire.
+pub(crate) const MAX_PENDING_DEADLINES: usize = 256;
+
 /// Maximum number of banned node ids, and separately of banned IPs.
 pub(crate) const MAX_BANS: u32 = 10_000;
 
@@ -140,6 +144,9 @@ pub struct Service {
     pings: VecDeque<(Instant, NodeId)>,
     /// Nodes with an entry in `pings`, so that each table node has at most one.
     scheduled_pings: HashSet<NodeId>,
+    /// Times at which a pending table node may replace a disconnected member, in order. A deadline
+    /// whose node was dropped or already applied costs one call that applies nothing.
+    pending_deadlines: VecDeque<Instant>,
     /// External address votes, `None` if they may not update the local ENR.
     votes: Option<IpVotes>,
     /// Packets to send.
@@ -195,6 +202,7 @@ impl Service {
             next_query_id: 0,
             pings: VecDeque::new(),
             scheduled_pings: HashSet::new(),
+            pending_deadlines: VecDeque::new(),
             votes: config.enr_update().then(|| IpVotes::new(config.auto_nat_listen_duration())),
             outbox: Outbox::default(),
             events,
@@ -224,6 +232,7 @@ impl Service {
             self.request_timeouts.front().map(|(deadline, _)| *deadline),
             self.query_timeouts.front().map(|(deadline, _)| *deadline),
             self.pings.front().map(|(deadline, _)| *deadline),
+            self.pending_deadlines.front().copied(),
             self.votes.as_ref().and_then(IpVotes::next_deadline),
         ]
         .into_iter()
@@ -329,7 +338,7 @@ impl Service {
         }
     }
 
-    /// Handles expired request, query, ping and address check deadlines.
+    /// Handles expired request, query, ping, pending node and address check deadlines.
     pub fn on_timeout(&mut self, now: Instant) {
         while let Some(&(deadline, id)) = self.request_timeouts.front() &&
             deadline <= now
@@ -354,6 +363,20 @@ impl Service {
             self.pings.pop_front();
             self.scheduled_pings.remove(&node_id);
             self.ping_table_node(now, node_id);
+        }
+        let mut pending_due = false;
+        while self.pending_deadlines.front().is_some_and(|deadline| *deadline <= now) {
+            self.pending_deadlines.pop_front();
+            pending_due = true;
+        }
+        if pending_due {
+            let applied = self.shared.kbuckets.write().apply_pending(now);
+            for applied in applied {
+                let node_id = *applied.inserted.preimage();
+                let replaced = applied.evicted.map(|node| *node.key.preimage());
+                self.emit(Event::NodeInserted { node_id, replaced });
+                self.schedule_ping(now, node_id);
+            }
         }
         if let Some(votes) = &mut self.votes {
             let (ipv4, ipv6) = votes.on_timeout(now);
@@ -723,7 +746,7 @@ impl Service {
             }
         }
         if len > 0 {
-            let mut kbuckets = self.shared.kbuckets.write();
+            let kbuckets = self.shared.kbuckets.read();
             let nodes = kbuckets.nodes_by_distances(
                 log2_distances.get(..len).unwrap_or_default(),
                 QUERY_RESULTS + 1,
@@ -736,7 +759,6 @@ impl Service {
             );
         }
         records.truncate(QUERY_RESULTS);
-        self.drain_applied_pending(now);
 
         // Pack greedily: every message holds as many records as fit, at least one.
         let mut ranges: [Range<usize>; MAX_NODES_PACKETS as usize] = std::array::from_fn(|_| 0..0);
@@ -840,7 +862,7 @@ impl Service {
         let enr = enr.clone();
         let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
         let result =
-            self.shared.kbuckets.write().insert_or_update(&kbucket_key(key.0), enr, status);
+            self.shared.kbuckets.write().insert_or_update(&kbucket_key(key.0), enr, status, now);
         trace!(target: "net::discv5", node_id = %key.0, ?result, "node proved its endpoint");
         match result {
             InsertResult::Inserted => {
@@ -855,10 +877,22 @@ impl Service {
             // slot if it answers. A refused node, including one that is pending already, is left
             // untouched. Either way the node is not a member yet, so its next response offers it
             // again.
-            InsertResult::Pending { disconnected } => self.ping_member(now, &disconnected),
+            InsertResult::Pending { disconnected } => {
+                // Deadlines arrive in order, so equal ones share an entry. A full queue moves its
+                // latest entry to this deadline, delaying that entry's node until then: one
+                // `apply_pending` call applies every due node.
+                let deadline = now + KBUCKET_PENDING_TIMEOUT;
+                if self.pending_deadlines.back() != Some(&deadline) {
+                    if self.pending_deadlines.len() < MAX_PENDING_DEADLINES {
+                        self.pending_deadlines.push_back(deadline);
+                    } else if let Some(back) = self.pending_deadlines.back_mut() {
+                        *back = deadline;
+                    }
+                }
+                self.ping_member(now, &disconnected);
+            }
             _ => {}
         }
-        self.drain_applied_pending(now);
     }
 
     /// Records the external address a PONG reports and updates the local ENR if it wins.
@@ -1158,12 +1192,11 @@ impl Service {
         let seeds = self
             .shared
             .kbuckets
-            .write()
+            .read()
             .closest_values(&kbucket_key(target))
             .take(QUERY_RESULTS)
             .map(|closest| closest.value)
             .collect::<Vec<_>>();
-        self.drain_applied_pending(now);
         if seeds.is_empty() {
             respond(Some(callback), Ok(Vec::new()));
             return
@@ -1245,17 +1278,6 @@ impl Service {
     fn schedule_ping(&mut self, now: Instant, node_id: NodeId) {
         if self.pings.len() < MAX_SCHEDULED_PINGS && self.scheduled_pings.insert(node_id) {
             self.pings.push_back((now + PING_INTERVAL, node_id));
-        }
-    }
-
-    /// Reports pending table nodes that replaced a disconnected member and schedules their pings.
-    fn drain_applied_pending(&mut self, now: Instant) {
-        loop {
-            let Some(applied) = self.shared.kbuckets.write().take_applied_pending() else { break };
-            let node_id = *applied.inserted.preimage();
-            let replaced = applied.evicted.map(|node| *node.key.preimage());
-            self.emit(Event::NodeInserted { node_id, replaced });
-            self.schedule_ping(now, node_id);
         }
     }
 

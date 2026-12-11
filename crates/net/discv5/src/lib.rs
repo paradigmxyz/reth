@@ -106,8 +106,8 @@ impl Discv5 {
             return Err(Error::NotContactable)
         };
         let node_id = node_record.node_id();
+        let now = Instant::now();
         {
-            let now = Instant::now();
             let bans = shared.bans.read();
             if bans.is_node_banned(&node_id, now) || bans.is_ip_banned(socket.ip(), now) {
                 return Err(Error::Banned)
@@ -121,6 +121,8 @@ impl Discv5 {
                     direction: ConnectionDirection::Outgoing,
                     state: ConnectionState::Disconnected,
                 },
+                // A disconnected node never becomes pending, so `now` is never stored.
+                now,
             ),
             Entry::Present(..) | Entry::Pending(..) | Entry::SelfEntry => return Ok(()),
         };

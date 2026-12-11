@@ -94,6 +94,7 @@ impl TestNode {
             &kbucket_key(enr.node_id()),
             enr,
             status,
+            Instant::now(),
         )
     }
 
@@ -258,6 +259,20 @@ impl Net {
         while self.now < end {
             self.advance(step);
         }
+    }
+
+    /// Node 0 and `count` nodes in its farthest bucket on ports 30002 and up. The bucket is full
+    /// of disconnected members, node 1 first.
+    fn with_far_nodes(count: u16) -> Self {
+        let mut net = Self::new(1);
+        for port in 30002..30002 + count {
+            let key = net.nodes[0].far_key();
+            let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(port).build(&key).unwrap();
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            net.nodes.push(TestNode::with_enr(key, enr, addr, false));
+        }
+        net.nodes[0].fill_far_bucket(Some(net.nodes[1].enr()));
+        net
     }
 
     fn command(&mut self, node: usize, command: Command) {
@@ -1049,12 +1064,91 @@ fn disconnected_member_is_pinged_when_a_node_becomes_pending() {
 
     let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
     assert!(net.nodes[0].table_status(net.nodes[2].id()).is_none());
-    // The member is asked whether it is alive, and is connected again once it answers. Whether
-    // the pending node is then dropped at the pending timeout is up to the table, which reads the
-    // real clock.
+    // The member is asked whether it is alive, and is connected again once it answers.
     assert_eq!(net.labels(0, 1)[..2], ["RANDOM", "HANDSHAKE"]);
     assert!(net.nodes[0].table_status(member).unwrap().is_connected());
     assert!(net.log.iter().all(|sent| sent.to.port() != 1));
+
+    // Its answer dropped the pending node: the pending timeout inserts nothing.
+    net.nodes[0].take_events();
+    net.advance(KBUCKET_PENDING_TIMEOUT);
+    assert!(net.nodes[0].service.pending_deadlines.is_empty());
+    assert!(net.nodes[0].take_events().iter().all(|e| !matches!(e, Event::NodeInserted { .. })));
+    assert!(net.nodes[0].table_status(net.nodes[2].id()).is_none());
+    assert!(net.nodes[0].table_status(member).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn pending_node_replaces_silent_member_at_the_pending_timeout() {
+    // Node 1 is the least recently connected member of node 0's full bucket and never answers,
+    // node 2 wants in.
+    let mut net = Net::with_far_nodes(2);
+    let (member, node_id) = (net.nodes[1].id(), net.nodes[2].id());
+    let far = kbucket_key(member);
+    net.unreachable.insert(net.nodes[1].addr);
+
+    let deadline = net.now + KBUCKET_PENDING_TIMEOUT;
+    let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+    assert_eq!(net.nodes[0].service.pending_deadlines, [deadline]);
+
+    net.advance(KBUCKET_PENDING_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(net.nodes[0].service.next_timeout(), Some(deadline));
+    assert!(net.nodes[0].take_events().iter().all(|e| !matches!(e, Event::NodeInserted { .. })));
+    assert!(net.nodes[0].table_status(node_id).is_none());
+    // The failed ping moved node 1 to the most recent end of the disconnected members, so the
+    // bucket's head is now a member that was never asked.
+    let head = net.nodes[0]
+        .service
+        .shared
+        .kbuckets
+        .read()
+        .get_bucket(&far)
+        .unwrap()
+        .iter()
+        .next()
+        .map(|node| *node.key.preimage())
+        .unwrap();
+    assert_ne!(head, member);
+
+    net.advance(Duration::from_millis(1));
+    let events = net.nodes[0].take_events();
+    assert!(matches!(
+        &events[..],
+        [Event::NodeInserted { node_id: inserted, replaced: Some(replaced) }]
+            if *inserted == node_id && *replaced == head
+    ));
+    assert!(net.nodes[0].table_status(node_id).unwrap().is_connected());
+    assert!(net.nodes[0].table_status(head).is_none());
+    assert!(net.nodes[0].service.scheduled_pings.contains(&node_id));
+    assert!(net.nodes[0].service.pending_deadlines.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn equal_pending_deadlines_share_an_entry() {
+    // Node 2 becomes pending and is dropped once member node 1 answers, then node 3 becomes
+    // pending at the same time.
+    let mut net = Net::with_far_nodes(3);
+    let deadline = net.now + KBUCKET_PENDING_TIMEOUT;
+    let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+    let _ = net.ping(0, 3).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(net.nodes[3].id()).is_none());
+    assert_eq!(net.nodes[0].service.pending_deadlines, [deadline]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn full_pending_deadline_queue_moves_its_latest_entry() {
+    let mut net = Net::with_far_nodes(2);
+    let now = net.now;
+    net.nodes[0].service.pending_deadlines.extend([now; MAX_PENDING_DEADLINES]);
+    let _ = net.ping(0, 2).try_recv().unwrap().unwrap();
+    let deadlines = &net.nodes[0].service.pending_deadlines;
+    assert_eq!(deadlines.len(), MAX_PENDING_DEADLINES);
+    assert_eq!(deadlines.front(), Some(&now));
+    assert_eq!(deadlines.back(), Some(&(now + KBUCKET_PENDING_TIMEOUT)));
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
