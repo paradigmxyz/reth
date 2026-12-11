@@ -126,11 +126,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             let mut list_filter = self.args.list_filter()?;
 
             if non_interactive {
-                let (list, count) = if list_filter.skip >= total_entries {
-                    ("[]".to_owned(), 0)
-                } else {
-                    json(&list_filter)?
-                };
+                let (list, count) = json(&list_filter)?;
 
                 if self.args.count {
                     println!("{count} entries found.")
