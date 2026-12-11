@@ -124,19 +124,17 @@ where
     }
 
     fn collect_proof<'a>(
-        mut nodes: TrieNodeIterV2<'_, TC, HC, VE, Option<TargetsCursor<'a>>, true>,
+        mut nodes: TrieNodeIterV2<'_, TC, HC, VE, TargetsCursor<'a>, true>,
         targets: &'a mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         let mut retained = Vec::new();
         for subtrie in iter_sub_trie_targets(targets) {
             // Cache decisions are made on the way down, and proof retention on the way up.
             // They need separate target cursors so one does not advance the other.
-            let mut targets = TargetsCursor::new(subtrie.targets());
-            nodes.seek_subtrie(subtrie.child_prefix(), TargetsCursor::new(subtrie.targets()))?;
+            let mut targets = subtrie.cursor();
+            nodes.seek_subtrie(subtrie.child_prefix(), subtrie.cursor())?;
             while let Some(node) = nodes.next()? {
-                if node.is_root() ||
-                    targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
-                {
+                if node.is_root() || targets.seek_prefix(node.path()) {
                     retained.push(project_proof_node(node.into_node()?));
                 }
             }

@@ -1,4 +1,4 @@
-//! Depth-first post-order traversal of the materialized nodes in a subtrie.
+//! Depth-first post-order traversal of finalized trie nodes within a subtrie.
 
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
@@ -6,11 +6,15 @@ use crate::{
 };
 use alloy_primitives::{B256, U256};
 use alloy_trie::{BranchNodeCompact, TrieMask};
-use core::ops::ControlFlow;
+use core::{mem::replace, ops::ControlFlow};
 use reth_execution_errors::trie::TrieTraversalError;
 use reth_trie_common::{prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, RlpNode};
 use std::sync::Arc;
 use tracing::{error, instrument, trace};
+
+use node::{
+    trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild, VisitedNode,
+};
 
 mod node;
 mod value;
@@ -18,10 +22,6 @@ mod value;
 pub(crate) use node::OwnedTrieNode;
 pub use value::{
     DeferredValueEncoder, LeafValueEncoder, StorageDeferredValueEncoder, StorageValueEncoder,
-};
-
-use node::{
-    trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild, VisitedNode,
 };
 
 const TRACE_TARGET: &str = "trie::node_iter_v2";
@@ -95,7 +95,8 @@ impl<TC, HC, RF> TrieNodeIterV2Factory<TC, HC, RF> {
     where
         TC: TrieCursor,
         HC: HashedCursor,
-        VE: LeafValueEncoder<DeferredEncoder = RF>,
+        VE: LeafValueEncoder<Value = HC::Value, DeferredEncoder = RF>,
+        P: CachedHashPolicy,
     {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
@@ -149,6 +150,8 @@ where
         value_encoder: &'a mut StorageValueEncoder,
         hashed_address: B256,
     ) -> Result<Option<TrieNodeIterV2<'a, TC, HC, StorageValueEncoder, P, true>>, TrieTraversalError>
+    where
+        P: CachedHashPolicy,
     {
         if !self.select_storage(hashed_address)? {
             return Ok(None)
@@ -536,7 +539,7 @@ where
         // stack is empty.
         //
         // We will use this `Available` cached branch as our next branch.
-        let cached = take_cached_branch(trie_cursor_state, prefix_set);
+        let cached = trie_cursor_state.take_cached_branch(prefix_set);
         trace!(target: TRACE_TARGET, cached=?cached, "Pushed next trie node onto cached_branch_stack");
 
         // If the calculated range is not caught up to the next cached branch it means there
@@ -547,7 +550,7 @@ where
         // because there cannot be any keys prior to that range.
         let cached_path = &cached.0;
         if uncalculated_lower_bound < cached_path && !cached_path.is_zeroes() {
-            let range = (*uncalculated_lower_bound, Some(*cached_path));
+            let range = KeyRange { lower: *uncalculated_lower_bound, upper: Some(*cached_path) };
             trace!(target: TRACE_TARGET, ?range, "Returning key range to calculate in order to catch up to cached branch");
 
             // Push the cached branch onto the stack so it's available once the leaf range is done
@@ -559,94 +562,26 @@ where
 
         Ok(PopCachedBranchOutcome::Popped(cached))
     }
-
-    // Returns the next child nibble on the current branch to process, or None if there are no
-    // further nibbles to process.
-    fn next_uncached_child_nibble(
-        prefix_set: &mut PrefixSet,
-        branch_path: &Nibbles,
-        uncalculated_lower_bound_ref: &Nibbles,
-        cached_state_mask: TrieMask,
-    ) -> Option<u8> {
-        let mut next_child_nibbles = cached_state_mask;
-
-        // Also include child nibbles indicated by the prefix set. The prefix set can
-        // indicate children that need recalculation from leaves (e.g. new keys inserted
-        // under this branch).
-        if prefix_set.contains(branch_path) {
-            let branch_path_len = branch_path.len();
-            let mut child_path = *branch_path;
-            for nibble in 0u8..16 {
-                child_path.truncate(branch_path_len);
-                child_path.push_unchecked(nibble);
-                if prefix_set.contains(&child_path) {
-                    next_child_nibbles.set_bit(nibble);
-                }
-            }
-        }
-
-        let _orig_next_child_nibbles = next_child_nibbles;
-
-        // Mask out any child nibbles whose ranges have already been fully processed.
-        // A leaf scan can find no keys for a child, leaving its bit unset in the constructed
-        // branch's state mask. Use the lower bound so the next scan doesn't select it again.
-        if uncalculated_lower_bound_ref.starts_with(branch_path) &&
-            uncalculated_lower_bound_ref.len() > branch_path.len()
-        {
-            let lower_nibble = uncalculated_lower_bound_ref.get_unchecked(branch_path.len());
-            // Clear all nibbles strictly below `lower_nibble`. If the lower bound is within the
-            // current child, the remainder of that child may still need to be processed.
-            let already_processed_mask = TrieMask::new((1u16 << lower_nibble) - 1);
-            next_child_nibbles &= !already_processed_mask;
-            trace!(
-                target: TRACE_TARGET,
-                ?branch_path,
-                ?_orig_next_child_nibbles,
-                ?already_processed_mask,
-                ?next_child_nibbles,
-                "Unset already processed key nibbles from next_child_nibbles",
-            );
-        } else if !uncalculated_lower_bound_ref.starts_with(branch_path) &&
-            uncalculated_lower_bound_ref > branch_path
-        {
-            // The lower bound has moved entirely past this branch (e.g. branch is 0x6 but
-            // lower is 0x7). All remaining children have been processed.
-            next_child_nibbles = TrieMask::default();
-            trace!(
-                target: TRACE_TARGET,
-                ?branch_path,
-                ?_orig_next_child_nibbles,
-                ?next_child_nibbles,
-                "Unset all nibbles from next_child_nibbles due to branch_path being outside this subtrie",
-            );
-        }
-
-        next_child_nibbles.first_set_bit_index()
-    }
 }
 
 /// Decides whether a traversal needs the nodes behind an otherwise reusable cached hash.
 pub(crate) trait CachedHashPolicy {
-    /// Returns true to descend into the trie at `path` rather than use the cached hash.
+    /// Returns true to descend into the trie at `path` rather than use the cached hash. Within
+    /// one subtrie, checks proceed left to right, an ancestor before its descendants.
     fn must_descend(&mut self, path: &Nibbles) -> bool;
-}
-
-impl CachedHashPolicy for () {
-    fn must_descend(&mut self, _: &Nibbles) -> bool {
-        false
-    }
-}
-
-/// Holds cursor lookahead across subtries for the lifetime of one calculation.
-struct Traversal<RF> {
-    trie: TrieCursorState,
-    hashed: HashedCursorState<RF>,
 }
 
 /// A lending iterator in depth-first post-order. Each call yields one finalized node, with
 /// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
 /// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
-pub(crate) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool> {
+pub(crate) struct TrieNodeIterV2<
+    'a,
+    TC,
+    HC,
+    VE: LeafValueEncoder,
+    P: CachedHashPolicy,
+    const DESCENDANTS: bool,
+> {
     state: &'a mut TrieNodeIterV2Factory<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
     prefix_set: &'a mut PrefixSet,
@@ -660,7 +595,7 @@ pub(crate) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, P, const DESC
     step: Step,
 }
 
-impl<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool>
+impl<'a, TC, HC, VE: LeafValueEncoder, P: CachedHashPolicy, const DESCENDANTS: bool>
     TrieNodeIterV2<'a, TC, HC, VE, P, DESCENDANTS>
 {
     const fn new(
@@ -685,14 +620,6 @@ impl<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool>
             child_progress: ChildProgress::Fresh,
             step: Step::Done,
         }
-    }
-}
-
-impl<TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool> Drop
-    for TrieNodeIterV2<'_, TC, HC, VE, P, DESCENDANTS>
-{
-    fn drop(&mut self) {
-        self.state.clear();
     }
 }
 
@@ -768,7 +695,7 @@ where
     }
 
     fn advance_range(&mut self) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
-        let mut step = core::mem::replace(&mut self.step, Step::Done);
+        let mut step = replace(&mut self.step, Step::Done);
         loop {
             step = match step {
                 Step::FindRange => {
@@ -784,9 +711,11 @@ where
                             PopCachedBranchOutcome::Popped(cached) => {
                                 Step::Cached { cached, popped_child_upper: None }
                             }
-                            PopCachedBranchOutcome::Exhausted => self
-                                .lower
-                                .map_or(Step::Finish, |lower| Step::CatchUp((lower, self.upper))),
+                            PopCachedBranchOutcome::Exhausted => {
+                                self.lower.map_or(Step::Finish, |lower| {
+                                    Step::CatchUp(KeyRange { lower, upper: self.upper })
+                                })
+                            }
                             PopCachedBranchOutcome::CalculateLeaves(range) => Step::CatchUp(range),
                         }
                     }
@@ -804,23 +733,23 @@ where
                         None => self.visit_cached_branch(path, branch)?,
                     }
                 }
-                Step::CatchUp((lower, upper)) => {
-                    while !lower.starts_with(&self.state.branch_path) {
+                Step::CatchUp(range) => {
+                    while !range.lower.starts_with(&self.state.branch_path) {
                         if let Some(node) = self
                             .state
                             .finish_branch::<DESCENDANTS>(self.buf, &mut self.child_progress)?
                         {
-                            self.step = Step::CatchUp((lower, upper));
+                            self.step = Step::CatchUp(range);
                             return Ok(Some(node))
                         }
                     }
-                    self.seek_leaves((lower, upper))?
+                    self.seek_leaves(range)?
                 }
                 Step::Leaves(upper) => {
                     if let Some(node) = self.advance_leaves(upper)? {
                         return Ok(Some(node))
                     }
-                    core::mem::replace(&mut self.step, Step::Done)
+                    replace(&mut self.step, Step::Done)
                 }
                 Step::InsertCached { path, hash, tree_mask_bit } => {
                     let position = match self.state.prepare_child::<DESCENDANTS>(
@@ -948,7 +877,10 @@ where
         }
     }
 
-    fn seek_leaves(&mut self, (lower, upper): KeyRange) -> Result<Step, TrieTraversalError> {
+    fn seek_leaves(
+        &mut self,
+        KeyRange { lower, upper }: KeyRange,
+    ) -> Result<Step, TrieTraversalError> {
         // Detect inconsistent cached branch data that could otherwise cause an infinite loop.
         if let Some(previous) = self.lower &&
             lower < previous
@@ -990,8 +922,8 @@ where
         let lower = self.lower.expect("cached branches require a lower bound");
         let dirty_range = |prefix_set: &mut PrefixSet, upper: Option<Nibbles>| match upper {
             Some(upper) => (lower < upper && prefix_set.contains_range(&lower..&upper))
-                .then_some((lower, Some(upper))),
-            None => prefix_set.contains_from(&lower).then_some((lower, None)),
+                .then_some(KeyRange { lower, upper: Some(upper) }),
+            None => prefix_set.contains_from(&lower).then_some(KeyRange { lower, upper: None }),
         };
 
         while !cached_path.starts_with(&self.state.branch_path) {
@@ -1026,6 +958,70 @@ where
         Ok(None)
     }
 
+    // Returns the next child nibble on the current branch to process, or None if there are no
+    // further nibbles to process.
+    fn next_uncached_child_nibble(
+        &mut self,
+        branch_path: &Nibbles,
+        uncalculated_lower_bound_ref: &Nibbles,
+        cached_state_mask: TrieMask,
+    ) -> Option<u8> {
+        let mut next_child_nibbles = cached_state_mask;
+
+        // Also include child nibbles indicated by the prefix set. The prefix set can
+        // indicate children that need recalculation from leaves (e.g. new keys inserted
+        // under this branch).
+        if self.prefix_set.contains(branch_path) {
+            let branch_path_len = branch_path.len();
+            let mut child_path = *branch_path;
+            for nibble in 0u8..16 {
+                child_path.truncate(branch_path_len);
+                child_path.push_unchecked(nibble);
+                if self.prefix_set.contains(&child_path) {
+                    next_child_nibbles.set_bit(nibble);
+                }
+            }
+        }
+
+        let _orig_next_child_nibbles = next_child_nibbles;
+
+        // Mask out any child nibbles whose ranges have already been fully processed.
+        // A leaf scan can find no keys for a child, leaving its bit unset in the constructed
+        // branch's state mask. Use the lower bound so the next scan doesn't select it again.
+        if uncalculated_lower_bound_ref.starts_with(branch_path) &&
+            uncalculated_lower_bound_ref.len() > branch_path.len()
+        {
+            let lower_nibble = uncalculated_lower_bound_ref.get_unchecked(branch_path.len());
+            // Clear all nibbles strictly below `lower_nibble`. If the lower bound is within the
+            // current child, the remainder of that child may still need to be processed.
+            let already_processed_mask = TrieMask::new((1u16 << lower_nibble) - 1);
+            next_child_nibbles &= !already_processed_mask;
+            trace!(
+                target: TRACE_TARGET,
+                ?branch_path,
+                ?_orig_next_child_nibbles,
+                ?already_processed_mask,
+                ?next_child_nibbles,
+                "Unset already processed key nibbles from next_child_nibbles",
+            );
+        } else if !uncalculated_lower_bound_ref.starts_with(branch_path) &&
+            uncalculated_lower_bound_ref > branch_path
+        {
+            // The lower bound has moved entirely past this branch (e.g. branch is 0x6 but
+            // lower is 0x7). All remaining children have been processed.
+            next_child_nibbles = TrieMask::default();
+            trace!(
+                target: TRACE_TARGET,
+                ?branch_path,
+                ?_orig_next_child_nibbles,
+                ?next_child_nibbles,
+                "Unset all nibbles from next_child_nibbles due to branch_path being outside this subtrie",
+            );
+        }
+
+        next_child_nibbles.first_set_bit_index()
+    }
+
     fn visit_cached_branch(
         &mut self,
         path: Nibbles,
@@ -1034,16 +1030,10 @@ where
         let lower = self.lower.expect("cached branches require a lower bound");
         if lower < path && self.prefix_set.contains_range(&lower..&path) {
             self.state.cached_branch_stack.push((path, branch));
-            return self.seek_leaves((lower, Some(path)))
+            return self.seek_leaves(KeyRange { lower, upper: Some(path) })
         }
 
-        let child_nibble =
-            TrieNodeIterV2Factory::<TC, HC, VE::DeferredEncoder>::next_uncached_child_nibble(
-                self.prefix_set,
-                &path,
-                &lower,
-                branch.state_mask,
-            );
+        let child_nibble = self.next_uncached_child_nibble(&path, &lower, branch.state_mask);
         let Some(child_nibble) = child_nibble else {
             self.lower = path.next_without_prefix();
             return Ok(Step::FindRange)
@@ -1080,12 +1070,12 @@ where
         if let TrieCursorState::Available(path, _) = &self.traversal.trie &&
             path.starts_with(&child_path)
         {
-            let cached = take_cached_branch(&mut self.traversal.trie, self.prefix_set);
+            let cached = self.traversal.trie.take_cached_branch(self.prefix_set);
             self.state.cached_branch_stack.push(cached);
             return Ok(Step::FindRange)
         }
 
-        self.seek_leaves((child_lower, child_path.next_without_prefix()))
+        self.seek_leaves(KeyRange { lower: child_lower, upper: child_path.next_without_prefix() })
     }
 
     fn prepare_root(&mut self) -> Result<(), TrieTraversalError> {
@@ -1112,7 +1102,26 @@ where
     }
 }
 
-type KeyRange = (Nibbles, Option<Nibbles>);
+impl<TC, HC, VE: LeafValueEncoder, P: CachedHashPolicy, const DESCENDANTS: bool> Drop
+    for TrieNodeIterV2<'_, TC, HC, VE, P, DESCENDANTS>
+{
+    fn drop(&mut self) {
+        self.state.clear();
+    }
+}
+
+/// Holds cursor lookahead across subtries for the lifetime of one calculation.
+struct Traversal<RF> {
+    trie: TrieCursorState,
+    hashed: HashedCursorState<RF>,
+}
+
+/// A half-open range of leaf keys. An absent upper bound is unbounded.
+#[derive(Debug)]
+struct KeyRange {
+    lower: Nibbles,
+    upper: Option<Nibbles>,
+}
 
 /// Continuation of a traversal paused at a finalized child.
 enum Step {
@@ -1196,18 +1205,45 @@ impl TrieCursorState {
         }
     }
 
-    /// Takes the path and node from a [`Self::Available`]. Panics if not [`Self::Available`].
-    fn take(&mut self) -> (Nibbles, BranchNodeCompact) {
-        let Self::Available(path, _) = self else {
+    /// Takes an available cached branch and invalidates its hashes if it may collapse.
+    fn take_cached_branch(&mut self, prefix_set: &mut PrefixSet) -> (Nibbles, BranchNodeCompact) {
+        let Self::Available(path, _) = *self else {
             panic!("take called on non-Available: {self:?}")
         };
-
-        let path = *path;
-        let Self::Available(path, node) = core::mem::replace(self, Self::Taken(path)) else {
-            unreachable!("already checked that self is Self::Available");
+        let Self::Available(cached_path, mut cached_branch) = replace(self, Self::Taken(path))
+        else {
+            unreachable!("already checked that self is Self::Available")
         };
 
-        (path, node)
+        if prefix_set.contains(&cached_path) {
+            let mut unchanged_children = 0;
+            let mut child_path = cached_path;
+            for nibble in cached_branch.state_mask.iter() {
+                child_path.truncate(cached_path.len());
+                child_path.push_unchecked(nibble);
+                if !prefix_set.contains(&child_path) {
+                    unchanged_children += 1;
+                    if unchanged_children > 1 {
+                        break
+                    }
+                }
+            }
+
+            // If every dirty child is deleted, a lone unchanged child must be revealed so the
+            // branch can collapse into it. Keep the masks as structural hints, but prevent any of
+            // this branch's cached hashes from hiding that child.
+            if unchanged_children <= 1 {
+                Arc::make_mut(&mut cached_branch.hashes).fill(B256::ZERO);
+                trace!(
+                    target: TRACE_TARGET,
+                    ?cached_path,
+                    ?unchanged_children,
+                    "Invalidated cached hashes because branch may collapse",
+                );
+            }
+        }
+
+        (cached_path, cached_branch)
     }
 }
 
@@ -1255,7 +1291,7 @@ impl<V> HashedCursorState<V> {
 
     /// Takes the path and value from a [`Self::Available`]. Panics if not [`Self::Available`].
     fn take(&mut self) -> (Nibbles, V) {
-        match core::mem::replace(self, Self::Unseeked) {
+        match replace(self, Self::Unseeked) {
             Self::Available(path, value) => (path, value),
             _ => panic!("take called on non-Available hashed cursor state"),
         }
@@ -1268,47 +1304,14 @@ enum PopCachedBranchOutcome {
     Popped((Nibbles, BranchNodeCompact)),
     /// All cached branches have been exhausted.
     Exhausted,
-    /// Need to calculate leaves from this range (exclusive upper) before the cached branch
-    /// (catch-up range). If None then
-    CalculateLeaves((Nibbles, Option<Nibbles>)),
+    /// Calculate the leaves in this range before processing the cached branch.
+    CalculateLeaves(KeyRange),
 }
 
-/// Takes a cached branch from the trie cursor and invalidates its hashes if it may collapse.
-fn take_cached_branch(
-    trie_cursor_state: &mut TrieCursorState,
-    prefix_set: &mut PrefixSet,
-) -> (Nibbles, BranchNodeCompact) {
-    let (cached_path, mut cached_branch) = trie_cursor_state.take();
-
-    if prefix_set.contains(&cached_path) {
-        let mut unchanged_children = 0;
-        let mut child_path = cached_path;
-        for nibble in cached_branch.state_mask.iter() {
-            child_path.truncate(cached_path.len());
-            child_path.push_unchecked(nibble);
-            if !prefix_set.contains(&child_path) {
-                unchanged_children += 1;
-                if unchanged_children > 1 {
-                    break
-                }
-            }
-        }
-
-        // If every dirty child is deleted, a lone unchanged child must be revealed so the
-        // branch can collapse into it. Keep the masks as structural hints, but prevent any of
-        // this branch's cached hashes from hiding that child.
-        if unchanged_children <= 1 {
-            Arc::make_mut(&mut cached_branch.hashes).fill(B256::ZERO);
-            trace!(
-                target: TRACE_TARGET,
-                ?cached_path,
-                ?unchanged_children,
-                "Invalidated cached hashes because branch may collapse",
-            );
-        }
+impl CachedHashPolicy for () {
+    fn must_descend(&mut self, _: &Nibbles) -> bool {
+        false
     }
-
-    (cached_path, cached_branch)
 }
 
 #[cfg(test)]

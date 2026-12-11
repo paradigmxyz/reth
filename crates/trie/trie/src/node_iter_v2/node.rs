@@ -8,6 +8,106 @@ use reth_trie_common::{
     RlpNode, TrieMask, TrieNode,
 };
 
+/// A finalized node. Dropping it leaves hashing deferred. Taking ownership transfers only the
+/// buffers needed by this node; the iterator keeps what it needs to construct the parent.
+pub(crate) struct VisitedNode<'a, RF> {
+    pub(super) descriptor: NodeDescriptor,
+    pub(super) children: &'a mut Vec<StackChild<RF>>,
+    pub(super) free: &'a mut Vec<Vec<RlpNode>>,
+    pub(super) buf: &'a mut Vec<u8>,
+    pub(super) step: &'a mut Step,
+}
+
+impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
+    /// Absolute path to the start of this node, before the node's encoded short key.
+    pub(crate) const fn path(&self) -> &Nibbles {
+        &self.descriptor.path
+    }
+
+    /// Whether this is the subtrie's root. Its path can be nonempty, and a branch below a root
+    /// extension is not itself the root.
+    pub(crate) const fn is_root(&self) -> bool {
+        self.descriptor.root
+    }
+
+    /// Takes ownership of the node and its masks. An encoding error stops the iterator.
+    pub(crate) fn into_node(self) -> Result<OwnedTrieNode, TrieTraversalError> {
+        let NodeDescriptor { path, part, root } = self.descriptor;
+        if matches!(part, NodePart::EmptyRoot) {
+            return Ok(OwnedTrieNode::empty_root())
+        }
+
+        let child = self.children.pop().expect("yielded node is on the child stack");
+        let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
+        let mut remaining_key = Nibbles::new();
+        self.buf.clear();
+        let (node, masks) = match (part, child) {
+            (NodePart::Leaf, StackChild::Leaf { short_key, value }) => {
+                if let Err(err) = value.encode(self.buf) {
+                    *self.step = Step::Done;
+                    return Err(err)
+                }
+                // Keep the scratch buffer's capacity for encoding subsequent nodes.
+                (TrieNode::Leaf(LeafNode::new(short_key, self.buf.clone())), None)
+            }
+            (NodePart::Branch, StackChild::Branch { node, short_key, masks }) => {
+                remaining_key = short_key;
+                (TrieNode::Branch(node), masks)
+            }
+            (NodePart::Extension, StackChild::Branch { node, short_key, .. }) => {
+                node.encode(self.buf);
+                let branch_rlp = RlpNode::from_rlp(self.buf);
+                self.free.push(node.stack);
+                (TrieNode::Extension(ExtensionNode::new(short_key, branch_rlp)), None)
+            }
+            (NodePart::Extension, StackChild::PendingExtension { branch, short_key, .. }) => {
+                (TrieNode::Extension(ExtensionNode::new(short_key, branch)), None)
+            }
+            _ => unreachable!("descriptor corresponds to the top child"),
+        };
+
+        if !root {
+            self.buf.clear();
+            node.encode(self.buf);
+            let encoded = RlpNode::from_rlp(self.buf);
+            let child = if remaining_key.is_empty() {
+                StackChild::RlpNode {
+                    node: encoded,
+                    short_key: remaining_key,
+                    hash_mask_bit,
+                    tree_mask_bit,
+                }
+            } else {
+                StackChild::PendingExtension {
+                    branch: encoded,
+                    short_key: remaining_key,
+                    tree_mask_bit,
+                }
+            };
+            self.children.push(child);
+        }
+        Ok(OwnedTrieNode { path, node, masks })
+    }
+}
+
+/// A finalized node and its traversal metadata, independent of how the caller uses it.
+#[derive(Debug)]
+pub(crate) struct OwnedTrieNode {
+    /// Absolute path to the node.
+    pub(crate) path: Nibbles,
+    /// Decoded node at that path.
+    pub(crate) node: TrieNode,
+    /// Nonempty branch masks, including for a branch at the trie root.
+    pub(crate) masks: Option<BranchNodeMasks>,
+}
+
+impl OwnedTrieNode {
+    /// Returns the empty trie root.
+    pub(crate) const fn empty_root() -> Self {
+        Self { path: Nibbles::new(), node: TrieNode::EmptyRoot, masks: None }
+    }
+}
+
 /// A child on the stack awaiting encoding or insertion into its parent.
 #[derive(Debug)]
 pub(super) enum StackChild<RF> {
@@ -149,29 +249,11 @@ pub(super) struct BranchFrame {
     pub(super) state_mask: TrieMask,
 }
 
-/// Trims the first `len` nibbles from the head of the given `Nibbles`.
-///
-/// # Panics
-///
-/// Panics if the given `len` is greater than the length of the `Nibbles`.
-pub(super) fn trim_nibbles_prefix(n: &Nibbles, len: usize) -> Nibbles {
-    debug_assert!(n.len() >= len);
-    n.slice_unchecked(len, n.len())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChildProgress {
     Fresh,
     Extension,
     Complete,
-}
-
-#[derive(Clone, Copy)]
-enum NodePart {
-    Leaf,
-    Branch,
-    Extension,
-    EmptyRoot,
 }
 
 pub(super) struct NodeDescriptor {
@@ -215,104 +297,22 @@ impl NodeDescriptor {
     }
 }
 
-/// A finalized node. Dropping it leaves hashing deferred. Taking ownership transfers only the
-/// buffers needed by this node; the iterator keeps what it needs to construct the parent.
-pub(crate) struct VisitedNode<'a, RF> {
-    pub(super) descriptor: NodeDescriptor,
-    pub(super) children: &'a mut Vec<StackChild<RF>>,
-    pub(super) free: &'a mut Vec<Vec<RlpNode>>,
-    pub(super) buf: &'a mut Vec<u8>,
-    pub(super) step: &'a mut Step,
+#[derive(Clone, Copy)]
+enum NodePart {
+    Leaf,
+    Branch,
+    Extension,
+    EmptyRoot,
 }
 
-impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
-    /// Absolute path to the start of this node, before the node's encoded short key.
-    pub(crate) const fn path(&self) -> &Nibbles {
-        &self.descriptor.path
-    }
-
-    /// Whether this is the subtrie's root. Its path can be nonempty, and a branch below a root
-    /// extension is not itself the root.
-    pub(crate) const fn is_root(&self) -> bool {
-        self.descriptor.root
-    }
-
-    /// Takes ownership of the node and its masks. An encoding error stops the iterator.
-    pub(crate) fn into_node(self) -> Result<OwnedTrieNode, TrieTraversalError> {
-        let NodeDescriptor { path, part, root } = self.descriptor;
-        if matches!(part, NodePart::EmptyRoot) {
-            return Ok(OwnedTrieNode::empty_root())
-        }
-
-        let child = self.children.pop().expect("yielded node is on the child stack");
-        let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-        let mut remaining_key = Nibbles::new();
-        self.buf.clear();
-        let (node, masks) = match (part, child) {
-            (NodePart::Leaf, StackChild::Leaf { short_key, value }) => {
-                if let Err(err) = value.encode(self.buf) {
-                    *self.step = Step::Done;
-                    return Err(err)
-                }
-                // Keep the scratch buffer's capacity for encoding subsequent nodes.
-                (TrieNode::Leaf(LeafNode::new(short_key, self.buf.clone())), None)
-            }
-            (NodePart::Branch, StackChild::Branch { node, short_key, masks }) => {
-                remaining_key = short_key;
-                (TrieNode::Branch(node), masks)
-            }
-            (NodePart::Extension, StackChild::Branch { node, short_key, .. }) => {
-                node.encode(self.buf);
-                let branch_rlp = RlpNode::from_rlp(self.buf);
-                self.free.push(node.stack);
-                (TrieNode::Extension(ExtensionNode::new(short_key, branch_rlp)), None)
-            }
-            (NodePart::Extension, StackChild::PendingExtension { branch, short_key, .. }) => {
-                (TrieNode::Extension(ExtensionNode::new(short_key, branch)), None)
-            }
-            _ => unreachable!("descriptor corresponds to the top child"),
-        };
-
-        if !root {
-            self.buf.clear();
-            node.encode(self.buf);
-            let encoded = RlpNode::from_rlp(self.buf);
-            let child = if remaining_key.is_empty() {
-                StackChild::RlpNode {
-                    node: encoded,
-                    short_key: remaining_key,
-                    hash_mask_bit,
-                    tree_mask_bit,
-                }
-            } else {
-                StackChild::PendingExtension {
-                    branch: encoded,
-                    short_key: remaining_key,
-                    tree_mask_bit,
-                }
-            };
-            self.children.push(child);
-        }
-        Ok(OwnedTrieNode { path, node, masks })
-    }
-}
-
-/// A finalized node and its traversal metadata, independent of how the caller uses it.
-#[derive(Debug)]
-pub(crate) struct OwnedTrieNode {
-    /// Absolute path to the node.
-    pub(crate) path: Nibbles,
-    /// Decoded node at that path.
-    pub(crate) node: TrieNode,
-    /// Nonempty branch masks, including for a branch at the trie root.
-    pub(crate) masks: Option<BranchNodeMasks>,
-}
-
-impl OwnedTrieNode {
-    /// Returns the empty trie root.
-    pub(crate) const fn empty_root() -> Self {
-        Self { path: Nibbles::new(), node: TrieNode::EmptyRoot, masks: None }
-    }
+/// Trims the first `len` nibbles from the head of the given `Nibbles`.
+///
+/// # Panics
+///
+/// Panics if the given `len` is greater than the length of the `Nibbles`.
+pub(super) fn trim_nibbles_prefix(n: &Nibbles, len: usize) -> Nibbles {
+    debug_assert!(n.len() >= len);
+    n.slice_unchecked(len, n.len())
 }
 
 #[cfg(test)]

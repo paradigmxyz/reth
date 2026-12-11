@@ -1,6 +1,9 @@
 //! Errors when traversing tries, computing state roots, or generating proofs.
 
-use alloc::{boxed::Box, string::ToString};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+};
 use alloy_primitives::{Bytes, B256};
 use nybbles::Nibbles;
 use reth_storage_errors::{db::DatabaseError, provider::ProviderError};
@@ -59,7 +62,7 @@ pub enum TrieTraversalError {
     Rlp(#[from] alloy_rlp::Error),
     /// Cached nodes and leaf data disagree, so the traversal cannot continue.
     #[error("trie inconsistency: {0}")]
-    TrieInconsistency(alloc::string::String),
+    TrieInconsistency(String),
 }
 
 /// State proof errors.
@@ -76,7 +79,7 @@ pub enum StateProofError {
     /// This occurs when cached trie nodes disagree with the leaf data, causing
     /// proof calculation to be unable to make forward progress.
     #[error("trie inconsistency: {0}")]
-    TrieInconsistency(alloc::string::String),
+    TrieInconsistency(String),
 }
 
 impl From<TrieTraversalError> for StateProofError {

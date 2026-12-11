@@ -6,11 +6,8 @@ use reth_execution_errors::trie::TrieTraversalError;
 
 /// A trait for deferred RLP-encoding of leaf values.
 pub trait DeferredValueEncoder {
-    /// RLP encodes the value into the provided buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `buf` - A mutable buffer to encode the data into
+    /// Writes the RLP-encoded leaf value to an empty buffer. If encoding fails, the traversal
+    /// cannot resume.
     fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError>;
 }
 
@@ -25,15 +22,8 @@ pub trait LeafValueEncoder {
     /// The type that will compute and encode the value when needed.
     type DeferredEncoder: DeferredValueEncoder;
 
-    /// Returns an encoder that will RLP-encode the value when its `encode` method is called.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key the value was stored at in the DB
-    /// * `value` - The value to encode
-    ///
-    /// The returned deferred encoder will be called as late as possible in the algorithm to
-    /// maximize the time available for parallel computation (e.g., storage root calculation).
+    /// Prepares a leaf at hashed `key` for encoding. Cursor lookahead may create an encoder
+    /// that is dropped without being used.
     fn deferred_encoder(&mut self, key: B256, value: Self::Value) -> Self::DeferredEncoder;
 }
 
@@ -43,6 +33,15 @@ pub trait LeafValueEncoder {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StorageValueEncoder;
 
+impl LeafValueEncoder for StorageValueEncoder {
+    type Value = U256;
+    type DeferredEncoder = StorageDeferredValueEncoder;
+
+    fn deferred_encoder(&mut self, _key: B256, value: Self::Value) -> Self::DeferredEncoder {
+        StorageDeferredValueEncoder(value)
+    }
+}
+
 /// The deferred encoder for a storage slot value.
 #[derive(Debug, Clone, Copy)]
 pub struct StorageDeferredValueEncoder(U256);
@@ -51,14 +50,5 @@ impl DeferredValueEncoder for StorageDeferredValueEncoder {
     fn encode(self, buf: &mut Vec<u8>) -> Result<(), TrieTraversalError> {
         self.0.encode(buf);
         Ok(())
-    }
-}
-
-impl LeafValueEncoder for StorageValueEncoder {
-    type Value = U256;
-    type DeferredEncoder = StorageDeferredValueEncoder;
-
-    fn deferred_encoder(&mut self, _key: B256, value: Self::Value) -> Self::DeferredEncoder {
-        StorageDeferredValueEncoder(value)
     }
 }
