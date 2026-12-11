@@ -33,7 +33,6 @@ reth-metrics = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 
 # misc
-page_size = { workspace = true, optional = true }
 thiserror.workspace = true
 tempfile = { workspace = true, optional = true }
 derive_more.workspace = true
@@ -69,7 +68,6 @@ default = ["mdbx"]
 mdbx = [
     "dep:reth-libmdbx",
     "dep:eyre",
-    "dep:page_size",
     "dep:reth-primitives-traits",
     "reth-metrics",
     "dep:metrics",
