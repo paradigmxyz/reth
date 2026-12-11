@@ -19,6 +19,7 @@ mod root_proofs;
 mod split_inv;
 #[cfg(verus_keep_ghost)]
 mod update_proofs;
+mod upper_update;
 
 // Require a custom cfg as well as `fuzz`: ordinary `--all-features` Clippy, udeps, doctests
 // and private docs must not instantiate the 28,674-function coverage bank. Enable explicitly
@@ -65,7 +66,7 @@ use {
         rlp::*,
     },
     node_arena::tag_bound,
-    update_proofs::{leaves_full, lemma_hash_done, sub_inv},
+    update_proofs::{leaves_full, lemma_hash_done, real_nodes, sub_inv},
     vstd::prelude::*,
 };
 
@@ -2948,6 +2949,33 @@ spec fn ext_key_of(n: ArenaSparseNode) -> Seq<u8> {
     }
 }
 
+/// The slot of the first child of the cursor head's branch: the child a one-child branch
+/// collapses onto.
+spec fn collapse_survivor(a: NodeArena, c: ArenaCursor) -> nat {
+    small_items(a.nodes_view()[branch_idx_spec(a, c.entries().last().idx())->Some_0.slot()].branch_spec().children)[0].slot()
+}
+
+/// No revealed child of the head's parent branch is a subtrie, so removing the head leaf never
+/// collapses the parent onto one. Holds in a subtrie's arena, which holds no subtries.
+spec fn no_subtrie_sibling(a: NodeArena, c: ArenaCursor) -> bool {
+    c.entries().len() > 1 ==> {
+        let br = a.nodes_view()[parent_branch_slot(a, c)].branch_spec();
+        forall|k: int| 0 <= k < small_items(br.children).len()
+            && !(#[trigger] small_items(br.children)[k]).is_blinded_spec()
+            && a.nodes_view().contains_key(small_items(br.children)[k].slot())
+            ==> !(a.nodes_view()[small_items(br.children)[k].slot()] is Subtrie)
+    }
+}
+
+/// An arena without subtries has no subtrie sibling anywhere.
+proof fn lemma_real_no_subtrie_sibling(a: NodeArena, c: ArenaCursor)
+    requires
+        real_nodes(a),
+    ensures
+        no_subtrie_sibling(a, c),
+{
+}
+
 /// [`collapse_branch`] can collapse the head of `c`: a branch, or an extension over a revealed one,
 /// whose only child is a revealed leaf, extension, branch or subtrie, and whose keys fit a path.
 spec fn collapse_req(a: NodeArena, c: ArenaCursor) -> bool {
@@ -3245,6 +3273,7 @@ proof fn lemma_remove_collapse_req(
         collapse_req(a1, c1),
         head_linked(a1, c1),
         c1.entries().len() > 0,
+        no_subtrie_sibling(a, c) ==> !(a1.nodes_view()[collapse_survivor(a1, c1)] is Subtrie),
 {
     lemma_remove_facts(a, c, dm);
     let s = c.entries();
@@ -3303,6 +3332,10 @@ proof fn lemma_remove_collapse_req(
     assert(small_items(ob.children)[ko as int].slot() != small_items(ob.children)[kh as int].slot());
     assert(ch.slot() != h);
     assert(node_shape(a, dm, ch.slot()));
+    assert(collapse_survivor(a1, c1) == ch.slot());
+    if no_subtrie_sibling(a, c) {
+        assert(!(a.nodes_view()[small_items(ob.children)[ko as int].slot()] is Subtrie));
+    }
     if c1.entries().len() > 1 {
         assert(link_at(a, c, n - 2));
         let g = s[n - 3];
@@ -3591,6 +3624,12 @@ verus! {
 #[verifier::external_type_specification]
 #[verifier::external_body]
 struct ExArenaSparseSubtrie(ArenaSparseSubtrie);
+
+/// Opaque: the upper trie, which the verified update routing only passes to its helpers.
+#[allow(missing_debug_implementations)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExArenaParallelSparseTrie(ArenaParallelSparseTrie);
 } // verus!
 
 /// A subtrie within the arena-based parallel sparse trie.
@@ -3940,6 +3979,7 @@ enum UpsertLeafResult {
 
 /// Result of `remove_leaf` indicating whether a proof is needed to complete a branch
 /// collapse.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
 enum RemoveLeafResult {
     /// No proof needed — the removal (and any collapse) completed fully.
@@ -4729,46 +4769,7 @@ impl ArenaParallelSparseTrie {
         find_result: SeekResult,
         updates: &mut Option<SparseTrieUpdates>,
     ) -> (RemoveLeafResult, SubtrieCounterDeltas) {
-        match find_result {
-            SeekResult::Blinded | SeekResult::RevealedSubtrie => {
-                unreachable!("Blinded/RevealedSubtrie must be handled by caller")
-            }
-            SeekResult::EmptyRoot | SeekResult::Diverged | SeekResult::NoChild { .. } => {
-                (RemoveLeafResult::NotFound, SubtrieCounterDeltas::default())
-            }
-            SeekResult::RevealedLeaf => {
-                // RevealedLeaf guarantees the leaf's full path matches the target exactly.
-                let head_path = cursor.head_path();
-
-                trace!(
-                    target: TRACE_TARGET,
-                    path = ?head_path,
-                    ?full_path,
-                    "Removing leaf",
-                );
-
-                // Before mutating, check if removing this leaf would leave the parent
-                // branch with a single blinded sibling (requiring a proof to collapse).
-                if leaf_update::remove_needs_sibling_proof(arena, cursor) {
-                    let (proof_key, parent) = Self::sibling_proof(arena, cursor, full_path);
-                    return (
-                        RemoveLeafResult::NeedsProof { key, proof_key, parent },
-                        SubtrieCounterDeltas::default(),
-                    );
-                }
-
-                let (removed_was_dirty, collapse_dirtied_leaf) =
-                    remove_revealed_leaf(arena, cursor, root, updates);
-                (
-                    RemoveLeafResult::Removed,
-                    SubtrieCounterDeltas {
-                        num_leaves_delta: -1,
-                        num_dirty_leaves_delta: (collapse_dirtied_leaf as i64) -
-                            (removed_was_dirty as i64),
-                    },
-                )
-            }
-        }
+        leaf_update::remove_leaf_at(arena, cursor, root, key, full_path, find_result, updates)
     }
 
     /// The proof target for the blinded sibling that removing the leaf at the cursor head would
@@ -5703,205 +5704,16 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Subtries taken for parallel processing: (arena_index, subtrie, update_range).
         let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>, core::ops::Range<usize>)> = Vec::new();
 
-        let mut update_idx = 0;
-        while update_idx < sorted.len() {
-            let (key, ref full_path, ref update) = sorted[update_idx];
-
-            let find_result = cursor.seek(&mut self.upper_arena, full_path);
-            let needs_split_proof =
-                split_needs_proof(&self.upper_arena, &cursor, &find_result, update);
-            let find_result = if needs_split_proof { SeekResult::Blinded } else { find_result };
-
-            match find_result {
-                // Blinded — request a proof regardless of update type.
-                SeekResult::Blinded => {
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                    let logical_len = cursor.head_logical_branch_path_len(&self.upper_arena);
-                    let parent = blinded_proof_parent(&self.upper_arena, &cursor);
-                    let proof_key = if needs_split_proof {
-                        Self::nibbles_to_padded_b256(
-                            &cursor.head_logical_branch_path(&self.upper_arena),
-                        )
-                    } else {
-                        key
-                    };
-                    trace!(target: TRACE_TARGET, ?key, ?parent, "Update hit blinded node, requesting proof");
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                    observe_proof_target(
-                        &self.upper_arena,
-                        cursor.head().map(|entry| (entry.index, logical_len)),
-                        full_path,
-                        &taken,
-                    );
-                    proof_required_fn(proof_key, parent);
-                    updates.insert(key, update.clone());
-                }
-                // Subtrie — forward all consecutive updates under this subtrie's prefix.
-                SeekResult::RevealedSubtrie => {
-                    let child_idx = cursor.head().expect("cursor is non-empty").index;
-                    let subtrie_root_path = cursor.head_path();
-
-                    let subtrie_start = update_idx;
-                    while update_idx < sorted.len() &&
-                        sorted[update_idx].1.starts_with(&subtrie_root_path)
-                    {
-                        update_idx += 1;
-                    }
-
-                    let subtrie_updates = &sorted[subtrie_start..update_idx];
-
-                    // Edge-case: if all updates are removals that could empty the
-                    // subtrie and collapse the parent onto a blinded sibling, request
-                    // a proof for the sibling and skip the subtrie's updates.
-                    if let Some(proof) = Self::check_subtrie_collapse_needs_proof(
-                        &self.upper_arena,
-                        &cursor,
-                        subtrie_updates,
-                    ) {
-                        trace!(target: TRACE_TARGET, proof_key = ?proof.key, proof_parent = ?proof.parent, "Subtrie collapse would need blinded sibling, requesting proof");
-                        proof_required_fn(proof.key, proof.parent);
-                        for &(key, _, ref update) in subtrie_updates {
-                            updates.insert(key, update.clone());
-                        }
-                        // Pop the subtrie entry before continuing.
-                        continue;
-                    }
-
-                    let num_subtrie_updates = update_idx - subtrie_start;
-
-                    // If all updates are removals and could empty the subtrie,
-                    // force inline processing so the upper-arena collapse logic
-                    // can detect blinded siblings and request proofs.
-                    let all_removals = subtrie_updates
-                        .iter()
-                        // Filter out Touched, as they don't affect the structure of the trie. So an
-                        // update set with 2 removals and one Touched could still result in an empty
-                        // sub trie.
-                        .filter(|(_, _, u)| u.is_changed())
-                        .all(|(_, _, u)| matches!(u, LeafUpdate::Changed(v) if v.is_empty()));
-                    let subtrie_num_leaves = match &self.upper_arena[child_idx] {
-                        ArenaSparseNode::Subtrie(s) => s.num_leaves,
-                        _ => 0,
-                    };
-                    let might_empty_subtrie =
-                        all_removals && num_subtrie_updates as u64 >= subtrie_num_leaves;
-
-                    // Keep opaque extension roots visible to sibling collapse proof checks.
-                    if (num_subtrie_updates >= threshold || parallelize_distributed_updates) &&
-                        !might_empty_subtrie &&
-                        !has_blinded_branch(&self.upper_arena, child_idx)
-                    {
-                        // Take subtrie for parallel update.
-                        trace!(target: TRACE_TARGET, ?subtrie_root_path, num_subtrie_updates, "Taking subtrie for parallel update");
-                        let ArenaSparseNode::Subtrie(subtrie) = mem::replace(
-                            &mut self.upper_arena[child_idx],
-                            ArenaSparseNode::TakenSubtrie,
-                        ) else {
-                            unreachable!()
-                        };
-                        taken.push((child_idx, subtrie, subtrie_start..update_idx));
-                    } else {
-                        // Update inline.
-                        trace!(target: TRACE_TARGET, ?subtrie_root_path, num_subtrie_updates, "Updating subtrie inline");
-                        let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[child_idx]
-                        else {
-                            unreachable!()
-                        };
-
-                        subtrie.update_leaves(subtrie_updates);
-
-                        for (target_idx, proof) in subtrie.required_proofs.drain(..) {
-                            proof_required_fn(proof.key, proof.parent);
-                            let (key, _, ref update) = subtrie_updates[target_idx];
-                            updates.insert(key, update.clone());
-                        }
-
-                        // Check if the subtrie's root became empty after updates.
-                        self.maybe_unwrap_subtrie(&mut cursor);
-                    }
-
-                    // Don't increment update_idx — already advanced past subtrie updates.
-                    continue;
-                }
-                // EmptyRoot, leaf, diverged branch, or empty child slot — upsert directly.
-                find_result @ (SeekResult::EmptyRoot |
-                SeekResult::RevealedLeaf |
-                SeekResult::Diverged |
-                SeekResult::NoChild { .. }) => match update {
-                    LeafUpdate::Changed(v) if !v.is_empty() => {
-                        let (result, _deltas) = Self::upsert_leaf(
-                            &mut self.upper_arena,
-                            &mut cursor,
-                            &mut self.root,
-                            full_path,
-                            v,
-                            find_result,
-                        );
-                        match result {
-                            UpsertLeafResult::NewChild => {
-                                if Self::should_be_subtrie(cursor.head_path_len()) {
-                                    // The new child itself sits at the subtrie
-                                    // boundary — wrap it directly.
-                                    let head_idx =
-                                        cursor.head().expect("cursor is non-empty").index;
-                                    self.maybe_wrap_in_subtrie(head_idx, &cursor.head_path());
-                                } else {
-                                    // The new child is above the boundary (e.g. a
-                                    // split at depth 1 creates children at depth 2).
-                                    // Wrap any of its children that land there.
-                                    self.maybe_wrap_branch_children(&cursor);
-                                }
-                            }
-                            UpsertLeafResult::NewLeaf => {
-                                // A root-level split may create children at the
-                                // subtrie boundary depth. Wrap them.
-                                self.maybe_wrap_branch_children(&cursor);
-                            }
-                            UpsertLeafResult::Updated => {}
-                        }
-                    }
-                    LeafUpdate::Changed(_) => {
-                        let (result, _deltas) = Self::remove_leaf(
-                            &mut self.upper_arena,
-                            &mut cursor,
-                            &mut self.root,
-                            key,
-                            full_path,
-                            find_result,
-                            &mut self.buffers.updates,
-                        );
-                        match result {
-                            RemoveLeafResult::NeedsProof { key, proof_key, parent } => {
-                                proof_required_fn(proof_key, parent);
-                                let update =
-                                    mem::replace(&mut sorted[update_idx].2, LeafUpdate::Touched);
-                                updates.insert(key, update);
-                            }
-                            RemoveLeafResult::Removed => {
-                                // remove_leaf may have called collapse_branch, which
-                                // can leave structural invariants violated:
-                                // 1. A branch with 0-1 children that needs further collapse or
-                                //    removal.
-                                // 2. A Subtrie at a depth shallower than UPPER_TRIE_MAX_DEPTH that
-                                //    needs unwrapping.
-                                // 3. A non-Subtrie node at UPPER_TRIE_MAX_DEPTH that needs
-                                //    wrapping.
-                                self.maybe_collapse_or_remove_branch(&mut cursor);
-                                let head_idx = cursor
-                                    .head()
-                                    .expect("cursor always has root after collapse")
-                                    .index;
-                                self.maybe_wrap_in_subtrie(head_idx, &cursor.head_path());
-                            }
-                            RemoveLeafResult::NotFound => {}
-                        }
-                    }
-                    LeafUpdate::Touched => {}
-                },
-            }
-
-            update_idx += 1;
-        }
+        upper_update::route_updates(
+            self,
+            &mut cursor,
+            &mut sorted,
+            &mut taken,
+            updates,
+            &mut proof_required_fn,
+            threshold,
+            parallelize_distributed_updates,
+        );
 
         // Drain remaining cursor entries from the upper-trie walk.
         cursor.drain(&mut self.upper_arena);

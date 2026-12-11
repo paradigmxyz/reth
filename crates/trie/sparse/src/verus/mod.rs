@@ -36,7 +36,7 @@
 //!   key and parent of each proof request, the runtime room check `assert_room`, and the caller's
 //!   promise that every update path is 64 nibbles long and starts with the subtrie's path.
 //!   `sub_inv` is assumed, not proven, for new subtries and after reveal and prune. The upper
-//!   trie's update path, which also wraps and unwraps subtries, is not covered.
+//!   trie's wrapping and unwrapping of subtries is not covered (see below).
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -64,6 +64,29 @@
 //!   afterwards is the old one with the applied updates applied in order. `LeafUpdate` is no longer
 //!   opaque, so `leaf_update_value` is verified, and the proof-request helpers are verified to push
 //!   `(idx, proof)`; only computing the request itself stays external.
+//! - The upper trie's update routing (`arena::upper_update::route_updates`, the loop of
+//!   `ArenaParallelSparseTrie::update_leaves`): every sorted update is routed exactly once
+//!   (`routed`). It is deferred to the caller, applied in the upper arena, or forwarded to a
+//!   revealed subtrie as part of a run that is exactly the consecutive updates whose paths start
+//!   with the subtrie's path. Subtries taken for parallel processing hold their forwarded runs,
+//!   which are disjoint, in order and in bounds, and keys, paths and every update that is not
+//!   deferred stay as they were, so the taken subtries see their updates unchanged. The arena work
+//!   behind each route (seeking, upserting, removing, wrapping and unwrapping subtries) and the
+//!   caller's map and proof callback sit behind helpers that promise nothing, so the routing holds
+//!   whatever they do; what they do to the upper arena and to the keys is not proved, nor is the
+//!   loop's termination.
+//! - The upper trie's leaf changes: `upd_inv` admits revealed subtries (`up_nodes`), which the
+//!   upper arena holds as opaque children whose reference is their cached root reference; `sub_inv`
+//!   still rules them out, and every step keeps a subtrie-free arena subtrie-free. So `seek`,
+//!   `pop`, `drain`, `upsert_leaf_at` and `remove_leaf_at` (the bodies of the upper trie's
+//!   `upsert_leaf` and `remove_leaf`) keep the invariant on the upper arena too, change the lookups
+//!   by exactly the updated key, and change nothing when a removal asks for a proof. A removal must
+//!   not collapse its parent onto a subtrie (`no_subtrie_sibling`): the upper layout, with subtries
+//!   only at depth 2 and leaves above it, gives this, but it is a precondition, not proved. The
+//!   placeholder a taken subtrie leaves behind is outside `upd_inv`, so this covers the upper arena
+//!   until a subtrie is taken out. Wrapping, unwrapping and collapsing subtries, the inline subtrie
+//!   update and taking subtries out reach inside subtries, which Verus treats as opaque, so the
+//!   upper trie's invariant across the whole loop, and its combined key/value view, are not proved.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
@@ -99,6 +122,17 @@ pub struct ExFixedBytes<const N: usize>(alloy_primitives::FixedBytes<N>);
 /// A leaf update: a new value (empty to remove the leaf), or a touched leaf.
 #[verifier::external_type_specification]
 pub struct ExLeafUpdate(crate::LeafUpdate);
+
+/// Opaque: the revealed parent of a proof target, which verified code only passes on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExProofV2TargetParent(reth_trie_common::ProofV2TargetParent);
+
+/// Opaque: the hasher of maps keyed by fixed-size byte strings, such as the caller's map of leaf
+/// updates, which verified code only passes on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExFbBuildHasher<const N: usize>(alloy_primitives::map::FbBuildHasher<N>);
 
 /// Opaque: the trie updates recorded while hashing.
 #[verifier::external_type_specification]

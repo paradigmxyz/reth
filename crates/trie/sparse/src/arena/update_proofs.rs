@@ -43,6 +43,16 @@ pub(super) open spec fn real_nodes(a: NodeArena) -> bool {
     forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> real_node(a.nodes_view()[i])
 }
 
+/// A node the upper trie's arena holds: a subtrie's kind of node, or a revealed subtrie.
+pub(super) open spec fn up_node(n: ArenaSparseNode) -> bool {
+    real_node(n) || n is Subtrie
+}
+
+/// Every node is a subtrie's kind of node or a revealed subtrie: no subtrie is taken out.
+pub(super) open spec fn up_nodes(a: NodeArena) -> bool {
+    forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> up_node(a.nodes_view()[i])
+}
+
 /// Every leaf's path, its depth in `dm` followed by its key, is 64 nibbles long.
 pub(super) open spec fn leaves_full(a: NodeArena, dm: IMap<nat, nat>) -> bool {
     forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && a.nodes_view()[i] is Leaf
@@ -107,7 +117,7 @@ pub(super) open spec fn upd_inv(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>
     &&& parents_ok(a, pm)
     &&& !pm.contains_key(s[0].idx().slot())
     &&& leaves_full(a, dm)
-    &&& real_nodes(a)
+    &&& up_nodes(a)
     &&& stack_labeled(a, s, dm)
     &&& stack_linked(a, c)
     &&& coh(a, dm, s)
@@ -432,7 +442,7 @@ pub(super) proof fn lemma_parents_frame(
     }
 }
 
-/// Leaves stay full-length and no subtrie appears after a change confined to `m`, given the
+/// Leaves stay full-length and no new subtrie appears after a change confined to `m`, given the
 /// changed nodes.
 pub(super) proof fn lemma_kinds_frame(
     a: NodeArena,
@@ -443,21 +453,48 @@ pub(super) proof fn lemma_kinds_frame(
 )
     requires
         leaves_full(a, dm),
-        real_nodes(a),
+        up_nodes(a),
         nodes_outside(a, a2, m),
         labels_outside(a, dm, dm2, m),
         forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && m(i) ==> real_node(a2.nodes_view()[i])
             && (a2.nodes_view()[i] is Leaf ==> dm2[i] + short_key_of(a2.nodes_view()[i]).len() == 64),
     ensures
         leaves_full(a2, dm2),
-        real_nodes(a2),
+        up_nodes(a2),
+        real_nodes(a) ==> real_nodes(a2),
 {
-    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies real_node(a2.nodes_view()[i])
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies up_node(a2.nodes_view()[i])
+        && (real_nodes(a) ==> real_node(a2.nodes_view()[i]))
         && (a2.nodes_view()[i] is Leaf ==> dm2[i] + short_key_of(a2.nodes_view()[i]).len() == 64) by {
         if !m(i) {
             assert(a.nodes_view().contains_key(i));
         }
     }
+}
+
+/// Changing only states and trie-update masks adds no subtrie.
+pub(super) proof fn lemma_real_shape(a: NodeArena, a2: NodeArena)
+    requires
+        same_shape(a, a2),
+    ensures
+        real_nodes(a) ==> real_nodes(a2),
+        up_nodes(a) ==> up_nodes(a2),
+{
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies
+        (real_nodes(a) ==> real_node(a2.nodes_view()[i])) && (up_nodes(a) ==> up_node(a2.nodes_view()[i])) by {
+        assert(a.nodes_view().contains_key(i));
+        assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
+    }
+}
+
+/// An arena without subtries holds only nodes the upper trie may hold.
+pub(super) proof fn lemma_real_up(a: NodeArena)
+    requires
+        real_nodes(a),
+    ensures
+        up_nodes(a),
+{
+    assert forall|i: nat| #[trigger] a.nodes_view().contains_key(i) implies up_node(a.nodes_view()[i]) by {}
 }
 
 /// The stack holds the parent of each of its nodes: entries are linked, and the first has none.
@@ -601,7 +638,7 @@ pub(super) proof fn lemma_pop_inv(
     lemma_pop_same_shape(a, a2, s);
     lemma_pop_shape(a, a2, s, true, dm);
     assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies node_parents(a2, pm, i)
-        && real_node(a2.nodes_view()[i]) by {
+        && up_node(a2.nodes_view()[i]) by {
         assert(node_parents(a, pm, i));
         assert(shape_eq(a.nodes_view()[i], a2.nodes_view()[i]));
     }
@@ -821,6 +858,16 @@ pub(super) proof fn lemma_reset_inv(a: NodeArena, c: ArenaCursor, root: Index, p
     lemma_upd_some(a, c, dm, pm);
 }
 
+/// A subtrie that keeps sub_inv holds no subtries.
+pub(super) proof fn lemma_sub_real(a: NodeArena, root: Index, plen: nat)
+    requires
+        sub_inv(a, root, plen),
+    ensures
+        real_nodes(a),
+{
+    let w = choose|w: (IMap<nat, nat>, IMap<nat, nat>)| #[trigger] sub_inv_at(a, w.0, w.1, root.slot(), plen);
+}
+
 /// A subtrie that keeps [`sub_inv`] is in canonical form.
 pub(super) proof fn lemma_sub_canon(a: NodeArena, root: Index, plen: nat)
     requires
@@ -837,6 +884,7 @@ pub(super) proof fn lemma_drained_sub(a: NodeArena, c: ArenaCursor, dm: IMap<nat
         upd_inv(a, c, dm, pm),
         c.entries().len() == 1,
         canon(a),
+        real_nodes(a),
     ensures
         sub_inv(a, c.entries()[0].idx(), c.entries()[0].plen()),
 {

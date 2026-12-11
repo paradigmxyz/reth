@@ -17,8 +17,8 @@ use super::{
     update_proofs::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame, lemma_ref_frame,
         lemma_stack_closed, lemma_stack_dm, lemma_upd_some, lemma_upd_wit, node_parents,
-        nodes_outside, on_stack, parents_ok, real_node, real_nodes, stale_ok, up_closed, upd_inv,
-        upd_inv_some, upd_wit,
+        nodes_outside, on_stack, parents_ok, real_node, real_nodes, stale_ok, up_closed, up_node,
+        up_nodes, upd_inv, upd_inv_some, upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChild, ExtensionChild,
     Index, NodeArena,
@@ -147,7 +147,8 @@ proof fn lemma_removed_shape(
         trie_shape(a1, dm),
         parents_ok(a1, pm),
         leaves_full(a1, dm),
-        real_nodes(a1),
+        up_nodes(a1),
+        real_nodes(a) ==> real_nodes(a1),
 {
     lemma_remove_facts(a, c, dm);
     lemma_removed_branch(a, a1, c, c1, dm, pm);
@@ -167,12 +168,13 @@ proof fn lemma_removed_shape(
     assert(pm[h] == b);
     assert(p != b ==> a.nodes_view()[p] is Extension);
     assert forall|i: nat| #[trigger] a1.nodes_view().contains_key(i) implies dm.contains_key(i)
-        && node_shape(a1, dm, i) && node_parents(a1, pm, i) && real_node(a1.nodes_view()[i])
+        && node_shape(a1, dm, i) && node_parents(a1, pm, i) && up_node(a1.nodes_view()[i])
+        && (real_nodes(a) ==> real_node(a1.nodes_view()[i]))
         && (a1.nodes_view()[i] is Leaf ==> dm[i] + short_key_of(a1.nodes_view()[i]).len() == 64) by {
         assert(a.nodes_view().contains_key(i));
         assert(node_shape(a, dm, i));
         assert(node_parents(a, pm, i));
-        assert(real_node(a.nodes_view()[i]));
+        assert(up_node(a.nodes_view()[i]));
         if i == b {
         } else if i == p {
         } else {
@@ -296,6 +298,7 @@ pub(super) proof fn lemma_removed_inv(
         remove_req(a, c),
         removed_from(a, a1, c, c1),
     ensures
+        real_nodes(a) ==> real_nodes(a1),
         upd_inv_some(a1, c1),
         node_state_spec(a1.nodes_view()[c1.entries().last().idx().slot()]) == Some(ArenaSparseNodeState::Dirty),
 {
@@ -336,6 +339,7 @@ pub(super) proof fn lemma_remove_root_inv(
         c2.entries()[0].idx() == root2,
         c2.entries()[0].plen() == c.entries()[0].plen(),
     ensures
+        real_nodes(a) ==> real_nodes(a2),
         upd_inv_some(a2, c2),
 {
     let s = c.entries();
@@ -351,7 +355,8 @@ pub(super) proof fn lemma_remove_root_inv(
     assert(nodes_outside(a, a2, m));
     assert(labels_outside(a, dm, dm2, m));
     assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) implies dm2.contains_key(i)
-        && node_shape(a2, dm2, i) && node_parents(a2, pm2, i) && real_node(a2.nodes_view()[i])
+        && node_shape(a2, dm2, i) && node_parents(a2, pm2, i) && up_node(a2.nodes_view()[i])
+        && (real_nodes(a) ==> real_node(a2.nodes_view()[i]))
         && (a2.nodes_view()[i] is Leaf ==> dm2[i] + short_key_of(a2.nodes_view()[i]).len() == 64) by {
         if i != r {
             assert(a.nodes_view().contains_key(i));
@@ -359,7 +364,7 @@ pub(super) proof fn lemma_remove_root_inv(
             assert(a2.nodes_view()[i] == a.nodes_view()[i]);
             assert(node_shape(a, dm, i));
             assert(node_parents(a, pm, i));
-            assert(real_node(a.nodes_view()[i]));
+            assert(up_node(a.nodes_view()[i]));
             match a.nodes_view()[i] {
                 ArenaSparseNode::Branch(br) => {
                     assert forall|k: int| 0 <= k < small_items(br.children).len() implies
@@ -416,11 +421,13 @@ pub(super) proof fn lemma_remove_step(
     requires
         upd_inv(a, c, dm, pm),
         remove_req(a, c),
+        super::no_subtrie_sibling(a, c),
         c.entries()[0].idx() == root,
         a2.wf(),
         a2.blinded_view() =~= a.blinded_view(),
         remove_done(a, a2, c, c2, root, root2),
     ensures
+        real_nodes(a) ==> real_nodes(a2),
         upd_inv_some(a2, c2),
         nibbles(c2.path_spec()).take(c.entries()[0].plen() as int)
             == nibbles(c.path_spec()).take(c.entries()[0].plen() as int),
@@ -444,6 +451,7 @@ pub(super) proof fn lemma_remove_step(
             lemma_upd_wit(a1, c1);
             let dm1 = upd_wit(a1, c1).0;
             let pm1 = upd_wit(a1, c1).1;
+            super::lemma_remove_collapse_req(a, a1, c, c1, dm);
             lemma_collapse_inv(a1, a2, c1, c2, dm1, pm1, root, root2);
             if s1.len() > 1 {
                 assert(c2.entries()[0] == s1[0]);

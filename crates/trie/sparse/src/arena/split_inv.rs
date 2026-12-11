@@ -765,7 +765,8 @@ proof fn lemma_split_shape(
         trie_shape(a2, new_dm(a, a2, c, c2, p, dm)),
         parents_ok(a2, new_pm(a, a2, c, c2, p, pm)),
         leaves_full(a2, new_dm(a, a2, c, c2, p, dm)),
-        real_nodes(a2),
+        super::update_proofs::up_nodes(a2),
+        real_nodes(a) ==> real_nodes(a2),
 {
     lemma_split_outside(a, a2, c, c2, dm, pm, p, v, root, root2);
     let h = hd(c);
@@ -1028,6 +1029,7 @@ pub(super) proof fn lemma_split_inv(a: NodeArena, a2: NodeArena, c: ArenaCursor,
         c2.entries().last().plen() == c.entries().last().plen(),
         c.entries().last().plen() + p.len() == 64,
     ensures
+        real_nodes(a) ==> real_nodes(a2),
         upd_inv_some(a2, c2),
 {
     assert(spre(a, a2, c, c2, dm, pm, p, v, root, root2));

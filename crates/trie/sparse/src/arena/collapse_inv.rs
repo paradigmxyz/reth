@@ -18,7 +18,7 @@ use super::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame,
         lemma_kinds_frame, lemma_parents_frame, lemma_shape_frame, lemma_stack_closed,
         lemma_stack_dm, lemma_upd_some, node_parents, nodes_outside, on_stack, parents_ok,
-        real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        real_node, real_nodes, same_kind, stale_ok, up_closed, up_nodes, upd_inv, upd_inv_some,
     },
     ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
@@ -134,6 +134,7 @@ spec fn cpre(
     root2: Index,
 ) -> bool {
     &&& upd_inv(a, c, dm, pm)
+    &&& !(a.nodes_view()[super::collapse_survivor(a, c)] is Subtrie)
     &&& collapse_req(a, c)
     &&& a2.wf()
     &&& collapse_done(a, a2, c, c2.entries().last().idx(), root, root2)
@@ -258,6 +259,7 @@ proof fn lemma_collapse_facts(
     assert(child_shape(a, dm, b, small_items(br.children)[0]));
     assert(node_shape(a, dm, ch));
     assert(node_parents(a, pm, ch));
+    assert(super::update_proofs::up_node(a.nodes_view()[ch]));
     assert(real_node(a.nodes_view()[ch]));
     if h != b {
         assert(node_parents(a, pm, h));
@@ -650,7 +652,8 @@ proof fn lemma_collapse_shape(
         trie_shape(a2, new_dm(a, a2, c, dm)),
         parents_ok(a2, new_pm(a, a2, c, pm)),
         leaves_full(a2, new_dm(a, a2, c, dm)),
-        real_nodes(a2),
+        up_nodes(a2),
+        real_nodes(a) ==> real_nodes(a2),
 {
     lemma_collapse_outside(a, a2, c, c2, dm, pm, root, root2);
     let h = hd(c);
@@ -869,6 +872,7 @@ proof fn lemma_collapse_coh(
 
 pub(super) proof fn lemma_collapse_inv(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: Index, root2: Index)
     requires
+        !(a.nodes_view()[super::collapse_survivor(a, c)] is Subtrie),
         upd_inv(a, c, dm, pm),
         collapse_req(a, c),
         a2.wf(),
@@ -878,6 +882,7 @@ pub(super) proof fn lemma_collapse_inv(a: NodeArena, a2: NodeArena, c: ArenaCurs
         forall|i: int| 0 <= i < c2.entries().len() - 1 ==> #[trigger] c2.entries()[i] == c.entries()[i],
         c2.entries().last().plen() == c.entries().last().plen(),
     ensures
+        real_nodes(a) ==> real_nodes(a2),
         upd_inv_some(a2, c2),
 {
     assert(cpre(a, a2, c, c2, dm, pm, root, root2));
