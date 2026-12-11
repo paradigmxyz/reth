@@ -11,11 +11,11 @@ mod leaf_update;
 #[cfg_attr(verus_keep_ghost, allow(unreachable_pub))]
 mod node_arena;
 mod nodes;
+#[cfg(verus_keep_ghost)]
+mod remove_inv;
 mod reveal;
 #[cfg(verus_keep_ghost)]
 mod reveal_proofs;
-#[cfg(verus_keep_ghost)]
-mod remove_inv;
 #[cfg(verus_keep_ghost)]
 mod root_proofs;
 #[cfg(verus_keep_ghost)]
@@ -3534,6 +3534,8 @@ fn join_nibbles(path: &Nibbles, key: &Nibbles) -> Nibbles {
 }
 
 /// Takes an adjacent branch proof when it accompanies an extension.
+// Verus does not support the closures `is_some_and` and `bool::then` would take here.
+#[allow(clippy::if_then_some_else_none)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires

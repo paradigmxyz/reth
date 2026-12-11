@@ -16,23 +16,28 @@ use crate::TrieNodeEpoch;
 use core::mem;
 use reth_trie_common::{Nibbles, ProofTrieNode, TrieNode};
 #[cfg(not(verus_keep_ghost))]
-use {super::TRACE_TARGET, tracing::{instrument, trace}};
+use {
+    super::TRACE_TARGET,
+    tracing::{instrument, trace},
+};
 #[cfg(verus_keep_ghost)]
 use {
     super::{
+        child_shape,
+        cursor::{branch_idx_spec, ext_key_len},
         kv_proofs::{on_path, seg_ok},
+        leaf_update::lemma_head_facts,
+        node_shape,
+        nodes::{built, stack_ok},
         reveal_proofs::{
             batch_ok, blinded_unique, i2, inv_n, lemma_after, lemma_loop_init, lemma_shape_keep,
             lemma_stuck, lemma_stuck_req, paths_ok,
         },
         root_proofs::{canon, hid_ok, view, Kv},
-        update_proofs::{lemma_drained_sub, lemma_reset_inv, lemma_sub_canon, sub_inv, upd_inv_some as _upd},
-        cursor::{branch_idx_spec, ext_key_len},
-        leaf_update::lemma_head_facts,
-        node_shape,
-        nodes::{built, stack_ok},
+        update_proofs::{
+            lemma_drained_sub, lemma_reset_inv, lemma_sub_canon, sub_inv, upd_inv_some as _upd,
+        },
         update_proofs::{lemma_upd_wit, seek_found, upd_inv_some, upd_wit},
-        child_shape,
     },
     crate::verus::trace,
     alloy_trie::verus::{
@@ -187,7 +192,7 @@ pub(super) open spec fn reveal_done(
 
 /// Counts a revealed leaf in the subtrie's leaf counter. Verus does not check the counters here.
 #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
-fn count_revealed_leaf(num_leaves: &mut u64) {
+const fn count_revealed_leaf(num_leaves: &mut u64) {
     *num_leaves += 1;
 }
 
@@ -327,6 +332,8 @@ pub(super) fn reveal_subtrie_nodes(
             lemma_after(a1, *arena, c1, dm, pm, a0, ns0, i, plen, n0, find_result, extension_child,
                 revealed, next_idx as int);
         }
+        // Verus does not support let chains.
+        #[allow(clippy::collapsible_if)]
         if let Some(child_idx) = revealed {
             if matches!(arena[child_idx], ArenaSparseNode::Leaf { .. }) {
                 count_revealed_leaf(num_leaves);
@@ -444,9 +451,7 @@ pub(super) fn reveal_proof_node(
         }
         *branch.state_mut() = state;
         let child_idx = arena.insert(branch);
-        let ArenaSparseNode::Extension { child, .. } = &mut arena[head_idx] else {
-            unreachable!()
-        };
+        let ArenaSparseNode::Extension { child, .. } = &mut arena[head_idx] else { unreachable!() };
         *child = ExtensionChild::Revealed(child_idx);
         #[cfg(verus_keep_ghost)]
         proof! {

@@ -7,28 +7,30 @@
 //! below them, so the map the subtrie holds is unchanged and its hidden nodes stay right.
 
 use super::{
-    child_ref_of, child_shape, ext_wrap, node_shape, short_key_of, trie_shape,
-    cursor::{branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry},
+    cached_bytes, child_ref_of, child_shape,
+    cursor::{
+        branch_idx_spec, link_at, stack_labeled, stack_linked, ArenaCursor, ArenaCursorStackEntry,
+        SeekResult,
+    },
+    ext_wrap, is_cached,
     kv_proofs::{
         ancestor, eb, lemma_below_head, lemma_chain, lemma_entry_depth, lemma_offpath_distinct,
-        lemma_plen_step, lemma_stack_parents, lemma_under_child, look_rank, on_path, seg_ok,
-        stack_has, under,
+        lemma_plen_step, lemma_stack_parents, lemma_under_child, look, look_rank, on_path, seg_ok,
+        stack_has, under, LookRes,
     },
-    update_proofs::{leaves_full, node_parents, parents_ok, real_node, real_nodes, upd_inv},
-    root_proofs::{canon, hid_ok, node_canon, view},
-    cursor::SeekResult,
-    update_proofs::seek_found,
-    cached_bytes, is_cached, node_state_spec,
-    BranchChild,
-    kv_proofs::{look, LookRes},
     leaf_inv::lemma_dense_nibble,
-    lemma_branch_refs_index, ref_spec,
+    lemma_branch_refs_index, node_shape, node_state_spec, ref_spec,
     root_proofs::{
-        branch_ref, branchy, has, hid_fact, key_in, lemma_branchy, lemma_cat_nibbles,
-        lemma_cons_nibbles, lemma_ext_parts_prefix, lemma_single, lemma_slots_eq, lemma_sub_empty,
-        lemma_sub_sub, map_slot, mpt_ref, nonempty, single, sub, ext_parts, the_nib, Kv,
+        branch_ref, branchy, canon, ext_parts, has, hid_fact, hid_ok, key_in, lemma_branchy,
+        lemma_cat_nibbles, lemma_cons_nibbles, lemma_ext_parts_prefix, lemma_single,
+        lemma_slots_eq, lemma_sub_empty, lemma_sub_sub, map_slot, mpt_ref, node_canon, nonempty,
+        single, sub, the_nib, view, Kv,
     },
-    ArenaSparseNode, ExtensionChild, Index, NodeArena,
+    short_key_of, trie_shape,
+    update_proofs::{
+        leaves_full, node_parents, parents_ok, real_node, real_nodes, seek_found, upd_inv,
+    },
+    ArenaSparseNode, BranchChild, ExtensionChild, Index, NodeArena,
 };
 use alloy_trie::{
     nodes::BranchNode,
@@ -2095,7 +2097,6 @@ proof fn lemma_from_branch(a: NodeArena, a1: NodeArena, a2: NodeArena, br: Branc
             ==> a2.blinded_view().contains_key(sl) && a2.blinded_view()[sl] == a1.blinded_view()[sl],
     ensures
         from_branch(a2, br, nb),
-        new_children(a, a2, 0) || true,
         forall|k: int| 0 <= k < small_items(nb.children).len() ==> {
             &&& (#[trigger] small_items(nb.children)[k]).is_blinded_spec()
             &&& !a.blinded_view().contains_key(small_items(nb.children)[k].slot())
@@ -2146,11 +2147,7 @@ pub(super) proof fn lemma_new_ok_from(
     let c = ci.slot();
     let dm2 = dm_with(a2, dm, c, d);
     let pm2 = pm_with(a2, pm, c, chg);
-    assert(!a.nodes_view().contains_key(c)) by {
-        if a.nodes_view().contains_key(c) {
-            assert(super::nodes::grows(a, a1) || !(pn.node is Branch));
-        }
-    }
+    lemma_built_grows(a, a1, pn, ext, nn);
     match pn.node {
         TrieNode::Leaf(lf) => {
             assert(new_node_ok(a2, c, pn.node, ext));
@@ -2289,7 +2286,6 @@ pub(super) proof fn lemma_built_grows(a: NodeArena, a1: NodeArena, pn: ProofTrie
         super::nodes::grows(a, a1),
         forall|y: nat| #[trigger] a1.nodes_view().contains_key(y) ==> a.nodes_view().contains_key(y)
             || (nn matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } && y == xb.slot()),
-        a1.blinded_view().dom().subset_of(a.blinded_view().dom()) || !(pn.node is Leaf || pn.node is EmptyRoot),
 {
 }
 

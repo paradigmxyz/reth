@@ -12,6 +12,7 @@ use strum::AsRefStr;
 use crate::TrieNodeEpoch;
 #[cfg(verus_keep_ghost)]
 use {
+    alloy_trie::nodes::BranchNode,
     alloy_trie::verus::{
         mask::{
             bit, lemma_bit_set, lemma_bit_unset, lemma_popc_below_inverse, lemma_popc_below_mono,
@@ -20,7 +21,6 @@ use {
         },
         rlp::small_items,
     },
-    alloy_trie::nodes::BranchNode,
     vstd::prelude::*,
 };
 
