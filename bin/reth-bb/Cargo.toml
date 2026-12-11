@@ -66,7 +66,9 @@ default = [
     "js-tracer",
     "portable",
     "jit",
+    "c-kzg",
 ]
+c-kzg = ["reth-ethereum-cli/c-kzg", "reth-node-builder/c-kzg", "reth-node-ethereum/c-kzg"]
 
 jit = [
     "reth-ethereum-cli/jit",

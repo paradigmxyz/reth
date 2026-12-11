@@ -2,7 +2,7 @@
 
 pub use alloy_eips::eip7594::BlobTransactionCellSidecar;
 use alloy_eips::{
-    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
         blob_data_cells, BlobCellMask, BlobTransactionSidecarEip7594,
         BlobTransactionSidecarVariant, Cell,
@@ -161,6 +161,7 @@ impl PooledBlobSidecar {
     }
 
     // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
+    #[cfg(feature = "c-kzg")]
     pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
         self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
         self.cells = None;
@@ -209,9 +210,7 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
         if self.contains(tx)? {
             return Ok(())
         }
-        let sidecar = data
-            .recover(EnvKzgSettings::Default.get())
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))?;
+        let sidecar = cells::recover(&data)?;
         self.insert(tx, BlobTransactionSidecarVariant::Eip7594(sidecar).into())
     }
 
@@ -460,7 +459,7 @@ impl RebuiltSidecars {
         if !cells.is_recoverable() {
             return None
         }
-        let sidecar = match cells.recover(EnvKzgSettings::Default.get()) {
+        let sidecar = match cells::recover(cells) {
             Ok(sidecar) => Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)),
             Err(err) => {
                 // Stored cells are validated, so this is a local fault.
@@ -569,10 +568,7 @@ impl ComputedCells {
         let cells = match cached {
             Some(cells) => cells,
             None => {
-                let cells: Arc<[Cell]> = sidecar
-                    .compute_cells()
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                    .into();
+                let cells: Arc<[Cell]> = cells::compute_cells(sidecar)?.into();
                 let cache = &mut *self.cache.lock();
                 // A concurrent request may have computed them first. Empty cells add no size, so
                 // caching them would escape the eviction.
@@ -658,7 +654,7 @@ pub struct BlobStoreCleanupStat {
     pub delete_failed: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};

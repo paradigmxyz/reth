@@ -792,24 +792,29 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
+        blobstore::InMemoryBlobStore,
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::{blob_tx_without_blobs, TransactionBuilder},
+        test_utils::TransactionBuilder,
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
     use alloy_consensus::Header;
-    use alloy_eips::{
-        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
-    };
+    use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant};
+    use reth_ethereum_primitives::{Block, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
     use reth_primitives_traits::{RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
+
+    #[cfg(feature = "c-kzg")]
+    use crate::blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore};
+    #[cfg(feature = "c-kzg")]
+    use alloy_eips::eip7594::BlobCellMask;
+    #[cfg(feature = "c-kzg")]
+    use reth_ethereum_primitives::BlockBody;
 
     #[test]
     fn changed_acc_entry() {
@@ -937,9 +942,12 @@ mod tests {
         assert_eq!(added.hash, hash);
     }
 
+    #[cfg(feature = "c-kzg")]
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn reorg_reinserts_a_sample_with_its_stored_mask() {
+        use crate::test_utils::blob_tx_without_blobs;
+
         let (transaction, all_cells) = blob_tx_without_blobs(1);
         let hash = *transaction.hash();
         let sender = transaction.sender();

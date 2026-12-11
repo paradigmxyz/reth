@@ -11,7 +11,6 @@ use crate::{
     sync::PipelineBackfill,
     BlockReaderFor, DebugNode, DebugNodeLauncher, EngineNodeLauncher, LaunchNode, Node,
 };
-use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 use futures::Future;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_db_api::{database::Database, database_metrics::DatabaseMetrics};
@@ -42,6 +41,9 @@ use reth_transaction_pool::{PoolConfig, PoolTransaction, TransactionPool};
 use secp256k1::SecretKey;
 use std::sync::Arc;
 use tracing::{info, trace, warn};
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 
 pub mod add_ons;
 
@@ -883,6 +885,7 @@ impl<Node: FullNodeTypes> BuilderContext<Node> {
     }
 
     /// Loads `EnvKzgSettings::Default`.
+    #[cfg(feature = "c-kzg")]
     pub const fn kzg_settings(&self) -> eyre::Result<EnvKzgSettings> {
         Ok(EnvKzgSettings::Default)
     }

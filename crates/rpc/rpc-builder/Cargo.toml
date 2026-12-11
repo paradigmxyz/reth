@@ -72,7 +72,7 @@ reth-db-common.workspace = true
 reth-rpc-api.workspace = true
 reth-tracing.workspace = true
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 reth-tasks = { workspace = true, features = ["test-utils"] }
 reth-trie-common = { workspace = true, features = ["serde"] }
 

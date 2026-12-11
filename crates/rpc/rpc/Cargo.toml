@@ -48,7 +48,7 @@ alloy-consensus.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local = { workspace = true, features = ["mnemonic"] }
 alloy-eip7928 = { workspace = true, features = ["rlp"] }
-alloy-eips = { workspace = true, features = ["kzg"] }
+alloy-eips.workspace = true
 alloy-dyn-abi.workspace = true
 alloy-genesis.workspace = true
 alloy-network.workspace = true
@@ -63,7 +63,7 @@ alloy-rpc-types-trace.workspace = true
 alloy-rpc-types-mev.workspace = true
 alloy-rpc-types-txpool.workspace = true
 alloy-rpc-types-admin.workspace = true
-alloy-rpc-types-engine = { workspace = true, features = ["kzg"] }
+alloy-rpc-types-engine.workspace = true
 
 # rpc
 jsonrpsee.workspace = true
@@ -92,7 +92,7 @@ jiff = { workspace = true, optional = true }
 reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-testing-utils.workspace = true
 reth-ethereum-primitives.workspace = true
-reth-transaction-pool = { workspace = true, features = ["test-utils"] }
+reth-transaction-pool = { workspace = true, features = ["test-utils", "c-kzg"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
@@ -104,6 +104,8 @@ tokio = { workspace = true, features = ["test-util"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 
 [features]
+default = ["c-kzg"]
+c-kzg = ["alloy-eips/kzg", "alloy-rpc-types-engine/kzg", "reth-transaction-pool/c-kzg"]
 fuzz = [
     "reth-concurrency/fuzz",
     "reth-chain-state/fuzz",

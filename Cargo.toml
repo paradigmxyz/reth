@@ -393,16 +393,16 @@ reth-mdbx-sys = { path = "crates/storage/libmdbx-rs/mdbx-sys" }
 reth-metrics = { path = "crates/metrics" }
 reth-net-banlist = { path = "crates/net/banlist" }
 reth-net-nat = { path = "crates/net/nat" }
-reth-network = { path = "crates/net/network" }
+reth-network = { path = "crates/net/network", default-features = false }
 reth-network-api = { path = "crates/net/network-api" }
 reth-network-p2p = { path = "crates/net/p2p" }
 reth-network-peers = { path = "crates/net/peers", default-features = false }
 reth-network-types = { path = "crates/net/network-types" }
 reth-nippy-jar = { path = "crates/storage/nippy-jar" }
 reth-node-api = { path = "crates/node/api" }
-reth-node-builder = { path = "crates/node/builder" }
+reth-node-builder = { path = "crates/node/builder", default-features = false }
 reth-node-core = { path = "crates/node/core" }
-reth-node-ethereum = { path = "crates/ethereum/node" }
+reth-node-ethereum = { path = "crates/ethereum/node", default-features = false }
 reth-node-ethstats = { path = "crates/node/ethstats" }
 reth-node-events = { path = "crates/node/events" }
 reth-node-metrics = { path = "crates/node/metrics" }
@@ -416,7 +416,7 @@ reth-primitives-traits = { version = "0.9.0", default-features = false }
 reth-provider = { path = "crates/storage/provider" }
 reth-prune = { path = "crates/prune/prune" }
 reth-prune-types = { path = "crates/prune/types", default-features = false }
-reth-rpc = { path = "crates/rpc/rpc" }
+reth-rpc = { path = "crates/rpc/rpc", default-features = false }
 reth-rpc-api = { path = "crates/rpc/rpc-api" }
 reth-rpc-builder = { path = "crates/rpc/rpc-builder" }
 reth-rpc-engine-api = { path = "crates/rpc/rpc-engine-api" }
@@ -440,7 +440,7 @@ reth-testing-utils = { path = "testing/testing-utils" }
 reth-tokio-util = { path = "crates/tokio-util" }
 reth-tracing = { path = "crates/tracing" }
 reth-tracing-otlp = { path = "crates/tracing-otlp" }
-reth-transaction-pool = { path = "crates/transaction-pool" }
+reth-transaction-pool = { path = "crates/transaction-pool", default-features = false }
 reth-trie = { path = "crates/trie/trie" }
 reth-trie-common = { path = "crates/trie/common", default-features = false }
 reth-trie-db = { path = "crates/trie/db" }

@@ -42,7 +42,7 @@ tracing.workspace = true
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-ethereum-primitives.workspace = true
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 
 [features]
 fuzz = [

@@ -65,7 +65,7 @@ alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-client = { workspace = true, features = ["reqwest"] }
 alloy-rpc-types = { workspace = true, features = ["engine"] }
-alloy-eips = { workspace = true, features = ["kzg"] }
+alloy-eips.workspace = true
 alloy-rpc-types-engine.workspace = true
 
 ## async
@@ -91,7 +91,7 @@ reth-concurrency = { workspace = true, features = ["async-test"] }
 tempfile.workspace = true
 reth-ethereum-engine-primitives.workspace = true
 reth-payload-builder = { workspace = true, features = ["test-utils"] }
-reth-node-ethereum.workspace = true
+reth-node-ethereum = { workspace = true, features = ["c-kzg"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 
@@ -134,7 +134,13 @@ fuzz = [
     "reth-db-common/fuzz",
     "reth-network-p2p/fuzz",
 ]
-default = []
+default = ["c-kzg"]
+c-kzg = [
+    "alloy-eips/kzg",
+    "reth-network/c-kzg",
+    "reth-rpc/c-kzg",
+    "reth-transaction-pool/c-kzg",
+]
 js-tracer = [
     "reth-rpc/js-tracer",
     "reth-node-ethereum/js-tracer",

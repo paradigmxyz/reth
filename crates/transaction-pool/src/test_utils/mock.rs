@@ -20,7 +20,7 @@ use alloy_eips::{
     eip1559::{calc_effective_gas_price, MIN_PROTOCOL_BASE_FEE},
     eip2718::Encodable2718,
     eip2930::AccessList,
-    eip4844::{BlobTransactionSidecar, BlobTransactionValidationError, DATA_GAS_PER_BLOB},
+    eip4844::{BlobTransactionSidecar, DATA_GAS_PER_BLOB},
     eip7594::BlobTransactionSidecarVariant,
     eip7702::SignedAuthorization,
 };
@@ -34,10 +34,12 @@ use reth_primitives_traits::{
 };
 
 use alloy_consensus::error::ValueError;
-use alloy_eips::eip4844::env_settings::KzgSettings;
 use rand::distr::weighted::WeightedIndex;
 use reth_concurrency::sync::time::Instant;
 use std::{ops::Range, sync::Arc, vec::IntoIter};
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::{env_settings::KzgSettings, BlobTransactionValidationError};
 
 /// A transaction pool implementation using [`MockOrdering`] for transaction ordering.
 ///
@@ -956,11 +958,12 @@ impl EthPoolTransaction for MockTransaction {
             .map(Self::from_pooled)
     }
 
+    #[cfg(feature = "c-kzg")]
     fn validate_blob(
         &self,
         _blob: &BlobTransactionSidecarVariant,
         _settings: &KzgSettings,
-    ) -> Result<(), alloy_eips::eip4844::BlobTransactionValidationError> {
+    ) -> Result<(), BlobTransactionValidationError> {
         match &self {
             Self::Eip4844 { .. } => Ok(()),
             _ => Err(BlobTransactionValidationError::NotBlobTransaction(self.tx_type())),

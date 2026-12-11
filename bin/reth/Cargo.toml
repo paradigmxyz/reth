@@ -120,6 +120,15 @@ default = [
     "gmp",
     "min-trace-logs",
     "portable",
+    "c-kzg",
+]
+c-kzg = [
+    "reth-ethereum-cli/c-kzg",
+    "reth-network/c-kzg",
+    "reth-node-builder/c-kzg",
+    "reth-node-ethereum/c-kzg",
+    "reth-rpc/c-kzg",
+    "reth-transaction-pool/c-kzg",
 ]
 
 jit = [

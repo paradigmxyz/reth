@@ -1,14 +1,81 @@
 //! Helpers for blob stores that hold [`BlobTransactionCellSidecar`]s, which keep only some of
 //! each blob's cells.
 
+use super::BlobStoreError;
 use alloy_eips::{
-    eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
-    eip7594::{
-        blob_from_data_cells, BlobCellMask, BlobCellRecoveryError, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594,
-    },
+    eip4844::BlobCellsAndProofsV1,
+    eip7594::{BlobCellMask, BlobTransactionCellSidecar, BlobTransactionSidecarEip7594, Cell},
 };
 use alloy_primitives::{map::B256Set, B256};
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::{
+    eip4844::{
+        env_settings::{EnvKzgSettings, KzgSettings},
+        BlobTransactionValidationError,
+    },
+    eip7594::{blob_from_data_cells, BlobCellRecoveryError},
+};
+
+/// Rebuilds the full sidecar from at least half of each blob's cells.
+#[cfg(feature = "c-kzg")]
+pub(crate) fn recover(
+    cells: &BlobTransactionCellSidecar,
+) -> Result<BlobTransactionSidecarEip7594, BlobStoreError> {
+    cells.recover(EnvKzgSettings::Default.get()).map_err(|err| BlobStoreError::Other(Box::new(err)))
+}
+
+/// Rebuilding blobs needs KZG, so it always fails without it.
+#[cfg(not(feature = "c-kzg"))]
+pub(crate) fn recover(
+    _cells: &BlobTransactionCellSidecar,
+) -> Result<BlobTransactionSidecarEip7594, BlobStoreError> {
+    Err(kzg_disabled())
+}
+
+/// Computes the cells of every blob of a full sidecar.
+#[cfg(feature = "c-kzg")]
+pub(crate) fn compute_cells(
+    sidecar: &BlobTransactionSidecarEip7594,
+) -> Result<Vec<Cell>, BlobStoreError> {
+    sidecar.compute_cells().map_err(|err| BlobStoreError::Other(Box::new(err)))
+}
+
+/// Computing cells needs KZG, so it always fails without it.
+#[cfg(not(feature = "c-kzg"))]
+pub(crate) fn compute_cells(
+    _sidecar: &BlobTransactionSidecarEip7594,
+) -> Result<Vec<Cell>, BlobStoreError> {
+    Err(kzg_disabled())
+}
+
+/// Returns the cells at `mask` of every blob of a full sidecar listed in `versioned_hashes`, with
+/// its index there.
+#[cfg(feature = "c-kzg")]
+pub(crate) fn match_versioned_hashes_cells<'a>(
+    sidecar: &'a BlobTransactionSidecarEip7594,
+    versioned_hashes: &'a [B256],
+    mask: BlobCellMask,
+) -> Result<impl Iterator<Item = (usize, BlobCellsAndProofsV1)> + 'a, BlobStoreError> {
+    sidecar
+        .match_versioned_hashes_cells(versioned_hashes, mask)
+        .map_err(|err| BlobStoreError::Other(Box::new(err)))
+}
+
+/// Computing cells needs KZG, so it always fails without it.
+#[cfg(not(feature = "c-kzg"))]
+pub(crate) fn match_versioned_hashes_cells<'a>(
+    _sidecar: &'a BlobTransactionSidecarEip7594,
+    _versioned_hashes: &'a [B256],
+    _mask: BlobCellMask,
+) -> Result<impl Iterator<Item = (usize, BlobCellsAndProofsV1)> + 'a, BlobStoreError> {
+    Err::<core::iter::Empty<_>, _>(kzg_disabled())
+}
+
+#[cfg(not(feature = "c-kzg"))]
+fn kzg_disabled() -> BlobStoreError {
+    BlobStoreError::Other("KZG support is disabled".into())
+}
 
 // Fills the cells and proofs that `slot` lacks from `found`, since sidecars of different
 // transactions may keep different cells of the same blob.
@@ -39,6 +106,7 @@ pub(crate) fn missing_hashes<T>(versioned_hashes: &[B256], result: &[Option<T>])
 
 // Rebuilds the blobs and returns them with the sidecar's commitments and proofs, which must then
 // be validated like any full sidecar. Joins the data columns when kept, else recovers the blobs.
+#[cfg(feature = "c-kzg")]
 pub(crate) fn to_full_sidecar(
     cells: &BlobTransactionCellSidecar,
     settings: &KzgSettings,
@@ -93,7 +161,7 @@ pub(crate) fn add_columns(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 pub(crate) mod tests {
     use alloy_eips::{
         eip4844::{env_settings::EnvKzgSettings, Blob},

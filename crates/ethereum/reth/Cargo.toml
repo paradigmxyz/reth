@@ -51,7 +51,15 @@ alloy-rpc-types-eth = { workspace = true, optional = true }
 alloy-rpc-types-engine = { workspace = true, optional = true }
 
 [features]
-default = ["std"]
+default = ["std", "c-kzg"]
+c-kzg = [
+    "reth-ethereum-cli?/c-kzg",
+    "reth-network?/c-kzg",
+    "reth-node-builder?/c-kzg",
+    "reth-node-ethereum?/c-kzg",
+    "reth-rpc?/c-kzg",
+    "reth-transaction-pool?/c-kzg",
+]
 account-ext = [
     "reth-ethereum-cli?/account-ext",
     "reth-evm?/account-ext",

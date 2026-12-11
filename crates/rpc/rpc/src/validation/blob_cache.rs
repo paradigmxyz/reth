@@ -11,12 +11,14 @@
 //! only skips repeated KZG verification.
 
 use super::ValidationApiError;
-use alloy_consensus::EnvKzgSettings;
 use alloy_eips::eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::BlobsBundleV2;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+
+#[cfg(feature = "c-kzg")]
+use alloy_consensus::EnvKzgSettings;
 
 /// Maximum number of individual blobs retained across competing submissions.
 const VALIDATED_BLOB_CACHE_CAPACITY: usize = 15;
@@ -65,7 +67,7 @@ impl BlobValidationCache {
         let sidecar =
             missing.try_into_sidecar().map_err(|_| ValidationApiError::InvalidBlobsBundle)?;
         let missing_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
-        sidecar.validate(&missing_hashes, EnvKzgSettings::default().get())?;
+        validate_sidecar(&sidecar, &missing_hashes)?;
 
         for index in 0..sidecar.blobs.len() {
             let proofs =
@@ -95,7 +97,29 @@ impl BlobValidationCache {
     }
 }
 
-#[cfg(test)]
+/// Checks the blobs against their commitments and cell proofs and the versioned hashes.
+#[cfg(feature = "c-kzg")]
+fn validate_sidecar(
+    sidecar: &BlobTransactionSidecarEip7594,
+    versioned_hashes: &[B256],
+) -> Result<(), ValidationApiError> {
+    Ok(sidecar.validate(versioned_hashes, EnvKzgSettings::default().get())?)
+}
+
+/// Blobs can't be checked without KZG, so any are rejected.
+#[cfg(not(feature = "c-kzg"))]
+const fn validate_sidecar(
+    sidecar: &BlobTransactionSidecarEip7594,
+    _versioned_hashes: &[B256],
+) -> Result<(), ValidationApiError> {
+    if sidecar.blobs.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationApiError::InvalidBlobsBundle)
+    }
+}
+
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use alloy_consensus::{Blob, BlobTransactionSidecar, Bytes48, SidecarBuilder, SimpleCoder};

@@ -67,10 +67,7 @@ use alloy_consensus::{error::ValueError, transaction::TxHashRef, BlockHeader, Si
 use alloy_eips::{
     eip2718::{Decodable2718, Encodable2718, WithEncoded},
     eip2930::AccessList,
-    eip4844::{
-        env_settings::KzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1,
-        BlobTransactionValidationError, BYTES_PER_BLOB,
-    },
+    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, BYTES_PER_BLOB},
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
         BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
@@ -98,6 +95,9 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::mpsc::Receiver;
+
+#[cfg(feature = "c-kzg")]
+use alloy_eips::eip4844::{env_settings::KzgSettings, BlobTransactionValidationError};
 
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
@@ -1661,11 +1661,16 @@ pub trait EthPoolTransaction: PoolTransaction {
     ) -> Option<Self>;
 
     /// Validates the blob sidecar of the transaction with the given settings.
+    ///
+    /// The default rejects the sidecar, for transaction types without blobs.
+    #[cfg(feature = "c-kzg")]
     fn validate_blob(
         &self,
-        blob: &BlobTransactionSidecarVariant,
-        settings: &KzgSettings,
-    ) -> Result<(), BlobTransactionValidationError>;
+        _blob: &BlobTransactionSidecarVariant,
+        _settings: &KzgSettings,
+    ) -> Result<(), BlobTransactionValidationError> {
+        Err(BlobTransactionValidationError::NotBlobTransaction(self.ty()))
+    }
 }
 
 /// The default [`PoolTransaction`] for the [Pool](crate::Pool) for Ethereum.
@@ -2036,6 +2041,7 @@ impl EthPoolTransaction for EthPooledTransaction {
             .map(Self::from_pooled)
     }
 
+    #[cfg(feature = "c-kzg")]
     fn validate_blob(
         &self,
         sidecar: &BlobTransactionSidecarVariant,
@@ -2217,18 +2223,21 @@ impl<Tx: PoolTransaction> Stream for NewSubpoolTransactionStream<Tx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::{BlobCellAvailability, BlobTransactionCellSidecar};
+    use crate::blobstore::BlobCellAvailability;
     use alloy_consensus::{
         EthereumTxEnvelope, SignableTransaction, TxEip1559, TxEip2930, TxEip4844,
         TxEip4844WithSidecar, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{
-        eip4844::{
-            env_settings::EnvKzgSettings, Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB,
-        },
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::Signature;
+
+    #[cfg(feature = "c-kzg")]
+    use crate::blobstore::BlobTransactionCellSidecar;
+    #[cfg(feature = "c-kzg")]
+    use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 
     #[test]
     fn test_pool_size_invariants() {
@@ -2467,6 +2476,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-kzg")]
     #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
         let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();

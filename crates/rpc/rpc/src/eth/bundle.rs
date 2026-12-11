@@ -1,7 +1,7 @@
 //! `Eth` bundle implementation and helpers.
 
 use crate::eth::sim_bundle::{DEFAULT_SIM_TIMEOUT, MAX_SIM_TIMEOUT};
-use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, EnvKzgSettings, Transaction as _};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, Transaction as _};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{uint, Keccak256, U256};
 use alloy_rpc_types_eth::BlockOverrides;
@@ -26,6 +26,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+#[cfg(feature = "c-kzg")]
+use alloy_consensus::EnvKzgSettings;
 
 /// `Eth` bundle implementation.
 pub struct EthBundle<Eth> {
@@ -248,6 +251,7 @@ where
                     let tx = {
                         let mut tx = <Eth::Pool as TransactionPool>::Transaction::from_pooled(tx);
 
+                        #[cfg(feature = "c-kzg")]
                         if let EthBlobTransactionSidecar::Present(sidecar) = tx.take_blob() {
                             tx.validate_blob(&sidecar, EnvKzgSettings::Default.get()).map_err(
                                 |e| {
@@ -256,6 +260,13 @@ where
                                     ))
                                 },
                             )?;
+                        }
+                        // Blobs can't be checked without KZG.
+                        #[cfg(not(feature = "c-kzg"))]
+                        if matches!(tx.take_blob(), EthBlobTransactionSidecar::Present(_)) {
+                            return Err(Eth::Error::from_eth_err(EthApiError::InvalidParams(
+                                "blob transactions are not supported without KZG".to_string(),
+                            )));
                         }
 
                         tx.into_consensus()
@@ -442,25 +453,17 @@ impl BundleBlockGas {
 mod tests {
     use super::*;
     use crate::EthApiBuilder;
-    use alloy_consensus::{
-        transaction::SignerRecoverable, SignableTransaction, TxEip1559, TxEip4844,
-        TxEip4844WithSidecar,
-    };
-    use alloy_eips::{
-        eip1559::INITIAL_BASE_FEE,
-        eip2718::Encodable2718,
-        eip4844::{Blob, BlobTransactionSidecar},
-        BlockNumberOrTag,
-    };
+    use alloy_consensus::{transaction::SignerRecoverable, TxEip1559};
+    use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip2718::Encodable2718, BlockNumberOrTag};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{Address, TxKind, B256};
+    use alloy_primitives::{Address, TxKind};
     use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock};
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{Block as EthBlock, PooledTransactionVariant};
+    use reth_ethereum_primitives::Block as EthBlock;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock};
+    use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
@@ -470,9 +473,20 @@ mod tests {
     };
     use reth_rpc_eth_api::helpers::SpawnBlocking;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::{
-        noop::NoopTransactionPool, test_utils::testing_pool, EthPooledTransaction,
-    };
+    use reth_transaction_pool::test_utils::testing_pool;
+
+    #[cfg(feature = "c-kzg")]
+    use alloy_consensus::{EnvKzgSettings, SignableTransaction, TxEip4844, TxEip4844WithSidecar};
+    #[cfg(feature = "c-kzg")]
+    use alloy_eips::eip4844::{Blob, BlobTransactionSidecar};
+    #[cfg(feature = "c-kzg")]
+    use alloy_primitives::B256;
+    #[cfg(feature = "c-kzg")]
+    use reth_ethereum_primitives::PooledTransactionVariant;
+    #[cfg(feature = "c-kzg")]
+    use reth_primitives_traits::crypto::secp256k1::sign_message;
+    #[cfg(feature = "c-kzg")]
+    use reth_transaction_pool::{noop::NoopTransactionPool, EthPooledTransaction};
 
     /// The bundle is simulated in the block after the state block, so a transaction that only
     /// covers the next block's base fee, but not the state block's, must be accepted.
@@ -732,6 +746,7 @@ mod tests {
 
     /// The blob transactions of a bundle share the blob gas of one block: two transactions that
     /// each fit in a block are rejected when together they do not.
+    #[cfg(feature = "c-kzg")]
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_rejects_blob_gas_above_one_block() {
         let blob_params = BlobParams::cancun();

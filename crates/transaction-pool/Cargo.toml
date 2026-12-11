@@ -28,10 +28,10 @@ reth-tasks.workspace = true
 reth-lru.workspace = true
 
 # ethereum
-alloy-eips = { workspace = true, features = ["kzg"] }
+alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-alloy-consensus = { workspace = true, features = ["kzg"] }
+alloy-consensus.workspace = true
 
 # async/futures
 futures-util.workspace = true
@@ -77,6 +77,8 @@ criterion.workspace = true
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 
 [features]
+default = ["c-kzg"]
+c-kzg = ["alloy-consensus/kzg", "alloy-eips/kzg"]
 fuzz = [
     "reth-chain-state/fuzz",
     "reth-evm/fuzz",

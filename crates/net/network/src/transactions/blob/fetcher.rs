@@ -1002,7 +1002,7 @@ struct BlobFetcherMetrics {
     failed_cell_requests: Counter,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "c-kzg"))]
 mod tests {
     use super::*;
     use crate::test_utils::transactions::new_tx_manager;
@@ -1133,7 +1133,7 @@ mod tests {
 
     // Returns the role of a sample of `custody` with the extra column 0, before peers with every
     // column were seen.
-    fn sample_role(custody: BlobCellMask) -> Role {
+    const fn sample_role(custody: BlobCellMask) -> Role {
         Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: false }
     }
 
