@@ -815,7 +815,7 @@ mod tests {
         fn update_local_head(&mut self, _head: SealedHeader) {}
 
         fn update_sync_target(&mut self, target: SyncTarget) {
-            let SyncTarget::Tip(tip) = target else { panic!("the stage syncs to a tip") };
+            let SyncTarget::Tip(tip) = target;
             self.targets.push(tip);
             self.batches = self.scripts.get(&tip).cloned().unwrap_or_default();
             self.progress = None;

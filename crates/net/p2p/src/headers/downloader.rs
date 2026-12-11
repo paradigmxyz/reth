@@ -1,6 +1,5 @@
 use super::error::HeadersDownloaderResult;
 use crate::error::{DownloadError, DownloadResult};
-use alloy_eips::{eip1898::BlockWithParent, BlockHashOrNumber};
 use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::Stream;
 use reth_consensus::HeaderValidator;
@@ -45,8 +44,7 @@ pub trait HeaderDownloader:
 
     /// Returns the lowest block validated for the current sync target, or `None` before its header
     /// arrived. While it does not fall, e.g. because peers serve another chain, the download makes
-    /// no progress. Only tracked for [`SyncTarget::Tip`] targets. Defaults to `None`, so a stall is
-    /// judged by delivered headers only.
+    /// no progress. Defaults to `None`, so a stall is judged by delivered headers only.
     fn sync_progress(&self) -> Option<BlockNumber> {
         None
     }
@@ -61,31 +59,15 @@ pub enum SyncTarget {
     ///
     /// This target specifies the upper end of the sync gap `(head...tip]`
     Tip(B256),
-    /// This represents a gap missing headers bounded by the given header `h` in the form of
-    /// `(head,..h),h+1,h+2...`
-    ///
-    /// Sync _exclusively_ to the given header's parent which is: `(head..h-1]`
-    ///
-    /// The benefit of this variant is, that this already provides the block number of the highest
-    /// missing block.
-    Gap(BlockWithParent),
-    /// This represents a tip by block number
-    TipNum(u64),
 }
 
 // === impl SyncTarget ===
 
 impl SyncTarget {
-    /// Returns the tip to sync to _inclusively_
-    ///
-    /// This returns the hash if the target is [`SyncTarget::Tip`] or the `parent_hash` of the given
-    /// header in [`SyncTarget::Gap`]
-    pub fn tip(&self) -> BlockHashOrNumber {
-        match self {
-            Self::Tip(tip) => (*tip).into(),
-            Self::Gap(gap) => gap.parent.into(),
-            Self::TipNum(num) => (*num).into(),
-        }
+    /// Returns the tip to sync to _inclusively_.
+    pub const fn tip(&self) -> B256 {
+        let Self::Tip(tip) = self;
+        *tip
     }
 }
 
@@ -103,10 +85,7 @@ impl<H: BlockHeader + Sealable> HeaderSyncGap<H> {
     /// Returns `true` if the gap from the head to the target was closed
     #[inline]
     pub fn is_closed(&self) -> bool {
-        match self.target.tip() {
-            BlockHashOrNumber::Hash(hash) => self.local_head.hash() == hash,
-            BlockHashOrNumber::Number(num) => self.local_head.number() == num,
-        }
+        self.local_head.hash() == self.target.tip()
     }
 }
 

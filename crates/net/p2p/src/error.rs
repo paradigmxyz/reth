@@ -153,9 +153,6 @@ pub enum DownloadError {
     /// Received an invalid tip.
     #[display("received invalid tip: {_0}")]
     InvalidTip(GotExpectedBoxed<B256>),
-    /// Received a tip with an invalid tip number.
-    #[display("received invalid tip number: {_0}")]
-    InvalidTipNumber(GotExpected<u64>),
     /// Received a response to a request with unexpected start block
     #[display("headers response starts at unexpected block: {_0}")]
     HeadersResponseStartBlockMismatch(GotExpected<u64>),
