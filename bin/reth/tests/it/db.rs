@@ -11,6 +11,7 @@ use reth_db::{
 };
 use reth_primitives_traits::StorageEntry;
 use serde_json::{json, Value};
+use std::io::Write;
 
 fn db_get_mdbx(datadir: &str, table: &str, key: &str, args: &[&str]) -> String {
     let mut cmd = vec!["db", "--chain", "dev", "--datadir", datadir, "get", "mdbx", table, key];
@@ -221,4 +222,42 @@ fn db_get_static_file_storage_changesets_by_address() {
     assert_eq!(get(first), json!([row(first, 0), row(first, 1), row(first, 2)]));
     assert_eq!(get(second), json!([row(second, 0)]));
     assert_eq!(get(Address::with_last_byte(3)), json!([]));
+}
+
+#[test]
+fn db_stage_checkpoints_get_before_static_file_repair() {
+    for storage in ["--storage.v2=false", "--storage.v2=true"] {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        reth_ok(&[
+            "init",
+            "--chain",
+            "dev",
+            "--datadir",
+            datadir,
+            storage,
+            "--static-files.blocks-per-file.headers=100",
+        ]);
+
+        // Model an interrupted append: the header data extends beyond the last committed offset.
+        let path = dir.path().join("static_files/static_file_headers_0_99");
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0]).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        let output = reth_ok(&[
+            "db",
+            "--chain",
+            "dev",
+            "--datadir",
+            datadir,
+            "stage-checkpoints",
+            "get",
+            "--stage",
+            "execution",
+        ]);
+        assert_eq!(
+            output.trim_end(),
+            "Execution: Some(StageCheckpoint { block_number: 0, stage_checkpoint: None })"
+        );
+        assert_eq!(fs::metadata(path).unwrap().len(), len);
+    }
 }
