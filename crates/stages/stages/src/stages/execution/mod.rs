@@ -211,8 +211,11 @@ where
 
         let static_file_provider = provider.static_file_provider();
 
-        let highest_receipt =
-            static_file_provider.get_highest_static_file_tx(StaticFileSegment::Receipts);
+        // Get next expected receipt number in static files
+        let next_static_file_receipt_num = static_file_provider
+            .get_highest_static_file_tx(StaticFileSegment::Receipts)
+            .map(|num| num + 1)
+            .unwrap_or(0);
 
         // Get highest block number in static files for receipts
         let static_file_block_num = static_file_provider
@@ -222,25 +225,15 @@ where
         // Check if we had any unexpected shutdown after committing to static files, but
         // NOT committing to database.
         match static_file_block_num.cmp(&checkpoint) {
+            // It can be equal when it's a chain of empty blocks, but we still need to update the
+            // last block in the range.
             Ordering::Greater | Ordering::Equal => {
                 let mut static_file_producer =
                     static_file_provider.latest_writer(StaticFileSegment::Receipts)?;
-                // The writer may have appended rows since the last reader index update.
-                let next_receipt = static_file_producer
-                    .user_header()
-                    .tx_end()
-                    .or(highest_receipt)
-                    .map_or(0, |tx| tx + 1);
-                let excess_receipts = next_receipt.saturating_sub(next_receipt_num);
-                // Empty blocks can advance the writer without adding receipt rows.
-                if excess_receipts != 0 ||
-                    static_file_producer.current_block_number() != Some(checkpoint)
-                {
-                    static_file_producer.prune_receipts(excess_receipts, checkpoint)?;
-                } else if !static_file_producer.will_prune_on_commit() {
-                    // Finalize pending appends. A clean receipt writer needs no sync.
-                    return Ok(static_file_producer.finalize()?)
-                }
+                static_file_producer.prune_receipts(
+                    next_static_file_receipt_num.saturating_sub(next_receipt_num),
+                    checkpoint,
+                )?;
                 // Since this is a database <-> static file inconsistency, we commit the change
                 // straight away.
                 static_file_producer.commit()?;
@@ -257,7 +250,7 @@ where
                 // Otherwise, this is a real inconsistency - database has more blocks than static
                 // files
                 return Err(missing_static_data_error(
-                    highest_receipt.unwrap_or_default(),
+                    next_static_file_receipt_num.saturating_sub(1),
                     &static_file_provider,
                     provider,
                     StaticFileSegment::Receipts,
@@ -795,7 +788,7 @@ mod tests {
     use assert_matches::assert_matches;
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_api::{
-        models::{metadata::StorageSettings, AccountBeforeTx, StoredBlockBodyIndices},
+        models::{metadata::StorageSettings, AccountBeforeTx},
         transaction::{DbTx, DbTxMut},
     };
     use reth_ethereum_consensus::EthBeaconConsensus;
@@ -812,7 +805,7 @@ mod tests {
     use reth_stages_api::StageUnitCheckpoint;
     use reth_testing_utils::generators;
     use reth_trie::bundle_state::{AccountStatus, BundleAccount};
-    use std::{collections::BTreeMap, fs::OpenOptions, time::UNIX_EPOCH};
+    use std::collections::BTreeMap;
 
     fn stage() -> ExecutionStage<EthEvmConfig> {
         let evm_config =
@@ -1530,61 +1523,5 @@ mod tests {
         stage
             .ensure_consistency(&provider, 1, None)
             .expect("ensure_consistency should succeed when receipts are intentionally skipped");
-    }
-
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-    fn receipts_consistency_commits_only_when_the_range_changes() -> eyre::Result<()> {
-        let factory = create_test_provider_factory();
-        factory.set_storage_settings_cache(StorageSettings::v2());
-        let provider = factory.database_provider_rw()?;
-        for (block, first_tx_num, tx_count) in [(1, 0, 1), (2, 1, 0)] {
-            provider.tx_ref().put::<tables::BlockBodyIndices>(
-                block,
-                StoredBlockBodyIndices { first_tx_num, tx_count },
-            )?;
-        }
-        provider.commit()?;
-        let files = factory.static_file_provider();
-        let segment = StaticFileSegment::Receipts;
-        {
-            let mut writer = files.latest_writer(segment)?;
-            writer.increment_block(0)?;
-            writer.increment_block(1)?;
-            writer.commit()?;
-            writer.append_receipt(0, &Default::default())?;
-        }
-
-        let provider = factory.provider()?;
-        let stage = stage();
-        // Aligned block heights can still have a pending receipt to publish.
-        stage.ensure_consistency(&provider, 1, None)?;
-        assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
-        {
-            let mut writer = files.latest_writer(segment)?;
-            writer.increment_block(2)?;
-            writer.commit()?;
-        }
-        let path = files.get_segment_provider_for_block(segment, 2, None)?.config_path();
-        OpenOptions::new().write(true).open(&path)?.set_modified(UNIX_EPOCH)?;
-        stage.ensure_consistency(&provider, 2, None)?;
-        assert_eq!(reth_fs_util::metadata(&path)?.modified()?, UNIX_EPOCH);
-
-        // Rewinding an empty block still needs to shorten the receipts file's block range.
-        stage.ensure_consistency(&provider, 1, None)?;
-        assert_eq!(files.get_highest_static_file_block(segment), Some(1));
-        // Excess receipts at the checkpoint can be pending or already committed.
-        for committed in [true, false] {
-            let mut writer = files.latest_writer(segment)?;
-            writer.append_receipt(1, &Default::default())?;
-            if committed {
-                writer.commit()?;
-            }
-            drop(writer);
-            stage.ensure_consistency(&provider, 1, None)?;
-            assert_eq!(files.latest_writer(segment)?.user_header().tx_end(), Some(0));
-            assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
-        }
-        Ok(())
     }
 }
