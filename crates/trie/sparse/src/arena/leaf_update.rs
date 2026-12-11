@@ -24,7 +24,7 @@ use {
             branch_idx_spec, ext_key_len, head_linked, head_nibble, link_at, parent_branch_slot,
         },
         kv_proofs::{
-            anc, lemma_absent_root, lemma_fill_root_look, lemma_head_op_on_path,
+            ancestor, lemma_absent_root, lemma_fill_root_look, lemma_head_op_on_path,
             lemma_insert_child_look, lemma_lift, lemma_lift_req_simple, lemma_look_shape,
             lemma_remove_look, lemma_remove_on_path, lemma_split_lift_req, lemma_split_look,
             lemma_split_on_path, lemma_update_value_look, look, new_look, on_path, under,
@@ -364,7 +364,7 @@ pub(super) fn upsert_leaf_at(
                 lemma_fill_root_look(a0, *arena, h, nibbles(key), value@);
                 assert forall|x: nat| #[trigger] a0.nodes_view().contains_key(x) && !under(pm, x, h)
                     implies arena.nodes_view().contains_key(x) && arena.nodes_view()[x] == a0.nodes_view()[x] by {
-                    assert(anc(pm, x, x, 0));
+                    assert(ancestor(pm, x, x, 0));
                 }
                 lemma_lift_req_simple(a0, *arena, c0, dm, pm, n - 1);
                 lemma_lift(a0, *arena, c0, dm, pm, n - 1, c0.entries()[n - 1].idx(), Some(Some(value@)), 0);
@@ -387,7 +387,7 @@ pub(super) fn upsert_leaf_at(
                 lemma_update_value_look(a0, *arena, c0, value@);
                 assert forall|x: nat| #[trigger] a0.nodes_view().contains_key(x) && !under(pm, x, h)
                     implies arena.nodes_view().contains_key(x) && arena.nodes_view()[x] == a0.nodes_view()[x] by {
-                    assert(anc(pm, x, x, 0));
+                    assert(ancestor(pm, x, x, 0));
                 }
                 lemma_lift_req_simple(a0, *arena, c0, dm, pm, n - 1);
                 lemma_lift(a0, *arena, c0, dm, pm, n - 1, c0.entries()[n - 1].idx(), Some(Some(value@)), 0);
@@ -455,10 +455,10 @@ pub(super) fn upsert_leaf_at(
                 lemma_insert_child_look(a0, *arena, c0, dm, pm, child_nibble, _new_leaf, value@);
                 assert forall|x: nat| #[trigger] a0.nodes_view().contains_key(x) && !under(pm, x, h)
                     implies arena.nodes_view().contains_key(x) && arena.nodes_view()[x] == a0.nodes_view()[x] by {
-                    assert(anc(pm, x, x, 0));
+                    assert(ancestor(pm, x, x, 0));
                     if x == b && b != h {
-                        assert(anc(pm, h, h, 0));
-                        assert(anc(pm, b, h, 1));
+                        assert(ancestor(pm, h, h, 0));
+                        assert(ancestor(pm, b, h, 1));
                     }
                 }
                 lemma_lift_req_simple(a0, *arena, c0, dm, pm, n - 1);

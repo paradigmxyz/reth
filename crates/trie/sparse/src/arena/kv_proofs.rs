@@ -84,42 +84,42 @@ pub(super) open spec fn look(a: NodeArena, i: nat, key: Seq<u8>) -> Option<Optio
 }
 
 /// `y` is `x` or one of its first `n` ancestors in the parent map `pm`.
-pub(super) open spec fn anc(pm: IMap<nat, nat>, x: nat, y: nat, n: nat) -> bool
+pub(super) open spec fn ancestor(pm: IMap<nat, nat>, x: nat, y: nat, n: nat) -> bool
     decreases n,
 {
-    x == y || (n > 0 && pm.contains_key(x) && anc(pm, pm[x], y, (n - 1) as nat))
+    x == y || (n > 0 && pm.contains_key(x) && ancestor(pm, pm[x], y, (n - 1) as nat))
 }
 
 /// `x` lies in the subtree of `y`: `y` is `x` or one of its ancestors.
 pub(super) open spec fn under(pm: IMap<nat, nat>, x: nat, y: nat) -> bool {
-    exists|n: nat| #[trigger] anc(pm, x, y, n)
+    exists|n: nat| #[trigger] ancestor(pm, x, y, n)
 }
 
-pub(super) proof fn lemma_anc_trans(pm: IMap<nat, nat>, x: nat, y: nat, z: nat, n: nat, m: nat)
+pub(super) proof fn lemma_ancestor_trans(pm: IMap<nat, nat>, x: nat, y: nat, z: nat, n: nat, m: nat)
     requires
-        anc(pm, x, y, n),
-        anc(pm, y, z, m),
+        ancestor(pm, x, y, n),
+        ancestor(pm, y, z, m),
     ensures
-        anc(pm, x, z, n + m),
+        ancestor(pm, x, z, n + m),
     decreases n,
 {
     if x == y {
-        lemma_anc_mono(pm, y, z, m, n + m);
+        lemma_ancestor_mono(pm, y, z, m, n + m);
     } else {
-        lemma_anc_trans(pm, pm[x], y, z, (n - 1) as nat, m);
+        lemma_ancestor_trans(pm, pm[x], y, z, (n - 1) as nat, m);
     }
 }
 
-pub(super) proof fn lemma_anc_mono(pm: IMap<nat, nat>, x: nat, y: nat, n: nat, m: nat)
+pub(super) proof fn lemma_ancestor_mono(pm: IMap<nat, nat>, x: nat, y: nat, n: nat, m: nat)
     requires
-        anc(pm, x, y, n),
+        ancestor(pm, x, y, n),
         n <= m,
     ensures
-        anc(pm, x, y, m),
+        ancestor(pm, x, y, m),
     decreases n,
 {
     if x != y {
-        lemma_anc_mono(pm, pm[x], y, (n - 1) as nat, (m - 1) as nat);
+        lemma_ancestor_mono(pm, pm[x], y, (n - 1) as nat, (m - 1) as nat);
     }
 }
 
@@ -131,11 +131,11 @@ pub(super) proof fn lemma_under_child(pm: IMap<nat, nat>, child: nat, p: nat)
     ensures
         forall|x: nat| #[trigger] under(pm, x, child) ==> under(pm, x, p),
 {
-    assert(anc(pm, p, p, 0));
-    assert(anc(pm, child, p, 1));
+    assert(ancestor(pm, p, p, 0));
+    assert(ancestor(pm, child, p, 1));
     assert forall|x: nat| #[trigger] under(pm, x, child) implies under(pm, x, p) by {
-        let n = choose|n: nat| #[trigger] anc(pm, x, child, n);
-        lemma_anc_trans(pm, x, child, p, n, 1);
+        let n = choose|n: nat| #[trigger] ancestor(pm, x, child, n);
+        lemma_ancestor_trans(pm, x, child, p, n, 1);
     }
 }
 
@@ -158,7 +158,7 @@ pub(super) proof fn lemma_look_frame(
         look(a2, c, key) == look(a, c, key),
     decreases key.len(), look_rank(a, c),
 {
-    assert(anc(pm, c, c, 0));
+    assert(ancestor(pm, c, c, 0));
     assert(under(pm, c, c));
     assert(shape_eq(a.nodes_view()[c], a2.nodes_view()[c]));
     assert(node_shape(a, dm, c));
@@ -168,7 +168,7 @@ pub(super) proof fn lemma_look_frame(
             let ek = nibbles(k);
             if key.len() >= ek.len() && key.take(ek.len() as int) == ek {
                 lemma_under_child(pm, b.slot(), c);
-                assert(anc(pm, b.slot(), b.slot(), 0));
+                assert(ancestor(pm, b.slot(), b.slot(), 0));
                 assert(under(pm, b.slot(), b.slot()));
                 assert(shape_eq(a.nodes_view()[b.slot()], a2.nodes_view()[b.slot()]));
                 lemma_look_frame(a, a2, dm, pm, b.slot(), key.skip(ek.len() as int));
@@ -611,7 +611,7 @@ pub(super) proof fn lemma_chain(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>
     requires
         upd_inv(a, c, dm, pm),
         0 <= i < c.entries().len(),
-        anc(pm, c.entries()[i].idx().slot(), y, f),
+        ancestor(pm, c.entries()[i].idx().slot(), y, f),
     ensures
         in_stack_upto(a, c, y, i),
     decreases i,
@@ -624,7 +624,7 @@ pub(super) proof fn lemma_chain(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>
     } else {
         lemma_stack_parents(a, c, dm, pm, i);
         let bb = eb(a, c, i - 1);
-        assert(anc(pm, bb, y, (f - 1) as nat));
+        assert(ancestor(pm, bb, y, (f - 1) as nat));
         if bb == y {
             assert(stack_has(a, c, i - 1, y));
         } else if bb == s[i - 1].idx().slot() {
@@ -632,7 +632,7 @@ pub(super) proof fn lemma_chain(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>
             let i2 = choose|i2: int| 0 <= i2 <= i - 1 && #[trigger] stack_has(a, c, i2, y);
             assert(stack_has(a, c, i2, y));
         } else {
-            assert(anc(pm, s[i - 1].idx().slot(), y, (f - 2) as nat));
+            assert(ancestor(pm, s[i - 1].idx().slot(), y, (f - 2) as nat));
             lemma_chain(a, c, dm, pm, i - 1, y, (f - 2) as nat);
             let i2 = choose|i2: int| 0 <= i2 <= i - 1 && #[trigger] stack_has(a, c, i2, y);
             assert(stack_has(a, c, i2, y));
@@ -641,20 +641,20 @@ pub(super) proof fn lemma_chain(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>
 }
 
 /// Two ancestors of the same node are ancestors of one another.
-pub(super) proof fn lemma_anc_cmp(pm: IMap<nat, nat>, x: nat, y: nat, z: nat, n: nat, m: nat)
+pub(super) proof fn lemma_ancestor_cmp(pm: IMap<nat, nat>, x: nat, y: nat, z: nat, n: nat, m: nat)
     requires
-        anc(pm, x, y, n),
-        anc(pm, x, z, m),
+        ancestor(pm, x, y, n),
+        ancestor(pm, x, z, m),
     ensures
         under(pm, y, z) || under(pm, z, y),
     decreases n,
 {
     if x == y {
-        assert(anc(pm, y, z, m));
+        assert(ancestor(pm, y, z, m));
     } else if x == z {
-        assert(anc(pm, z, y, n));
+        assert(ancestor(pm, z, y, n));
     } else {
-        lemma_anc_cmp(pm, pm[x], y, z, (n - 1) as nat, (m - 1) as nat);
+        lemma_ancestor_cmp(pm, pm[x], y, z, (n - 1) as nat, (m - 1) as nat);
     }
 }
 
@@ -749,7 +749,7 @@ pub(super) proof fn lemma_offpath_look(
     assert(child_shape(a, dm, b, small_items(br.children)[kk]));
     assert(node_parents(a, pm, b));
     // No entry, nor an entry's branch, lies under `cp`.
-    assert forall|i: int, f: nat| 0 <= i < s.len() && #[trigger] anc(pm, s[i].idx().slot(), cp, f) implies false by {
+    assert forall|i: int, f: nat| 0 <= i < s.len() && #[trigger] ancestor(pm, s[i].idx().slot(), cp, f) implies false by {
         lemma_chain(a, c, dm, pm, i, cp, f);
         let i2 = choose|i2: int| 0 <= i2 <= i && #[trigger] stack_has(a, c, i2, cp);
         lemma_offpath_distinct(a, c, dm, pm, j, kk, i2);
@@ -757,18 +757,18 @@ pub(super) proof fn lemma_offpath_look(
     let st = s[t].idx().slot();
     assert forall|x: nat| #[trigger] under(pm, x, cp) && a.nodes_view().contains_key(x)
         implies a2.nodes_view().contains_key(x) && a2.nodes_view()[x] == a.nodes_view()[x] by {
-        let f = choose|f: nat| #[trigger] anc(pm, x, cp, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, x, cp, f);
         if under(pm, x, st) {
-            let g = choose|g: nat| #[trigger] anc(pm, x, st, g);
-            lemma_anc_cmp(pm, x, cp, st, f, g);
+            let g = choose|g: nat| #[trigger] ancestor(pm, x, st, g);
+            lemma_ancestor_cmp(pm, x, cp, st, f, g);
             if under(pm, st, cp) {
-                let h = choose|h: nat| #[trigger] anc(pm, st, cp, h);
-                assert(anc(pm, s[t].idx().slot(), cp, h));
+                let h = choose|h: nat| #[trigger] ancestor(pm, st, cp, h);
+                assert(ancestor(pm, s[t].idx().slot(), cp, h));
             } else {
-                let h = choose|h: nat| #[trigger] anc(pm, cp, st, h);
+                let h = choose|h: nat| #[trigger] ancestor(pm, cp, st, h);
                 lemma_offpath_distinct(a, c, dm, pm, j, kk, t);
                 assert(cp != st);
-                assert(anc(pm, b, st, (h - 1) as nat));
+                assert(ancestor(pm, b, st, (h - 1) as nat));
                 lemma_entry_depth(a, c, dm, pm, j, t);
                 lemma_plen_step(a, c, dm, pm, j);
                 assert(node_shape(a, dm, s[j].idx().slot()));
@@ -780,7 +780,7 @@ pub(super) proof fn lemma_offpath_look(
                     }
                     assert(dm[b] < s[t].plen());
                     assert(b != st);
-                    assert(anc(pm, s[j].idx().slot(), st, (h - 2) as nat));
+                    assert(ancestor(pm, s[j].idx().slot(), st, (h - 2) as nat));
                     lemma_chain(a, c, dm, pm, j, st, (h - 2) as nat);
                 }
                 let i2 = choose|i2: int| 0 <= i2 <= j && #[trigger] stack_has(a, c, i2, st);
@@ -796,12 +796,12 @@ pub(super) proof fn lemma_offpath_look(
         if in_stack_upto(a, c, x, t - 1) {
             let i2 = choose|i2: int| 0 <= i2 <= t - 1 && #[trigger] stack_has(a, c, i2, x);
             if x == s[i2].idx().slot() {
-                assert(anc(pm, s[i2].idx().slot(), cp, f));
+                assert(ancestor(pm, s[i2].idx().slot(), cp, f));
             } else {
                 lemma_stack_parents(a, c, dm, pm, i2 + 1);
                 lemma_offpath_distinct(a, c, dm, pm, j, kk, i2);
                 assert(x != s[i2].idx().slot());
-                assert(anc(pm, s[i2].idx().slot(), cp, (f - 1) as nat));
+                assert(ancestor(pm, s[i2].idx().slot(), cp, (f - 1) as nat));
             }
         }
     }
@@ -1080,7 +1080,7 @@ pub(super) proof fn lemma_stack_not_under(a: NodeArena, c: ArenaCursor, dm: IMap
     let s = c.entries();
     let st = s[t].idx().slot();
     lemma_stack_parents(a, c, dm, pm, j + 1);
-    assert forall|i: int, f: nat| 0 <= i <= j && #[trigger] anc(pm, s[i].idx().slot(), st, f) implies false by {
+    assert forall|i: int, f: nat| 0 <= i <= j && #[trigger] ancestor(pm, s[i].idx().slot(), st, f) implies false by {
         lemma_chain(a, c, dm, pm, i, st, f);
         let i2 = choose|i2: int| 0 <= i2 <= i && #[trigger] stack_has(a, c, i2, st);
         lemma_entry_depth(a, c, dm, pm, i2, t);
@@ -1091,10 +1091,10 @@ pub(super) proof fn lemma_stack_not_under(a: NodeArena, c: ArenaCursor, dm: IMap
         }
     }
     if under(pm, s[j].idx().slot(), st) {
-        let f = choose|f: nat| #[trigger] anc(pm, s[j].idx().slot(), st, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, s[j].idx().slot(), st, f);
     }
     if under(pm, eb(a, c, j), st) {
-        let f = choose|f: nat| #[trigger] anc(pm, eb(a, c, j), st, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, eb(a, c, j), st, f);
         lemma_entry_depth(a, c, dm, pm, j, t);
         lemma_plen_step(a, c, dm, pm, j);
         assert(node_shape(a, dm, s[j].idx().slot()));
@@ -1103,7 +1103,7 @@ pub(super) proof fn lemma_stack_not_under(a: NodeArena, c: ArenaCursor, dm: IMap
         }
         if eb(a, c, j) != s[j].idx().slot() {
             assert(eb(a, c, j) != st);
-            assert(anc(pm, s[j].idx().slot(), st, (f - 1) as nat));
+            assert(ancestor(pm, s[j].idx().slot(), st, (f - 1) as nat));
         }
     }
 }
@@ -1201,19 +1201,19 @@ pub(super) proof fn lemma_headchild_frame(
             }
         }
     }
-    assert forall|f: nat| #[trigger] anc(pm, h, cp, f) implies false by {
+    assert forall|f: nat| #[trigger] ancestor(pm, h, cp, f) implies false by {
         lemma_chain(a, c, dm, pm, n - 1, cp, f);
         let i2 = choose|i2: int| 0 <= i2 <= n - 1 && #[trigger] stack_has(a, c, i2, cp);
     }
     assert forall|x: nat| #[trigger] under(pm, x, cp) && a.nodes_view().contains_key(x)
         implies a2.nodes_view().contains_key(x) && shape_eq(a.nodes_view()[x], a2.nodes_view()[x]) by {
-        let f = choose|f: nat| #[trigger] anc(pm, x, cp, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, x, cp, f);
         if x == h {
-            assert(anc(pm, h, cp, f));
+            assert(ancestor(pm, h, cp, f));
         }
         if x == b && b != h {
             assert(x != cp);
-            assert(anc(pm, h, cp, (f - 1) as nat));
+            assert(ancestor(pm, h, cp, (f - 1) as nat));
         }
     }
     lemma_look_frame(a, a2, dm, pm, cp, key);
@@ -1365,7 +1365,7 @@ pub(super) proof fn lemma_deep(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>,
         stack_has(a, c, i, y),
         dm.contains_key(z),
         dm[z] > c.entries()[i].plen() + short_key_of(a.nodes_view()[c.entries()[i].idx().slot()]).len(),
-        anc(pm, y, z, f),
+        ancestor(pm, y, z, f),
     ensures
         false,
 {
@@ -1379,7 +1379,7 @@ pub(super) proof fn lemma_deep(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>,
     if y != x {
         assert(y == eb(a, c, i));
         assert(y != z);
-        assert(anc(pm, x, z, (f - 1) as nat));
+        assert(ancestor(pm, x, z, (f - 1) as nat));
         g = (f - 1) as nat;
     }
     lemma_chain(a, c, dm, pm, i, z, g);
@@ -1414,17 +1414,17 @@ pub(super) proof fn lemma_head_not_under(a: NodeArena, c: ArenaCursor, dm: IMap<
         lemma_plen_step(a, c, dm, pm, n - 2);
         assert(stack_has(a, c, n - 2, eb(a, c, n - 2)));
         if under(pm, eb(a, c, n - 2), z) {
-            let f = choose|f: nat| #[trigger] anc(pm, eb(a, c, n - 2), z, f);
+            let f = choose|f: nat| #[trigger] ancestor(pm, eb(a, c, n - 2), z, f);
             lemma_deep(a, c, dm, pm, n - 2, eb(a, c, n - 2), z, f);
         }
     }
     if under(pm, h, z) {
-        let f = choose|f: nat| #[trigger] anc(pm, h, z, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, h, z, f);
         assert(h != z);
         if n == 1 {
             assert(!pm.contains_key(s[0].idx().slot()));
         } else {
-            assert(anc(pm, eb(a, c, n - 2), z, (f - 1) as nat));
+            assert(ancestor(pm, eb(a, c, n - 2), z, (f - 1) as nat));
             lemma_deep(a, c, dm, pm, n - 2, eb(a, c, n - 2), z, (f - 1) as nat);
         }
     }
@@ -1616,8 +1616,8 @@ pub(super) proof fn lemma_split_old_look(
                     assert(child_shape(a, dm, csl, small_items(bri.children)[kk]));
                     lemma_head_not_under(a, c, dm, pm, ch);
                     if under(pm, csl, ch) {
-                        let f = choose|f: nat| #[trigger] anc(pm, csl, ch, f);
-                        assert(anc(pm, h, ch, (f - 1) as nat));
+                        let f = choose|f: nat| #[trigger] ancestor(pm, csl, ch, f);
+                        assert(ancestor(pm, h, ch, (f - 1) as nat));
                     }
                 }
                 assert forall|kk: int, y: nat| 0 <= kk < small_items(bri.children).len()
@@ -1832,9 +1832,9 @@ pub(super) proof fn lemma_split_lift_req(
     assert(!a.nodes_view().contains_key(n.slot()) || (moved && n.slot() == cs));
     assert(!a.nodes_view().contains_key(bi) || (moved && bi == cs));
     assert(!a.nodes_view().contains_key(li) || (moved && li == cs));
-    assert(anc(pm, h, h, 0));
+    assert(ancestor(pm, h, h, 0));
     if cs != h {
-        assert(anc(pm, cs, h, 1));
+        assert(ancestor(pm, cs, h, 1));
     }
     if len > 1 {
         lemma_stack_parents(a, c, dm, pm, t);
@@ -1888,7 +1888,7 @@ pub(super) proof fn lemma_child_not_under(a: NodeArena, c: ArenaCursor, dm: IMap
         !under(pm, y, z),
 {
     if under(pm, y, z) {
-        let f = choose|f: nat| #[trigger] anc(pm, y, z, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, y, z, f);
         lemma_deep(a, c, dm, pm, i, pm[y], z, (f - 1) as nat);
     }
 }
@@ -2037,11 +2037,11 @@ pub(super) proof fn lemma_remove_keep_look(
                             assert forall|y: nat| #[trigger] under(pm, y, z) && a.nodes_view().contains_key(y)
                                 implies a2.nodes_view().contains_key(y) && shape_eq(a.nodes_view()[y], a2.nodes_view()[y]) by {
                                 if y == b {
-                                    let f = choose|f: nat| #[trigger] anc(pm, y, z, f);
+                                    let f = choose|f: nat| #[trigger] ancestor(pm, y, z, f);
                                     lemma_deep(a, c, dm, pm, n - 2, b, z, f);
                                 }
                                 if y == pe {
-                                    let f = choose|f: nat| #[trigger] anc(pm, y, z, f);
+                                    let f = choose|f: nat| #[trigger] ancestor(pm, y, z, f);
                                     lemma_deep(a, c, dm, pm, n - 2, pe, z, f);
                                 }
                                 lemma_shape_eq_refl(a.nodes_view()[y]);
@@ -2307,11 +2307,11 @@ pub(super) proof fn lemma_collapse_frame(
     lemma_child_not_under(a, c, dm, pm, n - 2, h, z);
     lemma_child_not_under(a, c, dm, pm, n - 2, ch, z);
     if under(pm, b, z) {
-        let f = choose|f: nat| #[trigger] anc(pm, b, z, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, b, z, f);
         lemma_deep(a, c, dm, pm, n - 2, b, z, f);
     }
     if under(pm, pe, z) {
-        let f = choose|f: nat| #[trigger] anc(pm, pe, z, f);
+        let f = choose|f: nat| #[trigger] ancestor(pm, pe, z, f);
         lemma_deep(a, c, dm, pm, n - 2, pe, z, f);
     }
     if n > 2 {
@@ -2326,7 +2326,7 @@ pub(super) proof fn lemma_collapse_frame(
             assert(a1.nodes_view()[s[n - 3].idx().slot()] == a.nodes_view()[s[n - 3].idx().slot()]);
         }
         if under(pm, eb(a, c, n - 3), z) {
-            let f = choose|f: nat| #[trigger] anc(pm, eb(a, c, n - 3), z, f);
+            let f = choose|f: nat| #[trigger] ancestor(pm, eb(a, c, n - 3), z, f);
             lemma_deep(a, c, dm, pm, n - 3, eb(a, c, n - 3), z, f);
         }
     }
@@ -2550,16 +2550,16 @@ pub(super) proof fn lemma_collapse_lift_req(
     assert(node_shape(a, dm, ch));
     assert(node_parents(a, pm, ch));
     assert(node_parents(a, pm, pe));
-    assert(anc(pm, pe, pe, 0));
+    assert(ancestor(pm, pe, pe, 0));
     if b != pe {
-        assert(anc(pm, b, pe, 1));
+        assert(ancestor(pm, b, pe, 1));
     }
     assert(under(pm, b, pe));
-    let fb = choose|f: nat| #[trigger] anc(pm, b, pe, f);
-    assert(anc(pm, h, pe, fb + 1));
-    assert(anc(pm, ch, pe, fb + 1));
+    let fb = choose|f: nat| #[trigger] ancestor(pm, b, pe, f);
+    assert(ancestor(pm, h, pe, fb + 1));
+    assert(ancestor(pm, ch, pe, fb + 1));
     if let ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xi), .. } = oc {
-        assert(anc(pm, xi.slot(), pe, fb + 2));
+        assert(ancestor(pm, xi.slot(), pe, fb + 2));
     }
     if n > 2 {
         lemma_stack_parents(a, c, dm, pm, t);
@@ -2660,15 +2660,15 @@ pub(super) proof fn lemma_remove_look(
             let pe = s[n - 2].idx().slot();
             lemma_stack_parents(a, c, dm, pm, n - 1);
             assert(node_parents(a, pm, pe));
-            assert(anc(pm, pe, pe, 0));
+            assert(ancestor(pm, pe, pe, 0));
             if b != pe {
-                assert(anc(pm, b, pe, 1));
+                assert(ancestor(pm, b, pe, 1));
             }
-            let fb = choose|f: nat| #[trigger] anc(pm, b, pe, f);
-            assert(anc(pm, s[n - 1].idx().slot(), pe, fb + 1));
+            let fb = choose|f: nat| #[trigger] ancestor(pm, b, pe, f);
+            assert(ancestor(pm, s[n - 1].idx().slot(), pe, fb + 1));
             assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && !under(pm, x, pe)
                 implies a2.nodes_view().contains_key(x) && a2.nodes_view()[x] == a.nodes_view()[x] by {
-                assert(anc(pm, x, x, 0));
+                assert(ancestor(pm, x, x, 0));
             }
             lemma_lift_req_simple(a, a2, c, dm, pm, n - 2);
             lemma_lift(a, a2, c, dm, pm, n - 2, s[n - 2].idx(), Some(None), 0);
