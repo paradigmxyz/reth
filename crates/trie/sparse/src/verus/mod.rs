@@ -91,6 +91,11 @@ pub struct ExFixedBytes<const N: usize>(alloy_primitives::FixedBytes<N>);
 #[verifier::external_body]
 pub struct ExLeafUpdate(crate::LeafUpdate);
 
+/// Opaque: the revealed parent of a proof target, which verified code only passes on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExProofV2TargetParent(reth_trie_common::ProofV2TargetParent);
+
 /// Opaque: the trie updates recorded while hashing.
 #[verifier::external_type_specification]
 #[verifier::external_body]
