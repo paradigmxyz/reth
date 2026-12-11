@@ -1779,6 +1779,8 @@ mod tests {
         let headers = headers.unwrap();
         assert_eq!(headers, vec![p0]);
         assert_eq!(headers.capacity(), headers.len());
+        // Headers already returned still count as progress.
+        assert_eq!(downloader.sync_progress(), Some(headers[0].number));
 
         let headers = downloader.next().await.unwrap();
         let headers = headers.unwrap();
