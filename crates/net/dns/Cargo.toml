@@ -32,7 +32,6 @@ tokio-stream.workspace = true
 hickory-resolver = { workspace = true, features = ["tokio"] }
 
 # misc
-dashmap = { workspace = true, features = ["inline"] }
 data-encoding.workspace = true
 hashlink.workspace = true
 thiserror.workspace = true
@@ -66,5 +65,5 @@ serde = [
     "secp256k1/serde",
     "hickory-resolver/serde",
     "reth-ethereum-forks/serde",
-    "dashmap/serde",
+    "reth-concurrency/dashmap-serde",
 ]

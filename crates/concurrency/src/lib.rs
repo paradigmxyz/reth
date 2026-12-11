@@ -15,7 +15,7 @@ use rayon as _;
 use once_cell as _;
 
 #[cfg(all(feature = "fuzz", not(dst)))]
-use {either as _, shuttle as _, shuttle_parking_lot as _, shuttle_sync as _};
+use {either as _, indexmap as _, shuttle as _, shuttle_parking_lot as _, shuttle_sync as _};
 
 pub mod sync;
 
