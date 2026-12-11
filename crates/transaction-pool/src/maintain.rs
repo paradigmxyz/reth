@@ -762,7 +762,17 @@ fn restore_pool_transaction<T: EthPoolTransaction>(
     if !tx.is_eip4844() {
         return T::try_from_consensus(tx).ok()
     }
-    let sidecar = reth_fs_util::read(blobs_dir.join(tx.tx_hash().to_string())).ok()?;
+    let sidecar = match reth_fs_util::read(blobs_dir.join(tx.tx_hash().to_string())) {
+        Ok(sidecar) => sidecar,
+        // A sidecar is missing if the shutdown ended before it was written.
+        Err(FsPathError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return None
+        }
+        Err(err) => {
+            warn!(target: "txpool", %err, "Failed to read saved blob sidecar");
+            return None
+        }
+    };
     StoredSidecar::decode(&sidecar).ok()?.into_pool_transaction(tx)
 }
 
@@ -991,6 +1001,31 @@ mod tests {
         assert!(restored.get_blob(full_hash).unwrap().is_some());
         assert!(!path.exists());
         assert!(!blobs_backup_dir(&path).exists());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn backup_saves_recoverable_cells_without_rebuilding_blobs() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let mask = BlobCellMask::DATA_COLUMNS;
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let blob_store =
+            DiskFileBlobStore::open(dir.path().join("store"), Default::default()).unwrap();
+        blob_store.insert_cells(hash, sample).unwrap();
+
+        let backup = dir.path().join("backup");
+        save_sidecar(&blob_store, &backup, hash);
+        let saved =
+            StoredSidecar::decode(&fs::read(backup.join(hash.to_string())).unwrap()).unwrap();
+        assert!(matches!(saved, StoredSidecar::Cells(cells) if cells.mask() == mask));
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
