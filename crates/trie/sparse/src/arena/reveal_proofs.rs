@@ -14,7 +14,7 @@ use super::{
     root_proofs::{
         branch_ref, branchy, has, hid_fact, key_in, lemma_branchy, lemma_cat_nibbles,
         lemma_cons_nibbles, lemma_ext_parts_prefix, lemma_single, lemma_slots_eq, lemma_sub_empty,
-        lemma_sub_sub, map_slot, mpt_ref, nonempty, single, sub, ext_parts, Kv,
+        lemma_sub_sub, map_slot, mpt_ref, nonempty, single, sub, ext_parts, the_nib, Kv,
     },
     ArenaSparseNode, ExtensionChild, NodeArena,
 };
@@ -51,7 +51,7 @@ pub(super) open spec fn node_ok(t: TrieNode, m: Kv, l: nat) -> bool {
         },
         TrieNode::Extension(e) => {
             let ek = nibbles(e.key);
-            &&& ek.len() > 0
+            &&& 0 < ek.len() < l
             &&& forall|k: Seq<u8>| #[trigger] key_in(m, l, k) ==> k.take(ek.len() as int) == ek
             &&& branchy(sub(m, ek), (l - ek.len()) as nat)
             &&& rlp_node_bytes(e.child) == branch_ref(sub(m, ek), (l - ek.len()) as nat)
@@ -274,6 +274,271 @@ pub(super) proof fn lemma_new_look(a: NodeArena, ci: nat, t: TrieNode, ext: Opti
         },
         TrieNode::EmptyRoot => {},
     }
+}
+
+
+/// `t` is the position of a node of the canonical MPT holding `m`'s keys of length `l`: the root,
+/// an extension's branch, or a branch's child, and so on down.
+pub(super) open spec fn npos(m: Kv, l: nat, t: Seq<u8>) -> bool
+    decreases t.len(),
+{
+    if !nonempty(m, l) {
+        false
+    } else if t.len() == 0 {
+        true
+    } else if single(m, l) {
+        false
+    } else {
+        let e = if branchy(m, l) { Seq::<u8>::empty() } else { ext_parts(m, l).0 };
+        if t == e && e.len() > 0 {
+            true
+        } else if t.len() > e.len() && t.take(e.len() as int) == e {
+            let x = t[e.len() as int];
+            &&& x < 16
+            &&& has(sub(m, e), (l - e.len()) as nat, x as nat)
+            &&& npos(sub(m, e.push(x)), (l - e.len() - 1) as nat, t.skip((e.len() + 1) as int))
+        } else {
+            false
+        }
+    }
+}
+
+/// Every key of a map with keys under one nibble only starts with it.
+proof fn lemma_one_nib(m: Kv, l: nat, n: nat, k: Seq<u8>)
+    requires
+        !branchy(m, l),
+        has(m, l, n),
+        key_in(m, l, k),
+        l > 0,
+    ensures
+        k[0] as nat == n,
+{
+    lemma_key_has(m, l, k);
+    if k[0] as nat != n {
+        assert(has(m, l, k[0] as nat) && has(m, l, n));
+        assert(branchy(m, l));
+    }
+}
+
+/// A map of two or more keys that do not all start differently is an extension: its keys share
+/// the nonempty prefix `ext_parts` names, with a branch below.
+pub(super) proof fn lemma_ext_parts_facts(m: Kv, l: nat)
+    requires
+        nonempty(m, l),
+        !single(m, l),
+        !branchy(m, l),
+    ensures
+        ext_parts(m, l).0.len() >= 1,
+        ext_parts(m, l).0.len() < l,
+        is_nibbles(ext_parts(m, l).0),
+        forall|k: Seq<u8>| #[trigger] key_in(m, l, k) ==> k.take(ext_parts(m, l).0.len() as int) == ext_parts(m, l).0,
+        branchy(sub(m, ext_parts(m, l).0), (l - ext_parts(m, l).0.len()) as nat),
+        ext_parts(m, l).1 == branch_ref(sub(m, ext_parts(m, l).0), (l - ext_parts(m, l).0.len()) as nat),
+    decreases l,
+{
+    let k0 = choose|k: Seq<u8>| #[trigger] key_in(m, l, k);
+    let k1 = choose|k: Seq<u8>| key_in(m, l, k) && k != k0;
+    if l == 0 {
+        assert(k0 =~= k1);
+    }
+    lemma_key_has(m, l, k0);
+    let n = the_nib(m, l);
+    assert(has(m, l, n));
+    let p = seq![n as u8];
+    let m1 = sub(m, p);
+    let l1 = (l - 1) as nat;
+    lemma_one_nib(m, l, n, k0);
+    lemma_one_nib(m, l, n, k1);
+    lemma_key_has(m, l, k1);
+    assert(seq![k0[0]] + k0.skip(1) =~= k0);
+    assert(seq![k1[0]] + k1.skip(1) =~= k1);
+    assert(k0.skip(1) != k1.skip(1));
+    assert(key_in(m1, l1, k0.skip(1)));
+    assert(key_in(m1, l1, k1.skip(1)));
+    assert(!single(m1, l1));
+    assert(n < 16);
+    if branchy(m1, l1) {
+        lemma_branchy(m1, l1);
+        assert(ext_parts(m, l).0 =~= p + Seq::<u8>::empty());
+        assert forall|k: Seq<u8>| #[trigger] key_in(m, l, k) implies k.take(1) == p by {
+            lemma_one_nib(m, l, n, k);
+            assert(k.take(1) =~= seq![k[0]]);
+        }
+    } else {
+        lemma_ext_parts_facts(m1, l1);
+        let e1 = ext_parts(m1, l1).0;
+        let e = p + e1;
+        assert(ext_parts(m, l).0 == e);
+        lemma_cons_nibbles(n, e1);
+        lemma_sub_sub(m, p, e1);
+        assert forall|k: Seq<u8>| #[trigger] key_in(m, l, k) implies k.take(e.len() as int) == e by {
+            lemma_one_nib(m, l, n, k);
+            lemma_key_has(m, l, k);
+            assert(key_in(m1, l1, k.skip(1)));
+            assert(k.skip(1).take(e1.len() as int) == e1);
+            assert(k.take(e.len() as int) =~= seq![k[0]] + k.skip(1).take(e1.len() as int));
+        }
+    }
+}
+
+/// The node an extension proof describes: its key is `ext_parts`'s prefix, and its reference is
+/// the map's.
+pub(super) proof fn lemma_ext_shape(m: Kv, l: nat, ek: Seq<u8>)
+    requires
+        0 < ek.len() < l,
+        is_nibbles(ek),
+        forall|k: Seq<u8>| #[trigger] key_in(m, l, k) ==> k.take(ek.len() as int) == ek,
+        branchy(sub(m, ek), (l - ek.len()) as nat),
+    ensures
+        ek.len() < l,
+        nonempty(m, l),
+        !single(m, l),
+        !branchy(m, l),
+        ext_parts(m, l).0 == ek,
+        mpt_ref(m, l) == ext_wrap(ek, branch_ref(sub(m, ek), (l - ek.len()) as nat)),
+{
+    let l2 = (l - ek.len()) as nat;
+    lemma_branchy(sub(m, ek), l2);
+    assert(l2 > 0);
+    lemma_ext_parts_prefix(m, l, ek);
+    if branchy(m, l) {
+        let (n1, n2) = choose|n1: nat, n2: nat| n1 != n2 && #[trigger] has(m, l, n1) && #[trigger] has(m, l, n2);
+        let k1 = super::root_proofs::lemma_has_key(m, l, n1);
+        let k2 = super::root_proofs::lemma_has_key(m, l, n2);
+        assert(k1.take(ek.len() as int)[0] == k1[0]);
+        assert(k2.take(ek.len() as int)[0] == k2[0]);
+    }
+}
+
+/// A position in a canonical MPT, then a position in the MPT below it, is a position.
+pub(super) proof fn lemma_npos_cat(m: Kv, l: nat, t: Seq<u8>, t2: Seq<u8>)
+    requires
+        npos(m, l, t),
+        npos(sub(m, t), (l - t.len()) as nat, t2),
+    ensures
+        npos(m, l, t + t2),
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        assert(t + t2 =~= t2);
+        lemma_sub_empty(m);
+        assert(t =~= Seq::<u8>::empty());
+    } else {
+        let e = if branchy(m, l) { Seq::<u8>::empty() } else { ext_parts(m, l).0 };
+        if !branchy(m, l) {
+            lemma_ext_parts_facts(m, l);
+        }
+        let tt = t + t2;
+        assert(tt.take(t.len() as int) =~= t);
+        if t == e && e.len() > 0 {
+            let m1 = sub(m, e);
+            let l1 = (l - e.len()) as nat;
+            if t2.len() > 0 {
+                assert(branchy(m1, l1));
+                lemma_branchy(m1, l1);
+                assert(!single(m1, l1));
+                let x = t2[0];
+                lemma_sub_empty(m1);
+                assert(Seq::<u8>::empty().push(x) =~= seq![x]);
+                assert(t2.take(0) =~= Seq::<u8>::empty());
+                assert(tt.take(e.len() as int) =~= e);
+                assert(tt[e.len() as int] == x);
+                assert(e.push(x) =~= e + seq![x]);
+                lemma_sub_sub(m, e, seq![x]);
+                assert(tt.skip((e.len() + 1) as int) =~= t2.skip(1));
+            } else {
+                assert(tt =~= t);
+            }
+        } else {
+            let x = t[e.len() as int];
+            let ex = e.push(x);
+            let t1 = t.skip((e.len() + 1) as int);
+            let m1 = sub(m, ex);
+            let l1 = (l - e.len() - 1) as nat;
+            assert(t =~= ex + t1);
+            lemma_sub_sub(m, ex, t1);
+            lemma_npos_cat(m1, l1, t1, t2);
+            assert(tt.take(e.len() as int) =~= e);
+            assert(tt[e.len() as int] == x);
+            assert(tt.skip((e.len() + 1) as int) =~= t1 + t2);
+        }
+    }
+}
+
+/// The reference the arena computes for the node built from a proof is the reference of the
+/// canonical MPT of `m`.
+pub(super) proof fn lemma_new_ref(
+    a: NodeArena, dm: IMap<nat, nat>, ci: nat, t: TrieNode, ext: Option<ProofTrieNode>, m: Kv, l: nat,
+)
+    requires
+        new_node_ok(a, ci, t, ext),
+        node_ok(t, m, l),
+        ext_ok(t, ext, m, l),
+        l <= 64,
+        dm[ci] == 64 - l,
+        ext is Some ==> match a.nodes_view()[ci] {
+            ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(x), .. } =>
+                dm[x.slot()] == dm[ci] + nibbles(key).len(),
+            _ => true,
+        },
+    ensures
+        ref_spec(a, dm, ci) == mpt_ref(m, l),
+{
+    match t {
+        TrieNode::Leaf(lf) => {
+            lemma_single(m, l, nibbles(lf.key));
+        },
+        TrieNode::Branch(br) => {
+            lemma_branch_ref(a, dm, ci, br, m, l);
+        },
+        TrieNode::Extension(e) => {
+            let ek = nibbles(e.key);
+            let l2 = (l - ek.len()) as nat;
+            lemma_ext_shape(m, l, ek);
+            match ext {
+                None => {},
+                Some(bp) => {
+                    if let ArenaSparseNode::Extension { child: ExtensionChild::Revealed(xb), .. } = a.nodes_view()[ci] {
+                        if let TrieNode::Branch(bb) = bp.node {
+                            lemma_branch_ref(a, dm, xb.slot(), bb, sub(m, ek), l2);
+                        }
+                    }
+                },
+            }
+        },
+        TrieNode::EmptyRoot => {},
+    }
+}
+
+/// The reference the arena computes for a branch built from a proof branch is the branch's.
+pub(super) proof fn lemma_branch_ref(a: NodeArena, dm: IMap<nat, nat>, x: nat, br: BranchNode, m: Kv, l: nat)
+    requires
+        a.nodes_view().contains_key(x),
+        a.nodes_view()[x] matches ArenaSparseNode::Branch(nb) && from_branch(a, br, nb),
+        branch_ok(br, m, l),
+        l <= 64,
+        dm[x] == 64 - l,
+    ensures
+        ref_spec(a, dm, x) == mpt_ref(m, l),
+        ref_spec(a, dm, x) == branch_ref(m, l),
+{
+    let nb = a.nodes_view()[x].branch_spec();
+    let mask = br.state_mask@;
+    let len = small_items(nb.children).len();
+    lemma_branchy(m, l);
+    lemma_popc_below_mono(mask, 0, 16);
+    assert(len <= 16);
+    assert(dm[x] < 64);
+    lemma_branch_refs_index(a, dm, x, len);
+    let cs = super::branch_refs(a, dm, x, len);
+    assert forall|y: nat| y < 16 implies #[trigger] branch_slot(mask, cs, y) == map_slot(m, l, y) by {
+        if bit(mask, y) {
+            let k = super::leaf_inv::lemma_nibble_dense(nb, y);
+            assert(cs[k] == child_ref_of(a, dm, x, small_items(nb.children)[k]));
+            assert(small_items(nb.children)[k].is_blinded_spec());
+        }
+    }
+    lemma_slots_eq(mask, cs, m, l, 16);
 }
 
 } // verus!
