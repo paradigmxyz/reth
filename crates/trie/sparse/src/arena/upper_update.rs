@@ -13,15 +13,14 @@
 //! keeping the leaf-update invariant, but the loop does not carry that invariant across the
 //! opaque helpers.
 
+#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+use super::observe_proof_target;
 use super::{
     blinded_proof_parent,
     cursor::{ArenaCursor, SeekResult},
-    split_needs_proof, ArenaParallelSparseTrie, ArenaRequiredProof, ArenaSparseNode,
-    ArenaSparseSubtrie, Index, RemoveLeafResult, UpsertLeafResult, TRACE_TARGET,
+    has_blinded_branch, split_needs_proof, ArenaParallelSparseTrie, ArenaRequiredProof,
+    ArenaSparseNode, ArenaSparseSubtrie, Index, RemoveLeafResult, UpsertLeafResult, TRACE_TARGET,
 };
-#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-use super::observe_proof_target;
-use super::has_blinded_branch;
 use crate::LeafUpdate;
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{map::B256Map, B256};
@@ -31,9 +30,9 @@ use reth_trie_common::{Nibbles, ProofV2TargetParent};
 use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
+    super::update_proofs::update_path_ok,
     crate::verus::{lemma_cpl, trace},
     alloy_trie::verus::rlp::nibbles,
-    super::update_proofs::update_path_ok,
     vstd::prelude::*,
 };
 
@@ -755,12 +754,10 @@ fn apply_upper(
                 RemoveLeafResult::Removed => {
                     // remove_leaf may have called collapse_branch, which
                     // can leave structural invariants violated:
-                    // 1. A branch with 0-1 children that needs further collapse or
-                    //    removal.
-                    // 2. A Subtrie at a depth shallower than UPPER_TRIE_MAX_DEPTH that
-                    //    needs unwrapping.
-                    // 3. A non-Subtrie node at UPPER_TRIE_MAX_DEPTH that needs
-                    //    wrapping.
+                    // 1. A branch with 0-1 children that needs further collapse or removal.
+                    // 2. A Subtrie at a depth shallower than UPPER_TRIE_MAX_DEPTH that needs
+                    //    unwrapping.
+                    // 3. A non-Subtrie node at UPPER_TRIE_MAX_DEPTH that needs wrapping.
                     trie.maybe_collapse_or_remove_branch(cursor);
                     let head_idx =
                         cursor.head().expect("cursor always has root after collapse").index;

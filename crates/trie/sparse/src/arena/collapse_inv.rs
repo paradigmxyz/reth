@@ -18,7 +18,7 @@ use super::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame,
         lemma_kinds_frame, lemma_parents_frame, lemma_shape_frame, lemma_stack_closed,
         lemma_stack_dm, lemma_upd_some, node_parents, nodes_outside, on_stack, parents_ok,
-        real_node, real_nodes, same_kind, stale_ok, up_nodes, up_closed, upd_inv, upd_inv_some,
+        real_node, real_nodes, same_kind, stale_ok, up_closed, up_nodes, upd_inv, upd_inv_some,
     },
     ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };

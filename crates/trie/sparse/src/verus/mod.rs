@@ -60,18 +60,18 @@
 //!   revealed subtrie as part of a run that is exactly the consecutive updates whose paths start
 //!   with the subtrie's path. Subtries taken for parallel processing hold their forwarded runs,
 //!   which are disjoint, in order and in bounds, and keys, paths and every update that is not
-//!   deferred stay as they were, so the taken subtries see their updates unchanged. The arena
-//!   work behind each route (seeking, upserting, removing, wrapping and unwrapping subtries) and
-//!   the caller's map and proof callback sit behind helpers that promise nothing, so the routing
-//!   holds whatever they do; what they do to the upper arena and to the keys is not proved, nor
-//!   is the loop's termination.
-//! - The upper trie's leaf changes: `upd_inv` admits revealed subtries (`up_nodes`), which the upper
-//!   arena holds as opaque children whose reference is their cached root reference; `sub_inv` still
-//!   rules them out, and every step keeps a subtrie-free arena subtrie-free. So `seek`, `pop`,
-//!   `drain`, `upsert_leaf_at` and `remove_leaf_at` (the bodies of the upper trie's `upsert_leaf`
-//!   and `remove_leaf`) keep the invariant on the upper arena too, change the lookups by exactly
-//!   the updated key, and change nothing when a removal asks for a proof. A removal must not
-//!   collapse its parent onto a subtrie (`no_subtrie_sibling`): the upper layout, with subtries
+//!   deferred stay as they were, so the taken subtries see their updates unchanged. The arena work
+//!   behind each route (seeking, upserting, removing, wrapping and unwrapping subtries) and the
+//!   caller's map and proof callback sit behind helpers that promise nothing, so the routing holds
+//!   whatever they do; what they do to the upper arena and to the keys is not proved, nor is the
+//!   loop's termination.
+//! - The upper trie's leaf changes: `upd_inv` admits revealed subtries (`up_nodes`), which the
+//!   upper arena holds as opaque children whose reference is their cached root reference; `sub_inv`
+//!   still rules them out, and every step keeps a subtrie-free arena subtrie-free. So `seek`,
+//!   `pop`, `drain`, `upsert_leaf_at` and `remove_leaf_at` (the bodies of the upper trie's
+//!   `upsert_leaf` and `remove_leaf`) keep the invariant on the upper arena too, change the lookups
+//!   by exactly the updated key, and change nothing when a removal asks for a proof. A removal must
+//!   not collapse its parent onto a subtrie (`no_subtrie_sibling`): the upper layout, with subtries
 //!   only at depth 2 and leaves above it, gives this, but it is a precondition, not proved. The
 //!   placeholder a taken subtrie leaves behind is outside `upd_inv`, so this covers the upper arena
 //!   until a subtrie is taken out. Wrapping, unwrapping and collapsing subtries, the inline subtrie

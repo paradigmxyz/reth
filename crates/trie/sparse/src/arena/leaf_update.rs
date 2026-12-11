@@ -9,18 +9,18 @@ use super::{
     add_counter_deltas, bytes_to_vec,
     cursor::{branch_idx, ArenaCursor, SeekResult},
     has_blinded_branch, insert_leaf_child, remove_revealed_leaf, request_blinded_proof,
-    request_sibling_proof, split_and_insert_leaf, update_leaf_value, ArenaRequiredProof,
-    ArenaParallelSparseTrie, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena,
+    request_sibling_proof, split_and_insert_leaf, update_leaf_value, ArenaParallelSparseTrie,
+    ArenaRequiredProof, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena,
     RemoveLeafResult, SubtrieCounterDeltas, UpsertLeafResult, TRACE_TARGET,
 };
+#[cfg(verus_keep_ghost)]
+use crate::verus::trace;
 use crate::{LeafUpdate, SparseTrieUpdates};
 use alloc::vec::Vec;
 use alloy_primitives::B256;
 use reth_trie_common::{Nibbles, ProofV2TargetParent};
 #[cfg(not(verus_keep_ghost))]
 use tracing::trace;
-#[cfg(verus_keep_ghost)]
-use crate::verus::trace;
 #[cfg(verus_keep_ghost)]
 use {
     super::{
@@ -723,7 +723,10 @@ pub(super) fn remove_leaf_at(
             proof! {
                 lemma_absent_root(a0, c0, dm, pm, find_result);
             }
-            (RemoveLeafResult::NotFound, SubtrieCounterDeltas { num_leaves_delta: 0, num_dirty_leaves_delta: 0 })
+            (
+                RemoveLeafResult::NotFound,
+                SubtrieCounterDeltas { num_leaves_delta: 0, num_dirty_leaves_delta: 0 },
+            )
         }
         SeekResult::RevealedLeaf => {
             // RevealedLeaf guarantees the leaf's full path matches the target exactly.

@@ -17,8 +17,8 @@ use super::{
     update_proofs::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame, lemma_ref_frame,
         lemma_stack_closed, lemma_stack_dm, lemma_upd_some, lemma_upd_wit, node_parents,
-        nodes_outside, on_stack, parents_ok, real_node, real_nodes, up_node, up_nodes, stale_ok, up_closed, upd_inv,
-        upd_inv_some, upd_wit,
+        nodes_outside, on_stack, parents_ok, real_node, real_nodes, stale_ok, up_closed, up_node,
+        up_nodes, upd_inv, upd_inv_some, upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChild, ExtensionChild,
     Index, NodeArena,
