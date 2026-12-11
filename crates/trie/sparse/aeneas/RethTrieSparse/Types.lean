@@ -21,6 +21,44 @@ set_option maxRecDepth 2048
 
 namespace reth_trie_sparse
 
+/-- Trait declaration: [core::hash::BuildHasher]
+    Source: '/rustc/library/core/src/hash/mod.rs', lines 637:0-637:21
+    Name pattern: [core::hash::BuildHasher]
+    Visibility: public -/
+@[rust_trait "core::hash::BuildHasher" (parentClauses := ["HasherInst"])]
+structure core.hash.BuildHasher (Self : Type _) (Self_Hasher : Type _) where
+  HasherInst : core.hash.Hasher Self_Hasher
+  build_hasher : Self → Result Self_Hasher
+
+/-- [alloy_primitives::bits::fixed::FixedBytes]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/bits/fixed.rs', lines 24:0-24:37
+    Name pattern: [alloy_primitives::bits::fixed::FixedBytes]
+    Visibility: public -/
+@[reducible, rust_type "alloy_primitives::bits::fixed::FixedBytes"]
+def alloy_primitives.bits.fixed.FixedBytes (N : Std.Usize) := Array Std.U8 N
+
+/-- [alloy_trie::nodes::branch::BranchNodeRef]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 104:0-104:28
+    Name pattern: [alloy_trie::nodes::branch::BranchNodeRef]
+    Visibility: public -/
+@[rust_type "alloy_trie::nodes::branch::BranchNodeRef"]
+structure alloy_trie.nodes.branch.BranchNodeRef where
+  stack : Slice alloy_trie.nodes.rlp.RlpNode
+  state_mask : alloy_trie.mask.TrieMask
+
+/-- [alloy_trie::nodes::branch::BranchNodeCompact]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 264:0-264:28
+    Name pattern: [alloy_trie::nodes::branch::BranchNodeCompact]
+    Visibility: public -/
+@[rust_type "alloy_trie::nodes::branch::BranchNodeCompact"]
+structure alloy_trie.nodes.branch.BranchNodeCompact where
+  state_mask : alloy_trie.mask.TrieMask
+  tree_mask : alloy_trie.mask.TrieMask
+  hash_mask : alloy_trie.mask.TrieMask
+  hashes : alloc.rcs.arc.Arc (alloc.vec.Vec
+    (alloy_primitives.bits.fixed.FixedBytes 32#usize))
+  root_hash : Option (alloy_primitives.bits.fixed.FixedBytes 32#usize)
+
 /-- [alloy_trie::nodes::extension::ExtensionNodeRef]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/extension.rs', lines 88:0-88:31
     Name pattern: [alloy_trie::nodes::extension::ExtensionNodeRef]
@@ -56,23 +94,55 @@ structure reth_trie_common.trie.BranchNodeMasks where
 structure smallvec.Array (Self : Type _) (Self_Item : Type _) where
   size : Result Std.Usize
 
-/-- [reth_trie_sparse::traits::TrieNodeEpoch]
-    Source: 'crates/trie/sparse/src/traits.rs', lines 19:0-19:30
-    Visibility: public -/
+/-- [reth_trie_sparse::arena::branch_child_idx::BranchChildIdx]
+    Source: 'crates/trie/sparse/src/arena/branch_child_idx.rs', lines 14:0-14:37 -/
 @[reducible]
-def traits.TrieNodeEpoch := Std.U64
+def arena.branch_child_idx.BranchChildIdx := Std.U8
+
+/-- [reth_trie_sparse::arena::branch_child_idx::BranchChildIter]
+    Source: 'crates/trie/sparse/src/arena/branch_child_idx.rs', lines 70:0-72:1 -/
+structure arena.branch_child_idx.BranchChildIter where
+  inner : core.iter.adapters.enumerate.Enumerate alloy_trie.mask.TrieMaskIter
+
+/-- [reth_trie_sparse::arena::branch_child_idx::{impl core::iter::traits::iterator::Iterator<(reth_trie_sparse::arena::branch_child_idx::BranchChildIdx, u8)> for reth_trie_sparse::arena::branch_child_idx::BranchChildIter}::next::{closure}]
+    Source: 'crates/trie/sparse/src/arena/branch_child_idx.rs', lines 85:30-85:85 -/
+@[reducible]
+def arena.branch_child_idx.IteratorBranchChildIterPairBranchChildIdxU8.next.closure
+  :=
+Unit
 
 /-- [reth_trie_sparse::arena::node_arena::Index]
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 259:0-259:29 -/
 @[reducible]
 def arena.node_arena.Index := Std.U32
 
+/-- [reth_trie_sparse::arena::cursor::ArenaCursorStackEntry]
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 16:0-26:1 -/
+structure arena.cursor.ArenaCursorStackEntry where
+  index : arena.node_arena.Index
+  path_len : Std.U8
+  next_dense_idx : Std.U8
+
+/-- [reth_trie_sparse::arena::cursor::NextResult]
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 47:0-56:1 -/
+@[discriminant isize]
+inductive arena.cursor.NextResult where
+| NonBranch : arena.cursor.NextResult
+| Branch : arena.cursor.NextResult
+| Done : arena.cursor.NextResult
+
 /-- [reth_trie_sparse::arena::nodes::ExtensionChild]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 348:0-353:1 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 354:0-359:1 -/
 @[discriminant isize]
 inductive arena.nodes.ExtensionChild where
 | Revealed : arena.node_arena.Index → arena.nodes.ExtensionChild
 | Blinded : alloy_trie.nodes.rlp.RlpNode → arena.nodes.ExtensionChild
+
+/-- [reth_trie_sparse::traits::TrieNodeEpoch]
+    Source: 'crates/trie/sparse/src/traits.rs', lines 19:0-19:30
+    Visibility: public -/
+@[reducible]
+def traits.TrieNodeEpoch := Std.U64
 
 /-- [reth_trie_sparse::arena::nodes::ArenaSparseNodeState]
     Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 16:0-28:1 -/
@@ -99,8 +169,64 @@ structure arena.nodes.ArenaSparseNodeBranch where
   state_mask : alloy_trie.mask.TrieMask
   branch_masks : reth_trie_common.trie.BranchNodeMasks
 
+/-- [reth_trie_sparse::arena::ArenaRequiredProof]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 795:0-800:1 -/
+structure arena.ArenaRequiredProof where
+  key : alloy_primitives.bits.fixed.FixedBytes 32#usize
+  parent : reth_trie_common.target_v2.ProofV2TargetParent
+
+/-- [reth_trie_sparse::traits::SparseTrieUpdates]
+    Source: 'crates/trie/sparse/src/traits.rs', lines 268:0-273:1
+    Visibility: public -/
+structure traits.SparseTrieUpdates where
+  updated_nodes : std.collections.hash.map.HashMap nybbles.nibbles.Nibbles
+    alloy_trie.nodes.branch.BranchNodeCompact
+    alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global
+  removed_nodes : std.collections.hash.set.HashSet nybbles.nibbles.Nibbles
+    alloy_primitives.map.hasher.DefaultHashBuilder alloc.alloc.Global
+
+/-- [reth_trie_sparse::arena::cursor::ArenaCursor]
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 76:0-89:1 -/
+structure arena.cursor.ArenaCursor where
+  stack : alloc.vec.Vec arena.cursor.ArenaCursorStackEntry
+  path : nybbles.nibbles.Nibbles
+  needs_pop : Bool
+
+/-- [reth_trie_sparse::arena::ArenaTrieBuffers]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 349:0-359:1 -/
+structure arena.ArenaTrieBuffers where
+  cursor : arena.cursor.ArenaCursor
+  updates : Option traits.SparseTrieUpdates
+  rlp_buf : alloc.vec.Vec Std.U8
+  rlp_node_buf : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode
+
+mutual
+
+/-- [reth_trie_sparse::arena::ArenaSparseSubtrie]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 375:0-392:1 -/
+inductive arena.ArenaSparseSubtrie where
+| mk :
+  arena.node_arena.NodeArena →
+  arena.node_arena.Index →
+  nybbles.nibbles.Nibbles →
+  arena.ArenaTrieBuffers →
+  alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof) →
+  Std.U64 →
+  Std.U64 →
+  arena.ArenaSparseSubtrie
+
+/-- [reth_trie_sparse::arena::node_arena::NodeArena]
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 19:0-24:1 -/
+inductive arena.node_arena.NodeArena where
+| mk :
+  alloc.vec.Vec arena.nodes.ArenaSparseNode →
+  alloc.vec.Vec arena.node_arena.Index →
+  alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode →
+  alloc.vec.Vec Std.U32 →
+  arena.node_arena.NodeArena
+
 /-- [reth_trie_sparse::arena::nodes::ArenaSparseNode]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 144:0-178:1 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 145:0-179:1 -/
 @[discriminant isize]
 inductive arena.nodes.ArenaSparseNode where
 | EmptyRoot : arena.nodes.ArenaSparseNodeState → arena.nodes.ArenaSparseNode
@@ -119,13 +245,217 @@ inductive arena.nodes.ArenaSparseNode where
 | TakenSubtrie : arena.nodes.ArenaSparseNode
 | Free : arena.nodes.ArenaSparseNode
 
-/-- [reth_trie_sparse::arena::node_arena::NodeArena]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 19:0-24:1 -/
-structure arena.node_arena.NodeArena where
-  nodes : alloc.vec.Vec arena.nodes.ArenaSparseNode
-  free : alloc.vec.Vec arena.node_arena.Index
-  blinded : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode
-  blinded_free : alloc.vec.Vec Std.U32
+end
+
+def arena.ArenaSparseSubtrie.arena (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk x1 _ _ _ _ _ _ => x1
+
+def arena.ArenaSparseSubtrie.root (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ x1 _ _ _ _ _ => x1
+
+def arena.ArenaSparseSubtrie.path (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ _ x1 _ _ _ _ => x1
+
+def arena.ArenaSparseSubtrie.buffers (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ _ _ x1 _ _ _ => x1
+
+def arena.ArenaSparseSubtrie.required_proofs (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ _ _ _ x1 _ _ => x1
+
+def arena.ArenaSparseSubtrie.num_leaves (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ _ _ _ _ x1 _ => x1
+
+def arena.ArenaSparseSubtrie.num_dirty_leaves (x : arena.ArenaSparseSubtrie) :=
+  match x with | arena.ArenaSparseSubtrie.mk _ _ _ _ _ _ x1 => x1
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.arena._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).arena
+    =
+    arena_ := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.root._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).root
+    =
+    root := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.path._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).path
+    =
+    path := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.buffers._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).buffers
+    =
+    buffers := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.required_proofs._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).required_proofs
+    =
+    required_proofs := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.num_leaves._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).num_leaves
+    =
+    num_leaves := by rfl
+
+@[simp]
+theorem arena.ArenaSparseSubtrie.num_dirty_leaves._simpLemma_ (arena_ :
+  arena.node_arena.NodeArena) (root : arena.node_arena.Index) (path :
+  nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers) (required_proofs
+  : alloc.vec.Vec (Std.Usize × arena.ArenaRequiredProof)) (num_leaves :
+  Std.U64) (num_dirty_leaves : Std.U64) :
+  (arena.ArenaSparseSubtrie.mk
+    arena_
+    root
+    path
+    buffers
+    required_proofs
+    num_leaves
+    num_dirty_leaves).num_dirty_leaves
+    =
+    num_dirty_leaves := by rfl
+
+def arena.node_arena.NodeArena.nodes (x : arena.node_arena.NodeArena) :=
+  match x with | arena.node_arena.NodeArena.mk x1 _ _ _ => x1
+
+def arena.node_arena.NodeArena.free (x : arena.node_arena.NodeArena) :=
+  match x with | arena.node_arena.NodeArena.mk _ x1 _ _ => x1
+
+def arena.node_arena.NodeArena.blinded (x : arena.node_arena.NodeArena) :=
+  match x with | arena.node_arena.NodeArena.mk _ _ x1 _ => x1
+
+def arena.node_arena.NodeArena.blinded_free (x : arena.node_arena.NodeArena) :=
+  match x with | arena.node_arena.NodeArena.mk _ _ _ x1 => x1
+
+@[simp]
+theorem arena.node_arena.NodeArena.nodes._simpLemma_ (nodes : alloc.vec.Vec
+  arena.nodes.ArenaSparseNode) (free : alloc.vec.Vec arena.node_arena.Index)
+  (blinded : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode) (blinded_free :
+  alloc.vec.Vec Std.U32) :
+  (arena.node_arena.NodeArena.mk nodes free blinded blinded_free).nodes = nodes
+  := by rfl
+
+@[simp]
+theorem arena.node_arena.NodeArena.free._simpLemma_ (nodes : alloc.vec.Vec
+  arena.nodes.ArenaSparseNode) (free : alloc.vec.Vec arena.node_arena.Index)
+  (blinded : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode) (blinded_free :
+  alloc.vec.Vec Std.U32) :
+  (arena.node_arena.NodeArena.mk nodes free blinded blinded_free).free = free
+  := by rfl
+
+@[simp]
+theorem arena.node_arena.NodeArena.blinded._simpLemma_ (nodes : alloc.vec.Vec
+  arena.nodes.ArenaSparseNode) (free : alloc.vec.Vec arena.node_arena.Index)
+  (blinded : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode) (blinded_free :
+  alloc.vec.Vec Std.U32) :
+  (arena.node_arena.NodeArena.mk
+    nodes
+    free
+    blinded
+    blinded_free).blinded
+    =
+    blinded := by rfl
+
+@[simp]
+theorem arena.node_arena.NodeArena.blinded_free._simpLemma_ (nodes :
+  alloc.vec.Vec arena.nodes.ArenaSparseNode) (free : alloc.vec.Vec
+  arena.node_arena.Index) (blinded : alloc.vec.Vec
+  alloy_trie.nodes.rlp.RlpNode) (blinded_free : alloc.vec.Vec Std.U32) :
+  (arena.node_arena.NodeArena.mk
+    nodes
+    free
+    blinded
+    blinded_free).blinded_free
+    =
+    blinded_free := by rfl
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::cached_hash::{closure}]
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 306:42-306:75 -/
+@[reducible]
+def arena.nodes.ArenaSparseNode.cached_hash.closure :=
+  alloy_trie.nodes.rlp.RlpNode
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1349:50-1352:13 -/
+@[reducible]
+def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::is_cached::{closure}]
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 217:37-217:89 -/
+@[reducible]
+def arena.nodes.ArenaSparseNode.is_cached.closure := Unit
 
 /-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 282:0-284:1 -/

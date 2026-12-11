@@ -11,19 +11,45 @@ set_option linter.style.setOption false
 set_option linter.style.longLine false
 set_option linter.internalConstructors false
 
-/-! Types that the verified code only passes around stay opaque. -/
+/-! Types the verified code only passes around stay opaque. -/
 
-@[rust_type "alloy_trie::mask::TrieMask"]
-axiom alloy_trie.mask.TrieMask : Type
+@[rust_type "alloy_primitives::map::hasher::DefaultHashBuilder"]
+axiom alloy_primitives.map.hasher.DefaultHashBuilder : Type
 
-@[rust_type "smallvec::SmallVec"]
-axiom smallvec.SmallVec (A : Type _) (Clause0_Item : Type _) : Type
+@[rust_type "alloy_primitives::map::hasher::DefaultHasher"]
+axiom alloy_primitives.map.hasher.DefaultHasher : Type
 
-/-- Subtries are outside the model of `NodeArena`. -/
-@[rust_type "reth_trie_sparse::arena::ArenaSparseSubtrie"]
-axiom arena.ArenaSparseSubtrie : Type
+@[rust_type "reth_trie_common::target_v2::ProofV2TargetParent"]
+axiom reth_trie_common.target_v2.ProofV2TargetParent : Type
+
+/-! The collections of trie updates are not modelled: no specification here is about them. -/
+
+@[rust_type "std::collections::hash::map::HashMap"]
+def std.collections.hash.map.HashMap (K : Type _) (V : Type _) (S : Type _) (A : Type _) : Type := Unit
+
+@[rust_type "std::collections::hash::set::HashSet"]
+def std.collections.hash.set.HashSet (T : Type _) (S : Type _) (A : Type _) : Type := Unit
+
+/-- `Arc<T>` is its contents: nothing here depends on sharing. -/
+@[rust_type "alloc::rcs::arc::Arc", reducible]
+def alloc.rcs.arc.Arc (T : Type _) : Type _ := T
 
 /-! Types whose contents the specifications talk about. -/
+
+/-- `alloy_trie::TrieMask`: a `u16`, bit `i` for nibble `i`. -/
+@[rust_type "alloy_trie::mask::TrieMask"]
+structure alloy_trie.mask.TrieMask where
+  bits : Std.U16
+
+/-- `alloy_trie::TrieMaskIter`: the bits not yet yielded. -/
+@[rust_type "alloy_trie::mask::TrieMaskIter"]
+structure alloy_trie.mask.TrieMaskIter where
+  mask : Std.U16
+
+/-- `smallvec::SmallVec`: its elements. -/
+@[rust_type "smallvec::SmallVec"]
+structure smallvec.SmallVec (A : Type _) (Clause0_Item : Type _) where
+  items : Slice Clause0_Item
 
 /-- `nybbles::Nibbles`: a path of at most 64 nibbles.
 

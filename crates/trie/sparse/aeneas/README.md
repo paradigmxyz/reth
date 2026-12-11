@@ -2,10 +2,13 @@
 
 A Lean model of part of `reth-trie-sparse`, generated from the Rust code by
 [Charon](https://github.com/AeneasVerif/charon) and [Aeneas](https://github.com/AeneasVerif/aeneas),
-and proofs about it. Node encodings are checked against [EthLib](https://github.com/ethereum/EthLib)'s
-Lean specification of RLP and the Merkle Patricia Trie (Yellow Paper appendices B–D).
+and proofs about it. Node encodings and the root are checked against
+[EthLib](https://github.com/ethereum/EthLib)'s Lean specification of RLP and the Merkle Patricia
+Trie (Yellow Paper appendices B–D).
 
 ## What is proved
+
+### The arena
 
 `RethTrieSparse/Spec/NodeArena.lean` specifies `NodeArena` by two partial maps, occupied slot ↦ node
 (`nodesView`) and live blinded slot ↦ RLP (`blindedView`), and an invariant `Wf`. For every operation:
@@ -20,18 +23,43 @@ it does not panic under its stated precondition, keeps `Wf`, and changes the map
 - `len` counts the occupied slots exactly while every free slot is on the free list (`Tight`), which
   `insert`, `remove` and `arena[idx] = …` keep. `drain_node` gives that up on purpose.
 
-`RethTrieSparse/Spec/Encoding.lean`:
+### Node encodings
+
+`RethTrieSparse/Spec/Encoding.lean` and `Spec/WalkLemmas.lean`:
 
 - `encode_leaf`: an uncached leaf is cached with exactly `n(leaf)`, EthLib's node reference (its RLP
   when shorter than 32 bytes, otherwise `0xa0` and its Keccak-256), and that reference is pushed onto
   `rlp_node_buf`. The epoch is `new_epoch` for a dirty leaf and `UNMODIFIED` otherwise. A cached leaf
   only pushes its cached reference. No other node changes.
-- `encode_blinded_extension`: the same for an extension whose branch is blinded, for any item whose
-  encoding is the stored child reference.
-- `RlpNode::from_rlp` agrees with EthLib's `n(·)` (`rlpNodeFromRlp_eq`).
+- `encode_blinded_extension`: the same for an extension whose branch is blinded.
+- `BranchNodeRef::rlp` over the children's references and the state mask is the reference of the
+  branch (`branch_rlp_ref`); likewise `ExtensionNodeRef::rlp` (`ext_rlp_ref`) and
+  `LeafNodeRef::rlp` (`leaf_rlp_ref`).
+- `get_branch_masks` and `branch_node_compact` do not panic when the children are ready.
 
-`RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom
-beyond Lean's standard three and three opaque types.
+### The hashing walk
+
+`Spec/Walk*.lean` prove `update_cached_rlp`, which caches the RLP reference of every dirty node with
+an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
+
+- `Spec/Abstract.lean` defines an abstract trie (`ATrie`: empty, blinded reference, leaf, extension,
+  16-slot branch) with its reference, encoding and root hash. An arena node `denotes` the abstract
+  trie below it (`subtreeAt`).
+- `update_cached_rlp_spec`: if the arena's nodes are well formed (`NodesOK`: leaf values fit RLP's
+  length bound, extension keys are not empty, a branch has one child per set bit, subtrie roots are
+  cached) and every cached reference in it is right (`CacheOK`), and the root denotes `t` with
+  `base_path.len() + height(t) ≤ 64`, then `update_cached_rlp` does not panic and returns `t`'s
+  reference (word_rlp of `EMPTY_ROOT_HASH` for the empty trie), and the arena keeps its shape, its
+  invariant and the correctness of every cached reference. The cursor's stack invariant, the scan for
+  the next dirty child, the children loop and termination (every step caches a dirty node) are
+  proved along the way (`next_spec`, `children_spec`, `body_spec`).
+- `update_cached_rlp_root`: when that trie is canonical (no empty or one-child branches, no empty
+  extension keys) and holds exactly the entries of an EthLib trie, the returned node is the reference
+  of the root's encoding `e` and `keccak(e)` is EthLib's `root` of that trie
+  (`Spec/AbstractRoot.lean`: `root_eq_rootHash`).
+
+`RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
+Lean's standard three and the opaque items it lists.
 
 Planted bugs in the Rust code are rejected, including: `insert` not writing a reused slot, `remove`
 not freeing the slot, `take_blinded` not freeing the side-table slot, `blinded_slot` keeping the tag
@@ -40,22 +68,32 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 ## What is trusted
 
 - **Charon and Aeneas**: that the generated `Types.lean` and `Funs.lean` mean what the Rust code does.
+  The extraction builds with debug assertions off, as in release builds, and with `tracing` replaced by
+  a no-op stand-in (`stubs/`), so logging is not part of the model.
 - **The hand-written models** (`TypesExternal.lean`, `FunsExternal.lean`, `Model.lean`) of the code
   the extraction does not cover. They are definitions, not axioms:
-  - `Nibbles` is a list of at most 64 nibbles; `RlpNode` is at most 33 bytes.
-  - `LeafNodeRef::rlp` and `ExtensionNodeRef::rlp` append EthLib's encoding of the node, then reference
-    the buffer with `RlpNode::from_rlp`: the bytes themselves below 32 bytes, otherwise `0xa0` and the
-    Keccak-256 (EthLib's implementation) of them.
-  - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled), `mem::take`,
-    `Option`'s `?`, and the `Clone` impls of `Copy` types.
-- **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`).
+  - `Nibbles` is a list of at most 64 nibbles; `RlpNode` is at most 33 bytes; `TrieMask` is a `u16`
+    and its iterator yields the set bits in order; `SmallVec` is a list.
+  - `LeafNodeRef::rlp`, `ExtensionNodeRef::rlp` and `BranchNodeRef::rlp` append EthLib's encoding
+    of the node, then reference the buffer with `RlpNode::from_rlp`: the bytes themselves below 32
+    bytes, otherwise `0xa0` and the Keccak-256 (EthLib's implementation) of them.
+  - `Nibbles` operations fail where the Rust code's behaviour is undefined (`slice_unchecked` out of
+    range, `push_unchecked` past 64).
+  - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled),
+    `mem::take`, `Option`'s `?`, and the `Clone` impls of `Copy` types.
+  - The trie-update maps (`HashMap`, `HashSet`) carry no data: collecting trie updates is not modelled.
+- **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
+  `patricialize`, `root`).
 - **Lean's kernel**.
 
 ## Not covered
 
-- `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`: Aeneas
-  cannot translate the iterator adapters (closures over nested borrows), so they are left out.
-- Branch encoding, `update_cached_rlp`, updates and the rest of `ArenaParallelSparseTrie`.
+- Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
+- Leaf updates (`update_leaves` and what it calls: `split_and_insert_leaf`, `collapse_branch`, …):
+  Aeneas fails to join the control-flow paths of these functions ("Could not match the contexts").
+- `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`:
+  Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
+- The rest of `ArenaParallelSparseTrie` (proof reveal, subtrie scheduling, pruning).
 - Callers outside the model are not checked against the preconditions here.
 
 ## Running
@@ -76,10 +114,12 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 
 | File | |
 |---|---|
-| `extract.sh` | Charon + Aeneas invocation |
+| `extract.sh`, `stubs/` | Charon + Aeneas invocation, no-op `tracing` |
 | `RethTrieSparse/Types.lean`, `Funs.lean` | generated model |
 | `RethTrieSparse/*External_Template.lean` | generated list of external items |
 | `RethTrieSparse/TypesExternal.lean`, `FunsExternal.lean`, `Model.lean` | hand-written models (trusted) |
 | `RethTrieSparse/Spec/NodeArena.lean` | `NodeArena` and `BranchChild` |
 | `RethTrieSparse/Spec/Encoding.lean` | the encoders, against EthLib |
+| `RethTrieSparse/Spec/Abstract.lean`, `AbstractRoot.lean` | abstract trie; its root is EthLib's |
+| `RethTrieSparse/Spec/WalkDefs.lean` … `WalkMain.lean` | the hashing walk, `update_cached_rlp` |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

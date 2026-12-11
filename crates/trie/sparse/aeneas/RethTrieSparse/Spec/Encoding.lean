@@ -5,8 +5,8 @@ import EthLib.Serialization.Proofs.Rlp.Loops
 
 /-! # Specification of the node encoders
 
-The reference is EthLib's Merkle Patricia Trie: \`unencoded\` is \`c(·)\` of the Yellow Paper and
-\`encodeInternalNode\` is \`n(·)\`, how a parent references a node (the node's RLP when shorter than
+The reference is EthLib's Merkle Patricia Trie: `unencoded` is `c(·)` of the Yellow Paper and
+`encodeInternalNode` is `n(·)`, how a parent references a node (the node's RLP when shorter than
 32 bytes, its Keccak-256 hash otherwise). -/
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
@@ -16,7 +16,7 @@ namespace reth_trie_sparse.spec
 
 open reth_trie_sparse
 
-/-- \`n(node)\` as bytes: what a parent stores to reference \`node\`. -/
+/-- `n(node)` as bytes: what a parent stores to reference `node`. -/
 def nodeRef (node : InternalNode) : Option (List U8) :=
   match (do let held ← encodeInternalNode model.keccak (some node); encode held : Except RlpError ByteArray) with
   | .ok b => some (model.ofBytes b)
@@ -30,7 +30,7 @@ theorem toBytes_size (l : List U8) : (model.toBytes l).size = l.length := by
 theorem toBytes_ofBytes (b : ByteArray) : model.toBytes (model.ofBytes b) = b := by
   cases b with
   | mk data =>
-    simp only [model.toBytes, model.ofBytes, List.map_map]
+    simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, model.toBytes, model.ofBytes, List.map_map]
     congr 1
     apply Array.ext'
     conv => rhs; rw [← List.map_id data.toList]
@@ -38,7 +38,7 @@ theorem toBytes_ofBytes (b : ByteArray) : model.toBytes (model.ofBytes b) = b :=
     intro x _; rfl
 
 theorem ofBytes_toBytes (l : List U8) : model.ofBytes (model.toBytes l) = l := by
-  simp only [model.toBytes, model.ofBytes, List.map_map]
+  simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, model.toBytes, model.ofBytes, List.map_map]
   conv => rhs; rw [← List.map_id l]
   apply List.map_congr_left
   intro x _; rfl
@@ -46,12 +46,12 @@ theorem ofBytes_toBytes (l : List U8) : model.ofBytes (model.toBytes l) = l := b
 theorem ofBytes_append (a b : ByteArray) : model.ofBytes (a ++ b) = model.ofBytes a ++ model.ofBytes b := by
   simp [model.ofBytes, ByteArray.data_append]
 
-/-! ## \`RlpNode::from_rlp\` is \`n(·)\` -/
+/-! ## `RlpNode::from_rlp` is `n(·)` -/
 
 theorem encode_hash (h : Hash32) :
     encode (.bytes ⟨h.toArray⟩) = .ok (⟨#[0xa0]⟩ ++ ⟨h.toArray⟩) := by
   have hs : (⟨h.toArray⟩ : ByteArray).size = 32 := by simp [ByteArray.size]
-  simp only [encode, encodeBytes, isSingleLowByte, hs]
+  simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, encode, encodeBytes, isSingleLowByte, hs]
   simp [lengthPrefix, PayloadKind.offset, Bind.bind, Except.bind, Pure.pure, Except.pure]
 
 theorem rlpNodeFromRlp_eq (node : InternalNode) (e : ByteArray)
@@ -63,15 +63,15 @@ theorem rlpNodeFromRlp_eq (node : InternalNode) (e : ByteArray)
   · have hl : (model.ofBytes e).length < 32 := by rw [model.ofBytes_length]; exact hs
     simp [hs, Bind.bind, Except.bind, Pure.pure, Except.pure, h, model.rlpNodeFromRlp, hl]
   · have hl : ¬ (model.ofBytes e).length < 32 := by rw [model.ofBytes_length]; exact hs
-    simp only [hs, Bind.bind, Except.bind, Pure.pure, Except.pure, encode_hash, ite_false]
-    simp only [model.rlpNodeFromRlp, hl, toBytes_ofBytes, ofBytes_append, _root_.dite_false]
+    simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, hs, Bind.bind, Except.bind, Pure.pure, Except.pure, encode_hash, ite_false]
+    simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, model.rlpNodeFromRlp, hl, toBytes_ofBytes, ofBytes_append, _root_.dite_false]
     rfl
 
 
 /-! ## Sizes -/
 
 theorem usize_max_ge : 4294967295 ≤ Usize.max := by
-  simp only [Usize.max, Usize.numBits]
+  simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, Usize.max, Usize.numBits]
   rcases System.Platform.numBits_eq with h | h <;> simp [h]
 
 theorem length_packNibbles' :
@@ -79,7 +79,7 @@ theorem length_packNibbles' :
   | [], _ => rfl
   | [_], h => by simp at h
   | _ :: _ :: rest, h => by
-    simp only [packNibbles, List.length_cons, length_packNibbles' rest]
+    simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, packNibbles, List.length_cons, length_packNibbles' rest]
     omega
 
 theorem size_hp (x : List Nibble) (isLeaf : Bool) :
@@ -107,7 +107,7 @@ theorem leaf_encode_ok (key : nybbles.nibbles.Nibbles) (value : List U8) (hv : v
   obtain ⟨e, he, hle⟩ := encode_list_exists_ok_of_size_le (value.length + 43)
     [.bytes (nibbleListToCompact key.nibbles true), .bytes (model.toBytes value)] (by
       intro i hi
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hi
+      simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, List.mem_cons, List.not_mem_nil, or_false] at hi
       rcases hi with rfl | rfl
       · obtain ⟨e, he, hle⟩ := encode_bytes_small (nibbleListToCompact key.nibbles true) (by omega)
         exact ⟨e, he, by omega⟩
@@ -146,7 +146,7 @@ theorem extension_encode_ok (key : nybbles.nibbles.Nibbles) (child : alloy_trie.
     simp [model.extensionEncoding, hb, hpre', Bind.bind, Except.bind, Pure.pure, Except.pure]
 
 
-/-! ## \`encode_leaf\` and \`encode_blinded_extension\` -/
+/-! ## `encode_leaf` and `encode_blinded_extension` -/
 
 /-- The epoch a node gets when its encoding is cached: the new epoch if it was modified. -/
 def cachedEpoch (st : arena.nodes.ArenaSparseNodeState) (new_epoch : traits.TrieNodeEpoch) :
@@ -171,7 +171,7 @@ theorem leaf_rlp_spec (key : nybbles.nibbles.Nibbles) (value : alloc.vec.Vec U8)
   refine ⟨_, alloc.vec.Vec.from (model.ofBytes e) hlen, ?_, rlpNodeFromRlp_eq _ _ he⟩
   have hd : (alloc.vec.Vec.deref value).val = value.val := by
     simp [alloc.vec.Vec.deref, alloc.vec.Vec.val]
-  simp only [alloy_trie.nodes.leaf.LeafNodeRef.rlp, hd, leafEncoding_eq key value.val e he]
+  simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, alloy_trie.nodes.leaf.LeafNodeRef.rlp, hd, leafEncoding_eq key value.val e he]
   exact rlpInto_cleared _ hlen
 
 theorem extension_rlp_spec (key : nybbles.nibbles.Nibbles) (child : alloy_trie.nodes.rlp.RlpNode)
@@ -184,11 +184,11 @@ theorem extension_rlp_spec (key : nybbles.nibbles.Nibbles) (child : alloy_trie.n
   have hlen : (model.ofBytes e).length ≤ Usize.max := by
     rw [model.ofBytes_length]; have := usize_max_ge; omega
   refine ⟨_, alloc.vec.Vec.from (model.ofBytes e) hlen, ?_, rlpNodeFromRlp_eq _ _ he⟩
-  simp only [alloy_trie.nodes.extension.ExtensionNodeRef.rlp, Slice.from_val, hext]
+  simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, alloy_trie.nodes.extension.ExtensionNodeRef.rlp, Slice.from_val, hext]
   exact rlpInto_cleared _ hlen
 
-/-- \`encode_leaf\` on a leaf: an uncached leaf is cached with exactly its MPT node reference
-\`n(leaf)\`, which is also pushed onto \`rlp_node_buf\`; a cached leaf only pushes its cached
+/-- `encode_leaf` on a leaf: an uncached leaf is cached with exactly its MPT node reference
+`n(leaf)`, which is also pushed onto `rlp_node_buf`; a cached leaf only pushes its cached
 reference. No other node changes, and the arena invariant is kept. -/
 theorem encode_leaf_spec (a : Arena) (idx : arena.node_arena.Index) (rlp_buf : alloc.vec.Vec U8)
     (rlp_node_buf : alloc.vec.Vec RlpNode) (new_epoch : traits.TrieNodeEpoch)
@@ -229,8 +229,8 @@ theorem encode_leaf_spec (a : Arena) (idx : arena.node_arena.Index) (rlp_buf : a
     simp [hidx, alloc.vec.Vec.clear, hencode, alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone,
       hback, arena.nodes.ArenaSparseNode.state_mut, hpush]
 
-/-- \`encode_blinded_extension\` on an extension whose branch child is blinded: an uncached
-extension is cached with exactly its MPT node reference \`n(extension)\`, for any item \`s\`
+/-- `encode_blinded_extension` on an extension whose branch child is blinded: an uncached
+extension is cached with exactly its MPT node reference `n(extension)`, for any item `s`
 whose encoding is the child reference; a cached one is left alone. No other node changes. -/
 theorem encode_blinded_extension_spec (a : Arena) (idx : arena.node_arena.Index)
     (rlp_buf : alloc.vec.Vec U8) (new_epoch : traits.TrieNodeEpoch)

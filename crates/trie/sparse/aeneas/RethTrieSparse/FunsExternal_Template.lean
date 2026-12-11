@@ -21,6 +21,43 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open reth_trie_sparse
 
+/-- [core::convert::{impl core::convert::AsRef<U> for &'_0 T}::as_ref]:
+    Source: '/rustc/library/core/src/convert/mod.rs', lines 719:4-719:26
+    Name pattern: [core::convert::{core::convert::AsRef<&'0 @T, @U>}::as_ref]
+    Visibility: public -/
+@[rust_fun "core::convert::{core::convert::AsRef<&'0 @T, @U>}::as_ref"]
+axiom Shared0T.Insts.CoreConvertAsRef.as_ref
+  {T : Type _} {U : Type _} (AsRefInst : core.convert.AsRef T U) :
+  T → Result U
+
+/-- [core::convert::{impl core::convert::AsRef<[T]> for [T]}::as_ref]:
+    Source: '/rustc/library/core/src/convert/mod.rs', lines 834:4-834:28
+    Name pattern: [core::convert::{core::convert::AsRef<[@T], [@T]>}::as_ref]
+    Visibility: public -/
+@[rust_fun "core::convert::{core::convert::AsRef<[@T], [@T]>}::as_ref"]
+axiom Slice.Insts.CoreConvertAsRefSlice.as_ref
+  {T : Type _} : Slice T → Result (Slice T)
+
+/-- [core::fmt::{impl core::fmt::Debug for &'_0 mut T}::fmt]:
+    Source: '/rustc/library/core/src/fmt/mod.rs', lines 2877:12-2877:58; this code is generated from a macro invocation at: '/rustc/library/core/src/fmt/mod.rs', lines 2883:0-2883:83
+    Name pattern: [core::fmt::{core::fmt::Debug<&'0 mut @T>}::fmt]
+    Visibility: public -/
+@[rust_fun "core::fmt::{core::fmt::Debug<&'0 mut @T>}::fmt"]
+axiom Mut0T.Insts.CoreFmtDebug.fmt
+  {T : Type _} (DebugInst : core.fmt.Debug T) :
+  T → core.fmt.Formatter → Result ((core.result.Result Unit core.fmt.Error)
+    × core.fmt.Formatter)
+
+/-- [core::fmt::{impl core::fmt::Display for bool}::fmt]:
+    Source: '/rustc/library/core/src/fmt/mod.rs', lines 2911:4-2911:50
+    Name pattern: [core::fmt::{core::fmt::Display<bool>}::fmt]
+    Visibility: public -/
+@[rust_fun "core::fmt::{core::fmt::Display<bool>}::fmt"]
+axiom Bool.Insts.CoreFmtDisplay.fmt
+  :
+  Bool → core.fmt.Formatter → Result ((core.result.Result Unit
+    core.fmt.Error) × core.fmt.Formatter)
+
 /-- [core::hash::impls::{impl core::hash::Hash for u32}::hash]:
     Source: '/rustc/library/core/src/hash/mod.rs', lines 813:16-813:56; this code is generated from a macro invocation at: '/rustc/library/core/src/hash/mod.rs', lines 831:4-844:5
     Name pattern: [core::hash::impls::{core::hash::Hash<u32>}::hash]
@@ -28,6 +65,29 @@ open reth_trie_sparse
 @[rust_fun "core::hash::impls::{core::hash::Hash<u32>}::hash"]
 axiom U32.Insts.CoreHashHash.hash
   {H : Type _} (HasherInst : core.hash.Hasher H) : Std.U32 → H → Result H
+
+/-- [core::iter::adapters::enumerate::{impl core::iter::traits::iterator::Iterator<(usize, Clause0_Item)> for core::iter::adapters::enumerate::Enumerate<I>}::size_hint]:
+    Source: '/rustc/library/core/src/iter/adapters/enumerate.rs', lines 87:4-87:49
+    Name pattern: [core::iter::adapters::enumerate::{core::iter::traits::iterator::Iterator<core::iter::adapters::enumerate::Enumerate<@I>, (usize, @Clause0_Item)>}::size_hint]
+    Visibility: public -/
+@[rust_fun
+  "core::iter::adapters::enumerate::{core::iter::traits::iterator::Iterator<core::iter::adapters::enumerate::Enumerate<@I>, (usize, @Clause0_Item)>}::size_hint"]
+axiom
+  core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.size_hint
+  {I : Type _} {Clause0_Item : Type _} (traitsiteratorIteratorInst :
+  core.iter.traits.iterator.Iterator I Clause0_Item) :
+  core.iter.adapters.enumerate.Enumerate I → Result (Std.Usize × (Option
+    Std.Usize))
+
+/-- [core::iter::traits::iterator::Iterator::size_hint]:
+    Source: '/rustc/library/core/src/iter/traits/iterator.rs', lines 189:4-189:49
+    Name pattern: [core::iter::traits::iterator::Iterator::size_hint]
+    Visibility: public -/
+@[trait_default, rust_fun "core::iter::traits::iterator::Iterator::size_hint"]
+axiom core.iter.traits.iterator.Iterator.size_hint.default
+  {Self : Type _} {Clause0_Item : Type _} (IteratorInst :
+  core.iter.traits.iterator.Iterator Self Clause0_Item) :
+  Self → Result (Std.Usize × (Option Std.Usize))
 
 /-- [core::mem::take]:
     Source: '/rustc/library/core/src/mem/mod.rs', lines 896:0-896:56
@@ -37,6 +97,113 @@ axiom U32.Insts.CoreHashHash.hash
 axiom core.mem.take
   {T : Type _} (defaultDefaultInst : core.default.Default T) :
   T → Result (T × T)
+
+/-- [core::option::{core::option::Option<T>}::as_mut]:
+    Source: '/rustc/library/core/src/option.rs', lines 766:4-766:52
+    Name pattern: [core::option::{core::option::Option<@T>}::as_mut]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::as_mut"]
+axiom core.option.Option.as_mut
+  {T : Type _} : Option T → Result ((Option T) × (Option T → Option T))
+
+/-- [core::option::{core::option::Option<T>}::unwrap_or_else]:
+    Source: '/rustc/library/core/src/option.rs', lines 1061:4-1063:52
+    Name pattern: [core::option::{core::option::Option<@T>}::unwrap_or_else]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::unwrap_or_else"]
+axiom core.option.Option.unwrap_or_else
+  {T : Type _} {F : Type _} (opsfunctionFnOnceFTupleTInst :
+  core.ops.function.FnOnce F Unit T) :
+  Option T → F → Result T
+
+/-- [core::option::{core::option::Option<T>}::unwrap_or_default]:
+    Source: '/rustc/library/core/src/option.rs', lines 1093:4-1095:27
+    Name pattern: [core::option::{core::option::Option<@T>}::unwrap_or_default]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::unwrap_or_default"]
+axiom core.option.Option.unwrap_or_default
+  {T : Type _} (defaultDefaultInst : core.default.Default T) :
+  Option T → Result T
+
+/-- [core::option::{core::option::Option<&'_0 T>}::copied]:
+    Source: '/rustc/library/core/src/option.rs', lines 2135:4-2137:16
+    Name pattern: [core::option::{core::option::Option<&'0 @T>}::copied]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<&'0 @T>}::copied"]
+axiom core.option.OptionShared0T.copied
+  {T : Type _} (markerCopyInst : core.marker.Copy T) :
+  Option T → Result (Option T)
+
+/-- [core::slice::{[T]}::last]:
+    Source: '/rustc/library/core/src/slice/mod.rs', lines 303:4-303:42
+    Name pattern: [core::slice::{[@T]}::last]
+    Visibility: public -/
+@[rust_fun "core::slice::{[@T]}::last"]
+axiom core.slice.Slice.last {T : Type _} : Slice T → Result (Option T)
+
+/-- [core::slice::{[T]}::last_mut]:
+    Source: '/rustc/library/core/src/slice/mod.rs', lines 326:4-326:54
+    Name pattern: [core::slice::{[@T]}::last_mut]
+    Visibility: public -/
+@[rust_fun "core::slice::{[@T]}::last_mut"]
+axiom core.slice.Slice.last_mut
+  {T : Type _} : Slice T → Result ((Option T) × (Option T → Slice T))
+
+/-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::insert]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1332:4-1332:53
+    Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::insert]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::insert"]
+axiom std.collections.hash.map.HashMap.insert
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} {Clause2_Hasher : Type _}
+  (corecmpEqInst : core.cmp.Eq K) (corehashHashInst : core.hash.Hash K)
+  (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher) :
+  std.collections.hash.map.HashMap K V S A → K → V → Result ((Option V)
+    × (std.collections.hash.map.HashMap K V S A))
+
+/-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::remove]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1390:4-1393:21
+    Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::remove]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::remove"]
+axiom std.collections.hash.map.HashMap.remove
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} {Q : Type _}
+  {Clause2_Hasher : Type _} (corecmpEqInst : core.cmp.Eq K) (corehashHashInst :
+  core.hash.Hash K) (corehashBuildHasherInst : core.hash.BuildHasher S
+  Clause2_Hasher) (coreborrowBorrowInst : core.borrow.Borrow K Q)
+  (corehashHashInst1 : core.hash.Hash Q) (corecmpEqInst1 : core.cmp.Eq Q) :
+  std.collections.hash.map.HashMap K V S A → Q → Result ((Option V) ×
+    (std.collections.hash.map.HashMap K V S A))
+
+/-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::insert]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1034:4-1034:46
+    Name pattern: [std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::insert]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::insert"]
+axiom std.collections.hash.set.HashSet.insert
+  {T : Type _} {S : Type _} {A : Type _} {Clause2_Hasher : Type _}
+  (corecmpEqInst : core.cmp.Eq T) (corehashHashInst : core.hash.Hash T)
+  (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher) :
+  std.collections.hash.set.HashSet T S A → T → Result (Bool ×
+    (std.collections.hash.set.HashSet T S A))
+
+/-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::remove]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1081:4-1084:21
+    Name pattern: [std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::remove]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::remove"]
+axiom std.collections.hash.set.HashSet.remove
+  {T : Type _} {S : Type _} {A : Type _} {Q : Type _} {Clause2_Hasher : Type _}
+  (corecmpEqInst : core.cmp.Eq T) (corehashHashInst : core.hash.Hash T)
+  (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher)
+  (coreborrowBorrowInst : core.borrow.Borrow T Q) (corehashHashInst1 :
+  core.hash.Hash Q) (corecmpEqInst1 : core.cmp.Eq Q) :
+  std.collections.hash.set.HashSet T S A → Q → Result (Bool ×
+    (std.collections.hash.set.HashSet T S A))
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::capacity]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1359:4-1359:41
@@ -88,6 +255,139 @@ axiom alloc.vec.Vec.clear
   "alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default"]
 axiom alloc.vec.Vec.Insts.CoreDefaultDefault.default
   (T : Type _) : Result (alloc.vec.Vec T)
+
+/-- [alloy_primitives::map::hasher::{impl core::hash::Hasher for alloy_primitives::map::hasher::DefaultHasher}::finish]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 122:4-122:27
+    Name pattern: [alloy_primitives::map::hasher::{core::hash::Hasher<alloy_primitives::map::hasher::DefaultHasher>}::finish]
+    Visibility: public -/
+@[rust_fun
+  "alloy_primitives::map::hasher::{core::hash::Hasher<alloy_primitives::map::hasher::DefaultHasher>}::finish"]
+axiom alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish
+  : alloy_primitives.map.hasher.DefaultHasher → Result Std.U64
+
+/-- [alloy_primitives::map::hasher::{impl core::hash::Hasher for alloy_primitives::map::hasher::DefaultHasher}::write]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 91:8-91:38; this code is generated from a macro invocation at: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 98:4-112:5
+    Name pattern: [alloy_primitives::map::hasher::{core::hash::Hasher<alloy_primitives::map::hasher::DefaultHasher>}::write]
+    Visibility: public -/
+@[rust_fun
+  "alloy_primitives::map::hasher::{core::hash::Hasher<alloy_primitives::map::hasher::DefaultHasher>}::write"]
+axiom alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write
+  :
+  alloy_primitives.map.hasher.DefaultHasher → Slice Std.U8 → Result
+    alloy_primitives.map.hasher.DefaultHasher
+
+/-- [alloy_primitives::map::hasher::{impl core::hash::BuildHasher<alloy_primitives::map::hasher::DefaultHasher> for alloy_primitives::map::hasher::DefaultHashBuilder}::build_hasher]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 65:4-65:42
+    Name pattern: [alloy_primitives::map::hasher::{core::hash::BuildHasher<alloy_primitives::map::hasher::DefaultHashBuilder, alloy_primitives::map::hasher::DefaultHasher>}::build_hasher]
+    Visibility: public -/
+@[rust_fun
+  "alloy_primitives::map::hasher::{core::hash::BuildHasher<alloy_primitives::map::hasher::DefaultHashBuilder, alloy_primitives::map::hasher::DefaultHasher>}::build_hasher"]
+axiom
+  alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher
+  :
+  alloy_primitives.map.hasher.DefaultHashBuilder → Result
+    alloy_primitives.map.hasher.DefaultHasher
+
+/-- [alloy_primitives::utils::keccak256]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/utils/mod.rs', lines 151:0-151:50
+    Name pattern: [alloy_primitives::utils::keccak256]
+    Visibility: public -/
+@[rust_fun "alloy_primitives::utils::keccak256"]
+axiom alloy_primitives.utils.keccak256
+  {T : Type _} (coreconvertAsRefTSliceU8Inst : core.convert.AsRef T (Slice
+  Std.U8)) :
+  T → Result (alloy_primitives.bits.fixed.FixedBytes 32#usize)
+
+/-- [alloy_trie::EMPTY_ROOT_HASH]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/lib.rs', lines 54:0-54:31
+    Name pattern: [alloy_trie::EMPTY_ROOT_HASH]
+    Visibility: public -/
+@[rust_const "alloy_trie::EMPTY_ROOT_HASH"]
+axiom alloy_trie.EMPTY_ROOT_HASH
+  : Result (alloy_primitives.bits.fixed.FixedBytes 32#usize)
+
+/-- [alloy_trie::mask::{alloy_trie::mask::TrieMask}::is_bit_set]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 73:4-73:52
+    Name pattern: [alloy_trie::mask::{alloy_trie::mask::TrieMask}::is_bit_set]
+    Visibility: public -/
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::is_bit_set"]
+axiom alloy_trie.mask.TrieMask.is_bit_set
+  : alloy_trie.mask.TrieMask → Std.U8 → Result Bool
+
+/-- [alloy_trie::mask::{alloy_trie::mask::TrieMask}::count_bits]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 91:4-91:39
+    Name pattern: [alloy_trie::mask::{alloy_trie::mask::TrieMask}::count_bits]
+    Visibility: public -/
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::count_bits"]
+axiom alloy_trie.mask.TrieMask.count_bits
+  : alloy_trie.mask.TrieMask → Result Std.U8
+
+/-- [alloy_trie::mask::{alloy_trie::mask::TrieMask}::iter]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 122:4-122:43
+    Name pattern: [alloy_trie::mask::{alloy_trie::mask::TrieMask}::iter]
+    Visibility: public -/
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::iter"]
+axiom alloy_trie.mask.TrieMask.iter
+  : alloy_trie.mask.TrieMask → Result alloy_trie.mask.TrieMaskIter
+
+/-- [alloy_trie::mask::{impl core::iter::traits::iterator::Iterator<u8> for alloy_trie::mask::TrieMaskIter}::size_hint]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 193:4-193:49
+    Name pattern: [alloy_trie::mask::{core::iter::traits::iterator::Iterator<alloy_trie::mask::TrieMaskIter, u8>}::size_hint]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::mask::{core::iter::traits::iterator::Iterator<alloy_trie::mask::TrieMaskIter, u8>}::size_hint"]
+axiom
+  alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8.size_hint
+  : alloy_trie.mask.TrieMaskIter → Result (Std.Usize × (Option Std.Usize))
+
+/-- [alloy_trie::mask::{impl core::iter::traits::iterator::Iterator<u8> for alloy_trie::mask::TrieMaskIter}::next]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 183:4-183:44
+    Name pattern: [alloy_trie::mask::{core::iter::traits::iterator::Iterator<alloy_trie::mask::TrieMaskIter, u8>}::next]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::mask::{core::iter::traits::iterator::Iterator<alloy_trie::mask::TrieMaskIter, u8>}::next"]
+axiom alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8.next
+  :
+  alloy_trie.mask.TrieMaskIter → Result ((Option Std.U8) ×
+    alloy_trie.mask.TrieMaskIter)
+
+/-- [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 155:4-155:72
+    Name pattern: [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::new]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::new"]
+axiom alloy_trie.nodes.branch.BranchNodeRef.new
+  :
+  Slice alloy_trie.nodes.rlp.RlpNode → alloy_trie.mask.TrieMask → Result
+    alloy_trie.nodes.branch.BranchNodeRef
+
+/-- [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::rlp]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 188:4-188:51
+    Name pattern: [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::rlp]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeRef<'a>}::rlp"]
+axiom alloy_trie.nodes.branch.BranchNodeRef.rlp
+  :
+  alloy_trie.nodes.branch.BranchNodeRef → alloc.vec.Vec Std.U8 → Result
+    (alloy_trie.nodes.rlp.RlpNode × (alloc.vec.Vec Std.U8))
+
+/-- [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeCompact}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 291:4-297:13
+    Name pattern: [alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeCompact}::new]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::branch::{alloy_trie::nodes::branch::BranchNodeCompact}::new"]
+axiom alloy_trie.nodes.branch.BranchNodeCompact.new
+  {T0 : Type _} {T1 : Type _} {T2 : Type _} (coreconvertIntoT0TrieMaskInst :
+  core.convert.Into T0 alloy_trie.mask.TrieMask) (coreconvertIntoT1TrieMaskInst
+  : core.convert.Into T1 alloy_trie.mask.TrieMask)
+  (coreconvertIntoT2TrieMaskInst : core.convert.Into T2
+  alloy_trie.mask.TrieMask) :
+  T0 → T1 → T2 → alloc.vec.Vec (alloy_primitives.bits.fixed.FixedBytes
+    32#usize) → Option (alloy_primitives.bits.fixed.FixedBytes 32#usize) →
+    Result alloy_trie.nodes.branch.BranchNodeCompact
 
 /-- [alloy_trie::nodes::extension::{alloy_trie::nodes::extension::ExtensionNodeRef<'a>}::new]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/extension.rs', lines 123:4-123:63
@@ -148,6 +448,210 @@ axiom alloy_trie.nodes.rlp.RlpNode.Insts.CoreDefaultDefault.default
   "alloy_trie::nodes::rlp::{core::ops::deref::Deref<alloy_trie::nodes::rlp::RlpNode, [u8]>}::deref"]
 axiom alloy_trie.nodes.rlp.RlpNode.Insts.CoreOpsDerefDerefSliceU8.deref
   : alloy_trie.nodes.rlp.RlpNode → Result (Slice Std.U8)
+
+/-- [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::word_rlp]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/rlp.rs', lines 112:4-112:46
+    Name pattern: [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::word_rlp]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::word_rlp"]
+axiom alloy_trie.nodes.rlp.RlpNode.word_rlp
+  :
+  alloy_primitives.bits.fixed.FixedBytes 32#usize → Result
+    alloy_trie.nodes.rlp.RlpNode
+
+/-- [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::is_hash]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/rlp.rs', lines 128:4-128:33
+    Name pattern: [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::is_hash]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::is_hash"]
+axiom alloy_trie.nodes.rlp.RlpNode.is_hash
+  : alloy_trie.nodes.rlp.RlpNode → Result Bool
+
+/-- [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_slice]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/rlp.rs', lines 134:4-134:41
+    Name pattern: [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_slice]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_slice"]
+axiom alloy_trie.nodes.rlp.RlpNode.as_slice
+  : alloy_trie.nodes.rlp.RlpNode → Result (Slice Std.U8)
+
+/-- [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_hash]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/rlp.rs', lines 148:4-148:41
+    Name pattern: [alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_hash]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::nodes::rlp::{alloy_trie::nodes::rlp::RlpNode}::as_hash"]
+axiom alloy_trie.nodes.rlp.RlpNode.as_hash
+  :
+  alloy_trie.nodes.rlp.RlpNode → Result (Option
+    (alloy_primitives.bits.fixed.FixedBytes 32#usize))
+
+/-- [nybbles::nibbles::{impl core::default::Default for nybbles::nibbles::Nibbles}::default]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 89:9-89:16
+    Name pattern: [nybbles::nibbles::{core::default::Default<nybbles::nibbles::Nibbles>}::default]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::default::Default<nybbles::nibbles::Nibbles>}::default"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default
+  : Result nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{impl core::clone::Clone for nybbles::nibbles::Nibbles}::clone]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 89:18-89:23
+    Name pattern: [nybbles::nibbles::{core::clone::Clone<nybbles::nibbles::Nibbles>}::clone]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::clone::Clone<nybbles::nibbles::Nibbles>}::clone"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreCloneClone.clone
+  : nybbles.nibbles.Nibbles → Result nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{impl core::cmp::PartialEq<nybbles::nibbles::Nibbles> for nybbles::nibbles::Nibbles}::eq]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 114:4-114:38
+    Name pattern: [nybbles::nibbles::{core::cmp::PartialEq<nybbles::nibbles::Nibbles, nybbles::nibbles::Nibbles>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::cmp::PartialEq<nybbles::nibbles::Nibbles, nybbles::nibbles::Nibbles>}::eq"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreCmpPartialEqNibbles.eq
+  : nybbles.nibbles.Nibbles → nybbles.nibbles.Nibbles → Result Bool
+
+/-- [nybbles::nibbles::{impl core::cmp::Eq for nybbles::nibbles::Nibbles}::assert_fields_are_eq]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 89:31-89:33
+    Name pattern: [nybbles::nibbles::{core::cmp::Eq<nybbles::nibbles::Nibbles>}::assert_fields_are_eq]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::cmp::Eq<nybbles::nibbles::Nibbles>}::assert_fields_are_eq"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreCmpEq.assert_fields_are_eq
+  : nybbles.nibbles.Nibbles → Result Unit
+
+/-- [nybbles::nibbles::{impl core::fmt::Debug for nybbles::nibbles::Nibbles}::fmt]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 100:4-100:60
+    Name pattern: [nybbles::nibbles::{core::fmt::Debug<nybbles::nibbles::Nibbles>}::fmt]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::fmt::Debug<nybbles::nibbles::Nibbles>}::fmt"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreFmtDebug.fmt
+  :
+  nybbles.nibbles.Nibbles → core.fmt.Formatter → Result
+    ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+
+/-- [nybbles::nibbles::{impl core::hash::Hash for nybbles::nibbles::Nibbles}::hash]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 127:4-127:56
+    Name pattern: [nybbles::nibbles::{core::hash::Hash<nybbles::nibbles::Nibbles>}::hash]
+    Visibility: public -/
+@[rust_fun
+  "nybbles::nibbles::{core::hash::Hash<nybbles::nibbles::Nibbles>}::hash"]
+axiom nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash
+  {H : Type _} (corehashHasherInst : core.hash.Hasher H) :
+  nybbles.nibbles.Nibbles → H → Result H
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::is_empty]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 794:4-794:40
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::is_empty]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::is_empty"]
+axiom nybbles.nibbles.Nibbles.is_empty
+  : nybbles.nibbles.Nibbles → Result Bool
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::len]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 806:4-806:36
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::len]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::len"]
+axiom nybbles.nibbles.Nibbles.len
+  : nybbles.nibbles.Nibbles → Result Std.Usize
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::slice_unchecked]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 863:4-863:67
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::slice_unchecked]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::slice_unchecked"]
+axiom nybbles.nibbles.Nibbles.slice_unchecked
+  :
+  nybbles.nibbles.Nibbles → Std.Usize → Std.Usize → Result
+    nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push_unchecked]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 940:4-940:54
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push_unchecked]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::push_unchecked"]
+axiom nybbles.nibbles.Nibbles.push_unchecked
+  : nybbles.nibbles.Nibbles → Std.U8 → Result nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::extend]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 992:4-992:45
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::extend]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::extend"]
+axiom nybbles.nibbles.Nibbles.extend
+  :
+  nybbles.nibbles.Nibbles → nybbles.nibbles.Nibbles → Result
+    nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::truncate]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 1039:4-1039:46
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::truncate]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::truncate"]
+axiom nybbles.nibbles.Nibbles.truncate
+  : nybbles.nibbles.Nibbles → Std.Usize → Result nybbles.nibbles.Nibbles
+
+/-- [reth_trie_common::trie::{impl core::default::Default for reth_trie_common::trie::BranchNodeMasks}::default]:
+    Source: 'crates/trie/common/src/trie.rs', lines 12:29-12:36
+    Name pattern: [reth_trie_common::trie::{core::default::Default<reth_trie_common::trie::BranchNodeMasks>}::default]
+    Visibility: public -/
+@[rust_fun
+  "reth_trie_common::trie::{core::default::Default<reth_trie_common::trie::BranchNodeMasks>}::default"]
+axiom reth_trie_common.trie.BranchNodeMasks.Insts.CoreDefaultDefault.default
+  : Result reth_trie_common.trie.BranchNodeMasks
+
+/-- [reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::is_empty]:
+    Source: 'crates/trie/common/src/trie.rs', lines 34:4-34:40
+    Name pattern: [reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::is_empty]
+    Visibility: public -/
+@[rust_fun
+  "reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::is_empty"]
+axiom reth_trie_common.trie.BranchNodeMasks.is_empty
+  : reth_trie_common.trie.BranchNodeMasks → Result Bool
+
+/-- [reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::set_child_bits]:
+    Source: 'crates/trie/common/src/trie.rs', lines 39:4-39:96
+    Name pattern: [reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::set_child_bits]
+    Visibility: public -/
+@[rust_fun
+  "reth_trie_common::trie::{reth_trie_common::trie::BranchNodeMasks}::set_child_bits"]
+axiom reth_trie_common.trie.BranchNodeMasks.set_child_bits
+  :
+  reth_trie_common.trie.BranchNodeMasks → Std.U8 → Bool → Bool → Result
+    reth_trie_common.trie.BranchNodeMasks
+
+/-- [smallvec::{smallvec::SmallVec<A, Clause0_Item>}::as_slice]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 1434:4-1434:40
+    Name pattern: [smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::as_slice]
+    Visibility: public -/
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::as_slice"]
+axiom smallvec.SmallVec.as_slice
+  {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A
+  Clause0_Item) :
+  smallvec.SmallVec A Clause0_Item → Result (Slice Clause0_Item)
+
+/-- [smallvec::{impl smallvec::Array<T> for [T; N]}::size]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 2674:4-2674:22
+    Name pattern: [smallvec::{smallvec::Array<[@T; @N], @T>}::size]
+    Visibility: public -/
+@[rust_fun "smallvec::{smallvec::Array<[@T; @N], @T>}::size"]
+axiom Array.Insts.SmallvecArray.size
+  (T : Type _) (N : Std.Usize) : Result Std.Usize
+
+/-- [reth_trie_sparse::arena::nodes::{impl core::fmt::Debug for reth_trie_sparse::arena::nodes::ArenaSparseNode}::fmt]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 144:9-144:14
+    Visibility: public -/
+axiom arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt
+  :
+  arena.nodes.ArenaSparseNode → core.fmt.Formatter → Result
+    ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::NodeArena}::fmt]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 18:9-18:14

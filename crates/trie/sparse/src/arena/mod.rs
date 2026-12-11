@@ -132,6 +132,11 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
     }
 }
 
+/// Returns whether a node, following subtrie roots, is dirty.
+fn node_is_dirty(arena: &NodeArena, idx: Index) -> bool {
+    matches!(node_state_ref(arena, idx), Some(ArenaSparseNodeState::Dirty))
+}
+
 /// Returns mutable cached or dirty state for a branch, extension, leaf, or empty root node.
 fn node_state_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeState {
     arena[idx].state_mut()
@@ -1221,7 +1226,8 @@ impl ArenaParallelSparseTrie {
     fn get_branch_masks(arena: &NodeArena, branch: &ArenaSparseNodeBranch) -> BranchNodeMasks {
         let mut masks = BranchNodeMasks::default();
 
-        for (nibble, child) in branch.child_iter() {
+        for (dense_idx, nibble) in BranchChildIter::new(branch.state_mask) {
+            let child = branch.children[dense_idx];
             let (hash_bit, tree_bit) = match child.revealed_index() {
                 Some(child_idx) => {
                     let child = &arena[child_idx];
@@ -1266,10 +1272,8 @@ impl ArenaParallelSparseTrie {
         buffers: &mut ArenaTrieBuffers,
         new_epoch: TrieNodeEpoch,
     ) -> RlpNode {
-        let cursor = &mut buffers.cursor;
         let rlp_buf = &mut buffers.rlp_buf;
         let rlp_node_buf = &mut buffers.rlp_node_buf;
-        let updates = &mut buffers.updates;
 
         rlp_node_buf.clear();
 
@@ -1278,10 +1282,11 @@ impl ArenaParallelSparseTrie {
         // Only dirty branches enter the main loop below.
         if has_blinded_branch(arena, root) {
             Self::encode_blinded_extension(arena, root, rlp_buf, new_epoch);
-            return node_state_ref(arena, root)
-                .and_then(ArenaSparseNodeState::cached_rlp_node)
-                .expect("extension was encoded")
-                .clone();
+            let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
+            else {
+                panic!("extension was encoded");
+            };
+            return rlp_node.clone();
         }
         match &arena[root] {
             ArenaSparseNode::EmptyRoot { state } => {
@@ -1311,6 +1316,29 @@ impl ArenaParallelSparseTrie {
                 unreachable!("Subtrie/TakenSubtrie/Free cannot be a subtrie's root");
             }
         }
+
+        Self::encode_dirty_branches(arena, root, base_path, buffers, new_epoch);
+
+        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
+        else {
+            panic!("root must be cached after update_cached_rlp");
+        };
+        rlp_node.clone()
+    }
+
+    /// Step 2 of [`Self::update_cached_rlp`]: encodes and caches every dirty branch under `root`, a
+    /// dirty branch or extension, children first.
+    fn encode_dirty_branches(
+        arena: &mut NodeArena,
+        root: Index,
+        base_path: Nibbles,
+        buffers: &mut ArenaTrieBuffers,
+        new_epoch: TrieNodeEpoch,
+    ) {
+        let cursor = &mut buffers.cursor;
+        let rlp_buf = &mut buffers.rlp_buf;
+        let rlp_node_buf = &mut buffers.rlp_node_buf;
+        let updates = &mut buffers.updates;
 
         cursor.reset(arena, root, base_path);
 
@@ -1417,9 +1445,7 @@ impl ArenaParallelSparseTrie {
             let prev_branch_masks = b.branch_masks;
             let new_branch_masks = Self::get_branch_masks(arena, b);
             let was_dirty = matches!(b.state, ArenaSparseNodeState::Dirty);
-            if was_dirty ||
-                matches!(node_state_ref(arena, head_idx), Some(ArenaSparseNodeState::Dirty))
-            {
+            if was_dirty || node_is_dirty(arena, head_idx) {
                 node_epoch = node_epoch.max(new_epoch);
             }
 
@@ -1452,7 +1478,9 @@ impl ArenaParallelSparseTrie {
 
             // Record trie updates for dirty branches only.
             // Skip the root node (empty logical path) as PST does.
-            if let Some(trie_updates) = updates.as_mut().filter(|_| was_dirty) {
+            if let Some(trie_updates) = updates.as_mut() &&
+                was_dirty
+            {
                 let mut logical_path = head_path;
                 logical_path.extend(&short_key);
 
@@ -1468,12 +1496,6 @@ impl ArenaParallelSparseTrie {
                 }
             }
         }
-
-        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
-        else {
-            panic!("root must be cached after update_cached_rlp");
-        };
-        rlp_node.clone()
     }
 
     /// Caches an extension without decoding its backing branch.

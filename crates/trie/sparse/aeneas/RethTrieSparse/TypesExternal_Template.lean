@@ -19,6 +19,43 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 
+/-- [std::collections::hash::map::HashMap]
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 245:0-250:1
+    Name pattern: [std::collections::hash::map::HashMap]
+    Visibility: public -/
+@[rust_type "std::collections::hash::map::HashMap"]
+axiom std.collections.hash.map.HashMap (K : Type _) (V : Type _) (S : Type _)
+  (A : Type _) : Type
+
+/-- [std::collections::hash::set::HashSet]
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 126:0-130:1
+    Name pattern: [std::collections::hash::set::HashSet]
+    Visibility: public -/
+@[rust_type "std::collections::hash::set::HashSet"]
+axiom std.collections.hash.set.HashSet (T : Type _) (S : Type _) (A : Type _) :
+  Type
+
+/-- [alloc::rcs::arc::Arc]
+    Source: '/rustc/library/alloc/src/rcs/arc.rs', lines 265:0-271:1
+    Name pattern: [alloc::rcs::arc::Arc]
+    Visibility: public -/
+@[rust_type "alloc::rcs::arc::Arc"]
+axiom alloc.rcs.arc.Arc (T : Type _) : Type
+
+/-- [alloy_primitives::map::hasher::DefaultHashBuilder]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 57:0-57:29
+    Name pattern: [alloy_primitives::map::hasher::DefaultHashBuilder]
+    Visibility: public -/
+@[rust_type "alloy_primitives::map::hasher::DefaultHashBuilder"]
+axiom alloy_primitives.map.hasher.DefaultHashBuilder : Type
+
+/-- [alloy_primitives::map::hasher::DefaultHasher]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-primitives-1.7.3/src/map/hasher.rs', lines 84:0-84:24
+    Name pattern: [alloy_primitives::map::hasher::DefaultHasher]
+    Visibility: public -/
+@[rust_type "alloy_primitives::map::hasher::DefaultHasher"]
+axiom alloy_primitives.map.hasher.DefaultHasher : Type
+
 /-- [alloy_trie::mask::TrieMask]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 35:0-35:19
     Name pattern: [alloy_trie::mask::TrieMask]
@@ -26,12 +63,12 @@ set_option maxRecDepth 2048
 @[rust_type "alloy_trie::mask::TrieMask"]
 axiom alloy_trie.mask.TrieMask : Type
 
-/-- [nybbles::nibbles::Nibbles]
-    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 90:0-90:18
-    Name pattern: [nybbles::nibbles::Nibbles]
+/-- [alloy_trie::mask::TrieMaskIter]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 175:0-175:23
+    Name pattern: [alloy_trie::mask::TrieMaskIter]
     Visibility: public -/
-@[rust_type "nybbles::nibbles::Nibbles"]
-axiom nybbles.nibbles.Nibbles : Type
+@[rust_type "alloy_trie::mask::TrieMaskIter"]
+axiom alloy_trie.mask.TrieMaskIter : Type
 
 /-- [alloy_trie::nodes::rlp::RlpNode]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/rlp.rs', lines 9:0-9:18
@@ -40,14 +77,24 @@ axiom nybbles.nibbles.Nibbles : Type
 @[rust_type "alloy_trie::nodes::rlp::RlpNode"]
 axiom alloy_trie.nodes.rlp.RlpNode : Type
 
+/-- [nybbles::nibbles::Nibbles]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 90:0-90:18
+    Name pattern: [nybbles::nibbles::Nibbles]
+    Visibility: public -/
+@[rust_type "nybbles::nibbles::Nibbles"]
+axiom nybbles.nibbles.Nibbles : Type
+
+/-- [reth_trie_common::target_v2::ProofV2TargetParent]
+    Source: 'crates/trie/common/src/target_v2.rs', lines 56:0-56:30
+    Name pattern: [reth_trie_common::target_v2::ProofV2TargetParent]
+    Visibility: public -/
+@[rust_type "reth_trie_common::target_v2::ProofV2TargetParent"]
+axiom reth_trie_common.target_v2.ProofV2TargetParent : Type
+
 /-- [smallvec::SmallVec]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 833:0-833:29
     Name pattern: [smallvec::SmallVec]
     Visibility: public -/
 @[rust_type "smallvec::SmallVec"]
 axiom smallvec.SmallVec (A : Type _) (Clause0_Item : Type _) : Type
-
-/-- [reth_trie_sparse::arena::ArenaSparseSubtrie]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 370:0-387:1 -/
-axiom arena.ArenaSparseSubtrie : Type
 

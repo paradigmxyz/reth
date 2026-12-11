@@ -5,6 +5,7 @@ public import Aeneas
 public import EthLib.Execution.Trie.Root
 public import EthLib.Cryptography.Hash.Keccak
 public import RethTrieSparse.TypesExternal
+public import RethTrieSparse.Spec.Abstract
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -26,7 +27,7 @@ def toBytes (l : List Std.U8) : ByteArray := ⟨(l.map fun b => UInt8.ofBitVec b
 def ofBytes (b : ByteArray) : List Std.U8 := b.data.toList.map fun x => ⟨x.toBitVec⟩
 
 /-- Keccak-256, EthLib's implementation. -/
-def keccak (b : ByteArray) : Hash32 := EthLib.Cryptography.Hash.Keccak.keccak256 b
+def keccak (b : ByteArray) : Hash32 := abstract.keccak b
 
 theorem ofBytes_length (b : ByteArray) : (ofBytes b).length = b.size := by
   unfold ofBytes ByteArray.size; simp
@@ -54,6 +55,14 @@ def extensionEncoding (key : nybbles.nibbles.Nibbles) (child : List Std.U8) :
     let payload := path ++ toBytes child
     return (← lengthPrefix .list payload.size) ++ payload
   match enc with
+  | .ok b => some (ofBytes b)
+  | .error _ => none
+
+
+/-- What `BranchNodeRef::encode` writes for the 16 given child slot references (each a child's
+reference, or `0x80` for no child), with an empty value. -/
+def branchEncoding (slots : List (List Std.U8)) : Option (List Std.U8) :=
+  match abstract.branchEnc (toBytes slots.flatten) with
   | .ok b => some (ofBytes b)
   | .error _ => none
 

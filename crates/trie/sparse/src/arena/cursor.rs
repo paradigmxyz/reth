@@ -180,10 +180,8 @@ impl ArenaCursor {
             path = ?self.entry_path(&entry),
             "Popped stack entry",
         );
-        let node = &arena[entry.index];
-
         #[cfg(debug_assertions)]
-        if let ArenaSparseNode::Subtrie(s) = node {
+        if let ArenaSparseNode::Subtrie(s) = &arena[entry.index] {
             let entry_path = self.path.slice_unchecked(0, entry.path_len as usize);
             debug_assert_eq!(
                 s.path, entry_path,
@@ -192,15 +190,14 @@ impl ArenaCursor {
             );
         }
 
-        if let Some(parent) = self.stack.last() {
-            let child_is_dirty = matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty));
-            if child_is_dirty {
-                let parent_branch_idx =
-                    branch_idx(arena, parent.index).expect("parent must be a branch or extension");
-                *arena[parent.index].state_mut() = ArenaSparseNodeState::Dirty;
-                if parent_branch_idx != parent.index {
-                    *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
-                }
+        if let Some(&ArenaCursorStackEntry { index: parent_index, .. }) = self.stack.last() &&
+            arena[entry.index].is_dirty()
+        {
+            let parent_branch_idx =
+                branch_idx(arena, parent_index).expect("parent must be a branch or extension");
+            *arena[parent_index].state_mut() = ArenaSparseNodeState::Dirty;
+            if parent_branch_idx != parent_index {
+                *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
             }
         }
 
@@ -247,7 +244,7 @@ impl ArenaCursor {
         new_idx: Index,
     ) {
         let child_nibble = self.head_last_nibble();
-        let head = self.stack.last_mut().expect("cursor must have head");
+        let Some(head) = self.stack.last_mut() else { panic!("cursor must have head") };
         let old_idx = head.index;
         head.index = new_idx;
 
@@ -329,8 +326,8 @@ impl ArenaCursor {
 
                 if should_descend(child_depth, &arena[child_idx]) {
                     // Record where to resume iteration when we return to this entry.
-                    self.stack.last_mut().expect("head exists").next_dense_idx =
-                        branch_child_idx.get() as u8 + 1;
+                    let Some(head) = self.stack.last_mut() else { unreachable!("head exists") };
+                    head.next_dense_idx = branch_child_idx.get() as u8 + 1;
                     self.path.truncate(head_path_len);
                     self.path.extend(&short_key);
                     self.path.push_unchecked(nibble);

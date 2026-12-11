@@ -120,7 +120,8 @@ impl ArenaSparseNodeBranch {
     /// Returns a [`BranchNodeCompact`] from this branch's masks and children hashes.
     pub(super) fn branch_node_compact(&self, arena: &NodeArena) -> BranchNodeCompact {
         let mut hashes = Vec::with_capacity(self.branch_masks.hash_mask.count_bits() as usize);
-        for (nibble, child) in self.child_iter() {
+        for (dense_idx, nibble) in BranchChildIter::new(self.state_mask) {
+            let child = self.children[dense_idx];
             if self.branch_masks.hash_mask.is_bit_set(nibble) {
                 let hash = match child.revealed_index() {
                     Some(child_idx) => arena[child_idx].cached_hash(),
@@ -206,7 +207,12 @@ impl ArenaSparseNode {
         }
     }
 
-    /// Returns `true` if this node's RLP encoding is cached.
+    /// Returns `true` if this node is dirty.
+    pub(super) fn is_dirty(&self) -> bool {
+        matches!(self.state_ref(), Some(ArenaSparseNodeState::Dirty))
+    }
+
+    /// Returns `true` if this node has a cached RLP encoding.
     pub(super) fn is_cached(&self) -> bool {
         self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
