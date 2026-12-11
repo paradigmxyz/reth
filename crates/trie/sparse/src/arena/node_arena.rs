@@ -5,6 +5,8 @@ use core::{
     ops::{Index as IndexOps, IndexMut},
 };
 use reth_trie_common::RlpNode;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// Bits per word of a [`BlindedMarks`] bitmap.
 const WORD_BITS: usize = u64::BITS as usize;
@@ -15,6 +17,7 @@ const WORD_BITS: usize = u64::BITS as usize;
 /// behind and pushes the slot onto a LIFO free list. Unlike a slotmap there are no generation
 /// counters, so an index handed out again refers to the new occupant: an index must not be reused
 /// across a removal unless the caller knows nothing was inserted in between.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, Default)]
 pub(super) struct NodeArena {
     nodes: Vec<ArenaSparseNode>,
@@ -23,18 +26,44 @@ pub(super) struct NodeArena {
     blinded_free: Vec<u32>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl NodeArena {
     /// Creates an empty arena.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.wf(),
+            r.nodes_view().is_empty(),
+            r.blinded_view().is_empty(),
+            r.free_count() == 0,
+    ))]
     pub(super) const fn new() -> Self {
         Self { nodes: Vec::new(), free: Vec::new(), blinded: Vec::new(), blinded_free: Vec::new() }
     }
 
     /// Creates an empty arena with room for `capacity` nodes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.wf(),
+            r.nodes_view().is_empty(),
+            r.blinded_view().is_empty(),
+    ))]
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self { nodes: Vec::with_capacity(capacity), ..Self::new() }
     }
 
     /// Inserts a node, reusing a free slot when one is available, and returns its index.
+    #[cfg_attr(verus_keep_ghost, verus_spec(idx =>
+        requires
+            old(self).wf(),
+            !(node is Free),
+            old(self).can_insert(),
+        ensures
+            final(self).wf(),
+            final(self).room() + 1 == old(self).room(),
+            !old(self).nodes_view().contains_key(idx.slot()),
+            final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), node),
+            final(self).blinded_view() =~= old(self).blinded_view(),
+    ))]
     pub(super) fn insert(&mut self, node: ArenaSparseNode) -> Index {
         if let Some(idx) = self.free.pop() {
             self.nodes[idx.get()] = node;
@@ -54,6 +83,16 @@ impl NodeArena {
     /// # Panics
     ///
     /// Panics if the slot is out of bounds or free.
+    #[cfg_attr(verus_keep_ghost, verus_spec(node =>
+        requires
+            old(self).wf(),
+            old(self).nodes_view().contains_key(idx.slot()),
+        ensures
+            final(self).wf(),
+            node == old(self).nodes_view()[idx.slot()],
+            final(self).nodes_view() =~= old(self).nodes_view().remove(idx.slot()),
+            final(self).blinded_view() =~= old(self).blinded_view(),
+    ))]
     pub(super) fn drain_node(&mut self, idx: Index) -> ArenaSparseNode {
         let node = core::mem::replace(&mut self.nodes[idx.get()], ArenaSparseNode::Free);
         assert!(!matches!(node, ArenaSparseNode::Free), "drained a free arena slot");
@@ -61,6 +100,17 @@ impl NodeArena {
     }
 
     /// Removes the node at `idx`, returning it if the slot was occupied.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == old(self).get_spec(idx),
+            final(self).nodes_view() =~= old(self).nodes_view().remove(idx.slot()),
+            final(self).blinded_view() =~= old(self).blinded_view(),
+            r is Some ==> final(self).can_insert(),
+            final(self).room() >= old(self).room(),
+    ))]
     pub(super) fn remove(&mut self, idx: Index) -> Option<ArenaSparseNode> {
         let slot = self.nodes.get_mut(idx.get())?;
         if matches!(slot, ArenaSparseNode::Free) {
@@ -72,6 +122,11 @@ impl NodeArena {
     }
 
     /// Returns the node at `idx`, or `None` if the slot is out of bounds or free.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some <==> self.nodes_view().contains_key(idx.slot()),
+            r matches Some(node) ==> *node == self.nodes_view()[idx.slot()],
+    ))]
     pub(super) fn get(&self, idx: Index) -> Option<&ArenaSparseNode> {
         match self.nodes.get(idx.get()) {
             Some(ArenaSparseNode::Free) | None => None,
@@ -81,16 +136,41 @@ impl NodeArena {
 
     /// Returns `true` if `idx` refers to an occupied slot, or `false` if it is out of bounds or
     /// free.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == self.nodes_view().contains_key(idx.slot()),
+    ))]
     pub(super) fn contains_key(&self, idx: Index) -> bool {
         self.get(idx).is_some()
     }
 
+    /// Returns whether [`Self::insert`] can hand out `n` more slots.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+        ensures
+            r == (self.room() >= n),
+    ))]
+    pub(super) const fn has_room(&self, n: usize) -> bool {
+        let free = self.free.len();
+        free >= n || BranchChild::BLINDED as usize - self.nodes.len() >= n - free
+    }
+
     /// Returns the number of occupied slots.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+        ensures
+            r == self.slot_count() - self.free_count(),
+    ))]
     pub(super) const fn len(&self) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! { lemma_distinct_below(self.free@, self.nodes@.len(), self.nodes@.len()); }
         self.nodes.len() - self.free.len()
     }
 
     /// Iterates over the occupied slots.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes
             .iter()
@@ -100,6 +180,7 @@ impl NodeArena {
     }
 
     /// Iterates mutably over the occupied slots.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (Index, &mut ArenaSparseNode)> + '_ {
         self.nodes
             .iter_mut()
@@ -109,8 +190,21 @@ impl NodeArena {
     }
 
     /// Stores the RLP of an unrevealed child and returns a [`BranchChild`] referencing it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(child =>
+        requires
+            old(self).wf(),
+            old(self).can_insert_blinded(),
+        ensures
+            final(self).wf(),
+            child.is_blinded_spec(),
+            !old(self).blinded_view().contains_key(child.slot()),
+            final(self).blinded_view() =~= old(self).blinded_view().insert(child.slot(), rlp),
+            final(self).nodes_view() =~= old(self).nodes_view(),
+    ))]
     pub(super) fn insert_blinded(&mut self, rlp: RlpNode) -> BranchChild {
         let slot = if let Some(slot) = self.blinded_free.pop() {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(old(self).blinded_free@ =~= self.blinded_free@.push(slot)); }
             self.blinded[slot as usize] = rlp;
             slot
         } else {
@@ -127,6 +221,14 @@ impl NodeArena {
     /// # Panics
     ///
     /// Panics if `child` is revealed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+            child.is_blinded_spec(),
+            self.blinded_view().contains_key(child.slot()),
+        ensures
+            *r == self.blinded_view()[child.slot()],
+    ))]
     pub(super) fn blinded(&self, child: BranchChild) -> &RlpNode {
         &self.blinded[child.blinded_slot().expect("child is revealed") as usize]
     }
@@ -136,13 +238,31 @@ impl NodeArena {
     /// # Panics
     ///
     /// Panics if `child` is revealed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).wf(),
+            child.is_blinded_spec(),
+            old(self).blinded_view().contains_key(child.slot()),
+        ensures
+            final(self).wf(),
+            r == old(self).blinded_view()[child.slot()],
+            final(self).blinded_view() =~= old(self).blinded_view().remove(child.slot()),
+            final(self).nodes_view() =~= old(self).nodes_view(),
+            final(self).can_insert_blinded(),
+    ))]
     pub(super) fn take_blinded(&mut self, child: BranchChild) -> RlpNode {
         let slot = child.blinded_slot().expect("child is revealed");
         self.blinded_free.push(slot);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            broadcast use vstd::seq_lib::group_seq_properties;
+            assert(self.blinded_free@ =~= old(self).blinded_free@.push(slot));
+        }
         core::mem::take(&mut self.blinded[slot as usize])
     }
 
     /// Releases the node vector's unused capacity.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub(super) fn shrink_nodes_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
     }
@@ -153,6 +273,7 @@ impl NodeArena {
     /// The copy must record every child it carries over in the returned marks and finish with
     /// [`Self::sweep_blinded`], which reclaims unreferenced slots and may rewrite the blinded
     /// children stored in this arena. Blinded handles must not be retained across the sweep.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub(super) fn adopt_blinded(&mut self, src: &mut Self) -> BlindedMarks {
         debug_assert!(self.blinded.is_empty(), "adopting into a non-empty side table");
         self.blinded = core::mem::take(&mut src.blinded);
@@ -163,6 +284,7 @@ impl NodeArena {
     /// Reclaims unmarked slots in the side table adopted by [`Self::adopt_blinded`].
     /// Sparse tables are compacted and their branch child references rewritten, so a live tail
     /// slot cannot retain an arbitrarily large table. Other tables keep their slot indices.
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub(super) fn sweep_blinded(&mut self, marks: BlindedMarks) {
         let words = marks.words;
         let end = words
@@ -232,10 +354,15 @@ impl NodeArena {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl IndexOps<Index> for NodeArena {
     type Output = ArenaSparseNode;
 
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(node =>
+        ensures
+            *node == self.nodes_view()[idx.slot()],
+    ))]
     fn index(&self, idx: Index) -> &Self::Output {
         let node = &self.nodes[idx.get()];
         assert!(!matches!(node, ArenaSparseNode::Free), "indexed a free arena slot");
@@ -243,8 +370,19 @@ impl IndexOps<Index> for NodeArena {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl IndexMut<Index> for NodeArena {
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(node =>
+        ensures
+            *node == old(self).nodes_view()[idx.slot()],
+            !(*final(node) is Free) ==> {
+                &&& final(self).wf()
+                &&& final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), *final(node))
+                &&& final(self).blinded_view() =~= old(self).blinded_view()
+                &&& final(self).room() == old(self).room()
+            },
+    ))]
     fn index_mut(&mut self, idx: Index) -> &mut Self::Output {
         let node = &mut self.nodes[idx.get()];
         assert!(!matches!(node, ArenaSparseNode::Free), "indexed a free arena slot");
@@ -253,21 +391,28 @@ impl IndexMut<Index> for NodeArena {
 }
 
 /// A reference to a node inside a [`NodeArena`].
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Index(u32);
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Index {
     /// Creates an index that fits below the blinded-child tag bit.
     ///
     /// # Panics
     ///
     /// Panics if `index` is at least 2^31.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires index < tag_bound(),
+        ensures r.slot() == index,
+    ))]
     pub(super) const fn new(index: usize) -> Self {
         assert!(index < BranchChild::BLINDED as usize, "arena index overflows the blinded tag bit");
         Self(index as u32)
     }
 
     /// Returns the index as a `usize`, suitable for indexing into the arena's backing vector.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.slot()))]
     pub(super) const fn get(self) -> usize {
         self.0 as usize
     }
@@ -302,18 +447,28 @@ impl BlindedMarks {
 /// Packs the two cases into a single `u32`: a revealed child holds an [`Index`] into the arena's
 /// nodes, a blinded child a slot in the arena's side table of unrevealed RLP. The top bit
 /// discriminates, so both fit in four bytes and a branch's children stay dense and small.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct BranchChild(u32);
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl BranchChild {
     /// Tag bit marking a child as blinded.
-    const BLINDED: u32 = 1 << 31;
+    const BLINDED: u32 = 0x8000_0000; // 1 << 31
 
     /// Returns a child referencing the revealed node at `idx`.
     ///
     /// # Panics
     ///
     /// Panics if `idx` is at least 2^31.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            idx.slot() < tag_bound(),
+        ensures
+            !r.is_blinded_spec(),
+            r.slot() == idx.slot(),
+            r == Self::revealed_spec(idx),
+    ))]
     pub(super) const fn revealed(idx: Index) -> Self {
         assert!(idx.0 & Self::BLINDED == 0, "arena index overflows the blinded tag bit");
         Self(idx.0)
@@ -324,17 +479,33 @@ impl BranchChild {
     /// # Panics
     ///
     /// Panics if `slot` is at least 2^31.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            slot < tag_bound(),
+        ensures
+            r.is_blinded_spec(),
+            r.slot() == slot,
+    ))]
     const fn blinded(slot: u32) -> Self {
         assert!(slot & Self::BLINDED == 0, "blinded slot overflows the tag bit");
         Self(slot | Self::BLINDED)
     }
 
     /// Returns `true` if this child reference is blinded (not yet revealed in the arena).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == self.is_blinded_spec(),
+    ))]
     pub(super) const fn is_blinded(self) -> bool {
         self.0 & Self::BLINDED != 0
     }
 
     /// Returns the arena index of a revealed child, or `None` if it is blinded.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r matches Some(idx) ==> !self.is_blinded_spec() && idx.slot() == self.slot(),
+            r is None <==> self.is_blinded_spec(),
+    ))]
     pub(super) const fn revealed_index(self) -> Option<Index> {
         if self.is_blinded() {
             None
@@ -344,6 +515,11 @@ impl BranchChild {
     }
 
     /// Returns the side-table slot of a blinded child, or `None` if it is revealed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r matches Some(slot) ==> self.is_blinded_spec() && slot == self.slot(),
+            r is None <==> !self.is_blinded_spec(),
+    ))]
     const fn blinded_slot(self) -> Option<u32> {
         if self.is_blinded() {
             Some(self.0 & !Self::BLINDED)
@@ -370,6 +546,192 @@ fn shrink_excess_capacity<T>(vec: &mut Vec<T>) {
         vec.shrink_to(vec.len() * 2);
     }
 }
+
+// The NodeArena specification, checked by Verus (see `crate::verus`).
+//
+// The arena is specified by two maps: `nodes_view` (occupied slot -> node) and `blinded_view` (live
+// side-table slot -> RLP of an unrevealed child). `wf` is the invariant every verified operation
+// keeps. Free-list slots always hold a `Free` tombstone, but `drain_node` leaves tombstones off the
+// free list, so `len` counts occupied slots exactly only while no slot has been drained.
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Arena indices and blinded slots must leave the tag bit of a [`BranchChild`] clear.
+pub open spec fn tag_bound() -> nat {
+    0x8000_0000
+}
+
+impl Index {
+    /// The arena slot this index names.
+    pub closed spec fn slot(self) -> nat {
+        self.0 as nat
+    }
+}
+
+impl BranchChild {
+    /// The child referencing the revealed node at `idx`.
+    pub closed spec fn revealed_spec(idx: Index) -> BranchChild {
+        BranchChild(idx.0)
+    }
+
+    /// A revealed child names its node.
+    pub broadcast proof fn lemma_revealed_spec(idx: Index)
+        requires
+            idx.slot() < tag_bound(),
+        ensures
+            !(#[trigger] Self::revealed_spec(idx)).is_blinded_spec(),
+            Self::revealed_spec(idx).slot() == idx.slot(),
+    {
+    }
+
+    /// A revealed child is the child referencing its node.
+    pub proof fn lemma_revealed_eq(c: BranchChild, idx: Index)
+        requires
+            !c.is_blinded_spec(),
+            c.slot() == idx.slot(),
+        ensures
+            c == Self::revealed_spec(idx),
+    {
+    }
+
+    /// Whether this child is blinded (the tag bit is set).
+    pub closed spec fn is_blinded_spec(self) -> bool {
+        self.0 >= 0x8000_0000
+    }
+
+    /// The arena index of a revealed child, or the side-table slot of a blinded one.
+    pub closed spec fn slot(self) -> nat {
+        if self.0 >= 0x8000_0000 { (self.0 - 0x8000_0000) as nat } else { self.0 as nat }
+    }
+}
+
+broadcast use crate::verus::group_tag_bit;
+
+/// Distinct indices below `n` that avoid `excluded` number at most `n`, and fewer when `excluded`
+/// is below `n` too.
+proof fn lemma_distinct_below(s: Seq<Index>, n: nat, excluded: nat)
+    requires
+        s.no_duplicates(),
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k]).slot() < n && s[k].slot() != excluded,
+    ensures
+        s.len() <= n,
+        excluded < n ==> s.len() < n,
+{
+    broadcast use vstd::seq_lib::group_seq_properties, vstd::set_lib::range_set_properties;
+
+    let f = |x: Index| x.slot() as int;
+    assert(vstd::relations::injective(f));
+    s.lemma_no_duplicates_injective(f);
+    let m = s.map_values(f);
+    m.unique_seq_to_set();
+    m.to_set_ensures();
+    let below = Set::<int>::range(0, n as int);
+    let allowed = below.remove(excluded as int);
+    assert(m.to_set().subset_of(allowed)) by {
+        assert forall|v: int| #[trigger] m.to_set().contains(v) implies allowed.contains(v) by {
+            let k = choose|k: int| 0 <= k < m.len() && m[k] == v;
+            assert(s[k].slot() < n && s[k].slot() != excluded);
+        }
+    }
+    vstd::set_lib::lemma_len_subset(m.to_set(), allowed);
+}
+
+/// `arena[idx]` requires a well-formed arena and an occupied slot, so the free-slot panic is
+/// unreachable from verified code.
+impl vstd::std_specs::core::IndexSpecImpl<Index> for NodeArena {
+    open spec fn index_req(&self, idx: &Index) -> bool {
+        self.wf() && self.nodes_view().contains_key(idx.slot())
+    }
+}
+
+impl NodeArena {
+    /// The occupied slots and their nodes.
+    pub closed spec fn nodes_view(&self) -> IMap<nat, ArenaSparseNode> {
+        IMap::new(
+            |i: nat| i < self.nodes@.len() && !(self.nodes@[i as int] is Free),
+            |i: nat| self.nodes@[i as int],
+        )
+    }
+
+    /// The live slots of the side table of blinded children and their RLP.
+    pub closed spec fn blinded_view(&self) -> IMap<nat, RlpNode> {
+        IMap::new(
+            |i: nat| i < self.blinded@.len() && !self.blinded_free@.contains(i as u32),
+            |i: nat| self.blinded@[i as int],
+        )
+    }
+
+    /// What [`Self::get`] returns.
+    pub open spec fn get_spec(&self, idx: Index) -> Option<ArenaSparseNode> {
+        if self.nodes_view().contains_key(idx.slot()) {
+            Some(self.nodes_view()[idx.slot()])
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::insert`] has a slot to hand out without overflowing an [`Index`].
+    pub closed spec fn can_insert(&self) -> bool {
+        self.free@.len() > 0 || self.nodes@.len() < tag_bound()
+    }
+
+    /// How many more nodes [`Self::insert`] can hand out slots for.
+    pub closed spec fn room(&self) -> int {
+        self.free@.len() + tag_bound() - self.nodes@.len()
+    }
+
+    /// Occupied slots fit below the tag bit.
+    pub proof fn lemma_dom_bound(&self, i: nat)
+        requires
+            self.wf(),
+            self.nodes_view().contains_key(i),
+        ensures
+            i < tag_bound(),
+    {
+    }
+
+    /// An arena with room for a node can insert one.
+    pub proof fn lemma_room(&self)
+        requires
+            self.wf(),
+        ensures
+            self.room() > 0 ==> self.can_insert(),
+            self.room() >= 0,
+    {
+    }
+
+    /// [`Self::insert_blinded`] has a slot to hand out without overflowing a [`BranchChild`].
+    pub closed spec fn can_insert_blinded(&self) -> bool {
+        self.blinded_free@.len() > 0 || self.blinded@.len() < tag_bound()
+    }
+
+    /// Slots in the node vector, occupied or not.
+    pub closed spec fn slot_count(&self) -> nat {
+        self.nodes@.len()
+    }
+
+    /// Slots on the free list. Every one holds a tombstone, but drained slots hold tombstones
+    /// without being on it.
+    pub closed spec fn free_count(&self) -> nat {
+        self.free@.len()
+    }
+
+    /// The arena invariant.
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.nodes@.len() <= tag_bound()
+        &&& self.free@.no_duplicates()
+        &&& forall|k: int| 0 <= k < self.free@.len() ==> {
+            let i = #[trigger] self.free@[k].slot();
+            i < self.nodes@.len() && self.nodes@[i as int] is Free
+        }
+        &&& self.blinded@.len() <= tag_bound()
+        &&& self.blinded_free@.no_duplicates()
+        &&& forall|k: int| 0 <= k < self.blinded_free@.len() ==>
+            (#[trigger] self.blinded_free@[k] as nat) < self.blinded@.len()
+    }
+}
+
+} // verus!
 
 #[cfg(test)]
 mod tests {

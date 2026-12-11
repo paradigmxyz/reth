@@ -10,8 +10,21 @@ use smallvec::SmallVec;
 use strum::AsRefStr;
 
 use crate::TrieNodeEpoch;
+#[cfg(verus_keep_ghost)]
+use {
+    alloy_trie::verus::{
+        mask::{
+            bit, lemma_bit_set, lemma_bit_unset, lemma_popc_below_inverse, lemma_popc_below_mono,
+            lemma_popc_below_set, lemma_popc_below_strict, lemma_popc_below_unset, popc,
+            popc_below,
+        },
+        rlp::small_items,
+    },
+    vstd::prelude::*,
+};
 
 /// Tracks whether a node's RLP encoding is cached or needs recomputation.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ArenaSparseNodeState {
     /// The node has been revealed but its RLP encoding is not cached.
@@ -27,6 +40,7 @@ pub(super) enum ArenaSparseNodeState {
     Dirty,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ArenaSparseNodeState {
     /// Converts into a [`Self::Dirty`] if it's not already.
     pub(super) const fn to_dirty(&self) -> Self {
@@ -34,6 +48,11 @@ impl ArenaSparseNodeState {
     }
 
     /// Returns the [`RlpNode`] cached on the state, if there is one.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some <==> *self is Cached,
+            r matches Some(n) ==> *self matches Self::Cached { rlp_node, .. } && *n == rlp_node,
+    ))]
     pub(super) const fn cached_rlp_node(&self) -> Option<&RlpNode> {
         match self {
             Self::Cached { rlp_node, .. } => Some(rlp_node),
@@ -42,6 +61,13 @@ impl ArenaSparseNodeState {
     }
 
     /// Returns the cached epoch, if this node is cached.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Cached { epoch, .. } => Some(epoch),
+                _ => None,
+            },
+    ))]
     pub(super) const fn cached_epoch(&self) -> Option<TrieNodeEpoch> {
         match self {
             Self::Cached { epoch, .. } => Some(*epoch),
@@ -51,6 +77,7 @@ impl ArenaSparseNodeState {
 }
 
 /// The branch-specific data stored in an [`ArenaSparseNode::Branch`].
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone)]
 pub(super) struct ArenaSparseNodeBranch {
     /// Cached or dirty state of this node.
@@ -66,19 +93,117 @@ pub(super) struct ArenaSparseNodeBranch {
     pub(super) branch_masks: BranchNodeMasks,
 }
 
+// The branch's children, checked by Verus: `children` is dense, holding one entry per set bit of
+// `state_mask` in nibble order, so the child at nibble `i` sits at the number of set bits below
+// `i`.
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl ArenaSparseNode {
+    /// The node with its own state replaced by `state`. Nodes without their own state are returned
+    /// as they are.
+    pub(super) open spec fn with_state(self, state: ArenaSparseNodeState) -> Self {
+        match self {
+            ArenaSparseNode::EmptyRoot { .. } => ArenaSparseNode::EmptyRoot { state },
+            ArenaSparseNode::Leaf { value, key, .. } => ArenaSparseNode::Leaf { state, value, key },
+            ArenaSparseNode::Extension { key, child, .. } => ArenaSparseNode::Extension { key, child, state },
+            ArenaSparseNode::Branch(b) => ArenaSparseNode::Branch(ArenaSparseNodeBranch { state, ..b }),
+            _ => self,
+        }
+    }
+
+    /// Whether the node has a state of its own: an empty root, branch, extension or leaf.
+    pub(super) open spec fn has_own_state(self) -> bool {
+        self is EmptyRoot || self is Branch || self is Extension || self is Leaf
+    }
+
+    /// The branch data of a `Branch` node.
+    pub(super) open spec fn branch_spec(self) -> ArenaSparseNodeBranch {
+        match self {
+            ArenaSparseNode::Branch(b) => b,
+            _ => arbitrary(),
+        }
+    }
+}
+
+impl ArenaSparseNodeBranch {
+    /// The children array holds exactly one entry per set bit of `state_mask`.
+    pub(super) open spec fn wf(&self) -> bool {
+        small_items(self.children).len() == popc(self.state_mask@)
+    }
+
+    /// The child at `nibble`, if its bit is set.
+    pub(super) open spec fn child_at(&self, nibble: nat) -> Option<BranchChild> {
+        if bit(self.state_mask@, nibble) {
+            Some(small_items(self.children)[popc_below(self.state_mask@, nibble) as int])
+        } else {
+            None
+        }
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ArenaSparseNodeBranch {
     /// Unsets the bit for `nibble` in `state_mask`, `hash_mask`, and `tree_mask`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            nibble < 16,
+        ensures
+            final(self).state_mask@ == old(self).state_mask@ & !(1u16 << nibble),
+            final(self).children == old(self).children,
+            final(self).state == old(self).state,
+            final(self).branch_masks == old(self).branch_masks,
+    ))]
     pub(super) const fn unset_child_bit(&mut self, nibble: u8) {
         self.state_mask.unset_bit(nibble);
     }
 
     /// Inserts a child at `nibble`, updating the state mask, children array, and marking the
     /// branch as dirty.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).wf(),
+            nibble < 16,
+            !bit(old(self).state_mask@, nibble as nat),
+        ensures
+            final(self).wf(),
+            forall|i: nat| #[trigger] final(self).child_at(i)
+                == if i == nibble as nat { Some(child) } else { old(self).child_at(i) },
+            final(self).state is Dirty,
+            final(self).branch_masks == old(self).branch_masks,
+    ))]
     pub(super) fn set_child(&mut self, nibble: u8, child: BranchChild) {
         let insert_pos = BranchChildIdx::insertion_point(self.state_mask, nibble);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_popc_below_mono(self.state_mask@, nibble as nat, 16);
+        }
         self.state_mask.set_bit(nibble);
         self.children.insert(insert_pos.get(), child);
         self.state = ArenaSparseNodeState::Dirty;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let m = old(self).state_mask@;
+            let p = popc_below(m, nibble as nat);
+            small_items(old(self).children).insert_ensures(p as int, child);
+            lemma_popc_below_set(m, nibble, 16);
+            assert forall|i: nat| #[trigger] self.child_at(i)
+                == (if i == nibble as nat { Some(child) } else { old(self).child_at(i) }) by {
+                lemma_bit_set(m, nibble, i);
+                lemma_popc_below_set(m, nibble, i);
+                if bit(m, i) && i < nibble as nat {
+                    lemma_popc_below_strict(m, i, nibble as nat);
+                }
+                if i > nibble as nat {
+                    lemma_popc_below_mono(m, nibble as nat, i);
+                }
+                if bit(m, i) {
+                    lemma_popc_below_strict(m, i, 16);
+                }
+            }
+        }
     }
 
     /// Removes the child at `nibble`, updating the state mask, children array, and marking the
@@ -87,12 +212,49 @@ impl ArenaSparseNodeBranch {
     /// # Panics
     ///
     /// Panics if `nibble` is not set in the state mask.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).wf(),
+            nibble < 16,
+            bit(old(self).state_mask@, nibble as nat),
+        ensures
+            final(self).wf(),
+            forall|i: nat| #[trigger] final(self).child_at(i)
+                == if i == nibble as nat { None } else { old(self).child_at(i) },
+            final(self).state is Dirty,
+            final(self).branch_masks == old(self).branch_masks,
+    ))]
     pub(super) fn remove_child(&mut self, nibble: u8) {
         let child_idx =
             BranchChildIdx::new(self.state_mask, nibble).expect("nibble not found in state_mask");
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_popc_below_strict(self.state_mask@, nibble as nat, 16);
+        }
         self.children.remove(child_idx.get());
         self.unset_child_bit(nibble);
         self.state = ArenaSparseNodeState::Dirty;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let m = old(self).state_mask@;
+            let p = popc_below(m, nibble as nat);
+            small_items(old(self).children).remove_ensures(p as int);
+            lemma_popc_below_unset(m, nibble, 16);
+            assert forall|i: nat| #[trigger] self.child_at(i)
+                == (if i == nibble as nat { None } else { old(self).child_at(i) }) by {
+                lemma_bit_unset(m, nibble, i);
+                lemma_popc_below_unset(m, nibble, i);
+                if bit(m, i) && i < nibble as nat {
+                    lemma_popc_below_strict(m, i, nibble as nat);
+                }
+                if bit(m, i) && i > nibble as nat {
+                    lemma_popc_below_strict(m, nibble as nat, i);
+                }
+                if bit(m, i) {
+                    lemma_popc_below_strict(m, i, 16);
+                }
+            }
+        }
     }
 
     /// Returns the sibling child in a branch with exactly 2 children.
@@ -100,6 +262,15 @@ impl ArenaSparseNodeBranch {
     /// # Panics
     ///
     /// Panics (debug) if the branch does not have exactly 2 children, or if `nibble` is not set.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+            nibble < 16,
+            bit(self.state_mask@, nibble as nat),
+            popc(self.state_mask@) == 2,
+        ensures
+            exists|other: nat| other != nibble as nat && #[trigger] self.child_at(other) == Some(r),
+    ))]
     pub(super) fn sibling_child(&self, nibble: u8) -> BranchChild {
         debug_assert_eq!(
             self.state_mask.count_bits(),
@@ -108,16 +279,28 @@ impl ArenaSparseNodeBranch {
         );
         let child_idx =
             BranchChildIdx::new(self.state_mask, nibble).expect("nibble not found in state_mask");
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let m = self.state_mask@;
+            lemma_popc_below_strict(m, nibble as nat, 16);
+            let q = (1 - popc_below(m, nibble as nat)) as nat;
+            lemma_popc_below_inverse(m, q, 16);
+            let other = choose|j: nat| j < 16 && bit(m, j) && popc_below(m, j) == q;
+            assert(other != nibble as nat);
+            assert(self.child_at(other) == Some(small_items(self.children)[q as int]));
+        }
         // With exactly 2 children the dense array has indices 0 and 1.
-        self.children[1 - child_idx.get()]
+        self.children.as_slice()[1 - child_idx.get()]
     }
 
     /// Iterates over `(nibble, child)` pairs in nibble order.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) fn child_iter(&self) -> impl Iterator<Item = (u8, BranchChild)> + '_ {
         BranchChildIter::new(self.state_mask).map(|(idx, nibble)| (nibble, self.children[idx]))
     }
 
     /// Returns a [`BranchNodeCompact`] from this branch's masks and children hashes.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) fn branch_node_compact(&self, arena: &NodeArena) -> BranchNodeCompact {
         let mut hashes = Vec::with_capacity(self.branch_masks.hash_mask.count_bits() as usize);
         for (nibble, child) in self.child_iter() {
@@ -140,6 +323,7 @@ impl ArenaSparseNodeBranch {
 }
 
 /// A node in the arena-based sparse trie.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone, AsRefStr)]
 pub(super) enum ArenaSparseNode {
     /// Indicates a trie with no nodes.
@@ -177,9 +361,17 @@ pub(super) enum ArenaSparseNode {
     Free,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ArenaSparseNode {
     /// Returns the state of an empty root, branch, extension, leaf, or subtrie root,
     /// or `None` for other types.
+    // Trusted by Verus: verified code does not look inside subtries.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some <==> super::node_state_spec(*self) is Some,
+            r matches Some(state) ==> *state == super::node_state_spec(*self)->Some_0,
+    ))]
     pub(super) fn state_ref(&self) -> Option<&ArenaSparseNodeState> {
         match self {
             Self::EmptyRoot { state } |
@@ -196,6 +388,14 @@ impl ArenaSparseNode {
     /// # Panics
     ///
     /// Panics if called on a subtrie or vacant node.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).has_own_state(),
+        ensures
+            Some(*r) == super::node_state_spec(*old(self)),
+            *final(self) == old(self).with_state(*final(r)),
+    ))]
     pub(super) fn state_mut(&mut self) -> &mut ArenaSparseNodeState {
         match self {
             Self::EmptyRoot { state } |
@@ -207,11 +407,23 @@ impl ArenaSparseNode {
     }
 
     /// Returns `true` if this node's RLP encoding is cached.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == (super::node_state_spec(*self) matches Some(ArenaSparseNodeState::Cached { .. })),
+    ))]
     pub(super) fn is_cached(&self) -> bool {
         self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
 
     /// Returns the short key of the extension or leaf, or None.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Extension { key, .. } | Self::Leaf { key, .. } => Some(&key),
+                _ => None,
+            },
+    ))]
     pub(super) const fn short_key(&self) -> Option<&Nibbles> {
         match self {
             Self::Extension { key, .. } | Self::Leaf { key, .. } => Some(key),
@@ -220,6 +432,13 @@ impl ArenaSparseNode {
     }
 
     /// Returns the extension key, if this is an extension node.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Extension { key, .. } => Some(&key),
+                _ => None,
+            },
+    ))]
     pub(super) const fn extension_key(&self) -> Option<&Nibbles> {
         match self {
             Self::Extension { key, .. } => Some(key),
@@ -228,6 +447,7 @@ impl ArenaSparseNode {
     }
 
     /// Returns the revealed branch index of this extension, or `None` for a blinded child.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) const fn extension_child(&self) -> Option<Index> {
         match self {
             Self::Extension { child, .. } => child.revealed_index(),
@@ -240,6 +460,12 @@ impl ArenaSparseNode {
     /// # Panics
     ///
     /// Panics if this is not a `Branch` node.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            *self is Branch,
+        ensures
+            *r == self.branch_spec(),
+    ))]
     pub(super) fn branch_ref(&self) -> &ArenaSparseNodeBranch {
         match self {
             Self::Branch(b) => b,
@@ -252,6 +478,13 @@ impl ArenaSparseNode {
     /// # Panics
     ///
     /// Panics if this is not a `Branch` node.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            *old(self) is Branch,
+        ensures
+            *r == old(self).branch_spec(),
+            *final(self) == ArenaSparseNode::Branch(*final(r)),
+    ))]
     pub(super) fn branch_mut(&mut self) -> &mut ArenaSparseNodeBranch {
         match self {
             Self::Branch(b) => b,
@@ -261,6 +494,7 @@ impl ArenaSparseNode {
 
     /// Returns a reference to the subtrie if this is a `Subtrie` node, or `None`.
     #[cfg(all(debug_assertions, not(feature = "fuzz")))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) const fn as_subtrie(&self) -> Option<&ArenaSparseSubtrie> {
         match self {
             Self::Subtrie(s) => Some(s),
@@ -272,6 +506,7 @@ impl ArenaSparseNode {
     ///
     /// That is, if the node is a branch without a parent extension whose cached RLP is a hash
     /// (>= 32 bytes). Small branches whose RLP is embedded don't get a `hash_mask` bit.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) fn hash_mask_bit(&self) -> bool {
         match self {
             Self::Branch(b) => {
@@ -287,6 +522,7 @@ impl ArenaSparseNode {
     /// If the `RlpNode` is already a hash (>= 32 bytes encoded), returns it directly.
     /// Otherwise keccak-hashes the RLP encoding to produce the hash. This handles the
     /// case where a branch's RLP is small enough to be embedded rather than hashed.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
     pub(super) fn cached_hash(&self) -> B256 {
         let rlp_node = match self {
             Self::Branch(ArenaSparseNodeBranch { state, .. }) |
@@ -344,6 +580,7 @@ impl ArenaSparseNode {
 }
 
 /// The branch referenced by an extension, without allocating an arena slot until revealed.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Clone)]
 pub(super) enum ExtensionChild {
     /// The index of a revealed branch in the same arena.
@@ -352,8 +589,16 @@ pub(super) enum ExtensionChild {
     Blinded(RlpNode),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ExtensionChild {
     /// Returns the branch index, or `None` while the branch is blinded.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Revealed(index) => Some(index),
+                Self::Blinded(_) => None,
+            },
+    ))]
     pub(super) const fn revealed_index(&self) -> Option<Index> {
         match self {
             Self::Revealed(index) => Some(*index),

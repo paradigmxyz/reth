@@ -10,16 +10,21 @@ use alloy_primitives::{
 use alloy_trie::BranchNodeCompact;
 use reth_execution_errors::SparseTrieResult;
 use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2TargetParent};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// Modification epoch assigned to cached sparse trie nodes.
 ///
 /// Epochs must increase monotonically. Nodes materialized from the parent state without being
 /// modified use [`Self::UNMODIFIED`].
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TrieNodeEpoch(u64);
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl TrieNodeEpoch {
     /// Epoch assigned to nodes materialized from the parent state without being modified.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures Self::UNMODIFIED.value() == 0))]
     pub const UNMODIFIED: Self = Self(0);
 
     /// Creates a new node modification epoch.
@@ -37,6 +42,18 @@ impl TrieNodeEpoch {
         self.0 < prune_before.0
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl TrieNodeEpoch {
+    /// The epoch number.
+    pub closed spec fn value(self) -> nat {
+        self.0 as nat
+    }
+}
+
+} // verus!
 
 /// Describes an update to a leaf in the sparse trie.
 #[derive(Debug, Clone, PartialEq, Eq)]

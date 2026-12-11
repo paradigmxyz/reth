@@ -175,7 +175,7 @@ rust.rust_2018_idioms = { level = "deny", priority = -1 }
 rust.unreachable_pub = "warn"
 rust.unused_must_use = "deny"
 rust.rust_2024_incompatible_pat = "warn"
-rust.unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)', 'cfg(tokio_unstable)', 'cfg(reth_sparse_trie_coverage)'] }
+rust.unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)', 'cfg(tokio_unstable)', 'cfg(reth_sparse_trie_coverage)', 'cfg(verus_keep_ghost)', 'cfg(verus_only)'] }
 rustdoc.all = "warn"
 # rust.unnameable-types = "warn"
 
@@ -684,3 +684,7 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+# Verus proofs and specs for the trie node encoding: https://github.com/alloy-rs/trie/pull/220
+alloy-trie = { git = "https://github.com/alloy-rs/trie", branch = "alexey/verus" }
