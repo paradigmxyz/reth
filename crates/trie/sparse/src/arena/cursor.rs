@@ -11,6 +11,7 @@ use tracing::trace;
 use {
     super::{
         child_shape, coherent,
+        count_proofs::{lemma_pop_leaves, lemma_same_leaves_trans, same_leaves},
         kv_proofs::{
             lemma_plen_step, lemma_pop_on_path, lemma_pop_same, lemma_same_shape_refl,
             lemma_same_shape_trans, on_path, seg_ok,
@@ -398,6 +399,7 @@ impl ArenaCursor {
             exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*final(arena), dm) && coherent(*final(arena), dm)
                 && dm[old(self).entries()[0].idx().slot()] == old(self).entries()[0].plen(),
             super::same_shape(*old(arena), *final(arena)),
+            same_leaves(*old(arena), *final(arena)),
     ))]
     pub(super) fn drain(&mut self, arena: &mut NodeArena) {
         #[cfg(verus_keep_ghost)]
@@ -418,6 +420,7 @@ impl ArenaCursor {
                 self.stack@[0] == e0,
                 arena.room() == old(arena).room(),
                 super::same_shape(*old(arena), *arena),
+                same_leaves(*old(arena), *arena),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 {
@@ -432,6 +435,8 @@ impl ArenaCursor {
             proof! {
                 lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
                 lemma_pop_same(a1, *arena, c1.entries());
+                lemma_pop_leaves(a1, *arena, c1.entries());
+                lemma_same_leaves_trans(*old(arena), a1, *arena);
                 lemma_same_shape_trans(*old(arena), a1, *arena);
             }
         }
@@ -877,6 +882,7 @@ impl ArenaCursor {
             upd_inv(*final(arena), *final(self), upd_wit(*old(arena), *old(self)).0, upd_wit(*old(arena), *old(self)).1),
             on_path(*final(arena), *final(self)),
             super::same_shape(*old(arena), *final(arena)),
+            same_leaves(*old(arena), *final(arena)),
             final(self).path_spec() == *full_path,
             final(self).entries().len() >= 1,
             final(self).wf(),
@@ -921,6 +927,7 @@ impl ArenaCursor {
                 e0.plen() <= common,
                 on_path(*arena, *self),
                 super::same_shape(*old(arena), *arena),
+                same_leaves(*old(arena), *arena),
             decreases self.stack@.len(),
         ))]
         while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
@@ -936,6 +943,8 @@ impl ArenaCursor {
                 lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
                 lemma_pop_on_path(a1, c1, *arena, *self);
                 lemma_pop_same(a1, *arena, c1.entries());
+                lemma_pop_leaves(a1, *arena, c1.entries());
+                lemma_same_leaves_trans(*old(arena), a1, *arena);
                 lemma_same_shape_trans(*old(arena), a1, *arena);
             }
         }
@@ -1006,6 +1015,7 @@ impl ArenaCursor {
                 fp.len() == 64,
                 on_path(*arena, *self),
                 super::same_shape(*old(arena), *arena),
+                same_leaves(*old(arena), *arena),
             decreases 64 - self.stack@.last().path_len,
         ))]
         loop {

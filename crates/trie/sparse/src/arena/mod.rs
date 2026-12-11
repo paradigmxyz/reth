@@ -60,6 +60,10 @@ use tracing::instrument;
 use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
+    count_proofs::{
+        b2i, collapse_clean_leaf, dirty_count, head_clean_leaf, leaf_count, lemma_collapse_counts,
+        lemma_counts_at, lemma_counts_at2, lemma_removed_counts,
+    },
     crate::verus::{cpl, lemma_cpl, trace},
     alloy_trie::verus::{
         mask::{bit, popc, popc_below},
@@ -942,6 +946,7 @@ fn bytes_to_vec(value: &[u8]) -> Vec<u8> {
             nibbles(new_leaf_path),
             value@,
         ),
+        r == head_clean_leaf(*old(arena), *old(cursor)),
 ))]
 fn split_and_insert_leaf(
     arena: &mut NodeArena,
@@ -1190,6 +1195,7 @@ fn collapse_into_subtrie(subtrie: &mut ArenaSparseSubtrie, prefix: Nibbles, bran
         final(cursor).entries().last().plen() == old(cursor).entries().last().plen(),
         final(cursor).entries().last().next_dense() == old(cursor).entries().last().next_dense(),
         collapse_done(*old(arena), *final(arena), *old(cursor), final(cursor).entries().last().idx(), *old(root), *final(root)),
+        r == collapse_clean_leaf(*old(arena), *old(cursor)),
 ))]
 fn collapse_branch(
     arena: &mut NodeArena,
@@ -1501,6 +1507,8 @@ fn insert_leaf_child(
         r.0 == (node_state_spec(old(arena).nodes_view()[old(cursor).entries().last().idx().slot()])
             == Some(ArenaSparseNodeState::Dirty)),
         remove_done(*old(arena), *final(arena), *old(cursor), *final(cursor), *old(root), *final(root)),
+        leaf_count(*final(arena)) + 1 == leaf_count(*old(arena)),
+        dirty_count(*final(arena)) + b2i(r.0) == dirty_count(*old(arena)) + b2i(r.1),
 ))]
 fn remove_revealed_leaf(
     arena: &mut NodeArena,
@@ -1536,6 +1544,13 @@ fn remove_revealed_leaf(
         proof! {
             c0.lemma_wf();
             assert(c0.entries()[0] == c0.entries().last());
+            a0.lemma_dom_bound(head_idx.slot());
+            arena.lemma_dom_bound(root.slot());
+            if root.slot() == head_idx.slot() {
+                lemma_counts_at(a0, *arena, head_idx.slot());
+            } else {
+                lemma_counts_at2(a0, *arena, head_idx.slot(), root.slot());
+            }
         }
         return (removed_was_dirty, false);
     }
@@ -1594,6 +1609,7 @@ fn remove_revealed_leaf(
         assert(ap.nodes_view()[b].branch_spec().branch_masks == ob.branch_masks);
         assert(a1.nodes_view()[b] is Branch);
         assert(removed_from(a0, a1, c0, c1));
+        lemma_removed_counts(a0, a1, c0, c1);
     }
 
     // If the branch now has only one child, collapse it. The blinded sibling
@@ -1604,7 +1620,16 @@ fn remove_revealed_leaf(
             lemma_remove_collapse_req(a0, a1, c0, c1, dm);
             a1.lemma_room();
         }
-        collapse_branch(arena, cursor, root, updates)
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost root1 = *root;
+        }
+        let dirtied = collapse_branch(arena, cursor, root, updates);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_collapse_counts(a1, *arena, c1, cursor.entries().last().idx(), root1, *root);
+        }
+        dirtied
     } else {
         false
     };
@@ -3961,7 +3986,19 @@ struct ExArenaRequiredProof(ArenaRequiredProof);
 } // verus!
 
 /// Adds a leaf update's counter deltas to a subtrie's leaf counters.
-#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+///
+/// Verus checks that no cast or sum wraps when the counters and their sums fit in an `i64`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        *old(num_leaves) <= i64::MAX,
+        *old(num_dirty_leaves) <= i64::MAX,
+        0 <= *old(num_leaves) + deltas.num_leaves_delta <= i64::MAX,
+        0 <= *old(num_dirty_leaves) + deltas.num_dirty_leaves_delta <= i64::MAX,
+    ensures
+        *final(num_leaves) == *old(num_leaves) + deltas.num_leaves_delta,
+        *final(num_dirty_leaves) == *old(num_dirty_leaves) + deltas.num_dirty_leaves_delta,
+))]
 const fn add_counter_deltas(
     num_leaves: &mut u64,
     num_dirty_leaves: &mut u64,
