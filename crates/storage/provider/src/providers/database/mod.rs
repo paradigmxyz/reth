@@ -427,6 +427,7 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             self.db.path(),
             self.database_provider_metrics.clone(),
         )
+        .with_staged_import_read_cache()
         .with_minimum_pruning_distance(self.minimum_pruning_distance))
     }
 

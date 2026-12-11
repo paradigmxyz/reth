@@ -214,6 +214,10 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     /// `RocksDB` versions its cached iterators were created on for that long; see
     /// [`Self::history_rocksdb_snapshot`].
     rocksdb_history_snapshot: OnceLock<Option<OwnedRocksReadSnapshot>>,
+    /// Cache the staging boundary only for a read transaction opened by the factory.
+    cache_staged_import_start: bool,
+    /// First staged block visible to this read snapshot, or `None` for ordinary reads.
+    staged_import_start: OnceLock<Option<BlockNumber>>,
     /// Manager for state trie overlays and cached changesets.
     overlay_manager: OverlayManager<N::Primitives>,
     /// Task runtime for spawning parallel I/O work.
@@ -261,6 +265,19 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
     /// Sets the minimum pruning distance.
     pub const fn with_minimum_pruning_distance(mut self, distance: u64) -> Self {
         self.minimum_pruning_distance = distance;
+        self
+    }
+
+    /// Pass `DbTx` or `DbTxMut` mutable reference.
+    pub const fn tx_mut(&mut self) -> &mut TX {
+        // The caller can replace the transaction, so its snapshot can change.
+        self.cache_staged_import_start = false;
+        &mut self.tx
+    }
+
+    /// Enable snapshot-local routing for an immutable read transaction.
+    pub(super) const fn with_staged_import_read_cache(mut self) -> Self {
+        self.cache_staged_import_start = true;
         self
     }
 
@@ -397,6 +414,8 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             runtime,
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
+            cache_staged_import_start: false,
+            staged_import_start: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
             commit_order,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -1093,6 +1112,8 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             runtime,
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
+            cache_staged_import_start: false,
+            staged_import_start: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
             commit_order: CommitOrder::Normal,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -1104,11 +1125,6 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
     /// Consume `DbTx` or `DbTxMut`.
     pub fn into_tx(self) -> TX {
         self.tx
-    }
-
-    /// Pass `DbTx` or `DbTxMut` mutable reference.
-    pub const fn tx_mut(&mut self) -> &mut TX {
-        &mut self.tx
     }
 
     /// Pass `DbTx` or `DbTxMut` immutable reference.
@@ -1588,16 +1604,25 @@ impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
         }
     }
 
+    fn staged_import_start(&self) -> ProviderResult<Option<BlockNumber>> {
+        if !self.cache_staged_import_start {
+            return EitherWriter::staged_import_start(&self.tx)
+        }
+        if let Some(start) = self.staged_import_start.get() {
+            return Ok(*start)
+        }
+        let start = EitherWriter::staged_import_start(&self.tx)?;
+        Ok(*self.staged_import_start.get_or_init(|| start))
+    }
+
     fn changesets_in_static_files(&self, block: BlockNumber) -> ProviderResult<bool> {
         Ok(self.cached_storage_settings().is_v2() &&
-            EitherWriter::staged_import_start(&self.tx)?.is_none_or(|start| block < start))
+            self.staged_import_start()?.is_none_or(|start| block < start))
     }
 
     /// Mixed ranges read the published prefix and staged suffix through the per-block reader.
     fn staged_changeset_tip(&self) -> ProviderResult<Option<BlockNumber>> {
-        if !self.cached_storage_settings().is_v2() ||
-            EitherWriter::staged_import_start(&self.tx)?.is_none()
-        {
+        if !self.cached_storage_settings().is_v2() || self.staged_import_start()?.is_none() {
             return Ok(None)
         }
         Ok(Some(self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number))
@@ -2880,8 +2905,10 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
         config: StateWriteConfig,
     ) -> ProviderResult<()> {
         // Write storage changes
-        if config.write_storage_changesets {
+        if config.write_storage_changesets && !reverts.storage.is_empty() {
             tracing::trace!("Writing storage changes");
+            let mut storage_changesets_writer =
+                EitherWriter::new_storage_changesets(self, first_block)?;
             let mut storages_cursor =
                 self.tx_ref().cursor_dup_write::<tables::PlainStorageState>()?;
             for (block_index, mut storage_changes) in reverts.storage.into_iter().enumerate() {
@@ -2925,26 +2952,24 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
                     }
                 }
 
-                let mut storage_changesets_writer =
-                    EitherWriter::new_storage_changesets(self, block_number)?;
                 storage_changesets_writer.append_storage_changeset(block_number, changeset)?;
             }
         }
 
-        if !config.write_account_changesets {
+        if !config.write_account_changesets || reverts.accounts.is_empty() {
             return Ok(());
         }
 
         // Write account changes
         tracing::trace!(?first_block, "Writing account changes");
+        let mut account_changesets_writer =
+            EitherWriter::new_account_changesets(self, first_block)?;
         for (block_index, account_block_reverts) in reverts.accounts.into_iter().enumerate() {
             let block_number = first_block + block_index as BlockNumber;
             let changeset = account_block_reverts
                 .into_iter()
                 .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
                 .collect::<Vec<_>>();
-            let mut account_changesets_writer =
-                EitherWriter::new_account_changesets(self, block_number)?;
 
             account_changesets_writer.append_account_changeset(block_number, changeset)?;
         }
@@ -4238,7 +4263,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> DbTxProvider for DatabaseProvider<TX, N> 
 
 impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
     fn tx_mut(&mut self) -> &mut Self::Tx {
-        &mut self.tx
+        self.tx_mut()
     }
 
     fn into_tx(self) -> Self::Tx {
@@ -4322,6 +4347,7 @@ impl<TX: Send, N: NodeTypes> StoragePath for DatabaseProvider<TX, N> {
 mod tests {
     use super::*;
     use crate::{
+        providers::StaticFileProviderBuilder,
         test_utils::{
             blocks::BlockchainTestData, create_test_provider_factory,
             create_test_provider_factory_with_chain_spec_and_db_args,
@@ -4346,8 +4372,9 @@ mod tests {
     use reth_storage_api::{DatabaseProviderFactory, DurableBlockReader, MetadataWriter};
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use reth_trie::{
-        bundle_state::BundleState, HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData,
-        StoredNibbles, StoredNibblesSubKey,
+        bundle_state::{BundleState, RevertToSlot},
+        HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData, StoredNibbles,
+        StoredNibblesSubKey,
     };
     use std::{sync::mpsc, time::Duration};
 
@@ -6409,5 +6436,72 @@ mod tests {
         assert_eq!(outcome.first_block(), 2);
         assert_eq!(outcome.len(), 1);
         assert_eq!(tx.get::<tables::PlainAccountState>(Address::ZERO).unwrap(), None);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn changeset_routing_follows_the_transaction_snapshot() -> ProviderResult<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let mut before = factory.provider()?;
+        assert!(before.changesets_in_static_files(2)?);
+
+        let writer = factory.database_provider_rw()?;
+        assert!(writer.changesets_in_static_files(2)?);
+        writer.begin_staged_import(2)?;
+        assert!(!writer.changesets_in_static_files(2)?);
+        writer.commit()?;
+
+        let mut staged = factory.provider()?;
+        assert!(staged.changesets_in_static_files(1)?);
+        assert!(!staged.changesets_in_static_files(2)?);
+        assert!(before.changesets_in_static_files(2)?);
+
+        // A caller can replace the snapshot through either mutable transaction accessor.
+        std::mem::swap(before.tx_mut(), DBProvider::tx_mut(&mut staged));
+        assert!(!before.changesets_in_static_files(2)?);
+        assert!(staged.changesets_in_static_files(2)?);
+        Ok(())
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn changeset_writers_roll_over_within_a_batch() -> ProviderResult<()> {
+        let mut factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        factory.static_file_provider =
+            StaticFileProviderBuilder::read_write(factory.db_ref().path().join("changesets"))
+                .with_blocks_per_file(2)
+                .build()?;
+        let provider = factory.database_provider_rw()?;
+        let reverts = PlainStateReverts {
+            accounts: (0..4).map(|i| vec![(Address::with_last_byte(i), None)]).collect(),
+            storage: (0..4)
+                .map(|i| {
+                    vec![PlainStorageRevert {
+                        address: Address::with_last_byte(i),
+                        storage_revert: vec![(U256::ZERO, RevertToSlot::Some(U256::from(i)))],
+                        ..Default::default()
+                    }]
+                })
+                .collect(),
+        };
+        provider.write_state_reverts(reverts, 0, StateWriteConfig::default())?;
+        provider.commit()?;
+
+        let reader = factory.provider()?;
+        for i in 0..4 {
+            let block = u64::from(i);
+            let address = Address::with_last_byte(i);
+            assert_eq!(
+                reader.account_block_changeset(block)?,
+                vec![AccountBeforeTx { address, info: None }]
+            );
+            assert_eq!(
+                reader.get_storage_before_block(block, address, B256::ZERO)?,
+                Some(StorageEntry { key: B256::ZERO, value: U256::from(i) })
+            );
+        }
+        Ok(())
     }
 }
