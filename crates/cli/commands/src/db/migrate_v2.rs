@@ -18,8 +18,9 @@ use reth_db_api::{
 use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::{
     providers::ProviderNodeTypes, DBProvider, DatabaseProviderFactory, MetadataProvider,
-    MetadataWriter, ProviderFactory, PruneCheckpointReader, RocksDBProviderFactory,
-    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter, StorageSettings,
+    MetadataWriter, ProviderError, ProviderFactory, ProviderResult, PruneCheckpointReader,
+    RocksDBProviderFactory, StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
+    StorageSettings,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::{StageCheckpoint, StageId};
@@ -136,22 +137,25 @@ impl Command {
     /// `None` to restart from block 0.
     fn sender_recovery_checkpoint(
         provider: &(impl DBProvider + StageCheckpointReader + StaticFileProviderFactory),
-    ) -> eyre::Result<Option<BlockNumber>> {
+    ) -> ProviderResult<Option<BlockNumber>> {
         let genesis_block = provider.static_file_provider().genesis_block_number();
         let first_body = provider
             .tx_ref()
             .cursor_read::<tables::BlockBodyIndices>()?
             .seek(genesis_block + 1)?
             .map(|(block, _)| block);
-        // Synced bodies without their indices would fail `SenderRecovery` on restart.
-        let bodies =
-            provider.get_stage_checkpoint(StageId::Bodies)?.map_or(0, |cp| cp.block_number);
-        if first_body.is_none() && bodies > genesis_block {
-            eyre::bail!("bodies are synced to block {bodies} but no body indices follow genesis");
-        }
-        // Genesis has no senders, so cover through it even when no body follows yet (headers
-        // synced ahead of bodies). Bodies after a gap (e.g. `setup_without_evm`) resume there.
-        Ok(Some(first_body.map_or(genesis_block, |block| block - 1)).filter(|block| *block > 0))
+        let Some(first_body) = first_body else {
+            // Synced bodies without their indices would fail `SenderRecovery` on restart.
+            let bodies =
+                provider.get_stage_checkpoint(StageId::Bodies)?.map_or(0, |cp| cp.block_number);
+            if bodies > genesis_block {
+                return Err(ProviderError::BlockBodyIndicesNotFound(genesis_block + 1))
+            }
+            // Genesis has no senders, so cover through it while headers are ahead of bodies.
+            return Ok(Some(genesis_block).filter(|block| *block > 0))
+        };
+        // Bodies after a gap (e.g. `setup_without_evm`) resume there.
+        Ok(Some(first_body - 1).filter(|block| *block > 0))
     }
 
     fn migrate_account_changesets<N: ProviderNodeTypes>(
@@ -512,8 +516,7 @@ mod tests {
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
         },
-        ChainSpecProvider, ChangeSetReader, ProviderError, StorageChangeSetReader,
-        StorageSettingsCache,
+        ChainSpecProvider, ChangeSetReader, StorageChangeSetReader, StorageSettingsCache,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_storage_api::PruneCheckpointWriter;
@@ -655,10 +658,10 @@ mod tests {
         assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), None);
 
         provider_rw.save_stage_checkpoint(StageId::Bodies, StageCheckpoint::new(3)).unwrap();
-        assert_eq!(
-            Command::sender_recovery_checkpoint(&provider_rw).unwrap_err().to_string(),
-            "bodies are synced to block 3 but no body indices follow genesis"
-        );
+        assert!(matches!(
+            Command::sender_recovery_checkpoint(&provider_rw),
+            Err(ProviderError::BlockBodyIndicesNotFound(1))
+        ));
 
         provider_rw.tx_ref().put::<tables::BlockBodyIndices>(3, Default::default()).unwrap();
         assert_eq!(Command::sender_recovery_checkpoint(&provider_rw).unwrap(), Some(2));
