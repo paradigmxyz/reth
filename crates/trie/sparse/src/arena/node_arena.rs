@@ -300,8 +300,9 @@ impl NodeArena {
     ))]
     pub(super) fn adopt_blinded(&mut self, src: &mut Self) -> BlindedMarks {
         debug_assert!(self.blinded.is_empty(), "adopting into a non-empty side table");
-        self.blinded = core::mem::replace(&mut src.blinded, Vec::new());
-        self.blinded_free = core::mem::replace(&mut src.blinded_free, Vec::new());
+        // Swapping with this arena's empty side table leaves `src` one that Verus can see is empty.
+        core::mem::swap(&mut self.blinded, &mut src.blinded);
+        core::mem::swap(&mut self.blinded_free, &mut src.blinded_free);
         BlindedMarks::for_slots(self.blinded.len())
     }
 
