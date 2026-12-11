@@ -17,7 +17,7 @@
 //!
 //! - `NodeArena`: inserting, removing, draining and indexing nodes, and the side table of blinded
 //!   children, against a map-based model with a free-list invariant; no panics on the verified
-//!   paths. `adopt_blinded`, `sweep_blinded` and the iterators are not verified yet.
+//!   paths. `adopt_blinded` is verified; `sweep_blinded` and the iterators are not yet.
 //! - `Index` and `BranchChild`: the tag-bit packing.
 //! - Branch child bookkeeping: `set_child`, `remove_child`, `sibling_child` and `BranchChildIdx`.
 //! - Hashing: the node encoders and the cursor walk in `update_cached_rlp` (`hash_trie`), which
@@ -64,8 +64,8 @@
 //!   for `m` rather than `n`: `n` need not agree with the revealed leaves that a stub now hides.
 //!   Blinded children keep their stored references, every blinded child of the copy is marked for
 //!   the sweep, and the walk ends. Trusted: the side table has room for a stub per node. Not
-//!   verified: `adopt_blinded`, `sweep_blinded` (which may renumber the side table),
-//!   `shrink_nodes_to_fit`, the leaf recount, and `prune` itself, which calls them around the copy.
+//!   verified: `sweep_blinded` (which may renumber the side table), `shrink_nodes_to_fit`, the leaf
+//!   recount, and `prune` itself, which calls them and `adopt_blinded` around the copy.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
