@@ -49,8 +49,8 @@ const PER_BLOCK_FEED_CAPACITY: usize = 256;
 /// Most transaction hashes a `transactionReceipts` subscription may filter on.
 ///
 /// The filter is kept for the lifetime of the subscription and scanned against every transaction of
-/// every new block, so an unbounded list costs memory per subscriber and CPU per block. Matches the
-/// default cardinality limit on log filter values.
+/// every new block, so an unbounded list costs memory per subscriber and CPU per block. This is a
+/// fixed cap: unlike the log filter limits, it is not configurable and cannot be disabled.
 const MAX_SUBSCRIPTION_TRANSACTION_HASHES: usize = 1_000;
 
 /// `Eth` pubsub RPC implementation.
