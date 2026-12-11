@@ -651,7 +651,6 @@ aes = { version = "0.9", default-features = false }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"
-comfy-table = "7.0"
 concat-kdf = "0.1.0"
 crossbeam-channel = "0.5.13"
 crossbeam-queue = "0.3"
