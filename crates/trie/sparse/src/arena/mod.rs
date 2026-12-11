@@ -586,9 +586,8 @@ fn record_branch_update(
 ///
 /// Verus proves that the returned reference is the MPT reference of the trie at `root`, computed
 /// from its structure (`ref_spec`), and that every cached node still holds its own reference.
-/// It assumes the walk ends: termination is not proved.
+/// The walk ends: each step caches a node that was not cached.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
@@ -720,8 +719,10 @@ fn hash_trie(
             arena.nodes_view().contains_key(root.slot()),
             dm[root.slot()] == nibbles(base_path).len(),
             hash_walk(*arena, dm, root, cursor.entries(), cursor.pending_pop()),
+            walk_open(*arena, cursor.entries(), cursor.pending_pop()),
         ensures
             is_cached(arena.nodes_view()[root.slot()]),
+        decreases uncached_below(*arena, tag_bound()),
     ))]
     loop {
         #[cfg(verus_keep_ghost)]
@@ -745,6 +746,16 @@ fn hash_trie(
             if !(result is Done) {
                 assert(s1.len() > 0);
                 lemma_walk_links(a1, dm, root, s, pend, s1, s2);
+                assert(walk_open(a1, s1, false)) by {
+                    assert forall|i: int| 0 <= i < s1.len()
+                        implies open_node(a1.nodes_view()[(#[trigger] s1[i]).idx().slot()]) by {
+                        assert(s1[i] == s[i]);
+                    }
+                }
+                lemma_walked_open(a1, s1, s2);
+                cursor.lemma_plen_increasing();
+                assert(s2.last() == s2[s2.len() - 1]);
+                assert(uncached(a1, s2.last().idx().slot()));
             }
         }
 
@@ -774,6 +785,8 @@ fn hash_trie(
                     lemma_ext_step(a1, *arena, dm, idx, new_epoch);
                     lemma_evolves_trans(a0, a1, *arena);
                     lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
+                    lemma_walk_progress(a1, *arena, idx.slot());
+                    lemma_walk_open_kept(a1, *arena, dm, s2, idx.slot());
                 }
                 continue;
             }
@@ -826,6 +839,16 @@ fn hash_trie(
             lemma_evolves_trans(a1, a2, *arena);
             lemma_evolves_trans(a0, a1, *arena);
             lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
+            lemma_walk_progress(a1, *arena, head_idx.slot());
+            let bo = branch_of(a1, head_idx).slot();
+            assert(node_shape(a1, dm, head_idx.slot()));
+            assert(b.slot() == bo);
+            assert forall|i: nat| #[trigger] a1.nodes_view().contains_key(i) && i != head_idx.slot()
+                && i != bo && open_node(a1.nodes_view()[i]) implies arena.nodes_view()[i] == a1.nodes_view()[i] by {
+                assert(a2.nodes_view().contains_key(i));
+                assert(leaf_step(a1.nodes_view()[i], a2.nodes_view()[i], new_epoch));
+            }
+            lemma_walk_open_kept(a1, *arena, dm, s2, bo);
         }
     }
 
@@ -2168,6 +2191,116 @@ spec fn hash_walk(a: NodeArena, dm: IMap<nat, nat>, root: Index, s: Seq<ArenaCur
     &&& s.len() > 0 && pend ==> is_cached(a.nodes_view()[s.last().idx().slot()])
     &&& s.len() > 0 && !pend ==> s.len() == 1 && s[0].next_dense() == 0
         && branch_idx_spec(a, root) is Some
+}
+
+/// A node the hashing walk still has to encode: a branch or an extension without a cached reference.
+spec fn open_node(n: ArenaSparseNode) -> bool {
+    (n is Branch || n is Extension) && !is_cached(n)
+}
+
+/// Every entry on the hashing walk's stack is still to be encoded, except a head waiting to be popped.
+spec fn walk_open(a: NodeArena, s: Seq<ArenaCursorStackEntry>, pend: bool) -> bool {
+    forall|i: int| 0 <= i < s.len() && !(pend && i == s.len() - 1)
+        ==> open_node(a.nodes_view()[(#[trigger] s[i]).idx().slot()])
+}
+
+/// The slot `i` holds a node without a cached reference.
+spec fn uncached(a: NodeArena, i: nat) -> bool {
+    a.nodes_view().contains_key(i) && !is_cached(a.nodes_view()[i])
+}
+
+/// How many slots below `n` hold a node without a cached reference. With `n = tag_bound()` this
+/// counts the whole arena, and it is the termination measure of the hashing walk.
+spec fn uncached_below(a: NodeArena, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        uncached_below(a, (n - 1) as nat) + if uncached(a, (n - 1) as nat) { 1nat } else { 0nat }
+    }
+}
+
+/// Fewer uncached slots below `n`, and strictly fewer once `k` became cached.
+proof fn lemma_uncached_mono(a: NodeArena, a2: NodeArena, n: nat, k: nat)
+    requires
+        forall|i: nat| i < n && #[trigger] uncached(a2, i) ==> uncached(a, i),
+    ensures
+        uncached_below(a2, n) <= uncached_below(a, n),
+        k < n && uncached(a, k) && !uncached(a2, k) ==> uncached_below(a2, n) < uncached_below(a, n),
+    decreases n,
+{
+    if n > 0 {
+        lemma_uncached_mono(a, a2, (n - 1) as nat, k);
+    }
+}
+
+/// Caching a node that was not cached, without losing any other cache, lowers the measure.
+proof fn lemma_walk_progress(a: NodeArena, a2: NodeArena, k: nat)
+    requires
+        a.wf(),
+        evolves(a, a2),
+        uncached(a, k),
+        is_cached(a2.nodes_view()[k]),
+    ensures
+        uncached_below(a2, tag_bound()) < uncached_below(a, tag_bound()),
+{
+    assert forall|i: nat| i < tag_bound() && #[trigger] uncached(a2, i) implies uncached(a, i) by {
+        assert(a.nodes_view().contains_key(i));
+    }
+    a.lemma_dom_bound(k);
+    lemma_uncached_mono(a, a2, tag_bound(), k);
+}
+
+/// After [`ArenaCursor::next`] descends, every entry is still to be encoded: the old ones were, and
+/// the walk only descends into nodes that are.
+proof fn lemma_walked_open(a: NodeArena, s1: Seq<ArenaCursorStackEntry>, s2: Seq<ArenaCursorStackEntry>)
+    requires
+        walked(should_descend_for_hash, a, s1, s2),
+        walk_open(a, s1, false),
+    ensures
+        walk_open(a, s2, false),
+{
+    let h = s1.len() - 1;
+    assert forall|i: int| 0 <= i < s2.len() implies open_node(a.nodes_view()[(#[trigger] s2[i]).idx().slot()]) by {
+        if i < h {
+            assert(s2[i] == s1[i]);
+        } else if i == h {
+            assert(open_node(a.nodes_view()[s1[h].idx().slot()]));
+        } else {
+            assert(pushed_link(should_descend_for_hash, a, s2, i - 1, start_of(s1, s2, i - 1)));
+        }
+    }
+}
+
+/// Encoding the head leaves the entries below it untouched: they sit higher in the trie than the
+/// head and the branch `b` behind it, the only nodes still to be encoded that the step changes.
+proof fn lemma_walk_open_kept(
+    a: NodeArena,
+    a2: NodeArena,
+    dm: IMap<nat, nat>,
+    s: Seq<ArenaCursorStackEntry>,
+    b: nat,
+)
+    requires
+        s.len() >= 1,
+        stack_labeled(a, s, dm),
+        walk_open(a, s, false),
+        forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]).plen() < (#[trigger] s[j]).plen(),
+        dm.contains_key(b),
+        dm[b] >= dm[s.last().idx().slot()],
+        a2.nodes_view().dom() =~= a.nodes_view().dom(),
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && i != s.last().idx().slot() && i != b
+            && open_node(a.nodes_view()[i]) ==> a2.nodes_view()[i] == a.nodes_view()[i],
+    ensures
+        walk_open(a2, s, true),
+{
+    assert forall|i: int| 0 <= i < s.len() && !(i == s.len() - 1)
+        implies open_node(a2.nodes_view()[(#[trigger] s[i]).idx().slot()]) by {
+        assert(s[i].plen() < s[s.len() - 1].plen());
+        assert(s.last() == s[s.len() - 1]);
+        assert(open_node(a.nodes_view()[s[i].idx().slot()]));
+    }
 }
 
 /// Evolving the arena keeps every link: the branches are the same and done children stay done.

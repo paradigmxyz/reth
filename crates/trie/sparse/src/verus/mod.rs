@@ -22,6 +22,7 @@
 //! - Branch child bookkeeping: `set_child`, `remove_child`, `sibling_child` and `BranchChildIdx`.
 //! - Hashing: the node encoders and the cursor walk in `update_cached_rlp` (`hash_trie`), which
 //!   returns the MPT reference of the trie and leaves every cached node holding its own reference.
+//!   The walk ends: each step caches a node that was not cached.
 //! - Leaf updates: `split_and_insert_leaf`, `collapse_branch`, the removal of a revealed leaf, and
 //!   inserting or updating a leaf, against specs of the nodes they leave behind.
 //! - The leaf-update loop: `ArenaCursor::seek`, `pop`, `drain` and each step of a subtrie's

@@ -1201,6 +1201,16 @@ impl ArenaCursor {
         &&& forall|i: int, j: int| 0 <= i < j < self.stack@.len()
             ==> (#[trigger] self.stack@[i]).path_len < (#[trigger] self.stack@[j]).path_len
     }
+
+    /// The entries' path lengths strictly increase from the root up.
+    pub(super) proof fn lemma_plen_increasing(self)
+        requires
+            self.wf(),
+        ensures
+            forall|i: int, j: int| 0 <= i < j < self.entries().len()
+                ==> (#[trigger] self.entries()[i]).plen() < (#[trigger] self.entries()[j]).plen(),
+    {
+    }
 }
 
 /// The last nibble of the head's path: the nibble the head sits at in its parent branch.
