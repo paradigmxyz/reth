@@ -6,3 +6,5 @@ import RethTrieSparse.Spec.WalkMain
 import RethTrieSparse.Spec.RootSize
 import RethTrieSparse.Spec.Root
 import RethTrieSparse.Axioms
+import RethTrieSparse.Spec.UpdAbstract
+import RethTrieSparse.Spec.UpdArena
