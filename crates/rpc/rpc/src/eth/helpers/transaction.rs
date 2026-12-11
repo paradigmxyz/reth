@@ -1390,6 +1390,36 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn sign_frame_transaction_rejects_noncanonical_outer_fields() {
+        let api = mock_frame_eth_api(AddressMap::default());
+        let signers = DevSigner::random_signers(1);
+        let sender = signers[0].accounts()[0];
+        api.signers().write().extend(signers);
+        let request = TransactionRequest {
+            from: Some(sender),
+            nonce: Some(0),
+            max_fee: Some(U256::from(100_000)),
+            max_priority_fee_per_gas: Some(0),
+            frames: Some(vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 1000, state: 0 },
+                ..Default::default()
+            }
+            .into()]),
+            ..Default::default()
+        };
+        api.sign_transaction(request.clone()).await.unwrap();
+        let mut with_input = request.clone();
+        with_input.input = Bytes::from_static(&[1]).into();
+        for request in [request.clone().to(sender), request.value(U256::ONE), with_input] {
+            let error = api.sign_transaction(request).await.unwrap_err();
+            assert!(matches!(error, EthApiError::InvalidParams(message)
+                if message == "EIP-8141 transaction request contains non-canonical outer fields"));
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn eth_config_reports_pq_registration_predeploys_from_bogota() {
         let api = mock_eth_api_builder(
             AddressMap::default(),

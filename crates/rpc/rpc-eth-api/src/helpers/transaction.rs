@@ -827,7 +827,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     /// Signs a transaction request for the node's chain using the given account.
     /// Returns the EIP-2718 encoded signed transaction.
     ///
-    /// Rejects requests that specify a different chain ID or mix legacy and EIP-1559 fee fields.
+    /// Rejects requests that specify a different chain ID, mix legacy and EIP-1559 fee fields,
+    /// or contain non-canonical outer fields for frame transactions.
     fn sign_transaction(
         &self,
         mut request: RpcTxReq<Self::NetworkTypes>,
@@ -840,6 +841,10 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 None => return Err(SignError::NoAccount.into_eth_err()),
             };
 
+            if request.as_ref().preferred_type().is_eip8141() {
+                reth_rpc_convert::ensure_frame_request_fields(request.as_ref())
+                    .map_err(Self::Error::from_eth_err)?;
+            }
             self.set_chain_id(request.as_mut())?;
             Ok(self.sign_request(&from, request).await?.encoded_2718().into())
         }
