@@ -3630,7 +3630,24 @@ fn prepare_retained_node(
 /// table of blinded children, collapsing nodes last modified before `prune_before` into hash stubs.
 /// Records every blinded child of the copy in `marks` and counts the copied leaves in
 /// `new_num_leaves`. Returns the root of the copy.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+///
+/// Verus proves that the copy keeps the subtrie invariant and holds the same key/value map: a stub
+/// holds its node's cached reference, which is the MPT reference of the keys below it.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(new_root =>
+    requires
+        prune_inv::copy_req(*old(new_arena), *old(arena), root, nibbles(path).len()),
+        *old(new_num_leaves) == 0,
+    ensures
+        prune_inv::copy_ens(
+            old(arena).with_side_table(*old(new_arena)),
+            root,
+            nibbles(path).len(),
+            *final(new_arena),
+            new_root,
+            *final(marks),
+        ),
+))]
 fn copy_retained(
     new_arena: &mut NodeArena,
     arena: &mut NodeArena,
@@ -3640,28 +3657,103 @@ fn copy_retained(
     marks: &mut BlindedMarks,
     new_num_leaves: &mut u64,
 ) -> Index {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = old(arena).with_side_table(*old(new_arena));
+        let ghost plen = nibbles(path).len();
+        let ghost dm = prune_inv::sub_witness(a0, root.slot(), plen).0;
+        let ghost pm = prune_inv::sub_witness(a0, root.slot(), plen).1;
+        let ghost br0 = old(new_arena).blinded_room();
+        let ghost d0 = *old(new_arena);
+        let ghost s0 = *old(arena);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        prune_inv::lemma_copy_req(*old(new_arena), *old(arena), root, plen);
+    }
     // The subtrie root is retained by the owning upper trie.
     let new_root = move_node(new_arena, arena, root);
+    let first = prepare_retained_node(new_arena, new_root, path, new_num_leaves);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost nf0 = first;
+        let ghost n0 = a0.nodes_view()[root.slot()];
+        let ghost mut g = prune_inv::g_moved(IMap::empty(), *new_arena, n0, root.slot(), new_root.slot());
+        let ghost mut h = prune_inv::h_moved(IMap::empty(), *new_arena, n0, root.slot(), new_root.slot());
+        let ghost mut rm = prune_inv::rm_moved(IMap::empty(), *new_arena, new_root);
+        let ghost mut gone = prune_inv::drained_i(a0, root.slot());
+        let ghost mut k: nat = prune_inv::move_count(n0) as nat;
+        let ghost mut p: nat = 0;
+    }
     let mut stack = Vec::new();
-    if let Some(frame) = prepare_retained_node(new_arena, new_root, path, new_num_leaves) {
+    if let Some(frame) = first {
         stack.push(frame);
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(stack@ == prune_inv::st_pushed(Seq::empty(), nf0));
+        prune_inv::lemma_init(a0, dm, pm, root.slot(), plen, d0, s0, *new_arena, *arena, *marks, new_root, path, nf0);
+    }
 
-    while let Some(frame) = stack.last_mut() {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            prune_inv::copy_base(a0, dm, pm, root.slot(), plen, br0),
+            prune_inv::cinv(a0, dm, pm, root.slot(), br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, stack@),
+            g.contains_key(new_root.slot()),
+            g[new_root.slot()] == root.slot(),
+            *new_num_leaves <= k,
+        ensures
+            stack@.len() == 0,
+        decreases a0.slot_count() - gone.len(), prune_inv::weight(stack@),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a = *new_arena;
+            let ghost s = *arena;
+            let ghost mk = *marks;
+            let ghost st = stack@;
+            new_arena.lemma_room();
+        }
+        let Some(frame) = stack.last_mut() else { break };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(prune_inv::frame_ok(a, dm, g, rm, st[st.len() - 1]));
+        }
         let Some((child_pos, nibble, child)) = frame.next_child(new_arena) else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stack@ =~= st);
+            }
             stack.pop();
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stack@ =~= st.drop_last());
+                prune_inv::lemma_step_pop(a0, dm, pm, root.slot(), br0, a, s, mk, g, h, rm, gone, k, p, st);
+            }
             continue;
         };
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost f1 = *frame;
+            let ghost fb = prune_inv::frame_branch(a, st.last());
+            prune_inv::lemma_take(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child);
+        }
 
         let Some(old_child_idx) = child.revealed_index() else {
             // A blinded child needs no rewrite, its slot survived the adoption.
             marks.mark(child);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                prune_inv::lemma_step_blinded(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, *marks);
+                rm = rm.insert(fb, f1.remaining_child_mask@);
+            }
             continue;
         };
 
         let parent_new_idx = frame.new_idx;
         let mut child_path = frame.branch_logical_path;
-        child_path.push(nibble);
+        child_path.push_unchecked(nibble);
 
         let child_epoch = node_state_ref(arena, old_child_idx)
             .and_then(ArenaSparseNodeState::cached_epoch)
@@ -3688,16 +3780,51 @@ fn copy_retained(
             if let Some(child) = node.extension_child() {
                 arena.drain_node(child);
             }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                prune_inv::lemma_step_prune(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, *new_arena, *arena, *marks, new_child);
+                gone = gone + prune_inv::drained_i(a0, child.slot());
+                p = p + 1;
+                rm = rm.insert(fb, f1.remaining_child_mask@);
+            }
         } else {
             let new_child_idx = move_node(new_arena, arena, old_child_idx);
-            if let Some(frame) =
-                prepare_retained_node(new_arena, new_child_idx, child_path, new_num_leaves)
-            {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                new_arena.lemma_dom_bound(new_child_idx.slot());
+            }
+            let next = prepare_retained_node(new_arena, new_child_idx, child_path, new_num_leaves);
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost a1 = *new_arena;
+                let ghost s1 = *arena;
+                let ghost nf = next;
+            }
+            if let Some(frame) = next {
                 stack.push(frame);
             }
             branch_data_mut(new_arena, parent_new_idx).children.as_mut_slice()[child_pos] =
                 BranchChild::revealed(new_child_idx);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let n = a0.nodes_view()[child.slot()];
+                assert(stack@ == prune_inv::st_pushed(st.update(st.len() - 1, f1), nf));
+                prune_inv::lemma_step_move(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, a1, s1, new_child_idx, child_path, nf, *new_arena);
+                let g2 = prune_inv::g_moved(g, a1, n, child.slot(), new_child_idx.slot());
+                let h2 = prune_inv::h_moved(h, a1, n, child.slot(), new_child_idx.slot());
+                let rm2 = prune_inv::rm_moved(rm.insert(fb, f1.remaining_child_mask@), a1, new_child_idx);
+                g = g2;
+                h = h2;
+                rm = rm2;
+                gone = gone + prune_inv::drained_i(a0, child.slot());
+                k = k + prune_inv::move_count(n) as nat;
+            }
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        prune_inv::lemma_fin(a0, dm, pm, root.slot(), plen, br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, new_root.slot());
+        prune_inv::lemma_copy_ens(a0, dm, pm, root, plen, *new_arena, *marks, g, h, new_root);
     }
     new_root
 }

@@ -719,6 +719,8 @@ pub(super) proof fn lemma_take(
                 &&& moveable(s, child.slot())
                 &&& a.room() >= move_count(a0.nodes_view()[child.slot()])
                 &&& a.blinded_room() > 0
+                &&& a.can_insert_blinded()
+                &&& a.can_insert()
                 &&& is_cached(a0.nodes_view()[child.slot()])
                 &&& k + move_count(a0.nodes_view()[child.slot()]) <= tag_bound()
             }
@@ -1148,6 +1150,7 @@ pub(super) proof fn lemma_step_prune(
             st.update(st.len() - 1, f1),
         ),
         weight(st.update(st.len() - 1, f1)) < weight(st),
+        gone.len() < (gone + drained_i(a0, child.slot())).len(),
 {
     broadcast use vstd::set_lib::group_set_properties;
 
