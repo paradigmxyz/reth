@@ -823,6 +823,7 @@ impl Discv4Service {
                     state: ConnectionState::Disconnected,
                     direction: ConnectionDirection::Outgoing,
                 },
+                Instant::now(),
             ) {
                 InsertResult::Failed(_) => {}
                 _ => {
@@ -1182,6 +1183,7 @@ impl Discv4Service {
                         direction: ConnectionDirection::Outgoing,
                         state: ConnectionState::Disconnected,
                     },
+                    Instant::now(),
                 ) {
                     BucketInsertResult::Inserted | BucketInsertResult::Pending { .. } => {
                         trace!(target: "discv4", ?record, "inserted new record");
@@ -1283,6 +1285,7 @@ impl Discv4Service {
                         // mark as disconnected until endpoint proof established on pong
                         state: ConnectionState::Disconnected,
                     },
+                    Instant::now(),
                 ) {
                     BucketInsertResult::Inserted | BucketInsertResult::Pending { .. } => {
                         // mark as new insert if insert was successful
@@ -1532,7 +1535,7 @@ impl Discv4Service {
     }
 
     /// Handler for an incoming `FindNode` message
-    fn on_find_node(&mut self, msg: FindNode, remote_addr: SocketAddr, node_id: PeerId) {
+    fn on_find_node(&self, msg: FindNode, remote_addr: SocketAddr, node_id: PeerId) {
         if self.is_expired(msg.expire) {
             // expiration timestamp is in the past
             return
@@ -1695,6 +1698,7 @@ impl Discv4Service {
                             direction: ConnectionDirection::Outgoing,
                             state: ConnectionState::Disconnected,
                         },
+                        Instant::now(),
                     ) {
                         BucketInsertResult::Inserted | BucketInsertResult::Pending { .. } => {
                             // only ping if the node was added to the table
@@ -1739,7 +1743,7 @@ impl Discv4Service {
     }
 
     /// Sends a Neighbours packet for `target` to the given addr
-    fn respond_closest(&mut self, target: PeerId, to: SocketAddr) {
+    fn respond_closest(&self, target: PeerId, to: SocketAddr) {
         let key = kad_key(target);
         let expire = self.send_neighbours_expiration();
 
@@ -2125,7 +2129,10 @@ impl Discv4Service {
 
             // evict expired requests
             while self.evict_expired_requests_interval.poll_tick(cx).is_ready() {
-                self.evict_expired_requests(Instant::now());
+                let now = Instant::now();
+                self.evict_expired_requests(now);
+                // Move due pending nodes into their buckets; discv4 needs no report of them.
+                let _ = self.kbuckets.apply_pending(now);
             }
 
             // evict expired nodes and bans
@@ -2824,6 +2831,7 @@ mod tests {
     use rand::Rng;
     use reth_ethereum_forks::{EnrForkIdEntry, ForkHash};
     use reth_net_banlist::BanList;
+    use reth_net_kbucket::UpdateResult;
     use reth_network_peers::mainnet_nodes;
     use std::{future::poll_fn, net::Ipv6Addr};
 
@@ -3159,6 +3167,7 @@ mod tests {
                 direction: ConnectionDirection::Outgoing,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
         service.received_pongs.on_pong(id, addr.ip());
         let ping = |service: &Discv4Service, rng: &mut rand::rngs::ThreadRng| Ping {
@@ -3563,6 +3572,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         service.lookup_self();
@@ -3596,6 +3606,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
         // Needed in this test to populate self.pending_find_nodes for as a prereq to a valid
         // on_neighbours request
@@ -3654,6 +3665,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         let closest = service
@@ -3687,6 +3699,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         service.lookup(target);
@@ -3723,6 +3736,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         service.lookup(target);
@@ -3778,6 +3792,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         service.lookup_self();
@@ -3946,6 +3961,7 @@ mod tests {
                         direction: ConnectionDirection::Outgoing,
                         state: ConnectionState::Disconnected,
                     },
+                    Instant::now(),
                 );
             }
             _ => {
@@ -4006,6 +4022,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
     }
 
@@ -4321,6 +4338,7 @@ mod tests {
                 direction: ConnectionDirection::Incoming,
                 state: ConnectionState::Connected,
             },
+            Instant::now(),
         );
 
         service.lookup(PeerId::random());
@@ -4604,5 +4622,50 @@ mod tests {
         assert!(!bans.is_banned_ip(&expired_ip));
         assert!(!bans.is_banned_ip(&expired_peer_ip));
         assert!(!bans.is_banned_peer(&expired_peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_due_pending_node_is_applied_on_eviction_tick() {
+        let config = Discv4Config::builder().request_timeout(Duration::from_millis(50)).build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        // A full bucket whose least recently connected member is disconnected.
+        let id = full_bucket_peer(&mut service);
+        let key = kad_key(id);
+        let member = service.kbuckets.get_bucket(&key).unwrap().iter().next().unwrap().key.clone();
+        assert_eq!(
+            service.kbuckets.update_node_status(&member, ConnectionState::Disconnected, None),
+            UpdateResult::Updated
+        );
+        // A connected node offered long enough ago that it is due already.
+        let offered = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let record = NodeRecord::new("10.3.0.1:30303".parse().unwrap(), id);
+        assert_eq!(
+            service.kbuckets.insert_or_update(
+                &key,
+                NodeEntry::new_proven(record),
+                NodeStatus {
+                    direction: ConnectionDirection::Outgoing,
+                    state: ConnectionState::Connected,
+                },
+                offered,
+            ),
+            InsertResult::Pending { disconnected: member.clone() }
+        );
+
+        reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                while service.poll(cx).is_ready() {}
+                if matches!(service.kbuckets.entry(&key), BucketEntry::Present(..)) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("due pending node was not applied");
+        assert!(matches!(service.kbuckets.entry(&member), BucketEntry::Absent(_)));
     }
 }

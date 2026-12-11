@@ -1,10 +1,10 @@
 //! Entry API for inspecting and modifying a single key of the routing table.
 
 use crate::{
-    bucket::{Clock, PendingNode},
-    BucketInsertResult, ConnectionDirection, ConnectionState, FailureReason, KBucket, Key, Node,
-    NodeStatus,
+    bucket::PendingNode, BucketInsertResult, ConnectionDirection, ConnectionState, FailureReason,
+    KBucket, Key, Node, NodeStatus,
 };
+use reth_concurrency::sync::time::Instant;
 
 /// The state of a key in the routing table, returned by
 /// [`KBucketsTable::entry`](crate::KBucketsTable::entry).
@@ -21,11 +21,7 @@ pub enum Entry<'a, TNodeId, TVal> {
 }
 
 impl<'a, TNodeId, TVal> Entry<'a, TNodeId, TVal> {
-    pub(crate) fn new(
-        bucket: &'a mut KBucket<TNodeId, TVal>,
-        key: &'a Key<TNodeId>,
-        clock: Clock,
-    ) -> Self {
+    pub(crate) fn new(bucket: &'a mut KBucket<TNodeId, TVal>, key: &'a Key<TNodeId>) -> Self {
         if let Some(pos) = bucket.position(key) {
             let status = bucket.nodes()[pos].status;
             return Self::Present(PresentEntry { bucket, pos }, status)
@@ -36,7 +32,7 @@ impl<'a, TNodeId, TVal> Entry<'a, TNodeId, TVal> {
             let status = pending.node.status;
             return Self::Pending(PendingEntry { slot: &mut bucket.pending }, status)
         }
-        Self::Absent(AbsentEntry { bucket, key, clock })
+        Self::Absent(AbsentEntry { bucket, key })
     }
 }
 
@@ -122,12 +118,19 @@ impl<TNodeId, TVal> PendingEntry<'_, TNodeId, TVal> {
 pub struct AbsentEntry<'a, TNodeId, TVal> {
     bucket: &'a mut KBucket<TNodeId, TVal>,
     key: &'a Key<TNodeId>,
-    clock: Clock,
 }
 
 impl<TNodeId: Clone, TVal> AbsentEntry<'_, TNodeId, TVal> {
-    /// Inserts the node into its bucket, see [`BucketInsertResult`] for the outcomes.
-    pub fn insert(self, value: TVal, status: NodeStatus) -> BucketInsertResult<TNodeId> {
-        self.bucket.insert(Node { key: self.key.clone(), value, status }, self.clock)
+    /// Inserts the node into its bucket at `now`, see [`BucketInsertResult`] for the outcomes.
+    ///
+    /// `now` only matters if the node becomes pending: it may replace a member from
+    /// `now + pending_timeout` on.
+    pub fn insert(
+        self,
+        value: TVal,
+        status: NodeStatus,
+        now: Instant,
+    ) -> BucketInsertResult<TNodeId> {
+        self.bucket.insert(Node { key: self.key.clone(), value, status }, now)
     }
 }

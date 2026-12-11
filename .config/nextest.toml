@@ -61,6 +61,7 @@ not (
     test(=tests::test_check_ping_pong) or
     test(=tests::test_check_wrong_to) or
     test(=tests::test_configured_enr_forkid_entry) or
+    test(=tests::test_due_pending_node_is_applied_on_eviction_tick) or
     test(=tests::test_enr_response_preserves_pending_request) or
     test(=tests::test_external_ip_completes_unspecified_enr_endpoint) or
     test(=tests::test_failed_ping_to_other_endpoint_evicts_unproven_node) or

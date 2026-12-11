@@ -81,11 +81,11 @@ impl<TNodeId, TVal> KBucket<TNodeId, TVal> {
     ///
     /// A connected node that finds the bucket full becomes the pending node if the bucket has a
     /// disconnected member and no pending node yet, and may replace that member once
-    /// `pending_timeout` has elapsed.
+    /// `pending_timeout` has elapsed after `now`.
     pub(crate) fn insert(
         &mut self,
         node: Node<TNodeId, TVal>,
-        clock: Clock,
+        now: Instant,
     ) -> BucketInsertResult<TNodeId>
     where
         TNodeId: Clone,
@@ -104,20 +104,20 @@ impl<TNodeId, TVal> KBucket<TNodeId, TVal> {
             return BucketInsertResult::Full
         }
         let disconnected = self.nodes[0].key.clone();
-        self.pending = Some(PendingNode { node, replace_at: clock.now() + self.pending_timeout });
+        self.pending = Some(PendingNode { node, replace_at: now + self.pending_timeout });
         BucketInsertResult::Pending { disconnected }
     }
 
-    /// Moves the pending node into the bucket if its timeout has elapsed.
+    /// Moves the pending node into the bucket if its timeout has elapsed at `now`.
     ///
-    /// In a full bucket the pending node evicts the least-recently connected member, which must be
-    /// disconnected; if every member is connected the pending node is dropped instead. A pending
-    /// node that would exceed the incoming limit is dropped as well.
-    pub(crate) fn apply_pending(&mut self, clock: Clock) -> Option<AppliedPending<TNodeId, TVal>>
+    /// A pending node fills a free slot. In a full bucket it evicts the least-recently connected
+    /// member, which must be disconnected; if every member is connected the pending node is
+    /// dropped instead. A pending node that would exceed the incoming limit is dropped as well.
+    pub(crate) fn apply_pending(&mut self, now: Instant) -> Option<AppliedPending<TNodeId, TVal>>
     where
         TNodeId: Clone,
     {
-        if self.pending.as_ref()?.replace_at > clock.now() {
+        if self.pending.as_ref()?.replace_at > now {
             return None
         }
         let node = self.pending.take()?.node;
@@ -301,8 +301,8 @@ pub enum ConnectionDirection {
     Outgoing,
 }
 
-/// A pending node that was moved into its bucket, reported by
-/// [`KBucketsTable::take_applied_pending`](crate::KBucketsTable::take_applied_pending).
+/// A pending node that was moved into its bucket, returned by
+/// [`KBucketsTable::apply_pending`](crate::KBucketsTable::apply_pending).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppliedPending<TNodeId, TVal> {
     /// The key of the inserted node.
@@ -317,8 +317,9 @@ pub struct AppliedPending<TNodeId, TVal> {
 pub enum BucketInsertResult<TNodeId> {
     /// The node was inserted.
     Inserted,
-    /// The bucket is full and the node is now its pending node, see
-    /// [`KBucketsTable::take_applied_pending`](crate::KBucketsTable::take_applied_pending).
+    /// The bucket is full and the node is now its pending node. It enters the bucket only through
+    /// [`KBucketsTable::apply_pending`](crate::KBucketsTable::apply_pending) once its timeout has
+    /// elapsed.
     Pending {
         /// The least-recently connected disconnected member the pending node will replace.
         ///
@@ -361,25 +362,4 @@ pub enum FailureReason {
     BucketFull,
     /// The key is the local key.
     InvalidSelfUpdate,
-}
-
-/// The time source of a table: the real clock, or a fixed instant in tests.
-///
-/// Copied into the buckets' methods so the clock is only read where the time is needed, which is
-/// when a pending node is created or exists.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Clock {
-    /// Overrides the clock in tests.
-    #[cfg(test)]
-    pub(crate) fixed: Option<Instant>,
-}
-
-impl Clock {
-    pub(crate) fn now(self) -> Instant {
-        #[cfg(test)]
-        if let Some(now) = self.fixed {
-            return now
-        }
-        Instant::now()
-    }
 }
