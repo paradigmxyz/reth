@@ -3302,6 +3302,7 @@ mod tests {
         let mut sidecar = cells.without_blobs();
         sidecar.commitments[0] = Default::default();
         let body = tx
+            .clone()
             .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)))
             .unwrap()
             .into_inner();
@@ -3336,10 +3337,28 @@ mod tests {
 
         // The body is then fetched again from the other announcer.
         poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { request, response }) = rxs[1].try_recv() else {
+            panic!("expected a body request")
+        };
+        assert_eq!(request.0, vec![hash]);
+
+        // A legacy sidecar, which honest peers send before Osaka, only lowers its sender's
+        // reputation and keeps its session.
+        let legacy = tx
+            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip4844(
+                Default::default(),
+            )))
+            .unwrap()
+            .into_inner();
+        response.send(Ok(PooledTransactions(vec![legacy]))).unwrap();
+        poll_once(&mut manager).await;
+        assert!(manager.peers.contains_key(&ids[1]));
         assert!(matches!(
-            rxs[1].try_recv(),
-            Ok(PeerRequest::GetPooledTransactions { request, .. }) if request.0 == vec![hash]
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[1]
         ));
+        assert!(network.try_recv_handle_message().is_err());
     }
 
     fn valid_eth_pool_transaction(
