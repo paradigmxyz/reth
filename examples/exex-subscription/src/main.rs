@@ -117,10 +117,10 @@ async fn my_exex<Node: FullNodeComponents>(
                 match &notification {
                     ExExNotification::ChainCommitted { new } => {
                         info!(committed_chain = ?new.range(), "Received commit");
-                        let execution_outcome = new.execution_outcome();
+                        let bundle = new.state();
 
                         for (address, senders) in subscriptions.iter_mut() {
-                            for change in &execution_outcome.bundle.state {
+                            for change in &bundle.state {
                                 if change.0 == address {
                                     for (key, slot) in &change.1.storage {
                                         let diff = StorageDiff {
