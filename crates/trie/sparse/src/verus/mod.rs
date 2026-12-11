@@ -10,9 +10,8 @@
 //! annotations on verified functions compile to nothing.
 //!
 //! The Merkle-Patricia trie node encoding spec (`alloy_trie::verus::mpt`) and the specs of
-//! `alloy-trie`'s node encoders come from `alloy-trie` itself, which proves `LeafNodeRef::rlp` and
-//! `ExtensionNodeRef::rlp` against that spec (`RlpNode::from_rlp`, `Clone` and `Deref` are still
-//! trusted there).
+//! `alloy-trie`'s node encoders come from `alloy-trie` itself, which proves the leaf, extension and
+//! branch encoders against that spec.
 //!
 //! What is verified so far, in `arena`:
 //!
@@ -20,11 +19,15 @@
 //!   children, against a map-based model with a free-list invariant; no panics on the verified
 //!   paths. `adopt_blinded`, `sweep_blinded` and the iterators are not verified yet.
 //! - `Index` and `BranchChild`: the tag-bit packing.
-//! - `encode_leaf` and `encode_blinded_extension`: an uncached node ends up cached with exactly its
-//!   MPT node reference and the epoch its old state calls for; a cached node keeps its encoding.
+//! - Branch child bookkeeping: `set_child`, `remove_child`, `sibling_child` and `BranchChildIdx`.
+//! - Hashing: the node encoders and the cursor walk in `update_cached_rlp` (`hash_trie`), which
+//!   returns the MPT reference of the trie and leaves every cached node holding its own reference.
+//! - Leaf updates: `split_and_insert_leaf`, `collapse_branch`, the removal of a revealed leaf, and
+//!   inserting or updating a leaf, against specs of the nodes they leave behind.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
-//!   around without looking inside, `core::mem` specs `vstd` lacks, and bit-vector facts.
-//!   `SmallVec`, `Nibbles` and `RlpNode` are declared by `alloy-trie`.
+//!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
+//!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
+//!   `alloy-trie`.
 
 // External specs must be as visible as the items they describe.
 #![allow(unreachable_pub)]
