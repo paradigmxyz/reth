@@ -744,7 +744,10 @@ where
 
     // Sidecars go last so a shutdown deadline hit while writing them still keeps the file, whose
     // blob transactions without a sidecar are skipped on restore.
-    for tx in saved.iter().filter(|tx| tx.is_eip4844()) {
+    let mut blob_txs = saved.iter().filter(|tx| tx.is_eip4844()).collect::<Vec<_>>();
+    // Only external blob txs can be fetched again from peers, so the others' are written first.
+    blob_txs.sort_by_key(|tx| tx.origin.is_external());
+    for tx in blob_txs {
         blobs.save(&*blob_store, *tx.hash());
     }
 }
