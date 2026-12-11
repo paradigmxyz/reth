@@ -13,6 +13,8 @@ mod node_arena;
 mod nodes;
 mod reveal;
 #[cfg(verus_keep_ghost)]
+mod reveal_proofs;
+#[cfg(verus_keep_ghost)]
 mod remove_inv;
 #[cfg(verus_keep_ghost)]
 mod root_proofs;
