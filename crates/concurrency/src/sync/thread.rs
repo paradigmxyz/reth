@@ -365,6 +365,13 @@ struct JoinState {
 ///
 /// The identity is unique within one [`crate::Runtime::run`] execution. Outside an execution
 /// it returns `None`. Foreign bindings can use it in place of the shared OS thread identity.
+#[cfg_attr(
+    not(all(feature = "fuzz", dst)),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "The simulated implementation queries the runtime."
+    )
+)]
 pub fn current_simulated_id() -> Option<usize> {
     #[cfg(all(feature = "fuzz", dst))]
     {
