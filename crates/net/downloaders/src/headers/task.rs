@@ -72,17 +72,14 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
         }
     }
 
-    // Replaces the results channel and progress if `target` is a new tip, dropping every result
-    // still queued for the old one, and returns them for the task. The downloader keeps its
-    // progress on any other update, so those results are kept too.
+    // Replaces the results channel and progress if `target` names a new block, dropping every
+    // result still queued for the old one, and returns them for the task. A gap targets its
+    // parent, so a tip naming that parent keeps the results. The downloader keeps its progress on
+    // a number update, so those results are kept too.
     fn replace_results(&mut self, target: &SyncTarget) -> Option<TargetResults<H>> {
         let tip = match target {
             SyncTarget::Tip(tip) => *tip,
-            // A tip that later names the gap's parent keeps the downloader's work as well.
-            SyncTarget::Gap(gap) => {
-                self.sync_tip = Some(gap.parent);
-                return None
-            }
+            SyncTarget::Gap(gap) => gap.parent,
             SyncTarget::TipNum(_) => return None,
         };
         if self.sync_tip.replace(tip) == Some(tip) {
@@ -386,28 +383,34 @@ mod tests {
         assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }
 
-    // A tip naming the parent of the current gap is the same target for the downloader, so the
-    // batch it already finished for the gap is kept.
+    // A gap that names a new block drops the results of the earlier target like a tip, and a tip
+    // naming the gap's parent keeps the batch already finished for the gap.
     #[reth_concurrency::test(flavor = "multi_thread")]
-    async fn keeps_results_when_a_tip_names_the_gap_parent() {
+    async fn switches_results_on_a_gap_like_a_tip() {
         let head = SealedHeader::default();
-        let target = child_header(&head);
+        let old_target = child_header(&head);
+        let new_target = child_header(&old_target);
         let yielded = Arc::new(Notify::new());
         let inner = ScriptedDownloader {
-            scripts: HashMap::from([(target.hash(), VecDeque::from([Ok(vec![target.clone()])]))]),
+            scripts: HashMap::from([
+                (old_target.hash(), VecDeque::from([Ok(vec![old_target.clone()])])),
+                (new_target.hash(), VecDeque::from([Ok(vec![new_target.clone()])])),
+            ]),
             yielded: Arc::clone(&yielded),
             ..Default::default()
         };
         let runtime = Runtime::test();
         let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
 
-        let gap = SyncTarget::Gap(BlockWithParent::new(target.hash(), BlockNumHash::default()));
+        downloader.update_sync_gap(head.clone(), SyncTarget::Tip(old_target.hash()));
+        timeout(Duration::from_secs(10), yielded.notified()).await.expect("the task yields");
+        let gap = SyncTarget::Gap(BlockWithParent::new(new_target.hash(), BlockNumHash::default()));
         downloader.update_sync_gap(head.clone(), gap);
         timeout(Duration::from_secs(10), yielded.notified()).await.expect("the task yields");
-        downloader.update_sync_gap(head, SyncTarget::Tip(target.hash()));
+        downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
 
         let next = timeout(Duration::from_secs(10), downloader.next()).await;
-        assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![target]);
+        assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }
 
     // Progress is only reported for the current target: a poll for the old target that ends after
