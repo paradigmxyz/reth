@@ -30,6 +30,7 @@ use tracing::trace;
 use {
     crate::verus::{lemma_cpl, trace},
     alloy_trie::verus::rlp::nibbles,
+    super::update_proofs::update_path_ok,
     vstd::prelude::*,
 };
 
@@ -426,6 +427,35 @@ proof fn lemma_runs_complete(s0: Seq<SortedUpdate>, s: Seq<SortedUpdate>, t: Seq
             lemma_lex_between(nibbles(s[start].1), nibbles(s[end].1), nibbles(s[j].1), path);
         }
     }
+}
+
+/// Every update in a forwarded run meets the subtrie update loop's precondition on its path
+/// (`update_path_ok`, which `apply_leaf_updates` requires) for the subtrie's path `p`, given that
+/// every sorted path is 64 nibbles long.
+pub(super) proof fn lemma_forwarded_path_ok(
+    s0: Seq<SortedUpdate>,
+    s: Seq<SortedUpdate>,
+    t: Seq<TakenSubtrie>,
+    r: Seq<Route>,
+    i: int,
+    j: int,
+    p: Nibbles,
+)
+    requires
+        routed(s0, s, t, r),
+        forall|k: int| 0 <= k < s0.len() ==> nibbles(#[trigger] s0[k].1).len() == 64,
+        0 <= i < r.len(),
+        r[i] is Forwarded,
+        r[i]->Forwarded_path == nibbles(p),
+        r[i]->Forwarded_start <= j < r[i]->Forwarded_end,
+    ensures
+        update_path_ok(s[j].1, p),
+{
+    assert(route_ok(s0, s, t, r, i));
+    assert(prefix_run(s, r[i]->Forwarded_start, r[i]->Forwarded_end, nibbles(p)));
+    assert(has_prefix_spec(nibbles(s[j].1), nibbles(p)));
+    assert(s[j].1 == s0[j].1);
+    assert(nibbles(s0[j].1).len() == 64);
 }
 
 } // verus!
