@@ -7,13 +7,17 @@
 //! subtrie ([`super::no_subtrie_sibling`]), and a removal keeps it.
 
 use super::{
-    collapse_done, collapse_req, collapse_survivor,
-    cursor::{head_linked, head_nibble, parent_branch_slot, ArenaCursor},
+    child_shape, collapse_done, collapse_req, collapse_survivor,
+    cursor::{branch_idx_spec, head_linked, head_nibble, parent_branch_slot, ArenaCursor},
+    ext_child_of, lemma_remove_collapse_req,
     leaf_inv::lemma_dense_nibble,
-    no_subtrie_sibling, remove_done, remove_req, remove_tail, removed_from, same_shape, shape_eq,
-    trie_shape, child_shape, node_shape,
-    update_proofs::{real_nodes, upd_inv},
-    ArenaSparseNode, ArenaSparseNodeBranch, NodeArena,
+    leaf_update::lemma_head_facts,
+    no_subtrie_sibling, node_shape,
+    remove_done, remove_req, remove_tail, removed_from,
+    remove_inv::lemma_removed_inv,
+    same_shape, shape_eq, trie_shape,
+    update_proofs::{lemma_upd_wit, real_nodes, upd_inv, upd_wit},
+    ArenaSparseNode, ArenaSparseNodeBranch, BranchChild, ExtensionChild, Index, NodeArena,
 };
 use alloy_trie::verus::{mask::popc, rlp::small_items};
 use vstd::prelude::*;
@@ -138,8 +142,8 @@ pub(super) proof fn lemma_homog_no_sibling(a: NodeArena, c: ArenaCursor)
 /// Every revealed child of a branch is a node of the arena.
 pub(super) open spec fn children_in(a: NodeArena) -> bool {
     forall|i: nat, j: nat| #[trigger] a.nodes_view().contains_key(i) && a.nodes_view()[i] is Branch
-        && (#[trigger] a.nodes_view()[i].branch_spec().child_at(j)) matches Some(x) && !x.is_blinded_spec()
-        ==> a.nodes_view().contains_key(x.slot())
+        && ((#[trigger] a.nodes_view()[i].branch_spec().child_at(j)) matches Some(x) && !x.is_blinded_spec())
+        ==> a.nodes_view().contains_key(a.nodes_view()[i].branch_spec().child_at(j)->Some_0.slot())
 }
 
 /// A labelled tree has every revealed child in the arena.
@@ -150,7 +154,7 @@ pub(super) proof fn lemma_children_in(a: NodeArena, dm: IMap<nat, nat>)
         children_in(a),
 {
     assert forall|i: nat, j: nat| #[trigger] a.nodes_view().contains_key(i) && a.nodes_view()[i] is Branch
-        && (#[trigger] a.nodes_view()[i].branch_spec().child_at(j)) matches Some(x) && !x.is_blinded_spec()
+        && ((#[trigger] a.nodes_view()[i].branch_spec().child_at(j)) matches Some(x) && !x.is_blinded_spec())
         implies a.nodes_view().contains_key(a.nodes_view()[i].branch_spec().child_at(j)->Some_0.slot()) by {
         let br = a.nodes_view()[i].branch_spec();
         assert(node_shape(a, dm, i));
@@ -159,10 +163,9 @@ pub(super) proof fn lemma_children_in(a: NodeArena, dm: IMap<nat, nat>)
     }
 }
 
-/// The layout carries from `a` to `a2` when every branch of `a2` other than `skip`
-/// is a branch of `a` with the same children, `a`'s branches have their children in `a`,
-/// and a node in both arenas is a subtrie, or a leaf, extension or branch, in `a2` only if it is
-/// in `a`.
+/// The layout carries from a to a2 when every branch of a2 outside skip is a branch of a with
+/// the same children, a's branches have their children in a, and a node of both arenas is a
+/// subtrie, or a leaf, extension or branch, in a2 only if it is one in a.
 proof fn lemma_homog_frame(a: NodeArena, a2: NodeArena, skip: spec_fn(nat) -> bool)
     requires
         sib_homog(a),
@@ -211,7 +214,6 @@ proof fn lemma_homog_removed(a: NodeArena, a1: NodeArena, c: ArenaCursor, c1: Ar
 {
     lemma_children_in(a, dm);
     let s = c.entries();
-    let h = s.last().idx().slot();
     let p = s[s.len() - 2].idx().slot();
     let b = parent_branch_slot(a, c);
     let nib = head_nibble(c);
@@ -244,8 +246,10 @@ proof fn lemma_homog_removed(a: NodeArena, a1: NodeArena, c: ArenaCursor, c1: Ar
 }
 
 /// Collapsing a one-child branch onto a child that is not a subtrie keeps the layout.
-proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: super::Index, root: super::Index, root2: super::Index, dm: IMap<nat, nat>)
+proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: Index, root: Index, root2: Index, dm: IMap<nat, nat>)
     requires
+        a.wf(),
+        a2.wf(),
         sib_homog(a),
         trie_shape(a, dm),
         head_linked(a, c),
@@ -257,22 +261,22 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
 {
     lemma_children_in(a, dm);
     let h = c.entries().last().idx().slot();
-    let b = super::cursor::branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+    let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
     let br = a.nodes_view()[b].branch_spec();
     let ch = small_items(br.children)[0].slot();
     let oc = a.nodes_view()[ch];
     let nb = match a2.nodes_view()[ch] {
-        ArenaSparseNode::Extension { child: super::ExtensionChild::Revealed(x), .. } => x.slot(),
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(x), .. } => x.slot(),
         _ => ch,
     };
     let has_pb = c.entries().len() > 1;
     let pb = parent_branch_slot(a, c);
-    let x = match super::ext_child_of(oc) { super::ExtensionChild::Revealed(x) => x.slot(), _ => 0 };
+    let x = match ext_child_of(oc) { ExtensionChild::Revealed(x) => x.slot(), _ => 0 };
     let skip = |i: nat| (has_pb && i == pb) || (oc is Branch && i == nb);
     assert(collapse_survivor(a, c) == ch);
     assert forall|y: nat| #[trigger] a.nodes_view().contains_key(y) && is_sub(a2, y) implies is_sub(a, y) by {
         if y == ch {
-        } else if oc is Extension && super::ext_child_of(oc) is Revealed && y == x {
+        } else if oc is Extension && ext_child_of(oc) is Revealed && y == x {
         } else if has_pb && y == pb {
         } else if y == h || y == b {
         } else {
@@ -281,7 +285,7 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
     }
     assert forall|y: nat| #[trigger] a.nodes_view().contains_key(y) && is_real(a2, y) implies is_real(a, y) by {
         if y == ch {
-        } else if oc is Extension && super::ext_child_of(oc) is Revealed && y == x {
+        } else if oc is Extension && ext_child_of(oc) is Revealed && y == x {
         } else if has_pb && y == pb {
         } else if y == h || y == b {
         } else {
@@ -295,16 +299,15 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
             let ob = a.nodes_view()[pb].branch_spec();
             let nib = head_nibble(c);
             assert(homog_br(a, ob));
-            assert(a.wf());
             a.lemma_dom_bound(h);
-            super::node_arena::BranchChild::lemma_revealed_spec(c.entries().last().idx());
+            BranchChild::lemma_revealed_spec(c.entries().last().idx());
             assert(real_child(a, ob, nib));
             assert forall|j1: nat, j2: nat| #[trigger] sub_child(a2, br2, j1) && #[trigger] real_child(a2, br2, j2)
                 implies false by {
-                assert(br2.child_at(j1) == if j1 == nib { Some(super::node_arena::BranchChild::revealed_spec(n)) } else { ob.child_at(j1) });
+                assert(br2.child_at(j1) == if j1 == nib { Some(BranchChild::revealed_spec(n)) } else { ob.child_at(j1) });
                 if j1 == nib {
                     a2.lemma_dom_bound(ch);
-                    super::node_arena::BranchChild::lemma_revealed_spec(n);
+                    BranchChild::lemma_revealed_spec(n);
                 } else {
                     let y = ob.child_at(j1)->Some_0;
                     assert(a.nodes_view().contains_key(y.slot()));
@@ -313,7 +316,6 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
             }
         } else {
             let ob = oc.branch_spec();
-            assert(a2.nodes_view()[nb] == oc.with_state(super::ArenaSparseNodeState::Dirty));
             assert(br2.children == ob.children && br2.state_mask == ob.state_mask);
             assert(homog_br(a, ob));
             assert forall|j1: nat, j2: nat| #[trigger] sub_child(a2, br2, j1) && #[trigger] real_child(a2, br2, j2)
@@ -332,7 +334,7 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
         implies a.nodes_view().contains_key(i) && a.nodes_view()[i] is Branch
             && a2.nodes_view()[i].branch_spec().children == a.nodes_view()[i].branch_spec().children
             && a2.nodes_view()[i].branch_spec().state_mask == a.nodes_view()[i].branch_spec().state_mask by {
-        if oc is Extension && super::ext_child_of(oc) is Revealed && i == x {
+        if oc is Extension && ext_child_of(oc) is Revealed && i == x {
         } else if i == ch {
         } else if i == h || i == b {
         } else {
@@ -342,7 +344,7 @@ proof fn lemma_homog_collapse(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: su
     lemma_homog_frame(a, a2, skip);
 }
 
-/// [`super::remove_revealed_leaf`] keeps the layout.
+/// Removing the leaf at the cursor head, as remove_revealed_leaf does, keeps the layout.
 pub(super) proof fn lemma_homog_remove(
     a: NodeArena,
     a2: NodeArena,
@@ -350,11 +352,12 @@ pub(super) proof fn lemma_homog_remove(
     c2: ArenaCursor,
     dm: IMap<nat, nat>,
     pm: IMap<nat, nat>,
-    root: super::Index,
-    root2: super::Index,
+    root: Index,
+    root2: Index,
 )
     requires
         upd_inv(a, c, dm, pm),
+        a2.wf(),
         remove_req(a, c),
         sib_homog(a),
         a.nodes_view()[c.entries().last().idx().slot()] is Leaf,
@@ -363,8 +366,7 @@ pub(super) proof fn lemma_homog_remove(
         sib_homog(a2),
 {
     let s = c.entries();
-    let h = s.last().idx().slot();
-    super::leaf_update::lemma_head_facts(a, c, dm, pm);
+    lemma_head_facts(a, c, dm, pm);
     lemma_children_in(a, dm);
     if s.len() == 1 {
         let skip = |i: nat| false;
@@ -387,10 +389,10 @@ pub(super) proof fn lemma_homog_remove(
         lemma_homog_removed(a, a1, c, c1, dm);
         if popc(a1.nodes_view()[parent_branch_slot(a, c)].branch_spec().state_mask@) == 1 {
             lemma_homog_no_sibling(a, c);
-            super::lemma_remove_collapse_req(a, a1, c, c1, dm);
-            super::remove_inv::lemma_removed_inv(a, a1, c, c1, dm, pm);
-            super::update_proofs::lemma_upd_wit(a1, c1);
-            let dm1 = super::update_proofs::upd_wit(a1, c1).0;
+            lemma_remove_collapse_req(a, a1, c, c1, dm);
+            lemma_removed_inv(a, a1, c, c1, dm, pm);
+            lemma_upd_wit(a1, c1);
+            let dm1 = upd_wit(a1, c1).0;
             lemma_homog_collapse(a1, a2, c1, c2.entries().last().idx(), root, root2, dm1);
         }
     }

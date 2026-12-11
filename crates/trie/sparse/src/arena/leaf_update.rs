@@ -33,6 +33,7 @@ use {
             lemma_remove_look, lemma_remove_on_path, lemma_split_lift_req, lemma_split_look,
             lemma_split_on_path, lemma_update_value_look, look, new_look, on_path, under, LookRes,
         },
+        layout_inv::{lemma_homog_no_sibling, lemma_homog_remove, sib_homog},
         leaf_inv::{lemma_empty_root_inv, lemma_insert_child_inv, lemma_update_value_inv},
         node_shape,
         remove_inv::lemma_remove_step,
@@ -656,8 +657,9 @@ pub(super) fn apply_leaf_update(
 ///
 /// Verus proves it on any arena the leaf-update loop runs on, including the upper trie's, which
 /// holds subtries: the loop's invariant is kept, the removed key looks up nothing afterwards and
-/// every other key what it did, and a step that asks for a proof changes nothing. The upper trie
-/// must not have a subtrie next to the leaf (`no_subtrie_sibling`); a subtrie's arena has none.
+/// every other key what it did, and a step that asks for a proof changes nothing. It also keeps
+/// the upper trie's sibling layout (`sib_homog`), which rules out collapsing onto a subtrie; a
+/// subtrie's arena has the layout trivially.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
@@ -671,9 +673,10 @@ pub(super) fn apply_leaf_update(
         !(find_result is RevealedSubtrie),
         on_path(*old(arena), *old(cursor)),
         canon(*old(arena)),
-        super::no_subtrie_sibling(*old(arena), *old(cursor)),
+        sib_homog(*old(arena)),
     ensures
         upd_inv_some(*final(arena), *final(cursor)),
+        sib_homog(*final(arena)),
         real_nodes(*old(arena)) ==> real_nodes(*final(arena)),
         on_path(*final(arena), *final(cursor)),
         canon(*final(arena)),
@@ -749,10 +752,15 @@ pub(super) fn remove_leaf_at(
                 );
             }
 
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_homog_no_sibling(a0, c0);
+            }
             let (removed_was_dirty, collapse_dirtied_leaf) =
                 remove_revealed_leaf(arena, cursor, root, updates);
             #[cfg(verus_keep_ghost)]
             proof! {
+                lemma_homog_remove(a0, *arena, c0, *cursor, dm, pm, root0, *root);
                 lemma_remove_step(a0, *arena, c0, *cursor, dm, pm, root0, *root);
                 lemma_canon_remove(a0, *arena, c0, *cursor, root0, *root, dm, pm);
                 lemma_remove_on_path(a0, *arena, c0, *cursor, dm, pm, root0, *root);
