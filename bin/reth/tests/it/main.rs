@@ -9,7 +9,11 @@ use reth_db::{
     transaction::DbTx, Database, RawTable, TableRawRow,
 };
 use reth_ethereum_cli::chainspec::chain_value_parser;
-use reth_ethereum_primitives::Block;
+use reth_ethereum_primitives::{Block, EthPrimitives};
+use reth_provider::{
+    providers::StaticFileProvider, ChangeSetReader, ReceiptProvider, StaticFileSegment,
+    StorageChangeSetReader,
+};
 use std::{
     fs,
     path::Path,
@@ -441,14 +445,15 @@ fn import_strict_resumes_after_process_kill() {
                 .unwrap_or_default()
                 .block_number
         };
-        while verified() == 0 && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        // Block 2 is the first block after genesis with storage changes in this fixture.
+        while verified() < 2 && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(child.try_wait().unwrap().is_none(), "strict import exited before interruption");
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let checkpoint = verified();
-        assert!((1..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
+        assert!((2..32).contains(&checkpoint), "interrupted at Merkle checkpoint {checkpoint}");
         drop(db);
 
         // Startup checks the interrupted database. The remaining RLP starts after its header tip.
@@ -466,6 +471,31 @@ fn import_strict_resumes_after_process_kill() {
             )
         };
         assert_eq!(state(dir.path()), state(reference.path()));
+
+        let open_files = |dir: &Path| {
+            StaticFileProvider::<EthPrimitives>::read_only(dir.join("static_files")).unwrap()
+        };
+        let recovered = open_files(dir.path());
+        let expected = open_files(reference.path());
+        let receipts = |files: &StaticFileProvider<EthPrimitives>| {
+            let last_tx = files.get_highest_static_file_tx(StaticFileSegment::Receipts).unwrap();
+            files.receipts_by_tx_range(0..=last_tx).unwrap()
+        };
+        assert_eq!(receipts(&recovered), receipts(&expected), "{storage} receipts");
+        if storage == "--storage.v2=true" {
+            for block in 1..=33 {
+                assert_eq!(
+                    recovered.account_block_changeset(block).unwrap(),
+                    expected.account_block_changeset(block).unwrap(),
+                    "account changeset at block {block}",
+                );
+                assert_eq!(
+                    recovered.storage_changeset(block).unwrap(),
+                    expected.storage_changeset(block).unwrap(),
+                    "storage changeset at block {block}",
+                );
+            }
+        }
     }
 }
 
