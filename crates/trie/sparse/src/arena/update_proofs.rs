@@ -135,6 +135,31 @@ pub(super) proof fn lemma_upd_some(a: NodeArena, c: ArenaCursor, dm: IMap<nat, n
     assert(upd_inv(a, c, (dm, pm).0, (dm, pm).1));
 }
 
+/// Once the cursor is drained to its root entry, no entry sits above another, so no cached node is
+/// stale: the cache is coherent, which is what [`super::hash_trie`] requires.
+pub(super) proof fn lemma_drained_coherent(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        c.entries().len() == 1,
+    ensures
+        trie_shape(a, dm),
+        coherent(a, dm),
+        dm[c.entries()[0].idx().slot()] == c.entries()[0].plen(),
+{
+    let s = c.entries();
+    assert forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && is_cached(a.nodes_view()[i])
+        implies cached_bytes(a.nodes_view()[i]) == ref_spec(a, dm, i) by {
+        assert(cached_bytes(a.nodes_view()[i]) == ref_spec(a, dm, i) || stale_ok(a, s, i));
+        if stale_ok(a, s, i) {
+            let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len() && #[trigger] entry_has(a, s[j], i)
+                && #[trigger] entry_dirty(a, s[k]);
+            assert(false);
+        }
+    }
+    assert(stack_labeled(a, s, dm));
+    assert(s[0] == s[0]);
+}
+
 /// Two nodes of the same kind, as far as a parent's shape is concerned.
 pub(super) open spec fn same_kind(x: ArenaSparseNode, y: ArenaSparseNode) -> bool {
     &&& (x is Branch <==> y is Branch)

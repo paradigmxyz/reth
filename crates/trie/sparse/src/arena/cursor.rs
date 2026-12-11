@@ -10,10 +10,11 @@ use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
     super::{
-        child_shape, lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq, trie_shape,
+        child_shape, coherent, lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq,
+        trie_shape,
         update_proofs::{
-            leaves_full, lemma_inv_pop_req, lemma_pop_inv, lemma_push_inv, lemma_upd_wit,
-            seek_result, upd_inv, upd_inv_some, upd_wit,
+            leaves_full, lemma_drained_coherent, lemma_inv_pop_req, lemma_pop_inv, lemma_push_inv,
+            lemma_upd_wit, seek_result, upd_inv, upd_inv_some, upd_wit,
         },
     },
     crate::verus::trace,
@@ -390,6 +391,8 @@ impl ArenaCursor {
             final(self).entries()[0] == old(self).entries()[0],
             final(self).path_spec() == old(self).path_spec(),
             final(arena).room() == old(arena).room(),
+            exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*final(arena), dm) && coherent(*final(arena), dm)
+                && dm[old(self).entries()[0].idx().slot()] == old(self).entries()[0].plen(),
     ))]
     pub(super) fn drain(&mut self, arena: &mut NodeArena) {
         #[cfg(verus_keep_ghost)]
@@ -422,6 +425,10 @@ impl ArenaCursor {
             proof! {
                 lemma_pop_inv(a1, c1, *arena, *self, dm, pm);
             }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_drained_coherent(*arena, *self, dm, pm);
         }
     }
 

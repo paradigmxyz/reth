@@ -1,9 +1,18 @@
 mod branch_child_idx;
 mod cursor;
 // The arena spec functions are `pub` because `arena[idx]`'s trait impls mention them.
+#[cfg(verus_keep_ghost)]
+mod collapse_inv;
+#[cfg(verus_keep_ghost)]
+mod leaf_inv;
+mod leaf_update;
 #[cfg_attr(verus_keep_ghost, allow(unreachable_pub))]
 mod node_arena;
 mod nodes;
+#[cfg(verus_keep_ghost)]
+mod remove_inv;
+#[cfg(verus_keep_ghost)]
+mod split_inv;
 #[cfg(verus_keep_ghost)]
 mod update_proofs;
 
@@ -21,6 +30,7 @@ use cursor::{
     link_at, num_children, parent_branch_slot, pop_dirties, pop_req, pushed_link, stack_labeled,
     stack_linked, start_of, walked, ArenaCursorStackEntry,
 };
+use leaf_update::LeafUpdateStep;
 use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
 
@@ -1449,21 +1459,7 @@ fn insert_leaf_child(
         final(arena).blinded_view() =~= old(arena).blinded_view(),
         r.0 == (node_state_spec(old(arena).nodes_view()[old(cursor).entries().last().idx().slot()])
             == Some(ArenaSparseNodeState::Dirty)),
-        old(cursor).entries().len() == 1 ==> {
-            let h = old(cursor).entries().last().idx().slot();
-            &&& final(arena).nodes_view().dom() =~= old(arena).nodes_view().dom().remove(h).insert(final(root).slot())
-            &&& final(arena).nodes_view()[final(root).slot()] == (ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty })
-            &&& forall|i: nat| #[trigger] final(arena).nodes_view().contains_key(i) && i != final(root).slot()
-                ==> final(arena).nodes_view()[i] == old(arena).nodes_view()[i]
-        },
-        old(cursor).entries().len() > 1 ==> exists|a1: NodeArena, c1: ArenaCursor| #[trigger] removed_from(*old(arena), a1, *old(cursor), c1) && {
-            let b = parent_branch_slot(*old(arena), *old(cursor));
-            if popc(a1.nodes_view()[b].branch_spec().state_mask@) == 1 {
-                collapse_done(a1, *final(arena), c1, final(cursor).entries().last().idx(), *old(root), *final(root))
-            } else {
-                final(arena).nodes_view() =~= a1.nodes_view() && *final(root) == *old(root)
-            }
-        },
+        remove_done(*old(arena), *final(arena), *old(cursor), *final(cursor), *old(root), *final(root)),
 ))]
 fn remove_revealed_leaf(
     arena: &mut NodeArena,
@@ -1495,6 +1491,11 @@ fn remove_revealed_leaf(
         }
         *root = arena.insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty });
         cursor.reset(arena, *root, head_path);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            c0.lemma_wf();
+            assert(c0.entries()[0] == c0.entries().last());
+        }
         return (removed_was_dirty, false);
     }
 
@@ -2341,6 +2342,76 @@ proof fn lemma_hash_walk_evolves(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>
     assert(stack_labeled(a2, s2, dm));
 }
 
+/// After [`encode_branch`], every node but the branch at `idx` and its extension keeps its encoding
+/// or is a newly encoded leaf.
+proof fn lemma_branch_step_others(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx: Index, new_epoch: TrieNodeEpoch)
+    requires
+        trie_shape(a, dm),
+        coherent(a, dm),
+        branch_ready(a, idx),
+        branch_encoded(a, a2, idx, new_epoch),
+        a2.blinded_view() =~= a.blinded_view(),
+        evolves(a, a2),
+        trie_shape(a2, dm),
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> ref_spec(a2, dm, i) == ref_spec(a, dm, i),
+    ensures
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+            && i != idx.slot() && i != branch_of(a, idx).slot()
+            ==> cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i),
+{
+    let b = branch_of(a, idx);
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+        && i != idx.slot() && i != b.slot() implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i) by {
+        assert(leaf_step(a.nodes_view()[i], a2.nodes_view()[i], new_epoch));
+        assert(a.nodes_view().contains_key(i));
+        if a2.nodes_view()[i] != a.nodes_view()[i] {
+            assert(a2.nodes_view()[i] is Leaf);
+        }
+    }
+}
+
+/// After [`encode_branch`], the branch's children's cached references are the references
+/// [`ref_spec`] computes for them.
+proof fn lemma_branch_step_children(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx: Index, new_epoch: TrieNodeEpoch)
+    requires
+        trie_shape(a, dm),
+        branch_ready(a, idx),
+        branch_encoded(a, a2, idx, new_epoch),
+        a2.blinded_view() =~= a.blinded_view(),
+        evolves(a, a2),
+        trie_shape(a2, dm),
+        coherent(a, dm),
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) ==> ref_spec(a2, dm, i) == ref_spec(a, dm, i),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
+            && i != idx.slot() && i != branch_of(a, idx).slot()
+            ==> cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i),
+    ensures
+        ({
+            let b = branch_of(a, idx);
+            let ob = a.nodes_view()[b.slot()].branch_spec();
+            children_refs(a2, ob) =~= branch_refs(a2, dm, b.slot(), small_items(ob.children).len())
+        }),
+{
+    let b = branch_of(a, idx);
+    let ob = a.nodes_view()[b.slot()].branch_spec();
+    let cs = small_items(ob.children);
+    assert(node_shape(a, dm, idx.slot()));
+    assert(node_shape(a, dm, b.slot()));
+    alloy_trie::verus::mask::lemma_popc_below_mono(ob.state_mask@, 0, 16);
+    lemma_branch_refs_index(a2, dm, b.slot(), cs.len());
+    assert forall|k: int| 0 <= k < cs.len() implies
+        #[trigger] children_refs(a2, ob)[k] == branch_refs(a2, dm, b.slot(), cs.len())[k] by {
+        let c = cs[k];
+        assert(child_ready(a, idx, b, c));
+        assert(child_shape(a, dm, b.slot(), c));
+        assert(cached_ref(a2, c) is Some);
+        if !c.is_blinded_spec() {
+            assert(a2.nodes_view().contains_key(c.slot()));
+            assert(is_cached(a2.nodes_view()[c.slot()]));
+        }
+    }
+}
+
 /// [`encode_branch`] keeps the trie shape and the cache coherent, and caches the node at `idx`.
 proof fn lemma_branch_step(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx: Index, new_epoch: TrieNodeEpoch)
     requires
@@ -2376,30 +2447,10 @@ proof fn lemma_branch_step(a: NodeArena, a2: NodeArena, dm: IMap<nat, nat>, idx:
         lemma_ref_eq(a, a2, dm, i);
     }
     // Every node but the branch and its extension keeps its encoding or is a newly encoded leaf.
-    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_cached(a2.nodes_view()[i])
-        && i != idx.slot() && i != b.slot() implies cached_bytes(a2.nodes_view()[i]) == ref_spec(a2, dm, i) by {
-        assert(leaf_step(a.nodes_view()[i], a2.nodes_view()[i], new_epoch));
-        assert(a.nodes_view().contains_key(i));
-        if a2.nodes_view()[i] != a.nodes_view()[i] {
-            assert(a2.nodes_view()[i] is Leaf);
-        }
-    }
+    lemma_branch_step_others(a, a2, dm, idx, new_epoch);
     // The branch.
+    lemma_branch_step_children(a, a2, dm, idx, new_epoch);
     alloy_trie::verus::mask::lemma_popc_below_mono(ob.state_mask@, 0, 16);
-    lemma_branch_refs_index(a2, dm, b.slot(), cs.len());
-    assert(children_refs(a2, ob) =~= branch_refs(a2, dm, b.slot(), cs.len())) by {
-        assert forall|k: int| 0 <= k < cs.len() implies
-            #[trigger] children_refs(a2, ob)[k] == branch_refs(a2, dm, b.slot(), cs.len())[k] by {
-            let c = cs[k];
-            assert(child_ready(a, idx, b, c));
-            assert(child_shape(a, dm, b.slot(), c));
-            assert(cached_ref(a2, c) is Some);
-            if !c.is_blinded_spec() {
-                assert(a2.nodes_view().contains_key(c.slot()));
-                assert(is_cached(a2.nodes_view()[c.slot()]));
-            }
-        }
-    }
     assert(cached_bytes(a2.nodes_view()[b.slot()]) == ref_spec(a2, dm, b.slot()));
     if idx.slot() != b.slot() {
         assert(cached_bytes(a2.nodes_view()[idx.slot()]) == ref_spec(a2, dm, idx.slot()));
@@ -2629,6 +2680,7 @@ spec fn split_done(
         &&& a2.nodes_view()[cs] == a.nodes_view()[cs].with_state(ArenaSparseNodeState::Dirty)
     }
     &&& moved ==> a2.nodes_view()[h] == a.nodes_view()[cs].with_state(ArenaSparseNodeState::Dirty)
+    &&& moved ==> !a2.nodes_view().contains_key(cs) || fresh(cs)
     // The new nodes are fresh and distinct.
     &&& n.slot() != h && bi != h && li != h && li != bi && li != n.slot()
     &&& forall|i: nat| fresh(i) ==> !a.nodes_view().contains_key(i) || (moved && i == cs)
@@ -2891,6 +2943,57 @@ spec fn removed_from(a: NodeArena, a1: NodeArena, c: ArenaCursor, c1: ArenaCurso
     &&& p != b ==> a1.nodes_view()[p] == a.nodes_view()[p].with_state(ArenaSparseNodeState::Dirty)
     &&& forall|i: nat| #[trigger] a1.nodes_view().contains_key(i) && i != p && i != b
         ==> a1.nodes_view()[i] == a.nodes_view()[i]
+}
+
+/// What follows the removal in [`remove_revealed_leaf`], from the arena `a1` and cursor `c1` that
+/// [`removed_from`] describes: a parent branch left with one child is collapsed ([`collapse_done`])
+/// with the cursor head replaced, and otherwise nothing changes.
+spec fn remove_tail(
+    a: NodeArena,
+    a1: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    c1: ArenaCursor,
+    c2: ArenaCursor,
+    root: Index,
+    root2: Index,
+) -> bool {
+    if popc(a1.nodes_view()[parent_branch_slot(a, c)].branch_spec().state_mask@) == 1 {
+        &&& collapse_req(a1, c1)
+        &&& collapse_done(a1, a2, c1, c2.entries().last().idx(), root, root2)
+        &&& c2.wf()
+        &&& !c2.pending_pop()
+        &&& c2.path_spec() == c1.path_spec()
+        &&& c2.entries().len() == c1.entries().len()
+        &&& forall|i: int| 0 <= i < c2.entries().len() - 1 ==> #[trigger] c2.entries()[i] == c1.entries()[i]
+        &&& c2.entries().last().plen() == c1.entries().last().plen()
+    } else {
+        a2 == a1 && c2 == c1 && root2 == root
+    }
+}
+
+/// `a2`, `c2` and `root2` are what [`remove_revealed_leaf`] leaves of `a`, `c` and `root`: a root
+/// leaf becomes a dirty empty root at a fresh slot (or its own) with the cursor reset onto it at
+/// the head's path; any other leaf is removed ([`removed_from`]) and its parent collapsed if one
+/// child remains ([`remove_tail`]).
+spec fn remove_done(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, root: Index, root2: Index) -> bool {
+    let s = c.entries();
+    let h = s.last().idx().slot();
+    &&& s.len() == 1 ==> {
+        &&& a2.nodes_view().dom() =~= a.nodes_view().dom().remove(h).insert(root2.slot())
+        &&& a2.nodes_view()[root2.slot()] == (ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty })
+        &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && i != root2.slot()
+            ==> a2.nodes_view()[i] == a.nodes_view()[i]
+        &&& root2.slot() == h || !a.nodes_view().contains_key(root2.slot())
+        &&& c2.wf()
+        &&& !c2.pending_pop()
+        &&& c2.entries().len() == 1
+        &&& c2.entries()[0].idx() == root2
+        &&& c2.entries()[0].plen() == s[0].plen()
+        &&& nibbles(c2.path_spec()) == nibbles(c.path_spec()).take(s[0].plen() as int)
+    }
+    &&& s.len() > 1 ==> exists|a1: NodeArena, c1: ArenaCursor| #[trigger] removed_from(a, a1, c, c1)
+        && remove_tail(a, a1, a2, c, c1, c2, root, root2)
 }
 
 /// Removing a set bit lowers every later count by one.
@@ -3159,11 +3262,6 @@ fn split_needs_proof(
     matches!(result, SeekResult::Diverged) &&
         matches!(update, LeafUpdate::Changed(value) if !value.is_empty()) &&
         has_blinded_branch(arena, cursor.head().expect("cursor is non-empty").index)
-}
-
-/// A surviving extension also needs its backing masks before a branch can collapse onto it.
-fn child_needs_collapse_proof(arena: &NodeArena, child: BranchChild) -> bool {
-    child.revealed_index().is_none_or(|idx| has_blinded_branch(arena, idx))
 }
 
 /// Select a key below an opaque extension rather than an exclusion target diverging from it.
@@ -3588,75 +3686,60 @@ impl ArenaSparseSubtrie {
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
 
         for (idx, &(key, ref full_path, ref update)) in sorted_updates.iter().enumerate() {
-            let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
-
-            // If the path hits a blinded node, request a proof regardless of update type.
-            if matches!(find_result, SeekResult::Blinded) ||
-                split_needs_proof(&self.arena, &self.buffers.cursor, &find_result, update)
-            {
-                let proof_key = if matches!(find_result, SeekResult::Diverged) {
-                    ArenaParallelSparseTrie::nibbles_to_padded_b256(
-                        &self.buffers.cursor.head_logical_branch_path(&self.arena),
-                    )
-                } else {
-                    key
-                };
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                observe_proof_target(
-                    &self.arena,
-                    self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
-                    full_path,
-                    &[],
-                );
-                self.required_proofs.push((
-                    idx,
-                    ArenaRequiredProof {
-                        key: proof_key,
-                        parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
-                    },
-                ));
-                continue;
-            }
-
-            match update {
-                LeafUpdate::Changed(value) if !value.is_empty() => {
-                    // Upsert: insert or update a leaf with the given value.
-                    let (_result, deltas) = ArenaParallelSparseTrie::upsert_leaf(
-                        &mut self.arena,
-                        &mut self.buffers.cursor,
-                        &mut self.root,
-                        full_path,
-                        value,
-                        find_result,
-                    );
+            let value = match update {
+                LeafUpdate::Changed(value) => Some(value.as_slice()),
+                LeafUpdate::Touched => None,
+            };
+            let step = leaf_update::apply_leaf_update(
+                &mut self.arena,
+                &mut self.buffers.cursor,
+                &mut self.root,
+                full_path,
+                value,
+                &mut self.buffers.updates,
+            );
+            match step {
+                LeafUpdateStep::Applied(deltas) => {
                     self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
                     self.num_dirty_leaves =
                         (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
                 }
-                LeafUpdate::Changed(_) => {
-                    let (result, deltas) = ArenaParallelSparseTrie::remove_leaf(
-                        &mut self.arena,
-                        &mut self.buffers.cursor,
-                        &mut self.root,
-                        key,
+                // The path hits a blinded node: request a proof regardless of update type.
+                LeafUpdateStep::NeedsProof(find_result) => {
+                    let proof_key = if matches!(find_result, SeekResult::Diverged) {
+                        ArenaParallelSparseTrie::nibbles_to_padded_b256(
+                            &self.buffers.cursor.head_logical_branch_path(&self.arena),
+                        )
+                    } else {
+                        key
+                    };
+                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
+                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    observe_proof_target(
+                        &self.arena,
+                        self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
                         full_path,
-                        find_result,
-                        &mut self.buffers.updates,
+                        &[],
                     );
-                    self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
-                    self.num_dirty_leaves =
-                        (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
-
-                    // The removed leaf is already revealed, so only the blinded sibling needs a
-                    // proof. The caller retries the update once that sibling is revealed.
-                    if let RemoveLeafResult::NeedsProof { proof_key, parent, .. } = result {
-                        self.required_proofs
-                            .push((idx, ArenaRequiredProof { key: proof_key, parent }));
-                    }
+                    self.required_proofs.push((
+                        idx,
+                        ArenaRequiredProof {
+                            key: proof_key,
+                            parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
+                        },
+                    ));
                 }
-                LeafUpdate::Touched => {}
+                // The removed leaf is already revealed, so only the blinded sibling needs a
+                // proof. The caller retries the update once that sibling is revealed.
+                LeafUpdateStep::NeedsSiblingProof => {
+                    let (proof_key, parent) = ArenaParallelSparseTrie::sibling_proof(
+                        &self.arena,
+                        &self.buffers.cursor,
+                        full_path,
+                    );
+                    self.required_proofs.push((idx, ArenaRequiredProof { key: proof_key, parent }));
+                }
             }
         }
 
@@ -3736,6 +3819,7 @@ impl ArenaSparseSubtrie {
 /// Tracks the net change in leaf counters caused by a trie mutation (upsert or removal).
 /// Returned alongside [`UpsertLeafResult`] / [`RemoveLeafResult`] so the caller can maintain
 /// aggregate counters on [`ArenaSparseSubtrie`] without scanning the arena.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug, Default)]
 struct SubtrieCounterDeltas {
     num_leaves_delta: i64,
@@ -3744,6 +3828,7 @@ struct SubtrieCounterDeltas {
 
 /// Result of `upsert_leaf` indicating whether a new child was created that the caller
 /// may need to wrap as a subtrie (in the upper trie).
+#[cfg_attr(verus_keep_ghost, verus_verify(external_derive))]
 #[derive(Debug)]
 enum UpsertLeafResult {
     /// A leaf was updated in place (no structural change).
@@ -4419,72 +4504,7 @@ impl ArenaParallelSparseTrie {
         find_result: SeekResult,
     ) -> (UpsertLeafResult, SubtrieCounterDeltas) {
         trace!(target: TRACE_TARGET, ?find_result, "Upserting leaf");
-        let head = cursor.head().expect("cursor is non-empty");
-
-        match find_result {
-            SeekResult::Blinded => {
-                unreachable!("Blinded case must be handled by caller")
-            }
-            SeekResult::EmptyRoot => {
-                let head_idx = head.index;
-                arena[head_idx] = ArenaSparseNode::Leaf {
-                    state: ArenaSparseNodeState::Dirty,
-                    key: full_path.slice(cursor.head_path_len()..),
-                    value: value.to_vec(),
-                };
-                (
-                    UpsertLeafResult::NewLeaf,
-                    SubtrieCounterDeltas { num_leaves_delta: 1, num_dirty_leaves_delta: 1 },
-                )
-            }
-            SeekResult::RevealedLeaf => {
-                // RevealedLeaf guarantees the leaf's full path matches the target exactly.
-                let was_clean = update_leaf_value(arena, head.index, value);
-                (
-                    UpsertLeafResult::Updated,
-                    SubtrieCounterDeltas {
-                        num_leaves_delta: 0,
-                        num_dirty_leaves_delta: was_clean as i64,
-                    },
-                )
-            }
-            SeekResult::Diverged => {
-                let full_path_from_head = full_path.slice(cursor.head_path_len()..);
-
-                let split_dirtied_existing =
-                    split_and_insert_leaf(arena, cursor, root, full_path_from_head, value);
-
-                let result = if cursor.depth() >= 1 {
-                    UpsertLeafResult::NewChild
-                } else {
-                    UpsertLeafResult::NewLeaf
-                };
-                (
-                    result,
-                    SubtrieCounterDeltas {
-                        num_leaves_delta: 1,
-                        num_dirty_leaves_delta: 1 + split_dirtied_existing as i64,
-                    },
-                )
-            }
-            SeekResult::NoChild { child_nibble } => {
-                let head_idx = head.index;
-
-                let leaf_key = full_path.slice(cursor.head_logical_branch_path_len(arena) + 1..);
-                insert_leaf_child(arena, head_idx, child_nibble, leaf_key, value);
-
-                // Re-seek to position the cursor on the newly inserted leaf.
-                cursor.seek(arena, full_path);
-
-                (
-                    UpsertLeafResult::NewChild,
-                    SubtrieCounterDeltas { num_leaves_delta: 1, num_dirty_leaves_delta: 1 },
-                )
-            }
-            SeekResult::RevealedSubtrie => {
-                unreachable!("RevealedSubtrie must be handled by caller")
-            }
-        }
+        leaf_update::upsert_leaf_at(arena, cursor, root, full_path, value, find_result)
     }
 
     /// Removes a leaf node from the trie using a pre-computed [`SeekResult`] from
@@ -4531,48 +4551,12 @@ impl ArenaParallelSparseTrie {
 
                 // Before mutating, check if removing this leaf would leave the parent
                 // branch with a single blinded sibling (requiring a proof to collapse).
-                if let Some(parent_entry) = cursor.parent() {
-                    let parent_idx = parent_entry.index;
-                    let child_nibble = head_path.last().expect("non-root leaf");
-                    let parent_branch = branch_data(arena, parent_idx);
-
-                    if parent_branch.state_mask.count_bits() == 2 &&
-                        child_needs_collapse_proof(
-                            arena,
-                            parent_branch.sibling_child(child_nibble),
-                        )
-                    {
-                        let sibling_nibble = parent_branch
-                            .state_mask
-                            .iter()
-                            .find(|&n| n != child_nibble)
-                            .expect("branch has two children");
-                        let mut sibling_path = cursor.parent_logical_branch_path(arena);
-                        sibling_path.push_unchecked(sibling_nibble);
-                        extend_blinded_branch_path(
-                            arena,
-                            parent_branch.sibling_child(child_nibble),
-                            &mut sibling_path,
-                        );
-                        trace!(target: TRACE_TARGET, ?full_path, ?sibling_path, "Removal would collapse branch onto blinded sibling, requesting proof");
-                        #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                        observe_proof_target(
-                            arena,
-                            Some((parent_idx, cursor.parent_logical_branch_path(arena).len())),
-                            &sibling_path,
-                            &[],
-                        );
-                        return (
-                            RemoveLeafResult::NeedsProof {
-                                key,
-                                proof_key: Self::nibbles_to_padded_b256(&sibling_path),
-                                parent: ProofV2TargetParent::new(
-                                    cursor.parent_logical_branch_path(arena).len(),
-                                ),
-                            },
-                            SubtrieCounterDeltas::default(),
-                        );
-                    }
+                if leaf_update::remove_needs_sibling_proof(arena, cursor) {
+                    let (proof_key, parent) = Self::sibling_proof(arena, cursor, full_path);
+                    return (
+                        RemoveLeafResult::NeedsProof { key, proof_key, parent },
+                        SubtrieCounterDeltas::default(),
+                    );
                 }
 
                 let (removed_was_dirty, collapse_dirtied_leaf) =
@@ -4587,6 +4571,42 @@ impl ArenaParallelSparseTrie {
                 )
             }
         }
+    }
+
+    /// The proof target for the blinded sibling that removing the leaf at the cursor head would
+    /// collapse its parent branch onto; see [`leaf_update::remove_needs_sibling_proof`].
+    fn sibling_proof(
+        arena: &NodeArena,
+        cursor: &ArenaCursor,
+        full_path: &Nibbles,
+    ) -> (B256, ProofV2TargetParent) {
+        let parent_idx = cursor.parent().expect("non-root leaf").index;
+        let child_nibble = cursor.head_last_nibble().expect("non-root leaf");
+        let parent_branch = branch_data(arena, parent_idx);
+        let sibling_nibble = parent_branch
+            .state_mask
+            .iter()
+            .find(|&n| n != child_nibble)
+            .expect("branch has two children");
+        let mut sibling_path = cursor.parent_logical_branch_path(arena);
+        sibling_path.push_unchecked(sibling_nibble);
+        extend_blinded_branch_path(
+            arena,
+            parent_branch.sibling_child(child_nibble),
+            &mut sibling_path,
+        );
+        trace!(target: TRACE_TARGET, ?full_path, ?sibling_path, "Removal would collapse branch onto blinded sibling, requesting proof");
+        #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+        observe_proof_target(
+            arena,
+            Some((parent_idx, cursor.parent_logical_branch_path(arena).len())),
+            &sibling_path,
+            &[],
+        );
+        (
+            Self::nibbles_to_padded_b256(&sibling_path),
+            ProofV2TargetParent::new(cursor.parent_logical_branch_path(arena).len()),
+        )
     }
 
     /// Checks whether a subtrie receiving only removals would cause its parent branch to collapse
@@ -4636,7 +4656,10 @@ impl ArenaParallelSparseTrie {
             return None;
         }
 
-        if !child_needs_collapse_proof(arena, parent_branch.sibling_child(child_nibble)) {
+        if !leaf_update::child_needs_collapse_proof(
+            arena,
+            parent_branch.sibling_child(child_nibble),
+        ) {
             return None;
         }
 

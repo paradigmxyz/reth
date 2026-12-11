@@ -24,6 +24,13 @@
 //!   returns the MPT reference of the trie and leaves every cached node holding its own reference.
 //! - Leaf updates: `split_and_insert_leaf`, `collapse_branch`, the removal of a revealed leaf, and
 //!   inserting or updating a leaf, against specs of the nodes they leave behind.
+//! - The leaf-update loop: `ArenaCursor::seek`, `pop`, `drain` and each step of a subtrie's
+//!   `update_leaves` (`apply_leaf_update`) keep `upd_inv`: the revealed nodes form a labelled tree
+//!   and every cached node holds its MPT reference, except nodes on the cursor's stack below a
+//!   dirty entry. `drain` then leaves the cache coherent, which is what `hash_trie` requires, so
+//!   the root it computes after any sequence of updates is the MPT reference of the updated trie.
+//!   The loop around `apply_leaf_update` (counters and proof requests) is not verified, and the
+//!   upper trie's update path, which also handles subtries, is not covered.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
