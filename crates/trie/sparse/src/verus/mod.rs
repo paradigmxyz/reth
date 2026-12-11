@@ -117,6 +117,70 @@ pub assume_specification[ Nibbles::push_unchecked ](n: &mut Nibbles, nibble: u8)
         nibbles(*final(n)) == nibbles(*old(n)).push(nibble),
 ;
 
+/// TRUSTED: `Nibbles::get_unchecked` reads the nibble at `i`; an index past the end panics.
+pub assume_specification[ Nibbles::get_unchecked ](n: &Nibbles, i: usize) -> (r: u8)
+    requires
+        i < nibbles(*n).len(),
+    ensures
+        r == nibbles(*n)[i as int],
+;
+
+/// The length of the longest common prefix of `x` and `y`.
+pub open spec fn cpl(x: Seq<u8>, y: Seq<u8>) -> nat
+    decreases x.len(),
+{
+    if x.len() == 0 || y.len() == 0 || x[0] != y[0] {
+        0
+    } else {
+        1 + cpl(x.drop_first(), y.drop_first())
+    }
+}
+
+/// [`cpl`] is a common prefix, and the next nibbles differ.
+pub proof fn lemma_cpl(x: Seq<u8>, y: Seq<u8>)
+    ensures
+        cpl(x, y) <= x.len(),
+        cpl(x, y) <= y.len(),
+        x.take(cpl(x, y) as int) == y.take(cpl(x, y) as int),
+        cpl(x, y) < x.len() && cpl(x, y) < y.len() ==> x[cpl(x, y) as int] != y[cpl(x, y) as int],
+    decreases x.len(),
+{
+    if !(x.len() == 0 || y.len() == 0 || x[0] != y[0]) {
+        lemma_cpl(x.drop_first(), y.drop_first());
+        let c = cpl(x, y) as int;
+        assert(x.take(c) =~= seq![x[0]] + x.drop_first().take(c - 1));
+        assert(y.take(c) =~= seq![y[0]] + y.drop_first().take(c - 1));
+    }
+}
+
+/// TRUSTED: `Nibbles::common_prefix_length` is the length of the longest common prefix.
+pub assume_specification[ Nibbles::common_prefix_length ](n: &Nibbles, other: &Nibbles) -> (r: usize)
+    ensures
+        r == cpl(nibbles(*n), nibbles(*other)),
+;
+
+/// TRUSTED: `SmallVec::new` is empty.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::new ]() -> (r: SmallVec<A>)
+    ensures
+        small_items(r) == Seq::<A::Item>::empty(),
+;
+
+/// TRUSTED: `SmallVec::push` appends an item.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::push ](v: &mut SmallVec<A>, value: A::Item)
+    ensures
+        small_items(*final(v)) == small_items(*old(v)).push(value),
+;
+
+/// TRUSTED: `SmallVec::as_mut_slice` borrows the items it holds.
+pub assume_specification<A: smallvec::Array>[ SmallVec::<A>::as_mut_slice ](v: &mut SmallVec<A>) -> (r: &mut [A::Item])
+    ensures
+        r@ == small_items(*old(v)),
+        final(r)@ == small_items(*final(v)),
+;
+
+/// TRUSTED: the default trie-update masks. Verified code does not look at them.
+pub assume_specification[ <BranchNodeMasks as Default>::default ]() -> (r: BranchNodeMasks);
+
 /// TRUSTED: `Nibbles::is_empty` tests for the empty path.
 pub assume_specification[ Nibbles::is_empty ](n: &Nibbles) -> (r: bool)
     ensures

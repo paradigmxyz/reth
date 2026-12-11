@@ -59,6 +59,7 @@ impl NodeArena {
             old(self).can_insert(),
         ensures
             final(self).wf(),
+            final(self).room() + 1 == old(self).room(),
             !old(self).nodes_view().contains_key(idx.slot()),
             final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), node),
             final(self).blinded_view() =~= old(self).blinded_view(),
@@ -108,6 +109,7 @@ impl NodeArena {
             final(self).nodes_view() =~= old(self).nodes_view().remove(idx.slot()),
             final(self).blinded_view() =~= old(self).blinded_view(),
             r is Some ==> final(self).can_insert(),
+            final(self).room() >= old(self).room(),
     ))]
     pub(super) fn remove(&mut self, idx: Index) -> Option<ArenaSparseNode> {
         let slot = self.nodes.get_mut(idx.get())?;
@@ -366,6 +368,7 @@ impl IndexMut<Index> for NodeArena {
                 &&& final(self).wf()
                 &&& final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), *final(node))
                 &&& final(self).blinded_view() =~= old(self).blinded_view()
+                &&& final(self).room() == old(self).room()
             },
     ))]
     fn index_mut(&mut self, idx: Index) -> &mut Self::Output {
@@ -452,6 +455,7 @@ impl BranchChild {
         ensures
             !r.is_blinded_spec(),
             r.slot() == idx.slot(),
+            r == Self::revealed_spec(idx),
     ))]
     pub(super) const fn revealed(idx: Index) -> Self {
         assert!(idx.0 & Self::BLINDED == 0, "arena index overflows the blinded tag bit");
@@ -553,6 +557,21 @@ impl Index {
 }
 
 impl BranchChild {
+    /// The child referencing the revealed node at `idx`.
+    pub closed spec fn revealed_spec(idx: Index) -> BranchChild {
+        BranchChild(idx.0)
+    }
+
+    /// A revealed child names its node.
+    pub broadcast proof fn lemma_revealed_spec(idx: Index)
+        requires
+            idx.slot() < tag_bound(),
+        ensures
+            !(#[trigger] Self::revealed_spec(idx)).is_blinded_spec(),
+            Self::revealed_spec(idx).slot() == idx.slot(),
+    {
+    }
+
     /// Whether this child is blinded (the tag bit is set).
     pub closed spec fn is_blinded_spec(self) -> bool {
         self.0 >= 0x8000_0000
@@ -632,6 +651,31 @@ impl NodeArena {
     /// [`Self::insert`] has a slot to hand out without overflowing an [`Index`].
     pub closed spec fn can_insert(&self) -> bool {
         self.free@.len() > 0 || self.nodes@.len() < tag_bound()
+    }
+
+    /// How many more nodes [`Self::insert`] can hand out slots for.
+    pub closed spec fn room(&self) -> int {
+        self.free@.len() + tag_bound() - self.nodes@.len()
+    }
+
+    /// Occupied slots fit below the tag bit.
+    pub proof fn lemma_dom_bound(&self, i: nat)
+        requires
+            self.wf(),
+            self.nodes_view().contains_key(i),
+        ensures
+            i < tag_bound(),
+    {
+    }
+
+    /// An arena with room for a node can insert one.
+    pub proof fn lemma_room(&self)
+        requires
+            self.wf(),
+        ensures
+            self.room() > 0 ==> self.can_insert(),
+            self.room() >= 0,
+    {
     }
 
     /// [`Self::insert_blinded`] has a slot to hand out without overflowing a [`BranchChild`].

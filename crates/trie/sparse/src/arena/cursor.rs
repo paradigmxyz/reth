@@ -14,7 +14,7 @@ use {
     },
     crate::verus::trace,
     alloy_trie::verus::{
-        mask::{lemma_popc_below_strict, popc, popc_below},
+        mask::{bit, lemma_popc_below_strict, popc, popc_below},
         rlp::{nibbles, small_items},
     },
     vstd::prelude::*,
@@ -136,10 +136,20 @@ impl ArenaCursor {
     }
 
     /// Returns the entry below the top of the stack (the parent of the head), or `None`.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is None <==> self.entries().len() < 2,
+            r matches Some(p) ==> *p == self.entries()[self.entries().len() - 2],
+    ))]
+    // Verus does not support the closure `bool::then` would take here.
+    #[allow(clippy::if_then_some_else_none)]
     pub(super) fn parent(&self) -> Option<&ArenaCursorStackEntry> {
         let len = self.stack.len();
-        (len >= 2).then(|| &self.stack[len - 2])
+        if len >= 2 {
+            Some(&self.stack[len - 2])
+        } else {
+            None
+        }
     }
 
     /// Returns the depth of the head node (0 for the root).
@@ -147,7 +157,12 @@ impl ArenaCursor {
     /// # Panics
     ///
     /// Panics if the stack is empty.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.entries().len() > 0,
+        ensures
+            r == self.entries().len() - 1,
+    ))]
     pub(super) const fn depth(&self) -> usize {
         self.stack.len() - 1
     }
@@ -160,16 +175,36 @@ impl ArenaCursor {
 
     /// Returns the nibble length of the absolute path of the node at the top of the stack.
     /// Equivalent to `head_path().len()` but avoids constructing the path.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.entries().len() > 0,
+        ensures
+            r == self.entries().last().plen(),
+    ))]
     pub(super) fn head_path_len(&self) -> usize {
         self.head_entry().path_len as usize
     }
 
     /// Returns the last nibble of the head node's absolute path, or `None` if that path is
     /// empty.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+            self.entries().len() > 0,
+        ensures
+            r == if self.entries().last().plen() == 0 {
+                None
+            } else {
+                Some(nibbles(self.path_spec())[self.entries().last().plen() - 1])
+            },
+    ))]
     pub(super) fn head_last_nibble(&self) -> Option<u8> {
-        self.head_path_len().checked_sub(1).map(|i| self.path.get_unchecked(i))
+        let len = self.head_path_len();
+        if len == 0 {
+            None
+        } else {
+            Some(self.path.get_unchecked(len - 1))
+        }
     }
 
     /// Replaces the root entry on the stack with a new one.
@@ -262,6 +297,7 @@ impl ArenaCursor {
             final(arena).blinded_view() =~= old(arena).blinded_view(),
             final(arena).nodes_view() =~= pop_nodes(old(arena).nodes_view(), old(self).entries()),
             !pop_dirties(*old(arena), old(self).entries()) ==> *final(arena) == *old(arena),
+            final(arena).room() == old(arena).room(),
     ))]
     pub(super) fn pop(&mut self, arena: &mut NodeArena) -> ArenaCursorStackEntry {
         let entry = self.stack.pop().expect("pop can't be called on empty stack");
@@ -367,7 +403,45 @@ impl ArenaCursor {
     /// Replaces the arena index stored in the head entry with `new_idx`, and updates the
     /// parent branch's children array to point to the new index. If the head is the root
     /// (stack has one entry), `root` is updated instead.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).wf(),
+            old(arena).wf(),
+            old(self).entries().len() > 0,
+            new_idx.slot() < crate::arena::node_arena::tag_bound(),
+            head_linked(*old(arena), *old(self)),
+        ensures
+            final(self).wf(),
+            final(self).path_spec() == old(self).path_spec(),
+            final(self).pending_pop() == old(self).pending_pop(),
+            final(self).entries().len() == old(self).entries().len(),
+            forall|i: int| 0 <= i < final(self).entries().len() - 1
+                ==> #[trigger] final(self).entries()[i] == old(self).entries()[i],
+            final(self).entries().last().idx() == new_idx,
+            final(self).entries().last().plen() == old(self).entries().last().plen(),
+            final(self).entries().last().next_dense() == old(self).entries().last().next_dense(),
+            old(self).entries().len() == 1 ==> *final(root) == new_idx && *final(arena) == *old(arena),
+            old(self).entries().len() > 1 ==> {
+                let b = parent_branch_slot(*old(arena), *old(self));
+                let ob = old(arena).nodes_view()[b].branch_spec();
+                &&& *final(root) == *old(root)
+                &&& final(arena).wf()
+                &&& final(arena).blinded_view() =~= old(arena).blinded_view()
+                &&& final(arena).room() == old(arena).room()
+                &&& final(arena).nodes_view() =~= old(arena).nodes_view().insert(b, final(arena).nodes_view()[b])
+                &&& final(arena).nodes_view()[b] matches ArenaSparseNode::Branch(nb) && {
+                    &&& nb.wf()
+                    &&& nb.state == ob.state
+                    &&& nb.state_mask == ob.state_mask
+                    &&& nb.branch_masks == ob.branch_masks
+                    &&& forall|n: nat| #[trigger] nb.child_at(n) == if n == head_nibble(*old(self)) {
+                        Some(BranchChild::revealed_spec(new_idx))
+                    } else {
+                        ob.child_at(n)
+                    }
+                }
+            },
+    ))]
     pub(super) fn replace_head_index(
         &mut self,
         arena: &mut NodeArena,
@@ -375,9 +449,9 @@ impl ArenaCursor {
         new_idx: Index,
     ) {
         let child_nibble = self.head_last_nibble();
-        let head = self.stack.last_mut().expect("cursor must have head");
-        let old_idx = head.index;
-        head.index = new_idx;
+        let top = self.stack.len() - 1;
+        let old_idx = self.stack[top].index;
+        self.stack[top].index = new_idx;
 
         let Some(parent) = self.parent() else {
             *root = new_idx;
@@ -393,13 +467,39 @@ impl ArenaCursor {
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
 
+        #[cfg(not(verus_keep_ghost))]
         debug_assert_eq!(
             parent_branch.children[child_idx].revealed_index(),
             Some(old_idx),
             "parent child at nibble {child_nibble} does not match old_idx",
         );
+        #[cfg(verus_keep_ghost)]
+        let _ = old_idx;
 
-        parent_branch.children[child_idx] = BranchChild::revealed(new_idx);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost ob = *parent_branch;
+            let ghost m = ob.state_mask@;
+            lemma_popc_below_strict(m, child_nibble as nat, 16);
+        }
+        parent_branch.children.as_mut_slice()[child_idx.get()] = BranchChild::revealed(new_idx);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let nb = *parent_branch;
+            assert forall|n: nat| #[trigger] nb.child_at(n) == if n == child_nibble as nat {
+                Some(BranchChild::revealed_spec(new_idx))
+            } else {
+                ob.child_at(n)
+            } by {
+                if bit(m, n) && n != child_nibble as nat {
+                    if n < child_nibble as nat {
+                        lemma_popc_below_strict(m, n, child_nibble as nat);
+                    } else {
+                        lemma_popc_below_strict(m, child_nibble as nat, n);
+                    }
+                }
+            }
+        }
     }
 
     /// Advances the DFS traversal to the next actionable node.
@@ -771,7 +871,12 @@ impl ArenaCursor {
     }
 
     /// Returns the entry at the top of the stack, which must be non-empty.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.entries().len() > 0,
+        ensures
+            *r == self.entries().last(),
+    ))]
     fn head_entry(&self) -> &ArenaCursorStackEntry {
         self.stack.last().expect("cursor is non-empty")
     }
@@ -834,6 +939,20 @@ impl ArenaCursor {
         self.path
     }
 
+    /// What [`Self::wf`] says, for callers outside this module.
+    pub(super) proof fn lemma_wf(self)
+        requires
+            self.wf(),
+        ensures
+            forall|i: int| 0 <= i < self.entries().len() ==> {
+                &&& (#[trigger] self.entries()[i]).plen() <= nibbles(self.path_spec()).len()
+                &&& self.entries()[i].next_dense() <= 16
+            },
+            forall|i: int, j: int| 0 <= i < j < self.entries().len()
+                ==> (#[trigger] self.entries()[i]).plen() < (#[trigger] self.entries()[j]).plen(),
+    {
+    }
+
     /// Every entry's path fits in [`Self::path`], and its next dense position is at most 16.
     pub(super) closed spec fn wf(self) -> bool {
         &&& forall|i: int| 0 <= i < self.stack@.len() ==> {
@@ -843,6 +962,54 @@ impl ArenaCursor {
         &&& forall|i: int, j: int| 0 <= i < j < self.stack@.len()
             ==> (#[trigger] self.stack@[i]).path_len < (#[trigger] self.stack@[j]).path_len
     }
+}
+
+/// The last nibble of the head's path: the nibble the head sits at in its parent branch.
+pub(super) open spec fn head_nibble(c: ArenaCursor) -> nat {
+    nibbles(c.path_spec())[c.entries().last().plen() - 1] as nat
+}
+
+/// The slot of the branch behind the head's parent entry.
+pub(super) open spec fn parent_branch_slot(arena: NodeArena, c: ArenaCursor) -> nat {
+    branch_idx_spec(arena, c.entries()[c.entries().len() - 2].idx())->Some_0.slot()
+}
+
+/// The head sits in its parent entry's branch at the head's last nibble.
+pub(super) open spec fn head_linked(arena: NodeArena, c: ArenaCursor) -> bool {
+    let s = c.entries();
+    s.len() >= 2 ==> {
+        let p = s[s.len() - 2];
+        let b = parent_branch_slot(arena, c);
+        &&& arena.nodes_view().contains_key(p.idx().slot())
+        &&& branch_idx_spec(arena, p.idx()) is Some
+        &&& arena.nodes_view().contains_key(b)
+        &&& arena.nodes_view()[b] is Branch
+        &&& arena.nodes_view()[b].branch_spec().wf()
+        &&& s.last().plen() >= 1
+        &&& arena.nodes_view()[b].branch_spec().child_at(head_nibble(c))
+            == Some(BranchChild::revealed_spec(s.last().idx()))
+    }
+}
+
+/// Entry `j` of the stack sits in entry `j - 1`'s branch at the last nibble of its path.
+pub(super) open spec fn link_at(arena: NodeArena, c: ArenaCursor, j: int) -> bool {
+    let s = c.entries();
+    let p = s[j - 1];
+    let b = branch_idx_spec(arena, p.idx())->Some_0.slot();
+    &&& arena.nodes_view().contains_key(p.idx().slot())
+    &&& branch_idx_spec(arena, p.idx()) is Some
+    &&& arena.nodes_view().contains_key(b)
+    &&& arena.nodes_view()[b] is Branch
+    &&& arena.nodes_view()[b].branch_spec().wf()
+    &&& s[j].plen() >= 1
+    &&& arena.nodes_view()[b].branch_spec().child_at(nibbles(c.path_spec())[s[j].plen() - 1] as nat)
+        == Some(BranchChild::revealed_spec(s[j].idx()))
+}
+
+/// Every entry of the stack sits in the branch of the entry below it, as [`ArenaCursor::seek`]
+/// leaves it.
+pub(super) open spec fn stack_linked(arena: NodeArena, c: ArenaCursor) -> bool {
+    forall|j: int| 1 <= j < c.entries().len() ==> #[trigger] link_at(arena, c, j)
 }
 
 /// The branch behind the node at `idx`: the node itself, or an extension's revealed branch.

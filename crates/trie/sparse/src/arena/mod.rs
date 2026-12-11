@@ -15,8 +15,9 @@ use branch_child_idx::BranchChildIdx;
 use cursor::{branch_idx, ArenaCursor, NextResult, SeekResult};
 #[cfg(verus_keep_ghost)]
 use cursor::{
-    branch_idx_spec, declined, dense_child, entry_children, num_children, pop_dirties, pushed_link,
-    stack_labeled, start_of, walked, ArenaCursorStackEntry,
+    branch_idx_spec, declined, dense_child, entry_children, ext_key_len, head_linked, head_nibble,
+    link_at, num_children, parent_branch_slot, pop_dirties, pop_req, pushed_link, stack_labeled,
+    stack_linked, start_of, walked, ArenaCursorStackEntry,
 };
 use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
@@ -42,8 +43,13 @@ use tracing::instrument;
 use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
-    crate::verus::trace,
-    alloy_trie::verus::{mask::popc, mpt::*, rlp::*},
+    crate::verus::{cpl, lemma_cpl, trace},
+    alloy_trie::verus::{
+        mask::{bit, popc, popc_below},
+        mpt::*,
+        rlp::*,
+    },
+    node_arena::tag_bound,
     vstd::prelude::*,
 };
 
@@ -810,6 +816,757 @@ fn hash_trie(
     rlp_node.clone()
 }
 
+/// The nibbles of `n` from `start` on, as `n.slice(start..)`.
+// Trusted by Verus: `Nibbles::slice` returns that range, and panics when it is out of bounds.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        start <= nibbles(*n).len(),
+    ensures
+        nibbles(r) == nibbles(*n).subrange(start as int, nibbles(*n).len() as int),
+))]
+fn nibbles_from(n: &Nibbles, start: usize) -> Nibbles {
+    n.slice(start..)
+}
+
+/// The first `end` nibbles of `n`, as `n.slice(..end)`.
+// Trusted by Verus: `Nibbles::slice` returns that range, and panics when it is out of bounds.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        end <= nibbles(*n).len(),
+    ensures
+        nibbles(r) == nibbles(*n).take(end as int),
+))]
+fn nibbles_to(n: &Nibbles, end: usize) -> Nibbles {
+    n.slice(..end)
+}
+
+/// A copy of `value`, as `value.to_vec()`.
+// Trusted by Verus: `<[u8]>::to_vec` copies the bytes.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == value@))]
+fn bytes_to_vec(value: &[u8]) -> Vec<u8> {
+    value.to_vec()
+}
+
+/// Splits the leaf or extension at the cursor head where `new_leaf_path` (relative to the head's
+/// path) diverges from its key, and inserts a new leaf; see
+/// [`ArenaParallelSparseTrie::upsert_leaf`].
+///
+/// A new branch takes the head's place, wrapped in an extension holding the common prefix if there
+/// is one. Its two children are the old node, whose key loses the prefix and the nibble, and the
+/// new leaf. An extension left with an empty key gives way to its branch. Every node it creates or
+/// changes is dirty.
+///
+/// Returns `true` if the existing node was not already dirty.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).room() >= 3,
+        old(cursor).wf(),
+        old(cursor).entries().len() > 0,
+        head_linked(*old(arena), *old(cursor)),
+        split_req(*old(arena), *old(cursor), nibbles(new_leaf_path)),
+    ensures
+        final(arena).wf(),
+        final(cursor).wf(),
+        final(cursor).path_spec() == old(cursor).path_spec(),
+        final(cursor).pending_pop() == old(cursor).pending_pop(),
+        final(cursor).entries().len() == old(cursor).entries().len(),
+        forall|i: int| 0 <= i < final(cursor).entries().len() - 1
+            ==> #[trigger] final(cursor).entries()[i] == old(cursor).entries()[i],
+        final(cursor).entries().last().plen() == old(cursor).entries().last().plen(),
+        final(cursor).entries().last().next_dense() == old(cursor).entries().last().next_dense(),
+        split_done(
+            *old(arena),
+            *final(arena),
+            *old(cursor),
+            final(cursor).entries().last().idx(),
+            *old(root),
+            *final(root),
+            nibbles(new_leaf_path),
+            value@,
+        ),
+))]
+fn split_and_insert_leaf(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: &mut Index,
+    new_leaf_path: Nibbles,
+    value: &[u8],
+) -> bool {
+    let old_child_idx = cursor.head().expect("cursor must have head").node_index();
+    let old_child_short_key = *arena[old_child_idx].short_key().expect("top of stack is a leaf");
+    let diverge_len = new_leaf_path.common_prefix_length(&old_child_short_key);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = *old(arena);
+        let ghost p = nibbles(new_leaf_path);
+        let ghost k = nibbles(old_child_short_key);
+        lemma_cpl(p, k);
+        broadcast use axiom_nibbles;
+        assert(is_nibbles(p) && is_nibbles(k));
+    }
+
+    trace!(
+        target: TRACE_TARGET,
+        path = ?cursor.head_path(),
+        ?new_leaf_path,
+        ?old_child_short_key,
+        diverge_len,
+        "Splitting node and inserting new leaf",
+    );
+
+    let old_child_nibble = old_child_short_key.get_unchecked(diverge_len);
+    let old_child_suffix = nibbles_from(&old_child_short_key, diverge_len + 1);
+
+    // Truncate the old child's key/extension key and mark it dirty.
+    // Track whether the existing node was not already dirty (a leaf that becomes newly dirty).
+    let old_child = mem::replace(&mut arena[old_child_idx], ArenaSparseNode::TakenSubtrie);
+    let newly_dirtied_existing = match old_child {
+        ArenaSparseNode::Leaf { value, state, .. } => {
+            let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+            arena[old_child_idx] = ArenaSparseNode::Leaf {
+                key: old_child_suffix,
+                value,
+                state: ArenaSparseNodeState::Dirty,
+            };
+            was_clean
+        }
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
+            if old_child_suffix.is_empty() {
+                let branch = arena.remove(child).expect("extension child exists");
+                arena[old_child_idx] = branch;
+                *arena[old_child_idx].state_mut() = ArenaSparseNodeState::Dirty;
+            } else {
+                arena[old_child_idx] = ArenaSparseNode::Extension {
+                    key: old_child_suffix,
+                    child: ExtensionChild::Revealed(child),
+                    state: ArenaSparseNodeState::Dirty,
+                };
+                *arena[child].state_mut() = ArenaSparseNodeState::Dirty;
+            }
+            // Branches don't contribute to num_dirty_leaves.
+            false
+        }
+        _ => unreachable!("split_and_insert_leaf called on non-Leaf/Extension node"),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a1 = *arena;
+        a1.lemma_room();
+    }
+
+    let short_key = nibbles_to(&new_leaf_path, diverge_len);
+    let new_leaf_nibble = new_leaf_path.get_unchecked(diverge_len);
+    debug_assert_ne!(old_child_nibble, new_leaf_nibble);
+
+    let new_leaf_idx = arena.insert(ArenaSparseNode::Leaf {
+        state: ArenaSparseNodeState::Dirty,
+        key: nibbles_from(&new_leaf_path, diverge_len + 1),
+        value: bytes_to_vec(value),
+    });
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        arena.lemma_room();
+        arena.lemma_dom_bound(new_leaf_idx.slot());
+        arena.lemma_dom_bound(old_child_idx.slot());
+    }
+
+    let (first_nibble, first_child, second_nibble, second_child) =
+        if old_child_nibble < new_leaf_nibble {
+            (old_child_nibble, old_child_idx, new_leaf_nibble, new_leaf_idx)
+        } else {
+            (new_leaf_nibble, new_leaf_idx, old_child_nibble, old_child_idx)
+        };
+
+    let mut state_mask = TrieMask::from_nibble(first_nibble);
+    state_mask.set_bit(second_nibble);
+    let mut children = SmallVec::new();
+    children.push(BranchChild::revealed(first_child));
+    children.push(BranchChild::revealed(second_child));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(small_items(children) =~= seq![BranchChild::revealed_spec(first_child), BranchChild::revealed_spec(second_child)]);
+        lemma_two_children(first_nibble, second_nibble, state_mask@, first_child, second_child, children);
+    }
+
+    let branch_child_idx = arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+        state: ArenaSparseNodeState::Dirty,
+        children,
+        state_mask,
+        branch_masks: BranchNodeMasks::default(),
+    }));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        arena.lemma_room();
+        arena.lemma_dom_bound(branch_child_idx.slot());
+    }
+    let new_branch_idx = if short_key.is_empty() {
+        branch_child_idx
+    } else {
+        arena.insert(ArenaSparseNode::Extension {
+            key: short_key,
+            child: ExtensionChild::Revealed(branch_child_idx),
+            state: ArenaSparseNodeState::Dirty,
+        })
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        arena.lemma_dom_bound(new_branch_idx.slot());
+        let ghost a2 = *arena;
+    }
+
+    cursor.replace_head_index(arena, root, new_branch_idx);
+    newly_dirtied_existing
+}
+
+/// The lowest nibble set in `mask`, as `mask.iter().next()`.
+// Trusted by Verus: `TrieMask::iter` yields the set nibbles in increasing order.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        popc(mask@) > 0,
+    ensures
+        r < 16,
+        bit(mask@, r as nat),
+        popc_below(mask@, r as nat) == 0,
+))]
+fn first_nibble(mask: TrieMask) -> u8 {
+    mask.iter().next().expect("branch has at least one child")
+}
+
+/// Records that the branch at the cursor head, about to be collapsed, is no longer in the database
+/// trie.
+// Trusted by Verus: it only writes `updates`.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn record_collapsed_branch(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    branch_child_idx: Index,
+    updates: &mut Option<SparseTrieUpdates>,
+) {
+    let branch = arena[branch_child_idx].branch_ref();
+    // Record the collapsed branch's logical path for trie update tracking if it
+    // was previously persisted in the DB trie.
+    if let Some(trie_updates) = updates.as_mut() &&
+        !branch.branch_masks.is_empty()
+    {
+        let logical_path = cursor.head_logical_branch_path(arena);
+        if !logical_path.is_empty() {
+            trie_updates.updated_nodes.remove(&logical_path);
+            trie_updates.removed_nodes.insert(logical_path);
+        }
+    }
+}
+
+/// Prepends `prefix` to the root of a subtrie that replaces a collapsed branch.
+// Trusted by Verus: verified code does not look inside subtries.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+fn collapse_into_subtrie(subtrie: &mut ArenaSparseSubtrie, prefix: Nibbles, branch_path: Nibbles) {
+    subtrie.path = branch_path;
+    let root = subtrie.root;
+    let root_node = mem::replace(&mut subtrie.arena[root], ArenaSparseNode::TakenSubtrie);
+    match root_node {
+        ArenaSparseNode::Branch(branch) => {
+            let child = subtrie.arena.insert(ArenaSparseNode::Branch(branch));
+            subtrie.arena[root] = ArenaSparseNode::Extension {
+                key: prefix,
+                child: ExtensionChild::Revealed(child),
+                state: ArenaSparseNodeState::Dirty,
+            };
+            *subtrie.arena[child].state_mut() = ArenaSparseNodeState::Dirty;
+        }
+        ArenaSparseNode::Extension { key, child, .. } => {
+            let mut new_key = prefix;
+            new_key.extend(&key);
+            if let Some(index) = child.revealed_index() {
+                *subtrie.arena[index].state_mut() = ArenaSparseNodeState::Dirty;
+            }
+            subtrie.arena[root] = ArenaSparseNode::Extension {
+                key: new_key,
+                child,
+                state: ArenaSparseNodeState::Dirty,
+            };
+        }
+        ArenaSparseNode::Leaf { key, value, state } => {
+            let mut new_key = prefix;
+            new_key.extend(&key);
+            let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+            subtrie.arena[root] =
+                ArenaSparseNode::Leaf { key: new_key, value, state: ArenaSparseNodeState::Dirty };
+            if was_clean {
+                subtrie.num_dirty_leaves += 1;
+            }
+        }
+        _ => {
+            unreachable!("subtrie root must be a Branch or Leaf during collapse_branch")
+        }
+    }
+}
+
+/// Collapses a branch node that has exactly one remaining revealed child. The branch's
+/// extension key, the remaining child's nibble, and the child's own key or extension key are
+/// concatenated to form the child's new key or extension key. The child then replaces the
+/// branch in the grandparent (or becomes the new root).
+///
+/// The caller must verify that the remaining child is not blinded before calling this function.
+///
+/// The branch being collapsed must be the current cursor head. The cursor head will be
+/// replaced with the remaining child which has taken its place.
+/// Returns `true` if the collapse dirtied a surviving leaf that was not already dirty.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).room() >= 1,
+        old(cursor).wf(),
+        old(cursor).entries().len() > 0,
+        head_linked(*old(arena), *old(cursor)),
+        collapse_req(*old(arena), *old(cursor)),
+    ensures
+        final(arena).wf(),
+        final(cursor).wf(),
+        final(cursor).path_spec() == old(cursor).path_spec(),
+        final(cursor).pending_pop() == old(cursor).pending_pop(),
+        final(cursor).entries().len() == old(cursor).entries().len(),
+        forall|i: int| 0 <= i < final(cursor).entries().len() - 1
+            ==> #[trigger] final(cursor).entries()[i] == old(cursor).entries()[i],
+        final(cursor).entries().last().plen() == old(cursor).entries().last().plen(),
+        final(cursor).entries().last().next_dense() == old(cursor).entries().last().next_dense(),
+        collapse_done(*old(arena), *final(arena), *old(cursor), final(cursor).entries().last().idx(), *old(root), *final(root)),
+))]
+fn collapse_branch(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: &mut Index,
+    updates: &mut Option<SparseTrieUpdates>,
+) -> bool {
+    let branch_node_idx = cursor.head().expect("cursor is non-empty").node_index();
+    let branch_child_idx = branch_idx(arena, branch_node_idx).expect("cursor head is a branch");
+    let branch_path = cursor.head_path();
+    let branch = arena[branch_child_idx].branch_ref();
+    let remaining_nibble = first_nibble(branch.state_mask);
+    let branch_short_key = match &arena[branch_node_idx] {
+        ArenaSparseNode::Extension { key, .. } => *key,
+        _ => Nibbles::default(),
+    };
+
+    #[cfg(not(verus_keep_ghost))]
+    {
+        debug_assert_eq!(
+            branch.state_mask.count_bits(),
+            1,
+            "collapse_branch requires exactly 1 child"
+        );
+        debug_assert!(
+            !branch.children[0].is_blinded(),
+            "collapse_branch called with a blinded remaining child"
+        );
+    }
+
+    trace!(
+        target: TRACE_TARGET,
+        path = ?branch_path,
+        short_key = ?branch_short_key,
+        branch_masks = ?branch.branch_masks,
+        ?remaining_nibble,
+        "Collapsing single-child branch",
+    );
+
+    record_collapsed_branch(arena, cursor, branch_child_idx, updates);
+
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = *old(arena);
+        broadcast use axiom_nibbles;
+        assert(remaining_nibble as nat == only_bit(branch.state_mask@)) by {
+            lemma_only_bit(branch.state_mask@, remaining_nibble as nat);
+        }
+    }
+
+    // Build the prefix: extension key + remaining child's nibble.
+    let mut prefix = branch_short_key;
+    prefix.push_unchecked(remaining_nibble);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost prefix_n = prefix;
+    }
+
+    let child_idx =
+        branch.children.as_slice()[0].revealed_index().expect("remaining child is revealed");
+
+    // Prepend the prefix to the child's key or extension key and mark dirty.
+    // Track whether a leaf was newly dirtied by this collapse.
+    let child = mem::replace(&mut arena[child_idx], ArenaSparseNode::TakenSubtrie);
+    let (replacement_idx, newly_dirtied_leaf) = match child {
+        ArenaSparseNode::Leaf { key, value, state } => {
+            let mut new_key = prefix;
+            new_key.extend(&key);
+            let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+            arena[child_idx] =
+                ArenaSparseNode::Leaf { key: new_key, state: ArenaSparseNodeState::Dirty, value };
+            (child_idx, was_clean)
+        }
+        ArenaSparseNode::Extension { key, child, .. } => {
+            let mut new_key = prefix;
+            new_key.extend(&key);
+            if let Some(index) = child.revealed_index() {
+                *arena[index].state_mut() = ArenaSparseNodeState::Dirty;
+            }
+            arena[child_idx] = ArenaSparseNode::Extension {
+                key: new_key,
+                child,
+                state: ArenaSparseNodeState::Dirty,
+            };
+            (child_idx, false)
+        }
+        ArenaSparseNode::Branch(branch) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                arena.lemma_room();
+            }
+            let new_branch_idx = arena.insert(ArenaSparseNode::Branch(branch));
+            *arena[new_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                arena.lemma_dom_bound(new_branch_idx.slot());
+            }
+            arena[child_idx] = ArenaSparseNode::Extension {
+                key: prefix,
+                child: ExtensionChild::Revealed(new_branch_idx),
+                state: ArenaSparseNodeState::Dirty,
+            };
+            (child_idx, false)
+        }
+        ArenaSparseNode::Subtrie(mut subtrie) => {
+            collapse_into_subtrie(&mut subtrie, prefix, branch_path);
+            arena[child_idx] = ArenaSparseNode::Subtrie(subtrie);
+            (child_idx, false)
+        }
+        _ => unreachable!("remaining child must be Leaf, Branch, Extension, or Subtrie"),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        arena.lemma_dom_bound(replacement_idx.slot());
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a1 = *arena;
+    }
+    // Replace the branch with the remaining child in the grandparent (or root).
+    cursor.replace_head_index(arena, root, replacement_idx);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a2 = *arena;
+    }
+
+    // Free the collapsed branch.
+    arena.remove(branch_node_idx);
+    if branch_node_idx.get() != branch_child_idx.get() {
+        arena.remove(branch_child_idx);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let a3 = *arena;
+        let h = branch_node_idx.slot();
+        let b = branch_child_idx.slot();
+        let ch = child_idx.slot();
+        let oc = a0.nodes_view()[ch];
+        assert(a3.blinded_view() =~= a0.blinded_view());
+        assert(a3.nodes_view().contains_key(ch));
+        assert(oc is Leaf ==> (a3.nodes_view()[ch] matches ArenaSparseNode::Leaf { key, value, state }
+            && value == leaf_value_of(oc) && state is Dirty));
+        assert(oc is Branch ==> a3.nodes_view()[ch] is Extension);
+        assert(forall|i: nat| #[trigger] a3.nodes_view().contains_key(i) ==> a0.nodes_view().contains_key(i)
+            || (oc is Branch && i == ext_child_slot(a3.nodes_view()[ch], ch)));
+        assert(forall|i: nat| #[trigger] a0.nodes_view().contains_key(i) && i != h && i != b ==> a3.nodes_view().contains_key(i));
+        let br = a0.nodes_view()[b].branch_spec();
+        let prefix = ext_key_of(a0.nodes_view()[h]).push(only_bit(br.state_mask@) as u8);
+        assert(nibbles(prefix_n) == prefix);
+        assert(oc is Leaf ==> (a3.nodes_view()[ch] matches ArenaSparseNode::Leaf { key, value, state }
+            && nibbles(key) == prefix + short_key_of(oc)));
+        assert(oc is Extension ==> (a3.nodes_view()[ch] matches ArenaSparseNode::Extension { key, child, state }
+            && nibbles(key) == prefix + short_key_of(oc) && child == ext_child_of(oc) && state is Dirty));
+        assert(oc is Extension ==> (ext_child_of(oc) matches ExtensionChild::Revealed(x) ==> {
+            &&& a3.nodes_view().contains_key(x.slot())
+            &&& a3.nodes_view()[x.slot()] == a0.nodes_view()[x.slot()].with_state(ArenaSparseNodeState::Dirty)
+        }));
+        assert(!a3.nodes_view().contains_key(h) || (oc is Branch && h == ext_child_slot(a3.nodes_view()[ch], ch)));
+        assert(cursor.entries().len() == 1 ==> *root == replacement_idx);
+        if old(cursor).entries().len() > 1 {
+            let pb = parent_branch_slot(a0, *old(cursor));
+            assert(a3.nodes_view()[pb] == a2.nodes_view()[pb]);
+            assert(parent_branch_slot(a1, *old(cursor)) == pb);
+        }
+        assert(forall|i: nat| #[trigger] a0.nodes_view().contains_key(i) && i != h && i != b && i != ch
+            && !(ext_child_of(oc) matches ExtensionChild::Revealed(x) && oc is Extension && i == x.slot())
+            && (old(cursor).entries().len() > 1 ==> i != parent_branch_slot(a0, *old(cursor)))
+            ==> a3.nodes_view()[i] == a0.nodes_view()[i]);
+    }
+    newly_dirtied_leaf
+}
+
+/// Sets the value of the leaf at `head_idx` and marks it dirty. Returns `true` if it was not dirty.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(head_idx.slot()),
+        old(arena).nodes_view()[head_idx.slot()] is Leaf,
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).room() == old(arena).room(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(head_idx.slot(), final(arena).nodes_view()[head_idx.slot()]),
+        final(arena).nodes_view()[head_idx.slot()] matches ArenaSparseNode::Leaf { key, value: v, state }
+            && nibbles(key) == short_key_of(old(arena).nodes_view()[head_idx.slot()]) && v@ == value@ && state is Dirty,
+        r == (node_state_spec(old(arena).nodes_view()[head_idx.slot()]) != Some(ArenaSparseNodeState::Dirty)),
+))]
+fn update_leaf_value(arena: &mut NodeArena, head_idx: Index, value: &[u8]) -> bool {
+    if let ArenaSparseNode::Leaf { value: v, state, .. } = &mut arena[head_idx] {
+        v.clear();
+        v.extend_from_slice(value);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(v@ =~= value@);
+        }
+        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
+        *state = ArenaSparseNodeState::Dirty;
+        was_clean
+    } else {
+        unreachable!("RevealedLeaf but cursor head is not a leaf")
+    }
+}
+
+/// Inserts a dirty leaf with `key` and `value` as the child at `child_nibble` of the branch behind
+/// the node at `head_idx`, marking the node and its branch dirty. Returns the leaf's index.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).room() >= 1,
+        old(arena).nodes_view().contains_key(head_idx.slot()),
+        branch_idx_spec(*old(arena), head_idx) matches Some(b)
+            && old(arena).nodes_view().contains_key(b.slot())
+            && old(arena).nodes_view()[b.slot()] is Branch
+            && old(arena).nodes_view()[b.slot()].branch_spec().wf()
+            && !bit(old(arena).nodes_view()[b.slot()].branch_spec().state_mask@, child_nibble as nat),
+        child_nibble < 16,
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        !old(arena).nodes_view().contains_key(r.slot()),
+        ({
+            let h = head_idx.slot();
+            let b = branch_idx_spec(*old(arena), head_idx)->Some_0.slot();
+            let ob = old(arena).nodes_view()[b].branch_spec();
+            &&& final(arena).nodes_view().dom() =~= old(arena).nodes_view().dom().insert(r.slot())
+            &&& final(arena).nodes_view()[r.slot()] matches ArenaSparseNode::Leaf { key: k, value: v, state }
+                && k == key && v@ == value@ && state is Dirty
+            &&& final(arena).nodes_view()[b] matches ArenaSparseNode::Branch(nb) && {
+                &&& nb.wf()
+                &&& nb.state is Dirty
+                &&& nb.branch_masks == ob.branch_masks
+                &&& forall|i: nat| #[trigger] bit(nb.state_mask@, i) <==> (bit(ob.state_mask@, i) || i == child_nibble as nat)
+                &&& forall|i: nat| #[trigger] nb.child_at(i) == if i == child_nibble as nat {
+                    Some(BranchChild::revealed_spec(r))
+                } else {
+                    ob.child_at(i)
+                }
+            }
+            &&& h != b ==> final(arena).nodes_view()[h] == old(arena).nodes_view()[h].with_state(ArenaSparseNodeState::Dirty)
+            &&& forall|i: nat| #[trigger] old(arena).nodes_view().contains_key(i) && i != h && i != b
+                ==> final(arena).nodes_view()[i] == old(arena).nodes_view()[i]
+        }),
+))]
+fn insert_leaf_child(
+    arena: &mut NodeArena,
+    head_idx: Index,
+    child_nibble: u8,
+    key: Nibbles,
+    value: &[u8],
+) -> Index {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        arena.lemma_room();
+    }
+    let new_leaf = arena.insert(ArenaSparseNode::Leaf {
+        state: ArenaSparseNodeState::Dirty,
+        key,
+        value: bytes_to_vec(value),
+    });
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        arena.lemma_dom_bound(new_leaf.slot());
+    }
+
+    *arena[head_idx].state_mut() = ArenaSparseNodeState::Dirty;
+    let b_idx = branch_idx(arena, head_idx).expect("node must be a branch or extension");
+    let branch = arena[b_idx].branch_mut();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost ob = *branch;
+    }
+    branch.set_child(child_nibble, BranchChild::revealed(new_leaf));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|i: nat| #[trigger] bit(branch.state_mask@, i) <==> (bit(ob.state_mask@, i) || i == child_nibble as nat) by {
+            assert(branch.child_at(i) == if i == child_nibble as nat {
+                Some(BranchChild::revealed_spec(new_leaf))
+            } else {
+                ob.child_at(i)
+            });
+        }
+    }
+    new_leaf
+}
+
+/// Removes the revealed leaf at the cursor head, then collapses its parent branch if a single
+/// child remains; see [`ArenaParallelSparseTrie::remove_leaf`]. A leaf at the root leaves an empty
+/// root behind.
+///
+/// Returns whether the removed leaf was dirty, and whether the collapse dirtied a surviving leaf
+/// that was not already dirty.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).room() >= 1,
+        old(cursor).wf(),
+        !old(cursor).pending_pop(),
+        old(cursor).entries().len() > 0,
+        remove_req(*old(arena), *old(cursor)),
+        exists|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm)
+            && stack_labeled(*old(arena), old(cursor).entries(), dm),
+    ensures
+        final(arena).wf(),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        r.0 == (node_state_spec(old(arena).nodes_view()[old(cursor).entries().last().idx().slot()])
+            == Some(ArenaSparseNodeState::Dirty)),
+        old(cursor).entries().len() == 1 ==> {
+            let h = old(cursor).entries().last().idx().slot();
+            &&& final(arena).nodes_view().dom() =~= old(arena).nodes_view().dom().remove(h).insert(final(root).slot())
+            &&& final(arena).nodes_view()[final(root).slot()] == (ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty })
+            &&& forall|i: nat| #[trigger] final(arena).nodes_view().contains_key(i) && i != final(root).slot()
+                ==> final(arena).nodes_view()[i] == old(arena).nodes_view()[i]
+        },
+        old(cursor).entries().len() > 1 ==> exists|a1: NodeArena, c1: ArenaCursor| #[trigger] removed_from(*old(arena), a1, *old(cursor), c1) && {
+            let b = parent_branch_slot(*old(arena), *old(cursor));
+            if popc(a1.nodes_view()[b].branch_spec().state_mask@) == 1 {
+                collapse_done(a1, *final(arena), c1, final(cursor).entries().last().idx(), *old(root), *final(root))
+            } else {
+                final(arena).nodes_view() =~= a1.nodes_view() && *final(root) == *old(root)
+            }
+        },
+))]
+fn remove_revealed_leaf(
+    arena: &mut NodeArena,
+    cursor: &mut ArenaCursor,
+    root: &mut Index,
+    updates: &mut Option<SparseTrieUpdates>,
+) -> (bool, bool) {
+    let head_idx = cursor.head().expect("cursor is non-empty").node_index();
+    let head_path = cursor.head_path();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = *old(arena);
+        let ghost c0 = *old(cursor);
+        let ghost dm = choose|dm: IMap<nat, nat>| #[trigger] trie_shape(*old(arena), dm)
+            && stack_labeled(*old(arena), old(cursor).entries(), dm);
+    }
+
+    // Check if the removed leaf was dirty before removing it.
+    let removed_was_dirty =
+        matches!(arena[head_idx].state_ref(), Some(ArenaSparseNodeState::Dirty));
+
+    if cursor.depth() == 0 {
+        // The leaf is the root — replace with EmptyRoot and reset the cursor
+        // so subsequent iterations can call seek normally.
+        arena.remove(head_idx);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            arena.lemma_room();
+        }
+        *root = arena.insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty });
+        cursor.reset(arena, *root, head_path);
+        return (removed_was_dirty, false);
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_remove_facts(a0, c0, dm);
+    }
+    let child_nibble = cursor.head_last_nibble().expect("non-root leaf");
+
+    // Pop the leaf entry, propagating dirty state to the parent.
+    cursor.pop(arena);
+
+    // The parent must be a branch. Remove the leaf from it.
+    let parent_idx = cursor.head().expect("cursor is non-empty").node_index();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost ap = *arena;
+    }
+
+    // Remove the leaf from the arena and from the parent's children.
+    arena.remove(head_idx);
+    *arena[parent_idx].state_mut() = ArenaSparseNodeState::Dirty;
+    let b_idx = branch_idx(arena, parent_idx).expect("node must be a branch or extension");
+    let parent_branch = arena[b_idx].branch_mut();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost pre_branch = *parent_branch;
+    }
+    parent_branch.remove_child(child_nibble);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        assert(pre_branch.children == a0.nodes_view()[parent_branch_slot(a0, c0)].branch_spec().children);
+        assert(pre_branch.state_mask == a0.nodes_view()[parent_branch_slot(a0, c0)].branch_spec().state_mask);
+        let ghost a1 = *arena;
+        let ghost c1 = *cursor;
+        let ghost s0 = c0.entries();
+        let ghost h = s0.last().idx().slot();
+        let ghost p = s0[s0.len() - 2].idx().slot();
+        let ghost b = parent_branch_slot(a0, c0);
+        assert(c1.entries() == s0.drop_last());
+        assert(parent_idx.slot() == p);
+        assert(b_idx.slot() == b);
+        assert(child_nibble as nat == head_nibble(c0));
+        assert(a1.nodes_view().dom() =~= a0.nodes_view().dom().remove(h));
+        assert(p != b ==> a1.nodes_view()[p] == a0.nodes_view()[p].with_state(ArenaSparseNodeState::Dirty));
+        assert(forall|i: nat| #[trigger] a1.nodes_view().contains_key(i) && i != p && i != b
+            ==> a1.nodes_view()[i] == a0.nodes_view()[i]);
+        assert(c1.path_spec() == c0.path_spec());
+        assert(!c1.pending_pop());
+        assert(c1.wf());
+        assert(a1.room() >= a0.room());
+        let ghost ob = a0.nodes_view()[b].branch_spec();
+        assert(ap.nodes_view()[b].branch_spec().children == ob.children);
+        assert(ap.nodes_view()[b].branch_spec().state_mask == ob.state_mask);
+        assert(ap.nodes_view()[b].branch_spec().branch_masks == ob.branch_masks);
+        assert(a1.nodes_view()[b] is Branch);
+        assert(removed_from(a0, a1, c0, c1));
+    }
+
+    // If the branch now has only one child, collapse it. The blinded sibling
+    // case was already handled above before any mutations.
+    let collapse_dirtied_leaf = if arena[b_idx].branch_ref().state_mask.count_bits() == 1 {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_remove_collapse_req(a0, a1, c0, c1, dm);
+            a1.lemma_room();
+        }
+        collapse_branch(arena, cursor, root, updates)
+    } else {
+        false
+    };
+    (removed_was_dirty, collapse_dirtied_leaf)
+}
+
 // What the node encoders leave behind, checked by Verus: an uncached node becomes cached with its
 // exact MPT encoding (see `alloy_trie::verus::mpt`) and the epoch its old state calls for; a cached
 // node keeps its encoding.
@@ -1077,6 +1834,10 @@ spec fn node_shape(a: NodeArena, dm: IMap<nat, nat>, i: nat) -> bool {
             &&& b.wf()
             &&& forall|k: int| 0 <= k < small_items(b.children).len()
                 ==> child_shape(a, dm, i, #[trigger] small_items(b.children)[k])
+            &&& forall|k1: int, k2: int| 0 <= k1 < small_items(b.children).len()
+                && 0 <= k2 < small_items(b.children).len() && k1 != k2
+                && !small_items(b.children)[k1].is_blinded_spec() && !small_items(b.children)[k2].is_blinded_spec()
+                ==> #[trigger] small_items(b.children)[k1].slot() != #[trigger] small_items(b.children)[k2].slot()
         },
         ArenaSparseNode::Extension { key, child, .. } => {
             &&& dm[i] + nibbles(key).len() < 64
@@ -1751,6 +2512,592 @@ proof fn lemma_ready(a: NodeArena, dm: IMap<nat, nat>, e: ArenaCursorStackEntry)
         assert(dense_child(a, e, k) == small_items(br.children)[k]);
         assert(done(a, dense_child(a, e, k)));
         assert(child_shape(a, dm, b.slot(), small_items(br.children)[k]));
+    }
+}
+
+
+/// The key of a leaf or extension.
+spec fn short_key_of(n: ArenaSparseNode) -> Seq<u8> {
+    match n {
+        ArenaSparseNode::Leaf { key, .. } => nibbles(key),
+        ArenaSparseNode::Extension { key, .. } => nibbles(key),
+        _ => Seq::empty(),
+    }
+}
+
+/// A leaf's value.
+spec fn leaf_value_of(n: ArenaSparseNode) -> Vec<u8> {
+    match n {
+        ArenaSparseNode::Leaf { value, .. } => value,
+        _ => arbitrary(),
+    }
+}
+
+/// An extension's child.
+spec fn ext_child_of(n: ArenaSparseNode) -> ExtensionChild {
+    match n {
+        ArenaSparseNode::Extension { child, .. } => child,
+        _ => arbitrary(),
+    }
+}
+
+/// The slot of the branch an extension reveals, or the node's own slot.
+spec fn ext_child_slot(n: ArenaSparseNode, own: nat) -> nat {
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => c.slot(),
+        _ => own,
+    }
+}
+
+/// [`split_and_insert_leaf`] can split the head `h` for the relative path `p`: the head is a leaf or an
+/// extension over a revealed branch, `p` leaves its key before either ends, and the parent's
+/// branch is neither the head nor its branch.
+spec fn split_req(a: NodeArena, c: ArenaCursor, p: Seq<u8>) -> bool {
+    let h = c.entries().last().idx();
+    let k = short_key_of(a.nodes_view()[h.slot()]);
+    &&& a.nodes_view().contains_key(h.slot())
+    &&& match a.nodes_view()[h.slot()] {
+        ArenaSparseNode::Leaf { .. } => true,
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. } => {
+            &&& b.slot() != h.slot()
+            &&& a.nodes_view().contains_key(b.slot())
+            &&& a.nodes_view()[b.slot()] is Branch
+        },
+        _ => false,
+    }
+    &&& cpl(p, k) < k.len()
+    &&& cpl(p, k) < p.len()
+    &&& c.entries().len() > 1 ==> {
+        &&& parent_branch_slot(a, c) != h.slot()
+        &&& parent_branch_slot(a, c) != ext_child_slot(a.nodes_view()[h.slot()], h.slot())
+    }
+}
+
+/// `a2` is `a` after [`split_and_insert_leaf`] split the head of `c` for the relative path `p` and value `v`,
+/// leaving the node at `n` in its place.
+spec fn split_done(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    n: Index,
+    root: Index,
+    root2: Index,
+    p: Seq<u8>,
+    v: Seq<u8>,
+) -> bool {
+    let h = c.entries().last().idx().slot();
+    let old = a.nodes_view()[h];
+    let k = short_key_of(old);
+    let d = cpl(p, k);
+    let o = k[d as int];
+    let nn = p[d as int];
+    let bi = branch_idx_spec(a2, n)->Some_0.slot();
+    let nb = a2.nodes_view()[bi].branch_spec();
+    let li = nb.child_at(nn as nat)->Some_0.slot();
+    let cs = ext_child_slot(old, h);
+    let moved = old is Extension && d + 1 == k.len();
+    let fresh = |i: nat| i == n.slot() || i == bi || i == li;
+    &&& a2.blinded_view() =~= a.blinded_view()
+    // The new head: the branch, or an extension holding the common prefix over it.
+    &&& a2.nodes_view().contains_key(n.slot())
+    &&& branch_idx_spec(a2, n) is Some
+    &&& (d == 0 <==> bi == n.slot())
+    &&& d > 0 ==> (a2.nodes_view()[n.slot()] matches ArenaSparseNode::Extension { key, state, .. }
+        && nibbles(key) == p.take(d as int) && state is Dirty)
+    // The branch: the old node at its key's nibble and the new leaf at the path's.
+    &&& a2.nodes_view().contains_key(bi)
+    &&& a2.nodes_view()[bi] is Branch
+    &&& nb.wf()
+    &&& nb.state is Dirty
+    &&& o != nn
+    &&& forall|i: nat| #[trigger] bit(nb.state_mask@, i) <==> (i == o as nat || i == nn as nat)
+    &&& nb.child_at(o as nat) == Some(BranchChild::revealed_spec(c.entries().last().idx()))
+    &&& nb.child_at(nn as nat) matches Some(lc) && !lc.is_blinded_spec()
+    &&& a2.nodes_view().contains_key(li)
+    &&& a2.nodes_view()[li] matches ArenaSparseNode::Leaf { key, value, state }
+        && nibbles(key) == p.skip((d + 1) as int) && value@ == v && state is Dirty
+    // The old node, its key shortened.
+    &&& a2.nodes_view().contains_key(h)
+    &&& old is Leaf ==> (a2.nodes_view()[h] matches ArenaSparseNode::Leaf { key, value, state }
+        && nibbles(key) == k.skip((d + 1) as int) && value == leaf_value_of(old) && state is Dirty)
+    &&& old is Extension && !moved ==> {
+        &&& a2.nodes_view()[h] matches ArenaSparseNode::Extension { key, child, state }
+            && nibbles(key) == k.skip((d + 1) as int) && child == ext_child_of(old) && state is Dirty
+        &&& a2.nodes_view().contains_key(cs)
+        &&& a2.nodes_view()[cs] == a.nodes_view()[cs].with_state(ArenaSparseNodeState::Dirty)
+    }
+    &&& moved ==> a2.nodes_view()[h] == a.nodes_view()[cs].with_state(ArenaSparseNodeState::Dirty)
+    // The new nodes are fresh and distinct.
+    &&& n.slot() != h && bi != h && li != h && li != bi && li != n.slot()
+    &&& forall|i: nat| fresh(i) ==> !a.nodes_view().contains_key(i) || (moved && i == cs)
+    // Nothing else changed but the parent's pointer.
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) ==> a.nodes_view().contains_key(i) || fresh(i)
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && !(moved && i == cs) && !fresh(i)
+        ==> a2.nodes_view().contains_key(i)
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && i != h && i != cs && !fresh(i)
+        && (c.entries().len() > 1 ==> i != parent_branch_slot(a, c))
+        ==> a2.nodes_view()[i] == a.nodes_view()[i]
+    &&& c.entries().len() == 1 ==> root2 == n
+    &&& c.entries().len() > 1 ==> {
+        let pb = parent_branch_slot(a, c);
+        let ob = a.nodes_view()[pb].branch_spec();
+        &&& root2 == root
+        &&& a2.nodes_view()[pb] matches ArenaSparseNode::Branch(b2) && {
+            &&& b2.wf()
+            &&& b2.state == ob.state
+            &&& b2.state_mask == ob.state_mask
+            &&& b2.branch_masks == ob.branch_masks
+            &&& forall|i: nat| #[trigger] b2.child_at(i) == if i == head_nibble(c) {
+                Some(BranchChild::revealed_spec(n))
+            } else {
+                ob.child_at(i)
+            }
+        }
+    }
+}
+
+/// The two-child branch built by [`split_and_insert_leaf`].
+proof fn lemma_two_children(
+    lo: u8,
+    hi: u8,
+    m: u16,
+    lo_child: Index,
+    hi_child: Index,
+    children: SmallVec<[BranchChild; 16]>,
+)
+    requires
+        lo < hi < 16,
+        m == (1u16 << lo) | (1u16 << hi),
+        lo_child.slot() < tag_bound(),
+        hi_child.slot() < tag_bound(),
+        small_items(children) == seq![BranchChild::revealed_spec(lo_child), BranchChild::revealed_spec(hi_child)],
+    ensures
+        forall|i: nat| #[trigger] bit(m, i) <==> (i == lo as nat || i == hi as nat),
+        popc(m) == 2,
+        popc_below(m, lo as nat) == 0,
+        popc_below(m, hi as nat) == 1,
+{
+    assert forall|i: nat| #[trigger] bit(m, i) <==> (i == lo as nat || i == hi as nat) by {
+        if i < 16 {
+            let iu = i as u16;
+            assert(((m >> iu) & 1 == 1) <==> (iu == lo as u16 || iu == hi as u16)) by (bit_vector)
+                requires
+                    lo < 16,
+                    hi < 16,
+                    iu < 16,
+                    m == (1u16 << lo) | (1u16 << hi),
+            ;
+        }
+    }
+    lemma_popc_two(m, lo as nat, hi as nat, 16);
+    lemma_popc_two(m, lo as nat, hi as nat, lo as nat);
+    lemma_popc_two(m, lo as nat, hi as nat, hi as nat);
+}
+
+/// A mask with bits exactly at `lo` and `hi` counts them below `j`.
+proof fn lemma_popc_two(m: u16, lo: nat, hi: nat, j: nat)
+    requires
+        lo < hi,
+        forall|i: nat| #[trigger] bit(m, i) <==> (i == lo || i == hi),
+    ensures
+        popc_below(m, j) == (if lo < j { 1nat } else { 0nat }) + (if hi < j { 1nat } else { 0nat }),
+    decreases j,
+{
+    if j > 0 {
+        lemma_popc_two(m, lo, hi, (j - 1) as nat);
+        assert(bit(m, (j - 1) as nat) <==> ((j - 1) as nat == lo || (j - 1) as nat == hi));
+    }
+}
+
+
+/// The only nibble set in a one-child branch's mask.
+spec fn only_bit(m: u16) -> nat {
+    choose|i: nat| bit(m, i)
+}
+
+/// A mask with exactly one bit set has it at [`only_bit`].
+proof fn lemma_only_bit(m: u16, i: nat)
+    requires
+        popc(m) == 1,
+        bit(m, i),
+    ensures
+        only_bit(m) == i,
+        forall|j: nat| #[trigger] bit(m, j) ==> j == i,
+{
+    assert forall|j: nat| #[trigger] bit(m, j) implies j == i by {
+        if j != i {
+            if j < i {
+                alloy_trie::verus::mask::lemma_popc_below_strict(m, j, i);
+                alloy_trie::verus::mask::lemma_popc_below_strict(m, i, 16);
+            } else {
+                alloy_trie::verus::mask::lemma_popc_below_strict(m, i, j);
+                alloy_trie::verus::mask::lemma_popc_below_strict(m, j, 16);
+            }
+        }
+    }
+}
+
+/// The key of the node at `h` if it is an extension, empty for a bare branch.
+spec fn ext_key_of(n: ArenaSparseNode) -> Seq<u8> {
+    match n {
+        ArenaSparseNode::Extension { key, .. } => nibbles(key),
+        _ => Seq::empty(),
+    }
+}
+
+/// [`collapse_branch`] can collapse the head of `c`: a branch, or an extension over a revealed one,
+/// whose only child is a revealed leaf, extension, branch or subtrie, and whose keys fit a path.
+spec fn collapse_req(a: NodeArena, c: ArenaCursor) -> bool {
+    let h = c.entries().last().idx();
+    let b = branch_idx_spec(a, h)->Some_0;
+    let br = a.nodes_view()[b.slot()].branch_spec();
+    let ch = small_items(br.children)[0];
+    let k = ext_key_of(a.nodes_view()[h.slot()]);
+    &&& a.nodes_view().contains_key(h.slot())
+    &&& branch_idx_spec(a, h) is Some
+    &&& a.nodes_view().contains_key(b.slot())
+    &&& a.nodes_view()[b.slot()] is Branch
+    &&& br.wf()
+    &&& popc(br.state_mask@) == 1
+    &&& !ch.is_blinded_spec()
+    &&& a.nodes_view().contains_key(ch.slot())
+    &&& ch.slot() != h.slot() && ch.slot() != b.slot()
+    &&& k.len() < 64
+    &&& match a.nodes_view()[ch.slot()] {
+        ArenaSparseNode::Leaf { key, .. } => k.len() + 1 + nibbles(key).len() <= 64,
+        ArenaSparseNode::Extension { key, child, .. } => {
+            &&& k.len() + 1 + nibbles(key).len() <= 64
+            &&& child matches ExtensionChild::Revealed(x) ==> {
+                &&& a.nodes_view().contains_key(x.slot())
+                &&& a.nodes_view()[x.slot()] is Branch
+                &&& x.slot() != h.slot() && x.slot() != b.slot() && x.slot() != ch.slot()
+            }
+        },
+        ArenaSparseNode::Branch(_) | ArenaSparseNode::Subtrie(_) => true,
+        _ => false,
+    }
+    &&& c.entries().len() > 1 ==> {
+        let pb = parent_branch_slot(a, c);
+        &&& pb != h.slot() && pb != b.slot() && pb != ch.slot()
+        &&& a.nodes_view()[ch.slot()] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(x), .. }
+            ==> pb != x.slot()
+    }
+}
+
+/// `a2` is `a` after [`collapse_branch`] collapsed the head of `c`, leaving its only child at `n` in its place.
+spec fn collapse_done(a: NodeArena, a2: NodeArena, c: ArenaCursor, n: Index, root: Index, root2: Index) -> bool {
+    let h = c.entries().last().idx().slot();
+    let b = branch_idx_spec(a, c.entries().last().idx())->Some_0.slot();
+    let br = a.nodes_view()[b].branch_spec();
+    let ch = small_items(br.children)[0].slot();
+    let prefix = ext_key_of(a.nodes_view()[h]).push(only_bit(br.state_mask@) as u8);
+    let oc = a.nodes_view()[ch];
+    let nb = match a2.nodes_view()[ch] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(x), .. } => x.slot(),
+        _ => ch,
+    };
+    let fresh = |i: nat| oc is Branch && i == nb;
+    &&& n.slot() == ch
+    &&& a2.blinded_view() =~= a.blinded_view()
+    &&& a2.nodes_view().contains_key(ch)
+    &&& !a2.nodes_view().contains_key(h) || fresh(h)
+    &&& !a2.nodes_view().contains_key(b) || fresh(b)
+    // The child takes the branch's place with the prefix prepended.
+    &&& oc is Leaf ==> (a2.nodes_view()[ch] matches ArenaSparseNode::Leaf { key, value, state }
+        && nibbles(key) == prefix + short_key_of(oc) && value == leaf_value_of(oc) && state is Dirty)
+    &&& oc is Extension ==> {
+        &&& a2.nodes_view()[ch] matches ArenaSparseNode::Extension { key, child, state }
+            && nibbles(key) == prefix + short_key_of(oc) && child == ext_child_of(oc) && state is Dirty
+        &&& ext_child_of(oc) matches ExtensionChild::Revealed(x) ==> {
+            &&& a2.nodes_view().contains_key(x.slot())
+            &&& a2.nodes_view()[x.slot()] == a.nodes_view()[x.slot()].with_state(ArenaSparseNodeState::Dirty)
+        }
+    }
+    &&& oc is Branch ==> {
+        &&& a2.nodes_view()[ch] matches ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(_), state }
+            && nibbles(key) == prefix && state is Dirty
+        &&& !a.nodes_view().contains_key(nb)
+        &&& a2.nodes_view().contains_key(nb)
+        &&& a2.nodes_view()[nb] == oc.with_state(ArenaSparseNodeState::Dirty)
+    }
+    &&& oc is Subtrie ==> a2.nodes_view()[ch] is Subtrie
+    // Nothing else changed but the parent's pointer.
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) ==> a.nodes_view().contains_key(i) || fresh(i)
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && i != h && i != b ==> a2.nodes_view().contains_key(i)
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && i != h && i != b && i != ch
+        && !(ext_child_of(oc) matches ExtensionChild::Revealed(x) && oc is Extension && i == x.slot())
+        && (c.entries().len() > 1 ==> i != parent_branch_slot(a, c))
+        ==> a2.nodes_view()[i] == a.nodes_view()[i]
+    &&& c.entries().len() == 1 ==> root2 == n
+    &&& c.entries().len() > 1 ==> {
+        let pb = parent_branch_slot(a, c);
+        let ob = a.nodes_view()[pb].branch_spec();
+        &&& root2 == root
+        &&& a2.nodes_view()[pb] matches ArenaSparseNode::Branch(b2) && {
+            &&& b2.wf()
+            &&& b2.state == ob.state
+            &&& b2.state_mask == ob.state_mask
+            &&& b2.branch_masks == ob.branch_masks
+            &&& forall|i: nat| #[trigger] b2.child_at(i) == if i == head_nibble(c) {
+                Some(BranchChild::revealed_spec(n))
+            } else {
+                ob.child_at(i)
+            }
+        }
+    }
+}
+
+
+/// [`remove_revealed_leaf`] can remove the head of `c`: a leaf, linked into its parent branch, whose
+/// sibling is revealed if it would be the parent's only child.
+spec fn remove_req(a: NodeArena, c: ArenaCursor) -> bool {
+    let s = c.entries();
+    let h = s.last().idx();
+    &&& a.nodes_view().contains_key(h.slot())
+    &&& a.nodes_view()[h.slot()] is Leaf
+    &&& stack_linked(a, c)
+    &&& s.len() > 1 ==> {
+        let ob = a.nodes_view()[parent_branch_slot(a, c)].branch_spec();
+        popc(ob.state_mask@) == 2 ==> forall|i: nat| #[trigger] bit(ob.state_mask@, i) && i != head_nibble(c)
+            ==> !ob.child_at(i)->Some_0.is_blinded_spec()
+    }
+}
+
+/// `a1` is `a` with the head leaf of `c` removed from the arena and from its parent branch, which is
+/// marked dirty along with the parent; `c1` is `c` with the head popped.
+spec fn removed_from(a: NodeArena, a1: NodeArena, c: ArenaCursor, c1: ArenaCursor) -> bool {
+    let s = c.entries();
+    let h = s.last().idx().slot();
+    let p = s[s.len() - 2].idx().slot();
+    let b = parent_branch_slot(a, c);
+    let ob = a.nodes_view()[b].branch_spec();
+    let nib = head_nibble(c);
+    &&& c1.entries() == s.drop_last()
+    &&& c1.path_spec() == c.path_spec()
+    &&& !c1.pending_pop()
+    &&& c1.wf()
+    &&& a1.wf()
+    &&& a1.blinded_view() =~= a.blinded_view()
+    &&& a1.room() >= a.room()
+    &&& a1.nodes_view().dom() =~= a.nodes_view().dom().remove(h)
+    &&& a1.nodes_view()[b] matches ArenaSparseNode::Branch(nb) && {
+        &&& nb.wf()
+        &&& nb.state is Dirty
+        &&& nb.branch_masks == ob.branch_masks
+        &&& forall|i: nat| #[trigger] nb.child_at(i) == if i == nib { None } else { ob.child_at(i) }
+    }
+    &&& p != b ==> a1.nodes_view()[p] == a.nodes_view()[p].with_state(ArenaSparseNodeState::Dirty)
+    &&& forall|i: nat| #[trigger] a1.nodes_view().contains_key(i) && i != p && i != b
+        ==> a1.nodes_view()[i] == a.nodes_view()[i]
+}
+
+/// Removing a set bit lowers every later count by one.
+proof fn lemma_popc_remove(m1: u16, m2: u16, nib: nat, j: nat)
+    requires
+        forall|i: nat| #[trigger] bit(m2, i) <==> (bit(m1, i) && i != nib),
+    ensures
+        popc_below(m1, j) == popc_below(m2, j) + (if nib < j && bit(m1, nib) { 1nat } else { 0nat }),
+    decreases j,
+{
+    if j > 0 {
+        lemma_popc_remove(m1, m2, nib, (j - 1) as nat);
+        assert(bit(m2, (j - 1) as nat) <==> (bit(m1, (j - 1) as nat) && (j - 1) as nat != nib));
+    }
+}
+
+/// Facts about the head, its parent and the parent's branch, from the labels and links.
+proof fn lemma_remove_facts(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>)
+    requires
+        a.wf(),
+        c.wf(),
+        c.entries().len() > 1,
+        remove_req(a, c),
+        trie_shape(a, dm),
+        stack_labeled(a, c.entries(), dm),
+    ensures
+        ({
+            let s = c.entries();
+            let h = s.last().idx().slot();
+            let p = s[s.len() - 2].idx().slot();
+            let b = parent_branch_slot(a, c);
+            let ob = a.nodes_view()[b].branch_spec();
+            &&& head_linked(a, c)
+            &&& pop_req(a, s)
+            &&& h != p && h != b
+            &&& a.nodes_view().contains_key(p) && a.nodes_view().contains_key(b)
+            &&& a.nodes_view()[p] is Branch || a.nodes_view()[p] is Extension
+            &&& branch_idx_spec(a, s[s.len() - 2].idx()) matches Some(x) && x.slot() == b
+            &&& head_nibble(c) < 16
+            &&& bit(ob.state_mask@, head_nibble(c))
+            &&& dm[b] == dm[p] + ext_key_len(a.nodes_view()[p])
+            &&& dm[h] == dm[b] + 1
+            &&& node_shape(a, dm, p) && node_shape(a, dm, b)
+        }),
+{
+    let s = c.entries();
+    let n = s.len();
+    assert(link_at(a, c, n - 1));
+    let h = s.last().idx().slot();
+    let pe = s[n - 2];
+    let p = pe.idx().slot();
+    let bi = branch_idx_spec(a, pe.idx())->Some_0;
+    let b = bi.slot();
+    let ob = a.nodes_view()[b].branch_spec();
+    let nib = head_nibble(c);
+    broadcast use axiom_nibbles;
+    c.lemma_wf();
+    assert(nibbles(c.path_spec()).len() >= s.last().plen());
+    assert(stack_labeled(a, s, dm));
+    assert(s[n - 1] == s.last());
+    assert(dm[h] == s.last().plen());
+    assert(dm[p] == pe.plen());
+    assert(pe.plen() < s.last().plen());
+    assert(node_shape(a, dm, p));
+    assert(node_shape(a, dm, b));
+    assert(ob.child_at(nib) == Some(BranchChild::revealed_spec(s.last().idx())));
+    alloy_trie::verus::mask::lemma_popc_below_strict(ob.state_mask@, nib, 16);
+    let k = alloy_trie::verus::mask::popc_below(ob.state_mask@, nib);
+    assert(child_shape(a, dm, b, small_items(ob.children)[k as int]));
+    a.lemma_dom_bound(h);
+    assert(small_items(ob.children)[k as int] == BranchChild::revealed_spec(s.last().idx()));
+    BranchChild::lemma_revealed_spec(s.last().idx());
+    assert(small_items(ob.children)[k as int].slot() == h);
+    assert(dm[h] == dm[b] + 1);
+    assert(head_linked(a, c));
+    assert(pop_req(a, s));
+    assert(bit(ob.state_mask@, nib));
+    assert(dm[b] == dm[p] + ext_key_len(a.nodes_view()[p]));
+}
+
+
+/// After the removal, the parent can be collapsed onto the remaining child.
+proof fn lemma_remove_collapse_req(
+    a: NodeArena,
+    a1: NodeArena,
+    c: ArenaCursor,
+    c1: ArenaCursor,
+    dm: IMap<nat, nat>,
+)
+    requires
+        a.wf(),
+        c.wf(),
+        c.entries().len() > 1,
+        remove_req(a, c),
+        trie_shape(a, dm),
+        stack_labeled(a, c.entries(), dm),
+        removed_from(a, a1, c, c1),
+        popc(a1.nodes_view()[parent_branch_slot(a, c)].branch_spec().state_mask@) == 1,
+    ensures
+        collapse_req(a1, c1),
+        head_linked(a1, c1),
+        c1.entries().len() > 0,
+{
+    lemma_remove_facts(a, c, dm);
+    let s = c.entries();
+    let n = s.len();
+    let h = s.last().idx().slot();
+    let pe = s[n - 2];
+    let p = pe.idx().slot();
+    let b = parent_branch_slot(a, c);
+    let ob = a.nodes_view()[b].branch_spec();
+    let nb = a1.nodes_view()[b].branch_spec();
+    let nib = head_nibble(c);
+    broadcast use axiom_nibbles;
+    c.lemma_wf();
+    a.lemma_dom_bound(h);
+    BranchChild::lemma_revealed_spec(s.last().idx());
+    assert(c1.entries().last() == pe);
+    assert(branch_idx_spec(a1, pe.idx()) == branch_idx_spec(a, pe.idx()));
+    // The remaining child is the sibling at the only other nibble.
+    assert forall|i: nat| #[trigger] bit(nb.state_mask@, i) <==> (bit(ob.state_mask@, i) && i != nib) by {
+        assert(nb.child_at(i) == if i == nib { None } else { ob.child_at(i) });
+    }
+    lemma_popc_remove(ob.state_mask@, nb.state_mask@, nib, 16);
+    let o = choose|i: nat| bit(nb.state_mask@, i);
+    assert(bit(nb.state_mask@, o)) by {
+        if !(exists|i: nat| bit(nb.state_mask@, i)) {
+            assert forall|j: nat| j <= 16 implies alloy_trie::verus::mask::popc_below(nb.state_mask@, j) == 0 by {
+                lemma_popc_zero(nb.state_mask@, j);
+            }
+        }
+    }
+    lemma_only_bit(nb.state_mask@, o);
+    assert(alloy_trie::verus::mask::popc_below(nb.state_mask@, o) == 0) by {
+        lemma_popc_below_only(nb.state_mask@, o, o);
+    }
+    let ch = small_items(nb.children)[0];
+    assert(nb.child_at(o) == Some(ch));
+    assert(ob.child_at(o) == Some(ch));
+    assert(!ch.is_blinded_spec());
+    alloy_trie::verus::mask::lemma_popc_below_strict(ob.state_mask@, o, 16);
+    let ko = alloy_trie::verus::mask::popc_below(ob.state_mask@, o);
+    assert(small_items(ob.children)[ko as int] == ch);
+    assert(child_shape(a, dm, b, ch));
+    let kh = alloy_trie::verus::mask::popc_below(ob.state_mask@, nib);
+    alloy_trie::verus::mask::lemma_popc_below_strict(ob.state_mask@, nib, 16);
+    assert(small_items(ob.children)[kh as int] == BranchChild::revealed_spec(s.last().idx()));
+    if ko < kh {
+        alloy_trie::verus::mask::lemma_popc_below_mono(ob.state_mask@, 0, 16);
+    }
+    assert(ko != kh) by {
+        if o < nib {
+            alloy_trie::verus::mask::lemma_popc_below_strict(ob.state_mask@, o, nib);
+        } else {
+            alloy_trie::verus::mask::lemma_popc_below_strict(ob.state_mask@, nib, o);
+        }
+    }
+    assert(small_items(ob.children)[ko as int].slot() != small_items(ob.children)[kh as int].slot());
+    assert(ch.slot() != h);
+    assert(node_shape(a, dm, ch.slot()));
+    if c1.entries().len() > 1 {
+        assert(link_at(a, c, n - 2));
+        let g = s[n - 3];
+        let pb = branch_idx_spec(a, g.idx())->Some_0.slot();
+        assert(stack_labeled(a, s, dm));
+        assert(dm[g.idx().slot()] == g.plen());
+        assert(g.plen() < pe.plen());
+        assert(node_shape(a, dm, g.idx().slot()));
+        assert(node_shape(a, dm, pb));
+        let gb = a.nodes_view()[pb].branch_spec();
+        let gn = nibbles(c.path_spec())[pe.plen() - 1] as nat;
+        alloy_trie::verus::mask::lemma_popc_below_strict(gb.state_mask@, gn, 16);
+        let kg = alloy_trie::verus::mask::popc_below(gb.state_mask@, gn);
+        assert(child_shape(a, dm, pb, small_items(gb.children)[kg as int]));
+        a.lemma_dom_bound(p);
+        BranchChild::lemma_revealed_spec(pe.idx());
+        assert(gb.child_at(gn) == Some(BranchChild::revealed_spec(pe.idx())));
+        assert(small_items(gb.children)[kg as int] == BranchChild::revealed_spec(pe.idx()));
+        assert(dm[p] == dm[pb] + 1);
+        assert(parent_branch_slot(a1, c1) == pb);
+        assert(a1.nodes_view()[pb] == a.nodes_view()[pb]);
+        assert(a1.nodes_view()[g.idx().slot()] == a.nodes_view()[g.idx().slot()]);
+    }
+}
+
+/// A mask with no set bits counts none.
+proof fn lemma_popc_zero(m: u16, j: nat)
+    requires
+        forall|i: nat| !bit(m, i),
+    ensures
+        alloy_trie::verus::mask::popc_below(m, j) == 0,
+    decreases j,
+{
+    if j > 0 {
+        lemma_popc_zero(m, (j - 1) as nat);
+    }
+}
+
+/// A mask whose only set bit is `o` counts none below it.
+proof fn lemma_popc_below_only(m: u16, o: nat, j: nat)
+    requires
+        forall|i: nat| #[trigger] bit(m, i) ==> i == o,
+        j <= o,
+    ensures
+        alloy_trie::verus::mask::popc_below(m, j) == 0,
+    decreases j,
+{
+    if j > 0 {
+        lemma_popc_below_only(m, o, (j - 1) as nat);
     }
 }
 
@@ -2779,7 +4126,7 @@ impl ArenaParallelSparseTrie {
             }
 
             // Normal collapse: the remaining child is a Leaf, Branch, or non-empty Subtrie.
-            Self::collapse_branch(
+            collapse_branch(
                 &mut self.upper_arena,
                 cursor,
                 &mut self.root,
@@ -3046,116 +4393,6 @@ impl ArenaParallelSparseTrie {
         }
     }
 
-    /// Creates a new leaf and a new branch that splits an existing child from the new leaf at
-    /// a divergence point. Returns the index of the new branch.
-    ///
-    /// `new_leaf_path` is the full remaining path for the new leaf (relative to the split
-    /// point's parent).
-    ///
-    /// The old child's key (leaf) or extension key is truncated to the suffix after the
-    /// divergence nibble and its state is set to dirty.
-    ///
-    /// The top of `stack` must be the leaf or branch being split. The top of stack will be the
-    /// newly created branch once this returns.
-    /// Returns `true` if the existing node was not already dirty (i.e., the split newly dirtied
-    /// it).
-    fn split_and_insert_leaf(
-        arena: &mut NodeArena,
-        cursor: &mut ArenaCursor,
-        root: &mut Index,
-        new_leaf_path: Nibbles,
-        value: &[u8],
-    ) -> bool {
-        let old_child_idx = cursor.head().expect("cursor must have head").index;
-        let old_child_short_key = arena[old_child_idx].short_key().expect("top of stack is a leaf");
-        let diverge_len = new_leaf_path.common_prefix_length(old_child_short_key);
-
-        trace!(
-            target: TRACE_TARGET,
-            path = ?cursor.head_path(),
-            ?new_leaf_path,
-            ?old_child_short_key,
-            diverge_len,
-            "Splitting node and inserting new leaf",
-        );
-
-        let old_child_nibble = old_child_short_key.get_unchecked(diverge_len);
-        let old_child_suffix = old_child_short_key.slice(diverge_len + 1..);
-
-        // Truncate the old child's key/extension key and mark it dirty.
-        // Track whether the existing node was not already dirty (a leaf that becomes newly dirty).
-        let old_child = mem::replace(&mut arena[old_child_idx], ArenaSparseNode::TakenSubtrie);
-        let newly_dirtied_existing = match old_child {
-            ArenaSparseNode::Leaf { value, state, .. } => {
-                let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                arena[old_child_idx] = ArenaSparseNode::Leaf {
-                    key: old_child_suffix,
-                    value,
-                    state: ArenaSparseNodeState::Dirty,
-                };
-                was_clean
-            }
-            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
-                if old_child_suffix.is_empty() {
-                    let branch = arena.remove(child).expect("extension child exists");
-                    arena[old_child_idx] = branch;
-                    *arena[old_child_idx].state_mut() = ArenaSparseNodeState::Dirty;
-                } else {
-                    arena[old_child_idx] = ArenaSparseNode::Extension {
-                        key: old_child_suffix,
-                        child: ExtensionChild::Revealed(child),
-                        state: ArenaSparseNodeState::Dirty,
-                    };
-                    *arena[child].state_mut() = ArenaSparseNodeState::Dirty;
-                }
-                // Branches don't contribute to num_dirty_leaves.
-                false
-            }
-            _ => unreachable!("split_and_insert_leaf called on non-Leaf/Extension node"),
-        };
-
-        let short_key = new_leaf_path.slice(..diverge_len);
-        let new_leaf_nibble = new_leaf_path.get_unchecked(diverge_len);
-        debug_assert_ne!(old_child_nibble, new_leaf_nibble);
-
-        let new_leaf_idx = arena.insert(ArenaSparseNode::Leaf {
-            state: ArenaSparseNodeState::Dirty,
-            key: new_leaf_path.slice(diverge_len + 1..),
-            value: value.to_vec(),
-        });
-
-        let (first_nibble, first_child, second_nibble, second_child) =
-            if old_child_nibble < new_leaf_nibble {
-                (old_child_nibble, old_child_idx, new_leaf_nibble, new_leaf_idx)
-            } else {
-                (new_leaf_nibble, new_leaf_idx, old_child_nibble, old_child_idx)
-            };
-
-        let state_mask = TrieMask::from_nibble(first_nibble) | TrieMask::from_nibble(second_nibble);
-        let mut children = SmallVec::new();
-        children.push(BranchChild::revealed(first_child));
-        children.push(BranchChild::revealed(second_child));
-
-        let branch_child_idx = arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
-            state: ArenaSparseNodeState::Dirty,
-            children,
-            state_mask,
-            branch_masks: BranchNodeMasks::default(),
-        }));
-        let new_branch_idx = if short_key.is_empty() {
-            branch_child_idx
-        } else {
-            arena.insert(ArenaSparseNode::Extension {
-                key: short_key,
-                child: ExtensionChild::Revealed(branch_child_idx),
-                state: ArenaSparseNodeState::Dirty,
-            })
-        };
-
-        cursor.replace_head_index(arena, root, new_branch_idx);
-        newly_dirtied_existing
-    }
-
     /// Performs a leaf upsert using a pre-computed [`SeekResult`] from
     /// [`ArenaCursor::seek`].
     ///
@@ -3200,17 +4437,7 @@ impl ArenaParallelSparseTrie {
             }
             SeekResult::RevealedLeaf => {
                 // RevealedLeaf guarantees the leaf's full path matches the target exactly.
-                let head_idx = head.index;
-                let was_clean =
-                    if let ArenaSparseNode::Leaf { value: v, state, .. } = &mut arena[head_idx] {
-                        v.clear();
-                        v.extend_from_slice(value);
-                        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                        *state = ArenaSparseNodeState::Dirty;
-                        was_clean
-                    } else {
-                        unreachable!("RevealedLeaf but cursor head is not a leaf")
-                    };
+                let was_clean = update_leaf_value(arena, head.index, value);
                 (
                     UpsertLeafResult::Updated,
                     SubtrieCounterDeltas {
@@ -3223,7 +4450,7 @@ impl ArenaParallelSparseTrie {
                 let full_path_from_head = full_path.slice(cursor.head_path_len()..);
 
                 let split_dirtied_existing =
-                    Self::split_and_insert_leaf(arena, cursor, root, full_path_from_head, value);
+                    split_and_insert_leaf(arena, cursor, root, full_path_from_head, value);
 
                 let result = if cursor.depth() >= 1 {
                     UpsertLeafResult::NewChild
@@ -3242,15 +4469,7 @@ impl ArenaParallelSparseTrie {
                 let head_idx = head.index;
 
                 let leaf_key = full_path.slice(cursor.head_logical_branch_path_len(arena) + 1..);
-                let new_leaf = arena.insert(ArenaSparseNode::Leaf {
-                    state: ArenaSparseNodeState::Dirty,
-                    key: leaf_key,
-                    value: value.to_vec(),
-                });
-
-                *node_state_mut(arena, head_idx) = ArenaSparseNodeState::Dirty;
-                let branch = branch_data_mut(arena, head_idx);
-                branch.set_child(child_nibble, BranchChild::revealed(new_leaf));
+                insert_leaf_child(arena, head_idx, child_nibble, leaf_key, value);
 
                 // Re-seek to position the cursor on the newly inserted leaf.
                 cursor.seek(arena, full_path);
@@ -3299,7 +4518,6 @@ impl ArenaParallelSparseTrie {
             }
             SeekResult::RevealedLeaf => {
                 // RevealedLeaf guarantees the leaf's full path matches the target exactly.
-                let head_idx = cursor.head().expect("cursor is non-empty").index;
                 let head_path = cursor.head_path();
 
                 trace!(
@@ -3355,47 +4573,8 @@ impl ArenaParallelSparseTrie {
                     }
                 }
 
-                // Check if the removed leaf was dirty before removing it.
-                let removed_was_dirty =
-                    matches!(arena[head_idx].state_ref(), Some(ArenaSparseNodeState::Dirty));
-
-                if cursor.depth() == 0 {
-                    // The leaf is the root — replace with EmptyRoot and reset the cursor
-                    // so subsequent iterations can call seek normally.
-                    arena.remove(head_idx);
-                    *root = arena
-                        .insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty });
-                    cursor.reset(arena, *root, head_path);
-                    return (
-                        RemoveLeafResult::Removed,
-                        SubtrieCounterDeltas {
-                            num_leaves_delta: -1,
-                            num_dirty_leaves_delta: -(removed_was_dirty as i64),
-                        },
-                    );
-                }
-
-                // Pop the leaf entry, propagating dirty state to the parent.
-                cursor.pop(arena);
-
-                // The parent must be a branch. Remove the leaf from it.
-                let parent_entry = cursor.head().expect("cursor is non-empty");
-                let parent_idx = parent_entry.index;
-                let child_nibble = head_path.last().expect("non-root leaf");
-
-                // Remove the leaf from the arena and from the parent's children.
-                arena.remove(head_idx);
-                *node_state_mut(arena, parent_idx) = ArenaSparseNodeState::Dirty;
-                let parent_branch = branch_data_mut(arena, parent_idx);
-                parent_branch.remove_child(child_nibble);
-
-                // If the branch now has only one child, collapse it. The blinded sibling
-                // case was already handled above before any mutations.
-                let collapse_dirtied_leaf = if parent_branch.state_mask.count_bits() == 1 {
-                    Self::collapse_branch(arena, cursor, root, updates)
-                } else {
-                    false
-                };
+                let (removed_was_dirty, collapse_dirtied_leaf) =
+                    remove_revealed_leaf(arena, cursor, root, updates);
                 (
                     RemoveLeafResult::Removed,
                     SubtrieCounterDeltas {
@@ -3483,166 +4662,6 @@ impl ArenaParallelSparseTrie {
             key: Self::nibbles_to_padded_b256(&sibling_path),
             parent: ProofV2TargetParent::new(cursor.parent_logical_branch_path(arena).len()),
         })
-    }
-
-    /// Collapses a branch node that has exactly one remaining revealed child. The branch's
-    /// extension key, the remaining child's nibble, and the child's own key or extension key are
-    /// concatenated to form the child's new key or extension key. The child then replaces the
-    /// branch in the grandparent (or becomes the new root).
-    ///
-    /// The caller must verify that the remaining child is not blinded before calling this function.
-    ///
-    /// The branch being collapsed must be the current cursor head. The cursor head will be
-    /// replaced with the remaining child which has taken its place.
-    /// Returns `true` if the collapse dirtied a surviving leaf that was not already dirty.
-    fn collapse_branch(
-        arena: &mut NodeArena,
-        cursor: &mut ArenaCursor,
-        root: &mut Index,
-        updates: &mut Option<SparseTrieUpdates>,
-    ) -> bool {
-        let branch_node_idx = cursor.head().expect("cursor is non-empty").index;
-        let branch_child_idx = branch_idx(arena, branch_node_idx).expect("cursor head is a branch");
-        let branch_path = cursor.head_path();
-        let branch = arena[branch_child_idx].branch_ref();
-        let remaining_nibble =
-            branch.state_mask.iter().next().expect("branch has at least one child");
-        let branch_short_key = arena[branch_node_idx].extension_key().copied().unwrap_or_default();
-
-        debug_assert_eq!(
-            branch.state_mask.count_bits(),
-            1,
-            "collapse_branch requires exactly 1 child"
-        );
-        debug_assert!(
-            !branch.children[0].is_blinded(),
-            "collapse_branch called with a blinded remaining child"
-        );
-
-        trace!(
-            target: TRACE_TARGET,
-            path = ?branch_path,
-            short_key = ?branch_short_key,
-            branch_masks = ?branch.branch_masks,
-            ?remaining_nibble,
-            "Collapsing single-child branch",
-        );
-
-        // Record the collapsed branch's logical path for trie update tracking if it
-        // was previously persisted in the DB trie.
-        if let Some(trie_updates) = updates.as_mut() &&
-            !branch.branch_masks.is_empty()
-        {
-            let logical_path = cursor.head_logical_branch_path(arena);
-            if !logical_path.is_empty() {
-                trie_updates.updated_nodes.remove(&logical_path);
-                trie_updates.removed_nodes.insert(logical_path);
-            }
-        }
-
-        // Build the prefix: extension key + remaining child's nibble.
-        let mut prefix = branch_short_key;
-        prefix.push_unchecked(remaining_nibble);
-
-        let child_idx = branch.children[0].revealed_index().expect("remaining child is revealed");
-
-        // Prepend the prefix to the child's key or extension key and mark dirty.
-        // Track whether a leaf was newly dirtied by this collapse.
-        let child = mem::replace(&mut arena[child_idx], ArenaSparseNode::TakenSubtrie);
-        let (replacement_idx, newly_dirtied_leaf) = match child {
-            ArenaSparseNode::Leaf { key, value, state } => {
-                let mut new_key = prefix;
-                new_key.extend(&key);
-                let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                arena[child_idx] = ArenaSparseNode::Leaf {
-                    key: new_key,
-                    state: ArenaSparseNodeState::Dirty,
-                    value,
-                };
-                (child_idx, was_clean)
-            }
-            ArenaSparseNode::Extension { key, child, .. } => {
-                let mut new_key = prefix;
-                new_key.extend(&key);
-                if let Some(index) = child.revealed_index() {
-                    *arena[index].state_mut() = ArenaSparseNodeState::Dirty;
-                }
-                arena[child_idx] = ArenaSparseNode::Extension {
-                    key: new_key,
-                    child,
-                    state: ArenaSparseNodeState::Dirty,
-                };
-                (child_idx, false)
-            }
-            ArenaSparseNode::Branch(branch) => {
-                let new_branch_idx = arena.insert(ArenaSparseNode::Branch(branch));
-                *arena[new_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
-                arena[child_idx] = ArenaSparseNode::Extension {
-                    key: prefix,
-                    child: ExtensionChild::Revealed(new_branch_idx),
-                    state: ArenaSparseNodeState::Dirty,
-                };
-                (child_idx, false)
-            }
-            ArenaSparseNode::Subtrie(mut subtrie) => {
-                subtrie.path = branch_path;
-                let root = subtrie.root;
-                let root_node =
-                    mem::replace(&mut subtrie.arena[root], ArenaSparseNode::TakenSubtrie);
-                match root_node {
-                    ArenaSparseNode::Branch(branch) => {
-                        let child = subtrie.arena.insert(ArenaSparseNode::Branch(branch));
-                        subtrie.arena[root] = ArenaSparseNode::Extension {
-                            key: prefix,
-                            child: ExtensionChild::Revealed(child),
-                            state: ArenaSparseNodeState::Dirty,
-                        };
-                        *subtrie.arena[child].state_mut() = ArenaSparseNodeState::Dirty;
-                    }
-                    ArenaSparseNode::Extension { key, child, .. } => {
-                        let mut new_key = prefix;
-                        new_key.extend(&key);
-                        if let Some(index) = child.revealed_index() {
-                            *subtrie.arena[index].state_mut() = ArenaSparseNodeState::Dirty;
-                        }
-                        subtrie.arena[root] = ArenaSparseNode::Extension {
-                            key: new_key,
-                            child,
-                            state: ArenaSparseNodeState::Dirty,
-                        };
-                    }
-                    ArenaSparseNode::Leaf { key, value, state } => {
-                        let mut new_key = prefix;
-                        new_key.extend(&key);
-                        let was_clean = !matches!(state, ArenaSparseNodeState::Dirty);
-                        subtrie.arena[root] = ArenaSparseNode::Leaf {
-                            key: new_key,
-                            value,
-                            state: ArenaSparseNodeState::Dirty,
-                        };
-                        if was_clean {
-                            subtrie.num_dirty_leaves += 1;
-                        }
-                    }
-                    _ => {
-                        unreachable!("subtrie root must be a Branch or Leaf during collapse_branch")
-                    }
-                }
-                arena[child_idx] = ArenaSparseNode::Subtrie(subtrie);
-                (child_idx, false)
-            }
-            _ => unreachable!("remaining child must be Leaf, Branch, Extension, or Subtrie"),
-        };
-
-        // Replace the branch with the remaining child in the grandparent (or root).
-        cursor.replace_head_index(arena, root, replacement_idx);
-
-        // Free the collapsed branch.
-        arena.remove(branch_node_idx);
-        if branch_node_idx != branch_child_idx {
-            arena.remove(branch_child_idx);
-        }
-        newly_dirtied_leaf
     }
 
     /// Counts the total leaves and dirty leaves in a subtree rooted at `idx`.

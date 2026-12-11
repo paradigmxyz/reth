@@ -417,7 +417,13 @@ impl ArenaSparseNode {
     }
 
     /// Returns the short key of the extension or leaf, or None.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r == match *self {
+                Self::Extension { key, .. } | Self::Leaf { key, .. } => Some(&key),
+                _ => None,
+            },
+    ))]
     pub(super) const fn short_key(&self) -> Option<&Nibbles> {
         match self {
             Self::Extension { key, .. } | Self::Leaf { key, .. } => Some(key),
