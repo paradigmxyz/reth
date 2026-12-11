@@ -687,11 +687,11 @@ ipnet = "2.11"
 
 [patch.crates-io]
 # reth-core
-reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "abe5abcb3364dea52f16407ae1bcb6aa09c86db4" }
-reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "abe5abcb3364dea52f16407ae1bcb6aa09c86db4" }
-reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "abe5abcb3364dea52f16407ae1bcb6aa09c86db4" }
-reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "abe5abcb3364dea52f16407ae1bcb6aa09c86db4" }
-reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "abe5abcb3364dea52f16407ae1bcb6aa09c86db4" }
+reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "1d3b710dd0b116784d08ac50c9a4f04088ce1ae7" }
+reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "1d3b710dd0b116784d08ac50c9a4f04088ce1ae7" }
+reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "1d3b710dd0b116784d08ac50c9a4f04088ce1ae7" }
+reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "1d3b710dd0b116784d08ac50c9a4f04088ce1ae7" }
+reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "1d3b710dd0b116784d08ac50c9a4f04088ce1ae7" }
 
 alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "281dba09cd029b893ef6929a0e842a3df2cc232a" }
 alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "281dba09cd029b893ef6929a0e842a3df2cc232a" }

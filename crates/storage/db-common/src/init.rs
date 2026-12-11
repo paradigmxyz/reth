@@ -391,17 +391,10 @@ where
 
     for (address, account) in alloc {
         let bytecode_hash = if let Some(code) = &account.code {
-            match Bytecode::new_raw_checked(code.clone()) {
-                Ok(bytecode) => {
-                    let hash = bytecode.hash_slow();
-                    contracts.insert(hash, bytecode);
-                    Some(hash)
-                }
-                Err(err) => {
-                    error!(%address, %err, "Failed to decode genesis bytecode.");
-                    return Err(DatabaseError::Other(err.to_string()).into());
-                }
-            }
+            let bytecode = Bytecode::from_stored(code.clone());
+            let hash = bytecode.hash_slow();
+            contracts.insert(hash, bytecode);
+            Some(hash)
         } else {
             None
         };
@@ -1063,8 +1056,7 @@ fn write_account_to_db<TX: DbTx + DbTxMut>(
     seen_bytecodes: &mut B256Set,
 ) -> Result<(), eyre::Error> {
     let bytecode_hash = if let Some(code) = &genesis_account.code {
-        let bytecode = Bytecode::new_raw_checked(code.clone())
-            .map_err(|e| eyre::eyre!("Invalid bytecode for {address}: {e}"))?;
+        let bytecode = Bytecode::from_stored(code.clone());
         let hash = bytecode.hash_slow();
         if seen_bytecodes.insert(hash) {
             tx.put::<tables::Bytecodes>(hash, bytecode)?;
@@ -1168,8 +1160,7 @@ where
     N: NodePrimitives,
 {
     let bytecode_hash = if let Some(code) = &genesis_account.code {
-        let bytecode = Bytecode::new_raw_checked(code.clone())
-            .map_err(|e| eyre::eyre!("Invalid bytecode for {address}: {e}"))?;
+        let bytecode = Bytecode::from_stored(code.clone());
         let hash = bytecode.hash_slow();
         if seen_bytecodes.insert(hash) {
             tx.put::<tables::Bytecodes>(hash, bytecode)?;
@@ -1413,6 +1404,7 @@ mod tests {
         HOLESKY_GENESIS_HASH, MAINNET_GENESIS_HASH, SEPOLIA_GENESIS_HASH,
     };
     use alloy_genesis::Genesis;
+    use alloy_primitives::Bytes;
     use reth_chainspec::{Chain, ChainSpec, HOLESKY, MAINNET, SEPOLIA};
     use reth_db::DatabaseEnv;
     use reth_db_api::{
@@ -1643,12 +1635,18 @@ mod tests {
         let genesis_only = Address::with_last_byte(4);
         let slot = B256::with_last_byte;
         let val = B256::with_last_byte;
+        let delegation = |version| {
+            let mut code = vec![0xef, 0x01, version];
+            code.extend_from_slice(Address::with_last_byte(0x42).as_slice());
+            Bytes::from(code)
+        };
 
         let genesis_alloc = BTreeMap::from([
             (
                 overlapping,
                 GenesisAccount {
                     balance: U256::from(1),
+                    code: Some(Bytes::from_static(&[0xef, 0x01, 0x00])),
                     storage: Some(BTreeMap::from([
                         // Overwritten by the dump.
                         (slot(1), val(0x11)),
@@ -1673,6 +1671,7 @@ mod tests {
                 genesis_only,
                 GenesisAccount {
                     balance: U256::from(9),
+                    code: Some(delegation(2)),
                     storage: Some(BTreeMap::from([(slot(8), val(0x18))])),
                     ..Default::default()
                 },
@@ -1683,6 +1682,7 @@ mod tests {
                 dump_only,
                 GenesisAccount {
                     balance: U256::from(5),
+                    code: Some(delegation(0)),
                     storage: Some(BTreeMap::from([(slot(5), val(0x25))])),
                     ..Default::default()
                 },
@@ -1691,6 +1691,7 @@ mod tests {
                 overlapping,
                 GenesisAccount {
                     balance: U256::from(2),
+                    code: Some(delegation(1)),
                     storage: Some(BTreeMap::from([
                         (slot(1), val(0x21)),
                         (slot(3), val(0x23)),
@@ -1701,7 +1702,14 @@ mod tests {
                 },
             ),
             // In the dump without storage: its genesis slot is not listed, so it stays.
-            (no_dump_storage, GenesisAccount { balance: U256::from(3), ..Default::default() }),
+            (
+                no_dump_storage,
+                GenesisAccount {
+                    balance: U256::from(3),
+                    code: Some(Bytes::from([delegation(0).as_ref(), &[0]].concat())),
+                    ..Default::default()
+                },
+            ),
         ]);
 
         // Genesis overlaid by the dump.
@@ -1728,7 +1736,7 @@ mod tests {
 
         let chain_spec = Arc::new(ChainSpec {
             chain: Chain::from_id(1),
-            genesis: Genesis { alloc: genesis_alloc, ..Default::default() },
+            genesis: Genesis { alloc: genesis_alloc.clone(), ..Default::default() },
             hardforks: Default::default(),
             paris_block_and_final_difficulty: None,
             deposit_contract: None,
@@ -1789,6 +1797,16 @@ mod tests {
                 collect_table_entries::<DatabaseEnv, tables::HashedAccounts>(tx).unwrap();
             assert_eq!(hashed_accounts.len(), expected_alloc.len());
 
+            for (address, account) in &expected_alloc {
+                let code = account.code.as_ref().unwrap();
+                let hash = keccak256(code);
+                let bytecode = tx.get::<tables::Bytecodes>(hash).unwrap().unwrap();
+                assert_eq!(bytecode.original_byte_slice(), code.as_ref());
+                assert_eq!(bytecode.hash_slow(), hash);
+                assert_eq!(bytecode.is_eip7702(), [dump_only, overlapping].contains(address));
+                assert_eq!(bytecode.is_ecdsa_disabled(), *address == overlapping);
+            }
+
             let plain_storage =
                 collect_table_entries::<DatabaseEnv, tables::PlainStorageState>(tx).unwrap();
             if settings.storage_v2 {
@@ -1810,14 +1828,16 @@ mod tests {
         // genesis block in history.
         {
             let provider = factory.provider().unwrap();
-            let genesis_account =
-                |balance| Some(Account { balance: U256::from(balance), ..Default::default() });
+            let genesis_account = |address| Some(Account::from(&genesis_alloc[&address]));
             assert_eq!(
                 reth_provider::ChangeSetReader::account_block_changeset(&provider, 10).unwrap(),
                 vec![
                     AccountBeforeTx { address: dump_only, info: None },
-                    AccountBeforeTx { address: overlapping, info: genesis_account(1) },
-                    AccountBeforeTx { address: no_dump_storage, info: genesis_account(0) },
+                    AccountBeforeTx { address: overlapping, info: genesis_account(overlapping) },
+                    AccountBeforeTx {
+                        address: no_dump_storage,
+                        info: genesis_account(no_dump_storage),
+                    },
                 ]
             );
             let pre_image = |address, key, value: B256| {
