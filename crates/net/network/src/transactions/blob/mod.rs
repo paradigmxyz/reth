@@ -7,5 +7,5 @@ mod fetcher;
 mod role;
 mod unverified;
 
-pub(crate) use custody::{fetch_delta_columns, MAX_DELTA_PROVIDERS};
+pub(crate) use custody::{fetch_missing_columns, MAX_CUSTODY_PROVIDERS};
 pub(crate) use fetcher::BlobFetcher;

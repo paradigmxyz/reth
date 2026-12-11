@@ -121,6 +121,10 @@ impl TxnManager {
 }
 
 #[cfg(feature = "read-tx-timeouts")]
+#[allow(
+    clippy::disallowed_types,
+    reason = "The timeout monitor stays native until its runtime migration."
+)]
 mod read_transactions {
     use crate::{
         environment::EnvPtr, error::mdbx_result, transaction::TransactionPtr,

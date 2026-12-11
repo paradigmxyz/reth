@@ -516,6 +516,14 @@ pub enum PageSize {
     Set(usize),
 }
 
+/// Returns the default database page size for this system: the OS page size, limited to the page
+/// sizes MDBX supports.
+pub fn default_page_size() -> usize {
+    // SAFETY: The function has no requirements. It reads the OS page size that MDBX stored when it
+    // was loaded.
+    unsafe { ffi::mdbx_default_pagesize() }
+}
+
 /// Statistics of page operations overall of all (running, completed and aborted) transactions
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageOps {

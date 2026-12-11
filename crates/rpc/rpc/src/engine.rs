@@ -3,7 +3,6 @@ use alloy_primitives::{Address, Bytes, B256, U256, U64};
 use alloy_rpc_types_eth::{
     state::StateOverride, BlockOverrides, EIP1186AccountProofResponse, Filter, Index, SyncStatus,
 };
-use alloy_serde::JsonStorageKey;
 use jsonrpsee::core::RpcResult as Result;
 use reth_primitives_traits::TxTy;
 use reth_rpc_api::{EngineEthApiServer, EthApiServer};
@@ -11,8 +10,8 @@ use reth_rpc_convert::RpcTxReq;
 /// Re-export for convenience
 pub use reth_rpc_engine_api::EngineApi;
 use reth_rpc_eth_api::{
-    EngineEthFilter, FullEthApiTypes, QueryLimits, RpcBlock, RpcHeader, RpcLog, RpcReceipt,
-    RpcTransaction,
+    BoundedProofTargets, BoundedStorageKeys, EngineEthFilter, FullEthApiTypes, QueryLimits,
+    RpcBlock, RpcHeader, RpcLog, RpcReceipt, RpcTransaction,
 };
 use tracing::Instrument;
 
@@ -165,7 +164,7 @@ where
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse> {
         self.eth.get_proof(address, keys, block_number).instrument(engine_span!()).await
@@ -174,7 +173,7 @@ where
     /// Handler for `eth_getMultiProof`
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> Result<Vec<EIP1186AccountProofResponse>> {
         self.eth.get_multi_proof(targets, block_number).instrument(engine_span!()).await

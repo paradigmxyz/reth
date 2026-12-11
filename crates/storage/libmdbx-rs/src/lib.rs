@@ -16,8 +16,8 @@ pub use crate::{
     cursor::{Cursor, Iter, IterDup},
     database::Database,
     environment::{
-        Environment, EnvironmentBuilder, EnvironmentKind, Geometry, HandleSlowReadersCallback,
-        HandleSlowReadersReturnCode, Info, PageSize, Stat,
+        default_page_size, Environment, EnvironmentBuilder, EnvironmentKind, Geometry,
+        HandleSlowReadersCallback, HandleSlowReadersReturnCode, Info, PageSize, Stat,
     },
     error::{Error, Result},
     flags::*,

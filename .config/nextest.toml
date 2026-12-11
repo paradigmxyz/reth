@@ -268,6 +268,7 @@ not (
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
     test(=transactions::tests::test_bad_blob_sidecar_not_cached_as_bad_import) or
     test(=transactions::tests::test_failed_request_retries_on_alternate_peer) or
     test(=transactions::tests::test_handle_incoming_transactions) or
@@ -671,6 +672,7 @@ not (
   )) or
   binary_id(=reth-trie-db::witness) or
   (binary_id(=reth::it) and (
+    test(=db::db_checkpoints_and_settings_before_static_file_repair) or
     test(=db::db_drop_clears_rocksdb_history) or
     test(=db::db_get_mdbx_packed_trie_keys) or
     test(=db::db_get_mdbx_raw_table_range) or
