@@ -19,7 +19,7 @@ impl Command {
     /// Returns database access rights required for the command.
     pub fn access_rights(&self) -> AccessRights {
         match &self.command {
-            Subcommands::Get { .. } => AccessRights::RO,
+            Subcommands::Get { .. } => AccessRights::RoInconsistent,
             Subcommands::Set(_) => AccessRights::RW,
         }
     }
