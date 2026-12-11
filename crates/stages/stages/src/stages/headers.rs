@@ -117,11 +117,11 @@ where
         self.is_etl_ready = false;
     }
 
-    // Returns the target of the download in progress, or the latest tip if there is none.
-    //
-    // A download keeps its target because the tip can move with every new block, and restarting
-    // the download each time would never let a long one finish. The zero hash means that no tip
-    // has been set yet, so it is not kept.
+    /// Returns the target of the download in progress, or the latest tip if there is none.
+    ///
+    /// A download keeps its target because the tip can move with every new block, and restarting
+    /// the download each time would never let a long one finish. The zero hash means that no tip
+    /// has been set yet, so it is not kept.
     fn sync_target(&self) -> SyncTarget {
         match &self.sync_gap {
             Some(gap) if gap.target != SyncTarget::Tip(B256::ZERO) => gap.target.clone(),
@@ -792,15 +792,15 @@ mod tests {
     // script is like one no peer has: it gets no target header and no batches.
     #[derive(Debug, Default)]
     struct ScriptedDownloader {
-        // Batches to serve for each target, highest headers first.
+        /// Batches to serve for each target, highest headers first.
         scripts: HashMap<B256, VecDeque<Vec<SealedHeader>>>,
-        // Batches left for the current target.
+        /// Batches left for the current target.
         batches: VecDeque<Vec<SealedHeader>>,
-        // Every target the stage set, in order.
+        /// Every target the stage set, in order.
         targets: Vec<B256>,
         // The lowest header served for the current target, unless a test sets it.
         progress: Option<BlockNumber>,
-        // Set after a batch, so the stage has to poll again for the next one.
+        /// Set after a batch, so the stage has to poll again for the next one.
         yielded: bool,
     }
 
@@ -838,8 +838,8 @@ mod tests {
         }
     }
 
-    // Seeds the database with headers up to block 100 and returns it with the headers from
-    // block 120 down to block 101, which the stage has to download.
+    /// Seeds the database with headers up to block 100 and returns it with the headers from
+    /// block 120 down to block 101, which the stage has to download.
     fn seed_scripted_gap() -> (HeadersTestRunner<TestHeaderDownloader>, ExecInput, Vec<SealedHeader>)
     {
         let mut runner = HeadersTestRunner::default();
@@ -858,7 +858,7 @@ mod tests {
         HeaderStage::new(runner.db().factory.clone(), downloader, tip, EtlConfig::default())
     }
 
-    // Polls the stage for `secs` seconds and asserts that it is still waiting on its download.
+    /// Polls the stage for `secs` seconds and asserts that it is still waiting on its download.
     async fn wait_pending(
         stage: &mut HeaderStage<ProviderFactory<MockNodeTypesWithDB>, ScriptedDownloader>,
         input: ExecInput,
@@ -905,8 +905,8 @@ mod tests {
         assert_eq!(stage.header_collector.len(), 20);
     }
 
-    // A target at or below the local head leaves nothing to collect, so a stall can still move
-    // the download to the latest tip.
+    /// A target at or below the local head leaves nothing to collect, so a stall can still move
+    /// the download to the latest tip.
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_moves_past_a_target_below_the_head() {
@@ -1029,7 +1029,7 @@ mod tests {
         }
     }
 
-    // A stalled download keeps its target while the tip stays, as there is nothing to move to.
+    /// A stalled download keeps its target while the tip stays, as there is nothing to move to.
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_keeps_its_target_while_the_tip_stays() {
@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(stage.downloader.targets, vec![tip]);
     }
 
-    // Until a tip is set there is no target to keep, so the stage takes the first tip at once.
+    /// Until a tip is set there is no target to keep, so the stage takes the first tip at once.
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn takes_the_first_tip_without_a_stall() {
