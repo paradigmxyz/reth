@@ -12,6 +12,11 @@ use super::{
     update_proofs::{leaves_full, node_parents, parents_ok, real_nodes, sub_inv, sub_inv_at},
     ArenaSparseNode, BranchChild, CopyFrame, ExtensionChild, Index, NodeArena,
 };
+use super::{
+    kv_proofs::{look, look_rank, LookRes},
+    root_proofs::{hid_fact, hid_ok, lemma_hid_at, lemma_hid_child, sub, view, Kv},
+};
+use alloy_trie::verus::mpt::is_nibbles;
 use alloy_trie::verus::{
     mask::{bit, lemma_bit_unset, lemma_popc_below_strict, lemma_popc_below_unset, popc, popc_below},
     rlp::{nibbles, rlp_node_bytes, small_items},
@@ -2476,6 +2481,428 @@ pub(super) proof fn lemma_fin_sub_inv(
         assert(super::update_proofs::real_node(a0.nodes_view()[g[x]]));
         lemma_fin_kind(a, a0, g, mk, x);
         lemma_fin_ref(a0, dm, pm, root, plen, a, mk, g, h, r, x);
+    }
+}
+
+/// The key `key` below the old node `y` reaches a stub's old node `oc` after the prefix `pre`:
+/// the copy reports the stub's reference there.
+pub(super) open spec fn stub_at(a0: NodeArena, dm: IMap<nat, nat>, y: nat, key: Seq<u8>, pre: Seq<u8>, oc: nat, res: LookRes) -> bool {
+    &&& pre.len() <= key.len()
+    &&& key.take(pre.len() as int) == pre
+    &&& res == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((key.skip(pre.len() as int), cached_bytes(a0.nodes_view()[oc]), 0))
+    &&& a0.nodes_view().contains_key(oc)
+    &&& !(a0.nodes_view()[oc] is EmptyRoot)
+    &&& dm[oc] == dm[y] + pre.len()
+    &&& forall|z: Seq<u8>| #[trigger] look(a0, y, pre + z) == look(a0, oc, z)
+}
+
+/// A key starting with nibble `j` looks up below a branch what the rest looks up below its child
+/// at `j`.
+pub(super) proof fn lemma_look_kid(a: NodeArena, y: nat, j: u8, c: nat, z: Seq<u8>)
+    requires
+        a.nodes_view().contains_key(y),
+        a.nodes_view()[y] is Branch,
+        a.nodes_view()[y].branch_spec().child_at(j as nat) matches Some(cc) && !cc.is_blinded_spec() && cc.slot() == c,
+    ensures
+        look(a, y, seq![j] + z) == look(a, c, z),
+{
+    let kz = seq![j] + z;
+    assert(kz[0] == j);
+    assert(kz.skip(1) =~= z);
+}
+
+/// A key starting with an extension's key looks up below it what the rest looks up below its
+/// revealed branch.
+pub(super) proof fn lemma_look_ext(a: NodeArena, y: nat, z: Seq<u8>)
+    requires
+        a.nodes_view().contains_key(y),
+        a.nodes_view()[y] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(b), .. }
+            && a.nodes_view().contains_key(b.slot()) && a.nodes_view()[b.slot()] is Branch,
+    ensures
+        look(a, y, ext_key_of(a.nodes_view()[y]) + z) == look(a, ext_child_idx(a, y).slot(), z),
+{
+    let ek = ext_key_of(a.nodes_view()[y]);
+    let kz = ek + z;
+    assert(kz.take(ek.len() as int) =~= ek);
+    assert(kz.skip(ek.len() as int) =~= z);
+}
+
+/// Composing a step below `y` (the prefix `p1`, to `c`) with a lookup prefix `p2` below `c`.
+pub(super) proof fn lemma_compose(a: NodeArena, y: nat, c: nat, c2: nat, key: Seq<u8>, p1: Seq<u8>, p2: Seq<u8>)
+    requires
+        forall|z: Seq<u8>| #[trigger] look(a, y, p1 + z) == look(a, c, z),
+        forall|z: Seq<u8>| #[trigger] look(a, c, p2 + z) == look(a, c2, z),
+        p1.len() <= key.len(),
+        key.take(p1.len() as int) == p1,
+        p2.len() <= key.skip(p1.len() as int).len(),
+        key.skip(p1.len() as int).take(p2.len() as int) == p2,
+    ensures
+        forall|z: Seq<u8>| #[trigger] look(a, y, (p1 + p2) + z) == look(a, c2, z),
+        (p1 + p2).len() <= key.len(),
+        key.take((p1 + p2).len() as int) == p1 + p2,
+        key.skip((p1 + p2).len() as int) == key.skip(p1.len() as int).skip(p2.len() as int),
+{
+    assert forall|z: Seq<u8>| #[trigger] look(a, y, (p1 + p2) + z) == look(a, c2, z) by {
+        assert((p1 + p2) + z =~= p1 + (p2 + z));
+        assert(look(a, y, p1 + (p2 + z)) == look(a, c, p2 + z));
+    }
+    assert(key.take((p1 + p2).len() as int) =~= p1 + p2);
+    assert(key.skip((p1 + p2).len() as int) =~= key.skip(p1.len() as int).skip(p2.len() as int));
+}
+
+/// A key looks up in a finished copy what it looked up in the old trie, or the copy has a stub where
+/// the old trie had the node `w.1`, `w.0` below `x`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(100)]
+pub(super) proof fn lemma_fin_look(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+    x: nat,
+    key: Seq<u8>,
+) -> (w: (Seq<u8>, nat, bool))
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+        a.nodes_view().contains_key(x),
+    ensures
+        !w.2 ==> look(a, x, key) == look(a0, g[x], key),
+        w.2 ==> stub_at(a0, dm, g[x], key, w.0, w.1, look(a, x, key)),
+    decreases key.len(), look_rank(a, x),
+{
+    let y = g[x];
+    assert(a0.nodes_view().contains_key(y));
+    assert(node_shape(a0, dm, y));
+    assert(nrel_fin(a, a0, g, mk, x));
+    match a0.nodes_view()[y] {
+        ArenaSparseNode::Branch(mb) => {
+            let nb = a.nodes_view()[x].branch_spec();
+            if key.len() == 0 || !bit(mb.state_mask@, key[0] as nat) {
+                (Seq::empty(), 0, false)
+            } else {
+                let j = key[0] as nat;
+                let oc = mb.child_at(j)->Some_0;
+                let nc = nb.child_at(j)->Some_0;
+                lemma_popc_below_strict(mb.state_mask@, j, 16);
+                let kk = popc_below(mb.state_mask@, j) as int;
+                assert(child_shape(a0, dm, y, small_items(mb.children)[kk]));
+                let pre1 = key.take(1);
+                assert(pre1 =~= seq![key[0]]);
+                if oc.is_blinded_spec() {
+                    (Seq::empty(), 0, false)
+                } else {
+                    assert forall|z: Seq<u8>| #[trigger] look(a0, y, pre1 + z) == look(a0, oc.slot(), z) by {
+                        lemma_look_kid(a0, y, key[0], oc.slot(), z);
+                    }
+                    if nc.is_blinded_spec() {
+                        assert(a0.nodes_view().contains_key(oc.slot()));
+                        (pre1, oc.slot(), true)
+                    } else {
+                        let c = nc.slot();
+                        assert(a.nodes_view().contains_key(c));
+                        let w2 = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, c, key.skip(1));
+                        if !w2.2 {
+                            (Seq::empty(), 0, false)
+                        } else {
+                            lemma_compose(a0, y, oc.slot(), w2.1, key, pre1, w2.0);
+                            (pre1 + w2.0, w2.1, true)
+                        }
+                    }
+                }
+            }
+        },
+        ArenaSparseNode::Extension { key: ek0, child: ExtensionChild::Revealed(b), .. } => {
+            let ek = nibbles(ek0);
+            let c = match a.nodes_view()[x] {
+                ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => c,
+                _ => arbitrary(),
+            };
+            if key.len() >= ek.len() && key.take(ek.len() as int) == ek {
+                assert(a.nodes_view().contains_key(c.slot()));
+                assert(nrel_fin(a, a0, g, mk, c.slot()));
+                assert(a0.nodes_view()[b.slot()] is Branch);
+                let w2 = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, c.slot(), key.skip(ek.len() as int));
+                if !w2.2 {
+                    (Seq::empty(), 0, false)
+                } else {
+                    assert forall|z: Seq<u8>| #[trigger] look(a0, y, ek + z) == look(a0, b.slot(), z) by {
+                        lemma_look_ext(a0, y, z);
+                    }
+                    lemma_compose(a0, y, b.slot(), w2.1, key, ek, w2.0);
+                    (ek + w2.0, w2.1, true)
+                }
+            } else {
+                (Seq::empty(), 0, false)
+            }
+        },
+        _ => (Seq::empty(), 0, false),
+    }
+}
+
+/// A hidden key's lookup is fixed by the prefix that reaches the hiding node: every key with that
+/// prefix is hidden by the same node.
+pub(super) proof fn lemma_look_prefix(a: NodeArena, i: nat, key: Seq<u8>)
+    requires
+        look(a, i, key) is Err,
+        look(a, i, key)->Err_0.2 < 2,
+    ensures
+        ({
+            let e = look(a, i, key)->Err_0;
+            let pre = key.take(key.len() - e.0.len());
+            &&& e.0.len() <= key.len()
+            &&& key == pre + e.0
+            &&& forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2))
+        }),
+    decreases key.len(), look_rank(a, i),
+{
+    super::root_proofs::lemma_look_rest(a, i, key);
+    let e = look(a, i, key)->Err_0;
+    let pre = key.take(key.len() - e.0.len());
+    assert(key =~= pre + e.0);
+    match a.nodes_view()[i] {
+        ArenaSparseNode::Extension { key: k, child, .. } => {
+            let ek = nibbles(k);
+            match child {
+                ExtensionChild::Revealed(b) => {
+                    let rest = key.skip(ek.len() as int);
+                    lemma_look_prefix(a, b.slot(), rest);
+                    let pre2 = rest.take(rest.len() - e.0.len());
+                    assert(pre =~= ek + pre2);
+                    assert forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)) by {
+                        assert(pre + z =~= ek + (pre2 + z));
+                        lemma_look_ext(a, i, pre2 + z);
+                        assert(look(a, b.slot(), pre2 + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)));
+                    }
+                },
+                ExtensionChild::Blinded(_) => {
+                    assert(pre =~= ek);
+                    assert forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)) by {
+                        assert((pre + z).take(ek.len() as int) =~= ek);
+                        assert((pre + z).skip(ek.len() as int) =~= z);
+                    }
+                },
+            }
+        },
+        ArenaSparseNode::Branch(br) => {
+            let c = br.child_at(key[0] as nat)->Some_0;
+            let pre1 = key.take(1);
+            assert(pre1 =~= seq![key[0]]);
+            if c.is_blinded_spec() {
+                assert(pre =~= pre1);
+                assert forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)) by {
+                    assert((pre + z)[0] == key[0]);
+                    assert((pre + z).skip(1) =~= z);
+                }
+            } else {
+                let rest = key.skip(1);
+                lemma_look_prefix(a, c.slot(), rest);
+                let pre2 = rest.take(rest.len() - e.0.len());
+                assert(pre =~= pre1 + pre2);
+                assert forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)) by {
+                    assert(pre + z =~= pre1 + (pre2 + z));
+                    lemma_look_kid(a, i, key[0], c.slot(), pre2 + z);
+                    assert(look(a, c.slot(), pre2 + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)));
+                }
+            }
+        },
+        ArenaSparseNode::Subtrie(_) => {
+            assert(pre =~= Seq::<u8>::empty());
+            assert forall|z: Seq<u8>| #[trigger] look(a, i, pre + z) == Err::<Option<Seq<u8>>, (Seq<u8>, Seq<u8>, u8)>((z, e.1, e.2)) by {
+                assert(pre + z =~= z);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// With the outside map `n` holding the right references for the hidden nodes, so does the map
+/// `view(a, i, n)` the trie holds, and that map is its own view.
+pub(super) proof fn lemma_view_self(a: NodeArena, i: nat, n: Kv, l: nat)
+    requires
+        hid_ok(a, i, n, l),
+    ensures
+        hid_ok(a, i, view(a, i, n), l),
+        view(a, i, view(a, i, n)) == view(a, i, n),
+{
+    let m = view(a, i, n);
+    assert forall|k: Seq<u8>| k.len() == l && is_nibbles(k) && (#[trigger] look(a, i, k)) is Err
+        implies hid_fact(m, k, look(a, i, k)->Err_0) by {
+        let e = look(a, i, k)->Err_0;
+        assert(hid_fact(n, k, e));
+        lemma_look_prefix(a, i, k);
+        let pre = k.take(k.len() - e.0.len());
+        assert(is_nibbles(pre)) by {
+            assert forall|t: int| 0 <= t < pre.len() implies pre[t] < 16 by {
+                assert(pre[t] == k[t]);
+            }
+        }
+        lemma_hid_at(a, i, n, l, pre, e.1, e.2);
+    }
+    assert(view(a, i, m) =~= m);
+}
+
+/// A finished copy holds the same map as the old trie, and its stubs hold the references of the
+/// keys below them.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+pub(super) proof fn lemma_fin_view(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: nat,
+    n: Kv,
+)
+    requires
+        fin(a0, dm, pm, root, plen, a, mk, g, h, r),
+        hid_ok(a0, root, n, (64 - plen) as nat),
+    ensures
+        hid_ok(a, r, view(a0, root, n), (64 - plen) as nat),
+        view(a, r, view(a0, root, n)) == view(a0, root, n),
+{
+    let l = (64 - plen) as nat;
+    let m = view(a0, root, n);
+    lemma_view_self(a0, root, n, l);
+    assert(sub_inv_at(a0, dm, pm, root, plen));
+    assert forall|k: Seq<u8>| #[trigger] look(a, r, k) is Ok implies look(a, r, k) == look(a0, root, k) by {
+        let w = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, r, k);
+    }
+    assert forall|k: Seq<u8>| #[trigger] view(a, r, m).contains_key(k) == m.contains_key(k) by {
+        let w = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, r, k);
+    }
+    assert forall|k: Seq<u8>| view(a, r, m).contains_key(k) implies #[trigger] view(a, r, m)[k] == m[k] by {
+        let w = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, r, k);
+    }
+    assert(view(a, r, m) =~= m);
+    assert forall|k: Seq<u8>| k.len() == l && is_nibbles(k) && (#[trigger] look(a, r, k)) is Err
+        implies hid_fact(m, k, look(a, r, k)->Err_0) by {
+        let w = lemma_fin_look(a0, dm, pm, root, plen, a, mk, g, h, r, r, k);
+        if w.2 {
+            lemma_fin_stub(a0, dm, pm, root, plen, n, k, w.0, w.1);
+        }
+    }
+}
+
+/// A stub below the old root, after the prefix `pre` of the key `k`, holds the reference of the
+/// keys of `view(a0, root, n)` below it.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_fin_stub(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    n: Kv,
+    k: Seq<u8>,
+    pre: Seq<u8>,
+    oc: nat,
+)
+    requires
+        sub_inv_at(a0, dm, pm, root, plen),
+        all_cached(a0),
+        hid_ok(a0, root, n, (64 - plen) as nat),
+        k.len() == 64 - plen,
+        is_nibbles(k),
+        stub_at(a0, dm, root, k, pre, oc, Err((k.skip(pre.len() as int), cached_bytes(a0.nodes_view()[oc]), 0))),
+    ensures
+        hid_fact(view(a0, root, n), k, (k.skip(pre.len() as int), cached_bytes(a0.nodes_view()[oc]), 0)),
+{
+    let l = (64 - plen) as nat;
+    let m = view(a0, root, n);
+    lemma_view_self(a0, root, n, l);
+    let rest = k.skip(pre.len() as int);
+    assert(k.take(k.len() - rest.len()) == pre);
+    assert(is_nibbles(pre)) by {
+        assert forall|t: int| 0 <= t < pre.len() implies pre[t] < 16 by {
+            assert(pre[t] == k[t]);
+        }
+    }
+    lemma_hid_child(a0, root, oc, m, l, pre);
+    let sm = sub(m, pre);
+    assert(dm[oc] == plen + pre.len());
+    assert(super::root_proofs::ref_req(a0, dm, oc, sm));
+    super::root_proofs::lemma_ref_mpt(a0, dm, oc, sm);
+    assert(view(a0, oc, sm) =~= sm) by {
+        assert forall|z: Seq<u8>| #[trigger] view(a0, oc, sm).contains_key(z) == sm.contains_key(z) by {
+            assert(look(a0, root, pre + z) == look(a0, oc, z));
+        }
+        assert forall|z: Seq<u8>| view(a0, oc, sm).contains_key(z) implies #[trigger] view(a0, oc, sm)[z] == sm[z] by {
+            assert(look(a0, root, pre + z) == look(a0, oc, z));
+        }
+    }
+    assert(is_cached(a0.nodes_view()[oc]));
+    assert(cached_bytes(a0.nodes_view()[oc]) == ref_spec(a0, dm, oc));
+}
+
+/// Every blinded child of a branch in `a` is marked in `mk`.
+pub(super) open spec fn all_marked(a: NodeArena, mk: BlindedMarks) -> bool {
+    forall|x: nat, k: int| #[trigger] a.nodes_view().contains_key(x) && a.nodes_view()[x] is Branch
+        && 0 <= k < small_items(a.nodes_view()[x].branch_spec().children).len()
+        && (#[trigger] small_items(a.nodes_view()[x].branch_spec().children)[k]).is_blinded_spec()
+        ==> mk.has(small_items(a.nodes_view()[x].branch_spec().children)[k].slot())
+}
+
+/// What [`super::copy_retained`] ensures: the copy `a` of the subtrie at `root` in `a0` keeps the
+/// subtrie invariant, holds the same key/value map with the stubs holding the references of the
+/// keys below them, keeps the blinded children's references, and marks every blinded child.
+pub(super) open spec fn copy_ens(a0: NodeArena, root: Index, plen: nat, a: NodeArena, new_root: Index, mk: BlindedMarks) -> bool {
+    &&& a.wf()
+    &&& sub_inv(a, new_root, plen)
+    &&& forall|n: Kv| #[trigger] hid_ok(a0, root.slot(), n, (64 - plen) as nat) ==> {
+        &&& hid_ok(a, new_root.slot(), view(a0, root.slot(), n), (64 - plen) as nat)
+        &&& view(a, new_root.slot(), view(a0, root.slot(), n)) == view(a0, root.slot(), n)
+    }
+    &&& blinded_le(a0, a)
+    &&& all_marked(a, mk)
+}
+
+/// A finished copy is what [`super::copy_retained`] ensures.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_copy_ens(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: Index,
+    plen: nat,
+    a: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    r: Index,
+)
+    requires
+        fin(a0, dm, pm, root.slot(), plen, a, mk, g, h, r.slot()),
+    ensures
+        copy_ens(a0, root, plen, a, r, mk),
+{
+    lemma_fin_sub_inv(a0, dm, pm, root.slot(), plen, a, mk, g, h, r.slot());
+    super::update_proofs::lemma_sub_some(a, dm_of(a, g, dm), pm_of(a, g, h, pm, root.slot()), r, plen);
+    assert forall|n: Kv| #[trigger] hid_ok(a0, root.slot(), n, (64 - plen) as nat) implies {
+        &&& hid_ok(a, r.slot(), view(a0, root.slot(), n), (64 - plen) as nat)
+        &&& view(a, r.slot(), view(a0, root.slot(), n)) == view(a0, root.slot(), n)
+    } by {
+        lemma_fin_view(a0, dm, pm, root.slot(), plen, a, mk, g, h, r.slot(), n);
+    }
+    assert forall|x: nat, k: int| #[trigger] a.nodes_view().contains_key(x) && a.nodes_view()[x] is Branch
+        && 0 <= k < small_items(a.nodes_view()[x].branch_spec().children).len()
+        && (#[trigger] small_items(a.nodes_view()[x].branch_spec().children)[k]).is_blinded_spec()
+        implies mk.has(small_items(a.nodes_view()[x].branch_spec().children)[k].slot()) by {
+        assert(nrel_fin(a, a0, g, mk, x));
+        assert(a0.nodes_view().contains_key(g[x]));
+        assert(super::update_proofs::real_node(a0.nodes_view()[g[x]]));
+        lemma_fin_kind(a, a0, g, mk, x);
+        lemma_fin_dense(a0, dm, pm, root.slot(), plen, a, mk, g, h, r.slot(), x, k);
     }
 }
 
