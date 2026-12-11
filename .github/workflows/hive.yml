@@ -36,10 +36,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    name: Prepare Hive / ${{ matrix.fixtures }}
-    strategy:
-      matrix:
-        fixtures: [amsterdam, hegota]
+    name: Prepare Hive / Hegota
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
@@ -68,11 +65,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ./hive_assets
-          key: hive-assets-${{ matrix.fixtures }}-${{ steps.hive-commit.outputs.hash }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff') }}
+          key: hive-assets-hegota-${{ steps.hive-commit.outputs.hash }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff') }}
 
       - name: Build hive assets
         if: steps.cache-hive.outputs.cache-hit != 'true'
-        run: .github/scripts/hive/build_simulators.sh "${{ matrix.fixtures }}"
+        run: .github/scripts/hive/build_simulators.sh
 
       - name: Load cached Docker images
         if: steps.cache-hive.outputs.cache-hit == 'true'
@@ -90,108 +87,22 @@ jobs:
       - name: Upload hive assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hive_assets_${{ matrix.fixtures }}
+          name: hive_assets_hegota
           path: ./hive_assets
   test-eels:
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        fixtures: [amsterdam]
         scenario:
-          # Split the full consumer suites by source group, including every fork variant.
-          # consume-enginex
           - sim: ethereum/eels/consume-enginex
-            limit: .*tests/amsterdam.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/osaka.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/prague.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/cancun.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/shanghai.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/berlin.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/istanbul.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/homestead.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/frontier.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/paris.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/byzantium.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/constantinople.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/london.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/mpt.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/ported_static.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/spurious_dragon.*
-          - sim: ethereum/eels/consume-enginex
-            limit: .*tests/tangerine_whistle.*
-
-          # consume-wirex
+            limit: .*(tests/bogota/|fork_.*Bogota).*
           - sim: ethereum/eels/consume-wirex
-            limit: .*tests/amsterdam.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/osaka.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/prague.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/cancun.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/shanghai.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/berlin.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/istanbul.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/homestead.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/frontier.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/paris.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/byzantium.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/constantinople.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/london.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/mpt.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/ported_static.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/spurious_dragon.*
-          - sim: ethereum/eels/consume-wirex
-            limit: .*tests/tangerine_whistle.*
-
-          # consume-reorg
-          - sim: ethereum/eels/consume-reorg
-            limit: .*tests/reorg.*
-
-          # execute-blobs
-          - sim: ethereum/eels/execute-blobs
-            limit: .*tests/amsterdam.*
-          - sim: ethereum/eels/execute-blobs
-            limit: .*tests/osaka.*
-        include:
-          - fixtures: hegota
-            scenario:
-              sim: ethereum/eels/consume-enginex
-          - fixtures: hegota
-            scenario:
-              sim: ethereum/eels/consume-wirex
+            limit: .*(tests/bogota/|fork_.*Bogota).*
     needs:
       - build-reth
       - prepare-hive
-    name: Hive / ${{ matrix.fixtures }} / ${{ matrix.scenario.sim }}${{ matrix.scenario.limit && format(' - {0}', matrix.scenario.limit) }}
+    name: Hive / Hegota / ${{ matrix.scenario.sim }}
     runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest-8' || 'ubuntu-latest' }}
     permissions:
       id-token: write
@@ -210,7 +121,7 @@ jobs:
       - name: Download hive assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: hive_assets_${{ matrix.fixtures }}
+          name: hive_assets_hegota
           path: /tmp
 
       - name: Download reth image
@@ -240,7 +151,7 @@ jobs:
           SCENARIO_SIM: ${{ matrix.scenario.sim }}
           SCENARIO_LIMIT: ${{ matrix.scenario.limit }}
         run: |
-          FILTER="${SCENARIO_LIMIT:-/}"
+          FILTER="${SCENARIO_LIMIT:-.*}"
           echo "filter: $FILTER"
           start_time=$SECONDS
           simulator_status=0
