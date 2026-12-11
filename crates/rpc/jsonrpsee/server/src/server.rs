@@ -1356,8 +1356,8 @@ mod tests {
     ) {
         let body = [b"[".as_slice(), entries.join(b",".as_slice()).as_slice(), b"]"].concat();
         assert_eq!(
-            parse_batch(&body, max_len).unwrap_err().into_json(),
-            MethodResponse::error(Id::Null, expected).into_json()
+            parse_batch(&body, max_len).unwrap_err().try_into_json().unwrap(),
+            MethodResponse::error(Id::Null, expected).try_into_json().unwrap()
         );
     }
 
@@ -1395,8 +1395,10 @@ mod tests {
         let invalid = batch("0", max_len + 1);
         assert!(invalid.len() <= MAX_REQUEST_SIZE as usize);
         assert_eq!(
-            call(invalid).await.into_json(),
-            MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len)).into_json()
+            call(invalid).await.try_into_json().unwrap(),
+            MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len))
+                .try_into_json()
+                .unwrap()
         );
     }
 }
