@@ -1,6 +1,6 @@
 //! One leaf update on a subtrie's arena: seek its path, then insert, update or remove the leaf.
 //!
-//! Verus proves that each step keeps [`upd_inv`], the invariant of the leaf-update loop: the
+//! Verus proves that each step keeps `upd_inv`, the invariant of the leaf-update loop: the
 //! revealed nodes form a well-labelled tree and every cached node holds its MPT reference, except
 //! for nodes the cursor will dirty when it pops. Draining the cursor after the last update leaves
 //! the cache coherent, which is what [`super::hash_trie`] requires.
@@ -525,7 +525,7 @@ fn assert_room(arena: &NodeArena, n: usize) {
 /// Applies a subtrie's sorted leaf updates in order with [`apply_leaf_update`], adding each one's
 /// counter deltas or recording the proof it needs, then drains the cursor.
 ///
-/// Verus proves the loop keeps [`sub_inv`]: a subtrie whose revealed nodes form a labelled tree
+/// Verus proves the loop keeps `sub_inv`: a subtrie whose revealed nodes form a labelled tree
 /// with a coherent cache still does afterwards, which is what [`super::hash_trie`] requires and
 /// keeps.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
