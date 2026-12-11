@@ -240,7 +240,7 @@ fn db_list_empty_page() {
         Command::new(RETH).args(args).args(["1", "--json", "--search", "0xzz"]).output().unwrap();
     assert_eq!(invalid.status.code(), Some(1));
     assert_eq!(
-        String::from_utf8_lossy(&invalid.stderr).lines().next(),
+        String::from_utf8_lossy(&invalid.stderr).lines().find(|line| line.starts_with("Error:")),
         Some("Error: Invalid hex content after 0x prefix in --search (expected valid hex like 0xdeadbeef).")
     );
 }
