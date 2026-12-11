@@ -32,7 +32,7 @@ use alloy_consensus::{
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{
     keccak256,
-    map::{hash_map, AddressSet, B256Map, HashMap},
+    map::{hash_map, AddressMap, AddressSet, B256Map, HashMap},
     Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256,
 };
 use itertools::Itertools;
@@ -3417,24 +3417,69 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> StorageTrieWriter for DatabaseP
     }
 }
 
-impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvider<TX, N> {
-    #[allow(clippy::clone_on_copy)]
-    fn unwind_account_hashing<'a>(
-        &self,
-        changesets: impl Iterator<Item = &'a (BlockNumber, AccountBeforeTx)>,
-    ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
-        // Aggregate all block changesets and make a list of accounts that have been changed.
-        // Note that collecting and then reversing the order is necessary to ensure that the
-        // changes are applied in the correct order.
-        let hashed_accounts = changesets
-            .into_iter()
-            .map(|(_, e)| (keccak256(e.address), e.info.clone()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<BTreeMap<_, _>>();
+/// Number of entries from which the [`HashingWriter`] methods hash and sort on the rayon pool.
+///
+/// Smaller batches, such as the changes of a single block, are cheaper to process on the
+/// calling thread.
+const PARALLEL_HASHING_THRESHOLD: usize = 4096;
 
-        // Apply values to HashedState, and remove the account if it's None.
+/// Hashes the address of every account change and sorts the changes by hashed address.
+fn hash_and_sort_accounts(accounts: AddressMap<Option<Account>>) -> Vec<(B256, Option<Account>)> {
+    use reth_concurrency::sync::rayon::prelude::*;
+
+    let hash = |(address, account): (Address, Option<Account>)| (keccak256(address), account);
+    // Addresses are unique, so an unstable sort is deterministic.
+    if accounts.len() >= PARALLEL_HASHING_THRESHOLD {
+        let accounts = accounts.into_iter().collect::<Vec<_>>();
+        let mut hashed: Vec<_> = accounts.into_par_iter().map(hash).collect();
+        hashed.par_sort_unstable_by_key(|(hashed_address, _)| *hashed_address);
+        hashed
+    } else {
+        let mut hashed: Vec<_> = accounts.into_iter().map(hash).collect();
+        hashed.sort_unstable_by_key(|(hashed_address, _)| *hashed_address);
+        hashed
+    }
+}
+
+/// Hashes the slot of every `(hashed address, slot)` storage change in place and sorts the
+/// changes by hashed address and hashed slot.
+///
+/// The sort is stable, so changes to the same slot keep their input order.
+fn hash_and_sort_storage_slots(entries: &mut [(B256, StorageEntry)]) {
+    use reth_concurrency::sync::rayon::prelude::*;
+
+    let hash_slot = |(_, entry): &mut (B256, StorageEntry)| entry.key = keccak256(entry.key);
+    let sort_key = |(hashed_address, entry): &(B256, StorageEntry)| (*hashed_address, entry.key);
+    if entries.len() >= PARALLEL_HASHING_THRESHOLD {
+        entries.par_iter_mut().for_each(hash_slot);
+        entries.par_sort_by_key(sort_key);
+    } else {
+        entries.iter_mut().for_each(hash_slot);
+        entries.sort_by_key(sort_key);
+    }
+}
+
+/// Removes consecutive duplicates according to `same`, keeping the last element of each run.
+///
+/// This mirrors repeated map inserts, where the last value for a key wins.
+fn dedup_keep_last<T>(entries: &mut Vec<T>, same: impl Fn(&T, &T) -> bool) {
+    entries.dedup_by(|later, earlier| {
+        let duplicate = same(later, earlier);
+        if duplicate {
+            // `later` is removed, so move its value into the element that is kept.
+            core::mem::swap(later, earlier);
+        }
+        duplicate
+    });
+}
+
+impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
+    /// Writes account changes, sorted by hashed address and unique, to
+    /// [`tables::HashedAccounts`], removing accounts that are `None`.
+    fn write_hashed_accounts(
+        &self,
+        hashed_accounts: Vec<(B256, Option<Account>)>,
+    ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
         let mut hashed_accounts_cursor = self.tx.cursor_write::<tables::HashedAccounts>()?;
         for (hashed_address, account) in &hashed_accounts {
             if let Some(account) = account {
@@ -3443,8 +3488,56 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
                 hashed_accounts_cursor.delete_current()?;
             }
         }
+        // Building the map from sorted, unique entries is a linear bulk load.
+        Ok(hashed_accounts.into_iter().collect())
+    }
 
-        Ok(hashed_accounts)
+    /// Writes storage changes, sorted by `(hashed address, hashed slot)` and unique, to
+    /// [`tables::HashedStorages`], removing slots whose new value is zero.
+    ///
+    /// Returns the changed hashed slots of every hashed address.
+    fn write_hashed_storages(
+        &self,
+        hashed_storages: &[(B256, StorageEntry)],
+    ) -> ProviderResult<B256Map<BTreeSet<B256>>> {
+        let mut hashed_storage_cursor = self.tx.cursor_dup_write::<tables::HashedStorages>()?;
+        for (hashed_address, entry) in hashed_storages {
+            if let Some(existing) = hashed_storage_cursor
+                .seek_by_key_subkey(*hashed_address, entry.key)?
+                .filter(|existing| existing.key == entry.key)
+            {
+                if existing.value == entry.value && !entry.value.is_zero() {
+                    // The slot already holds the new value.
+                    continue;
+                }
+                hashed_storage_cursor.delete_current()?;
+            }
+
+            if !entry.value.is_zero() {
+                hashed_storage_cursor.upsert(*hashed_address, entry)?;
+            }
+        }
+
+        let mut hashed_storage_keys = B256Map::default();
+        for run in hashed_storages.chunk_by(|a, b| a.0 == b.0) {
+            hashed_storage_keys.insert(run[0].0, run.iter().map(|(_, entry)| entry.key).collect());
+        }
+        Ok(hashed_storage_keys)
+    }
+}
+
+impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvider<TX, N> {
+    #[allow(clippy::clone_on_copy)]
+    fn unwind_account_hashing<'a>(
+        &self,
+        changesets: impl Iterator<Item = &'a (BlockNumber, AccountBeforeTx)>,
+    ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
+        // The earliest changeset entry of an account holds the state to revert to.
+        let mut accounts = AddressMap::default();
+        for (_, entry) in changesets {
+            accounts.entry(entry.address).or_insert_with(|| entry.info.clone());
+        }
+        self.write_hashed_accounts(hash_and_sort_accounts(accounts))
     }
 
     fn unwind_account_hashing_range(
@@ -3459,52 +3552,28 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         &self,
         changesets: impl IntoIterator<Item = (Address, Option<Account>)>,
     ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
-        let mut hashed_accounts_cursor = self.tx.cursor_write::<tables::HashedAccounts>()?;
-        let hashed_accounts =
-            changesets.into_iter().map(|(ad, ac)| (keccak256(ad), ac)).collect::<BTreeMap<_, _>>();
-        for (hashed_address, account) in &hashed_accounts {
-            if let Some(account) = account {
-                hashed_accounts_cursor.upsert(*hashed_address, account)?;
-            } else if hashed_accounts_cursor.seek_exact(*hashed_address)?.is_some() {
-                hashed_accounts_cursor.delete_current()?;
-            }
-        }
-        Ok(hashed_accounts)
+        // A repeated address keeps its last account, like repeated map inserts.
+        let accounts = changesets.into_iter().collect();
+        self.write_hashed_accounts(hash_and_sort_accounts(accounts))
     }
 
     fn unwind_storage_hashing(
         &self,
         changesets: impl Iterator<Item = (BlockNumberAddress, StorageEntry)>,
     ) -> ProviderResult<B256Map<BTreeSet<B256>>> {
-        // Aggregate all block changesets and make list of accounts that have been changed.
+        // Changesets repeat the same few addresses across blocks, so hash each address once.
+        let mut hashed_addresses = AddressMap::<B256>::default();
         let mut hashed_storages = changesets
-            .into_iter()
-            .map(|(BlockNumberAddress((_, address)), storage_entry)| {
-                let hashed_key = keccak256(storage_entry.key);
-                (keccak256(address), hashed_key, storage_entry.value)
+            .map(|(BlockNumberAddress((_, address)), entry)| {
+                let hashed_address =
+                    *hashed_addresses.entry(address).or_insert_with(|| keccak256(address));
+                (hashed_address, entry)
             })
             .collect::<Vec<_>>();
-        hashed_storages.sort_by_key(|(ha, hk, _)| (*ha, *hk));
-
-        // Apply values to HashedState, and remove the account if it's None.
-        let mut hashed_storage_keys: B256Map<BTreeSet<B256>> =
-            B256Map::with_capacity_and_hasher(hashed_storages.len(), Default::default());
-        let mut hashed_storage = self.tx.cursor_dup_write::<tables::HashedStorages>()?;
-        for (hashed_address, key, value) in hashed_storages.into_iter().rev() {
-            hashed_storage_keys.entry(hashed_address).or_default().insert(key);
-
-            if hashed_storage
-                .seek_by_key_subkey(hashed_address, key)?
-                .is_some_and(|entry| entry.key == key)
-            {
-                hashed_storage.delete_current()?;
-            }
-
-            if !value.is_zero() {
-                hashed_storage.upsert(hashed_address, &StorageEntry { key, value })?;
-            }
-        }
-        Ok(hashed_storage_keys)
+        hash_and_sort_storage_slots(&mut hashed_storages);
+        // The earliest changeset entry of a slot holds the value to revert to.
+        hashed_storages.dedup_by_key(|(hashed_address, entry)| (*hashed_address, entry.key));
+        self.write_hashed_storages(&hashed_storages)
     }
 
     fn unwind_storage_hashing_range(
@@ -3519,41 +3588,34 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         &self,
         storages: impl IntoIterator<Item = (Address, impl IntoIterator<Item = StorageEntry>)>,
     ) -> ProviderResult<B256Map<BTreeSet<B256>>> {
-        // hash values
-        let hashed_storages =
-            storages.into_iter().fold(BTreeMap::new(), |mut map, (address, storage)| {
-                let storage = storage.into_iter().fold(BTreeMap::new(), |mut map, entry| {
-                    map.insert(keccak256(entry.key), entry.value);
-                    map
-                });
-                map.insert(keccak256(address), storage);
-                map
-            });
+        let mut storages = storages
+            .into_iter()
+            .map(|(address, storage)| (keccak256(address), storage.into_iter().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        // A repeated address replaces the earlier storage of that address as a whole.
+        storages.sort_by_key(|(hashed_address, _)| *hashed_address);
+        dedup_keep_last(&mut storages, |a, b| a.0 == b.0);
 
-        let hashed_storage_keys = hashed_storages
+        let empty_storages = storages
             .iter()
-            .map(|(hashed_address, entries)| (*hashed_address, entries.keys().copied().collect()))
-            .collect();
-
-        let mut hashed_storage_cursor = self.tx.cursor_dup_write::<tables::HashedStorages>()?;
-        // Hash the address and key and apply them to HashedStorage (if Storage is None
-        // just remove it);
-        hashed_storages.into_iter().try_for_each(|(hashed_address, storage)| {
-            storage.into_iter().try_for_each(|(key, value)| -> ProviderResult<()> {
-                if hashed_storage_cursor
-                    .seek_by_key_subkey(hashed_address, key)?
-                    .is_some_and(|entry| entry.key == key)
-                {
-                    hashed_storage_cursor.delete_current()?;
-                }
-
-                if !value.is_zero() {
-                    hashed_storage_cursor.upsert(hashed_address, &StorageEntry { key, value })?;
-                }
-                Ok(())
+            .filter(|(_, storage)| storage.is_empty())
+            .map(|(hashed_address, _)| *hashed_address)
+            .collect::<Vec<_>>();
+        let mut hashed_storages = storages
+            .into_iter()
+            .flat_map(|(hashed_address, storage)| {
+                storage.into_iter().map(move |entry| (hashed_address, entry))
             })
-        })?;
+            .collect::<Vec<_>>();
+        hash_and_sort_storage_slots(&mut hashed_storages);
+        // A repeated slot of an address keeps its last value.
+        dedup_keep_last(&mut hashed_storages, |a, b| a.0 == b.0 && a.1.key == b.1.key);
 
+        let mut hashed_storage_keys = self.write_hashed_storages(&hashed_storages)?;
+        // Addresses without storage entries are still reported, with no changed slots.
+        for hashed_address in empty_storages {
+            hashed_storage_keys.entry(hashed_address).or_default();
+        }
         Ok(hashed_storage_keys)
     }
 }
@@ -6326,5 +6388,313 @@ mod tests {
         assert_eq!(outcome.first_block(), 2);
         assert_eq!(outcome.len(), 1);
         assert_eq!(tx.get::<tables::PlainAccountState>(Address::ZERO).unwrap(), None);
+    }
+
+    fn hashed_accounts_table<TX: DbTx + 'static, N: NodeTypes>(
+        provider: &DatabaseProvider<TX, N>,
+    ) -> Vec<(B256, Account)> {
+        provider
+            .tx
+            .cursor_read::<tables::HashedAccounts>()
+            .unwrap()
+            .walk(None)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn hashed_storages_table<TX: DbTx + 'static, N: NodeTypes>(
+        provider: &DatabaseProvider<TX, N>,
+    ) -> Vec<(B256, StorageEntry)> {
+        provider
+            .tx
+            .cursor_dup_read::<tables::HashedStorages>()
+            .unwrap()
+            .walk(None)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Hashed storage as a map, the way the table holds it.
+    type StorageModel = BTreeMap<B256, BTreeMap<B256, U256>>;
+
+    /// The [`tables::HashedStorages`] rows that hold `model`, in table order.
+    fn storage_rows(model: &StorageModel) -> Vec<(B256, StorageEntry)> {
+        model
+            .iter()
+            .flat_map(|(hashed_address, slots)| {
+                slots.iter().map(|(key, value)| {
+                    (*hashed_address, StorageEntry { key: *key, value: *value })
+                })
+            })
+            .collect()
+    }
+
+    /// Applies one slot change to `model`: zero values delete the slot.
+    fn apply_slot(model: &mut StorageModel, hashed_address: B256, key: B256, value: U256) {
+        let slots = model.entry(hashed_address).or_default();
+        if value.is_zero() {
+            slots.remove(&key);
+        } else {
+            slots.insert(key, value);
+        }
+        if slots.is_empty() {
+            model.remove(&hashed_address);
+        }
+    }
+
+    fn account(nonce: u64) -> Account {
+        Account { nonce, ..Default::default() }
+    }
+
+    type AccountChangesets = Vec<(BlockNumber, AccountBeforeTx)>;
+    type StorageChangesets = Vec<(BlockNumberAddress, StorageEntry)>;
+
+    /// Deterministic changes with many repeated addresses and slots, zero values and deleted
+    /// accounts, large enough to take the parallel hashing path.
+    fn hashing_fixture() -> (AccountChangesets, StorageChangesets) {
+        let address = |i: u64| Address::from_word(keccak256(i.to_be_bytes()));
+        let slot = |i: u64| keccak256((i + 1_000_000).to_be_bytes());
+        let mut accounts = Vec::new();
+        let mut storages = Vec::new();
+        for block in 0..200u64 {
+            for i in 0..30u64 {
+                let n = block * 31 + i * 7;
+                let info = (n % 5 != 0).then(|| account(n));
+                accounts.push((block, AccountBeforeTx { address: address(n % 1_000), info }));
+            }
+            for a in 0..8u64 {
+                for i in 0..5u64 {
+                    let n = block * 13 + a * 11 + i;
+                    let value = U256::from(keccak256(n.to_be_bytes()).0[0] % 4);
+                    storages.push((
+                        BlockNumberAddress((block, address((block + a) % 20))),
+                        StorageEntry { key: slot(n % 97), value },
+                    ));
+                }
+            }
+        }
+        assert!(storages.len() > PARALLEL_HASHING_THRESHOLD);
+        (accounts, storages)
+    }
+
+    #[test]
+    fn insert_account_for_hashing_keeps_last_entry() {
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw().unwrap();
+        let (a, b, c) =
+            (Address::with_last_byte(1), Address::with_last_byte(2), Address::with_last_byte(3));
+        provider
+            .insert_account_for_hashing([(a, Some(account(1))), (b, Some(account(1)))])
+            .unwrap();
+
+        let result = provider
+            .insert_account_for_hashing([
+                (a, Some(account(2))),
+                (c, Some(account(1))),
+                (b, None),
+                (a, Some(account(3))),
+                (c, None),
+            ])
+            .unwrap();
+
+        let expected = BTreeMap::from([
+            (keccak256(a), Some(account(3))),
+            (keccak256(b), None),
+            (keccak256(c), None),
+        ]);
+        assert_eq!(result, expected);
+        assert_eq!(hashed_accounts_table(&provider), vec![(keccak256(a), account(3))]);
+    }
+
+    #[test]
+    fn unwind_account_hashing_keeps_earliest_entry() {
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw().unwrap();
+        let (a, b, c) =
+            (Address::with_last_byte(1), Address::with_last_byte(2), Address::with_last_byte(3));
+        provider
+            .insert_account_for_hashing([(a, Some(account(9))), (b, Some(account(9)))])
+            .unwrap();
+
+        // `a` changed in blocks 1 and 2, `b` was created in block 1 and `c` deleted in block 2.
+        let changesets = [
+            (1, AccountBeforeTx { address: a, info: Some(account(1)) }),
+            (1, AccountBeforeTx { address: b, info: None }),
+            (2, AccountBeforeTx { address: a, info: Some(account(2)) }),
+            (2, AccountBeforeTx { address: c, info: Some(account(5)) }),
+            (2, AccountBeforeTx { address: b, info: Some(account(4)) }),
+        ];
+        let result = provider.unwind_account_hashing(changesets.iter()).unwrap();
+
+        let expected = BTreeMap::from([
+            (keccak256(a), Some(account(1))),
+            (keccak256(b), None),
+            (keccak256(c), Some(account(5))),
+        ]);
+        assert_eq!(result, expected);
+        let mut table = vec![(keccak256(a), account(1)), (keccak256(c), account(5))];
+        table.sort_unstable_by_key(|(hashed_address, _)| *hashed_address);
+        assert_eq!(hashed_accounts_table(&provider), table);
+    }
+
+    #[test]
+    fn insert_storage_for_hashing_keeps_last_value() {
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw().unwrap();
+        let (a, b, c) =
+            (Address::with_last_byte(1), Address::with_last_byte(2), Address::with_last_byte(3));
+        let (s1, s2, s3) =
+            (B256::with_last_byte(1), B256::with_last_byte(2), B256::with_last_byte(3));
+        let entry = |key, value: u64| StorageEntry { key, value: U256::from(value) };
+        provider
+            .insert_storage_for_hashing([
+                (a, vec![entry(s1, 1), entry(s2, 1)]),
+                (b, vec![entry(s1, 1)]),
+            ])
+            .unwrap();
+
+        let result = provider
+            .insert_storage_for_hashing([
+                // Repeated slot: the last value wins. Zero deletes the slot.
+                (a, vec![entry(s1, 2), entry(s2, 0), entry(s3, 3), entry(s1, 4)]),
+                // An unchanged slot is kept.
+                (b, vec![entry(s1, 1)]),
+                // Storage of a repeated address is replaced as a whole.
+                (c, vec![entry(s1, 7)]),
+                (c, vec![entry(s2, 8)]),
+                // An address without entries is still reported.
+                (Address::with_last_byte(4), vec![]),
+            ])
+            .unwrap();
+
+        let expected = B256Map::from_iter([
+            (keccak256(a), BTreeSet::from([keccak256(s1), keccak256(s2), keccak256(s3)])),
+            (keccak256(b), BTreeSet::from([keccak256(s1)])),
+            (keccak256(c), BTreeSet::from([keccak256(s2)])),
+            (keccak256(Address::with_last_byte(4)), BTreeSet::new()),
+        ]);
+        assert_eq!(result, expected);
+
+        let mut model = StorageModel::new();
+        for (address, slot, value) in [(a, s1, 4), (a, s3, 3), (b, s1, 1), (c, s2, 8)] {
+            apply_slot(&mut model, keccak256(address), keccak256(slot), U256::from(value));
+        }
+        assert_eq!(hashed_storages_table(&provider), storage_rows(&model));
+    }
+
+    #[test]
+    fn unwind_storage_hashing_keeps_earliest_value() {
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw().unwrap();
+        let (a, b) = (Address::with_last_byte(1), Address::with_last_byte(2));
+        let (s1, s2, s3) =
+            (B256::with_last_byte(1), B256::with_last_byte(2), B256::with_last_byte(3));
+        let entry = |key, value: u64| StorageEntry { key, value: U256::from(value) };
+        provider
+            .insert_storage_for_hashing([
+                (a, vec![entry(s1, 9), entry(s2, 9)]),
+                (b, vec![entry(s1, 9)]),
+            ])
+            .unwrap();
+
+        let changesets = vec![
+            (BlockNumberAddress((1, a)), entry(s1, 1)),
+            // `s2` was created in block 1, so unwinding deletes it.
+            (BlockNumberAddress((1, a)), entry(s2, 0)),
+            (BlockNumberAddress((1, b)), entry(s1, 9)),
+            (BlockNumberAddress((2, a)), entry(s1, 2)),
+            (BlockNumberAddress((2, a)), entry(s2, 5)),
+            // `s3` was cleared in block 2, so unwinding restores it.
+            (BlockNumberAddress((2, a)), entry(s3, 3)),
+        ];
+        let result = provider.unwind_storage_hashing(changesets.into_iter()).unwrap();
+
+        let expected = B256Map::from_iter([
+            (keccak256(a), BTreeSet::from([keccak256(s1), keccak256(s2), keccak256(s3)])),
+            (keccak256(b), BTreeSet::from([keccak256(s1)])),
+        ]);
+        assert_eq!(result, expected);
+
+        let mut model = StorageModel::new();
+        for (address, slot, value) in [(a, s1, 1), (a, s3, 3), (b, s1, 9)] {
+            apply_slot(&mut model, keccak256(address), keccak256(slot), U256::from(value));
+        }
+        assert_eq!(hashed_storages_table(&provider), storage_rows(&model));
+    }
+
+    /// Compares the hashing writes against applying every change one by one in the order the
+    /// methods define: input order for inserts and reverse changeset order for unwinds.
+    #[test]
+    #[allow(clippy::clone_on_copy)]
+    fn hashing_writes_match_sequential_application() {
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw().unwrap();
+        let (account_changesets, storage_changesets) = hashing_fixture();
+
+        // Inserts: the last entry of a key wins.
+        let accounts =
+            account_changesets.iter().map(|(_, e)| (e.address, e.info.clone())).collect::<Vec<_>>();
+        let mut expected_accounts = BTreeMap::new();
+        for (address, info) in &accounts {
+            expected_accounts.insert(keccak256(address), info.clone());
+        }
+        assert_eq!(provider.insert_account_for_hashing(accounts).unwrap(), expected_accounts);
+        let mut account_table = expected_accounts
+            .iter()
+            .filter_map(|(hashed_address, info)| Some((*hashed_address, info.clone()?)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            hashed_accounts_table(&provider),
+            account_table.clone().into_iter().collect::<Vec<_>>()
+        );
+
+        let mut storages: Vec<(Address, Vec<StorageEntry>)> = Vec::new();
+        for (BlockNumberAddress((_, address)), entry) in &storage_changesets {
+            match storages.iter_mut().find(|(a, _)| a == address) {
+                Some((_, entries)) => entries.push(*entry),
+                None => storages.push((*address, vec![*entry])),
+            }
+        }
+        let mut model = StorageModel::new();
+        let mut expected_keys = B256Map::<BTreeSet<B256>>::default();
+        for (address, entries) in &storages {
+            for entry in entries {
+                let (hashed_address, key) = (keccak256(address), keccak256(entry.key));
+                apply_slot(&mut model, hashed_address, key, entry.value);
+                expected_keys.entry(hashed_address).or_default().insert(key);
+            }
+        }
+        assert_eq!(provider.insert_storage_for_hashing(storages).unwrap(), expected_keys);
+        assert_eq!(hashed_storages_table(&provider), storage_rows(&model));
+
+        // Unwinds: the earliest entry of a key wins.
+        let mut expected_accounts = BTreeMap::new();
+        for (_, entry) in account_changesets.iter().rev() {
+            let hashed_address = keccak256(entry.address);
+            expected_accounts.insert(hashed_address, entry.info.clone());
+            match &entry.info {
+                Some(info) => account_table.insert(hashed_address, info.clone()),
+                None => account_table.remove(&hashed_address),
+            };
+        }
+        assert_eq!(
+            provider.unwind_account_hashing(account_changesets.iter()).unwrap(),
+            expected_accounts
+        );
+        assert_eq!(hashed_accounts_table(&provider), account_table.into_iter().collect::<Vec<_>>());
+
+        let mut expected_keys = B256Map::<BTreeSet<B256>>::default();
+        for (BlockNumberAddress((_, address)), entry) in storage_changesets.iter().rev() {
+            let (hashed_address, key) = (keccak256(address), keccak256(entry.key));
+            apply_slot(&mut model, hashed_address, key, entry.value);
+            expected_keys.entry(hashed_address).or_default().insert(key);
+        }
+        assert_eq!(
+            provider.unwind_storage_hashing(storage_changesets.into_iter()).unwrap(),
+            expected_keys
+        );
+        assert_eq!(hashed_storages_table(&provider), storage_rows(&model));
     }
 }
