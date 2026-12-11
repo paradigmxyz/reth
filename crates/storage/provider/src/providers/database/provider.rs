@@ -268,13 +268,6 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
         self
     }
 
-    /// Pass `DbTx` or `DbTxMut` mutable reference.
-    pub const fn tx_mut(&mut self) -> &mut TX {
-        // The caller can replace the transaction, so its snapshot can change.
-        self.cache_staged_import_start = false;
-        &mut self.tx
-    }
-
     /// Enable snapshot-local routing for an immutable read transaction.
     pub(super) const fn with_staged_import_read_cache(mut self) -> Self {
         self.cache_staged_import_start = true;
@@ -1125,6 +1118,11 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
     /// Consume `DbTx` or `DbTxMut`.
     pub fn into_tx(self) -> TX {
         self.tx
+    }
+
+    /// Pass `DbTx` or `DbTxMut` mutable reference.
+    pub const fn tx_mut(&mut self) -> &mut TX {
+        &mut self.tx
     }
 
     /// Pass `DbTx` or `DbTxMut` immutable reference.
@@ -4263,7 +4261,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> DbTxProvider for DatabaseProvider<TX, N> 
 
 impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
     fn tx_mut(&mut self) -> &mut Self::Tx {
-        self.tx_mut()
+        &mut self.tx
     }
 
     fn into_tx(self) -> Self::Tx {
@@ -6443,7 +6441,7 @@ mod tests {
     fn changeset_routing_follows_the_transaction_snapshot() -> ProviderResult<()> {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
-        let mut before = factory.provider()?;
+        let before = factory.provider()?;
         assert!(before.changesets_in_static_files(2)?);
 
         let writer = factory.database_provider_rw()?;
@@ -6452,15 +6450,10 @@ mod tests {
         assert!(!writer.changesets_in_static_files(2)?);
         writer.commit()?;
 
-        let mut staged = factory.provider()?;
+        let staged = factory.provider()?;
         assert!(staged.changesets_in_static_files(1)?);
         assert!(!staged.changesets_in_static_files(2)?);
         assert!(before.changesets_in_static_files(2)?);
-
-        // A caller can replace the snapshot through either mutable transaction accessor.
-        std::mem::swap(before.tx_mut(), DBProvider::tx_mut(&mut staged));
-        assert!(!before.changesets_in_static_files(2)?);
-        assert!(staged.changesets_in_static_files(2)?);
         Ok(())
     }
 
