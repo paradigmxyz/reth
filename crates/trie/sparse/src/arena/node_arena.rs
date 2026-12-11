@@ -62,6 +62,7 @@ impl NodeArena {
         ensures
             final(self).wf(),
             final(self).room() + 1 == old(self).room(),
+            final(self).blinded_room() == old(self).blinded_room(),
             !old(self).nodes_view().contains_key(idx.slot()),
             final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), node),
             final(self).blinded_view() =~= old(self).blinded_view(),
@@ -385,6 +386,7 @@ impl IndexMut<Index> for NodeArena {
                 &&& final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), *final(node))
                 &&& final(self).blinded_view() =~= old(self).blinded_view()
                 &&& final(self).room() == old(self).room()
+                &&& final(self).blinded_room() == old(self).blinded_room()
             },
     ))]
     fn index_mut(&mut self, idx: Index) -> &mut Self::Output {

@@ -186,6 +186,7 @@ fn branch_data(arena: &NodeArena, idx: Index) -> &ArenaSparseNodeBranch {
         ),
         final(arena).blinded_view() =~= old(arena).blinded_view(),
         final(arena).room() == old(arena).room(),
+        final(arena).blinded_room() == old(arena).blinded_room(),
 ))]
 fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBranch {
     let idx = branch_idx(arena, idx).expect("node must be a branch or extension");

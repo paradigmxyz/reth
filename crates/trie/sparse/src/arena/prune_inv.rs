@@ -50,6 +50,7 @@ pub(super) open spec fn moved(d0: NodeArena, s0: NodeArena, d1: NodeArena, s1: N
     &&& s1.blinded_view() =~= s0.blinded_view()
     &&& !d0.nodes_view().contains_key(r)
     &&& d1.room() + move_count(n) == d0.room()
+    &&& d1.blinded_room() == d0.blinded_room()
     &&& match n {
         ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(b), state } => {
             let c = ext_child_idx(d1, r);
@@ -299,6 +300,7 @@ pub(super) open spec fn cinv(
     &&& a.room() == tag_bound() - k
     &&& a.blinded_room() == br0 - p
     &&& k + p <= gone.len()
+    &&& gone.len() <= a0.slot_count()
 }
 
 /// The old arena's facts about the child at nibble `j` of its branch at `b`.
@@ -1163,7 +1165,8 @@ pub(super) proof fn lemma_step_prune(
         vstd::set_lib::lemma_len_subset(gone.insert(o as int), gone2);
     }
     assert forall|y: nat| #[trigger] s2.nodes_view().contains_key(y) <==> s.nodes_view().contains_key(y) && !rmv.contains(y) by {}
-    assert forall|y: nat| #[trigger] rmv.contains(y) ==> y == o || pm.contains_key(y) && pm[y] == o by {}
+    lemma_gone_room(a0, gone2, Set::empty());
+    assert forall|y: nat| #[trigger] rmv.contains(y) implies y == o || pm.contains_key(y) && pm[y] == o by {}
     // Nodes.
     assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) implies nrel(a2, s2, a0, g, rm2, mk2, x) by {
         assert(a.nodes_view().contains_key(x));
@@ -1224,6 +1227,656 @@ pub(super) proof fn lemma_step_prune(
         &&& h.contains_key(g[x])
         &&& h[g[x]] == x
     } by {}
+}
+
+
+/// The copy's map to old nodes once the old node `n` at `o` moved to slot `r` of `a1`.
+pub(super) open spec fn g_moved(g: IMap<nat, nat>, a1: NodeArena, n: ArenaSparseNode, o: nat, r: nat) -> IMap<nat, nat> {
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => g.insert(r, o).insert(ext_child_idx(a1, r).slot(), e.slot()),
+        _ => g.insert(r, o),
+    }
+}
+
+/// The map from old nodes to the copy once the old node `n` at `o` moved to slot `r` of `a1`.
+pub(super) open spec fn h_moved(h: IMap<nat, nat>, a1: NodeArena, n: ArenaSparseNode, o: nat, r: nat) -> IMap<nat, nat> {
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => h.insert(o, r).insert(e.slot(), ext_child_idx(a1, r).slot()),
+        _ => h.insert(o, r),
+    }
+}
+
+/// The nibbles left per branch once the copy at `r` of `a1` is a fresh branch with all its
+/// nibbles left.
+pub(super) open spec fn rm_moved(rm: IMap<nat, u16>, a1: NodeArena, r: Index) -> IMap<nat, u16> {
+    match branch_idx_spec(a1, r) {
+        Some(b) => rm.insert(b.slot(), a1.nodes_view()[b.slot()].branch_spec().state_mask@),
+        None => rm,
+    }
+}
+
+/// The frames once the copy at `r` maybe pushed one.
+pub(super) open spec fn st_pushed(st: Seq<CopyFrame>, nf: Option<CopyFrame>) -> Seq<CopyFrame> {
+    match nf {
+        Some(f) => st.push(f),
+        None => st,
+    }
+}
+
+/// Everything [`lemma_step_move`] starts from: the walk took the revealed `child`, moved it to
+/// slot `r` of `a1`, maybe prepared a frame `nf` for it, and pointed the copy's branch at it in
+/// `a3`.
+pub(super) open spec fn move_pre(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a1: NodeArena,
+    s1: NodeArena,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+    a3: NodeArena,
+) -> bool {
+    &&& copy_base(a0, dm, pm, root, plen, br0)
+    &&& cinv(a0, dm, pm, root, br0, a, s, mk, g, h, rm, gone, k, p, st)
+    &&& st.len() > 0
+    &&& next_child_done(a, st.last(), f1, Some((pos, nib, child)))
+    &&& !child.is_blinded_spec()
+    &&& a1.wf()
+    &&& s1.wf()
+    &&& moved(a, s, a1, s1, child.slot(), r.slot())
+    &&& nibbles(path).len() == nibbles(st.last().branch_logical_path).len() + 1
+    &&& prepared(a1, r, path, nf)
+    &&& a3.wf()
+    &&& a3.room() == a1.room()
+    &&& a3.blinded_room() == a1.blinded_room()
+    &&& a3.blinded_view() =~= a1.blinded_view()
+    &&& branch_updated(a1, a3, frame_branch(a, st.last()), pos, BranchChild::revealed_spec(r))
+}
+
+/// After a move, every node of the copy relates to its old node.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+pub(super) proof fn lemma_move_nrel(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a1: NodeArena,
+    s1: NodeArena,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+    a3: NodeArena,
+)
+    requires
+        move_pre(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3),
+    ensures
+        ({
+            let n = a0.nodes_view()[child.slot()];
+            let g2 = g_moved(g, a1, n, child.slot(), r.slot());
+            let rm2 = rm_moved(rm.insert(frame_branch(a, st.last()), f1.remaining_child_mask@), a1, r);
+            &&& forall|x: nat| #[trigger] g2.contains_key(x) <==> a3.nodes_view().contains_key(x)
+            &&& forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) ==> nrel(a3, s1, a0, g2, rm2, mk, x)
+        }),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+
+    let fb = frame_branch(a, st.last());
+    let rm1 = rm.insert(fb, f1.remaining_child_mask@);
+    let st2 = st.update(st.len() - 1, f1);
+    let o = child.slot();
+    let n = a0.nodes_view()[o];
+    let gone2 = gone + drained_i(a0, o);
+    let rmv = drained(a0, o);
+    let g2 = g_moved(g, a1, n, o, r.slot());
+    let h2 = h_moved(h, a1, n, o, r.slot());
+    let rm2 = rm_moved(rm1, a1, r);
+    let st3 = st_pushed(st2, nf);
+    let mb = a0.nodes_view()[g[fb]].branch_spec();
+    let nb = a.nodes_view()[fb].branch_spec();
+    lemma_take(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child);
+    assert(frame_ok(a, dm, g, rm, st[st.len() - 1]));
+    lemma_kid(a0, dm, pm, root, plen, g[fb], nib as nat);
+    assert(nrel(a, s, a0, g, rm, mk, fb));
+    assert(a1.nodes_view()[fb] == a.nodes_view()[fb]);
+    lemma_updated_kids(a1, a3, fb, pos, BranchChild::revealed_spec(r), nib as nat);
+    a1.lemma_dom_bound(r.slot());
+    BranchChild::lemma_revealed_spec(r);
+    assert(s.nodes_view()[o] == n);
+    assert(o != g[fb]);
+    assert(!gone.contains(o as int));
+    assert forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) <==> a.nodes_view().contains_key(x) || x == r.slot()
+        || (n matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(_), .. } && x == ext_child_idx(a1, r.slot()).slot()) by {}
+
+    assert forall|y: nat| #[trigger] s1.nodes_view().contains_key(y) <==> s.nodes_view().contains_key(y) && !rmv.contains(y) by {}
+    assert forall|y: nat| #[trigger] rmv.contains(y) implies y == o || pm.contains_key(y) && pm[y] == o by {}
+    assert forall|y: nat| #[trigger] rmv.contains(y) implies dm[y] <= dm[match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => e.slot(),
+        _ => o,
+    }] by {}
+    assert forall|y: nat| #[trigger] h.contains_key(y) implies gone.contains(y as int) by {
+        assert(g.contains_key(h[y]));
+    }
+    assert forall|x: nat| #[trigger] g2.contains_key(x) <==> a3.nodes_view().contains_key(x) by {}
+    // Pending children of old nodes stay in s1.
+    assert forall|x: nat, j: nat| g.contains_key(x) && #[trigger] pending_kid(a0, g, rm1, x, j)
+        implies pend_ok(s1, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()) by {
+        if x == fb {
+            lemma_bit_unset(rm[fb], nib, j);
+        }
+        assert(pending_kid(a0, g, rm, x, j));
+        lemma_pend_keep(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, fb, nib as nat, s1, rmv, x, j);
+    }
+    // Children of the new branch are all pending in s1.
+    match n {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => {
+            assert(!gone.contains(e.slot() as int));
+            lemma_fresh_kids(a0, dm, pm, root, plen, br0, s, h, gone, e.slot(), s1, rmv);
+        },
+        ArenaSparseNode::Branch(_) => {
+            lemma_fresh_kids(a0, dm, pm, root, plen, br0, s, h, gone, o, s1, rmv);
+        },
+        _ => {},
+    }
+    assert forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) implies nrel(a3, s1, a0, g2, rm2, mk, x) by {
+        if a.nodes_view().contains_key(x) {
+            assert(nrel(a, s, a0, g, rm, mk, x));
+            assert(x != r.slot());
+            assert(g2[x] == g[x]);
+            assert(rm2[x] == rm1[x]);
+            if x != fb {
+                assert(a3.nodes_view()[x] == a.nodes_view()[x]);
+                assert forall|j: nat| #[trigger] pending_kid(a0, g, rm, x, j)
+                    implies pend_ok(s1, a0, a0.nodes_view()[g[x]].branch_spec().child_at(j)->Some_0.slot()) by {
+                    assert(pending_kid(a0, g, rm1, x, j));
+                }
+                lemma_nrel_keep(a, s, a0, g, rm, mk, a3, s1, g2, rm2, mk, x);
+            } else {
+                let nb3 = a3.nodes_view()[fb].branch_spec();
+                assert forall|j: nat| #[trigger] bit(mb.state_mask@, j) implies crel(
+                    a3, s1, a0, g2, mk, bit(rm2[x], j), nb3.child_at(j)->Some_0, mb.child_at(j)->Some_0,
+                ) by {
+                    lemma_bit_unset(rm[fb], nib, j);
+                    if j != nib as nat {
+                        if bit(rm1[x], j) && !mb.child_at(j)->Some_0.is_blinded_spec() {
+                            assert(pending_kid(a0, g, rm1, x, j));
+                        }
+                        lemma_crel_keep(a, s, a0, g, mk, a3, s1, g2, mk, bit(rm[x], j), nb.child_at(j)->Some_0, mb.child_at(j)->Some_0);
+                    }
+                }
+            }
+        } else if x == r.slot() {
+            assert(g2[x] == o);
+        } else {
+            assert(g2[x] != o);
+        }
+    }
+}
+
+/// After a move, the frames stay in order, with a frame for the new branch on top.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+pub(super) proof fn lemma_move_frames(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a1: NodeArena,
+    s1: NodeArena,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+    a3: NodeArena,
+)
+    requires
+        move_pre(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3),
+    ensures
+        ({
+            let n = a0.nodes_view()[child.slot()];
+            let g2 = g_moved(g, a1, n, child.slot(), r.slot());
+            let rm2 = rm_moved(rm.insert(frame_branch(a, st.last()), f1.remaining_child_mask@), a1, r);
+            let st3 = st_pushed(st.update(st.len() - 1, f1), nf);
+            &&& frames_ok(a3, dm, g2, rm2, st3)
+            &&& forall|x: nat| #[trigger] rm2.contains_key(x) ==> a3.nodes_view().contains_key(x)
+        }),
+{
+    let fb = frame_branch(a, st.last());
+    let rm1 = rm.insert(fb, f1.remaining_child_mask@);
+    let st2 = st.update(st.len() - 1, f1);
+    let o = child.slot();
+    let n = a0.nodes_view()[o];
+    let gone2 = gone + drained_i(a0, o);
+    let rmv = drained(a0, o);
+    let g2 = g_moved(g, a1, n, o, r.slot());
+    let h2 = h_moved(h, a1, n, o, r.slot());
+    let rm2 = rm_moved(rm1, a1, r);
+    let st3 = st_pushed(st2, nf);
+    let mb = a0.nodes_view()[g[fb]].branch_spec();
+    let nb = a.nodes_view()[fb].branch_spec();
+    lemma_take(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child);
+    assert(frame_ok(a, dm, g, rm, st[st.len() - 1]));
+    lemma_kid(a0, dm, pm, root, plen, g[fb], nib as nat);
+    assert(nrel(a, s, a0, g, rm, mk, fb));
+    assert(a1.nodes_view()[fb] == a.nodes_view()[fb]);
+    lemma_updated_kids(a1, a3, fb, pos, BranchChild::revealed_spec(r), nib as nat);
+    a1.lemma_dom_bound(r.slot());
+    BranchChild::lemma_revealed_spec(r);
+    assert(s.nodes_view()[o] == n);
+    assert(o != g[fb]);
+    assert(!gone.contains(o as int));
+    assert forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) <==> a.nodes_view().contains_key(x) || x == r.slot()
+        || (n matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(_), .. } && x == ext_child_idx(a1, r.slot()).slot()) by {}
+
+    lemma_frames_take(a, dm, g, rm, st, f1, nib);
+    let rb = branch_idx_spec(a1, r);
+    assert(map_le(rm1, rm2));
+    assert(map_le(g, g2));
+    lemma_frames_grow(a, a3, dm, g, g2, rm1, rm2, st2, fb);
+    if let Some(f) = nf {
+        assert(st3 == st2.push(f));
+        let b = rb->Some_0.slot();
+        assert(!a.nodes_view().contains_key(b));
+        assert(a3.nodes_view()[r.slot()] == a1.nodes_view()[r.slot()]);
+        assert(frame_branch(a3, f) == b);
+        assert(frame_ok(a3, dm, g2, rm2, f)) by {
+            assert(a3.nodes_view()[b] == a1.nodes_view()[b]);
+            lemma_kid(a0, dm, pm, root, plen, g[fb], nib as nat);
+        }
+        assert forall|j: int| 0 <= j < st3.len() implies frame_ok(a3, dm, g2, rm2, #[trigger] st3[j]) by {
+            if j < st2.len() {
+                assert(st3[j] == st2[j]);
+            }
+        }
+        assert forall|j1: int, j2: int| 0 <= j1 < st3.len() && 0 <= j2 < st3.len() && j1 != j2
+            implies frame_branch(a3, #[trigger] st3[j1]) != frame_branch(a3, #[trigger] st3[j2]) by {
+            if j1 < st2.len() {
+                assert(st3[j1] == st2[j1]);
+                assert(frame_ok(a, dm, g, rm1, st2[j1]));
+            }
+            if j2 < st2.len() {
+                assert(st3[j2] == st2[j2]);
+                assert(frame_ok(a, dm, g, rm1, st2[j2]));
+            }
+        }
+        assert forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) && a3.nodes_view()[x] is Branch
+            implies rm2.contains_key(x) && (rm2[x] != 0 ==> on_stack(a3, st3, x)) by {
+            if a.nodes_view().contains_key(x) {
+                if rm2[x] != 0 {
+                    let j = choose|j: int| 0 <= j < st2.len() && frame_branch(a3, #[trigger] st2[j]) == x;
+                    assert(st3[j] == st2[j]);
+                }
+            } else {
+                assert(x == b);
+                assert(frame_branch(a3, st3[st3.len() - 1]) == x);
+            }
+        }
+    } else {
+        assert forall|x: nat| #[trigger] a3.nodes_view().contains_key(x) && a3.nodes_view()[x] is Branch
+            implies rm2.contains_key(x) && (rm2[x] != 0 ==> on_stack(a3, st3, x)) by {
+            if !a.nodes_view().contains_key(x) {
+                assert(a3.nodes_view()[r.slot()] == a1.nodes_view()[r.slot()]);
+            }
+        }
+    }
+    assert forall|x: nat| #[trigger] rm2.contains_key(x) implies a3.nodes_view().contains_key(x) by {}
+}
+
+/// After a move, the bookkeeping of old and new nodes holds.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+pub(super) proof fn lemma_move_rest(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a1: NodeArena,
+    s1: NodeArena,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+    a3: NodeArena,
+)
+    requires
+        move_pre(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3),
+    ensures
+        ({
+            let n = a0.nodes_view()[child.slot()];
+            let gone2 = gone + drained_i(a0, child.slot());
+            let g2 = g_moved(g, a1, n, child.slot(), r.slot());
+            let h2 = h_moved(h, a1, n, child.slot(), r.slot());
+            &&& gone.len() < gone2.len()
+            &&& gone2.len() == gone.len() + move_count(n)
+            &&& gone2.len() <= a0.slot_count()
+            &&& forall|y: int| #[trigger] gone2.contains(y) ==> 0 <= y && a0.nodes_view().contains_key(y as nat)
+            &&& forall|y: nat| #[trigger] s1.nodes_view().contains_key(y)
+                <==> (a0.nodes_view().contains_key(y) && !gone2.contains(y as int))
+            &&& forall|y: nat| #[trigger] s1.nodes_view().contains_key(y) ==> s1.nodes_view()[y] == a0.nodes_view()[y]
+            &&& forall|x: nat| #[trigger] g2.contains_key(x) ==> {
+                &&& a0.nodes_view().contains_key(g2[x])
+                &&& gone2.contains(g2[x] as int)
+                &&& h2.contains_key(g2[x])
+                &&& h2[g2[x]] == x
+            }
+            &&& forall|y: nat| #[trigger] h2.contains_key(y) ==> g2.contains_key(h2[y]) && g2[h2[y]] == y
+            &&& forall|q: nat| #[trigger] a0.blinded_view().contains_key(q)
+                ==> a3.blinded_view().contains_key(q) && a3.blinded_view()[q] == a0.blinded_view()[q]
+            &&& forall|y: int| #[trigger] gone2.contains(y) ==> y == root || {
+                &&& pm.contains_key(y as nat)
+                &&& h2.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+                    && gone2.contains(pm[y as nat] as int))
+            }
+            &&& a3.room() == tag_bound() - (k + move_count(n))
+            &&& a3.blinded_room() == br0 - p
+        }),
+{
+    let fb = frame_branch(a, st.last());
+    let o = child.slot();
+    let n = a0.nodes_view()[o];
+    lemma_take(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child);
+    lemma_kid(a0, dm, pm, root, plen, g[fb], nib as nat);
+    lemma_gone_grow(a0, dm, pm, root, plen, s, gone, o);
+    assert(h.contains_key(g[fb]));
+    lemma_move_parents(a0, pm, root, g, h, gone, o, g[fb], a1, r.slot());
+    lemma_move_maps(a0, a, g, h, gone, o, a1, r.slot());
+    let gone2 = gone + drained_i(a0, o);
+    assert forall|y: nat| #[trigger] s1.nodes_view().contains_key(y)
+        <==> (a0.nodes_view().contains_key(y) && !gone2.contains(y as int)) by {
+        assert(gone2.contains(y as int) <==> gone.contains(y as int) || drained_i(a0, o).contains(y as int));
+    }
+}
+
+/// After a move, every drained node's parent is copied, or is a drained extension.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_move_parents(
+    a0: NodeArena,
+    pm: IMap<nat, nat>,
+    root: nat,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    gone: Set<int>,
+    o: nat,
+    po: nat,
+    a1: NodeArena,
+    r: nat,
+)
+    requires
+        forall|y: int| #[trigger] gone.contains(y) ==> y == root || {
+            &&& pm.contains_key(y as nat)
+            &&& h.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+                && gone.contains(pm[y as nat] as int))
+        },
+        pm.contains_key(o),
+        pm[o] == po,
+        h.contains_key(po),
+        a0.nodes_view()[o] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. }
+            ==> pm.contains_key(e.slot()) && pm[e.slot()] == o,
+    ensures
+        ({
+            let gone2 = gone + drained_i(a0, o);
+            let h2 = h_moved(h, a1, a0.nodes_view()[o], o, r);
+            forall|y: int| #[trigger] gone2.contains(y) ==> y == root || {
+                &&& pm.contains_key(y as nat)
+                &&& h2.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+                    && gone2.contains(pm[y as nat] as int))
+            }
+        }),
+{
+    let gone2 = gone + drained_i(a0, o);
+    let h2 = h_moved(h, a1, a0.nodes_view()[o], o, r);
+    assert forall|y: int| #[trigger] gone2.contains(y) implies y == root || {
+        &&& pm.contains_key(y as nat)
+        &&& h2.contains_key(pm[y as nat]) || (a0.nodes_view()[pm[y as nat]] is Extension
+            && gone2.contains(pm[y as nat] as int))
+    } by {
+        if gone.contains(y) && y != root {
+            assert(h.contains_key(pm[y as nat]) ==> h2.contains_key(pm[y as nat]));
+        }
+    }
+}
+
+/// After a move, the copy's map to old nodes and back stay inverse.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_move_maps(
+    a0: NodeArena,
+    a: NodeArena,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    gone: Set<int>,
+    o: nat,
+    a1: NodeArena,
+    r: nat,
+)
+    requires
+        forall|x: nat| #[trigger] g.contains_key(x) <==> a.nodes_view().contains_key(x),
+        forall|x: nat| #[trigger] g.contains_key(x) ==> {
+            &&& a0.nodes_view().contains_key(g[x])
+            &&& gone.contains(g[x] as int)
+            &&& h.contains_key(g[x])
+            &&& h[g[x]] == x
+        },
+        forall|y: nat| #[trigger] h.contains_key(y) ==> g.contains_key(h[y]) && g[h[y]] == y,
+        a0.nodes_view().contains_key(o),
+        !gone.contains(o as int),
+        !a.nodes_view().contains_key(r),
+        a0.nodes_view()[o] matches ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } ==> {
+            &&& a0.nodes_view().contains_key(e.slot())
+            &&& !gone.contains(e.slot() as int)
+            &&& e.slot() != o
+            &&& ext_child_idx(a1, r).slot() != r
+            &&& !a.nodes_view().contains_key(ext_child_idx(a1, r).slot())
+        },
+    ensures
+        ({
+            let n = a0.nodes_view()[o];
+            let gone2 = gone + drained_i(a0, o);
+            let g2 = g_moved(g, a1, n, o, r);
+            let h2 = h_moved(h, a1, n, o, r);
+            &&& forall|x: nat| #[trigger] g2.contains_key(x) ==> {
+                &&& a0.nodes_view().contains_key(g2[x])
+                &&& gone2.contains(g2[x] as int)
+                &&& h2.contains_key(g2[x])
+                &&& h2[g2[x]] == x
+            }
+            &&& forall|y: nat| #[trigger] h2.contains_key(y) ==> g2.contains_key(h2[y]) && g2[h2[y]] == y
+        }),
+{
+    let n = a0.nodes_view()[o];
+    let gone2 = gone + drained_i(a0, o);
+    let g2 = g_moved(g, a1, n, o, r);
+    let h2 = h_moved(h, a1, n, o, r);
+    assert(!h.contains_key(o)) by {
+        if h.contains_key(o) {
+            assert(g.contains_key(h[o]));
+        }
+    }
+    assert forall|x: nat| #[trigger] g2.contains_key(x) implies {
+        &&& a0.nodes_view().contains_key(g2[x])
+        &&& gone2.contains(g2[x] as int)
+        &&& h2.contains_key(g2[x])
+        &&& h2[g2[x]] == x
+    } by {
+        if g.contains_key(x) {
+            assert(gone.contains(g[x] as int));
+        }
+    }
+    assert forall|y: nat| #[trigger] h2.contains_key(y) implies g2.contains_key(h2[y]) && g2[h2[y]] == y by {
+        if h.contains_key(y) {
+            assert(g.contains_key(h[y]));
+            assert(gone.contains(y as int));
+        }
+    }
+}
+
+/// Draining the old node at `o` (and an extension's branch) grows `gone` by the nodes drained.
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_gone_grow(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    s: NodeArena,
+    gone: Set<int>,
+    o: nat,
+)
+    requires
+        sub_inv_at(a0, dm, pm, root, plen),
+        forall|y: int| #[trigger] gone.contains(y) ==> 0 <= y && a0.nodes_view().contains_key(y as nat),
+        forall|y: nat| #[trigger] s.nodes_view().contains_key(y)
+            <==> (a0.nodes_view().contains_key(y) && !gone.contains(y as int)),
+        pend_ok(s, a0, o),
+    ensures
+        ({
+            let gone2 = gone + drained_i(a0, o);
+            &&& gone2.len() == gone.len() + move_count(a0.nodes_view()[o])
+            &&& gone2.len() <= a0.slot_count()
+            &&& forall|y: int| #[trigger] gone2.contains(y) ==> 0 <= y && a0.nodes_view().contains_key(y as nat)
+            &&& forall|y: int| #[trigger] gone2.contains(y) <==> gone.contains(y) || drained_i(a0, o).contains(y)
+        }),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+
+    let gone2 = gone + drained_i(a0, o);
+    assert(!gone.contains(o as int));
+    assert(node_shape(a0, dm, o));
+    match a0.nodes_view()[o] {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(e), .. } => {
+            assert(!gone.contains(e.slot() as int));
+            assert(e.slot() != o);
+            assert(gone2 =~= gone.insert(o as int).insert(e.slot() as int));
+        },
+        _ => {
+            assert(gone2 =~= gone.insert(o as int));
+        },
+    }
+    lemma_gone_room(a0, gone2, Set::empty());
+}
+
+/// The walk copied a revealed child to slot `r`: the copy's branch now references it, and a
+/// frame walks its branch.
+pub(super) proof fn lemma_step_move(
+    a0: NodeArena,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: nat,
+    plen: nat,
+    br0: int,
+    a: NodeArena,
+    s: NodeArena,
+    mk: BlindedMarks,
+    g: IMap<nat, nat>,
+    h: IMap<nat, nat>,
+    rm: IMap<nat, u16>,
+    gone: Set<int>,
+    k: nat,
+    p: nat,
+    st: Seq<CopyFrame>,
+    f1: CopyFrame,
+    pos: usize,
+    nib: u8,
+    child: BranchChild,
+    a1: NodeArena,
+    s1: NodeArena,
+    r: Index,
+    path: Nibbles,
+    nf: Option<CopyFrame>,
+    a3: NodeArena,
+)
+    requires
+        move_pre(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3),
+    ensures
+        ({
+            let n = a0.nodes_view()[child.slot()];
+            let rm2 = rm.insert(frame_branch(a, st.last()), f1.remaining_child_mask@);
+            cinv(
+                a0,
+                dm,
+                pm,
+                root,
+                br0,
+                a3,
+                s1,
+                mk,
+                g_moved(g, a1, n, child.slot(), r.slot()),
+                h_moved(h, a1, n, child.slot(), r.slot()),
+                rm_moved(rm2, a1, r),
+                gone + drained_i(a0, child.slot()),
+                k + move_count(n) as nat,
+                p,
+                st_pushed(st.update(st.len() - 1, f1), nf),
+            )
+        }),
+        gone.len() < (gone + drained_i(a0, child.slot())).len(),
+{
+    lemma_move_nrel(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
+    lemma_move_frames(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
+    lemma_move_rest(a0, dm, pm, root, plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, pos, nib, child, a1, s1, r, path, nf, a3);
 }
 
 } // verus!
