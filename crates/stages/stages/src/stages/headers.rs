@@ -153,7 +153,6 @@ where
         let progress = self.downloader.sync_progress();
         let last = std::mem::replace(&mut self.last_progress, progress);
         if progress.is_some_and(|now| last.is_none_or(|last| now < last)) {
-            self.stall_timeout = STALL_TIMEOUT;
             return Poll::Ready(())
         }
 
