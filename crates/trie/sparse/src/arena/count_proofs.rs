@@ -13,15 +13,23 @@
 use super::{
     branch_encoded, branch_of, branch_ready, cached_ref, child_shape, collapse_done, collapse_req,
     is_cached, leaf_step, masks_only, node_shape, same_shape, shape_eq, trie_shape,
-    cursor::{branch_idx_spec, head_linked, parent_branch_slot, pop_nodes, pop_req, ArenaCursor, ArenaCursorStackEntry},
+    cursor::{
+        branch_idx_spec, head_linked, link_at, parent_branch_slot, pop_dirties, pop_nodes, pop_req, stack_labeled, stack_linked, ArenaCursor,
+        ArenaCursorStackEntry,
+    },
+    leaf_inv::{lemma_dense_nibble, lemma_nibble_dense},
+    update_proofs::{
+        entry_dirty, entry_has, lemma_inv_pop_req, lemma_pop_same_shape, node_parents, nodes_outside, on_stack, parents_ok, stale_ok,
+        upd_inv,
+    },
     ext_child_slot,
     node_arena::tag_bound,
     node_state_spec, removed_from, short_key_of, split_done, split_req, ArenaSparseNode,
-    ArenaSparseNodeState, ExtensionChild, Index, NodeArena,
+    ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
 use crate::TrieNodeEpoch;
 use crate::verus::cpl;
-use alloy_trie::verus::rlp::small_items;
+use alloy_trie::verus::rlp::{nibbles, small_items};
 use vstd::prelude::*;
 
 verus! {
@@ -592,6 +600,517 @@ pub(super) proof fn lemma_hash_counts(a0: NodeArena, a: NodeArena, dm: IMap<nat,
         if dirty_up(a0) {
             lemma_dirty_count_zero(a, dm, root);
         }
+    }
+}
+
+// Leaf updates keep every node below the root and every dirty node's parent dirty (up_ok), up to
+// the cursor: while an update runs, a node on the stack below a dirty entry may still be clean,
+// since popping that entry dirties the entry below it, and so on down to the node.
+
+/// The node at x is a revealed child of a node of the arena that is dirty whenever x is, or that
+/// sits on the stack s below a dirty entry.
+pub(super) open spec fn up_at(a: NodeArena, s: Seq<ArenaCursorStackEntry>, x: nat) -> bool {
+    exists|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+        && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p))
+}
+
+/// Every node but the stack's root satisfies up_at.
+pub(super) open spec fn up_ok(a: NodeArena, s: Seq<ArenaCursorStackEntry>) -> bool {
+    forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s[0].idx().slot() ==> up_at(a, s, x)
+}
+
+/// p witnesses up_at for x.
+pub(super) proof fn lemma_up_at(a: NodeArena, s: Seq<ArenaCursorStackEntry>, x: nat, p: nat)
+    requires
+        a.nodes_view().contains_key(p),
+        child_of(a, p, x),
+        dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p),
+    ensures
+        up_at(a, s, x),
+{
+}
+
+/// A node at a set nibble of a well-formed branch is its child.
+pub(super) proof fn lemma_child_at(a: NodeArena, p: nat, j: nat, idx: Index)
+    requires
+        a.nodes_view()[p] is Branch,
+        a.nodes_view()[p].branch_spec().wf(),
+        a.nodes_view()[p].branch_spec().child_at(j) == Some(BranchChild::revealed_spec(idx)),
+        idx.slot() < tag_bound(),
+    ensures
+        child_of(a, p, idx.slot()),
+{
+    let br = a.nodes_view()[p].branch_spec();
+    let k = lemma_nibble_dense(br, j);
+    BranchChild::lemma_revealed_spec(idx);
+    assert(small_items(br.children)[k] == BranchChild::revealed_spec(idx));
+}
+
+/// A child of a branch sits at a set nibble.
+pub(super) proof fn lemma_child_nibble(a: NodeArena, p: nat, x: nat) -> (j: nat)
+    requires
+        a.nodes_view()[p] is Branch,
+        a.nodes_view()[p].branch_spec().wf(),
+        child_of(a, p, x),
+    ensures
+        a.nodes_view()[p].branch_spec().child_at(j) matches Some(ch) && !ch.is_blinded_spec() && ch.slot() == x,
+{
+    let br = a.nodes_view()[p].branch_spec();
+    let k = choose|k: int| 0 <= k < small_items(br.children).len()
+        && !(#[trigger] small_items(br.children)[k]).is_blinded_spec()
+        && small_items(br.children)[k].slot() == x;
+    lemma_dense_nibble(br, k)
+}
+
+/// A child of a branch is a child of any branch with the same child at that nibble.
+pub(super) proof fn lemma_child_moved(a: NodeArena, p: nat, a2: NodeArena, p2: nat, x: nat, j: nat)
+    requires
+        a.nodes_view()[p] is Branch,
+        a.nodes_view()[p].branch_spec().wf(),
+        a2.nodes_view()[p2] is Branch,
+        a2.nodes_view()[p2].branch_spec().wf(),
+        a.nodes_view()[p].branch_spec().child_at(j) matches Some(ch) && !ch.is_blinded_spec() && ch.slot() == x,
+        a2.nodes_view()[p2].branch_spec().child_at(j) == a.nodes_view()[p].branch_spec().child_at(j),
+    ensures
+        child_of(a2, p2, x),
+{
+    let nb = a2.nodes_view()[p2].branch_spec();
+    let k = lemma_nibble_dense(nb, j);
+}
+
+/// Nodes with the same children have the same revealed children.
+pub(super) proof fn lemma_child_shape(a: NodeArena, p: nat, a2: NodeArena, p2: nat, x: nat)
+    requires
+        child_of(a, p, x),
+        shape_eq(a.nodes_view()[p], a2.nodes_view()[p2]) || a2.nodes_view()[p2] == a.nodes_view()[p].with_state(
+            ArenaSparseNodeState::Dirty),
+    ensures
+        child_of(a2, p2, x),
+{
+    match a.nodes_view()[p] {
+        ArenaSparseNode::Branch(b) => {
+            let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                && small_items(b.children)[k].slot() == x;
+            let b2 = a2.nodes_view()[p2].branch_spec();
+            assert(small_items(b2.children)[k] == small_items(b.children)[k]);
+        },
+        _ => {},
+    }
+}
+
+/// A node has one parent.
+pub(super) proof fn lemma_parent_unique(a: NodeArena, pm: IMap<nat, nat>, p: nat, p2: nat, x: nat)
+    requires
+        parents_ok(a, pm),
+        a.nodes_view().contains_key(p),
+        a.nodes_view().contains_key(p2),
+        child_of(a, p, x),
+        child_of(a, p2, x),
+    ensures
+        p == p2,
+        pm.contains_key(x),
+{
+    assert(node_parents(a, pm, p));
+    assert(node_parents(a, pm, p2));
+    match a.nodes_view()[p] {
+        ArenaSparseNode::Branch(b) => {
+            let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                && small_items(b.children)[k].slot() == x;
+        },
+        _ => {},
+    }
+    match a.nodes_view()[p2] {
+        ArenaSparseNode::Branch(b) => {
+            let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                && small_items(b.children)[k].slot() == x;
+        },
+        _ => {},
+    }
+}
+
+/// A trie whose nodes all hang below the root with every dirty node's parent dirty starts an
+/// update with up_ok.
+pub(super) proof fn lemma_up_start(a: NodeArena, s: Seq<ArenaCursorStackEntry>)
+    requires
+        s.len() >= 1,
+        rooted(a, s[0].idx().slot()),
+        dirty_up(a),
+    ensures
+        up_ok(a, s),
+{
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s[0].idx().slot()
+        implies up_at(a, s, x) by {
+        assert(has_parent(a, x));
+        let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x);
+        assert(dirty_up_at(a, p));
+        match a.nodes_view()[p] {
+            ArenaSparseNode::Branch(b) => {
+                let k = choose|k: int| 0 <= k < small_items(b.children).len()
+                    && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                    && small_items(b.children)[k].slot() == x;
+            },
+            _ => {},
+        }
+        lemma_up_at(a, s, x, p);
+    }
+}
+
+/// With the cursor drained to its root, up_ok means every node hangs below the root and every
+/// dirty node's parent is dirty.
+pub(super) proof fn lemma_up_end(a: NodeArena, s: Seq<ArenaCursorStackEntry>, pm: IMap<nat, nat>)
+    requires
+        s.len() == 1,
+        up_ok(a, s),
+        parents_ok(a, pm),
+        !pm.contains_key(s[0].idx().slot()),
+    ensures
+        rooted(a, s[0].idx().slot()),
+        dirty_up(a),
+{
+    let r = s[0].idx().slot();
+    assert forall|p: nat, x: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+        && dirty_in(a, x) implies is_dirty(a, p) by {
+        lemma_parent_unique(a, pm, p, p, x);
+        assert(x != r);
+        assert(up_at(a, s, x));
+        let p2 = choose|p2: nat| a.nodes_view().contains_key(p2) && #[trigger] child_of(a, p2, x)
+            && (dirty_in(a, x) ==> is_dirty(a, p2) || stale_ok(a, s, p2));
+        lemma_parent_unique(a, pm, p, p2, x);
+        if !is_dirty(a, p2) {
+            let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len() && #[trigger] entry_has(a, s[j], p2)
+                && #[trigger] entry_dirty(a, s[k]);
+        }
+    }
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != r implies has_parent(a, x) by {
+        assert(up_at(a, s, x));
+    }
+    assert forall|p: nat| #[trigger] a.nodes_view().contains_key(p) implies dirty_up_at(a, p) by {
+        match a.nodes_view()[p] {
+            ArenaSparseNode::Branch(b) => {
+                assert forall|k: int| 0 <= k < small_items(b.children).len()
+                    && !(#[trigger] small_items(b.children)[k]).is_blinded_spec()
+                    && !is_dirty(a, p) implies !dirty_in(a, small_items(b.children)[k].slot()) by {
+                    assert(child_of(a, p, small_items(b.children)[k].slot()));
+                }
+            },
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(c), .. } => {
+                assert(child_of(a, p, c.slot()));
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Every node on a linked stack whose head is dirty satisfies up_at: its parent is on the stack
+/// below a dirty entry, or is the dirty head.
+pub(super) proof fn lemma_up_stack(a: NodeArena, c: ArenaCursor)
+    requires
+        a.wf(),
+        c.wf(),
+        c.entries().len() >= 1,
+        stack_linked(a, c),
+        entry_dirty(a, c.entries().last()),
+        forall|j: int| 0 <= j < c.entries().len() ==> a.nodes_view().contains_key((#[trigger] c.entries()[j]).idx().slot()),
+    ensures
+        forall|x: nat| #[trigger] on_stack(a, c.entries(), x) && x != c.entries()[0].idx().slot() ==> up_at(a, c.entries(), x),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    assert(s[t] == s.last());
+    assert forall|x: nat| #[trigger] on_stack(a, s, x) && x != s[0].idx().slot() implies up_at(a, s, x) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], x);
+        let q = s[j].idx().slot();
+        if x == q {
+            assert(j > 0);
+            assert(link_at(a, c, j));
+            let b = branch_idx_spec(a, s[j - 1].idx())->Some_0.slot();
+            let nib = nibbles(c.path_spec())[s[j].plen() - 1] as nat;
+            a.lemma_dom_bound(x);
+            lemma_child_at(a, b, nib, s[j].idx());
+            assert(entry_has(a, s[j - 1], b));
+            assert(stale_ok(a, s, b));
+            lemma_up_at(a, s, x, b);
+        } else {
+            assert(a.nodes_view()[q] is Extension);
+            assert(child_of(a, q, x));
+            if j < t {
+                assert(entry_has(a, s[j], q));
+                assert(stale_ok(a, s, q));
+            }
+            lemma_up_at(a, s, x, q);
+        }
+    }
+}
+
+/// up_ok carries over a change confined to a set m holding the old stack, given up_at in the
+/// new arena for the nodes of m and for each node outside m whose parent is in m.
+pub(super) proof fn lemma_up_frame(
+    a: NodeArena,
+    a2: NodeArena,
+    s: Seq<ArenaCursorStackEntry>,
+    s2: Seq<ArenaCursorStackEntry>,
+    m: spec_fn(nat) -> bool,
+)
+    requires
+        s.len() >= 1,
+        s2.len() >= 1,
+        up_ok(a, s),
+        nodes_outside(a, a2, m),
+        m(s[0].idx().slot()),
+        forall|i: nat| #[trigger] on_stack(a, s, i) ==> m(i),
+        forall|p: nat, x: nat| #[trigger] child_of(a, p, x) && a.nodes_view().contains_key(p) && m(p)
+            && a.nodes_view().contains_key(x) && !m(x)
+            && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p)) ==> up_at(a2, s2, x),
+        forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && m(x) && x != s2[0].idx().slot()
+            ==> up_at(a2, s2, x),
+    ensures
+        up_ok(a2, s2),
+{
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && x != s2[0].idx().slot()
+        implies up_at(a2, s2, x) by {
+        if !m(x) {
+            assert(a.nodes_view().contains_key(x));
+            assert(a2.nodes_view()[x] == a.nodes_view()[x]);
+            assert(x != s[0].idx().slot());
+            assert(up_at(a, s, x));
+            let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+                && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p));
+            if !m(p) {
+                assert(a2.nodes_view()[p] == a.nodes_view()[p]);
+                assert(child_of(a2, p, x));
+                if dirty_in(a, x) && !is_dirty(a, p) {
+                    let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len() && #[trigger] entry_has(a, s[j], p)
+                        && #[trigger] entry_dirty(a, s[k]);
+                    assert(on_stack(a, s, p));
+                }
+                lemma_up_at(a2, s2, x, p);
+            }
+        }
+    }
+}
+
+/// Pushing an entry keeps up_ok: a node below a dirty entry still is.
+pub(super) proof fn lemma_up_push(a: NodeArena, s: Seq<ArenaCursorStackEntry>, s2: Seq<ArenaCursorStackEntry>)
+    requires
+        s.len() >= 1,
+        up_ok(a, s),
+        s2 == s.push(s2.last()),
+    ensures
+        up_ok(a, s2),
+{
+    assert(s2[0] == s[0]);
+    assert forall|x: nat| #[trigger] a.nodes_view().contains_key(x) && x != s2[0].idx().slot()
+        implies up_at(a, s2, x) by {
+        assert(up_at(a, s, x));
+        let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+            && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p));
+        if dirty_in(a, x) && !is_dirty(a, p) {
+            let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len() && #[trigger] entry_has(a, s[j], p)
+                && #[trigger] entry_dirty(a, s[k]);
+            assert(s2[j] == s[j] && s2[k] == s[k]);
+            assert(stale_ok(a, s2, p));
+        }
+        lemma_up_at(a, s2, x, p);
+    }
+}
+
+/// What a pop changes: only states, dirtying the entry below the head and its branch when the
+/// head is dirty.
+proof fn lemma_pop_facts(a: NodeArena, a2: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>)
+    requires
+        upd_inv(a, c, dm, pm),
+        c.entries().len() >= 2,
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= pop_nodes(a.nodes_view(), c.entries()),
+    ensures
+        same_shape(a, a2),
+        forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && is_dirty(a, i) ==> is_dirty(a2, i),
+        forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_dirty(a2, i) && !is_dirty(a, i)
+            ==> pop_dirties(a, c.entries()) && entry_has(a, c.entries()[c.entries().len() - 2], i),
+        forall|i: nat| pop_dirties(a, c.entries()) && #[trigger] entry_has(a, c.entries()[c.entries().len() - 2], i)
+            ==> is_dirty(a2, i),
+        forall|e: ArenaCursorStackEntry, i: nat| #[trigger] entry_has(a2, e, i) == entry_has(a, e, i),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    lemma_inv_pop_req(a, c, dm, pm);
+    lemma_pop_same_shape(a, a2, s);
+    assert(link_at(a, c, t));
+    assert forall|e: ArenaCursorStackEntry, i: nat| #[trigger] entry_has(a2, e, i) == entry_has(a, e, i) by {
+        if a.nodes_view().contains_key(e.idx().slot()) {
+            assert(shape_eq(a.nodes_view()[e.idx().slot()], a2.nodes_view()[e.idx().slot()]));
+        }
+    }
+}
+
+/// The facts about a pop that lemma_up_pop_at uses.
+pub(super) open spec fn pop_ok(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStackEntry>) -> bool {
+    &&& same_shape(a, a2)
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && is_dirty(a, i) ==> is_dirty(a2, i)
+    &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && is_dirty(a2, i) && !is_dirty(a, i)
+        ==> pop_dirties(a, s) && entry_has(a, s[s.len() - 2], i)
+    &&& forall|i: nat| pop_dirties(a, s) && #[trigger] entry_has(a, s[s.len() - 2], i) ==> is_dirty(a2, i)
+    &&& forall|e: ArenaCursorStackEntry, i: nat| #[trigger] entry_has(a2, e, i) == entry_has(a, e, i)
+    &&& forall|j: int| 0 <= j < s.len() ==> a.nodes_view().contains_key((#[trigger] s[j]).idx().slot())
+}
+
+/// A node below a dirty entry still is after a pop, or the pop dirtied it.
+#[verifier::spinoff_prover]
+proof fn lemma_pop_stale(a: NodeArena, a2: NodeArena, s: Seq<ArenaCursorStackEntry>, s2: Seq<ArenaCursorStackEntry>, p: nat)
+    requires
+        s.len() >= 2,
+        s2 == s.drop_last(),
+        pop_ok(a, a2, s),
+        stale_ok(a, s, p),
+    ensures
+        is_dirty(a2, p) || stale_ok(a2, s2, p),
+{
+    let t = s.len() - 1;
+    let (j, k) = choose|j: int, k: int| 0 <= j < k < s.len() && #[trigger] entry_has(a, s[j], p)
+        && #[trigger] entry_dirty(a, s[k]);
+    assert(entry_has(a2, s[j], p));
+    assert(a.nodes_view().contains_key(s[k].idx().slot()));
+    if k < t {
+        assert(s2[j] == s[j] && s2[k] == s[k]);
+        assert(entry_dirty(a2, s2[k]));
+    } else {
+        assert(s[t] == s.last());
+        assert(pop_dirties(a, s));
+        assert(s[s.len() - 2] == s[t - 1]);
+        assert(entry_has(a, s[t - 1], s[t - 1].idx().slot()));
+        assert(s2[t - 1] == s[t - 1]);
+        assert(entry_dirty(a2, s2[t - 1]));
+        if j < t - 1 {
+            assert(s2[j] == s[j]);
+        } else {
+            assert(is_dirty(a2, p));
+        }
+    }
+}
+
+/// A node a pop dirtied has its parent on the stack below the newly dirty head, or is its branch.
+#[verifier::spinoff_prover]
+proof fn lemma_pop_new(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    s2: Seq<ArenaCursorStackEntry>,
+    pm: IMap<nat, nat>,
+    x: nat,
+    p: nat,
+)
+    requires
+        a.wf(),
+        c.wf(),
+        parents_ok(a, pm),
+        stack_linked(a, c),
+        c.entries().len() >= 2,
+        s2 == c.entries().drop_last(),
+        pop_ok(a, a2, c.entries()),
+        pop_dirties(a, c.entries()),
+        entry_has(a, c.entries()[c.entries().len() - 2], x),
+        x != c.entries()[0].idx().slot(),
+        a.nodes_view().contains_key(x),
+        a.nodes_view().contains_key(p),
+        child_of(a, p, x),
+    ensures
+        is_dirty(a2, p) || stale_ok(a2, s2, p),
+{
+    let s = c.entries();
+    let t = s.len() - 1;
+    let q = s[t - 1].idx().slot();
+    assert(entry_has(a, s[t - 1], q));
+    if x == q {
+        assert(t - 1 > 0);
+        assert(link_at(a, c, t - 1));
+        let b = branch_idx_spec(a, s[t - 2].idx())->Some_0.slot();
+        let nib = nibbles(c.path_spec())[s[t - 1].plen() - 1] as nat;
+        a.lemma_dom_bound(x);
+        lemma_child_at(a, b, nib, s[t - 1].idx());
+        lemma_parent_unique(a, pm, p, b, x);
+        assert(entry_has(a, s[t - 2], b));
+        assert(entry_has(a2, s[t - 2], b));
+        assert(s2[t - 2] == s[t - 2] && s2[t - 1] == s[t - 1]);
+        assert(entry_dirty(a2, s2[t - 1]));
+        assert(stale_ok(a2, s2, p));
+    } else {
+        assert(child_of(a, q, x));
+        assert(a.nodes_view().contains_key(q));
+        lemma_parent_unique(a, pm, p, q, x);
+    }
+}
+
+/// Popping keeps up_at for one node.
+#[verifier::spinoff_prover]
+proof fn lemma_up_pop_at(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    s2: Seq<ArenaCursorStackEntry>,
+    pm: IMap<nat, nat>,
+    x: nat,
+)
+    requires
+        a.wf(),
+        c.wf(),
+        parents_ok(a, pm),
+        stack_linked(a, c),
+        c.entries().len() >= 2,
+        s2 == c.entries().drop_last(),
+        pop_ok(a, a2, c.entries()),
+        up_ok(a, c.entries()),
+        a2.nodes_view().contains_key(x),
+        x != s2[0].idx().slot(),
+    ensures
+        up_at(a2, s2, x),
+{
+    let s = c.entries();
+    assert(s2[0] == s[0]);
+    assert(a.nodes_view().contains_key(x));
+    assert(up_at(a, s, x));
+    let p = choose|p: nat| a.nodes_view().contains_key(p) && #[trigger] child_of(a, p, x)
+        && (dirty_in(a, x) ==> is_dirty(a, p) || stale_ok(a, s, p));
+    assert(shape_eq(a.nodes_view()[p], a2.nodes_view()[p]));
+    lemma_child_shape(a, p, a2, p, x);
+    if dirty_in(a2, x) && !is_dirty(a2, p) {
+        if dirty_in(a, x) {
+            lemma_pop_stale(a, a2, s, s2, p);
+        } else {
+            lemma_pop_new(a, a2, c, s2, pm, x, p);
+        }
+    }
+    lemma_up_at(a2, s2, x, p);
+}
+
+/// Popping keeps up_ok: a dirty head dirties the entry below it.
+pub(super) proof fn lemma_up_pop(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    s2: Seq<ArenaCursorStackEntry>,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        c.entries().len() >= 2,
+        s2 == c.entries().drop_last(),
+        a2.blinded_view() =~= a.blinded_view(),
+        a2.nodes_view() =~= pop_nodes(a.nodes_view(), c.entries()),
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, s2),
+{
+    lemma_pop_facts(a, a2, c, dm, pm);
+    assert(pop_ok(a, a2, c.entries())) by {
+        assert(stack_labeled(a, c.entries(), dm));
+    }
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && x != s2[0].idx().slot()
+        implies up_at(a2, s2, x) by {
+        lemma_up_pop_at(a, a2, c, s2, pm, x);
     }
 }
 
