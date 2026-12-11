@@ -24,7 +24,8 @@ pub const MAX_HANDSHAKE_MESSAGE_SIZE: usize = 64 * 1024;
 
 /// A trait that knows how to perform the P2P handshake.
 pub trait EthRlpxHandshake: Debug + Send + Sync + 'static {
-    /// Largest frame accepted before the handshake completes, checked before decompressing.
+    /// Largest frame accepted until `handshake` returns, checked before decompressing. Raise it if
+    /// `handshake` awaits after its last read, as the multiplexer may read frames ahead meanwhile.
     fn max_message_size(&self) -> usize {
         MAX_HANDSHAKE_MESSAGE_SIZE
     }
