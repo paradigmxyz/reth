@@ -30,7 +30,7 @@ use reth_chain_state::{
     NewCanonicalChain,
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
-use reth_concurrency::sync::thread;
+use reth_concurrency::{_async::time::timeout, sync::thread};
 use reth_consensus::ConsensusError;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
@@ -1075,6 +1075,107 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
         panic!("expected backfill action, got {emitted:?}")
     };
     assert_eq!(emitted_action, action);
+}
+
+#[reth_concurrency::test]
+async fn backfill_tracks_forkchoice_racing_persistence() {
+    for persistence_first in [false, true] {
+        let (mut harness, blocks, original_start) = deferred_backfill_harness();
+        let BackfillAction::Start(target) = &original_start else {
+            panic!("expected a backfill start")
+        };
+        let original_hash = target.sync_target().unwrap();
+        let original_block = harness.tree.state.buffer.block(&original_hash).unwrap();
+        let new_block = harness
+            .block_builder
+            .generate_random_block(original_block.number(), original_block.parent_hash());
+        let new_hash = new_block.hash();
+        assert_ne!(original_hash, new_hash);
+        harness.tree.state.buffer.insert_block(new_block.into());
+
+        let persisted = blocks.last().unwrap().recovered_block().num_hash();
+        let (persistence_tx, persistence_rx) = channel::bounded(1);
+        harness.tree.persistence_state.start_save(persisted, persistence_rx);
+        harness.tree.emit_event(EngineApiEvent::BackfillAction(original_start.clone()));
+
+        let complete_persistence = || {
+            persistence_tx
+                .send(PersistenceResult {
+                    last_block: persisted,
+                    last_state_trie_block: persisted,
+                    commit_duration: Some(Duration::ZERO),
+                })
+                .unwrap();
+        };
+
+        // Completion is checked before any incoming command when it is already queued.
+        if persistence_first {
+            complete_persistence();
+        }
+        let state = harness.fcu_state(new_hash);
+        // The in-flight save covers the full local chain. Disconnect the service so an unexpected
+        // second save cannot block shutdown.
+        drop(harness.action_rx);
+        let engine = spawn_thread("engine", move || harness.tree.run());
+        let (fcu_tx, fcu_rx) = oneshot::channel();
+        harness
+            .to_tree_tx
+            .send(FromEngine::Request(
+                BeaconEngineMessage::ForkchoiceUpdated {
+                    cause: Span::none(),
+                    state,
+                    payload_attrs: None,
+                    tx: fcu_tx,
+                }
+                .into(),
+            ))
+            .unwrap();
+        let response = timeout(Duration::from_secs(5), fcu_rx).await.unwrap().unwrap().unwrap();
+        assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
+        if !persistence_first {
+            complete_persistence();
+        }
+
+        let (terminate_tx, terminate_rx) = oneshot::channel();
+        harness
+            .to_tree_tx
+            .send(FromEngine::Event(FromOrchestrator::Terminate { tx: terminate_tx }))
+            .unwrap();
+        timeout(Duration::from_secs(5), terminate_rx).await.unwrap().unwrap();
+        engine.join().unwrap();
+
+        let mut actions = Vec::new();
+        let mut actions_at_forkchoice = None;
+        while let Ok(event) = harness.from_tree_rx.try_recv() {
+            match event {
+                EngineApiEvent::BackfillAction(action) => actions.push(action),
+                EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::ForkchoiceUpdated(..)) => {
+                    assert_eq!(actions_at_forkchoice.replace(actions.len()), None);
+                }
+                event => panic!("unexpected engine event: {event:?}"),
+            }
+        }
+
+        let (before, after) = actions.split_at(actions_at_forkchoice.unwrap());
+        if persistence_first {
+            assert_eq!(
+                before,
+                [
+                    BackfillAction::UpdateFinalized(original_hash),
+                    original_start,
+                    BackfillAction::UpdateTargets { head: new_hash, backfill_target: new_hash },
+                    BackfillAction::UpdateFinalized(new_hash),
+                ]
+            );
+            assert!(after.is_empty());
+        } else {
+            assert!(before.is_empty());
+            assert_eq!(
+                after,
+                [BackfillAction::UpdateFinalized(new_hash), BackfillAction::Start(new_hash.into())]
+            );
+        }
+    }
 }
 
 #[reth_concurrency::test]
