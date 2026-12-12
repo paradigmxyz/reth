@@ -32,7 +32,7 @@ use reth_rpc_eth_api::{
     BoundedCallMany, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
-    cache::db::apply_block_overrides,
+    cache::db::{apply_block_overrides, code_override_addresses},
     error::{EthApiError, RpcInvalidTransactionError},
     utils::CallManyBudget,
     EthConfig,
@@ -108,16 +108,25 @@ where
             EvmOverrides::new(trace_request.state_overrides, trace_request.block_overrides);
         let this = self.clone();
         self.eth_api()
-            .spawn_with_call_at(trace_request.call, at, overrides, move |db, evm_env, tx_env| {
-                let inspector = this.eth_api().tracing_inspector(config);
-                let (inspector, res) =
-                    this.eth_api().inspect(&mut *db, evm_env, &tx_env, inspector)?;
-                let trace_res = inspector
-                    .into_parity_builder()
-                    .into_trace_results_with_state(&res, &trace_request.trace_types, &mut *db)
-                    .map_err(Eth::Error::from_eth_err)?;
-                Ok(trace_res)
-            })
+            .spawn_with_call_at(
+                trace_request.call,
+                at,
+                overrides,
+                move |db, evm_env, tx_env, code_overrides| {
+                    let (inspector, res) = this.eth_api().inspect_with_code_overrides(
+                        &mut *db,
+                        evm_env,
+                        &tx_env,
+                        this.eth_api().tracing_inspector(config),
+                        code_overrides,
+                    )?;
+                    let trace_res = inspector
+                        .into_parity_builder()
+                        .into_trace_results_with_state(&res, &trace_request.trace_types, &mut *db)
+                        .map_err(Eth::Error::from_eth_err)?;
+                    Ok(trace_res)
+                },
+            )
             .boxed()
             .await
     }
@@ -189,6 +198,8 @@ where
                 // Both overrides apply once, before the first call: the block override to the
                 // environment every call starts from, the state override to the shared state.
                 let EvmOverrides { state: mut state_overrides, block: block_overrides } = overrides;
+                let code_overrides =
+                    state_overrides.as_ref().map(code_override_addresses).unwrap_or_default();
                 if let Some(block_overrides) = block_overrides {
                     apply_block_overrides(*block_overrides, &mut db, &mut evm_env);
                 }
@@ -197,7 +208,7 @@ where
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
-                    let (evm_env, mut tx_env) = eth_api.prepare_call_env(
+                    let (evm_env, mut tx_env, _) = eth_api.prepare_call_env(
                         evm_env.clone(),
                         call,
                         &mut db,
@@ -208,7 +219,13 @@ where
                     let inspector =
                         TracingInspector::new(config).with_limits(trace_budget.limits());
                     let (inspector, res) = eth_api
-                        .inspect(&mut db, evm_env, &tx_env, inspector)
+                        .inspect_with_code_overrides(
+                            &mut db,
+                            evm_env,
+                            &tx_env,
+                            inspector,
+                            code_overrides.iter().copied(),
+                        )
                         .map_err(|err| budget.map_call_err(err))?;
                     budget.charge(&res.result)?;
                     trace_budget.charge(inspector.recorded_bytes());
@@ -1743,6 +1760,62 @@ mod tests {
                 assert_eq!(trace.full_trace, individual.full_trace);
             }
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_call_many_preserves_precompile_code_overrides() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let module =
+            TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default()).into_rpc();
+        let identity = Address::with_last_byte(4);
+        let call = serde_json::json!([{ "to": identity, "input": "0x1234" }, []]);
+        let mut outputs = Vec::new();
+        for account_override in [
+            serde_json::json!({ "balance": "0x0" }),
+            serde_json::json!({ "code": "0x" }),
+            // Increments slot 0 and returns it, proving state persists between calls.
+            serde_json::json!({
+                "code": "0x6000546001018060005560005260206000f3",
+                "stateDiff": { B256::ZERO.to_string(): B256::with_last_byte(41).to_string() },
+            }),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "trace_callMany",
+                "params": [[call.clone(), call.clone()], "latest", {
+                    identity.to_string(): account_override,
+                }],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            outputs.push(
+                response["result"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{response}"))
+                    .iter()
+                    .map(|result| result["output"].as_str().unwrap().parse::<Bytes>().unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            outputs,
+            [
+                vec![bytes!("1234"); 2],
+                vec![Bytes::new(); 2],
+                vec![
+                    Bytes::from(U256::from(42).to_be_bytes::<32>()),
+                    Bytes::from(U256::from(43).to_be_bytes::<32>())
+                ],
+            ]
+        );
     }
 
     /// A signed transaction executes with its signed gas limit, so `trace_rawTransaction` rejects
