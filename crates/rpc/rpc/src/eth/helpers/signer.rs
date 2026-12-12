@@ -120,8 +120,10 @@ impl<T: Decodable2718, TxReq: SignableTxRequest<T>> EthSigner<T, TxReq> for DevS
 mod tests {
     use super::*;
     use alloy_consensus::Transaction;
-    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, SECP256K1_VERIFIER};
-    use alloy_primitives::{address, Bytes, TxKind, U256};
+    use alloy_eips::eip8141::{
+        Frame, FrameLimits, FrameMode, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER,
+    };
+    use alloy_primitives::{Bytes, TxKind, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
     use evm2::{interpreter::GasTracker, precompiles::frame_verifiers};
     use reth_ethereum_primitives::TransactionSigned;
@@ -328,7 +330,7 @@ mod tests {
             assert!(matches!(error, SignError::UnsupportedFrameProof(_)));
         }
         for (target, key, msg) in [
-            (address!("00000000000000000000000000000000000081a2"), from.into_word(), B256::ZERO),
+            (LEANSPHINCS_VERIFIER, from.into_word(), B256::ZERO),
             (SECP256K1_VERIFIER, Address::ZERO.into_word(), B256::ZERO),
             (SECP256K1_VERIFIER, from.into_word(), B256::repeat_byte(1)),
         ] {
