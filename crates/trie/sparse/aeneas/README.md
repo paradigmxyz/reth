@@ -97,8 +97,13 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   `split_and_insert_leaf` shortens the old node, adds the new leaf and a two-child branch (under a new
   extension for a shared prefix) and hands the new node to `replace_head_index`; that node denotes `t'`
   with `Upd t t' key value`, canonical if `t` was, and only nodes below the old one or new nodes change.
+- `upsert_diverged_root` (`Spec/UpdDiverged.lean`): after a seek ending where the key leaves a leaf's or
+  an extension's key, `upsert_leaf` splits the node and `replace_head_index` points the parent's child
+  slot (or the root) at the new node; the arena stays well formed and the root denotes `t'` with
+  `Upd t t' key value`, canonical if `t` was. It assumes leaves sit at full key depth and that the head
+  is not an extension over a blinded child (`update_leaves` asks for a proof instead in that case).
 
-Still open: linking `split_spec` to the parent (`replace_head_index`), removals and branch collapse,
+Still open: removals and branch collapse,
 that `SeekOK`, `UniqParent` and `ChildNodup` hold again after each step, the cached references during
 the loop and the drain, and composing the steps into `update_leaves`.
 
