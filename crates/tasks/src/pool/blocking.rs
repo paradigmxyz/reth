@@ -1,10 +1,9 @@
 //! Blocking broadcasts on dedicated worker threads.
 
 use super::WorkerPool;
-use reth_concurrency::sync::{channel, parking_lot::Mutex, thread};
+use reth_concurrency::sync::{channel, parking_lot::Mutex, pool::discard_panic, thread};
 use std::{
     any::Any,
-    mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
 };
@@ -42,9 +41,9 @@ impl WorkerPool {
         }
         drop(panics);
         if let Ok(panic) = finished.recv() {
-            // Drain the group before unwinding. A secondary payload can itself panic on drop.
+            // Drain the group before unwinding so that the next broadcast can reuse every worker.
             for secondary in finished {
-                mem::forget(secondary);
+                discard_panic(secondary);
             }
             resume_unwind(panic);
         }
@@ -76,8 +75,8 @@ impl Workers {
                         if let Err(panic) = catch_unwind(AssertUnwindSafe(move || run(id))) &&
                             let Err(err) = panics.send(panic)
                         {
-                            // The caller is already unwinding; never drop a secondary payload here.
-                            mem::forget(err);
+                            // The caller is already unwinding.
+                            discard_panic(err.0);
                         }
                     }
                 })
@@ -105,6 +104,7 @@ mod tests {
     use super::*;
     use crate::Runtime;
     use reth_concurrency::sync::{rayon, time::Duration};
+    use std::panic::panic_any;
 
     #[reth_concurrency::test]
     fn selected_workers_are_distinct_and_reused() {
@@ -139,13 +139,18 @@ mod tests {
         let (tx, rx) = channel::bounded(1);
         let panic = catch_unwind(AssertUnwindSafe(|| {
             pool.broadcast_blocking(3, move |id| {
-                assert!(id >= 2, "worker panic");
+                if id < 2 {
+                    panic_any(tx.clone());
+                }
                 tx.send(id).unwrap();
             });
         }))
         .unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"worker panic"));
+        assert!(panic.is::<channel::Sender<usize>>());
+        drop(panic);
         assert_eq!(rx.try_recv(), Ok(2));
+        // Neither panic payload may keep the channel open after the caller drops the first.
+        assert_eq!(rx.try_recv(), Err(channel::TryRecvError::Disconnected));
         let (tx, rx) = channel::bounded(3);
         pool.broadcast_blocking(3, move |id| tx.send(id).unwrap());
         assert_eq!(rx.len(), 3);

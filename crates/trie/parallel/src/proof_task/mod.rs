@@ -31,6 +31,7 @@ use alloy_primitives::B256;
 use reth_concurrency::sync::{
     atomic::{AtomicBool, Ordering},
     channel::{unbounded, Receiver, Sender},
+    pool::discard_panic,
 };
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
 use reth_tasks::{Runtime, WorkerPool};
@@ -403,7 +404,10 @@ where
                     source,
                 })),
                 // Don't wait for siblings blocked on their work queue to report startup failure.
-                Err(_) => StateRootTaskError::Other(Box::new(ProofWorkersUnavailable)),
+                Err(panic) => {
+                    discard_panic(panic);
+                    StateRootTaskError::Other(Box::new(ProofWorkersUnavailable))
+                }
             };
             error!(
                 target: "trie::proof_task",
@@ -414,8 +418,10 @@ where
             );
             worker.send_result(worker_id, Err(error));
         };
-        if catch_unwind(AssertUnwindSafe(|| pool.broadcast_blocking(worker_count, serve))).is_err()
+        if let Err(panic) =
+            catch_unwind(AssertUnwindSafe(|| pool.broadcast_blocking(worker_count, serve)))
         {
+            discard_panic(panic);
             error!(target: "trie::proof_task", kind = kind.name(), "Proof worker pool panicked");
             if result_tx
                 .send(Err(StateRootTaskError::Other(Box::new(ProofWorkersUnavailable))))
@@ -700,7 +706,7 @@ mod tests {
     use reth_chainspec::ChainSpec;
     use reth_concurrency::sync::channel::{bounded, RecvTimeoutError};
     use reth_provider::test_utils::create_test_provider_factory_with_chain_spec;
-    use std::sync::Arc;
+    use std::{panic::panic_any, sync::Arc};
 
     fn test_ctx<Factory>(factory: Factory) -> ProofTaskCtx<Factory> {
         ProofTaskCtx::new(factory)
@@ -875,6 +881,14 @@ mod tests {
         drop(factory);
     }
 
+    struct StartupPanic;
+
+    impl Drop for StartupPanic {
+        fn drop(&mut self) {
+            panic!("failed to drop the startup panic");
+        }
+    }
+
     /// A worker can panic opening its provider before it has received its first job.
     /// Its sibling is still serving work and won't stop until the handle sees this error.
     #[reth_concurrency::test]
@@ -897,7 +911,9 @@ mod tests {
             };
             runtime.spawn_proof_workers(
                 proof_workers(ProofWorkerKind::Storage, count, worker, |worker, id| {
-                    assert!(id != 0, "provider initialization failed");
+                    if id == 0 {
+                        panic_any(StartupPanic);
+                    }
                     assert_eq!(
                         worker.work_rx.recv_timeout(Duration::from_secs(30)),
                         Err(RecvTimeoutError::Disconnected)
