@@ -429,6 +429,36 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         self.data_file.get_ref().sync_all()?;
 
         self.commit_offsets()?;
+        // Validate only a layout this writer actually appended to, and not while
+        // a deferred prune has a pending truncation: in that window
+        // `prune_rows_deferred` already updated `jar.rows` to the kept count but
+        // the offsets file still has its old length until
+        // `apply_pending_truncation` (the storage-provider commit drives that
+        // ordering). The pending target length is exactly the invariant checked
+        // below. The commit at the end of `NippyJarWriter::new` runs with
+        // `dirty == false` after the checker repaired an interrupted/pruned jar
+        // and keeps its own recovery checks.
+        if self.dirty && self.pending_truncation.is_none() {
+            self.verify_offsets_size()?;
+        }
+        Ok(())
+    }
+
+    /// Verifies the offsets file length against the committed row/column layout.
+    ///
+    /// The layout is one offset-size byte, one offset per column of every row,
+    /// and one trailing offset holding the data-file length (see the module
+    /// docs and [`NippyJarChecker`]). A mismatch after flushing means the offset
+    /// chain was written incorrectly (for example a duplicated boundary entry);
+    /// fail loudly at commit time instead of silently misaligning every later
+    /// row (paradigmxyz/reth#29031).
+    fn verify_offsets_size(&self) -> Result<(), NippyJarError> {
+        let expected_len =
+            1 + OFFSET_SIZE_BYTES as u64 * (self.jar.rows as u64 * self.jar.columns as u64 + 1);
+        let actual_len = self.offsets_file.get_ref().metadata()?.len();
+        if actual_len != expected_len {
+            return Err(NippyJarError::InconsistentState);
+        }
         Ok(())
     }
 
@@ -478,26 +508,25 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// CAUTION: Does not call `sync_all` on the offsets file and requires a manual call to
     /// `self.offsets_file.get_ref().sync_all()`.
     fn commit_offsets_inner(&mut self) -> Result<(), NippyJarError> {
-        // The last offset on disk can be the first offset of `self.offsets` given how
-        // `append_column()` works alongside commit. So we need to skip it.
-        let mut last_offset_ondisk = if self.offsets_file.get_ref().metadata()?.len() > 1 {
-            self.offsets_file.seek(SeekFrom::End(-(OFFSET_SIZE_BYTES as i64)))?;
-            let mut buf = [0u8; OFFSET_SIZE_BYTES as usize];
-            self.offsets_file.get_ref().read_exact(&mut buf)?;
-            Some(u64::from_le_bytes(buf))
-        } else {
-            None
-        };
-
         self.offsets_file.seek(SeekFrom::End(0))?;
 
-        // Appends new offsets to disk
-        for offset in self.offsets.drain(..) {
-            if let Some(last_offset_ondisk) = last_offset_ondisk.take() &&
-                last_offset_ondisk == offset
-            {
-                continue
-            }
+        // `self.offsets` starts with the boundary offset that is already the last
+        // entry of the on-disk offset file: `append_column()` seeds it with the
+        // data-file position before the first column of a batch, and the prune
+        // paths preserve that leading boundary. It must not be written again.
+        //
+        // The previous implementation read that last on-disk value back and
+        // skipped the buffered first entry only when the two matched. A wrong
+        // read-back (observed as zero reads under ZFS with concurrent mmap
+        // readers, openzfs/zfs#14548) made the comparison fail and duplicated
+        // the boundary, shifting every later offset by one entry
+        // (paradigmxyz/reth#29031). The boundary is known in memory, so drop
+        // it unconditionally instead of trusting a disk read.
+        let mut pending = self.offsets.drain(..);
+        let _boundary = pending.next();
+
+        // Appends the new offsets to disk.
+        for offset in pending {
             self.offsets_file.write_all(&offset.to_le_bytes())?;
         }
         self.offsets_file.flush()?;
