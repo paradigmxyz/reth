@@ -318,13 +318,6 @@ theorem insert_bind {β : Type} (a : Arena) (node : Node) (hwf : Wf a) (hnf : is
   exact h idx a' h1 h2 h3 h4 h5 (insert_len a hwf node idx a' hins)
 
 
-theorem subtreeAt_ne_none {f : Nat} {a : Arena} {i : arena.node_arena.Index} {t : ATrie}
-    (h : subtreeAt f a i = some t) : nodesView a i.val ≠ none := by
-  intro hn
-  cases f with
-  | zero => simp [subtreeAt] at h
-  | succ f => simp [subtreeAt, hn] at h
-
 theorem slotTree_withState (f : Nat) (a : Arena) (B : BranchData) (s : State) (n : Nat) :
     slotTree f a { B with state := s } n = slotTree f a B n := by
   rw [slotTree, slotTree]; rfl

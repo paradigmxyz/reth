@@ -16,3 +16,4 @@ import RethTrieSparse.Spec.UpdNoChild
 import RethTrieSparse.Spec.UpdShape
 import RethTrieSparse.Spec.UpdSplit
 import RethTrieSparse.Spec.UpdDiverged
+import RethTrieSparse.Spec.UpdDepth

@@ -109,9 +109,12 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
 - `a1_inv`, `split_root_inv`, `split_parent_inv` (`Spec/UpdShape.lean`): the shape of the arena after
   each step of a split (old node rewritten, fresh leaf and branch, optional extension above them, parent
   slot repointed) keeps those three invariants; `replace_inv` puts them together for `replace_head_index`.
+- `upsert_diverged_canon` (`Spec/UpdDepth.lean`): if the trie is canonical and all its keys have the
+  inserted key's length, the depth facts `upsert_diverged_root` assumes hold (the head's subtree is
+  canonical with keys of the remaining length), and the new trie is again canonical with keys of that
+  length. The other three updates now also keep the root without a parent.
 
 Still open: removals and branch collapse,
-that the root has no parent after the other updates, the depth facts `upsert_diverged_root` assumes,
 the cached references during the loop and the drain, and composing the steps into `update_leaves`.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond

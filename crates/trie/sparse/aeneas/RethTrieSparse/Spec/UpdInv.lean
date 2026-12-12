@@ -29,6 +29,13 @@ theorem childOf_update_leaf {a a' : Arena} {i : Nat} {n : Node} {s : State} {v :
       · cases h; exact absurd rfl (hnb _)
   · rw [hv, Function.update_of_ne hp]
 
+theorem subtreeAt_ne_none {f : Nat} {a : Arena} {i : arena.node_arena.Index} {t : ATrie}
+    (h : subtreeAt f a i = some t) : nodesView a i.val ≠ none := by
+  intro hn
+  cases f with
+  | zero => simp [subtreeAt] at h
+  | succ f => simp [subtreeAt, hn] at h
+
 theorem inv_update_leaf {a a' : Arena} {i : Nat} {n : Node} {s : State} {v : alloc.vec.Vec U8}
     {k : nybbles.nibbles.Nibbles}
     (hv : nodesView a' = Function.update (nodesView a) i (some (.Leaf s v k)))
@@ -169,7 +176,7 @@ theorem inv_nochild {a a3 : Arena} (hok : SeekOK a) (hU : UniqParent a) (hnd : C
     (hzn : nodesView a z.val = none) (hzT : z.val < TAG) (hn : nodesView a ei.val = some nod)
     (hj : branchIdxOf nod ei = some j) (hB : nodesView a j.val = some (.Branch B))
     {r : Nat} (hr : r ≤ (childrenOf B).length) (hc3 : childrenOf B3 = (childrenOf B).insertIdx r z) :
-    UniqParent a3 ∧ ChildNodup a3 := by
+    UniqParent a3 ∧ ChildNodup a3 ∧ ∀ p y, ChildOf a3 p y → ChildOf a p y ∨ y = z.val := by
   have hze : z.val ≠ ei.val := by intro h; rw [h, hn] at hzn; cases hzn
   have hzj : z.val ≠ j.val := by intro h; rw [h, hB] at hzn; cases hzn
   have hext : ei.val ≠ j.val → ∃ k c s, nod = .Extension k c s := by
@@ -212,7 +219,8 @@ theorem inv_nochild {a a3 : Arena} (hok : SeekOK a) (hU : UniqParent a) (hnd : C
       rcases hc with ⟨k', c', s', hp, h⟩ | ⟨b, c', hp, h⟩
       · rw [hv] at hp; exact Or.inl ⟨k', c', s', hp, h⟩
       · rw [hv] at hp; exact Or.inr ⟨b, c', hp, h⟩
-  refine ⟨fun p q y h1 h2 => ?_, fun w B' hB' d1 d2 c h1 h2 hT => ?_⟩
+  refine ⟨fun p q y h1 h2 => ?_, fun w B' hB' d1 d2 c h1 h2 hT => ?_,
+    fun p y h => (hcase p y h).imp id And.right⟩
   · rcases hcase p y h1 with h1' | ⟨hp, hy⟩ <;> rcases hcase q y h2 with h2' | ⟨hq, hy'⟩
     · exact hU p q y h1' h2'
     · subst hy'; exact absurd hzn (child_occ hok h1')
@@ -238,22 +246,27 @@ theorem inv_nochild {a a3 : Arena} (hok : SeekOK a) (hU : UniqParent a) (hnd : C
 
 theorem upsert_revealed_inv (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
     (root : arena.node_arena.Index) (c : Cursor) (fp : nybbles.nibbles.Nibbles) (e : Entry)
-    (hl : c.stack.val.getLast? = some e) (hout : SeekOut a fp.nibbles .RevealedLeaf e) (value : Slice U8) :
+    (hl : c.stack.val.getLast? = some e) (hout : SeekOut a fp.nibbles .RevealedLeaf e)
+    (hroot : ∀ p, ¬ ChildOf a p root.val) (value : Slice U8) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .RevealedLeaf ⦃ r =>
-      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ⦄ := by
+      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ ∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val ⦄ := by
   obtain ⟨s, v, k, hn, -⟩ := hout
   apply spec_mono (upsert_leaf_revealed_spec a hwf c e hl hn root fp value)
-  rintro ⟨res, a', c', root'⟩ ⟨-, -, -, -, v2, -, hview⟩
-  exact inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
+  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, v2, -, hview⟩
+  subst hr'
+  have hc := childOf_update_leaf hview hn (by intros; simp) (by intros; simp)
+  obtain ⟨g1, g2, g3⟩ := inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
+  exact ⟨g1, g2, g3, fun p h => hroot p ((hc p _).mp h)⟩
 
 theorem upsert_empty_inv (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
     (root : arena.node_arena.Index) (base : Nat) (c : Cursor)
     (fp : nybbles.nibbles.Nibbles) (hinv : SInv a root base fp.nibbles c.stack.val) (e : Entry)
     (hl : c.stack.val.getLast? = some e) (hout : SeekOut a fp.nibbles .EmptyRoot e)
     (hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
+    (hroot' : ∀ p, ¬ ChildOf a p root.val)
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .EmptyRoot ⦃ r =>
-      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ⦄ := by
+      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ ∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val ⦄ := by
   have hroot : ∃ s, nodesView a root.val = some (.EmptyRoot s) := by
     obtain ⟨s, hn⟩ := hout
     obtain ⟨e0, rest, h0, h0i, -⟩ := hinv.bottom
@@ -266,7 +279,10 @@ theorem upsert_empty_inv (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqPar
     | cons r l => exact absurd hn (hnoE e (by rw [hes]; simp) s)
   obtain ⟨s, hn⟩ := hroot
   apply spec_mono (upsert_empty_root a hwf root base c fp hinv e hl hout hnoE ht value hv)
-  rintro ⟨res, a', c', root'⟩ ⟨-, -, -, -, ⟨v2, k, -, -, hview⟩, -⟩
-  exact inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
+  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, ⟨v2, k, -, -, hview⟩, -⟩
+  subst hr'
+  have hc := childOf_update_leaf hview hn (by intros; simp) (by intros; simp)
+  obtain ⟨g1, g2, g3⟩ := inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
+  exact ⟨g1, g2, g3, fun p h => hroot' p ((hc p _).mp h)⟩
 
 end reth_trie_sparse.spec
