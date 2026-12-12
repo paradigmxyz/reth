@@ -7826,6 +7826,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reth-chainspec",
+ "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
  "reth-concurrency",
@@ -8045,6 +8046,7 @@ dependencies = [
  "reth-node-api",
  "reth-node-builder",
  "reth-node-core",
+ "reth-node-ethereum",
  "reth-node-events",
  "reth-node-metrics",
  "reth-primitives-traits",
@@ -8252,6 +8254,7 @@ dependencies = [
  "metrics",
  "parking_lot",
  "proptest",
+ "reth-concurrency",
  "reth-db-api",
  "reth-fs-util",
  "reth-libmdbx",
@@ -8286,6 +8289,7 @@ dependencies = [
  "proptest-arbitrary-interop",
  "rand 0.9.5",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-models",
  "reth-ethereum-primitives",
  "reth-primitives-traits",
@@ -9305,9 +9309,8 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "crossbeam-queue",
- "dashmap",
  "derive_more",
- "parking_lot",
+ "reth-concurrency",
  "reth-mdbx-sys",
  "smallvec",
  "tempfile",
@@ -9329,6 +9332,7 @@ version = "2.12.1"
 dependencies = [
  "bindgen",
  "cc",
+ "reth-concurrency",
 ]
 
 [[package]]

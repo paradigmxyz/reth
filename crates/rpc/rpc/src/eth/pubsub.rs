@@ -46,6 +46,13 @@ use tracing::{debug, error};
 /// channel, it lets a subscriber fall 256 blocks behind before it skips the oldest.
 const PER_BLOCK_FEED_CAPACITY: usize = 256;
 
+/// Most transaction hashes a `transactionReceipts` subscription may filter on.
+///
+/// The filter is kept for the lifetime of the subscription and scanned against every transaction of
+/// every new block, so an unbounded list costs memory per subscriber and CPU per block. This is a
+/// fixed cap: unlike the log filter limits, it is not configurable and cannot be disabled.
+const MAX_SUBSCRIPTION_TRANSACTION_HASHES: usize = 1_000;
+
 /// `Eth` pubsub RPC implementation.
 ///
 /// This handles `eth_subscribe` RPC calls.
@@ -609,6 +616,15 @@ impl Subscription {
             }
             (SubscriptionKind::Syncing, _) => Ok(Self::Syncing),
             (SubscriptionKind::TransactionReceipts, Params::TransactionReceipts(filter)) => {
+                if filter
+                    .transaction_hashes
+                    .as_ref()
+                    .is_some_and(|hashes| hashes.len() > MAX_SUBSCRIPTION_TRANSACTION_HASHES)
+                {
+                    return Err(invalid_params_rpc_err(format!(
+                        "transactionReceipts filter exceeds max transaction hashes {MAX_SUBSCRIPTION_TRANSACTION_HASHES}"
+                    )))
+                }
                 Ok(Self::TransactionReceipts(filter))
             }
             // Alloy decodes objects without transactionHashes as log filters. Like geth, ignore
@@ -888,6 +904,26 @@ mod tests {
             panic!("expected a transaction receipts subscription");
         };
         assert_eq!(filter.transaction_hashes, Some(vec![hash]));
+    }
+
+    #[reth_concurrency::test]
+    fn receipt_subscription_caps_transaction_hashes() {
+        let from_params = |count: usize| {
+            let hashes = vec![TxHash::ZERO; count];
+            Subscription::from_params(
+                SubscriptionKind::TransactionReceipts,
+                Some(Params::TransactionReceipts(TransactionReceiptsParams {
+                    transaction_hashes: Some(hashes),
+                })),
+                LogFilterLimits::default(),
+            )
+        };
+        assert!(from_params(MAX_SUBSCRIPTION_TRANSACTION_HASHES).is_ok());
+        let Err(err) = from_params(MAX_SUBSCRIPTION_TRANSACTION_HASHES + 1) else {
+            panic!("expected the oversized filter to be rejected");
+        };
+        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+        assert_eq!(err.message(), "transactionReceipts filter exceeds max transaction hashes 1000");
     }
 
     #[reth_concurrency::test]
