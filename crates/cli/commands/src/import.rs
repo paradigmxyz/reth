@@ -96,7 +96,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportComm
             total_decoded_blocks += result.total_decoded_blocks;
             total_decoded_txns += result.total_decoded_txns;
 
-            // Check if we stopped due to an invalid block or a detached head
+            // Check if we stopped due to an invalid block
             if result.stopped_on_invalid_block {
                 let cause = result.bad_block.map_or_else(
                     || "a detached head".to_string(),
