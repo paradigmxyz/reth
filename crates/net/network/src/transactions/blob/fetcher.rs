@@ -22,7 +22,7 @@ use crate::transactions::{
     PeerMetadata,
 };
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
-use alloy_eips::eip7594::BlobCellMask;
+use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map, FbBuildHasher, HashMap},
     B256,
@@ -144,6 +144,8 @@ pub(crate) struct BlobFetcher<T> {
     fetch_probability: u8,
     // Largest input, plus access list, of a body worth storing, as the pool measures it.
     max_input_bytes: usize,
+    // The KZG settings the pool checks blob proofs with, so cells are checked the same way.
+    kzg_settings: EnvKzgSettings,
     // Wakes the transaction manager at the earliest outstanding body refetch deadline.
     refetch_timer: Option<Pin<Box<Sleep>>>,
     metrics: BlobFetcherMetrics,
@@ -171,6 +173,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
             max_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
+            kzg_settings: EnvKzgSettings::Default,
             refetch_timer: None,
             metrics: Default::default(),
         }
@@ -179,6 +182,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Sets the largest input the pool accepts, so larger bodies aren't stored.
     pub(crate) const fn with_max_input_bytes(mut self, max_input_bytes: usize) -> Self {
         self.max_input_bytes = max_input_bytes;
+        self
+    }
+
+    /// Sets the KZG settings the pool checks blob proofs with, so fetched cells are checked alike.
+    pub(crate) fn with_kzg_settings(mut self, kzg_settings: EnvKzgSettings) -> Self {
+        self.kzg_settings = kzg_settings;
         self
     }
 
@@ -683,7 +692,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 release(&mut self.bytes, &mut self.bytes_by_peer, &tx);
                 pending.state = State::Verifying;
                 queued = true;
-                self.verifications.push(Box::pin(verify(hash, tx, pending.role.keep())));
+                self.verifications.push(Box::pin(verify(
+                    hash,
+                    tx,
+                    pending.role.keep(),
+                    self.kzg_settings.clone(),
+                )));
             }
         }
         queued
@@ -774,14 +788,17 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 }
 
-// Checks the cells of `tx` on a blocking thread.
+// Checks the cells of `tx` with `settings` on a blocking thread.
 async fn verify<T: PoolTransaction + 'static>(
     hash: B256,
     tx: UnverifiedBlobTx<T>,
     keep: BlobCellMask,
+    settings: EnvKzgSettings,
 ) -> (B256, Result<(PeerId, T), (usize, Option<PeerId>)>) {
     let bytes = tx.bytes();
-    let result = reth_concurrency::_async::task::spawn_blocking(move || tx.verify(keep)).await;
+    let result =
+        reth_concurrency::_async::task::spawn_blocking(move || tx.verify(keep, settings.get()))
+            .await;
     (hash, result.unwrap_or(Err(None)).map_err(|invalid| (bytes, invalid)))
 }
 

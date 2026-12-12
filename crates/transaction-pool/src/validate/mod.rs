@@ -7,7 +7,7 @@ use crate::{
     traits::{PoolTransaction, TransactionOrigin},
     PriceBumpConfig,
 };
-use alloy_eips::eip7702::SignedAuthorization;
+use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7702::SignedAuthorization};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
 use reth_concurrency::sync::time::Instant;
@@ -246,6 +246,12 @@ pub trait TransactionValidator: Debug + Send + Sync {
     fn max_tx_input_bytes(&self) -> usize {
         DEFAULT_MAX_TX_INPUT_BYTES
     }
+
+    /// Returns the KZG settings this validator checks blob proofs with. eth/72 checks fetched
+    /// cells with them, so wrapping validators must forward it, or they fall back to mainnet's.
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        EnvKzgSettings::Default
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -300,6 +306,13 @@ where
         match self {
             Self::Left(v) => v.max_tx_input_bytes(),
             Self::Right(v) => v.max_tx_input_bytes(),
+        }
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        match self {
+            Self::Left(v) => v.kzg_settings(),
+            Self::Right(v) => v.kzg_settings(),
         }
     }
 }

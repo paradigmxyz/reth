@@ -187,6 +187,8 @@ where
 {
     /// Create a new transaction pool instance.
     pub fn new(validator: V, ordering: T, blob_store: S, config: PoolConfig) -> Self {
+        // Blobs are rebuilt from cells with the settings the validator checked the cells with.
+        blob_store.set_kzg_settings(validator.kzg_settings());
         Self {
             identifiers: Default::default(),
             validator,
