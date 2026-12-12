@@ -42,12 +42,12 @@ tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
 
 # other
 tracing.workspace = true
-dashmap = { workspace = true, features = ["inline"] }
 
 [dev-dependencies]
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-chain-state/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",

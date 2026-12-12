@@ -360,3 +360,25 @@ struct JoinState {
     completed: bool,
     waiters: Vec<Waiter>,
 }
+
+/// Returns the current logical thread's nonzero identity in simulation, or `None` natively.
+///
+/// The identity is unique within one [`crate::Runtime::run`] execution. Outside an execution
+/// it returns `None`. Foreign bindings can use it in place of the shared OS thread identity.
+#[cfg_attr(
+    not(all(feature = "fuzz", dst)),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "The simulated implementation queries the runtime."
+    )
+)]
+pub fn current_simulated_id() -> Option<usize> {
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        deterministic::is_running().then(|| usize::from(current().id()) + 1)
+    }
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        None
+    }
+}

@@ -16,7 +16,7 @@ workspace = true
 reth-chainspec.workspace = true
 reth-execution-types.workspace = true
 reth-ethereum-primitives = { workspace = true, features = ["reth-codec"] }
-reth-primitives-traits = { workspace = true, features = ["reth-codec", "secp256k1", "dashmap"] }
+reth-primitives-traits = { workspace = true, features = ["reth-codec", "secp256k1"] }
 reth-errors.workspace = true
 reth-storage-errors.workspace = true
 reth-storage-api = { workspace = true, features = ["std", "db-api", "chain-state"] }
@@ -86,6 +86,7 @@ rand.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
     "reth-tasks/fuzz",

@@ -97,6 +97,7 @@ reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-concurrency/fuzz",
     "reth-basic-payload-builder/fuzz",
     "reth-chain-state/fuzz",

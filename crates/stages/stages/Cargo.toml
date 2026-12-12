@@ -62,7 +62,6 @@ tracing.workspace = true
 # misc
 thiserror.workspace = true
 itertools.workspace = true
-page_size.workspace = true
 num-traits.workspace = true
 tempfile = { workspace = true, optional = true }
 reqwest.workspace = true
@@ -101,6 +100,7 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-era-downloader/fuzz",
     "reth-era-utils/fuzz",
     "reth-exex/fuzz",

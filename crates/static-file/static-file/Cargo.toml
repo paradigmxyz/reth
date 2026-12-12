@@ -38,6 +38,7 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",
     "reth-stages/fuzz",

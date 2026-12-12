@@ -1107,6 +1107,9 @@ impl DiscoveryArgs {
             // disable native enr update if addresses manually set or nat disabled
             discv5_config_builder.disable_enr_update();
         }
+        // Caps the routing table at 10 nodes per IPv4 /24 and 2 per bucket, so one host cannot
+        // fill the buckets that seed lookups.
+        discv5_config_builder.ip_limit();
         reth_discv5::Config::builder(rlpx_tcp_socket)
             .discv5_config(discv5_config_builder.build())
             .add_unsigned_boot_nodes(boot_nodes)
@@ -1798,5 +1801,13 @@ mod tests {
         config.peers.enforce_enr_fork_id = false;
         let args = NetworkArgs { enforce_enr_fork_id: true, ..args };
         assert!(enforced(&args, &config));
+    }
+
+    #[test]
+    fn discv5_enables_ip_limit() {
+        let rlpx = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_DISCOVERY_PORT));
+        let mut config = DiscoveryArgs::default().discovery_v5_builder(rlpx, []).build();
+
+        assert!(config.discv5_config_mut().ip_limit);
     }
 }
