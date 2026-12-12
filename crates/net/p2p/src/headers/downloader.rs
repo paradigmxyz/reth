@@ -1,7 +1,7 @@
 use super::error::HeadersDownloaderResult;
 use crate::error::{DownloadError, DownloadResult};
 use alloy_eips::{eip1898::BlockWithParent, BlockHashOrNumber};
-use alloy_primitives::{Sealable, B256};
+use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::Stream;
 use reth_consensus::HeaderValidator;
 use reth_primitives_traits::{BlockHeader, Header, SealedHeader};
@@ -37,12 +37,19 @@ pub trait HeaderDownloader:
 
     /// Updates the target we want to sync to.
     ///
-    /// Once the target changes, the first batch for the new target starts at it. Batches already
-    /// finished for the old target may still be returned before it.
+    /// Once the target moves to a new tip, no result for the old one is returned, including errors.
     fn update_sync_target(&mut self, target: SyncTarget);
 
     /// Sets the headers batch size that the Stream should return.
     fn set_batch_size(&mut self, limit: usize);
+
+    /// Returns the lowest block validated for the current sync target, or `None` before its header
+    /// arrived. While it does not fall, e.g. because peers serve another chain, the download makes
+    /// no progress. Only tracked for [`SyncTarget::Tip`] targets. Defaults to `None`, so a stall is
+    /// judged by delivered headers only.
+    fn sync_progress(&self) -> Option<BlockNumber> {
+        None
+    }
 }
 
 /// Specifies the target to sync for [`HeaderDownloader::update_sync_target`]
