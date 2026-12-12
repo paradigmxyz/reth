@@ -22,7 +22,7 @@ use {
         lemma_shape_eq_trie_shape, node_shape, node_state_spec, shape_eq, trie_shape,
         update_proofs::{
             leaves_full, lemma_drained_coherent, lemma_inv_pop_req, lemma_pop_inv, lemma_push_inv,
-            lemma_upd_wit, seek_result, upd_inv, upd_inv_some, upd_wit,
+            lemma_upd_wit, seek_found, seek_result, upd_inv, upd_inv_some, upd_wit,
         },
     },
     crate::verus::trace,
@@ -456,7 +456,17 @@ impl ArenaCursor {
 
     /// Returns the logical path of the branch at the top of the stack.
     /// The logical path is `head_path() + extension.key`, when the head is an extension.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+            self.entries().len() > 0,
+            arena.wf(),
+            arena.nodes_view().contains_key(self.entries().last().idx().slot()),
+            self.entries().last().plen() + ext_key_len(arena.nodes_view()[self.entries().last().idx().slot()]) <= 64,
+        ensures
+            nibbles(r) == nibbles(self.path_spec()).take(self.entries().last().plen() as int)
+                + super::ext_key_of(arena.nodes_view()[self.entries().last().idx().slot()]),
+    ))]
     pub(super) fn head_logical_branch_path(&self, arena: &NodeArena) -> Nibbles {
         self.logical_branch_path(arena, self.head_entry())
     }
@@ -882,7 +892,7 @@ impl ArenaCursor {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             upd_inv_some(*old(arena), *old(self)),
-            nibbles(*full_path).len() == 64,
+            old(self).entries()[0].plen() <= nibbles(*full_path).len(),
             nibbles(*full_path).take(old(self).entries()[0].plen() as int)
                 == nibbles(old(self).path_spec()).take(old(self).entries()[0].plen() as int),
             on_path(*old(arena), *old(self)),
@@ -897,7 +907,8 @@ impl ArenaCursor {
             final(self).entries()[0].idx() == old(self).entries()[0].idx(),
             final(self).entries()[0] == old(self).entries()[0],
             final(arena).room() == old(arena).room(),
-            seek_result(*final(arena), *final(self), *full_path, r),
+            nibbles(*full_path).len() == 64 ==> seek_result(*final(arena), *final(self), *full_path, r),
+            seek_found(*final(arena), *final(self), *full_path, r),
             up_ok(*old(arena), old(self).entries()) ==> up_ok(*final(arena), final(self).entries()),
     ))]
     pub(super) fn seek(&mut self, arena: &mut NodeArena, full_path: &Nibbles) -> SeekResult {
@@ -1025,7 +1036,6 @@ impl ArenaCursor {
                 pm == upd_wit(*old(arena), *old(self)).1,
                 arena.room() == old(arena).room(),
                 fp == nibbles(*full_path),
-                fp.len() == 64,
                 on_path(*arena, *self),
                 super::same_shape(*old(arena), *arena),
                 same_leaves(*old(arena), *arena),
@@ -1072,6 +1082,9 @@ impl ArenaCursor {
                     }
                     assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
                     assert(logical_len < 64);
+                    if (logical_len as nat) <= fp.len() {
+                        assert(fp.subrange(head_path_len as int, logical_len as int) != nibbles(short_key));
+                    }
                 }
                 return SeekResult::Diverged;
             }
@@ -1102,7 +1115,14 @@ impl ArenaCursor {
                 ArenaSparseNode::Branch(b) => b,
                 ArenaSparseNode::Extension { child, .. } => match child {
                     ExtensionChild::Revealed(index) => arena[*index].branch_ref(),
-                    ExtensionChild::Blinded(_) => return SeekResult::Blinded,
+                    ExtensionChild::Blinded(_) => {
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                            assert(fp.subrange(head_path_len as int, logical_len as int) =~= nibbles(short_key));
+                        }
+                        return SeekResult::Blinded;
+                    }
                 },
                 ArenaSparseNode::Subtrie(_) => {
                     return SeekResult::RevealedSubtrie;
@@ -1122,7 +1142,10 @@ impl ArenaCursor {
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     assert(logical_len < 64);
-                    assert(false);
+                    assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                    if arena.nodes_view()[h] is Extension {
+                        assert(fp.subrange(head_path_len as int, logical_len as int) =~= nibbles(short_key));
+                    }
                 }
                 return SeekResult::Diverged;
             }
@@ -1145,6 +1168,11 @@ impl ArenaCursor {
             let Some(child_idx) =
                 head_branch.children.as_slice()[branch_child_idx.get()].revealed_index()
             else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(nibbles(short_key) == super::short_key_of(arena.nodes_view()[h]));
+                    assert(fp.subrange(head_path_len as int, logical_len as int) =~= nibbles(short_key));
+                }
                 return SeekResult::Blinded;
             };
             #[cfg(verus_keep_ghost)]
@@ -1200,11 +1228,26 @@ impl ArenaCursor {
     }
 
     /// Returns the logical path of a branch stack entry: `entry path + extension.key`.
-    #[cfg_attr(verus_keep_ghost, verus_verify(external))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            entry.plen() <= nibbles(self.path_spec()).len(),
+            arena.wf(),
+            arena.nodes_view().contains_key(entry.idx().slot()),
+            entry.plen() + ext_key_len(arena.nodes_view()[entry.idx().slot()]) <= 64,
+        ensures
+            nibbles(r) == nibbles(self.path_spec()).take(entry.plen() as int)
+                + super::ext_key_of(arena.nodes_view()[entry.idx().slot()]),
+    ))]
     fn logical_branch_path(&self, arena: &NodeArena, entry: &ArenaCursorStackEntry) -> Nibbles {
         let mut path = self.entry_path(entry);
         if let Some(key) = arena[entry.index].extension_key() {
             path.extend(key);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if !(arena.nodes_view()[entry.idx().slot()] is Extension) {
+                assert(nibbles(path) =~= nibbles(path) + Seq::<u8>::empty());
+            }
         }
         path
     }

@@ -805,6 +805,40 @@ pub(super) open spec fn seek_result(a: NodeArena, c: ArenaCursor, fp: Nibbles, r
     }
 }
 
+/// What [`ArenaCursor::seek`] found at the head of `c` for a path `fp` of any length, such as a
+/// proof node's: the head's node and how the path continues below it.
+pub(super) open spec fn seek_found(a: NodeArena, c: ArenaCursor, fp: Nibbles, r: SeekResult) -> bool {
+    let h = c.entries().last();
+    let node = a.nodes_view()[h.idx().slot()];
+    let p = nibbles(fp);
+    let pl = h.plen();
+    let k = short_key_of(node);
+    let l = pl + ext_key_len(node);
+    let through = node is Extension ==> l <= p.len() && p.subrange(pl as int, l as int) == k;
+    match r {
+        SeekResult::EmptyRoot => node is EmptyRoot,
+        SeekResult::RevealedLeaf | SeekResult::Diverged => {
+            ||| node is Leaf
+            ||| node is Extension && !(l <= p.len() && p.subrange(pl as int, l as int) == k)
+            ||| branch_idx_spec(a, h.idx()) is Some && through && l == p.len()
+        },
+        SeekResult::NoChild { child_nibble } => {
+            &&& (branch_idx_spec(a, h.idx()) matches Some(b)
+                && !bit(a.nodes_view()[b.slot()].branch_spec().state_mask@, child_nibble as nat))
+            &&& through
+            &&& l < p.len()
+            &&& child_nibble as nat == p[l as int]
+        },
+        SeekResult::RevealedSubtrie => node is Subtrie,
+        SeekResult::Blinded => {
+            ||| (node matches ArenaSparseNode::Extension { child: ExtensionChild::Blinded(_), .. } && through)
+            ||| (branch_idx_spec(a, h.idx()) matches Some(b) && through && l < p.len()
+                && (a.nodes_view()[b.slot()].branch_spec().child_at(p[l as int] as nat) matches Some(ch)
+                && ch.is_blinded_spec()))
+        },
+    }
+}
+
 /// What holds of a subtrie's arena between operations, for its root at slot `root` whose path is
 /// `plen` nibbles long: [`upd_inv`]'s conditions on the nodes, with a coherent cache, in canonical form.
 pub(super) open spec fn sub_inv_at(a: NodeArena, dm: IMap<nat, nat>, pm: IMap<nat, nat>, root: nat, plen: nat) -> bool {

@@ -17,6 +17,9 @@ mod node_arena;
 mod nodes;
 #[cfg(verus_keep_ghost)]
 mod remove_inv;
+mod reveal;
+#[cfg(verus_keep_ghost)]
+mod reveal_proofs;
 #[cfg(verus_keep_ghost)]
 mod root_proofs;
 #[cfg(verus_keep_ghost)]
@@ -161,11 +164,41 @@ pub(crate) fn observe_blind_root_proof_target() {
 }
 
 /// Returns the branch data for a branch or extension node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        arena.wf(),
+        arena.nodes_view().contains_key(idx.slot()),
+        branch_idx_spec(*arena, idx) is Some,
+        arena.nodes_view().contains_key(branch_idx_spec(*arena, idx)->Some_0.slot()),
+        arena.nodes_view()[branch_idx_spec(*arena, idx)->Some_0.slot()] is Branch,
+    ensures
+        *r == arena.nodes_view()[branch_idx_spec(*arena, idx)->Some_0.slot()].branch_spec(),
+))]
 fn branch_data(arena: &NodeArena, idx: Index) -> &ArenaSparseNodeBranch {
     arena[branch_idx(arena, idx).expect("node must be a branch or extension")].branch_ref()
 }
 
 /// Returns the mutable branch data for a branch or extension node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        branch_idx_spec(*old(arena), idx) is Some,
+        old(arena).nodes_view().contains_key(branch_idx_spec(*old(arena), idx)->Some_0.slot()),
+        old(arena).nodes_view()[branch_idx_spec(*old(arena), idx)->Some_0.slot()] is Branch,
+    ensures
+        *r == old(arena).nodes_view()[branch_idx_spec(*old(arena), idx)->Some_0.slot()].branch_spec(),
+        final(arena).wf(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            branch_idx_spec(*old(arena), idx)->Some_0.slot(),
+            ArenaSparseNode::Branch(*final(r)),
+        ),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).room() == old(arena).room(),
+        final(arena).blinded_room() == old(arena).blinded_room(),
+))]
 fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBranch {
     let idx = branch_idx(arena, idx).expect("node must be a branch or extension");
     arena[idx].branch_mut()
@@ -190,6 +223,23 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
 }
 
 /// Returns mutable cached or dirty state for a branch, extension, leaf, or empty root node.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(arena).wf(),
+        old(arena).nodes_view().contains_key(idx.slot()),
+        old(arena).nodes_view()[idx.slot()].has_own_state(),
+    ensures
+        Some(*r) == node_state_spec(old(arena).nodes_view()[idx.slot()]),
+        final(arena).wf(),
+        final(arena).nodes_view() =~= old(arena).nodes_view().insert(
+            idx.slot(),
+            old(arena).nodes_view()[idx.slot()].with_state(*final(r)),
+        ),
+        final(arena).blinded_view() =~= old(arena).blinded_view(),
+        final(arena).room() == old(arena).room(),
+        final(arena).blinded_room() == old(arena).blinded_room(),
+))]
 fn node_state_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeState {
     arena[idx].state_mut()
 }
@@ -3559,16 +3609,51 @@ fn validate_extension_child(
     Ok(())
 }
 
+/// Returns `path` followed by `key`, as `Nibbles::join` does.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        nibbles(*path).len() + nibbles(*key).len() <= 64,
+    ensures
+        nibbles(r) == nibbles(*path) + nibbles(*key),
+))]
+fn join_nibbles(path: &Nibbles, key: &Nibbles) -> Nibbles {
+    let mut joined = *path;
+    joined.extend(key);
+    joined
+}
+
 /// Takes an adjacent branch proof when it accompanies an extension.
+// Verus does not support the closures `is_some_and` and `bool::then` would take here.
+#[allow(clippy::if_then_some_else_none)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        index < old(nodes)@.len(),
+        old(nodes)@[index as int].node matches TrieNode::Extension(e)
+            ==> nibbles(old(nodes)@[index as int].path).len() + nibbles(e.key).len() <= 64,
+    ensures
+        final(nodes)@.len() == old(nodes)@.len(),
+        r is None ==> final(nodes)@ == old(nodes)@,
+        r matches Some(cb) ==> {
+            &&& index + 1 < old(nodes)@.len()
+            &&& cb == old(nodes)@[index + 1]
+            &&& final(nodes)@ == old(nodes)@.update(index + 1, final(nodes)@[index + 1])
+            &&& cb.node is Branch
+            &&& old(nodes)@[index as int].node matches TrieNode::Extension(e)
+                && nibbles(cb.path) == nibbles(old(nodes)@[index as int].path) + nibbles(e.key)
+        },
+))]
 fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
-    nodes
-        .get(index + 1)
-        .is_some_and(|child| {
-            child.path == nodes[index].path.join(&extension.key) &&
-                matches!(child.node, TrieNode::Branch(_))
-        })
-        .then(|| mem::replace(&mut nodes[index + 1], ProofTrieNode::empty()))
+    if index + 1 < nodes.len() &&
+        nodes[index + 1].path == join_nibbles(&nodes[index].path, &extension.key) &&
+        matches!(nodes[index + 1].node, TrieNode::Branch(_))
+    {
+        Some(mem::replace(&mut nodes[index + 1], reveal::empty_proof_node()))
+    } else {
+        None
+    }
 }
 
 /// Moves a node into another arena, keeping an extension with its branch child.
@@ -3957,34 +4042,14 @@ impl ArenaSparseSubtrie {
             "subtrie root must not be EmptyRoot in reveal_nodes"
         );
 
-        self.buffers.cursor.reset(&self.arena, self.root, self.path);
-
-        let mut node_idx = 0;
-        while node_idx < nodes.len() {
-            let find_result = self.buffers.cursor.seek(&mut self.arena, &nodes[node_idx].path);
-            let extension_child = if matches!(find_result, SeekResult::Blinded) {
-                take_extension_child(nodes, node_idx)
-            } else {
-                None
-            };
-            let next_idx = node_idx + 1 + usize::from(extension_child.is_some());
-            let node = &mut nodes[node_idx];
-            if ArenaParallelSparseTrie::reveal_node(
-                &mut self.arena,
-                &self.buffers.cursor,
-                node,
-                extension_child,
-                find_result,
-            )
-            .is_some_and(|child_idx| matches!(self.arena[child_idx], ArenaSparseNode::Leaf { .. }))
-            {
-                self.num_leaves += 1;
-            }
-            node_idx = next_idx;
-        }
-
-        // Drain remaining cursor entries, propagating dirty state.
-        self.buffers.cursor.drain(&mut self.arena);
+        reveal::reveal_subtrie_nodes(
+            &mut self.arena,
+            &mut self.buffers.cursor,
+            self.root,
+            self.path,
+            nodes,
+            &mut self.num_leaves,
+        );
 
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         self.debug_assert_counters();
@@ -5106,14 +5171,9 @@ impl ArenaParallelSparseTrie {
     }
 
     /// Reveals a single proof node using a pre-computed [`SeekResult`] from
-    /// [`ArenaCursor::seek`].
-    ///
-    /// If the result is `Blinded`, the blinded child is replaced with the proof node (converted to
-    /// an arena node with `Cached` state). All other cases (already revealed, no child, diverged,
-    /// leaf head) are no-ops — the proof node is skipped.
+    /// [`ArenaCursor::seek`]; see [`reveal::reveal_proof_node`].
     ///
     /// Returns the `Index` of the revealed node in the arena, if any was revealed.
-    #[instrument(level = "trace", target = TRACE_TARGET, skip_all)]
     fn reveal_node(
         arena: &mut NodeArena,
         cursor: &ArenaCursor,
@@ -5121,75 +5181,7 @@ impl ArenaParallelSparseTrie {
         extension_child: Option<ProofTrieNode>,
         find_result: SeekResult,
     ) -> Option<Index> {
-        let SeekResult::Blinded = find_result else {
-            // Already revealed, no child slot, or diverged — skip this proof node.
-            return None;
-        };
-
-        let head = cursor.head().expect("cursor is non-empty");
-        let head_idx = head.index;
-        if let ArenaSparseNode::Extension { child: ExtensionChild::Blinded(rlp_node), .. } =
-            &arena[head_idx]
-        {
-            if node.path != cursor.head_logical_branch_path(arena) ||
-                !matches!(node.node, TrieNode::Branch(_))
-            {
-                return None;
-            }
-            let state = ArenaSparseNodeState::Cached {
-                rlp_node: rlp_node.clone(),
-                epoch: TrieNodeEpoch::UNMODIFIED,
-            };
-            let proof = mem::replace(node, ProofTrieNode::empty());
-            let mut branch = ArenaSparseNode::from_proof_node(arena, proof, None);
-            *branch.state_mut() = state;
-            let child_idx = arena.insert(branch);
-            let ArenaSparseNode::Extension { child, .. } = &mut arena[head_idx] else {
-                unreachable!()
-            };
-            *child = ExtensionChild::Revealed(child_idx);
-            // Hydration does not change the extension's cached RLP or epoch.
-            return None;
-        }
-        let head_branch_logical_path = cursor.head_logical_branch_path(arena);
-
-        debug_assert_eq!(
-            node.path.len(),
-            head_branch_logical_path.len() + 1,
-            "proof node path {:?} is not a direct child of branch at {:?} (expected depth {})",
-            node.path,
-            head_branch_logical_path,
-            head_branch_logical_path.len() + 1,
-        );
-
-        let child_nibble = node.path.get_unchecked(head_branch_logical_path.len());
-        let head_branch = branch_data(arena, head_idx);
-        let dense_child_idx = BranchChildIdx::new(head_branch.state_mask, child_nibble)
-            .expect("Blinded result but child nibble not in state_mask");
-
-        let child = head_branch.children[dense_child_idx];
-        if !child.is_blinded() {
-            return None;
-        }
-        let cached_rlp = arena.blinded(child).clone();
-
-        trace!(
-            target: TRACE_TARGET,
-            path = ?node.path,
-            rlp_node = ?cached_rlp,
-            "Revealing node",
-        );
-
-        let proof_node = mem::replace(node, ProofTrieNode::empty());
-        let node = ArenaSparseNode::from_proof_node(arena, proof_node, extension_child);
-        let child_idx = arena.insert(node);
-        *node_state_mut(arena, child_idx) =
-            ArenaSparseNodeState::Cached { rlp_node: cached_rlp, epoch: TrieNodeEpoch::UNMODIFIED };
-        branch_data_mut(arena, head_idx).children[dense_child_idx] =
-            BranchChild::revealed(child_idx);
-        arena.take_blinded(child);
-
-        Some(child_idx)
+        reveal::reveal_proof_node(arena, cursor, node, extension_child, find_result)
     }
 
     #[cfg(all(debug_assertions, not(feature = "fuzz")))]

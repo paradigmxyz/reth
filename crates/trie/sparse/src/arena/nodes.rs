@@ -12,6 +12,7 @@ use strum::AsRefStr;
 use crate::TrieNodeEpoch;
 #[cfg(verus_keep_ghost)]
 use {
+    alloy_trie::nodes::BranchNode,
     alloy_trie::verus::{
         mask::{
             bit, lemma_bit_set, lemma_bit_unset, lemma_popc_below_inverse, lemma_popc_below_mono,
@@ -139,6 +140,85 @@ impl ArenaSparseNodeBranch {
         } else {
             None
         }
+    }
+}
+
+/// `a2` keeps every node and every blinded slot of `a`.
+/// A proof branch has a reference for each child its mask names.
+pub(super) open spec fn stack_ok(n: TrieNode) -> bool {
+    n matches TrieNode::Branch(b) ==> popc(b.state_mask@) <= b.stack@.len()
+}
+
+pub(super) open spec fn grows(a: NodeArena, a2: NodeArena) -> bool {
+    &&& forall|i: nat| #[trigger] a.nodes_view().contains_key(i)
+        ==> a2.nodes_view().contains_key(i) && a2.nodes_view()[i] == a.nodes_view()[i]
+    &&& forall|s: nat| #[trigger] a.blinded_view().contains_key(s)
+        ==> a2.blinded_view().contains_key(s) && a2.blinded_view()[s] == a.blinded_view()[s]
+}
+
+/// `nb` is the branch `from_proof_node` builds from the proof branch `br`: revealed, with `br`'s
+/// mask, and one blinded child per set bit holding the next reference of `br`'s stack in a slot
+/// `a` did not have. `a2` keeps everything `a` had.
+pub(super) open spec fn built_branch(a: NodeArena, a2: NodeArena, br: BranchNode, nb: ArenaSparseNodeBranch) -> bool {
+    let cs = small_items(nb.children);
+    &&& nb.state is Revealed
+    &&& nb.state_mask == br.state_mask
+    &&& cs.len() == popc(br.state_mask@)
+    &&& cs.len() <= br.stack@.len()
+    &&& forall|k: int| 0 <= k < cs.len() ==> {
+        &&& (#[trigger] cs[k]).is_blinded_spec()
+        &&& !a.blinded_view().contains_key(cs[k].slot())
+        &&& a2.blinded_view().contains_key(cs[k].slot())
+        &&& a2.blinded_view()[cs[k].slot()] == br.stack@[k]
+    }
+    &&& forall|k1: int, k2: int| 0 <= k1 < cs.len() && 0 <= k2 < cs.len() && k1 != k2
+        ==> #[trigger] cs[k1].slot() != #[trigger] cs[k2].slot()
+    &&& grows(a, a2)
+}
+
+/// `r` is the node `from_proof_node` builds from the proof node `pn` and the extension's branch
+/// proof `ext`, and `a2` the arena it leaves.
+pub(super) open spec fn built(
+    a: NodeArena,
+    a2: NodeArena,
+    pn: ProofTrieNode,
+    ext: Option<ProofTrieNode>,
+    r: ArenaSparseNode,
+) -> bool {
+    match pn.node {
+        TrieNode::EmptyRoot => {
+            &&& r == ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed }
+            &&& a2.nodes_view() =~= a.nodes_view()
+            &&& a2.blinded_view() =~= a.blinded_view()
+        },
+        TrieNode::Leaf(lf) => {
+            &&& r == ArenaSparseNode::Leaf { state: ArenaSparseNodeState::Revealed, key: lf.key, value: lf.value }
+            &&& a2.nodes_view() =~= a.nodes_view()
+            &&& a2.blinded_view() =~= a.blinded_view()
+        },
+        TrieNode::Branch(br) => {
+            &&& r matches ArenaSparseNode::Branch(nb) && built_branch(a, a2, br, nb)
+            &&& a2.nodes_view() =~= a.nodes_view()
+        },
+        TrieNode::Extension(e) => match ext {
+            None => {
+                &&& r == ArenaSparseNode::Extension {
+                    key: e.key,
+                    child: ExtensionChild::Blinded(e.child),
+                    state: ArenaSparseNodeState::Revealed,
+                }
+                &&& a2.nodes_view() =~= a.nodes_view()
+                &&& a2.blinded_view() =~= a.blinded_view()
+            },
+            Some(bp) => r matches ArenaSparseNode::Extension { key, child: ExtensionChild::Revealed(x), state } && {
+                &&& key == e.key
+                &&& state is Revealed
+                &&& !a.nodes_view().contains_key(x.slot())
+                &&& a2.nodes_view() =~= a.nodes_view().insert(x.slot(), a2.nodes_view()[x.slot()])
+                &&& a2.nodes_view()[x.slot()] matches ArenaSparseNode::Branch(nb)
+                    && bp.node matches TrieNode::Branch(bb) && built_branch(a, a2, bb, nb)
+            },
+        },
     }
 }
 
@@ -537,9 +617,25 @@ impl ArenaSparseNode {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ArenaSparseNode {
     /// Converts a calculator proof node into an arena node, retaining a blinded backing branch
     /// when the extension's separate branch proof is not supplied.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(arena).wf(),
+            old(arena).blinded_room() >= 16,
+            stack_ok(proof_node.node),
+            extension_child matches Some(b) ==> b.node is Branch && stack_ok(b.node) && old(arena).room() >= 1,
+        ensures
+            final(arena).wf(),
+            built(*old(arena), *final(arena), proof_node, extension_child, r),
+            final(arena).blinded_room() + 16 >= old(arena).blinded_room(),
+            final(arena).room() + 1 >= old(arena).room(),
+            final(arena).room() <= old(arena).room(),
+            extension_child is None ==> final(arena).room() == old(arena).room(),
+        decreases if extension_child is Some { 1nat } else { 0nat },
+    ))]
     pub(super) fn from_proof_node(
         arena: &mut NodeArena,
         proof_node: ProofTrieNode,
@@ -554,10 +650,60 @@ impl ArenaSparseNode {
                 value: leaf.value,
             },
             TrieNode::Branch(branch) => {
-                let children = branch.stack[..branch.state_mask.count_bits() as usize]
-                    .iter()
-                    .map(|rlp| arena.insert_blinded(rlp.clone()))
-                    .collect();
+                // A loop rather than an iterator chain, which Verus does not support.
+                let count = branch.state_mask.count_bits() as usize;
+                let stack = &branch.stack[..count];
+                let mut children: SmallVec<[BranchChild; 16]> = SmallVec::new();
+                let mut i = 0;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost a0 = *arena;
+                    a0.lemma_blinded_room();
+                }
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant
+                        arena.wf(),
+                        i <= count,
+                        count == popc(branch.state_mask@),
+                        count <= branch.stack@.len(),
+                        stack@ == branch.stack@.take(count as int),
+                        a0 == *old(arena),
+                        arena.blinded_room() + i == a0.blinded_room(),
+                        a0.blinded_room() >= 16,
+                        count <= 16,
+                        arena.room() == a0.room(),
+                        arena.nodes_view() =~= a0.nodes_view(),
+                        grows(a0, *arena),
+                        small_items(children).len() == i,
+                        forall|k: int| 0 <= k < i ==> {
+                            &&& (#[trigger] small_items(children)[k]).is_blinded_spec()
+                            &&& !a0.blinded_view().contains_key(small_items(children)[k].slot())
+                            &&& arena.blinded_view().contains_key(small_items(children)[k].slot())
+                            &&& arena.blinded_view()[small_items(children)[k].slot()] == branch.stack@[k]
+                        },
+                        forall|k1: int, k2: int| 0 <= k1 < i && 0 <= k2 < i && k1 != k2
+                            ==> #[trigger] small_items(children)[k1].slot()
+                                != #[trigger] small_items(children)[k2].slot(),
+                    decreases count - i,
+                ))]
+                while i < count {
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! {
+                        let ghost a1 = *arena;
+                        let ghost c1 = small_items(children);
+                        a1.lemma_blinded_room();
+                    }
+                    let child = arena.insert_blinded(stack[i].clone());
+                    children.push(child);
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert forall|k: int| 0 <= k < i implies #[trigger] c1[k].slot() != child.slot() by {
+                            assert(a1.blinded_view().contains_key(c1[k].slot()));
+                        }
+                        assert(small_items(children) == c1.push(child));
+                    }
+                    i += 1;
+                }
                 Self::Branch(ArenaSparseNodeBranch {
                     state: ArenaSparseNodeState::Revealed,
                     children,
@@ -569,6 +715,10 @@ impl ArenaSparseNode {
                 let child = match extension_child {
                     Some(branch) => {
                         let branch = Self::from_proof_node(arena, branch, None);
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            arena.lemma_room();
+                        }
                         ExtensionChild::Revealed(arena.insert(branch))
                     }
                     None => ExtensionChild::Blinded(extension.child),
