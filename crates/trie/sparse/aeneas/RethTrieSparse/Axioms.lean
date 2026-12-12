@@ -2,6 +2,7 @@ import RethTrieSparse.Spec.Encoding
 import RethTrieSparse.Spec.Root
 import RethTrieSparse.Spec.UpdLeaf
 import RethTrieSparse.Spec.UpdNoChild
+import RethTrieSparse.Spec.UpdSplit
 
 /-! # The trust base of every theorem
 
@@ -187,3 +188,7 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.upsert_nochild_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
 #guard_msgs (whitespace := lax) in
 #print axioms upsert_nochild_root
+
+/-- info: 'reth_trie_sparse.spec.split_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms split_spec

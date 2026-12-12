@@ -12,3 +12,4 @@ import RethTrieSparse.Spec.UpdSeek
 import RethTrieSparse.Spec.UpdLift
 import RethTrieSparse.Spec.UpdLeaf
 import RethTrieSparse.Spec.UpdNoChild
+import RethTrieSparse.Spec.UpdSplit

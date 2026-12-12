@@ -93,10 +93,14 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   (`Spec/UpdNoChild.lean`): after a seek ending at a revealed leaf with the same key, at an empty root, or
   at an empty slot of a branch, `upsert_leaf` keeps the arena well formed, and the root then denotes `t'`
   with `Upd t t' key value` for its old trie `t`; if `t` was canonical, so is `t'`.
+- `split_spec` (`Spec/UpdSplit.lean`): when the key leaves a leaf's or an extension's key part way,
+  `split_and_insert_leaf` shortens the old node, adds the new leaf and a two-child branch (under a new
+  extension for a shared prefix) and hands the new node to `replace_head_index`; that node denotes `t'`
+  with `Upd t t' key value`, canonical if `t` was, and only nodes below the old one or new nodes change.
 
-Still open: the diverged case (`split_and_insert_leaf`), removals and branch collapse, that `SeekOK`,
-`UniqParent` and `ChildNodup` hold again after each step, the cached references during the loop and the
-drain, and composing the steps into `update_leaves`.
+Still open: linking `split_spec` to the parent (`replace_head_index`), removals and branch collapse,
+that `SeekOK`, `UniqParent` and `ChildNodup` hold again after each step, the cached references during
+the loop and the drain, and composing the steps into `update_leaves`.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
