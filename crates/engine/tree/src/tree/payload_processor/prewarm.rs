@@ -12,6 +12,9 @@
 //! 3. When actual block execution happens, it benefits from the warmed cache
 //! 4. Block execution commits prewarm results whose reads are still valid instead of executing the
 //!    transactions again
+//!
+//! With result reuse enabled, large batch calls may also run a bounded, isolated storage probe.
+//! It identifies cold keys to load in parallel without contributing any execution results.
 
 use super::{
     bal_prewarm_pool::BalPrewarmPool,
@@ -27,9 +30,9 @@ use crate::{
 };
 use alloy_consensus::transaction::TxHashRef;
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::eip4895::Withdrawal;
+use alloy_eips::{eip4895::Withdrawal, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
 use alloy_primitives::keccak256;
-use evm2::evm::Database;
+use evm2::evm::{Database, DynDatabase};
 use metrics::{Counter, Gauge, Histogram};
 use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -56,6 +59,8 @@ use reth_trie_common::MultiProofTargetsV2;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
+
+mod storage_probe;
 
 /// Maximum number of consecutive rounds that execute stale prewarm results again.
 const MAX_REFRESH_ROUNDS: usize = 4;
@@ -168,6 +173,7 @@ where
         let span = Span::current();
 
         self.executor.spawn_blocking_named("prewarm-txs", move || {
+            let _parent = span.enter();
             let _enter = debug_span!(
                 target: "engine::tree::payload_processor::prewarm",
                 parent: &span,
@@ -184,6 +190,14 @@ where
             {
                 let pool = WorkerStatefulPool::new(pool);
                 let pool = &pool;
+                // Limit extra execution per block to one Osaka-sized transaction. This is
+                // a scheduling budget, independent of the actual fork's validation rules.
+                let mut probe_budget = MAX_TX_GAS_LIMIT_OSAKA;
+                // Result reuse already excludes BALs and factories that cannot run in isolation.
+                let probe_cache = ctx
+                    .saved_cache
+                    .as_ref()
+                    .filter(|_| ctx.prewarm_results.is_some() && pool.current_num_threads() > 1);
                 pool.in_place_scope(|s| {
                     while let Ok((index, tx)) = pending.recv() {
                         if ctx.should_stop() {
@@ -214,11 +228,21 @@ where
                         if seeded.is_some() {
                             ctx.metrics.seeded_transactions.increment(1);
                         }
+                        let probe = if let Some(saved) = probe_cache &&
+                            seeded.is_none() &&
+                            let Some(rounds) = storage_probe::reserve(tx.tx(), &mut probe_budget)
+                        {
+                            Some((saved, tx.clone(), rounds, Arc::new(AtomicBool::new(false))))
+                        } else {
+                            None
+                        };
+                        let finished = probe.as_ref().map(|(_, _, _, done)| Arc::clone(done));
                         let parent_span = Span::current();
                         s.spawn(move |_| {
+                            let _parent = parent_span.enter();
                             let _enter = trace_span!(
                                 target: "engine::tree::payload_processor::prewarm",
-                                parent: parent_span,
+                                parent: &parent_span,
                                 "prewarm_tx",
                                 i = index,
                             )
@@ -231,7 +255,17 @@ where
                                 seeded,
                                 state_root_hint_stream,
                             );
+                            if let Some(finished) = finished {
+                                finished.store(true, Ordering::Relaxed);
+                            }
                         });
+                        if let Some((saved, tx, rounds, done)) = probe {
+                            let parent = Span::current();
+                            s.spawn(move |_| {
+                                let _enter = parent.enter();
+                                Self::probe_storage(ctx, pool, index, tx, saved, done, rounds);
+                            });
+                        }
                     }
 
                     // Send withdrawal prefetch targets after all transactions dispatched
@@ -448,6 +482,100 @@ where
                 ctx.metrics.total_runtime.record(start.elapsed());
             },
         );
+    }
+
+    /// Race a throwaway execution against ordinary prewarming. The probe only discovers
+    /// keys; workers fetch their real values through the same parent provider as usual.
+    fn probe_storage<Tx: ExecutableTxFor<Evm>>(
+        ctx: &PrewarmContext<N, P, Evm>,
+        pool: &WorkerStatefulPool,
+        index: usize,
+        tx: Tx,
+        saved: &SavedCache,
+        finished: Arc<AtomicBool>,
+        rounds: usize,
+    ) {
+        let control = storage_probe::ProbeControl {
+            index,
+            finished,
+            terminate: Arc::clone(&ctx.terminate_execution),
+            executed: Arc::clone(&ctx.executed_tx_index),
+        };
+        let cancelled = || control.cancelled();
+        if cancelled() {
+            return
+        }
+        let mut misses = Vec::new();
+        let (tx_env, _) = tx.into_parts();
+        let mut remaining = storage_probe::MAX_MISSES;
+        for round in 0..rounds {
+            misses.clear();
+            ctx.with_probe_db(pool, |source| {
+                let db = storage_probe::StorageProbe::new(
+                    source,
+                    saved.cache(),
+                    &mut misses,
+                    &cancelled,
+                    remaining,
+                );
+                let env = ctx
+                    .env
+                    .evm_env
+                    .clone()
+                    .with_nonce_check_disabled()
+                    .with_balance_check_disabled();
+                let mut probe =
+                    ctx.evm_config.clone().with_jit_support_enabled(false).evm_with_env(db, env);
+                probe.set_inspector(control.clone());
+                if let Err(err) = probe.transact_and_discard(&tx_env, |_| ()) {
+                    trace!(
+                        target: "engine::tree::payload_processor::prewarm",
+                        %err, index, "Storage probe stopped"
+                    );
+                }
+            });
+            if cancelled() || misses.is_empty() {
+                return
+            }
+            // Release the worker's thread-local EVM before yielding to other Rayon tasks.
+            misses.sort_unstable();
+            misses.dedup();
+            trace!(
+                target: "engine::tree::payload_processor::prewarm",
+                index, round, count = misses.len(), "Prefetching probed reads"
+            );
+            let span = &Span::current();
+            // Acquire the worker and clear its overlay once per batch, not once per key.
+            let batch_size = misses.len().div_ceil(pool.current_num_threads());
+            pool.in_place_scope(|scope| {
+                for batch in misses.chunks(batch_size) {
+                    scope.spawn(move |_| {
+                        let _enter = span.enter();
+                        if cancelled() {
+                            return
+                        }
+                        ctx.with_probe_db(pool, |db| {
+                            for miss in batch {
+                                if cancelled() {
+                                    break
+                                }
+                                if let Err(err) = miss.fetch(db) {
+                                    trace!(
+                                        target: "engine::tree::payload_processor::prewarm",
+                                        %err, index, "Storage prefetch failed"
+                                    );
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            remaining -= misses.len();
+            if remaining == 0 || cancelled() {
+                return
+            }
+            // Reexecute with the newly fetched parent values to discover dependent reads.
+        }
     }
 
     /// Saves the warmed cache in `self.execution_cache` after prewarming completes.
@@ -827,6 +955,19 @@ where
         PrewarmEvmState { evm: Some(evm), recording }
     }
 
+    /// Both discovery and parallel fetches may land on a worker whose overlay still holds
+    /// predicted reads. Clear it so only parent state can satisfy the probe's database reads.
+    fn with_probe_db(&self, pool: &WorkerStatefulPool, f: impl FnOnce(&mut dyn DynDatabase)) {
+        pool.get_or_init(
+            || self.evm_for_ctx(),
+            |state| {
+                let Some(evm) = state.evm.as_mut() else { return };
+                drop(evm.take_state_cache());
+                f(evm.state_db_mut());
+            },
+        );
+    }
+
     /// Creates a prewarm EVM, caching precompile results unless the cache is disabled.
     ///
     /// Prewarming does not record precompile cache metrics.
@@ -1040,20 +1181,27 @@ pub struct PrewarmMetrics {
 mod tests {
 
     use super::*;
-    use crate::tree::payload_processor::{CacheTaskHandle, PayloadHandle};
+    use crate::tree::payload_processor::{reuse::ReuseMiss, CacheTaskHandle, PayloadHandle};
     use alloy_consensus::{transaction::Recovered, TxLegacy};
     use alloy_eips::eip7702::constants::EIP7702_CLEARED_DELEGATION;
-    use alloy_primitives::{Address, Signature, TxKind, B256, U256};
-    use evm2::{evm::EmptyDB, BaseEvmTypes};
+    use alloy_primitives::{bytes, Address, Signature, TxKind, B256, U256};
+    use evm2::{
+        evm::{Db, EmptyDB},
+        BaseEvmTypes,
+    };
     use reth_chainspec::ChainSpec;
     use reth_concurrency::sync::{
         channel,
         thread::{JoinHandle, ThreadId},
     };
+    use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_evm::{execute::WithTxEnv, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_execution_cache::CachedStatus;
+    use reth_provider::test_utils::{
+        create_test_provider_factory_with_chain_spec, MockEthProvider,
+    };
     use reth_stages_api::{StageCheckpoint, StageId};
     use reth_storage_overlay::OverlayManager;
     use reth_tasks::WorkerPool;
@@ -1164,23 +1312,173 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn storage_probe_warms_real_slots_without_publishing_results() {
+        let address = Address::repeat_byte(2);
+        // After the cold prefix, use slot eight as a key, then copy it into slot zero.
+        let mut code: Vec<_> = (0u8..8).flat_map(|i| [0x60, i, 0x54, 0x50]).collect();
+        code.extend([0x60, 8, 0x54, 0x80, 0x54, 0x50, 0x60, 0, 0x55]);
+        // BALANCE touches cold contracts but doesn't need their code.
+        code.extend((0x80..=0x88).flat_map(|i| [0x60, i, 0x31, 0x50]));
+        let target = Address::with_last_byte(0x88);
+        let target_code = bytes!("60015000");
+        let key = B256::from(U256::from(8));
+        let value = U256::from(42);
+        // The overlay provider reads the database tables directly, not MockEthProvider's
+        // in-memory account map.
+        let mut spec = ChainSpec::default();
+        spec.genesis.alloc.entry(target).or_default().code = Some(target_code.clone());
+        let account = spec.genesis.alloc.entry(address).or_default();
+        account.code = Some(code.into());
+        account.storage = Some([(key, B256::from(value))].into());
+        let provider = create_test_provider_factory_with_chain_spec(Arc::new(spec));
+        let parent = init_genesis(&provider).unwrap();
+        let saved = SavedCache::new(parent, crate::tree::ExecutionCache::new(1_000));
+        let results = Arc::new(PrewarmResults::new(1));
+        let ctx = PrewarmContext {
+            prewarm_results: Some(Arc::clone(&results)),
+            ..test_prewarm_context(provider, saved.clone(), Gauge::noop())
+        };
+        let tx = Recovered::new_unchecked(
+            TransactionSigned::new_unhashed(
+                TxLegacy { gas_limit: 100_000, to: TxKind::Call(address), ..Default::default() }
+                    .into(),
+                Signature::test_signature(),
+            ),
+            Address::repeat_byte(1),
+        );
+        let tx = WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx) };
+        let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(2, "probe-test")));
+        pool.install_fn(|| {
+            PrewarmCacheTask::probe_storage(
+                &ctx,
+                &pool,
+                0,
+                tx.clone(),
+                &saved,
+                Arc::new(AtomicBool::new(false)),
+                2,
+            );
+            assert_eq!(
+                saved.cache().get_or_try_insert_storage_with(address, key, || Err(())),
+                Ok(CachedStatus::Cached(value)),
+            );
+            // The first pass guesses the key. Only a second pass can warm the actual slot.
+            assert_eq!(
+                saved.cache().get_or_try_insert_storage_with(
+                    address,
+                    B256::from(value),
+                    || Err(())
+                ),
+                Ok(CachedStatus::Cached(U256::ZERO)),
+            );
+            assert!(matches!(
+                saved.cache().get_or_try_insert_account_with(target, || Err(())),
+                Ok(CachedStatus::Cached(Some(_)))
+            ));
+            assert_eq!(
+                saved.cache().get_or_try_insert_code_with(keccak256(target_code), || Err(())),
+                Err(())
+            );
+            assert!(matches!(
+                results.take_valid(0, &mut EmptyDB::default()),
+                Ok(Err(ReuseMiss::Missing))
+            ));
+
+            // Reuse the same worker. The real transaction must write the parent value, and
+            // its recorded reads must validate against an independent, uncached provider.
+            PrewarmCacheTask::transact_worker(&ctx, &pool, 0, tx, None, None);
+
+            // Leave the next transaction's predicted read in the worker overlay. Probe
+            // fetches on this worker must still read the parent, where slot zero is empty.
+            pool.get_or_init(
+                || ctx.evm_for_ctx(),
+                |state| {
+                    let evm = state.evm.as_mut().unwrap();
+                    drop(evm.take_state_cache());
+                    state.recording.start(Some((Arc::clone(results.predicted()), 1)));
+                    let db = evm.state_db_mut();
+                    assert_eq!(db.get_storage(&address, &U256::ZERO).unwrap(), value);
+                    state.recording.take_reads().unwrap();
+                    assert_eq!(db.get_storage(&address, &U256::ZERO).unwrap(), value);
+                },
+            );
+            ctx.with_probe_db(&pool, |db| {
+                assert_eq!(db.get_storage(&address, &U256::ZERO).unwrap(), U256::ZERO);
+            });
+        });
+        drop(pool);
+        assert_eq!(saved.usage_count(), 2);
+        let provider = ctx.provider.database_provider_ro().unwrap();
+        let mut db = Db::new(StateProviderDatabase::new(provider.into_evm_state_provider()));
+        let result = results.take_valid(0, &mut db).unwrap().unwrap();
+        let account =
+            result.pending_state.account_changes().find(|a| a.address == address).unwrap();
+        assert_eq!(account.storage.slots[&U256::ZERO].value.current, value);
+    }
+
+    #[reth_concurrency::test]
+    fn storage_probe_observes_cancellation_in_compute_only_loops() {
+        let address = Address::repeat_byte(2);
+        let mut spec = ChainSpec::default();
+        // JUMPDEST; PUSH1 0; JUMP. Without the inspector this runs until out of gas.
+        spec.genesis.alloc.entry(address).or_default().code = Some(bytes!("5b600056"));
+        let provider = create_test_provider_factory_with_chain_spec(Arc::new(spec));
+        let parent = init_genesis(&provider).unwrap();
+        let saved = SavedCache::new(parent, crate::tree::ExecutionCache::new(1_000));
+        let ctx = test_prewarm_context(provider, saved, Gauge::noop());
+        let tx = ctx.evm_config.tx_env(Recovered::new_unchecked(
+            TransactionSigned::new_unhashed(
+                TxLegacy { gas_limit: 30_000, to: TxKind::Call(address), ..Default::default() }
+                    .into(),
+                Signature::test_signature(),
+            ),
+            Address::repeat_byte(1),
+        ));
+        let control = storage_probe::ProbeControl {
+            index: 0,
+            finished: Arc::new(AtomicBool::new(false)),
+            terminate: Arc::clone(&ctx.terminate_execution),
+            executed: Arc::clone(&ctx.executed_tx_index),
+        };
+        let mut evm = ctx.evm_for_ctx().evm.unwrap();
+        evm.set_inspector(control.clone());
+        assert!(evm.transact_and_discard(&tx, |tx| tx.result().is_halt()).unwrap());
+        control.finished.store(true, Ordering::Relaxed);
+        assert!(evm.transact_and_discard(&tx, |tx| tx.result().is_revert()).unwrap());
+        control.finished.store(false, Ordering::Relaxed);
+        ctx.executed_tx_index.store(1, Ordering::Relaxed);
+        assert!(evm.transact_and_discard(&tx, |tx| tx.result().is_revert()).unwrap());
+        ctx.executed_tx_index.store(0, Ordering::Relaxed);
+        ctx.stop();
+        assert!(evm.transact_and_discard(&tx, |tx| tx.result().is_revert()).unwrap());
+    }
+
+    #[reth_concurrency::test]
     fn transaction_prewarm_releases_worker_cache_before_cache_task_finishes() {
+        assert_worker_cache_released(false);
+    }
+
+    #[reth_concurrency::test]
+    fn storage_probe_releases_worker_cache_before_cache_task_finishes() {
+        assert_worker_cache_released(true);
+    }
+
+    fn assert_worker_cache_released(reuse: bool) {
         let runtime = Runtime::test();
         let saved = SavedCache::new(B256::ZERO, crate::tree::ExecutionCache::new(1_000));
-        let mut ctx = test_prewarm_context(saved.clone(), Gauge::noop());
         let provider = MockEthProvider::default();
         provider.enable_database_provider();
         provider.add_header(B256::ZERO, Default::default());
         provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
-        ctx.provider = OverlayStateProviderFactory::new(
-            provider,
-            OverlayManager::default().overlay_builder(B256::ZERO),
-        );
+        let mut ctx = test_prewarm_context(provider, saved.clone(), Gauge::noop());
+        ctx.env.transaction_count = 1;
+        ctx.prewarm_results = reuse.then(|| Arc::new(PrewarmResults::new(1)));
         assert!(ctx.evm_for_ctx().evm.is_some());
         let tx = Recovered::new_unchecked(
             TransactionSigned::new_unhashed(
                 TxLegacy {
-                    gas_limit: 21_000,
+                    gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
+                    input: vec![0; storage_probe::MIN_INPUT].into(),
                     to: TxKind::Call(Address::repeat_byte(2)),
                     ..Default::default()
                 }
@@ -1211,18 +1509,19 @@ mod tests {
         assert!(task.ctx.saved_cache.is_some());
     }
 
-    fn test_prewarm_context(
+    fn test_prewarm_context<P>(
+        provider: P,
         saved_cache: SavedCache,
         saving_duration: Gauge,
-    ) -> PrewarmContext<EthPrimitives, MockEthProvider, EthEvmConfig> {
+    ) -> PrewarmContext<EthPrimitives, P, EthEvmConfig> {
         PrewarmContext {
             env: ExecutionEnv { hash: B256::repeat_byte(2), ..ExecutionEnv::test_default() },
             evm_config: EthEvmConfig::new(Arc::new(ChainSpec::default())),
-            saved_cache: Some(saved_cache),
             provider: OverlayStateProviderFactory::new(
-                MockEthProvider::default(),
-                OverlayManager::default().overlay_builder(B256::ZERO),
+                provider,
+                OverlayManager::default().overlay_builder(saved_cache.executed_block_hash()),
             ),
+            saved_cache: Some(saved_cache),
             bal_prewarm_pool: None,
             metrics: PrewarmMetrics {
                 cache_saving_duration: saving_duration,
@@ -1248,7 +1547,7 @@ mod tests {
         valid: bool,
         saving_duration: Gauge,
     ) {
-        let ctx = test_prewarm_context(saved_cache, saving_duration);
+        let ctx = test_prewarm_context(MockEthProvider::default(), saved_cache, saving_duration);
         let (task, _) = PrewarmCacheTask::new(runtime.clone(), execution_cache.clone(), ctx);
         let (valid_tx, valid_rx) = mpsc::channel();
         if valid {
@@ -1397,7 +1696,7 @@ mod tests {
         let saved = SavedCache::new(B256::repeat_byte(1), crate::tree::ExecutionCache::new(1_000));
         execution_cache.update_with_guard(|cached| *cached = Some(saved.clone()));
         let (dropped, reader) = observe_cache_drop(&saved, &execution_cache, false);
-        let ctx = test_prewarm_context(saved, Gauge::noop());
+        let ctx = test_prewarm_context(MockEthProvider::default(), saved, Gauge::noop());
         let (task, actions_tx) =
             PrewarmCacheTask::new(runtime.clone(), execution_cache.clone(), ctx);
         let mut payload = PayloadHandle {
