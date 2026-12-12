@@ -3714,8 +3714,7 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -3757,8 +3756,7 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "798151ffea08880cbdef54b9d72cfe78936e0482ce74b60793c4384d96d71e3e"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -3782,8 +3780,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "313550df16912d9980c35d936ede193388ede0f283347637611bcb792752dd2b"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -3798,8 +3795,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599b437a8367db6578e087d4df94c492ffc6fdefc13457bcf5f8e3f9a18c0d3e"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "eyre",
  "ruint",
@@ -3808,14 +3804,12 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63f231a3755e767e6d174c34317f0993c6d67804f7383510a89b2c328609e5dc"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c9287b32f882bea34faebe90b82bdb30f0ab2d4b412a47c5bf0c14bcb3f698"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3828,8 +3822,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1516b3a211c8aa53c5c8e5f78f43aa568afa457dd046a7b4c5a0e56ed8c2255c"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -3852,8 +3845,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8c28117c685064394fe8bc5a039a3fb0e42357d5293072f12ddb4871aecbdcd"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3863,8 +3855,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ed09fef753a634b58fadee0f7029d4b909a205b61790ee0b0f1d2a8f483651"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -3877,8 +3868,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c05f2e6fcc50a8258775a48cde124d15705d3b42656b772bdf216049f505f7e"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -3904,8 +3894,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4435338995008484abe702c73c351e2b1510aa52426c958ae852cc881e9f3167"
+source = "git+https://github.com/alloy-rs/evm2?rev=8b5a409dc5c553db03b6e99c3aa754890918bf48#8b5a409dc5c553db03b6e99c3aa754890918bf48"
 dependencies = [
  "proc-macro2",
  "quote",
