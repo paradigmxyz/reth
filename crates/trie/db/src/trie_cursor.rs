@@ -274,7 +274,8 @@ where
         + DbDupCursorRO<A::StorageTrieTable>
         + DbDupCursorRW<A::StorageTrieTable>,
 {
-    /// Writes storage updates that are already sorted
+    /// Writes sorted storage updates and returns the number of non-root updates processed,
+    /// including nodes already equal to the requested value.
     pub fn write_storage_trie_updates_sorted(
         &mut self,
         updates: &StorageTrieUpdatesSorted,
@@ -284,13 +285,14 @@ where
         {
             num_entries += 1;
             let nibbles = A::StorageSubKey::from(*nibbles);
-            // Delete the old entry if it exists.
-            if self
-                .cursor
-                .seek_by_key_subkey(self.hashed_address, nibbles.clone())?
-                .as_ref()
-                .is_some_and(|e| *e.nibbles() == nibbles)
+            if let Some(entry) =
+                self.cursor.seek_by_key_subkey(self.hashed_address, nibbles.clone())? &&
+                *entry.nibbles() == nibbles
             {
+                // A changed leaf can leave the compact branch unchanged. Avoid dirtying its page.
+                if maybe_updated.as_ref() == Some(entry.node()) {
+                    continue
+                }
                 self.cursor.delete_current()?;
             }
 
@@ -367,7 +369,8 @@ where
 mod tests {
     use super::*;
     use alloy_primitives::hex_literal::hex;
-    use reth_db_api::{cursor::DbCursorRW, transaction::DbTxMut};
+    use reth_db::test_utils::create_test_rw_db;
+    use reth_db_api::{cursor::DbCursorRW, transaction::DbTxMut, Database};
     use reth_provider::test_utils::create_test_provider_factory;
     use reth_storage_api::StorageSettingsCache;
 
@@ -435,5 +438,47 @@ mod tests {
             let mut cursor = trie_factory.storage_trie_cursor(hashed_address).unwrap();
             assert_eq!(cursor.seek(key.into()).unwrap().unwrap().1, value);
         });
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn unchanged_storage_nodes_do_not_dirty_pages() {
+        check_storage_node_writes::<LegacyKeyAdapter>();
+        check_storage_node_writes::<PackedKeyAdapter>();
+    }
+
+    fn check_storage_node_writes<A: TrieTableAdapter>() {
+        let db = create_test_rw_db();
+        let address = B256::ZERO;
+        let path = |i| Nibbles::from_nibbles([1, i]);
+        let node = |i| BranchNodeCompact::new(3, 1, 1, vec![B256::with_last_byte(i)], None);
+        let write = |storage_nodes| {
+            let updates = StorageTrieUpdatesSorted { storage_nodes };
+            db.update(|tx| {
+                let cursor = tx.cursor_dup_write::<A::StorageTrieTable>().unwrap();
+                let mut trie = DatabaseStorageTrieCursor::<_, A>::new(cursor, address);
+                assert_eq!(
+                    trie.write_storage_trie_updates_sorted(&updates).unwrap(),
+                    updates.len()
+                );
+            })
+            .unwrap();
+        };
+
+        let initial = vec![(path(2), Some(node(1))), (path(3), Some(node(2)))];
+        write(initial.clone());
+        // MDBX does not advance its transaction ID when no pages were dirtied.
+        let id = db.last_txnid().unwrap();
+        write(initial);
+        assert_eq!(db.last_txnid(), Some(id));
+
+        // A range seek for path 1 returns the same node at path 2, not an exact match.
+        write(vec![(path(1), Some(node(1))), (path(2), Some(node(3))), (path(3), None)]);
+        let tx = db.tx().unwrap();
+        let cursor = tx.cursor_dup_read::<A::StorageTrieTable>().unwrap();
+        let mut trie = DatabaseStorageTrieCursor::<_, A>::new(cursor, address);
+        assert_eq!(trie.seek_exact(path(1)).unwrap(), Some((path(1), node(1))));
+        assert_eq!(trie.next().unwrap(), Some((path(2), node(3))));
+        assert_eq!(trie.next().unwrap(), None);
     }
 }
