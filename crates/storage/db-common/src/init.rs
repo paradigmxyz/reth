@@ -11,7 +11,7 @@ use reth_chainspec::EthChainSpec;
 use reth_codecs::Compact;
 use reth_config::config::EtlConfig;
 use reth_db_api::{
-    cursor::{DbCursorRW, DbDupCursorRO, DbDupCursorRW},
+    cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO, DbDupCursorRW},
     models::{
         integer_list::IntegerListError, storage_sharded_key::StorageShardedKey, AccountBeforeTx,
         BlockNumberAddress, IntegerList, ShardedKey,
@@ -48,7 +48,7 @@ type DbStateRoot<'a, TX, A> = StateRootComputer<
 >;
 
 use serde::{Deserialize, Serialize};
-use std::io::BufRead;
+use std::{collections::BTreeMap, io::BufRead};
 use tracing::{debug, error, info, trace, warn};
 
 pub use reth_provider::init::{
@@ -730,6 +730,8 @@ where
         let (address_raw, account_raw) = entry?;
         let (address, _) = Address::from_compact(address_raw.as_slice(), address_raw.len());
         let (account, _) = GenesisAccount::from_compact(account_raw.as_slice(), account_raw.len());
+        // Free the encoded account before its storage is sorted and written.
+        drop(account_raw);
 
         let account_storage_len = account.storage.as_ref().map_or(0, |s| s.len());
         let account_units = 1 + account_storage_len;
@@ -827,6 +829,8 @@ where
             let (address, _) = Address::from_compact(address_raw.as_slice(), address_raw.len());
             let (account, _) =
                 GenesisAccount::from_compact(account_raw.as_slice(), account_raw.len());
+            // Free the encoded account before its storage is sorted and written.
+            drop(account_raw);
 
             let account_storage_len = account.storage.as_ref().map_or(0, |s| s.len());
             let account_units = 1 + account_storage_len;
@@ -1029,6 +1033,25 @@ where
     Ok(previous)
 }
 
+/// Appends an account's non-zero storage to `HashedStorages` sorted by hashed slot, so each page
+/// is written once instead of being revisited by random-order inserts. The account must have no
+/// `HashedStorages` entries yet.
+fn append_hashed_storage<C>(
+    cursor: &mut C,
+    hashed_address: B256,
+    storage: &BTreeMap<B256, B256>,
+) -> Result<(), DatabaseError>
+where
+    C: DbDupCursorRW<tables::HashedStorages>,
+{
+    let mut entries = Vec::with_capacity(storage.len());
+    entries.extend(storage.iter().filter(|(_, value)| !value.is_zero()).map(|(key, value)| {
+        StorageEntry { key: keccak256(key), value: U256::from_be_bytes(value.0) }
+    }));
+    entries.sort_unstable_by_key(|entry| entry.key);
+    entries.into_iter().try_for_each(|entry| cursor.append_dup(hashed_address, entry))
+}
+
 /// Returns the last history shard of an account or slot whose existing state the dump replaces,
 /// with `block` appended.
 ///
@@ -1052,7 +1075,8 @@ fn history_shard_with_block(
 /// Uses `append_dup` for `DupSort` tables where insertion order matches key order (the ETL
 /// collector sorts by address, so `AccountChangeSets` and `StorageChangeSets` receive data in
 /// sorted order within each account). State tables use `put`/`upsert` to replace existing
-/// genesis entries, with storage slots deleted before replacement.
+/// genesis entries, with storage slots deleted before replacement. Hashed storage of an account
+/// without existing storage is appended instead; see [`append_hashed_storage`].
 #[allow(clippy::clone_on_copy)]
 fn write_account_to_db<TX: DbTx + DbTxMut>(
     tx: &TX,
@@ -1107,6 +1131,11 @@ fn write_account_to_db<TX: DbTx + DbTxMut>(
         let mut plain_storage_cursor = tx.cursor_dup_write::<tables::PlainStorageState>()?;
         let mut storage_cs_cursor = tx.cursor_dup_write::<tables::StorageChangeSets>()?;
 
+        let replaces_hashed_storage = hashed_storage_cursor.seek_exact(hashed_address)?.is_some();
+        if !replaces_hashed_storage {
+            append_hashed_storage(&mut hashed_storage_cursor, hashed_address, storage)?;
+        }
+
         for (&key, &value) in storage {
             let value_u256 = U256::from_be_bytes(value.0);
 
@@ -1115,11 +1144,13 @@ fn write_account_to_db<TX: DbTx + DbTxMut>(
                 *address,
                 StorageEntry { key, value: value_u256 },
             )?;
-            replace_storage_slot(
-                &mut hashed_storage_cursor,
-                hashed_address,
-                StorageEntry { key: keccak256(key), value: value_u256 },
-            )?;
+            if replaces_hashed_storage {
+                replace_storage_slot(
+                    &mut hashed_storage_cursor,
+                    hashed_address,
+                    StorageEntry { key: keccak256(key), value: value_u256 },
+                )?;
+            }
 
             // storage changeset — sorted by (block, address), then by key via append_dup
             storage_cs_cursor.append_dup(
@@ -1204,16 +1235,23 @@ where
 
     if let Some(storage) = &genesis_account.storage {
         // Each dump slot replaces the same slot from the genesis alloc; see `replace_storage_slot`.
+        // An account without existing storage has its storage appended instead.
         let mut hashed_storage_cursor = tx.cursor_dup_write::<tables::HashedStorages>()?;
+        let replaces_storage = hashed_storage_cursor.seek_exact(hashed_address)?.is_some();
+        if !replaces_storage {
+            append_hashed_storage(&mut hashed_storage_cursor, hashed_address, storage)?;
+        }
 
         for (&key, &value) in storage {
-            let value_u256 = U256::from_be_bytes(value.0);
-
-            let previous_value = replace_storage_slot(
-                &mut hashed_storage_cursor,
-                hashed_address,
-                StorageEntry { key: keccak256(key), value: value_u256 },
-            )?;
+            let previous_value = if replaces_storage {
+                replace_storage_slot(
+                    &mut hashed_storage_cursor,
+                    hashed_address,
+                    StorageEntry { key: keccak256(key), value: U256::from_be_bytes(value.0) },
+                )?
+            } else {
+                None
+            };
 
             storage_changeset_writer.append_storage_changeset_entry(
                 reth_db_api::models::StorageBeforeTx {
@@ -1903,6 +1941,47 @@ mod tests {
     #[test]
     fn dump_state_overlays_genesis_state_v2() {
         assert_dump_state_overlays_genesis_state(StorageSettings::v2());
+    }
+
+    #[test]
+    fn dump_state_appends_hashed_storage_in_hashed_slot_order() {
+        // Address 3 hashes below address 2, so its storage is appended before the storage written
+        // first. Slot 0 holds zero and gets no entry.
+        let storage = (0..2_000u64)
+            .map(|slot| (B256::from(U256::from(slot)), B256::from(U256::from(slot))))
+            .collect::<BTreeMap<_, _>>();
+        let addresses = [2, 3].map(Address::with_last_byte);
+        let input = addresses
+            .map(|address| {
+                let genesis_account =
+                    GenesisAccount { storage: Some(storage.clone()), ..Default::default() };
+                serde_json::to_string(&GenesisAccountWithAddress { genesis_account, address })
+                    .unwrap()
+            })
+            .join("\n");
+        let mut expected = addresses
+            .iter()
+            .flat_map(|address| {
+                (1..2_000u64).map(move |slot| {
+                    let key = keccak256(B256::from(U256::from(slot)));
+                    (keccak256(address), StorageEntry { key, value: U256::from(slot) })
+                })
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by_key(|(hashed_address, entry)| (*hashed_address, entry.key));
+
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let collector = parse_accounts(input.as_bytes(), EtlConfig::new(None, 128)).unwrap();
+            let factory = create_test_provider_factory_with_chain_spec(MAINNET.clone());
+            factory.set_storage_settings_cache(settings);
+            dump_state(collector, &factory, 10).unwrap();
+
+            let provider = factory.provider().unwrap();
+            let stored =
+                collect_table_entries::<DatabaseEnv, tables::HashedStorages>(provider.tx_ref())
+                    .unwrap();
+            assert_eq!(stored, expected, "{settings:?}");
+        }
     }
 
     /// A genesis at a block that is not the start of a static file range, as on chains that
