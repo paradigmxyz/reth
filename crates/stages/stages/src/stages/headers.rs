@@ -74,9 +74,9 @@ pub struct HeaderStage<Provider, Downloader: HeaderDownloader> {
     header_collector: Collector<BlockNumber, Bytes>,
     /// Returns true if the ETL collector has all necessary headers to fill the gap.
     is_etl_ready: bool,
-    // Fires once the download has gone `stall_timeout` without delivering headers.
+    // Fires once the download has gone `stall_timeout` without delivering a batch.
     stall_timer: Option<Pin<Box<Sleep>>>,
-    // How long the download can go without delivering headers before the next stall check.
+    // How long the download can go without delivering a batch before the next stall check.
     stall_timeout: Duration,
     // The download's progress at the last stall check.
     last_progress: Option<BlockNumber>,
