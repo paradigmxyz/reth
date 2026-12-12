@@ -26,10 +26,10 @@ use futures::{
 use reth_concurrency::_async::time;
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
-    errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
-    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
-    HANDSHAKE_TIMEOUT,
+    errors::EthStreamError, handshake::EthRlpxHandshake, max_frame_size_for_payload,
+    multiplex::RlpxProtocolMultiplexer, BlockRangeUpdate, Capabilities, DisconnectReason,
+    EthSnapStream, EthStream, EthVersion, HelloMessageWithProtocols, NetworkPrimitives,
+    UnauthedP2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
@@ -498,6 +498,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
 
         let guard = self.disconnections_counter.clone();
         let secret_key = self.secret_key;
+        let p2p_max_payload_size = self.p2p_max_payload_size;
 
         self.spawn(async move {
             trace!(
@@ -505,7 +506,9 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 "gracefully disconnecting incoming connection"
             );
             let _ = time::timeout(HANDSHAKE_TIMEOUT, async move {
-                if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await
+                if let Ok(stream) =
+                    get_ecies_stream(stream, secret_key, Direction::Incoming, p2p_max_payload_size)
+                        .await
                 {
                     let mut unauth = UnauthedP2PStream::new(stream);
                     let _ = unauth.send_disconnect(reason).await;
@@ -1166,17 +1169,18 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = match get_ecies_stream(stream, secret_key, direction).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return PendingSessionEvent::EciesAuthError {
-                    remote_addr,
-                    session_id,
-                    error,
-                    direction,
+        let stream =
+            match get_ecies_stream(stream, secret_key, direction, p2p_max_payload_size).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    return PendingSessionEvent::EciesAuthError {
+                        remote_addr,
+                        session_id,
+                        error,
+                        direction,
+                    }
                 }
-            }
-        };
+            };
 
         let unauthed = UnauthedP2PStream::new(stream).with_max_payload_size(p2p_max_payload_size);
 
@@ -1216,17 +1220,23 @@ async fn authenticate<N: NetworkPrimitives>(
 
 /// Returns an [`ECIESStream`] if it can be built. If not, send a
 /// [`PendingSessionEvent::EciesAuthError`] and returns `None`
+///
+/// The stream rejects frames larger than the worst-case compressed size of a
+/// `p2p_max_payload_size` payload.
 async fn get_ecies_stream<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     secret_key: SecretKey,
     direction: Direction,
+    p2p_max_payload_size: usize,
 ) -> Result<ECIESStream<Io>, ECIESError> {
-    match direction {
-        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await,
+    let mut stream = match direction {
+        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await?,
         Direction::Outgoing(remote_peer_id) => {
-            ECIESStream::connect(stream, secret_key, remote_peer_id).await
+            ECIESStream::connect(stream, secret_key, remote_peer_id).await?
         }
-    }
+    };
+    stream.set_max_frame_size(max_frame_size_for_payload(p2p_max_payload_size));
+    Ok(stream)
 }
 
 /// Authenticate the stream via handshake
