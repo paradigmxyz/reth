@@ -42,7 +42,7 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::{
     cmp::Ordering,
-    collections::{btree_map::Entry, hash_map, BTreeMap},
+    collections::{btree_map, hash_map, BTreeMap},
     fmt,
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
@@ -144,7 +144,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
     /// Retrieves the highest nonce for a specific sender from the transaction pool.
     pub fn get_highest_nonce_by_sender(&self, sender: SenderId) -> Option<u64> {
-        self.all().txs_iter(sender).last().map(|(_, tx)| tx.transaction.nonce())
+        self.all().txs_iter(sender).next_back().map(|(_, tx)| tx.transaction.nonce())
     }
 
     /// Retrieves the highest transaction (wrapped in an `Arc`) for a specific sender from the
@@ -153,7 +153,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         &self,
         sender: SenderId,
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
-        self.all().txs_iter(sender).last().map(|(_, tx)| Arc::clone(&tx.transaction))
+        self.all().txs_iter(sender).next_back().map(|(_, tx)| Arc::clone(&tx.transaction))
     }
 
     /// Returns the transaction with the highest nonce that is executable given the on chain nonce.
@@ -169,7 +169,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         let mut last_consecutive_tx = None;
 
         // ensure this operates on the most recent
-        if let Some(current) = self.all_transactions.sender_info.get(&on_chain.sender) {
+        if let Some(current) = self.all_transactions.sender_info(&on_chain.sender) {
             on_chain.nonce = on_chain.nonce.max(current.state_nonce);
         }
 
@@ -192,7 +192,11 @@ impl<T: TransactionOrdering> TxPool<T> {
 
     /// Returns all senders in the pool
     pub(crate) fn unique_senders(&self) -> AddressSet {
-        self.all_transactions.txs.values().map(|tx| tx.transaction.sender()).collect()
+        self.all_transactions
+            .senders
+            .values()
+            .map(|entry| entry.txs.first().transaction.sender())
+            .collect()
     }
 
     /// Returns stats about the size of pool.
@@ -242,8 +246,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                     self.pending_pool.update_blob_fee(self.all_transactions.pending_fees.blob_fee);
                 for tx in removed {
                     let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                        let tx = self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
 
                         // the blob fee is too high now, unset the blob fee cap block flag
                         tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
@@ -262,8 +265,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                     self.pending_pool.update_blob_fee(self.all_transactions.pending_fees.blob_fee);
                 for tx in removed {
                     let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                        let tx = self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
 
                         tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
                         tx.subpool = tx.state.into();
@@ -277,7 +279,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                 for tx in removed {
                     let subpool = {
                         let tx_meta =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                            self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
                         tx_meta.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
                         tx_meta.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
                         tx_meta.subpool = tx_meta.state.into();
@@ -298,7 +300,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                 for tx in removed {
                     let subpool = {
                         let tx_meta =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                            self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
                         tx_meta.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
                         tx_meta.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
                         tx_meta.subpool = tx_meta.state.into();
@@ -335,8 +337,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                     self.pending_pool.update_base_fee(self.all_transactions.pending_fees.base_fee);
                 for tx in removed {
                     let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                        let tx = self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
                         tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
                         tx.subpool = tx.state.into();
                         tx.subpool
@@ -360,7 +361,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                     // Update transaction state — guaranteed Pending by the invariants above
                     let subpool = {
                         let meta =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                            self.all_transactions.get_mut(tx.id()).expect("tx exists in set");
                         meta.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
                         meta.subpool = meta.state.into();
                         meta.subpool
@@ -693,14 +694,11 @@ impl<T: TransactionOrdering> TxPool<T> {
             // for `add_transaction` to reject a stale validation result.
             #[expect(clippy::iter_with_drain, reason = "retain the scratch buffer allocation")]
             self.process_updates(updates.drain(..), &mut outcome);
-            self.all_transactions.sender_info.extend(changed_senders);
+            self.all_transactions.extend_sender_info(changed_senders, true);
         } else {
             // Only track senders that still have transactions: mined transactions were already
             // pruned, and nothing else removes info of a sender without transactions.
-            let tx_counter = &self.all_transactions.tx_counter;
-            self.all_transactions.sender_info.extend(
-                changed_senders.into_iter().filter(|(sender, _)| tx_counter.contains_key(sender)),
-            );
+            self.all_transactions.extend_sender_info(changed_senders, false);
             #[expect(clippy::iter_with_drain, reason = "retain the scratch buffer allocation")]
             self.process_updates(updates.drain(..), &mut outcome);
         }
@@ -809,7 +807,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         // breaks. Transactions exempt from the nonce check keep the validator's verdict.
         if self.config.enforce_tracked_nonce &&
             tx.transaction.requires_nonce_check() &&
-            let Some(info) = self.all_transactions.sender_info.get(&tx.sender_id()) &&
+            let Some(info) = self.all_transactions.sender_info(&tx.sender_id()) &&
             info.state_nonce > on_chain_nonce
         {
             // Below the tracked nonce the transaction was validated against outdated state;
@@ -832,13 +830,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
 
-        // Update sender info with balance and nonce
-        self.all_transactions
-            .sender_info
-            .entry(tx.sender_id())
-            .or_default()
-            .update(on_chain_nonce, on_chain_balance);
-
+        let sender_id = tx.sender_id();
         match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
                 // Interleave update processing and new-tx insertion so that live
@@ -887,6 +879,13 @@ impl<T: TransactionOrdering> TxPool<T> {
             Err(err) => {
                 // Update invalid transactions metric
                 self.metrics.invalid_transactions.increment(1);
+                if self.config.enforce_tracked_nonce {
+                    self.all_transactions.record_tracked_sender_info(
+                        sender_id,
+                        on_chain_nonce,
+                        on_chain_balance,
+                    );
+                }
                 match err {
                     InsertErr::Underpriced { existing: _, transaction } => Err(PoolError::new(
                         *transaction.hash(),
@@ -1461,16 +1460,15 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     max_account_slots: usize,
     /// _All_ transactions identified by their hash.
     by_hash: B256Map<Arc<ValidPoolTransaction<T>>>,
-    /// _All_ transaction in the pool sorted by their sender and nonce pair.
-    txs: BTreeMap<TransactionId, PoolInternalTransaction<T>>,
-    /// Contains the currently known information about the senders.
+    /// Per-sender account metadata and pooled transactions, keyed by [`SenderId`].
     ///
-    /// With `PoolConfig::enforce_tracked_nonce` entries outlive a sender's transactions when an
-    /// account update discards them, so a validation result computed against older state cannot
-    /// regress the tracked nonce.
-    sender_info: FxHashMap<SenderId, SenderInfo>,
-    /// Tracks the number of transactions by sender that are currently in the pool.
-    tx_counter: FxHashMap<SenderId, usize>,
+    /// Every entry in this map contains at least one transaction in the pool.
+    senders: FxHashMap<SenderId, SenderEntry<T>>,
+    /// Tracked [`SenderInfo`] retained after a sender's last transaction is removed.
+    ///
+    /// Populated when `PoolConfig::enforce_tracked_nonce` is enabled so a validation result
+    /// computed against older state cannot regress the tracked nonce.
+    tracked_sender_info: FxHashMap<SenderId, SenderInfo>,
     /// The current block number the pool keeps track of.
     last_seen_block_number: u64,
     /// The current block hash the pool keeps track of.
@@ -1480,10 +1478,10 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// Snapshot of [`Self::pending_fees`] recorded after the most recent all-transactions pass in
     /// [`Self::update`].
     ///
-    /// The all-transactions pass calls [`Self::update_txs`] over every entry in [`Self::txs`].
-    /// This field is initialized to the default fees because an empty pool trivially reflects
-    /// them. It is not necessarily the immediately preceding fee value: partial sender updates
-    /// and fee changes do not modify it.
+    /// The all-transactions pass calls [`Self::update_sender`] over every entry in
+    /// [`Self::senders`]. This field is initialized to the default fees because an empty pool
+    /// trivially reflects them. It is not necessarily the immediately preceding fee value:
+    /// partial sender updates and fee changes do not modify it.
     last_full_update_fees: PendingFees,
     /// Configured price bump settings for replacements
     price_bumps: PriceBumpConfig,
@@ -1534,28 +1532,59 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
     /// Returns the internal transaction with additional metadata
     pub(crate) fn get(&self, id: &TransactionId) -> Option<&PoolInternalTransaction<T>> {
-        self.txs.get(id)
+        self.senders.get(&id.sender).and_then(|entry| entry.txs.get(id.nonce))
     }
 
-    /// Increments the transaction counter for the sender
-    pub(crate) fn tx_inc(&mut self, sender: SenderId) {
-        let count = self.tx_counter.entry(sender).or_default();
-        *count += 1;
-        self.metrics.all_transactions_by_all_senders.increment(1.0);
+    /// Returns mutable access to the internal transaction with additional metadata.
+    pub(crate) fn get_mut(
+        &mut self,
+        id: &TransactionId,
+    ) -> Option<&mut PoolInternalTransaction<T>> {
+        self.senders.get_mut(&id.sender).and_then(|entry| entry.txs.get_mut(id.nonce))
     }
 
-    /// Decrements the transaction counter for the sender
-    pub(crate) fn tx_decr(&mut self, sender: SenderId) {
-        if let hash_map::Entry::Occupied(mut entry) = self.tx_counter.entry(sender) {
-            let count = entry.get_mut();
-            if *count == 1 {
-                entry.remove();
-                self.sender_info.remove(&sender);
-                self.metrics.all_transactions_by_all_senders.decrement(1.0);
-                return
+    /// Returns the currently tracked [`SenderInfo`] for the sender, if any.
+    pub(crate) fn sender_info(&self, sender: &SenderId) -> Option<&SenderInfo> {
+        self.senders.get(sender).map(|entry| &entry.info).or_else(|| {
+            (!self.tracked_sender_info.is_empty())
+                .then(|| self.tracked_sender_info.get(sender))
+                .flatten()
+        })
+    }
+
+    /// Updates tracked [`SenderInfo`] for changed accounts.
+    ///
+    /// When `retain_empty` is `true`, info for senders with no pooled transactions is preserved
+    /// in `tracked_sender_info` for `enforce_tracked_nonce`.
+    fn extend_sender_info(
+        &mut self,
+        changed_senders: FxHashMap<SenderId, SenderInfo>,
+        retain_empty: bool,
+    ) {
+        for (sender, info) in changed_senders {
+            if let Some(entry) = self.senders.get_mut(&sender) {
+                entry.info = info;
+            } else if retain_empty {
+                self.tracked_sender_info.insert(sender, info);
             }
-            *count -= 1;
-            self.metrics.all_transactions_by_all_senders.decrement(1.0);
+        }
+    }
+
+    /// Records a newer validated [`SenderInfo`] observation for `enforce_tracked_nonce` when an
+    /// insertion is rejected before a [`SenderEntry`] exists.
+    pub(crate) fn record_tracked_sender_info(
+        &mut self,
+        sender: SenderId,
+        on_chain_nonce: u64,
+        on_chain_balance: U256,
+    ) {
+        if let Some(entry) = self.senders.get_mut(&sender) {
+            entry.info.update(on_chain_nonce, on_chain_balance);
+        } else {
+            self.tracked_sender_info
+                .entry(sender)
+                .or_default()
+                .update(on_chain_nonce, on_chain_balance);
         }
     }
 
@@ -1585,7 +1614,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
     /// Updates the size metrics
     pub(crate) fn update_size_metrics(&self) {
         self.metrics.all_transactions_by_hash.set(self.by_hash.len() as f64);
-        self.metrics.all_transactions_by_id.set(self.txs.len() as f64);
+        self.metrics.all_transactions_by_id.set(self.by_hash.len() as f64);
     }
 
     /// Rechecks all transactions in the pool against the changes.
@@ -1615,19 +1644,22 @@ impl<T: PoolTransaction> AllTransactions<T> {
             self.should_update_all_senders(changed_accounts.len());
 
         if update_all {
-            Self::update_txs(pending_fees, changed_accounts, &mut updates, self.txs.iter_mut());
+            for (sender, entry) in &mut self.senders {
+                Self::update_sender(
+                    pending_fees,
+                    changed_accounts.get(sender),
+                    &mut updates,
+                    entry,
+                );
+            }
             self.last_full_update_fees = self.pending_fees;
         } else {
             // Fee eligibility is unchanged, while nonce gaps, ancestors, and cumulative cost are
             // sender-local; only transactions from changed accounts can require updates.
-            for sender in changed_accounts.keys() {
-                let range = TransactionId::new(*sender, 0)..=TransactionId::new(*sender, u64::MAX);
-                Self::update_txs(
-                    pending_fees,
-                    changed_accounts,
-                    &mut updates,
-                    self.txs.range_mut(range),
-                );
+            for (sender, info) in changed_accounts {
+                if let Some(entry) = self.senders.get_mut(sender) {
+                    Self::update_sender(pending_fees, Some(info), &mut updates, entry);
+                }
             }
         }
 
@@ -1636,150 +1668,115 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
     /// Returns whether one full traversal is preferable to a range lookup per changed sender.
     fn should_update_all_senders(&self, changed_sender_count: usize) -> bool {
-        let pool_sender_count = self.tx_counter.len();
+        let pool_sender_count = self.senders.len();
         changed_sender_count >= pool_sender_count ||
             (pool_sender_count >= FULL_UPDATE_MIN_SENDERS &&
                 changed_sender_count >= pool_sender_count.div_ceil(FULL_UPDATE_SENDER_RATIO))
     }
 
-    /// Updates the given transactions, which must be ordered by [`TransactionId`] and must start
-    /// at the lowest tracked nonce of the first sender they contain.
-    ///
-    /// Records a [`PoolUpdate`] for every transaction whose sub-pool changed.
-    fn update_txs<'a, I>(
+    /// Updates all consecutive transactions for a single sender and records a [`PoolUpdate`] for
+    /// every transaction whose sub-pool changed.
+    fn update_sender(
         pending_fees: PendingFees,
-        changed_accounts: &FxHashMap<SenderId, SenderInfo>,
+        changed_info: Option<&SenderInfo>,
         updates: &mut Vec<PoolUpdate>,
-        txs: I,
-    ) where
-        T: 'a,
-        I: Iterator<Item = (&'a TransactionId, &'a mut PoolInternalTransaction<T>)>,
-    {
-        let mut iter = txs.peekable();
+        entry: &mut SenderEntry<T>,
+    ) {
+        match &mut entry.txs {
+            SenderTxs::Single(tx) => {
+                let id = *tx.transaction.id();
+                if let Some(info) = changed_info {
+                    if id.nonce < info.state_nonce {
+                        updates.push(PoolUpdate {
+                            id,
+                            current: tx.subpool,
+                            destination: Destination::Discard,
+                        });
+                        return
+                    }
 
-        // Loop over all individual senders and update all affected transactions.
-        // One sender may have up to `max_account_slots` transactions here, which means, worst case
-        // `max_accounts_slots` need to be updated, for example if the first transaction is blocked
-        // due to too low base fee.
-        // However, we don't have to necessarily check every transaction of a sender. If no updates
-        // are possible (nonce gap) then we can skip to the next sender.
-
-        // The `unique_sender` loop will process the first transaction of all senders, update its
-        // state and internally update all consecutive transactions
-        'transactions: while let Some((id, tx)) = iter.next() {
-            macro_rules! next_sender {
-                ($iter:ident) => {
-                    'this: while let Some((peek, _)) = iter.peek() {
-                        if peek.sender != id.sender {
-                            break 'this
+                    if id.nonce == info.state_nonce {
+                        tx.state.insert(TxState::NO_NONCE_GAPS | TxState::NO_PARKED_ANCESTORS);
+                        if tx.transaction.cost() > &info.balance {
+                            tx.state.remove(TxState::ENOUGH_BALANCE);
+                        } else {
+                            tx.state.insert(TxState::ENOUGH_BALANCE);
                         }
-                        iter.next();
-                    }
-                };
-            }
-
-            // track the balance if the sender was changed in the block
-            // check if this is a changed account
-            let changed_balance = if let Some(info) = changed_accounts.get(&id.sender) {
-                // discard all transactions with a nonce lower than the current state nonce
-                if id.nonce < info.state_nonce {
-                    updates.push(PoolUpdate {
-                        id: *tx.transaction.id(),
-                        current: tx.subpool,
-                        destination: Destination::Discard,
-                    });
-                    continue 'transactions
-                }
-
-                let ancestor = TransactionId::ancestor(id.nonce, info.state_nonce, id.sender);
-                // If there's no ancestor then this is the next transaction.
-                if ancestor.is_none() {
-                    tx.state.insert(TxState::NO_NONCE_GAPS);
-                    tx.state.insert(TxState::NO_PARKED_ANCESTORS);
-                    tx.cumulative_cost = U256::ZERO;
-                    if tx.transaction.cost() > &info.balance {
-                        // sender lacks sufficient funds to pay for this transaction
-                        tx.state.remove(TxState::ENOUGH_BALANCE);
-                    } else {
-                        tx.state.insert(TxState::ENOUGH_BALANCE);
                     }
                 }
 
-                Some(&info.balance)
-            } else {
-                None
-            };
-
-            // If there's a nonce gap, we can shortcircuit, because there's nothing to update yet.
-            if tx.state.has_nonce_gap() {
-                next_sender!(iter);
-                continue 'transactions
-            }
-
-            // Since this is the first transaction of the sender, it has no parked ancestors
-            tx.state.insert(TxState::NO_PARKED_ANCESTORS);
-
-            // Update the first transaction of this sender.
-            Self::update_tx_fees(pending_fees, tx);
-            // Track if the transaction's sub-pool changed.
-            Self::record_subpool_update(updates, tx);
-
-            // Track blocking transactions.
-            let mut has_parked_ancestor = !tx.state.is_pending();
-
-            let mut cumulative_cost = tx.next_cumulative_cost();
-
-            // the next expected nonce after this transaction: nonce + 1
-            let mut next_nonce_in_line = tx.transaction.nonce().saturating_add(1);
-
-            // Update all consecutive transaction of this sender
-            while let Some((peek, tx)) = iter.peek_mut() {
-                if peek.sender != id.sender {
-                    // Found the next sender we need to check
-                    continue 'transactions
+                if tx.state.has_nonce_gap() {
+                    return
                 }
 
-                if tx.transaction.nonce() == next_nonce_in_line {
-                    // no longer nonce gapped
-                    tx.state.insert(TxState::NO_NONCE_GAPS);
-                } else {
-                    // can short circuit if there's still a nonce gap
-                    next_sender!(iter);
-                    continue 'transactions
-                }
-
-                // update for next iteration of this sender's loop
-                next_nonce_in_line = next_nonce_in_line.saturating_add(1);
-
-                // update cumulative cost
-                tx.cumulative_cost = cumulative_cost;
-                // Update for next transaction
-                cumulative_cost = tx.next_cumulative_cost();
-
-                // If the account changed in the block, check the balance.
-                if let Some(changed_balance) = changed_balance {
-                    if &cumulative_cost > changed_balance {
-                        // sender lacks sufficient funds to pay for this transaction
-                        tx.state.remove(TxState::ENOUGH_BALANCE);
-                    } else {
-                        tx.state.insert(TxState::ENOUGH_BALANCE);
-                    }
-                }
-
-                // Update ancestor condition.
-                if has_parked_ancestor {
-                    tx.state.remove(TxState::NO_PARKED_ANCESTORS);
-                } else {
-                    tx.state.insert(TxState::NO_PARKED_ANCESTORS);
-                }
-
-                // Update and record sub-pool changes.
+                tx.state.insert(TxState::NO_PARKED_ANCESTORS);
                 Self::update_tx_fees(pending_fees, tx);
                 Self::record_subpool_update(updates, tx);
-                has_parked_ancestor = !tx.state.is_pending();
+            }
+            SenderTxs::Multi(map) => {
+                let mut iter = map.iter_mut();
+                let first = loop {
+                    let Some((&nonce, tx)) = iter.next() else { return };
+                    if let Some(info) = changed_info {
+                        if nonce < info.state_nonce {
+                            updates.push(PoolUpdate {
+                                id: *tx.transaction.id(),
+                                current: tx.subpool,
+                                destination: Destination::Discard,
+                            });
+                            continue
+                        }
+                        if nonce == info.state_nonce {
+                            tx.state.insert(TxState::NO_NONCE_GAPS | TxState::NO_PARKED_ANCESTORS);
+                            if tx.transaction.cost() > &info.balance {
+                                tx.state.remove(TxState::ENOUGH_BALANCE);
+                            } else {
+                                tx.state.insert(TxState::ENOUGH_BALANCE);
+                            }
+                        }
+                    }
+                    break (nonce, tx)
+                };
 
-                // Advance iterator
-                iter.next();
+                let (first_nonce, first_tx) = first;
+                if first_tx.state.has_nonce_gap() {
+                    return
+                }
+
+                first_tx.state.insert(TxState::NO_PARKED_ANCESTORS);
+                Self::update_tx_fees(pending_fees, first_tx);
+                Self::record_subpool_update(updates, first_tx);
+
+                let mut has_parked_ancestor = !first_tx.state.is_pending();
+                let mut cumulative_cost = *first_tx.transaction.cost();
+                let mut next_nonce_in_line = first_nonce.saturating_add(1);
+
+                for (&nonce, tx) in iter {
+                    if nonce != next_nonce_in_line {
+                        return
+                    }
+                    tx.state.insert(TxState::NO_NONCE_GAPS);
+                    next_nonce_in_line = next_nonce_in_line.saturating_add(1);
+
+                    if let Some(info) = changed_info {
+                        cumulative_cost += tx.transaction.cost();
+                        if cumulative_cost > info.balance {
+                            tx.state.remove(TxState::ENOUGH_BALANCE);
+                        } else {
+                            tx.state.insert(TxState::ENOUGH_BALANCE);
+                        }
+                    }
+
+                    if has_parked_ancestor {
+                        tx.state.remove(TxState::NO_PARKED_ANCESTORS);
+                    } else {
+                        tx.state.insert(TxState::NO_PARKED_ANCESTORS);
+                    }
+
+                    Self::update_tx_fees(pending_fees, tx);
+                    Self::record_subpool_update(updates, tx);
+                    has_parked_ancestor = !tx.state.is_pending();
+                }
             }
         }
     }
@@ -1823,58 +1820,81 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
     /// Returns an iterator over all transactions for the given sender, starting with the lowest
     /// nonce
-    pub(crate) fn txs_iter(
-        &self,
-        sender: SenderId,
-    ) -> impl Iterator<Item = (&TransactionId, &PoolInternalTransaction<T>)> + '_ {
-        self.txs
-            .range((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
-    }
-
-    /// Returns a mutable iterator over all transactions for the given sender, starting with the
-    /// lowest nonce
-    #[cfg(test)]
-    #[expect(dead_code)]
-    pub(crate) fn txs_iter_mut(
-        &mut self,
-        sender: SenderId,
-    ) -> impl Iterator<Item = (&TransactionId, &mut PoolInternalTransaction<T>)> + '_ {
-        self.txs
-            .range_mut((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
+    pub(crate) fn txs_iter(&self, sender: SenderId) -> SenderTxsIter<'_, T> {
+        match self.senders.get(&sender) {
+            Some(entry) => entry.txs.iter(),
+            None => SenderTxsIter::Empty,
+        }
     }
 
     /// Returns all transactions that _follow_ after the given id and have the same sender.
     ///
     /// NOTE: The range is _exclusive_
-    pub(crate) fn descendant_txs_exclusive<'a, 'b: 'a>(
+    pub(crate) fn descendant_txs_exclusive<'a>(
         &'a self,
-        id: &'b TransactionId,
-    ) -> impl Iterator<Item = (&'a TransactionId, &'a PoolInternalTransaction<T>)> + 'a {
-        self.txs.range((Excluded(id), Unbounded)).take_while(|(other, _)| id.sender == other.sender)
+        id: &TransactionId,
+    ) -> SenderTxsIter<'a, T> {
+        match self.senders.get(&id.sender) {
+            Some(entry) => entry.txs.range_exclusive(id.nonce),
+            None => SenderTxsIter::Empty,
+        }
     }
 
     /// Returns all transactions that _follow_ after the given id but have the same sender.
     ///
-    /// NOTE: The range is _inclusive_: if the transaction that belongs to `id` it will be the
-    /// first value.
-    pub(crate) fn descendant_txs_inclusive<'a, 'b: 'a>(
+    /// NOTE: The range is _inclusive_: if the transaction that belongs to `id` exists it will be
+    /// the first value.
+    pub(crate) fn descendant_txs_inclusive<'a>(
         &'a self,
-        id: &'b TransactionId,
-    ) -> impl Iterator<Item = (&'a TransactionId, &'a PoolInternalTransaction<T>)> + 'a {
-        self.txs.range(id..).take_while(|(other, _)| id.sender == other.sender)
+        id: &TransactionId,
+    ) -> SenderTxsIter<'a, T> {
+        match self.senders.get(&id.sender) {
+            Some(entry) => entry.txs.range_inclusive(id.nonce),
+            None => SenderTxsIter::Empty,
+        }
     }
 
-    /// Returns all mutable transactions that _follow_ after the given id but have the same sender.
+    /// Returns all mutable transactions that _follow_ after the given id and have the same sender.
     ///
-    /// NOTE: The range is _inclusive_: if the transaction that belongs to `id` it field be the
-    /// first value.
-    pub(crate) fn descendant_txs_mut<'a, 'b: 'a>(
+    /// NOTE: The range is _inclusive_: if the transaction that belongs to `id` exists it will be
+    /// the first value.
+    pub(crate) fn descendant_txs_mut<'a>(
         &'a mut self,
-        id: &'b TransactionId,
-    ) -> impl Iterator<Item = (&'a TransactionId, &'a mut PoolInternalTransaction<T>)> + 'a {
-        self.txs.range_mut(id..).take_while(|(other, _)| id.sender == other.sender)
+        id: &TransactionId,
+    ) -> SenderTxsIterMut<'a, T> {
+        match self.senders.get_mut(&id.sender) {
+            Some(entry) => entry.txs.range_mut_inclusive(id.nonce),
+            None => SenderTxsIterMut::Empty,
+        }
+    }
+
+    /// Removes the internal transaction entry for `id`, updating sender bookkeeping and metrics.
+    fn remove_internal(&mut self, id: &TransactionId) -> Option<PoolInternalTransaction<T>> {
+        let hash_map::Entry::Occupied(mut entry) = self.senders.entry(id.sender) else {
+            return None
+        };
+
+        let removed = match &mut entry.get_mut().txs {
+            SenderTxs::Single(tx) => {
+                if tx.transaction.nonce() != id.nonce {
+                    return None
+                }
+                let SenderTxs::Single(tx) = entry.remove().txs else { unreachable!() };
+                tx
+            }
+            SenderTxs::Multi(map) => {
+                let removed = map.remove(&id.nonce)?;
+                if map.len() == 1 {
+                    let (_, remaining) = map.pop_first().expect("len == 1");
+                    entry.get_mut().txs = SenderTxs::Single(remaining);
+                }
+                removed
+            }
+        };
+
+        self.tx_type_counts.dec(removed.transaction.transaction.ty());
+        self.metrics.all_transactions_by_all_senders.decrement(1.0);
+        Some(removed)
     }
 
     /// Removes a transaction from the set using its hash.
@@ -1883,11 +1903,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
         tx_hash: &B256,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
         let tx = self.by_hash.remove(tx_hash)?;
-        let internal = self.txs.remove(&tx.transaction_id)?;
-        self.remove_auths(&internal);
-        self.tx_type_counts.dec(internal.transaction.transaction.ty());
-        // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        let internal = self.remove_internal(&tx.transaction_id)?;
+        Self::remove_auths(&mut self.auths, &internal);
         Some((tx, internal.subpool))
     }
 
@@ -1898,12 +1915,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         &mut self,
         tx_id: &TransactionId,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
-        let internal = self.txs.remove(tx_id)?;
+        let internal = self.remove_internal(tx_id)?;
         let tx = self.by_hash.remove(internal.transaction.hash())?;
-        self.remove_auths(&internal);
-        self.tx_type_counts.dec(internal.transaction.transaction.ty());
-        // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        Self::remove_auths(&mut self.auths, &internal);
         Some((tx, internal.subpool))
     }
 
@@ -1914,7 +1928,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ) -> Vec<PoolUpdate> {
         let mut updates = std::mem::take(&mut self.update_buffer);
 
-        for (id, tx) in self.descendant_txs_mut(tx_id) {
+        for tx in self.descendant_txs_mut(tx_id) {
             let current_pool = tx.subpool;
 
             tx.state.remove(TxState::NO_NONCE_GAPS);
@@ -1925,7 +1939,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             // check if anything changed.
             if current_pool != tx.subpool {
                 updates.push(PoolUpdate {
-                    id: *id,
+                    id: *tx.transaction.id(),
                     current: current_pool,
                     destination: tx.subpool.into(),
                 })
@@ -1944,87 +1958,84 @@ impl<T: PoolTransaction> AllTransactions<T> {
         &mut self,
         id: &TransactionId,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
-        let internal = self.txs.remove(id)?;
-
-        // decrement the counter for the sender.
-        self.tx_decr(internal.transaction.sender_id());
-        self.tx_type_counts.dec(internal.transaction.transaction.ty());
-
+        let internal = self.remove_internal(id)?;
         let result =
             self.by_hash.remove(internal.transaction.hash()).map(|tx| (tx, internal.subpool));
-
-        self.remove_auths(&internal);
-
+        Self::remove_auths(&mut self.auths, &internal);
         result
     }
 
     /// Removes any pending auths for the given transaction.
     ///
     /// This is a noop for non EIP-7702 transactions.
-    fn remove_auths(&mut self, tx: &PoolInternalTransaction<T>) {
+    fn remove_auths(auths_map: &mut FxHashMap<SenderId, B256Set>, tx: &PoolInternalTransaction<T>) {
         let Some(auths) = &tx.transaction.authority_ids else { return };
 
         let tx_hash = tx.transaction.hash();
         for auth in auths {
-            if let Some(list) = self.auths.get_mut(auth) {
+            if let Some(list) = auths_map.get_mut(auth) {
                 list.remove(tx_hash);
                 if list.is_empty() {
-                    self.auths.remove(auth);
+                    auths_map.remove(auth);
                 }
             }
         }
     }
 
-    /// Checks if the given transaction's type conflicts with an existing transaction.
+    /// Records EIP-7702 authority delegations for the given transaction.
     ///
-    /// See also [`ValidPoolTransaction::tx_type_conflicts_with`].
-    ///
-    /// Caution: This assumes that mutually exclusive invariant is always true for the same sender.
-    #[inline]
-    fn contains_conflicting_transaction(&self, tx: &ValidPoolTransaction<T>) -> bool {
-        self.txs_iter(tx.transaction_id.sender)
-            .next()
-            .is_some_and(|(_, existing)| tx.tx_type_conflicts_with(&existing.transaction))
+    /// This is a noop for non EIP-7702 transactions.
+    fn insert_auths(auths_map: &mut FxHashMap<SenderId, B256Set>, tx: &ValidPoolTransaction<T>) {
+        let Some(auths) = &tx.authority_ids else { return };
+
+        let tx_hash = *tx.hash();
+        for &auth in auths {
+            auths_map.entry(auth).or_default().insert(tx_hash);
+        }
     }
 
-    /// Additional checks for a new transaction.
+    /// Additional checks for a new transaction against the sender's existing transactions.
     ///
-    /// This will enforce all additional rules in the context of this pool, such as:
-    ///   - Spam protection: reject new non-local transaction from a sender that exhausted its slot
+    /// Enforces:
+    ///   - Spam protection: reject new non-local transactions from a sender that exhausted its slot
     ///     capacity.
     ///   - Gas limit: reject transactions if they exceed a block's maximum gas.
     ///   - Ensures transaction types are not conflicting for the sender: blob vs normal
     ///     transactions are mutually exclusive for the same sender.
     fn ensure_valid(
-        &self,
+        local_transactions_config: &LocalTransactionConfig,
+        max_account_slots: usize,
+        block_gas_limit: u64,
         transaction: ValidPoolTransaction<T>,
         on_chain_nonce: u64,
+        existing_txs: Option<&SenderTxs<T>>,
     ) -> Result<ValidPoolTransaction<T>, InsertErr<T>> {
-        if !self.local_transactions_config.is_local(transaction.origin, transaction.sender_ref()) {
-            let current_txs =
-                self.tx_counter.get(&transaction.sender_id()).copied().unwrap_or_default();
+        if !local_transactions_config.is_local(transaction.origin, transaction.sender_ref()) {
+            let current_txs = existing_txs.map_or(0, SenderTxs::len);
 
             // Reject transactions if sender's capacity is exceeded.
             // If transaction's nonce matches on-chain nonce always let it through.
             // Replacements of an existing transaction don't increase the sender's count.
-            if current_txs >= self.max_account_slots &&
+            if current_txs >= max_account_slots &&
                 transaction.nonce() > on_chain_nonce &&
-                !self.txs.contains_key(&transaction.transaction_id)
+                !existing_txs.is_some_and(|txs| txs.contains_nonce(transaction.nonce()))
             {
                 return Err(InsertErr::ExceededSenderTransactionsCapacity {
                     transaction: Arc::new(transaction),
                 })
             }
         }
-        if transaction.gas_limit() > self.block_gas_limit {
+        if transaction.gas_limit() > block_gas_limit {
             return Err(InsertErr::TxGasLimitMoreThanAvailableBlockGas {
-                block_gas_limit: self.block_gas_limit,
+                block_gas_limit,
                 tx_gas_limit: transaction.gas_limit(),
                 transaction: Arc::new(transaction),
             })
         }
 
-        if self.contains_conflicting_transaction(&transaction) {
+        if let Some(txs) = existing_txs &&
+            transaction.tx_type_conflicts_with(&txs.first().transaction)
+        {
             // blob vs non blob transactions are mutually exclusive for the same sender
             return Err(InsertErr::TxTypeConflict { transaction: Arc::new(transaction) })
         }
@@ -2038,26 +2049,40 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ///    - replacement blob transaction with a higher fee must not shift an already propagated
     ///      descending blob transaction into overdraft
     fn ensure_valid_blob_transaction(
-        &self,
+        metrics: &AllTransactionsMetrics,
         new_blob_tx: ValidPoolTransaction<T>,
         on_chain_balance: U256,
+        on_chain_nonce: u64,
         ancestor: Option<TransactionId>,
+        existing_txs: Option<&SenderTxs<T>>,
     ) -> Result<ValidPoolTransaction<T>, InsertErr<T>> {
         // the cost of all preceding transactions of the sender
         let mut cumulative_cost = if let Some(ancestor) = ancestor {
-            let Some(ancestor_tx) = self.txs.get(&ancestor) else {
+            let Some(txs) = existing_txs else {
                 // ancestor tx is missing, so we can't insert the new blob
-                self.metrics.blob_transactions_nonce_gaps.increment(1);
+                metrics.blob_transactions_nonce_gaps.increment(1);
+                return Err(InsertErr::BlobTxHasNonceGap { transaction: Arc::new(new_blob_tx) })
+            };
+            let Some(ancestor_tx) = txs.get(ancestor.nonce) else {
+                // ancestor tx is missing, so we can't insert the new blob
+                metrics.blob_transactions_nonce_gaps.increment(1);
                 return Err(InsertErr::BlobTxHasNonceGap { transaction: Arc::new(new_blob_tx) })
             };
             if ancestor_tx.state.has_nonce_gap() {
                 // the ancestor transaction already has a nonce gap, so we can't insert the new
                 // blob
-                self.metrics.blob_transactions_nonce_gaps.increment(1);
+                metrics.blob_transactions_nonce_gaps.increment(1);
                 return Err(InsertErr::BlobTxHasNonceGap { transaction: Arc::new(new_blob_tx) })
             }
 
-            ancestor_tx.next_cumulative_cost()
+            let mut cost = U256::ZERO;
+            for (id, tx) in txs.range_inclusive(on_chain_nonce) {
+                if id.nonce > ancestor.nonce {
+                    break
+                }
+                cost += tx.transaction.cost();
+            }
+            cost
         } else {
             U256::ZERO
         };
@@ -2073,20 +2098,15 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
         // ensure that a replacement would not shift already propagated blob transactions into
         // overdraft
-        let id = new_blob_tx.transaction_id;
-        let mut descendants = self.descendant_txs_inclusive(&id).peekable();
-        if let Some((maybe_replacement, _)) = descendants.peek() &&
-            **maybe_replacement == new_blob_tx.transaction_id
-        {
-            // replacement transaction
-            descendants.next();
-
-            // check if any of descendant blob transactions should be shifted into overdraft
-            for (_, tx) in descendants {
-                cumulative_cost += tx.transaction.cost();
-                if tx.transaction.is_eip4844() && cumulative_cost > on_chain_balance {
-                    // the transaction would shift
-                    return Err(InsertErr::Overdraft { transaction: Arc::new(new_blob_tx) })
+        if let Some(txs) = existing_txs {
+            let nonce = new_blob_tx.nonce();
+            if txs.contains_nonce(nonce) {
+                for (_, tx) in txs.range_exclusive(nonce) {
+                    cumulative_cost += tx.transaction.cost();
+                    if tx.transaction.is_eip4844() && cumulative_cost > on_chain_balance {
+                        // the transaction would shift
+                        return Err(InsertErr::Overdraft { transaction: Arc::new(new_blob_tx) })
+                    }
                 }
             }
         }
@@ -2133,11 +2153,36 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ) -> InsertResult<T> {
         assert!(on_chain_nonce <= transaction.nonce(), "Invalid transaction");
 
-        let mut transaction = self.ensure_valid(transaction, on_chain_nonce)?;
-
         let inserted_tx_id = *transaction.id();
+        // Probe `senders` once up front; split field borrows let us validate against the entry
+        // before committing or rolling back on error without mutating the map.
+        let mut sender_entry = self.senders.entry(inserted_tx_id.sender);
+        match &mut sender_entry {
+            hash_map::Entry::Occupied(occupied) => {
+                occupied.get_mut().info.update(on_chain_nonce, on_chain_balance);
+            }
+            hash_map::Entry::Vacant(_) => {
+                if !self.tracked_sender_info.is_empty() &&
+                    let Some(info) = self.tracked_sender_info.get_mut(&inserted_tx_id.sender)
+                {
+                    info.update(on_chain_nonce, on_chain_balance);
+                }
+            }
+        }
+        let existing_txs = match &sender_entry {
+            hash_map::Entry::Occupied(occupied) => Some(&occupied.get().txs),
+            hash_map::Entry::Vacant(_) => None,
+        };
+        let mut transaction = Self::ensure_valid(
+            &self.local_transactions_config,
+            self.max_account_slots,
+            self.block_gas_limit,
+            transaction,
+            on_chain_nonce,
+            existing_txs,
+        )?;
+
         let mut state = TxState::default();
-        let mut cumulative_cost = U256::ZERO;
 
         // Current tx does not exceed block gas limit after ensure_valid check
         state.insert(TxState::NOT_TOO_MUCH_GAS);
@@ -2155,8 +2200,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
         if transaction.is_eip4844() {
             state.insert(TxState::BLOB_TRANSACTION);
 
-            transaction =
-                self.ensure_valid_blob_transaction(transaction, on_chain_balance, ancestor)?;
+            let existing_txs = match &sender_entry {
+                hash_map::Entry::Occupied(occupied) => Some(&occupied.get().txs),
+                hash_map::Entry::Vacant(_) => None,
+            };
+            transaction = Self::ensure_valid_blob_transaction(
+                &self.metrics,
+                transaction,
+                on_chain_balance,
+                on_chain_nonce,
+                ancestor,
+                existing_txs,
+            )?;
             let blob_fee_cap = transaction.transaction.max_fee_per_blob_gas().unwrap_or_default();
             if blob_fee_cap >= self.pending_fees.blob_fee {
                 state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
@@ -2184,156 +2239,175 @@ impl<T: PoolTransaction> AllTransactions<T> {
             state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
         }
 
-        // placeholder for the replaced transaction, if any
-        let mut replaced_tx = None;
-
-        let pool_tx = PoolInternalTransaction {
-            transaction: Arc::clone(&transaction),
-            subpool: state.into(),
-            state,
-            cumulative_cost,
-        };
-
-        // try to insert the transaction
-        match self.txs.entry(*transaction.id()) {
-            Entry::Vacant(entry) => {
-                // Insert the transaction in both maps
-                self.by_hash.insert(*pool_tx.transaction.hash(), pool_tx.transaction.clone());
-                self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
-                entry.insert(pool_tx);
-            }
-            Entry::Occupied(mut entry) => {
-                // Transaction with the same nonce already exists: replacement candidate
-                let existing_transaction = entry.get().transaction.as_ref();
-                let maybe_replacement = transaction.as_ref();
-
-                // Ensure the new transaction is not underpriced
-                if existing_transaction
-                    .is_replacement_underpriced(maybe_replacement, &self.price_bumps)
-                {
-                    return Err(InsertErr::Underpriced {
-                        transaction: pool_tx.transaction,
-                        existing: *entry.get().transaction.hash(),
-                    })
-                }
-                let new_hash = *pool_tx.transaction.hash();
-                let new_transaction = pool_tx.transaction.clone();
-                self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
-                let replaced = entry.insert(pool_tx);
-                self.tx_type_counts.dec(replaced.transaction.transaction.ty());
-                self.by_hash.remove(replaced.transaction.hash());
-                self.by_hash.insert(new_hash, new_transaction);
-
-                self.remove_auths(&replaced);
-
-                // also remove the hash
-                replaced_tx = Some((replaced.transaction, replaced.subpool));
-            }
-        }
-
-        if let Some(auths) = &transaction.authority_ids {
-            let tx_hash = transaction.hash();
-            for auth in auths {
-                self.auths.entry(*auth).or_default().insert(*tx_hash);
-            }
-        }
-
-        // Take the scratch buffer only after all fallible checks so rejected inserts retain it.
-        let mut updates = std::mem::take(&mut self.update_buffer);
-
-        // The next transaction of this sender
-        let on_chain_id = TransactionId::new(transaction.sender_id(), on_chain_nonce);
+        // Single-sender fast path when this sender currently has no transactions in the pool.
         let pending_fees = self.pending_fees;
-        {
-            // Tracks the next nonce we expect if the transactions are gapless
-            let mut next_nonce = on_chain_id.nonce;
-
-            // We need to find out if the next transaction of the sender is considered pending
-            // The direct descendant has _no_ parked ancestors because the `on_chain_nonce` is
-            // pending, so we can set this to `false`
-            let mut has_parked_ancestor = false;
-
-            // Traverse all future transactions of the sender starting with the on chain nonce, and
-            // update existing transactions: `[on_chain_nonce,..]`
-            for (id, tx) in self.descendant_txs_mut(&on_chain_id) {
-                let current_pool = tx.subpool;
-
-                // If there's a nonce gap, we can shortcircuit
-                if next_nonce != id.nonce {
-                    break
+        match sender_entry {
+            hash_map::Entry::Vacant(vacant) => {
+                if ancestor.is_none() && transaction.cost() <= &on_chain_balance {
+                    state.insert(TxState::ENOUGH_BALANCE);
                 }
 
-                // close the nonce gap
-                tx.state.insert(TxState::NO_NONCE_GAPS);
+                let subpool: SubPool = state.into();
+                let pool_tx = PoolInternalTransaction {
+                    transaction: Arc::clone(&transaction),
+                    subpool,
+                    state,
+                };
 
-                // set cumulative cost
-                tx.cumulative_cost = cumulative_cost;
+                self.by_hash.insert(*transaction.hash(), Arc::clone(&transaction));
+                Self::insert_auths(&mut self.auths, &transaction);
+                self.tx_type_counts.inc(transaction.transaction.ty());
+                self.metrics.all_transactions_by_all_senders.increment(1.0);
 
-                // Update for next transaction
-                cumulative_cost = tx.next_cumulative_cost();
-
-                if cumulative_cost > on_chain_balance {
-                    // sender lacks sufficient funds to pay for this transaction
-                    tx.state.remove(TxState::ENOUGH_BALANCE);
+                let mut info = if self.tracked_sender_info.is_empty() {
+                    SenderInfo::default()
                 } else {
-                    tx.state.insert(TxState::ENOUGH_BALANCE);
-                }
+                    self.tracked_sender_info.remove(&inserted_tx_id.sender).unwrap_or_default()
+                };
+                info.update(on_chain_nonce, on_chain_balance);
+                vacant.insert(SenderEntry { info, txs: SenderTxs::Single(pool_tx) });
 
-                // Update ancestor condition.
-                if has_parked_ancestor {
-                    tx.state.remove(TxState::NO_PARKED_ANCESTORS);
-                } else {
-                    tx.state.insert(TxState::NO_PARKED_ANCESTORS);
-                }
+                Ok(InsertOk {
+                    transaction,
+                    move_to: subpool,
+                    state,
+                    replaced_tx: None,
+                    updates: std::mem::take(&mut self.update_buffer),
+                })
+            }
+            hash_map::Entry::Occupied(mut occupied) => {
+                let pool_tx = PoolInternalTransaction {
+                    transaction: Arc::clone(&transaction),
+                    subpool: state.into(),
+                    state,
+                };
 
-                Self::update_tx_fees(pending_fees, tx);
-
-                // update the pool based on the state
-                tx.subpool = tx.state.into();
-                has_parked_ancestor = !tx.state.is_pending();
-
-                if inserted_tx_id.eq(id) {
-                    // if it is the new transaction, track its updated state
-                    state = tx.state;
-                } else {
-                    // check if anything changed
-                    if current_pool != tx.subpool {
-                        updates.push(PoolUpdate {
-                            id: *id,
-                            current: current_pool,
-                            destination: tx.subpool.into(),
+                let entry = occupied.get_mut();
+                let replaced_tx = if let Some(existing) = entry.txs.get_mut(inserted_tx_id.nonce) {
+                    if existing
+                        .transaction
+                        .is_replacement_underpriced(transaction.as_ref(), &self.price_bumps)
+                    {
+                        return Err(InsertErr::Underpriced {
+                            transaction: pool_tx.transaction,
+                            existing: *existing.transaction.hash(),
                         })
                     }
+                    let new_hash = *pool_tx.transaction.hash();
+                    let new_transaction = Arc::clone(&pool_tx.transaction);
+                    self.tx_type_counts.inc(new_transaction.transaction.ty());
+                    let replaced = std::mem::replace(existing, pool_tx);
+                    self.tx_type_counts.dec(replaced.transaction.transaction.ty());
+                    self.by_hash.remove(replaced.transaction.hash());
+                    self.by_hash.insert(new_hash, new_transaction);
+                    Self::remove_auths(&mut self.auths, &replaced);
+                    Some((replaced.transaction, replaced.subpool))
+                } else {
+                    self.by_hash
+                        .insert(*pool_tx.transaction.hash(), Arc::clone(&pool_tx.transaction));
+                    self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
+                    self.metrics.all_transactions_by_all_senders.increment(1.0);
+                    entry.txs.insert_new(inserted_tx_id.nonce, pool_tx);
+                    None
+                };
+
+                Self::insert_auths(&mut self.auths, &transaction);
+
+                // Walk consecutive nonces starting from `on_chain_nonce` to update gaps, balances,
+                // ancestor flags, and subpools.
+                let mut updates = std::mem::take(&mut self.update_buffer);
+                let mut next_nonce = on_chain_nonce;
+                let mut cumulative_cost = U256::ZERO;
+                let mut has_parked_ancestor = false;
+
+                for tx in entry.txs.range_mut_inclusive(on_chain_nonce) {
+                    let id = *tx.transaction.id();
+                    let current_pool = tx.subpool;
+
+                    if next_nonce != id.nonce {
+                        break
+                    }
+
+                    tx.state.insert(TxState::NO_NONCE_GAPS);
+                    cumulative_cost += tx.transaction.cost();
+
+                    if cumulative_cost > on_chain_balance {
+                        tx.state.remove(TxState::ENOUGH_BALANCE);
+                    } else {
+                        tx.state.insert(TxState::ENOUGH_BALANCE);
+                    }
+
+                    if has_parked_ancestor {
+                        tx.state.remove(TxState::NO_PARKED_ANCESTORS);
+                    } else {
+                        tx.state.insert(TxState::NO_PARKED_ANCESTORS);
+                    }
+
+                    Self::update_tx_fees(pending_fees, tx);
+                    tx.subpool = tx.state.into();
+                    has_parked_ancestor = !tx.state.is_pending();
+
+                    if inserted_tx_id == id {
+                        state = tx.state;
+                    } else if current_pool != tx.subpool {
+                        updates.push(PoolUpdate {
+                            id,
+                            current: current_pool,
+                            destination: tx.subpool.into(),
+                        });
+                    }
+
+                    next_nonce = id.next_nonce();
                 }
 
-                // increment for next iteration
-                next_nonce = id.next_nonce();
+                Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
             }
         }
-
-        // If this wasn't a replacement transaction we need to update the counter.
-        if replaced_tx.is_none() {
-            self.tx_inc(inserted_tx_id.sender);
-        }
-
-        Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
     }
 
     /// Number of transactions in the entire pool
     pub(crate) fn len(&self) -> usize {
-        self.txs.len()
+        self.by_hash.len()
     }
 
     /// Whether the pool is empty
     pub(crate) fn is_empty(&self) -> bool {
-        self.txs.is_empty()
+        self.by_hash.is_empty()
     }
 
-    /// Asserts that the bijection between `by_hash` and `txs` is valid.
+    /// Asserts that the bijection between `by_hash` and `senders` is valid.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
-        assert_eq!(self.by_hash.len(), self.txs.len(), "by_hash.len() != txs.len()");
-        assert!(self.auths.len() <= self.txs.len(), "auths.len() > txs.len()");
+        let mut total = 0usize;
+        let mut expected_auths = FxHashMap::default();
+        for (&sender, entry) in &self.senders {
+            match &entry.txs {
+                SenderTxs::Single(tx) => {
+                    assert_eq!(tx.transaction.sender_id(), sender);
+                    assert!(self.by_hash.contains_key(tx.transaction.hash()));
+                    Self::insert_auths(&mut expected_auths, &tx.transaction);
+                    total += 1;
+                }
+                SenderTxs::Multi(map) => {
+                    assert!(map.len() > 1, "SenderTxs::Multi must hold at least 2 transactions");
+                    for (&nonce, tx) in map.iter() {
+                        assert_eq!(tx.transaction.sender_id(), sender);
+                        assert_eq!(tx.transaction.nonce(), nonce);
+                        assert!(self.by_hash.contains_key(tx.transaction.hash()));
+                        Self::insert_auths(&mut expected_auths, &tx.transaction);
+                    }
+                    total += map.len();
+                }
+            }
+        }
+        assert_eq!(self.by_hash.len(), total, "by_hash.len() != senders tx total");
+        assert_eq!(self.auths, expected_auths, "auths index out of sync with pooled transactions");
+        for sender in self.tracked_sender_info.keys() {
+            assert!(
+                !self.senders.contains_key(sender),
+                "sender present in both senders and tracked_sender_info"
+            );
+        }
     }
 }
 
@@ -2343,7 +2417,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ///
     /// If there are no transactions for the given sender, it returns zero by default.
     pub(crate) fn tx_count(&self, sender: SenderId) -> usize {
-        self.tx_counter.get(&sender).copied().unwrap_or_default()
+        self.senders.get(&sender).map_or(0, |entry| entry.txs.len())
     }
 }
 
@@ -2354,9 +2428,8 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             minimal_protocol_basefee: MIN_PROTOCOL_BASE_FEE,
             block_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
             by_hash: Default::default(),
-            txs: Default::default(),
-            sender_info: Default::default(),
-            tx_counter: Default::default(),
+            senders: Default::default(),
+            tracked_sender_info: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
             pending_fees: Default::default(),
@@ -2368,6 +2441,164 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             tx_type_counts: Default::default(),
             update_buffer: Default::default(),
             metrics: Default::default(),
+        }
+    }
+}
+
+/// Per-sender metadata and pooled transactions stored in [`AllTransactions`].
+#[derive(Debug)]
+struct SenderEntry<T: PoolTransaction> {
+    /// Known on-chain nonce and balance for this sender.
+    info: SenderInfo,
+    /// Non-empty set of pooled transactions for this sender.
+    txs: SenderTxs<T>,
+}
+
+/// Non-empty collection of pooled transactions for a single sender.
+#[derive(Debug)]
+enum SenderTxs<T: PoolTransaction> {
+    /// Common case: one pooled transaction for this sender (no heap allocation).
+    Single(PoolInternalTransaction<T>),
+    /// Multiple pooled transactions for this sender, ordered by nonce.
+    #[expect(
+        clippy::box_collection,
+        reason = "keeps SenderTxs at 16 bytes so (SenderId, SenderEntry) fits in one 64-byte cache line"
+    )]
+    Multi(Box<BTreeMap<u64, PoolInternalTransaction<T>>>),
+}
+
+impl<T: PoolTransaction> SenderTxs<T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multi(map) => map.len(),
+        }
+    }
+
+    fn get(&self, nonce: u64) -> Option<&PoolInternalTransaction<T>> {
+        match self {
+            Self::Single(tx) => (tx.transaction.nonce() == nonce).then_some(tx),
+            Self::Multi(map) => map.get(&nonce),
+        }
+    }
+
+    fn get_mut(&mut self, nonce: u64) -> Option<&mut PoolInternalTransaction<T>> {
+        match self {
+            Self::Single(tx) => (tx.transaction.nonce() == nonce).then_some(tx),
+            Self::Multi(map) => map.get_mut(&nonce),
+        }
+    }
+
+    fn contains_nonce(&self, nonce: u64) -> bool {
+        match self {
+            Self::Single(tx) => tx.transaction.nonce() == nonce,
+            Self::Multi(map) => map.contains_key(&nonce),
+        }
+    }
+
+    fn first(&self) -> &PoolInternalTransaction<T> {
+        match self {
+            Self::Single(tx) => tx,
+            Self::Multi(map) => map.values().next().expect("SenderTxs::Multi is non-empty"),
+        }
+    }
+
+    /// Inserts a transaction whose nonce is not yet present, promoting `Single` to `Multi`.
+    fn insert_new(&mut self, nonce: u64, tx: PoolInternalTransaction<T>) {
+        match self {
+            Self::Single(_) => {
+                let mut map = Box::new(BTreeMap::new());
+                map.insert(nonce, tx);
+                let prev = std::mem::replace(self, Self::Multi(map));
+                let Self::Single(prev_tx) = prev else { unreachable!() };
+                let Self::Multi(map) = self else { unreachable!() };
+                map.insert(prev_tx.transaction.nonce(), prev_tx);
+            }
+            Self::Multi(map) => {
+                map.insert(nonce, tx);
+            }
+        }
+    }
+
+    fn iter(&self) -> SenderTxsIter<'_, T> {
+        match self {
+            Self::Single(tx) => SenderTxsIter::Single(Some(tx)),
+            Self::Multi(map) => SenderTxsIter::Multi(map.range(..)),
+        }
+    }
+
+    fn range_inclusive(&self, from_nonce: u64) -> SenderTxsIter<'_, T> {
+        match self {
+            Self::Single(tx) => {
+                SenderTxsIter::Single((tx.transaction.nonce() >= from_nonce).then_some(tx))
+            }
+            Self::Multi(map) => SenderTxsIter::Multi(map.range(from_nonce..)),
+        }
+    }
+
+    fn range_exclusive(&self, after_nonce: u64) -> SenderTxsIter<'_, T> {
+        match self {
+            Self::Single(tx) => {
+                SenderTxsIter::Single((tx.transaction.nonce() > after_nonce).then_some(tx))
+            }
+            Self::Multi(map) => SenderTxsIter::Multi(map.range((Excluded(after_nonce), Unbounded))),
+        }
+    }
+
+    fn range_mut_inclusive(&mut self, from_nonce: u64) -> SenderTxsIterMut<'_, T> {
+        match self {
+            Self::Single(tx) => {
+                SenderTxsIterMut::Single((tx.transaction.nonce() >= from_nonce).then_some(tx))
+            }
+            Self::Multi(map) => SenderTxsIterMut::Multi(map.range_mut(from_nonce..)),
+        }
+    }
+}
+
+/// Iterator over a single sender's pooled transactions in ascending nonce order.
+pub(crate) enum SenderTxsIter<'a, T: PoolTransaction> {
+    Empty,
+    Single(Option<&'a PoolInternalTransaction<T>>),
+    Multi(btree_map::Range<'a, u64, PoolInternalTransaction<T>>),
+}
+
+impl<'a, T: PoolTransaction> Iterator for SenderTxsIter<'a, T> {
+    type Item = (&'a TransactionId, &'a PoolInternalTransaction<T>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(slot) => slot.take().map(|tx| (tx.transaction.id(), tx)),
+            Self::Multi(range) => range.next().map(|(_, tx)| (tx.transaction.id(), tx)),
+        }
+    }
+}
+
+impl<T: PoolTransaction> DoubleEndedIterator for SenderTxsIter<'_, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(slot) => slot.take().map(|tx| (tx.transaction.id(), tx)),
+            Self::Multi(range) => range.next_back().map(|(_, tx)| (tx.transaction.id(), tx)),
+        }
+    }
+}
+
+/// Mutable iterator over a single sender's pooled transactions in ascending nonce order.
+pub(crate) enum SenderTxsIterMut<'a, T: PoolTransaction> {
+    Empty,
+    Single(Option<&'a mut PoolInternalTransaction<T>>),
+    Multi(btree_map::RangeMut<'a, u64, PoolInternalTransaction<T>>),
+}
+
+impl<'a, T: PoolTransaction> Iterator for SenderTxsIterMut<'a, T> {
+    type Item = &'a mut PoolInternalTransaction<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(slot) => slot.take(),
+            Self::Multi(range) => range.next().map(|(_, tx)| tx),
         }
     }
 }
@@ -2486,19 +2717,6 @@ pub(crate) struct PoolInternalTransaction<T: PoolTransaction> {
     /// Keeps track of the current state of the transaction and therefore in which subpool it
     /// should reside
     pub(crate) state: TxState,
-    /// The total cost all transactions before this transaction.
-    ///
-    /// This is the combined `cost` of all transactions from the same sender that currently
-    /// come before this transaction.
-    pub(crate) cumulative_cost: U256,
-}
-
-// === impl PoolInternalTransaction ===
-
-impl<T: PoolTransaction> PoolInternalTransaction<T> {
-    fn next_cumulative_cost(&self) -> U256 {
-        self.cumulative_cost + self.transaction.cost()
-    }
 }
 
 /// Stores relevant context about a sender.
@@ -2529,6 +2747,7 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use proptest::prelude::*;
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -2547,7 +2766,7 @@ mod tests {
         assert!(state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(move_to, SubPool::Pending);
 
-        let inserted = pool.txs.get(&valid_tx.transaction_id).unwrap();
+        let inserted = pool.get(&valid_tx.transaction_id).unwrap();
         assert_eq!(inserted.subpool, SubPool::Pending);
     }
 
@@ -2572,7 +2791,7 @@ mod tests {
         let on_chain_balance = U256::from(4_500);
         pool.insert_tx(f.validated(head.clone()), on_chain_balance, on_chain_nonce).unwrap();
         pool.insert_tx(f.validated(child), on_chain_balance, on_chain_nonce).unwrap();
-        assert_eq!(pool.txs.get(&child_id).unwrap().subpool, SubPool::Pending);
+        assert_eq!(pool.get(&child_id).unwrap().subpool, SubPool::Pending);
 
         // the replacement fits the balance on its own, but not together with the child
         let blob_fee = 3 * head.max_fee_per_blob_gas().unwrap();
@@ -2588,9 +2807,9 @@ mod tests {
         assert!(matches!(err, InsertErr::Overdraft { .. }), "{err:?}");
 
         // nothing changed
-        assert_eq!(pool.txs.get(&head_id).unwrap().transaction.cost(), &U256::from(1_000));
-        assert_eq!(pool.txs.get(&child_id).unwrap().subpool, SubPool::Pending);
-        assert!(pool.txs.get(&child_id).unwrap().state.contains(TxState::ENOUGH_BALANCE));
+        assert_eq!(pool.get(&head_id).unwrap().transaction.cost(), &U256::from(1_000));
+        assert_eq!(pool.get(&child_id).unwrap().subpool, SubPool::Pending);
+        assert!(pool.get(&child_id).unwrap().state.contains(TxState::ENOUGH_BALANCE));
     }
 
     #[reth_concurrency::test]
@@ -2610,7 +2829,7 @@ mod tests {
         assert!(state.contains(TxState::NO_NONCE_GAPS));
         assert!(!state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
 
-        let _ = pool.txs.get(&valid_tx.transaction_id).unwrap();
+        let _ = pool.get(&valid_tx.transaction_id).unwrap();
     }
 
     #[reth_concurrency::test]
@@ -2631,7 +2850,7 @@ mod tests {
         assert!(state.contains(TxState::NO_NONCE_GAPS));
         assert!(!state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
 
-        let _ = pool.txs.get(&valid_tx.transaction_id).unwrap();
+        let _ = pool.get(&valid_tx.transaction_id).unwrap();
         pool.remove_transaction(&valid_tx.transaction_id);
 
         pool.pending_fees.blob_fee = tx.max_fee_per_blob_gas().unwrap();
@@ -2663,7 +2882,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 1);
 
         // check tx state and derived subpool
-        let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+        let internal_tx = pool.all_transactions.get(&id).unwrap();
         assert!(internal_tx.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(internal_tx.subpool, SubPool::Pending);
 
@@ -2672,7 +2891,7 @@ mod tests {
         pool.set_block_info(block_info);
 
         // check that the tx is promoted
-        let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+        let internal_tx = pool.all_transactions.get(&id).unwrap();
         assert!(!internal_tx.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(internal_tx.subpool, SubPool::Blob);
 
@@ -2703,7 +2922,7 @@ mod tests {
         assert_eq!(pool.blob_pool.len(), 1);
 
         // check tx state and derived subpool
-        let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+        let internal_tx = pool.all_transactions.get(&id).unwrap();
         assert!(!internal_tx.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(internal_tx.subpool, SubPool::Blob);
 
@@ -2712,7 +2931,7 @@ mod tests {
         pool.set_block_info(block_info);
 
         // check that the tx is promoted
-        let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+        let internal_tx = pool.all_transactions.get(&id).unwrap();
         assert!(internal_tx.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(internal_tx.subpool, SubPool::Pending);
 
@@ -2928,7 +3147,7 @@ mod tests {
             promotion_test.assert_single_tx_starting_subpool(&pool);
 
             // check tx state and derived subpool, it should not move into the blob pool
-            let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+            let internal_tx = pool.all_transactions.get(&id).unwrap();
             assert_eq!(
                 internal_tx.subpool, promotion_test.subpool,
                 "Subpools do not match at start of test: {promotion_test:?}"
@@ -2940,7 +3159,7 @@ mod tests {
             pool.set_block_info(block_info);
 
             // check tx state and derived subpool, it should not move into the blob pool
-            let internal_tx = pool.all_transactions.txs.get(&id).unwrap();
+            let internal_tx = pool.all_transactions.get(&id).unwrap();
             assert_eq!(
                 internal_tx.subpool, promotion_test.new_subpool,
                 "Subpools do not match at end of test: {promotion_test:?}"
@@ -2967,7 +3186,7 @@ mod tests {
         assert!(state.contains(TxState::ENOUGH_BALANCE));
         assert_eq!(move_to, SubPool::Pending);
 
-        let inserted = pool.txs.get(&valid_tx.transaction_id).unwrap();
+        let inserted = pool.get(&valid_tx.transaction_id).unwrap();
         assert_eq!(inserted.subpool, SubPool::Pending);
     }
 
@@ -3242,7 +3461,7 @@ mod tests {
         assert_eq!(pool.queued_pool.len(), 1, "Unfunded tx should be in queued pool");
 
         // Transaction is not removed, just moved to queued
-        let tx_count = pool.all_transactions.txs.len();
+        let tx_count = pool.all_transactions.len();
         assert_eq!(tx_count, 1, "Transaction should still be in pool (in queued)");
 
         assert_eq!(outcome.promoted.len(), 0, "Should not report promotion");
@@ -3651,16 +3870,23 @@ mod tests {
 
     #[test]
     fn full_update_sender_heuristic() {
+        let mut f = MockTransactionFactory::default();
         let mut pool = AllTransactions::<MockTransaction>::default();
         for sender in 0..(FULL_UPDATE_MIN_SENDERS - 1) as u64 {
-            pool.tx_counter.insert(sender.into(), 1);
+            let tx = MockTransaction::eip1559()
+                .with_sender(Address::from_word(B256::from(U256::from(sender + 1))))
+                .rng_hash();
+            pool.insert_tx(f.validated(tx), U256::MAX, 0).unwrap();
         }
 
         // Below the pool-size floor, only covering every live sender triggers a full update.
         assert!(!pool.should_update_all_senders(250));
         assert!(pool.should_update_all_senders(FULL_UPDATE_MIN_SENDERS - 1));
 
-        pool.tx_counter.insert((FULL_UPDATE_MIN_SENDERS as u64 - 1).into(), 1);
+        let tx = MockTransaction::eip1559()
+            .with_sender(Address::from_word(B256::from(U256::from(FULL_UPDATE_MIN_SENDERS as u64))))
+            .rng_hash();
+        pool.insert_tx(f.validated(tx), U256::MAX, 0).unwrap();
 
         // At the floor, one quarter of the live senders is the crossover.
         assert!(
@@ -3736,10 +3962,14 @@ mod tests {
         );
 
         let metadata = |pool: &AllTransactions<MockTransaction>| {
-            pool.txs
-                .iter()
-                .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost))
-                .collect::<Vec<_>>()
+            let mut entries = pool
+                .senders
+                .values()
+                .flat_map(|entry| entry.txs.iter())
+                .map(|(id, tx)| (*id, tx.state, tx.subpool))
+                .collect::<Vec<_>>();
+            entries.sort_unstable_by_key(|(id, ..)| *id);
+            entries
         };
         assert_eq!(metadata(&changed_senders_only), metadata(&full_update));
     }
@@ -3757,7 +3987,6 @@ mod tests {
         pool.all_transactions.update(&Default::default());
         assert!(pool
             .all_transactions
-            .txs
             .get(&id)
             .unwrap()
             .state
@@ -3769,13 +3998,7 @@ mod tests {
         pool.all_transactions.update(&Default::default());
 
         assert!(
-            !pool
-                .all_transactions
-                .txs
-                .get(&id)
-                .unwrap()
-                .state
-                .contains(TxState::ENOUGH_FEE_CAP_BLOCK),
+            !pool.all_transactions.get(&id).unwrap().state.contains(TxState::ENOUGH_FEE_CAP_BLOCK),
             "fee change was not applied to an unchanged sender"
         );
     }
@@ -3943,7 +4166,7 @@ mod tests {
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
 
-        assert_eq!(pool.all_transactions.txs.get(&id).unwrap().subpool, SubPool::BaseFee)
+        assert_eq!(pool.all_transactions.get(&id).unwrap().subpool, SubPool::BaseFee)
     }
 
     #[reth_concurrency::test]
@@ -3966,7 +4189,7 @@ mod tests {
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
 
-        assert_eq!(pool.all_transactions.txs.get(&id).unwrap().subpool, SubPool::BaseFee)
+        assert_eq!(pool.all_transactions.get(&id).unwrap().subpool, SubPool::BaseFee)
     }
 
     #[reth_concurrency::test]
@@ -4018,16 +4241,16 @@ mod tests {
         // Debug: Check where transactions ended up
         println!("Basefee pool len: {}", pool.basefee_pool.len());
         println!("Pending pool len: {}", pool.pending_pool.len());
-        println!("tx1 subpool: {:?}", pool.all_transactions.txs.get(&id1).unwrap().subpool);
-        println!("tx2 subpool: {:?}", pool.all_transactions.txs.get(&id2).unwrap().subpool);
-        println!("tx3 subpool: {:?}", pool.all_transactions.txs.get(&id3).unwrap().subpool);
+        println!("tx1 subpool: {:?}", pool.all_transactions.get(&id1).unwrap().subpool);
+        println!("tx2 subpool: {:?}", pool.all_transactions.get(&id2).unwrap().subpool);
+        println!("tx3 subpool: {:?}", pool.all_transactions.get(&id3).unwrap().subpool);
 
         // Verify they're in basefee pool
         assert_eq!(pool.basefee_pool.len(), 3);
         assert_eq!(pool.pending_pool.len(), 0);
-        assert_eq!(pool.all_transactions.txs.get(&id1).unwrap().subpool, SubPool::BaseFee);
-        assert_eq!(pool.all_transactions.txs.get(&id2).unwrap().subpool, SubPool::BaseFee);
-        assert_eq!(pool.all_transactions.txs.get(&id3).unwrap().subpool, SubPool::BaseFee);
+        assert_eq!(pool.all_transactions.get(&id1).unwrap().subpool, SubPool::BaseFee);
+        assert_eq!(pool.all_transactions.get(&id2).unwrap().subpool, SubPool::BaseFee);
+        assert_eq!(pool.all_transactions.get(&id3).unwrap().subpool, SubPool::BaseFee);
 
         // Now decrease basefee to trigger the zero-allocation optimization
         let mut block_info = pool.block_info();
@@ -4043,11 +4266,11 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 2);
 
         // tx3 should still be in basefee pool (fee 400 < basefee 450)
-        assert_eq!(pool.all_transactions.txs.get(&id3).unwrap().subpool, SubPool::BaseFee);
+        assert_eq!(pool.all_transactions.get(&id3).unwrap().subpool, SubPool::BaseFee);
 
         // tx1 and tx2 should be in pending pool with correct state bits
-        let tx1_meta = pool.all_transactions.txs.get(&id1).unwrap();
-        let tx2_meta = pool.all_transactions.txs.get(&id2).unwrap();
+        let tx1_meta = pool.all_transactions.get(&id1).unwrap();
+        let tx2_meta = pool.all_transactions.get(&id2).unwrap();
         assert_eq!(tx1_meta.subpool, SubPool::Pending);
         assert_eq!(tx2_meta.subpool, SubPool::Pending);
         assert!(tx1_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
@@ -4096,7 +4319,7 @@ mod tests {
         assert_eq!(pool.all_transactions.pending_fees.base_fee, 400);
         assert_eq!(pool.all_transactions.pending_fees.blob_fee, prev_blob_fee);
 
-        let tx_meta = pool.all_transactions.txs.get(&id).unwrap();
+        let tx_meta = pool.all_transactions.get(&id).unwrap();
         assert_eq!(tx_meta.subpool, SubPool::Pending);
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
@@ -4140,8 +4363,8 @@ mod tests {
         assert_eq!(pool.blob_pool.len(), 1);
         assert_eq!(promoted, vec![promoted_id]);
 
-        assert_eq!(pool.all_transactions.txs.get(&demoted_id).unwrap().subpool, SubPool::Blob);
-        assert_eq!(pool.all_transactions.txs.get(&promoted_id).unwrap().subpool, SubPool::Pending);
+        assert_eq!(pool.all_transactions.get(&demoted_id).unwrap().subpool, SubPool::Blob);
+        assert_eq!(pool.all_transactions.get(&promoted_id).unwrap().subpool, SubPool::Pending);
     }
 
     #[reth_concurrency::test]
@@ -4180,7 +4403,7 @@ mod tests {
         assert_eq!(pool.all_transactions.pending_fees.base_fee, prev_base_fee);
         assert_eq!(pool.all_transactions.pending_fees.blob_fee, tx.max_fee_per_blob_gas().unwrap());
 
-        let tx_meta = pool.all_transactions.txs.get(&id).unwrap();
+        let tx_meta = pool.all_transactions.get(&id).unwrap();
         assert_eq!(tx_meta.subpool, SubPool::Pending);
         assert!(tx_meta.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
@@ -4225,7 +4448,7 @@ mod tests {
         assert_eq!(pool.all_transactions.pending_fees.base_fee, 400);
         assert_eq!(pool.all_transactions.pending_fees.blob_fee, prev_blob_fee);
 
-        let tx_meta = pool.all_transactions.txs.get(&id).unwrap();
+        let tx_meta = pool.all_transactions.get(&id).unwrap();
         assert_eq!(tx_meta.subpool, SubPool::Pending);
         assert!(tx_meta.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert!(tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
@@ -4290,7 +4513,7 @@ mod tests {
         assert_eq!(pool.all_transactions.pending_fees.base_fee, new_base_fee);
         assert_eq!(pool.all_transactions.pending_fees.blob_fee, prev_blob_fee);
 
-        let tx_meta = pool.all_transactions.txs.get(&id).unwrap();
+        let tx_meta = pool.all_transactions.get(&id).unwrap();
         assert_eq!(tx_meta.subpool, SubPool::BaseFee);
         assert!(!tx_meta.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
     }
@@ -4362,7 +4585,7 @@ mod tests {
         // update the tracked nonce
         let mut info = SenderInfo::default();
         info.update(8, U256::ZERO);
-        pool.all_transactions.sender_info.insert(sender_id, info);
+        pool.all_transactions.extend_sender_info(FxHashMap::from_iter([(sender_id, info)]), true);
         let next_tx =
             pool.get_highest_consecutive_transaction_by_sender(sender_id.into_transaction_id(5));
         assert_eq!(next_tx.map(|tx| tx.nonce()), Some(9), "Expected nonce 9 for on-chain nonce 8");
@@ -4419,13 +4642,13 @@ mod tests {
         let outcome = pool.update_accounts(changed);
         assert_eq!(outcome.discarded.len(), 1);
         // discarding the sender's last transaction drops its info
-        assert!(!pool.all_transactions.sender_info.contains_key(&sender));
+        assert!(pool.all_transactions.sender_info(&sender).is_none());
 
         // the validation snapshot is trusted as is
         let stale = f.validated(template.with_nonce(0).rng_hash());
         pool.add_transaction(stale, U256::from(1_000), 0, None).unwrap();
         assert_eq!(pool.pending_pool.len(), 1);
-        assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 0);
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().state_nonce, 0);
     }
 
     #[reth_concurrency::test]
@@ -4451,7 +4674,9 @@ mod tests {
             PoolUpdateKind::Commit,
         );
         assert!(pool.is_empty());
-        assert!(pool.all_transactions.sender_info.is_empty());
+        assert!(pool.all_transactions.sender_info(&sender).is_none());
+        assert!(pool.all_transactions.senders.is_empty());
+        assert!(pool.all_transactions.tracked_sender_info.is_empty());
     }
 
     #[reth_concurrency::test]
@@ -4468,14 +4693,14 @@ mod tests {
         changed_senders.insert(sender, SenderInfo { state_nonce: 1, balance: U256::from(1_000) });
         let outcome = pool.update_accounts(changed_senders);
         assert_eq!(outcome.discarded.len(), 1);
-        assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().state_nonce, 1);
 
         // Stale validation for the next nonce remains pending.
         let current = f.validated(template.clone().with_nonce(1).rng_hash());
         pool.add_transaction(current, U256::from(1_000), 0, None).unwrap();
         assert_eq!(pool.pending_pool.len(), 1);
         assert_eq!(pool.queued_pool.len(), 0);
-        assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().state_nonce, 1);
 
         let stale = f.validated(template.with_nonce(0).rng_hash());
         let stale_hash = *stale.hash();
@@ -4487,7 +4712,7 @@ mod tests {
             ))
         ));
         assert!(!pool.contains(&stale_hash));
-        assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().state_nonce, 1);
     }
 
     #[reth_concurrency::test]
@@ -4534,7 +4759,7 @@ mod tests {
         assert!(added.as_pending().is_some());
         assert!(added.replaced().is_some());
         assert_eq!(pool.pending_pool.len(), 1);
-        assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().state_nonce, 1);
         let next =
             pool.get_highest_consecutive_transaction_by_sender(sender.into_transaction_id(1));
         assert_eq!(next.map(|tx| tx.nonce()), Some(1));
@@ -4568,7 +4793,7 @@ mod tests {
         let state = pool.all_transactions.get(&id).unwrap().state;
         assert!(state.contains(TxState::NO_NONCE_GAPS));
         assert!(!state.contains(TxState::ENOUGH_BALANCE));
-        assert_eq!(pool.all_transactions.sender_info[&sender].balance, U256::from(1_000));
+        assert_eq!(pool.all_transactions.sender_info(&sender).unwrap().balance, U256::from(1_000));
     }
 
     #[reth_concurrency::test]
@@ -5424,7 +5649,7 @@ mod tests {
         pool.add_transaction(validated.clone(), U256::from(10_000), 0, None).unwrap();
 
         // Core invariant: Non-4844 transactions must ALWAYS have ENOUGH_BLOB_FEE_CAP_BLOCK bit
-        let tx_meta = pool.all_transactions.txs.get(validated.id()).unwrap();
+        let tx_meta = pool.all_transactions.get(validated.id()).unwrap();
         assert!(tx_meta.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
         assert_eq!(tx_meta.subpool, SubPool::Pending);
     }
@@ -5457,8 +5682,8 @@ mod tests {
         pool.add_transaction(validated_4844.clone(), U256::from(10_000), 0, None).unwrap();
         pool.add_transaction(validated_non_4844.clone(), U256::from(10_000), 0, None).unwrap();
 
-        let tx_4844_meta = pool.all_transactions.txs.get(validated_4844.id()).unwrap();
-        let tx_non_4844_meta = pool.all_transactions.txs.get(validated_non_4844.id()).unwrap();
+        let tx_4844_meta = pool.all_transactions.get(validated_4844.id()).unwrap();
+        let tx_non_4844_meta = pool.all_transactions.get(validated_non_4844.id()).unwrap();
 
         // EIP-4844: blob fee enforcement applies - insufficient blob fee removes bit
         assert!(!tx_4844_meta.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
@@ -5488,7 +5713,7 @@ mod tests {
         pool.add_transaction(validated, U256::from(10_000), 0, None).unwrap();
 
         // Initially should be in BaseFee pool but STILL have blob fee bit (critical invariant)
-        let tx_meta = pool.all_transactions.txs.get(&tx_id).unwrap();
+        let tx_meta = pool.all_transactions.get(&tx_id).unwrap();
         assert_eq!(tx_meta.subpool, SubPool::BaseFee);
         assert!(
             tx_meta.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK),
@@ -5500,7 +5725,7 @@ mod tests {
         pool.update_basefee(400, |_| {});
 
         // After basefee decrease: should be promoted to Pending with blob fee bit preserved
-        let tx_meta = pool.all_transactions.txs.get(&tx_id).unwrap();
+        let tx_meta = pool.all_transactions.get(&tx_id).unwrap();
         assert_eq!(
             tx_meta.subpool,
             SubPool::Pending,
@@ -5670,5 +5895,275 @@ mod tests {
         assert_eq!(t1.id().nonce, 1, "expected nonce 1, got {}", t1.id().nonce);
         assert_eq!(t2.id().nonce, 2, "expected nonce 2, got {}", t2.id().nonce);
         assert_eq!(t3.id().nonce, 3, "expected nonce 3, got {}", t3.id().nonce);
+    }
+
+    #[test]
+    fn sender_entry_single_multi_transitions_and_blob_overdraft() {
+        assert!(
+            size_of::<(SenderId, SenderEntry<MockTransaction>)>() <= 64,
+            "sender map slot should fit in a single 64-byte cache line"
+        );
+
+        let mut f = MockTransactionFactory::default();
+        let mut pool = AllTransactions::default();
+
+        let tx0 = MockTransaction::eip4844().with_nonce(0).with_gas_price(10).with_gas_limit(10);
+        let tx1 = tx0.next().rng_hash();
+        let tx2 = tx1.next().rng_hash();
+        let v0 = f.validated(tx0);
+        let v1 = f.validated(tx1);
+        let v2 = f.validated(tx2);
+        let sender = v0.sender_id();
+        let two_tx_balance = *v0.cost() + *v1.cost();
+
+        // Single -> Multi -> overdraft check on 3rd consecutive blob tx.
+        pool.insert_tx(v0.clone(), two_tx_balance, 0).unwrap();
+        assert!(matches!(pool.senders[&sender].txs, SenderTxs::Single(_)));
+        pool.assert_invariants();
+
+        pool.insert_tx(v1.clone(), two_tx_balance, 0).unwrap();
+        assert!(matches!(pool.senders[&sender].txs, SenderTxs::Multi(_)));
+        pool.assert_invariants();
+
+        let err = pool.insert_tx(v2, two_tx_balance, 0).unwrap_err();
+        assert!(matches!(err, InsertErr::Overdraft { .. }));
+        pool.assert_invariants();
+
+        // Multi -> Single -> Empty.
+        pool.remove_transaction_by_id(v0.id()).unwrap();
+        assert!(matches!(pool.senders[&sender].txs, SenderTxs::Single(_)));
+        pool.assert_invariants();
+
+        pool.remove_transaction_by_id(v1.id()).unwrap();
+        assert!(!pool.senders.contains_key(&sender));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn eip7702_auth_delegation_limit_and_replacement() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
+
+        let sender_a = Address::with_last_byte(0x01);
+        let auth_1 = Address::with_last_byte(0x11);
+        let auth_2 = Address::with_last_byte(0x12);
+        let auth_1_id = f.ids.sender_id_or_create(auth_1);
+        let auth_2_id = f.ids.sender_id_or_create(auth_2);
+
+        // Insert a tx with two distinct authorities (more auths than txs in pool).
+        let mut tx_a = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        tx_a.authority_ids = Some(vec![auth_1_id, auth_2_id]);
+        pool.add_transaction(tx_a, U256::MAX, 0, None).unwrap();
+        pool.all_transactions.assert_invariants();
+        assert_eq!(pool.all_transactions.auths.len(), 2);
+
+        // Second tx from another sender delegating the same authority without on-chain code
+        // must be rejected by `check_delegation_limit`.
+        let tx_b = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let tx_b2 = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx_b, U256::MAX, 0, None).unwrap();
+        let err = pool.add_transaction(tx_b2, U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(
+                Eip7702PoolTransactionError::InflightTxLimitReached
+            ))
+        ));
+
+        // Replacing `tx_a` with a tx that only delegates `auth_2` drops `auth_1` and keeps
+        // `auth_2`.
+        let mut tx_a_rep = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(200)
+                .set_priority_fee(20)
+                .clone(),
+        );
+        tx_a_rep.authority_ids = Some(vec![auth_2_id]);
+        pool.add_transaction(tx_a_rep.clone(), U256::MAX, 0, None).unwrap();
+        pool.all_transactions.assert_invariants();
+        assert!(!pool.all_transactions.auths.contains_key(&auth_1_id));
+        assert!(pool.all_transactions.auths[&auth_2_id].contains(tx_a_rep.hash()));
+
+        // Now `auth_1` can submit a second tx since no delegation targets it anymore.
+        let tx_b2_retry = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx_b2_retry, U256::MAX, 0, None).unwrap();
+
+        // Removing `tx_a_rep` removes `auth_2` cleanly too.
+        pool.remove_transactions(vec![*tx_a_rep.hash()]);
+        pool.all_transactions.assert_invariants();
+        assert!(pool.all_transactions.auths.is_empty());
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_tracked_nonce() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(
+            MockOrdering::default(),
+            PoolConfig { enforce_tracked_nonce: true, ..Default::default() },
+        );
+        let sender = Address::with_last_byte(0x01);
+
+        // Queue nonce 1 validated at state_nonce = 0.
+        let tx1 = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx1, U256::MAX, 0, None).unwrap();
+
+        // Underpriced replacement for nonce 1 validated at newer state_nonce = 1 fails.
+        let tx1_underpriced = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let err = pool.add_transaction(tx1_underpriced, U256::MAX, 1, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+
+        // Stale nonce 0 validated against old state_nonce = 0 must now be rejected.
+        let tx0_stale = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let err = pool.add_transaction(tx0_stale, U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::NonceNotConsistent { tx: 0, state: 1 }
+            ))
+        ));
+    }
+
+    #[derive(Debug, Clone)]
+    enum AllTxsOp {
+        Insert {
+            sender: u8,
+            nonce: u64,
+            max_fee: u128,
+            tip: u128,
+            auths: Vec<u8>,
+            on_chain_nonce: u64,
+        },
+        Remove {
+            sender: u8,
+            nonce: u64,
+        },
+    }
+
+    fn all_txs_op_strategy() -> impl Strategy<Value = AllTxsOp> {
+        prop_oneof![
+            5 => (
+                0u8..4,
+                0u64..4,
+                100u128..400,
+                10u128..100,
+                prop::collection::vec(0u8..5, 0..3),
+                0u64..2,
+            )
+                .prop_map(|(sender, nonce, max_fee, tip, auths, state_nonce)| {
+                    AllTxsOp::Insert {
+                        sender,
+                        nonce: nonce.max(state_nonce),
+                        max_fee,
+                        tip: tip.min(max_fee),
+                        auths,
+                        on_chain_nonce: state_nonce,
+                    }
+                }),
+            2 => (0u8..4, 0u64..4).prop_map(|(sender, nonce)| AllTxsOp::Remove { sender, nonce }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_all_transactions_per_sender_invariants(
+            ops in prop::collection::vec(all_txs_op_strategy(), 1..80)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut all = AllTransactions::<MockTransaction>::default();
+            let mut ref_by_id = BTreeMap::new();
+            let addrs: Vec<_> = (1u8..=5).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    AllTxsOp::Insert { sender, nonce, max_fee, tip, auths, on_chain_nonce } => {
+                        let mut tx = f.validated(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone(),
+                        );
+                        if !auths.is_empty() {
+                            tx.authority_ids =
+                                Some(auths.into_iter().map(|a| sender_ids[a as usize]).collect());
+                        }
+                        if let Ok(ok) = all.insert_tx(tx, U256::MAX, on_chain_nonce) {
+                            ref_by_id.insert(*ok.transaction.id(), ok.transaction);
+                        }
+                    }
+                    AllTxsOp::Remove { sender, nonce } => {
+                        let id = TransactionId::new(sender_ids[sender as usize], nonce);
+                        let got = all.remove_transaction_by_id(&id).map(|(tx, _)| *tx.hash());
+                        let expected = ref_by_id.remove(&id).map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                }
+
+                all.assert_invariants();
+                prop_assert_eq!(all.len(), ref_by_id.len());
+                for (id, expected) in &ref_by_id {
+                    let got = all.get(id).expect("reference tx must exist in AllTransactions");
+                    prop_assert_eq!(got.transaction.hash(), expected.hash());
+                    prop_assert_eq!(
+                        all.by_hash.get(expected.hash()).map(|t| *t.hash()),
+                        Some(*expected.hash())
+                    );
+                }
+            }
+        }
     }
 }
