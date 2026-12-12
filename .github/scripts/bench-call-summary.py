@@ -198,17 +198,19 @@ def open_loop_stats(rows: list[dict]) -> dict:
     latencies_ms = sorted(row["latency_us"] / 1_000 for row in ok_rows)
     offsets = [row["offset_ms"] for row in rows]
     span_s = (max(offsets) - min(offsets)) / 1_000 if len(rows) > 1 else 0.0
-    return {
+    stats = {
         "requests": len(rows),
         "ok": len(ok_rows),
         "errors": len(rows) - len(ok_rows),
         "error_rate_pct": (len(rows) - len(ok_rows)) / len(rows) * 100.0,
-        "mean_ms": _mean(latencies_ms),
-        "p50_ms": percentile(latencies_ms, 50),
-        "p90_ms": percentile(latencies_ms, 90),
-        "p99_ms": percentile(latencies_ms, 99),
         "open_loop_rps": len(rows) / span_s if span_s > 0 else 0.0,
     }
+    if latencies_ms:
+        stats["mean_ms"] = _mean(latencies_ms)
+        stats["p50_ms"] = percentile(latencies_ms, 50)
+        stats["p90_ms"] = percentile(latencies_ms, 90)
+        stats["p99_ms"] = percentile(latencies_ms, 99)
+    return stats
 
 
 def record_medians(rows: list[dict]) -> dict[int, float]:
