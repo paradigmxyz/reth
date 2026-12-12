@@ -10,14 +10,24 @@ use tracing::{instrument, trace};
 /// The max size that the initial handshake packet can be. Currently 2KiB.
 const MAX_INITIAL_HANDSHAKE_SIZE: usize = 2048;
 
-/// The largest frame body the 24-bit size field of an `RLPx` frame header can describe.
-pub(crate) const MAX_FRAME_SIZE: usize = (1 << 24) - 1;
+/// The size of the `frame-size` field of an `RLPx` frame header, in bytes. The `wide-rlpx-frames`
+/// feature uses 4 instead of 3, which standard devp2p peers cannot decode.
+pub(crate) const FRAME_SIZE_BYTES: usize = if cfg!(feature = "wide-rlpx-frames") { 4 } else { 3 };
+
+/// The largest frame body the `frame-size` field of an `RLPx` frame header can describe.
+pub(crate) const MAX_FRAME_SIZE: usize = (1 << (8 * FRAME_SIZE_BYTES)) - 1;
+
+// On a 32-bit target, a frame body of up to `u32::MAX` bytes overflows `usize` once it is padded
+// and followed by its MAC.
+#[cfg(all(feature = "wide-rlpx-frames", not(target_pointer_width = "64")))]
+compile_error!("the `wide-rlpx-frames` feature requires a 64-bit target");
 
 /// Tokio codec for ECIES
 #[derive(Debug)]
 pub struct ECIESCodec {
     ecies: ECIES,
     state: ECIESState,
+    max_frame_size: usize,
 }
 
 /// Current ECIES state of a connection
@@ -48,12 +58,34 @@ pub enum ECIESState {
 impl ECIESCodec {
     /// Create a new server codec using the given secret key
     pub(crate) fn new_server(secret_key: SecretKey) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_server(secret_key)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_server(secret_key)?,
+            state: ECIESState::Auth,
+            max_frame_size: MAX_FRAME_SIZE,
+        })
     }
 
     /// Create a new client codec using the given secret key and the server's public id
     pub(crate) fn new_client(secret_key: SecretKey, remote_id: PeerId) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_client(secret_key, remote_id)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_client(secret_key, remote_id)?,
+            state: ECIESState::Auth,
+            max_frame_size: MAX_FRAME_SIZE,
+        })
+    }
+
+    /// Sets the maximum frame body size, which takes effect up to [`MAX_FRAME_SIZE`], the most a
+    /// frame header can describe.
+    ///
+    /// The limit applies to every frame sent and to every frame received after the first, which
+    /// is capped at [`MAX_INITIAL_HANDSHAKE_SIZE`] instead.
+    pub(crate) const fn set_max_frame_size(&mut self, max_frame_size: usize) {
+        self.max_frame_size = max_frame_size;
+    }
+
+    /// Returns the maximum frame body size, capped at what a frame header can describe.
+    fn effective_max_frame_size(&self) -> usize {
+        self.max_frame_size.min(MAX_FRAME_SIZE)
     }
 }
 
@@ -129,7 +161,16 @@ impl Decoder for ECIESCodec {
                         return Ok(None)
                     }
 
-                    self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+                    let body_size =
+                        self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+
+                    let max_size = self.effective_max_frame_size();
+                    if body_size > max_size {
+                        trace!(?body_size, max=?max_size, "Body exceeds max frame size");
+                        return Err(
+                            ECIESErrorImpl::FrameTooLarge { size: body_size, max_size }.into()
+                        )
+                    }
 
                     self.state = ECIESState::Body;
                 }
@@ -168,12 +209,13 @@ impl Encoder<EgressECIESValue> for ECIESCodec {
                 self.ecies.write_ack(buf);
             }
             EgressECIESValue::Message(data) => {
-                if data.len() > MAX_FRAME_SIZE {
+                let max_size = self.effective_max_frame_size();
+                if data.len() > max_size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         ECIESError::from(ECIESErrorImpl::FrameTooLarge {
                             size: data.len(),
-                            max_size: MAX_FRAME_SIZE,
+                            max_size,
                         }),
                     ))
                 }

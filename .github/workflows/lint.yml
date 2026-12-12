@@ -84,7 +84,8 @@ jobs:
       - run: cargo clippy --workspace --lib --examples --tests --benches --all-features --locked
         env:
           RUSTFLAGS: -D warnings
-      # `--all-features` enables `account-ext`, so also lint the default account layout.
+      # `--all-features` enables `account-ext` and `wide-rlpx-frames`, so also lint the default
+      # account layout and frame header.
       - run: cargo clippy --workspace --lib --examples --tests --benches --locked
         env:
           RUSTFLAGS: -D warnings

@@ -213,3 +213,4 @@ provider = ["storage-api", "tasks", "dep:reth-provider", "dep:reth-db", "dep:ret
 storage-api = ["dep:reth-storage-api"]
 trie = ["dep:reth-trie"]
 trie-db = ["trie", "dep:reth-trie-db"]
+wide-rlpx-frames = ["reth-network?/wide-rlpx-frames"]

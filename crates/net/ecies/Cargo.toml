@@ -38,3 +38,6 @@ hmac.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "rt", "macros"] }
 reth-concurrency = { workspace = true, features = ["async-test"] }
+
+[features]
+wide-rlpx-frames = []
