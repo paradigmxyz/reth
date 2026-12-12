@@ -42,73 +42,192 @@ theorem branch_entry_ne_nil {ts : List ATrie} {p : List (Fin 16)} {w : ByteArray
   rw [abstract.entries_branch, abstract.mem_entriesFrom_iff] at h
   obtain ⟨m, c, r, -, rfl, -⟩ := h; simp
 
-theorem slots_entries {a : Arena} {F : Nat} {i j : arena.node_arena.Index} {nod : Node} {B : BranchData}
-    {ts : List ATrie} {tr : ATrie} (ht : subtreeAt (F + 1) a i = some tr) (hn : nodesView a i.val = some nod)
-    (hj : branchIdxOf nod i = some j) (hB : nodesView a j.val = some (.Branch B))
-    (hts : slotsTree F a B 16 0 = some ts) {x : Fin 16} {c : ATrie} (hc : ts[x.val]? = some c)
-    {r : List (Fin 16)} {w : ByteArray} (hr : (r, w) ∈ c.entries) :
-    (shortKeyOf nod ++ x :: r, w) ∈ tr.entries := by
-  have hl16 := (slotsTree_get hts).1
-  have hbr : (x :: r, w) ∈ (ATrie.branch ts).entries :=
-    (abstract.mem_branch_iff hl16 _ _).mpr ⟨x, c, r, hc, rfl, hr⟩
-  rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
-  · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
-    rw [hn] at hB; cases hB
-    unfold subtreeAt at ht; rw [hn] at ht
-    simp only [branchTree, hts, Option.map_some, Option.some.injEq] at ht
-    subst ht; simpa [shortKeyOf] using hbr
+abbrev Idx := arena.node_arena.Index
+
+/-- The physical branch, and the logical node that may include its extension. -/
+structure BranchAt (a : Arena) (i j : Idx) (n : Node) (B : BranchData) : Prop where
+  node : nodesView a i.val = some n
+  idx : branchIdxOf n i = some j
+  branch : nodesView a j.val = some (.Branch B)
+
+theorem BranchAt.cases' {a : Arena} {i j : Idx} {n : Node} {B : BranchData} (h : BranchAt a i j n B) :
+    (n = .Branch B ∧ i = j) ∨ (∃ k s, n = .Extension k (.Revealed j) s ∧ i.val ≠ j.val) := by
+  obtain ⟨hn, hj, hB⟩ := h
+  rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k, ch, s, rfl⟩
+  · simp only [branchIdxOf, Option.some.injEq] at hj; subst j
+    rw [hn] at hB; cases hB; exact .inl ⟨rfl, rfl⟩
   · cases ch with
-    | Blinded r => simp [branchIdxOf] at hj
-    | Revealed j0 =>
-      simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
-      unfold subtreeAt at ht; rw [hn] at ht; simp only [hB, branchTree, hts, Option.map_some,
-        Option.some.injEq] at ht
-      subst ht
-      exact (abstract.mem_ext_iff _ _ _ _).mpr ⟨_, rfl, hbr⟩
+    | Blinded => cases hj
+    | Revealed y =>
+      simp only [branchIdxOf, Option.some.injEq] at hj; subst j
+      exact .inr ⟨k, s, rfl, by intro he; rw [he, hB] at hn; cases hn⟩
+
+theorem BranchAt.denote {a : Arena} {i j : Idx} {n : Node} {B : BranchData} {f ts}
+    (h : BranchAt a i j n B) (hok : SeekOK a) (hts : slotsTree f a B 16 0 = some ts) :
+    subtreeAt (f + 1) a i = some (abstract.wrap (shortKeyOf n) (.branch ts)) := by
+  have hn := h.node
+  have hB := h.branch
+  rcases h.cases' with ⟨rfl, rfl⟩ | ⟨k, s, rfl, -⟩
+  · simp [subtreeAt, hn, branchTree, hts, shortKeyOf, abstract.wrap]
+  · have hne := ((hok _ _ hn).2.2.1 k _ s rfl).1
+    simp [subtreeAt, hn, hB, branchTree, hts, shortKeyOf, abstract.wrap, hne]
+
+/-- With sparse mode off the view is the whole tree. With it on, any locally
+authenticated completion will do. The same proofs handle both modes. -/
+structure ViewRel (sparse : Bool) (u t : ATrie) : Prop where
+  hides : Hides u t
+  exactView : sparse = false → u = t
+
+def Presented : Bool → Arena → Idx → ATrie → Prop
+  | false, a, i, t => Denotes a i t
+  | true, a, i, t => ∃ u, Denotes a i u ∧ Hides u t
+
+theorem Presented.unpack {sparse a i t} (h : Presented sparse a i t) :
+    ∃ f u, subtreeAt f a i = some u ∧ ViewRel sparse u t := by
+  cases sparse with
+  | true =>
+    obtain ⟨u, ⟨f, hu⟩, h⟩ := h
+    exact ⟨f, u, hu, h, by simp⟩
+  | false =>
+    obtain ⟨f, ht⟩ := h
+    exact ⟨f, t, ht, .refl _, fun _ => rfl⟩
+
+theorem ViewRel.present {sparse u t} (h : ViewRel sparse u t) {a i f} (hu : subtreeAt f a i = some u) :
+    Presented sparse a i t := by
+  cases sparse
+  · exact ⟨f, (h.exactView rfl) ▸ hu⟩
+  · exact ⟨_, ⟨_, hu⟩, h.hides⟩
+
+theorem Presented.sameShape {sparse a b i t} (h : Presented sparse a i t) (hs : SameShape a b) :
+    Presented sparse b i t := by
+  obtain ⟨f, u, hu, hr⟩ := h.unpack
+  exact hr.present (f := f) (by rw [hs.subtreeAt_eq]; exact hu)
+
+theorem ViewRel.apply {sparse u t} (hr : ViewRel sparse u t) (hc : Canonical t)
+    {u' k v} (h : Patch u u' k v) :
+    ∃ t', ViewRel sparse u' t' ∧ Canonical t' ∧ abstract.Change t t' k v ∧ NoNew u u' := by
+  obtain ⟨t', ht', he, hc', hch, hkeep⟩ := h t hr.hides (.inr hc)
+  exact ⟨t', ⟨ht', he ∘ hr.exactView⟩, hc', hch, hkeep⟩
+
+/-- Pull any outstanding hidden address back to an earlier version of
+the arena, even if its root slot changed. -/
+def Protects (a : Arena) (i : Idx) (b : Arena) (j : Idx) : Prop :=
+  ∀ v, Denotes b j v → ∃ u, Denotes a i u ∧ NoNew u v
+
+theorem Protects.refl (a i) : Protects a i a i := fun u hu => ⟨u, hu, .refl _⟩
+
+theorem Protects.trans {a i b j c k} (h : Protects a i b j) (h' : Protects b j c k) : Protects a i c k := by
+  intro w hw
+  obtain ⟨v, hv, hvw⟩ := h' _ hw
+  obtain ⟨u, hu, huv⟩ := h _ hv
+  exact ⟨_, hu, huv.trans hvw⟩
+
+theorem Protects.of_view {a i b j f g u v} (hu : subtreeAt f a i = some u)
+    (hv : subtreeAt g b j = some v) (hh : NoNew u v) : Protects a i b j := by
+  rintro w ⟨_, hw⟩
+  rw [subtreeAt_det hw hv]; exact ⟨_, ⟨_, hu⟩, hh⟩
+
+theorem SameShape.protects {a b} (hs : SameShape a b) (i) : Protects a i b i := by
+  rintro v ⟨f, hv⟩
+  rw [hs.subtreeAt_eq] at hv
+  exact ⟨_, ⟨_, hv⟩, .refl _⟩
+
+theorem Hides.unwrap {K cs t} (h : Hides (abstract.wrap K (.branch cs)) t) (hc : Canonical t) :
+    ∃ ds, t = abstract.wrap K (.branch ds) ∧ Hides (.branch cs) (.branch ds) ∧ Canonical (.branch ds) := by
+  unfold abstract.wrap at *
+  split at h
+  · rename_i he
+    obtain ⟨_, rfl, -⟩ := Hides.branch_iff.mp h
+    exact ⟨_, by rw [ite_eq_left he], h, hc⟩
+  · rename_i he
+    obtain ⟨d, rfl, hd⟩ := Hides.ext_iff.mp h
+    obtain ⟨_, rfl, -⟩ := Hides.branch_iff.mp hd
+    exact ⟨_, by rw [ite_eq_right he], hd, by cases hc; assumption⟩
+
+theorem ViewRel.unwrap {sparse K cs t} (h : ViewRel sparse (abstract.wrap K (.branch cs)) t)
+    (hc : Canonical t) :
+    ∃ ds, t = abstract.wrap K (.branch ds) ∧ ViewRel sparse (.branch cs) (.branch ds) ∧ Canonical (.branch ds) := by
+  obtain ⟨ds, rfl, hd, hc'⟩ := h.hides.unwrap hc
+  refine ⟨ds, rfl, ⟨hd, ?_⟩, hc'⟩
+  intro h0
+  have he := h.exactView h0
+  unfold abstract.wrap at he; split at he
+  · exact he
+  · exact (ATrie.ext.inj he).2
+
+theorem ViewRel.slot {sparse cs ds} (h : ViewRel sparse (.branch cs) (.branch ds))
+    {i : Nat} {c} (hc : cs[i]? = some c) :
+    ∃ d, ds[i]? = some d ∧ ViewRel sparse c d := by
+  obtain ⟨_, he, hl, hs⟩ := Hides.branch_iff.mp h.hides
+  cases he
+  have hlt : i < ds.length := by rw [← hl]; exact (List.getElem?_eq_some_iff.mp hc).1
+  have hd := List.getElem?_eq_getElem hlt
+  refine ⟨_, hd, hs _ _ _ hc hd, ?_⟩
+  intro h0
+  have he := h.exactView h0
+  cases he; rw [hc] at hd; exact Option.some.inj hd
+
+/-- Following the selected nibble in the arena follows the same nibble in the
+completion. In particular membership of the sought key descends with the cursor. -/
+def AtHead (sparse : Bool) (a : Arena) (P : List (Fin 16)) (base : Nat) (t : ATrie) (e : Entry) : Prop :=
+  ∃ g u te, subtreeAt g a e.index = some u ∧ ViewRel sparse u te ∧ Canonical te ∧
+    KeysLen te (P.length - e.path_len.val) ∧
+    ∀ w, (P.drop base, w) ∈ t.entries → (P.drop e.path_len.val, w) ∈ te.entries
 
 theorem SLink.down {a : Arena} (hok : SeekOK a) {P : List (Fin 16)} {r y : Entry} (hl : SLink a P r y)
     (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
-    {f : Nat} {tr : ATrie} (ht : subtreeAt f a r.index = some tr) (hcan : Canonical tr)
-    (hkl : KeysLen tr (P.length - r.path_len.val)) :
-    ∃ g ty, subtreeAt g a y.index = some ty ∧ Canonical ty ∧ KeysLen ty (P.length - y.path_len.val) := by
+    {f sparse u t} (ht : subtreeAt f a r.index = some u) (hr : ViewRel sparse u t) (hcan : Canonical t)
+    (hkl : KeysLen t (P.length - r.path_len.val)) : AtHead sparse a P r.path_len.val t y := by
   have hple := hl.pl_le
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨F, rfl⟩ := subtreeAt_pos ht
   obtain ⟨B0, ts, hB0, hts, -⟩ := denotes_branchlike ht hn hj
   rw [hB] at hB0; cases hB0
+  have hat : BranchAt a r.index j nod B := ⟨hn, hj, hB⟩
+  rw [subtreeAt_det ht (hat.denote hok hts)] at hr
+  obtain ⟨ds, rfl, hv, hcd⟩ := hr.unwrap hcan
   obtain ⟨c, hc, hslot⟩ := slot_of_dense hts (rank_lt_of_testBit x.isLt htb)
   rw [hch] at hc; cases hc
-  rw [setBits_getElem_rank x.isLt htb] at hslot
-  simp only [show ¬ TAG ≤ y.index.val by omega, ↓reduceIte] at hslot
-  obtain ⟨hl16, -⟩ := slotsTree_get hts
-  have hx16 : x.val < ts.length := by omega
-  rw [List.getElem?_eq_getElem hx16] at hslot
-  have hty := hslot.symm
-  refine ⟨F, _, hty, ?_, ?_⟩
-  · obtain ⟨m, hm⟩ := ((hok _ _ hB).2.2.2 B rfl).2 _ (List.mem_of_getElem? hch) hlt
-    exact canonical_slots ht hn hj hB hts hcan _ (List.getElem_mem _)
-      (subtreeAt_ne_empty hm (fun st h => hne st (h ▸ hm)) (hok _ _ hm).2.1 hty)
-  · intro p w hp
-    have := hkl _ _ (slots_entries ht hn hj hB hts (List.getElem?_eq_getElem hx16) hp)
-    simp only [List.length_append, List.length_cons] at this
-    omega
+  rw [setBits_getElem_rank x.isLt htb, ite_eq_right (show ¬ TAG ≤ y.index.val by omega)] at hslot
+  have hl16 := (slotsTree_get hts).1
+  rw [List.getElem?_eq_getElem (by omega)] at hslot
+  obtain ⟨d, hd, hrel⟩ := hv.slot (List.getElem?_eq_getElem (by omega : x.val < ts.length))
+  cases hcd with
+  | branch h16 _ hall =>
+    refine ⟨F, _, d, hslot.symm, hrel, hall _ (List.mem_of_getElem? hd) ?_, ?_, ?_⟩
+    · obtain ⟨m, hm⟩ := ((hok _ _ hB).2.2.2 B rfl).2 _ (List.mem_of_getElem? hch) hlt
+      exact mt hrel.hides.empty_iff.mpr (subtreeAt_ne_empty hm (fun st h => hne st (h ▸ hm))
+        (hok _ _ hm).2.1 hslot.symm)
+    · intro p w hp
+      have hmem : (x :: p, w) ∈ (ATrie.branch ds).entries :=
+        (abstract.mem_branch_iff h16 _ _).mpr ⟨x, d, p, hd, rfl, hp⟩
+      have := hkl _ _ ((abstract.mem_wrap_iff _ _ _ _).mpr ⟨x :: p, rfl, hmem⟩)
+      simp only [List.length_append, List.length_cons] at this; omega
+    · intro w hm
+      rw [abstract.mem_wrap_iff, drop_split hpre hx, ← hpl] at hm
+      obtain ⟨q, he, hq⟩ := hm
+      obtain ⟨z, b, l, hz, heq, hmem⟩ := (abstract.mem_branch_iff h16 _ _).mp hq
+      have hcons := (List.append_cancel_left he).trans heq
+      obtain ⟨rfl, rfl⟩ := List.cons.inj hcons
+      rw [hd] at hz; cases hz; exact hmem
 
 theorem SChain.down {a : Arena} (hok : SeekOK a) {P : List (Fin 16)} {e : Entry} :
     ∀ (l : List Entry) (r : Entry), SChain a P (r :: l ++ [e]) →
       (∀ y ∈ l ++ [e], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st)) →
-      ∀ {f tr}, subtreeAt f a r.index = some tr → Canonical tr → KeysLen tr (P.length - r.path_len.val) →
-      ∃ g te, subtreeAt g a e.index = some te ∧ Canonical te ∧ KeysLen te (P.length - e.path_len.val)
-  | [], _, hc, hne, _, _, ht, hcan, hkl => hc.1.down hok (hne e (by simp)) ht hcan hkl
-  | y :: l, _, hc, hne, _, _, ht, hcan, hkl => by
-    obtain ⟨g, ty, h1, h2, h3⟩ := hc.1.down hok (hne y (by simp)) ht hcan hkl
-    exact SChain.down hok l y hc.2 (fun z hz => hne z (List.mem_cons_of_mem _ hz)) h1 h2 h3
+      ∀ {f sparse u t}, subtreeAt f a r.index = some u → ViewRel sparse u t → Canonical t →
+        KeysLen t (P.length - r.path_len.val) → AtHead sparse a P r.path_len.val t e
+  | [], _, hc, hne, _, _, _, _, ht, hv, hcan, hkl => hc.1.down hok (hne e (by simp)) ht hv hcan hkl
+  | y :: l, _, hc, hne, _, _, _, _, ht, hv, hcan, hkl => by
+    obtain ⟨g, u, ty, h1, h2, h3, h4, h5⟩ := hc.1.down hok (hne y (by simp)) ht hv hcan hkl
+    obtain ⟨g', u', te, h1', h2', h3', h4', h5'⟩ :=
+      SChain.down hok l y hc.2 (fun z hz => hne z (List.mem_cons_of_mem _ hz)) h1 h2 h3 h4
+    exact ⟨_, _, _, h1', h2', h3', h4', fun w => h5' w ∘ h5 w⟩
 
-
-theorem head_depth {a : Arena} (hok : SeekOK a) {root : arena.node_arena.Index} {base : Nat} {P : List (Fin 16)}
+theorem view_depth {a : Arena} (hok : SeekOK a) {root : Idx} {base : Nat} {P : List (Fin 16)}
     {st : List Entry} (hinv : SInv a root base P st) {e : Entry} (hl : st.getLast? = some e)
     (hnoE : ∀ y ∈ st.tail, ∀ s, nodesView a y.index.val ≠ some (.EmptyRoot s))
-    {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (hcan : Canonical t) (hkl : KeysLen t (P.length - base)) :
-    ∃ g te, subtreeAt g a e.index = some te ∧ Canonical te ∧ KeysLen te (P.length - e.path_len.val) := by
+    {f sparse u t} (ht : subtreeAt f a root = some u) (hv : ViewRel sparse u t) (hcan : Canonical t)
+    (hkl : KeysLen t (P.length - base)) : AtHead sparse a P base t e := by
   obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
   obtain ⟨es, hes⟩ : ∃ es, st = es ++ [e] := List.getLast?_eq_some_iff.mp hl
   have hc := hinv.chain
@@ -116,49 +235,61 @@ theorem head_depth {a : Arena} (hok : SeekOK a) {root : arena.node_arena.Index} 
   | nil =>
     simp only [List.nil_append] at hes
     rw [hes] at h0; simp only [List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
-    exact ⟨f, t, h0i ▸ ht, hcan, h0p ▸ hkl⟩
+    exact ⟨f, u, t, h0i ▸ ht, hv, hcan, h0p ▸ hkl, by rw [h0p]; simp⟩
   | cons r l =>
     rw [hes] at h0 hc hnoE; simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
-    exact SChain.down hok l r hc (fun y hy => hnoE y (by simpa using hy)) (h0i ▸ ht) hcan (h0p ▸ hkl)
+    rw [← h0p] at hkl ⊢
+    exact SChain.down hok l r hc (fun y hy => hnoE y (by simpa using hy)) (h0i ▸ ht) hv hcan hkl
 
-theorem diverged_depth {a : Arena} {e : Entry} {L g : Nat} {te : ATrie}
-    (hsubE : subtreeAt g a e.index = some te) (hcan : Canonical te) (hkl : KeysLen te (L - e.path_len.val))
-    (hple : e.path_len.val ≤ L) :
+theorem head_depth {a : Arena} (hok : SeekOK a) {root : Idx} {base : Nat} {P : List (Fin 16)}
+    {st : List Entry} (hinv : SInv a root base P st) {e : Entry} (hl : st.getLast? = some e)
+    (hnoE : ∀ y ∈ st.tail, ∀ s, nodesView a y.index.val ≠ some (.EmptyRoot s))
+    {f t} (ht : subtreeAt f a root = some t) (hcan : Canonical t) (hkl : KeysLen t (P.length - base)) :
+    ∃ g te, subtreeAt g a e.index = some te ∧ Canonical te ∧ KeysLen te (P.length - e.path_len.val) := by
+  obtain ⟨g, u, te, hg, hv, hc, hk, -⟩ := view_depth hok hinv hl hnoE ht
+    (sparse := false) ⟨.refl _, fun _ => rfl⟩ hcan hkl
+  exact ⟨g, te, hv.exactView rfl ▸ hg, hc, hk⟩
+
+theorem Hides.extension_node {a : Arena} {i : Idx} {f k ch s u t}
+    (hv : Hides u t) (ht : subtreeAt f a i = some u) (hc : Canonical t)
+    (hn : nodesView a i.val = some (.Extension k ch s)) : ∃ ds, t = .ext k.nibbles (.branch ds) := by
+  have hx : ∃ c, u = .ext k.nibbles c := by
+    cases ch with
+    | Blinded =>
+      obtain ⟨g, rfl⟩ := subtreeAt_pos ht
+      simp [subtreeAt, hn] at ht; exact ⟨_, ht.symm⟩
+    | Revealed => obtain ⟨_, _, _, -, -, -, he⟩ := ext_tree hn ht; exact ⟨_, he⟩
+  obtain ⟨c, rfl⟩ := hx
+  obtain ⟨d, rfl, -⟩ := Hides.ext_iff.mp hv
+  cases hc with
+  | ext _ hb _ => cases d <;> simp [ATrie.isBranch] at hb ⊢
+
+theorem diverged_depth {a : Arena} {e : Entry} {L g : Nat} {u te : ATrie}
+    (hsubE : subtreeAt g a e.index = some u) (hv : Hides u te)
+    (hcan : Canonical te) (hkl : KeysLen te (L - e.path_len.val)) (hple : e.path_len.val ≤ L) :
     (∀ s v k, nodesView a e.index.val = some (.Leaf s v k) → e.path_len.val + k.nibbles.length = L) ∧
     (∀ nod, nodesView a e.index.val = some nod → (nod matches .Branch _ | .Extension ..) →
-      (∀ k r s, nod ≠ .Extension k (.Blinded r) s) → e.path_len.val + (shortKeyOf nod).length < L) := by
-  obtain ⟨G, rfl⟩ := subtreeAt_pos hsubE
+      e.path_len.val + (shortKeyOf nod).length < L) := by
   obtain ⟨p, w, hp⟩ := canonical_entry hcan
   have hpl := hkl p w hp
-  unfold subtreeAt at hsubE
-  refine ⟨fun s v k hn => ?_, fun nod hn hk hnb => ?_⟩
-  · rw [hn] at hsubE; simp only [Option.some.injEq] at hsubE; subst hsubE
+  refine ⟨fun s v k hn => ?_, fun nod hn hk => ?_⟩
+  · rw [subtreeAt_leaf hn hsubE] at hv; cases hv
     simp only [ATrie.entries, List.mem_singleton, Prod.mk.injEq] at hp
     obtain ⟨rfl, -⟩ := hp; omega
-  · rw [hn] at hsubE
-    cases nod with
+  · cases nod with
     | Branch B =>
-      simp only [branchTree] at hsubE
+      obtain ⟨G, rfl⟩ := subtreeAt_pos hsubE
+      simp only [subtreeAt, hn, branchTree] at hsubE
       obtain ⟨ts, -, rfl⟩ := Option.map_eq_some_iff.mp hsubE
-      have := branch_entry_ne_nil hp
-      have : p.length ≠ 0 := by simpa using this
+      obtain ⟨_, rfl, -⟩ := Hides.branch_iff.mp hv
+      have : p.length ≠ 0 := by simpa using branch_entry_ne_nil hp
       simp only [shortKeyOf, List.length_nil]; omega
     | Extension k ch s =>
-      cases ch with
-      | Blinded r => exact absurd rfl (hnb k r s)
-      | Revealed j =>
-        simp only at hsubE
-        split at hsubE
-        · obtain ⟨tb, htb, rfl⟩ := Option.map_eq_some_iff.mp hsubE
-          simp only [branchTree] at htb
-          obtain ⟨ts, -, rfl⟩ := Option.map_eq_some_iff.mp htb
-          obtain ⟨q, rfl, hq⟩ := (abstract.mem_ext_iff _ _ _ _).mp hp
-          have := branch_entry_ne_nil hq
-          have : q.length ≠ 0 := by simpa using this
-          simp only [shortKeyOf, List.length_append] at hpl ⊢; omega
-        · cases hsubE
+      obtain ⟨_, rfl⟩ := hv.extension_node hsubE hcan hn
+      obtain ⟨q, rfl, hq⟩ := (abstract.mem_ext_iff _ _ _ _).mp hp
+      have : q.length ≠ 0 := by simpa using branch_entry_ne_nil hq
+      simp only [shortKeyOf, List.length_append] at hpl ⊢; omega
     | _ => simp at hk
-
 
 theorem upsert_diverged_canon (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
     (root : arena.node_arena.Index) (base : Nat) (c : Cursor) (fp : nybbles.nibbles.Nibbles)
@@ -188,10 +319,10 @@ theorem upsert_diverged_canon (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Un
     | nil => simp only [List.nil_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0; omega
     | cons r l => exact SChain.last_pl_le l r hc
   obtain ⟨g, te, hsubE, hcte, hkte⟩ := head_depth hok hinv hl hnoE ht hcan hkl
-  obtain ⟨hleafD, hinnerD⟩ := diverged_depth hsubE hcte hkte hple
+  obtain ⟨hleafD, hinnerD⟩ := diverged_depth hsubE (.refl _) hcte hkte hple
   apply spec_mono (upsert_diverged_root a hwf hok hU hnd root base c fp hinv hpath e hl hout hnoE hleafD
-    (fun nod hn hk => hinnerD nod hn hk (fun k r s h => hguard k r s (h ▸ hn))) hguard hcap hroot hneA ht value hv)
+    hinnerD hguard hcap hroot hneA ht value hv)
   rintro r ⟨⟨hwf', g', t', h1, h2, h3⟩, hi⟩
-  refine ⟨⟨hwf', g', t', h1, h2, h3 hcan, keysLen_upd hkl h2 (by simp)⟩, hi⟩
+  refine ⟨⟨hwf', g', t', h1, h2, h3.canonical hcan, keysLen_upd hkl h2 (by simp)⟩, hi⟩
 
 end reth_trie_sparse.spec

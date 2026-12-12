@@ -57,14 +57,14 @@ theorem last_leaf_inv {a b : Arena} {root r : Idx} (ha : Forest a root)
     exact ha.nodup _ _ (keep _ _ hw hne)
   · intro w s hw; by_contra hne; exact ha.noE w s (keep _ _ hw hne)
 
-theorem delete_last {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a root base L P0 ac t)
+theorem delete_last {a : Arena} {ac : Cursor} {root base L P0 t sparse} (h : LInv a root base L P0 ac t sparse)
     (hc : Canonical t) {e : Entry} (hst : ac.stack.val = [e])
     (hout : SeekOut a ac.path.nibbles .RevealedLeaf e)
     {path : nybbles.nibbles.Nibbles} (hp : path.nibbles = ac.path.nibbles.take e.path_len.val)
     (hcap : a.nodes.val.length + 1 ≤ TAG) :
     ∃ a1 r a2 ac', arena.node_arena.NodeArena.remove a e.index = ok (nodesView a e.index.val, a1) ∧
       arena.node_arena.NodeArena.insert a1 (.EmptyRoot .Dirty) = ok (r, a2) ∧
-      arena.cursor.ArenaCursor.reset ac a2 r path = ok ac' ∧ Deleted a ac base L P0 t a2 ac' r := by
+      arena.cursor.ArenaCursor.reset ac a2 r path = ok ac' ∧ Deleted a root ac base L P0 t a2 ac' r sparse := by
   obtain ⟨s, v, k, hn, hk⟩ := hout
   obtain ⟨e0, rest, he, hi, hb⟩ := h.sinv.bottom
   rw [hst] at he; simp only [List.cons.injEq] at he; obtain ⟨rfl, -⟩ := he
@@ -82,9 +82,11 @@ theorem delete_last {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a roo
     intro y hy; rw [hst', List.mem_singleton] at hy; subst y; rw [he']; exact ⟨_, hroot⟩
   rw [hv1] at hz hv2
   obtain ⟨ho, hu, hd, hf, hemp⟩ := last_leaf_inv (h.forest hc) hz hv2
-  obtain ⟨f, ht⟩ := h.den
-  refine ⟨_, _, _, _, hr, hins, hrs, by omega, ?_, .empty,
-    ⟨hw2, ho, hu, hd, hf, hemp, hStack, ?_, ⟨1, by simp [subtreeAt, hroot]⟩,
+  obtain ⟨f, u, ht, hview⟩ := h.den.unpack
+  have hhid := hview.hides
+  refine ⟨_, _, _, _, hr, hins, hrs, by omega, ?_,
+    Protects.of_view ht (g := 1) (v := .empty) (by simp [subtreeAt, hroot]) (.empty _), .empty,
+    ⟨hw2, ho, hu, hd, hf, hemp, hStack, ?_, ViewRel.present (f := 1) ⟨.refl _, fun _ => rfl⟩ (by simp [subtreeAt, hroot]),
       .inl rfl, by simp [KeysLen, ATrie.entries]⟩, ?_⟩
   · intro hcache
     have hedit : Edit a e.index.val (nodesView a2) (fun w => w = r.val ∨ w = e.index.val) := by
@@ -94,7 +96,7 @@ theorem delete_last {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a roo
       (hb2.trans hb1) (.inr (fun p hp => absurd hp (h.free p))) (fun _ => .inl rfl)
     rw [he']; exact ⟨_, hroot, rfl⟩
   · rw [hp', ← hb, List.take_length, hpre]
-  · rw [subtreeAt_leaf hn ht, ← hk]; exact del_leaf _ _
+  · rw [subtreeAt_leaf hn ht] at hhid; cases hhid; rw [← hk]; exact del_leaf _ _
 
 theorem depth_single (ac : Cursor) {e : Entry} (h : ac.stack.val = [e]) :
     arena.cursor.ArenaCursor.depth ac = ok 0#usize := by

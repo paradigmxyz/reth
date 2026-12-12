@@ -122,7 +122,7 @@ theorem prepare_paths {t : ATrie} (hc : t = .empty ∨ Canonical t) (hk : KeysLe
 theorem SeekOK.noSub {a : Arena} (h : SeekOK a) : ∀ i s, nodesView a i ≠ some (.Subtrie s) :=
   fun _ s hs => (h _ _ hs).2.1 s rfl
 
-theorem AInv.upper {a : Arena} {root base L t} (h : AInv a root base L t) (hs : SmallLeaves a) :
+theorem AInv.upper {a : Arena} {root base L t sparse} (h : AInv a root base L t sparse) (hs : SmallLeaves a) :
     UpperNodesOK a := by
   intro i n hn
   obtain ⟨ht, hsub, hext, hbr⟩ := h.seekok i n hn
@@ -132,17 +132,19 @@ theorem AInv.upper {a : Arena} {root base L t} (h : AInv a root base L t) (hs : 
   have hr := h.emp _ st (he ▸ hm)
   exact h.free i (.inr ⟨B, c, hb ▸ hn, hc, hlt, hr⟩)
 
-theorem AInv.subReady {S : Subtrie} {t : ATrie} (h : AInv S.arena S.root S.path.nibbles.length 64 t)
+theorem AInv.subReady {S : Subtrie} {t : ATrie} {sparse : Bool}
+    (h : AInv S.arena S.root S.path.nibbles.length 64 t sparse)
     (hs : SmallLeaves S.arena) (hc : CacheOK S.arena) (hu : S.buffers.updates = none) (hne : t ≠ .empty) :
     SubReady S := by
   have hcan := h.canon.resolve_left hne
   have ht := height_le_of_keys hcan (n := 64 - S.path.nibbles.length) (by rintro ⟨k, v⟩; exact h.keys k v)
   obtain ⟨rn, hn⟩ := h.root_occ
+  obtain ⟨f, u, hu', hv⟩ := h.den.unpack
+  have hh := hv.hides.height_le
   refine ⟨nodesOK_of_hashed (h.upper hs) (UpperSim.refl _) (fun _ _ _ h0 _ => absurd h0 (h.seekok.noSub _ _)),
-    h.wf, hc, hu, ⟨t, h.den, by have := S.path.length_le; omega⟩, rn, hn, (h.seekok _ _ hn).2.1, ?_⟩
+    h.wf, hc, hu, ⟨u, ⟨f, hu'⟩, by have := S.path.length_le; omega⟩, rn, hn, (h.seekok _ _ hn).2.1, ?_⟩
   intro st he
-  obtain ⟨_, ht⟩ := h.den
-  exact hne (subtreeAt_emptyRoot (he ▸ hn) ht)
+  exact hne (hv.hides.empty_iff.mp (subtreeAt_emptyRoot (he ▸ hn) hu'))
 
 /-- After updating a subtrie, every cached reference is right, and a nonempty result can be
 hashed by the subtrie pass. The empty result is a valid standalone root. -/
@@ -159,7 +161,7 @@ theorem update_leaves_ready (S : Subtrie) {t : ATrie} (hA : AInv S.arena S.root 
   obtain ⟨hs', hc'⟩ := hcache hs hc hv
   have hu' := hb.trans hu
   refine ⟨hp, hr, hu', ha.upper hs', hc', t', ha, hm, ?_⟩
-  exact AInv.subReady (S := S') (t := t') (by rw [hp]; exact ha) hs' hc' hu'
+  exact AInv.subReady (S := S') (t := t') (sparse := false) (by rw [hp]; exact ha) hs' hc' hu'
 
 /-- **Updating an arena, then reading its root gives EthLib's root of the updated entries.**
 The subtrie is rooted at the empty path; use its returned arena, index and buffers as the

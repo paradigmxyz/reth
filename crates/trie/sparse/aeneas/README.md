@@ -12,6 +12,11 @@ arena, root index and buffers to `root()`. The result is EthLib's root of the en
 by folding the same writes and deletions over an empty list. This theorem assumes only the
 path, value-size and arena-capacity bounds below, not an initial tree or cache invariant.
 
+**For a sparse input**, start with [`update_leaves_sparse_root`](RethTrieSparse/Spec/UpdSparse.lean).
+It compares the result against the complete trie, skipping exactly the indices that the Rust
+implementation appends to its proof-request queue. [`prune_reveal_root`](RethTrieSparse/Spec/Prune.lean)
+checks pruning, reopening a batch of hidden paths, then reading the root.
+
 ## What is proved
 
 ### The arena
@@ -154,6 +159,33 @@ entries of `t` with key `k` set to `v`. `Del t t' k` says the same with that key
 Both are instances of `Change` (`Spec/UpdAbstract.lean`), so the same lemmas lift both operations
 from a changed child up to the root.
 
+#### Sparse inputs and proof requests
+
+- `AInv … t true` allows a sparse view of the completed trie `t` (`Presented` in
+  [UpdDepth](RethTrieSparse/Spec/UpdDepth.lean)). Each blinded reference must match the
+  nonempty subtree it hides. The default mode, `false`, requires the entire trie to be visible.
+- [UpdPatch](RethTrieSparse/Spec/UpdPatch.lean) and [DelPatch](RethTrieSparse/Spec/DelPatch.lean)
+  lift the edit through **any** such completion. Unrelated siblings need not be visible.
+  [Frontier](RethTrieSparse/Spec/Frontier.lean) tracks the address and bytes of each hidden
+  edge, including across extension splits and unary branch compression.
+- [UpdGuard](RethTrieSparse/Spec/UpdGuard.lean) and [DelSibling](RethTrieSparse/Spec/DelSibling.lean)
+  cover all three reasons to defer: a search reaches a hidden child, a split needs an extension's
+  backing branch, or deletion would collapse onto a hidden sibling or backing branch. In the last
+  case the dense index and the bit iterator select the same sibling. No binding changes on deferral.
+- [UpdTickets](RethTrieSparse/Spec/UpdTickets.lean) defines `accepted` by filtering the input by
+  **index**, not by key. The appended requests have strictly increasing, in-range indices. Each
+  points at a reference already hidden at the beginning of the batch. The target is the supplied
+  key on its own path, or the address of the hidden node packed and padded to 32 bytes. A known
+  parent is strictly above it. The caller supplies each key alongside its nibble path; their
+  correspondence is not checked here.
+- `update_leaves_sparse_ready` and `update_leaves_sparse_root` in
+  [UpdSparse](RethTrieSparse/Spec/UpdSparse.lean) prove the cache and root results below for
+  the accepted subsequence. They require room for one request per input in addition to the
+  node and value bounds. Existing requests are preserved and do not affect this batch's
+  filter. A fully revealed input never defers, so the fully revealed theorems need no queue bound.
+
+#### Arena and fully revealed specializations
+
 - `seek_spec` (`Spec/UpdSeek.lean`): `ArenaCursor::seek` walks from the root along the key and stops at
   the deepest node on it, reporting which `SeekResult` case applies; the cursor's stack is a chain of
   parent/child links along the key (`SInv`). It needs `SeekOK`: no taken or subtrie nodes, extension
@@ -255,6 +287,9 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
   - Bitmap helpers model 64-bit population count and trailing zeros by testing the bits in
     order. Vector truncation takes a prefix. Capacity is represented by length; the proof of
     `shrink_excess_capacity` shows the result is independent of the capacity read.
+  - `blinded_proof_parent` is extracted. The external `ProofV2TargetParent` model distinguishes
+    no parent from a parent at depth zero and fails on depths of 64 or greater, as in Rust.
+    `Option::map_or` calls the provided function for a present value.
   - Proof-node replacement uses an empty path and `EmptyRoot`. The error payload is erased
     to unit: only the success result occurs in the extracted subtrie reveal loop.
   - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
@@ -262,8 +297,6 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
     builder only in the unselected collection branch of `new(false)`.
 - **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
   axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
-- **Proof requests**: `blinded_proof_parent` (the depth reported with a proof request) is left
-  opaque the same way; it reads the trie but does not change it.
 - **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
   `patricialize`, `root`).
 - **Lean's kernel**.
@@ -273,8 +306,8 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
-- Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
-  canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
+- Fetching the requested proofs from a provider or automatically retrying deferred updates.
+  A deferred write has **not** been applied by this batch.
 - `NodeArena::iter`: the shared iterator adapter is not translated.
 - The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, upper-arena pruning and compaction).
 - Callers outside the model are not checked against the preconditions here.

@@ -207,8 +207,8 @@ theorem split_tree {kk Q : List (Fin 16)} {d : Nat} (hd : model.commonPrefix Q k
     (hR : (∃ v0, te = .leaf kk v0 ∧ tOld = .leaf (kk.drop (d + 1)) v0) ∨
       (∃ cc, te = .ext kk cc ∧ tOld = abstract.wrap (kk.drop (d + 1)) cc)) (v : ByteArray) :
     Upd te (abstract.wrap (Q.take d) (abstract.twoBranch kk[d] tOld Q[d] (.leaf (Q.drop (d + 1)) v))) Q v ∧
-      (Canonical te → v.size ≠ 0 →
-        Canonical (abstract.wrap (Q.take d) (abstract.twoBranch kk[d] tOld Q[d] (.leaf (Q.drop (d + 1)) v)))) := by
+      (v.size ≠ 0 →
+        Put te (abstract.wrap (Q.take d) (abstract.twoBranch kk[d] tOld Q[d] (.leaf (Q.drop (d + 1)) v))) Q v) := by
   obtain ⟨hpre, -, -⟩ := commonPrefix_spec Q kk
   rw [hd] at hpre
   have hne : kk[d] ≠ Q[d] := by
@@ -222,14 +222,29 @@ theorem split_tree {kk Q : List (Fin 16)} {d : Nat} (hd : model.commonPrefix Q k
       Canonical (abstract.wrap (Q.take d) (abstract.twoBranch kk[d] x Q[d] (.leaf (Q.drop (d + 1)) v))) :=
     fun x hx hv => abstract.canonical_wrap (abstract.canonical_twoBranch hne hx (.leaf hv)) rfl
   rcases hR with ⟨v0, rfl, rfl⟩ | ⟨cc, rfl, rfl⟩
-  · refine ⟨?_, fun hc hv => hcb _ ?_ hv⟩
-    · have := abstract.upd_split_leaf (pre := Q.take d) (s0 := kk.drop (d + 1)) (s := Q.drop (d + 1)) hne v0 v
-      rwa [hk, hq] at this
-    · cases hc with | leaf h => exact .leaf h
-  · refine ⟨?_, fun hc hv => hcb _ ?_ hv⟩
-    · have := abstract.upd_split_ext (pre := Q.take d) (s0 := kk.drop (d + 1)) (s := Q.drop (d + 1)) hne cc v
-      rwa [hk, hq] at this
-    · cases hc with | ext _ hb hcc => exact abstract.canonical_wrap hcc hb
+  · have h := abstract.upd_split_leaf (pre := Q.take d) (s0 := kk.drop (d + 1)) (s := Q.drop (d + 1)) hne v0 v
+    rw [hk, hq] at h
+    refine ⟨h, ?_⟩
+    intro hv T ht hc
+    cases ht
+    have h0 := hc.resolve_left (by simp)
+    cases h0 with
+    | leaf hv0 => exact ⟨_, .refl _, fun _ => rfl, hcb _ (.leaf hv0) hv, h, .clear (hcb _ (.leaf hv0) hv)⟩
+  · have change := fun c => abstract.upd_split_ext (pre := Q.take d) (s0 := kk.drop (d + 1))
+      (s := Q.drop (d + 1)) hne c v
+    rw [hk, hq] at change
+    refine ⟨change cc, ?_⟩
+    intro hv T ht hc
+    obtain ⟨child, rfl, hchild⟩ := Hides.ext_iff.mp ht
+    have h0 := hc.resolve_left (by simp)
+    cases h0 with
+    | ext _ hb hcc =>
+      refine ⟨_, (Hides.two _ _ (hchild.wrap _) (.refl _)).wrap _, ?_,
+        hcb _ (abstract.canonical_wrap hcc hb) hv, change child, ?_⟩
+      · intro he; cases he; rfl
+      · have hh := NoNew.split (K := Q.take d) (a := kk[d]) (S := kk.drop (d + 1))
+          (c := cc) (b := Q[d]) (R := Q.drop (d + 1)) (v := v)
+        rwa [hk] at hh
 
 
 theorem slice_to_spec (fp : nybbles.nibbles.Nibbles) (K : Usize) (n : Nat) (hK : K.val = n)
@@ -362,7 +377,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         (∀ w, nodesView a4 w ≠ nodesView a w → Reach a e.index.val w ∨ nodesView a w = none) →
         (∀ a'', BlindedLe a a'' → (∀ w, (Reach a e.index.val w ∨ nodesView a w = none) →
           nodesView a'' w = nodesView a4 w) → ∃ g, subtreeAt g a'' nb = some tn) →
-        Upd te tn Q.nibbles (model.toBytes value.val) → (Canonical te → Canonical tn) →
+        Upd te tn Q.nibbles (model.toBytes value.val) → Put te tn Q.nibbles (model.toBytes value.val) →
         a4.nodes.val.length ≤ a.nodes.val.length + 3 →
         spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x => Pr (flag, x.2.1, x.1, x.2.2))) :
     spec (arena.ArenaParallelSparseTrie.split_and_insert_leaf a c root Q value) Pr := by
@@ -668,7 +683,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     rw [htn] at hsplit
     apply spec_bind (hk a3 z2 tb flag hwf3
       ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
-        Or.inl ⟨rfl, by rw [hview3, hview2]⟩⟩ hEdit3 hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (fun hc => hsplit.2 hc hvs) (by omega))
+        Or.inl ⟨rfl, by rw [hview3, hview2]⟩⟩ hEdit3 hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (hsplit.2 hvs) (by omega))
     · rintro ⟨c1, a5, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag
       obtain ⟨g, h1, h2⟩ := hB'' a'' hb (fun w _ hw => hag w hw)
@@ -711,7 +726,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     apply spec_bind (hk a5 z3 (.ext (Q.nibbles.take d) tb) flag hwf5
       ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
         Or.inr ⟨_, _, hne0, hz3a1, hz31, hz32, by rw [hview5, hview3, hview2]⟩⟩ hEdit5 (by rw [hbl5, hbl3a]) hz3T (hchg a5 hchg5) ?_ hsplit.1
-      (fun hc => hsplit.2 hc hvs) (by have := insert_len a3 hwf3 _ z3 a5 hins3; omega))
+      (hsplit.2 hvs) (by have := insert_len a3 hwf3 _ z3 a5 hins3; omega))
     · rintro ⟨c1, a6, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag
       obtain ⟨g, h1, h2⟩ := hB'' a'' hb (fun w hw3 hw => by

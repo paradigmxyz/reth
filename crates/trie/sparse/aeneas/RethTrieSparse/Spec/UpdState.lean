@@ -118,9 +118,10 @@ theorem commonPrefix_ge : ∀ (l l' : List (Fin 16)) (n : Nat), n ≤ l.length �
 /-- What holds between two keys of update_leaves: the arena keeps the shapes seek and the upserts
 rely on, only the root may be an EmptyRoot and no node points at the root, the cursor is a seek
 chain towards its path, whose first base nibbles are P0, and the root denotes the empty trie or a
-canonical one whose keys have L - base nibbles. -/
+canonical one whose keys have L - base nibbles. In sparse mode this refers to the
+completed trie; hidden siblings need not be opened. -/
 structure LInv (a : Arena) (root : arena.node_arena.Index) (base L : Nat) (P0 : List (Fin 16)) (c : Cursor)
-    (t : ATrie) : Prop where
+    (t : ATrie) (sparse : Bool := false) : Prop where
   wf : Wf a
   seekok : SeekOK a
   uniq : UniqParent a
@@ -129,23 +130,24 @@ structure LInv (a : Arena) (root : arena.node_arena.Index) (base L : Nat) (P0 : 
   emp : ∀ w s, nodesView a w = some (.EmptyRoot s) → w = root.val
   sinv : SInv a root base c.path.nibbles c.stack.val
   pre : c.path.nibbles.take base = P0
-  den : ∃ f, subtreeAt f a root = some t
+  den : Presented sparse a root t
   canon : t = .empty ∨ Canonical t
   keys : KeysLen t (L - base)
 
-theorem LInv.noE {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
-    {t : ATrie} (hI : LInv a root base L P0 c t) (hc : Canonical t) : ∀ w s, nodesView a w ≠ some (.EmptyRoot s) := by
+theorem LInv.noE {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor} {sparse : Bool}
+    {t : ATrie} (hI : LInv a root base L P0 c t sparse) (hc : Canonical t) : ∀ w s, nodesView a w ≠ some (.EmptyRoot s) := by
   intro w s hw
   have := hI.emp w s hw; subst this
-  obtain ⟨f, ht⟩ := hI.den
+  obtain ⟨f, u, ht, hv⟩ := hI.den.unpack
   obtain ⟨F, rfl⟩ := subtreeAt_pos ht
   unfold subtreeAt at ht; rw [hw] at ht; simp only [Option.some.injEq] at ht; subst ht
-  cases hc
+  rw [hv.hides.empty_iff.mp rfl] at hc; cases hc
 
-theorem LInv.head_empty {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
-    (hI : LInv a root base L P0 c .empty) {e : Entry} (hl : c.stack.val.getLast? = some e) :
+theorem LInv.head_empty {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor} {sparse : Bool}
+    (hI : LInv a root base L P0 c .empty sparse) {e : Entry} (hl : c.stack.val.getLast? = some e) :
     ∃ s, nodesView a e.index.val = some (.EmptyRoot s) := by
-  obtain ⟨f, ht⟩ := hI.den
+  obtain ⟨f, u, ht, hv⟩ := hI.den.unpack
+  rw [hv.hides.empty_iff.mpr rfl] at ht
   obtain ⟨s, hr⟩ := root_empty_of hI.seekok ht
   obtain ⟨e0, hst, h0i, -⟩ := hI.sinv.single_of_empty hr
   rw [hst] at hl; simp only [List.getLast?_singleton, Option.some.injEq] at hl; subst hl
@@ -191,11 +193,11 @@ theorem LInv.result {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
       intro k r s h; subst h
       exact canon_not_extBlinded h1 h2 k r s hn
 
-theorem seek_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
-    {t : ATrie} (hI : LInv a root base L P0 c t) (fp : nybbles.nibbles.Nibbles)
+theorem seek_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor} {sparse : Bool}
+    {t : ATrie} (hI : LInv a root base L P0 c t sparse) (fp : nybbles.nibbles.Nibbles)
     (hfp0 : fp.nibbles.take base = P0) (hbL : base ≤ fp.nibbles.length) :
-    arena.cursor.ArenaCursor.seek c a fp ⦃ r => LInv r.2.2 root base L P0 r.2.1 t ∧ r.2.1.path = fp ∧
-      r.2.2.nodes.val.length = a.nodes.val.length ∧
+    arena.cursor.ArenaCursor.seek c a fp ⦃ r => LInv r.2.2 root base L P0 r.2.1 t sparse ∧ r.2.1.path = fp ∧
+      r.2.2.nodes.val.length = a.nodes.val.length ∧ SameShape a r.2.2 ∧
       (CacheInv a c.stack.val → CacheInv r.2.2 r.2.1.stack.val) ∧
       ∃ e, r.2.1.stack.val.getLast? = some e ∧ SeekOut r.2.2 fp.nibbles r.1 e ⦄ := by
   have hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles :=
@@ -203,31 +205,35 @@ theorem seek_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0
   apply spec_mono (seek_spec a hI.wf hI.seekok root base c fp hI.sinv hbase)
   rintro ⟨res, c', a'⟩ ⟨hwf, hok, hss, hsinv, hpath, moves, e, hl, hout⟩
   simp only at hwf hok hss hsinv hpath hl hout ⊢
-  obtain ⟨f, ht⟩ := hI.den
   refine ⟨⟨hwf, hok, hss.uniqParent hI.uniq, hss.childNodup hI.nodup, fun p hp => hI.free p (hss.childOf hp),
     fun w s hw => ?_, by rw [hpath]; exact hsinv, by rw [hpath]; exact hfp0,
-    ⟨f, by rw [hss.subtreeAt_eq]; exact ht⟩, hI.canon, hI.keys⟩, hpath, hss.length, fun h => (moves.cache hI.uniq h).2, e, hl, hout⟩
+    hI.den.sameShape hss, hI.canon, hI.keys⟩, hpath, hss.length, hss, fun h => (moves.cache hI.uniq h).2, e, hl, hout⟩
   obtain ⟨s', h⟩ := hss.empty hw
   exact hI.emp w s' h
 
-theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
-    {t : ATrie} (hI : LInv a root base L P0 c t) (fp : nybbles.nibbles.Nibbles) (hpath : c.path = fp)
+theorem upsert_view {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor} {sparse : Bool}
+    {t : ATrie} (hI : LInv a root base L P0 c t sparse) (fp : nybbles.nibbles.Nibbles) (hpath : c.path = fp)
     (hL : fp.nibbles.length = L) (res : arena.cursor.SeekResult) (e : Entry) (hl : c.stack.val.getLast? = some e)
     (hout : SeekOut a fp.nibbles res e) (hcap : a.nodes.val.length + 3 ≤ TAG) (value : Slice U8)
-    (hv : value.val ≠ []) :
+    (hv : value.val ≠ []) (hopen : res ≠ .Blinded)
+    (hsplit : res = .Diverged → ∀ k r s, nodesView a e.index.val ≠ some (.Extension k (.Blinded r) s)) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value res ⦃ r =>
       (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ∧ ∃ t',
-      LInv r.2.1 r.2.2.2 base L P0 r.2.2.1 t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
-      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ⦄ := by
-  obtain ⟨f, ht⟩ := hI.den
+      LInv r.2.1 r.2.2.2 base L P0 r.2.2.1 t' sparse ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
+      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ Protects a root r.2.1 r.2.2.2 ⦄ := by
+  obtain ⟨f, u, ht, hview0⟩ := hI.den.unpack
   have hsinv : SInv a root base fp.nibbles c.stack.val := hpath ▸ hI.sinv
   have hpre : fp.nibbles.take base = P0 := hpath ▸ hI.pre
   have hkl : KeysLen t (fp.nibbles.length - base) := hL ▸ hI.keys
   have hku : ∀ {t'}, Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) → KeysLen t' (L - base) :=
     fun hu => keysLen_upd hI.keys hu (by simp [hL])
-  have hres := hI.result (hpath ▸ hL) hl (hpath ▸ hout)
+  have hsub : res ≠ .RevealedSubtrie := by
+    rintro rfl
+    obtain ⟨s, hn⟩ := hout
+    exact (hI.seekok _ _ hn).2.1 s rfl
   rcases hI.canon with rfl | hcan
-  · obtain ⟨s, hE⟩ := hI.head_empty hl
+  · rw [hview0.hides.empty_iff.mpr rfl] at ht
+    obtain ⟨s, hE⟩ := hI.head_empty hl
     obtain ⟨s0, hr⟩ := root_empty_of hI.seekok ht
     obtain ⟨e0, hst, h0i, -⟩ := hsinv.single_of_empty hr
     have hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st) := by
@@ -252,11 +258,12 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
           rw [h0i, hview]
           exact .start (.leaf (by rw [hv2]; exact hvlen) _)
         exact hEdit.in_place hcache hsinv.chain hlast (by rw [h0i, hview]; simp) hbl
-      refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => hI.emp w s ?_, by rw [hpath']; exact hsinv',
-        by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr ?_, hku h2⟩, h2, by omega⟩
-      · rw [hview] at hw; exact empty_of_update (fun _ h => by cases h) hw
-      · rw [ht']
+      have hcan' : Canonical t' := by
+        rw [ht']
         exact .leaf (by rw [toBytes_size, hv2]; exact fun h => hv (List.length_eq_zero_iff.mp h))
+      refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => hI.emp w s ?_, by rw [hpath']; exact hsinv',
+        by rw [hpath']; exact hpre, (ViewRel.present ⟨.refl _, fun _ => rfl⟩ h1), Or.inr hcan', hku h2⟩, h2, by omega, Protects.of_view ht h1 (.clear hcan')⟩
+      · rw [hview] at hw; exact empty_of_update (fun _ h => by cases h) hw
     | RevealedLeaf =>
       exfalso; obtain ⟨s', v, k, hn, -⟩ := hout; rw [hn] at hE; cases hE
     | Diverged =>
@@ -264,8 +271,8 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
       rcases hk with ⟨_, _, _, h, -⟩ | ⟨_, _, _, h, -⟩ | ⟨h, -⟩ <;> simp at h
     | NoChild nib =>
       exfalso; obtain ⟨nod, j, B, x, hn, hj, -⟩ := hout; rw [hn] at hE; cases hE; simp [branchIdxOf] at hj
-    | Blinded => exact absurd rfl hres.1
-    | RevealedSubtrie => exact absurd rfl hres.2.1
+    | Blinded => exact absurd rfl hopen
+    | RevealedSubtrie => exact absurd rfl hsub
   · have hneA := hI.noE hcan
     have hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st) :=
       fun y _ st => hneA _ st
@@ -282,37 +289,63 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
         hok', hU', hnd', hfree'⟩, hsinv', hpath', -⟩
       simp only at hc' hr' hlen' hview hwf' h1 hok' hU' hnd' hfree' hsinv' hpath' ⊢
       subst hc' hr'
+      obtain ⟨T, hT, hcT, hu, hkeep⟩ := hview0.apply hcan h3
       constructor
       · intro hcache hvlen
         have hEdit : Edit a e.index.val (nodesView a') (· = e.index.val) := by
           rw [hview]
           exact .start (.leaf (by rw [hv2]; exact hvlen) _)
         exact hEdit.in_place hcache hsinv.chain hl (by rw [hview]; simp) hbl
-      refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
-        by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr (h3 hcan), hku h2⟩, h2, by omega⟩
+      refine ⟨T, ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
+        by rw [hpath']; exact hpre, hT.present h1, Or.inr hcT, hku hu⟩, hu, by omega, Protects.of_view ht h1 hkeep⟩
       rw [hview] at hw
       exact absurd hw (noE_update (fun _ h => by cases h) hneA w s)
     | Diverged =>
-      have hguard : ∀ k r s, nodesView a e.index.val ≠ some (.Extension k (.Blinded r) s) := by
-        obtain ⟨nod, hn, -, hb⟩ := hres.2.2 rfl
-        intro k r s h; rw [hn] at h; exact hb k r s (Option.some.inj h)
-      refine spec_mono (upsert_diverged_canon a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv hpath e hl
-        hout hnoE hguard hcap hI.free hneA ht hcan hkl value hv) ?_
-      rintro ⟨res', a', c', root'⟩ ⟨⟨hwf', g, t', h1, h2, h3, h4⟩, hok', hU', hnd', hfree', hsinv', hpath', hlen', hne', hcache⟩
+      obtain ⟨g, view, te, hdenE, hre, hce, hke, -⟩ :=
+        view_depth hI.seekok hsinv hl hnoE ht hview0 hcan hkl
+      obtain ⟨es, hes⟩ := List.getLast?_eq_some_iff.mp hl
+      have hple : e.path_len.val ≤ fp.nibbles.length := by
+        cases es with
+        | nil =>
+          obtain ⟨e0, rest, h0, -, he⟩ := hsinv.bottom
+          simp [hes] at h0; obtain ⟨rfl, -⟩ := h0
+          rw [he]; exact hsinv.base_le
+        | cons r l => exact SChain.last_pl_le l r (hes ▸ hsinv.chain)
+      obtain ⟨hleaf, hinner⟩ := diverged_depth hdenE hre.hides hce hke hple
+      refine spec_mono (upsert_diverged_root a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv hpath e hl
+        hout hnoE hleaf hinner (hsplit rfl) hcap hI.free hneA ht value hv) ?_
+      rintro ⟨res', a', c', root'⟩ ⟨⟨hwf', g', t', h1, -, h3⟩, hok', hU', hnd', hfree', hsinv', hpath', hlen', hne', hcache⟩
       simp only at hwf' h1 hok' hU' hnd' hfree' hsinv' hpath' hlen' hne' ⊢
-      exact ⟨hcache, t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => absurd hw (hne' w s), by rw [hpath']; exact hsinv',
-        by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr h3, hL ▸ h4⟩, h2, hlen'⟩
+      obtain ⟨T, hT, hcT, hu, hkeep⟩ := hview0.apply hcan h3
+      exact ⟨hcache, T, ⟨hwf', hok', hU', hnd', hfree', fun w s hw => absurd hw (hne' w s), by rw [hpath']; exact hsinv',
+        by rw [hpath']; exact hpre, hT.present h1, Or.inr hcT, hku hu⟩, hu, hlen', Protects.of_view ht h1 hkeep⟩
     | NoChild nib =>
       refine spec_mono (upsert_nochild_root a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv hpath e hl nib
         hout hnoE (Or.inr (by omega)) hI.free ht value hv) ?_
       rintro ⟨res', a', c', root'⟩ ⟨hr', hwf', hok', hU', hnd', hfree', ⟨hsinv', hpath'⟩, hlen', hemp', hcache, g, t', h1, h2, h3⟩
       simp only at hr' hwf' hok' hU' hnd' hfree' hsinv' hpath' hlen' hemp' h1 ⊢
       subst hr'
-      refine ⟨hcache, t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
-        by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr (h3 hcan), hku h2⟩, h2, by omega⟩
+      obtain ⟨T, hT, hcT, hu, hkeep⟩ := hview0.apply hcan h3
+      refine ⟨hcache, T, ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
+        by rw [hpath']; exact hpre, hT.present h1, Or.inr hcT, hku hu⟩, hu, by omega, Protects.of_view ht h1 hkeep⟩
       obtain ⟨s', h⟩ := hemp' w s hw
       exact absurd h (hneA w s')
-    | Blinded => exact absurd rfl hres.1
-    | RevealedSubtrie => exact absurd rfl hres.2.1
+    | Blinded => exact absurd rfl hopen
+    | RevealedSubtrie => exact absurd rfl hsub
+
+theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
+    {t : ATrie} (hI : LInv a root base L P0 c t) (fp : nybbles.nibbles.Nibbles) (hpath : c.path = fp)
+    (hL : fp.nibbles.length = L) (res : arena.cursor.SeekResult) (e : Entry) (hl : c.stack.val.getLast? = some e)
+    (hout : SeekOut a fp.nibbles res e) (hcap : a.nodes.val.length + 3 ≤ TAG) (value : Slice U8)
+    (hv : value.val ≠ []) :
+    arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value res ⦃ r =>
+      (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ∧ ∃ t',
+      LInv r.2.1 r.2.2.2 base L P0 r.2.2.1 t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
+      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ Protects a root r.2.1 r.2.2.2 ⦄ := by
+  have hres := hI.result (hpath ▸ hL) hl (hpath ▸ hout)
+  refine upsert_view hI fp hpath hL res e hl hout hcap value hv hres.1 ?_
+  intro he k r s h
+  obtain ⟨n, hn, -, hb⟩ := hres.2.2 he
+  rw [hn] at h; exact hb k r s (Option.some.inj h)
 
 end reth_trie_sparse.spec

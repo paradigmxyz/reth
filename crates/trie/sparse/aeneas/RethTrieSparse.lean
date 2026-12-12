@@ -59,3 +59,13 @@ import RethTrieSparse.Spec.CopyStep
 import RethTrieSparse.Spec.CopyFinish
 import RethTrieSparse.Spec.CopyLoop
 import RethTrieSparse.Spec.Prune
+import RethTrieSparse.Spec.Address
+import RethTrieSparse.Spec.Frontier
+import RethTrieSparse.Spec.UpdPatch
+import RethTrieSparse.Spec.DelPatch
+import RethTrieSparse.Spec.UpdRequest
+import RethTrieSparse.Spec.DelSibling
+import RethTrieSparse.Spec.UpdGuard
+import RethTrieSparse.Spec.UpdApply
+import RethTrieSparse.Spec.UpdTickets
+import RethTrieSparse.Spec.UpdSparse

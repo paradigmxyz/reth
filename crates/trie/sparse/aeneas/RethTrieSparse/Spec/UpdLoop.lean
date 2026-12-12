@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.DelLeaf
+import RethTrieSparse.Spec.UpdTickets
 
 /-! # Batches of leaf updates: the loop and the final drain -/
 
@@ -8,19 +8,6 @@ namespace reth_trie_sparse.spec
 
 open reth_trie_sparse
 open reth_trie_sparse.abstract (ATrie Upd Canonical)
-
-/-- The trie after one update: Touched is a no-op. An empty Changed value deletes the key. -/
-def UpdOf : traits.LeafUpdate → List (Fin 16) → ATrie → ATrie → Prop
-  | .Touched, _, t, t' => t' = t
-  | .Changed v, k, t, t' => if v.val = [] then abstract.Del t t' k else Upd t t' k (model.toBytes v.val)
-
-/-- A Changed value fits the encoder's RLP length bound. -/
-def ValueFits (upd : traits.LeafUpdate) : Prop := ∀ v, upd = .Changed v → v.val.length < 2 ^ 30
-
-/-- The collapse proof does not model writes to the trie-update maps. A batch without
-deletions does not need this restriction. -/
-def UpdateMode (S : arena.ArenaSparseSubtrie) (upd : traits.LeafUpdate) : Prop :=
-  ∀ v, upd = .Changed v → v.val = [] → S.buffers.updates = none
 
 /-- One key of update_leaves: apply_leaf_update keeps LInv and applies the update to the trie,
 including deletion, compression and misses. -/
@@ -36,88 +23,74 @@ theorem apply_leaf_update_spec (S : arena.ArenaSparseSubtrie) {base L : Nat} {P0
       (CacheInv S.arena S.buffers.cursor.stack.val → ValueFits upd → CacheInv S'.arena S'.buffers.cursor.stack.val) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 ∧
       ∃ t', LInv S'.arena S'.root base L P0 S'.buffers.cursor t' ∧ UpdOf upd (fp.nibbles.drop base) t t' ⦄ := by
-  unfold arena.ArenaSparseSubtrie.apply_leaf_update
-  apply spec_bind (seek_linv hI fp hfp0 (by omega))
-  rintro ⟨res, ac, na⟩ ⟨hI1, hpath, hlen, hseek, e, hl, hout⟩
-  simp only at hI1 hpath hlen hl hout ⊢
-  have hres := hI1.result (by rw [hpath]; exact hL) hl (by rw [hpath]; exact hout)
-  have hcap' : na.nodes.val.length + 3 ≤ TAG := by omega
-  simp only [uncurry_apply_pair]
-  cases res with
-  | Blinded => exact absurd rfl hres.1
-  | RevealedSubtrie => exact absurd rfl hres.2.1
-  | _ =>
-    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-    rw [split_needs_proof_false na ac _ upd e hl hres.2.2, bind_ok]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    cases upd with
-    | Touched =>
-      rw [spec_ok]
-      refine ⟨rfl, rfl, rfl, fun h _ => hseek h, ?_, t, hI1, rfl⟩
-      show na.nodes.val.length ≤ S.arena.nodes.val.length + 3
-      omega
-    | Changed v =>
-      by_cases hv : v.val = []
-      · have hbuf := hupd v rfl hv
-        have hremove := remove_leaf_spec hI1 (by rw [hpath]; exact hL) hl
-          (by rw [hpath]; exact hout : SeekOut na ac.path.nibbles _ e) key (by omega)
-        rw [hpath] at hremove
-        simp only [alloc.vec.Vec.is_empty, alloc.vec.Vec.length, hv, List.length_nil, decide_true,
-          bind_ok, ite_true, hbuf]
-        apply spec_bind hremove
-        rintro ⟨⟨result, deltas⟩, b, ac', root', u⟩ ⟨hresult, hu, hdel⟩
-        simp only at hresult hu hdel
-        subst u
-        obtain ⟨hlen', hcache, t', hi, hd⟩ := hdel
-        rw [hpath] at hd
-        rcases hresult with rfl | rfl <;>
-          simp only [uncurry_apply_pair, lift, bind_ok, spec_ok, UpdOf, hv, ite_true] <;>
-          exact ⟨rfl, rfl, rfl, fun h _ => hcache (hseek h),
-            by show b.nodes.val.length ≤ S.arena.nodes.val.length + 3; omega, t', hi, hd⟩
-      have hd : (alloc.vec.Vec.deref v).val = v.val := by simp [alloc.vec.Vec.deref, alloc.vec.Vec.val]
-      have hv0 : ¬ (v.val.length = 0) := fun h => hv (List.length_eq_zero_iff.mp h)
-      simp only [alloc.vec.Vec.is_empty, alloc.vec.Vec.length, hv0, decide_false, bind_ok, Bool.false_eq_true,
-        ↓reduceIte]
-      apply spec_bind (upsert_linv hI1 fp hpath hL _ e hl hout hcap' (alloc.vec.Vec.deref v) (hd ▸ hv))
-      rintro ⟨⟨r0, deltas⟩, na1, ac1, i⟩ ⟨hcache, t', hI', hu, hlen'⟩
-      simp only at hI' hlen'
-      rw [hd] at hu
-      simp only [uncurry_apply_pair, lift, bind_ok, spec_ok]
-      refine ⟨rfl, rfl, rfl, fun h hvf => hcache (hseek h) (by rw [hd]; exact hvf v rfl), ?_, t', hI', by simpa [UpdOf, hv] using hu⟩
-      show na1.nodes.val.length ≤ S.arena.nodes.val.length + 3
-      omega
+  apply spec_mono (apply_leaf_update_view S hI idx key fp hfp0 hL hbL upd hupd hcap (by simp))
+  rintro T ⟨hp, hb, hc, hl, -, (⟨hr, hs⟩ | ⟨-, _, hw, -⟩)⟩
+  · exact ⟨hp, hr, hb, hc, hl, hs⟩
+  · exact absurd hw hI.not_waiting
 
-/-! ## The loop over the sorted updates -/
-
-/-- An update entry of update_leaves: the hashed key, its full path and the update. -/
-abbrev UEntry := alloy_primitives.bits.fixed.FixedBytes 32#usize × nybbles.nibbles.Nibbles × traits.LeafUpdate
-
-/-- The trie after applying a list of updates in order, the paths taken relative to base. -/
-def UpdsOf (base : Nat) : List UEntry → ATrie → ATrie → Prop
-  | [], t, t' => t' = t
-  | x :: us, t, t' => ∃ tm, UpdOf x.2.2 (x.2.1.nibbles.drop base) t tm ∧ UpdsOf base us tm t'
-
-theorem UpdsOf.snoc {base : Nat} : ∀ {l : List UEntry} {x : UEntry} {t tm t' : ATrie},
-    UpdsOf base l t tm → UpdOf x.2.2 (x.2.1.nibbles.drop base) tm t' → UpdsOf base (l ++ [x]) t t'
-  | [], _, _, _, t', h1, h2 => by
-    simp only [UpdsOf] at h1; subst h1; exact ⟨t', h2, rfl⟩
-  | _ :: _, _, _, _, _, ⟨tm', h1, h2⟩, h3 => ⟨tm', h1, UpdsOf.snoc h2 h3⟩
-
-/-- What update_leaves needs of each update: a full path of L nibbles below the subtrie's base
-path P0. -/
-def UpdOK (base L : Nat) (P0 : List (Fin 16)) (x : UEntry) : Prop :=
-  x.2.1.nibbles.take base = P0 ∧ x.2.1.nibbles.length = L
-
-theorem usize_add_one (x : Usize) (h : x.val + 1 < UScalar.size .Usize) :
-    ∃ y, (lift (Usize.wrapping_add x 1#usize) : Result Usize) = ok y ∧ y.val = x.val + 1 :=
-  ⟨_, rfl, by
-    rw [Usize.wrapping_add_val_eq]
-    have h1 : (1#usize : Usize).val = 1 := by simp
-    rw [h1]; exact Nat.mod_eq_of_lt h⟩
-
-theorem slice_index_ok {T : Type} (s : Slice T) (i : Usize) (h : i.val < s.val.length) :
-    Slice.index_usize s i = ok s.val[i.val] := by
-  simp [Slice.index_usize, List.getElem?_eq_getElem h]
+theorem update_leaves_loop_view (S : arena.ArenaSparseSubtrie) (us : Slice UEntry) (i0 : Usize) {base L : Nat}
+    {P0 : List (Fin 16)} {t0 ti : ATrie} {sparse : Bool} (hbL : base ≤ L) (hok : ∀ x ∈ us.val, UpdOK base L P0 x)
+    (hmode : ∀ x ∈ us.val, UpdateMode S x.2.2) (hi0 : i0.val ≤ us.val.length)
+    (hI : LInv S.arena S.root base L P0 S.buffers.cursor ti sparse) (hU : UpdsOf base (us.val.take i0.val) t0 ti)
+    (hcap : S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ≤ TAG)
+    (hroom : sparse = true → S.required_proofs.val.length + (us.val.length - i0.val) ≤ U32.max) :
+    arena.ArenaSparseSubtrie.update_leaves_loop S us i0 ⦃ S' =>
+      S'.path = S.path ∧
+      S'.buffers.updates = S.buffers.updates ∧
+      (CacheInv S.arena S.buffers.cursor.stack.val → (∀ x ∈ us.val, ValueFits x.2.2) →
+        CacheInv S'.arena S'.buffers.cursor.stack.val) ∧
+      S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
+      Protects S.arena S.root S'.arena S'.root ∧
+      ∃ rs t', S'.required_proofs.val = S.required_proofs.val ++ rs ∧ Requests S.arena S.root P0 us.val rs ∧
+        LInv S'.arena S'.root base L P0 S'.buffers.cursor t' sparse ∧ UpdsOf base (accepted us.val rs) t0 t' ⦄ := by
+  unfold arena.ArenaSparseSubtrie.update_leaves_loop
+  apply loop.spec_decr_nat (fun x => us.val.length - x.2.val)
+    (fun x => i0.val ≤ x.2.val ∧ x.2.val ≤ us.val.length ∧ x.1.path = S.path ∧
+      x.1.buffers.updates = S.buffers.updates ∧
+      (CacheInv S.arena S.buffers.cursor.stack.val → (∀ y ∈ us.val, ValueFits y.2.2) →
+        CacheInv x.1.arena x.1.buffers.cursor.stack.val) ∧
+      x.1.arena.nodes.val.length + 3 * (us.val.length - x.2.val) ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
+      Protects S.arena S.root x.1.arena x.1.root ∧
+      ∃ rs t, x.1.required_proofs.val = S.required_proofs.val ++ rs ∧ rs.length ≤ x.2.val - i0.val ∧
+        Requests S.arena S.root P0 (us.val.take x.2.val) rs ∧
+        LInv x.1.arena x.1.root base L P0 x.1.buffers.cursor t sparse ∧
+        UpdsOf base (accepted (us.val.take x.2.val) rs) t0 t)
+  · rintro ⟨T, i⟩ ⟨hle, hi, hp, hbuf, hcache, hlen, hkeep, rs, t, hr, hbound, hreq, hT, hUt⟩
+    simp only at hle hi hp hr hbuf hcache hlen hkeep hbound hreq hT hUt
+    unfold arena.ArenaSparseSubtrie.update_leaves_loop.body
+    dsimp only
+    by_cases hlt : i.val < us.val.length
+    · rw [ite_eq_left (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt)]
+      rw [slice_index_ok us i hlt, bind_ok]
+      have hmem := List.getElem_mem hlt
+      generalize hx : us.val[i.val] = x at hmem
+      obtain ⟨key, fp, upd⟩ := x
+      obtain ⟨h0, hL⟩ := hok _ hmem
+      have hv : UpdateMode T upd := fun v he hv => hbuf.trans (hmode _ hmem v he hv)
+      have room : sparse = true → T.required_proofs.val.length < U32.max := by
+        intro hsp; have := hroom hsp; rw [hr, List.length_append]; omega
+      apply spec_bind (apply_leaf_update_view T hT i key fp h0 hL hbL upd hv (by omega) room)
+      rintro T' ⟨hp', hbuf', hcache', hlen', hkeep', hresult⟩
+      obtain ⟨y, hy, hyv⟩ := usize_add_one i (by have := us.property; have := usize_max_lt_size; omega)
+      rw [hy, bind_ok, spec_ok]
+      dsimp only
+      rw [hyv]
+      refine ⟨⟨by omega, by omega, hp'.trans hp, hbuf'.trans hbuf,
+        fun h hvs => hcache' (hcache h hvs) (hvs _ hmem), by omega, hkeep.trans hkeep', ?_⟩, by omega⟩
+      rw [List.take_add_one, List.getElem?_eq_getElem hlt, hx, Option.toList_some]
+      rcases hresult with ⟨hr', t', hi', hu'⟩ | ⟨hi', req, hw, hr'⟩
+      · obtain ⟨hreq', he⟩ := hreq.commit (key, fp, upd)
+        exact ⟨rs, t', by rw [hr', hr], by omega, hreq', hi', by rw [he]; exact UpdsOf.snoc hUt hu'⟩
+      · obtain ⟨hreq', he⟩ := hreq.defer (x := (key, fp, upd)) (j := i)
+          (by rw [List.length_take]; omega) (hw.before hkeep)
+        refine ⟨rs ++ [(i, req)], t, by rw [hr', hr, List.append_assoc], ?_, hreq', hi', by rw [he]; exact hUt⟩
+        simp only [List.length_append, List.length_singleton]; omega
+    · rw [ite_eq_right (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt), spec_ok]
+      have he : i.val = us.val.length := by omega
+      rw [he, List.take_length] at hUt hreq
+      exact ⟨hp, hbuf, hcache, by omega, hkeep, rs, t, hr, hreq, hT, hUt⟩
+  · exact ⟨le_refl _, hi0, rfl, rfl, fun h _ => h, le_refl _, .refl _ _, [], ti, by simp,
+      Nat.zero_le _, .nil .., hI, by rwa [accepted_all]⟩
 
 theorem update_leaves_loop_spec (S : arena.ArenaSparseSubtrie) (us : Slice UEntry) (i0 : Usize) {base L : Nat}
     {P0 : List (Fin 16)} {t0 ti : ATrie} (hbL : base ≤ L) (hok : ∀ x ∈ us.val, UpdOK base L P0 x)
@@ -131,41 +104,12 @@ theorem update_leaves_loop_spec (S : arena.ArenaSparseSubtrie) (us : Slice UEntr
         CacheInv S'.arena S'.buffers.cursor.stack.val) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
       ∃ t', LInv S'.arena S'.root base L P0 S'.buffers.cursor t' ∧ UpdsOf base us.val t0 t' ⦄ := by
-  unfold arena.ArenaSparseSubtrie.update_leaves_loop
-  apply loop.spec_decr_nat (fun x => us.val.length - x.2.val)
-    (fun x => i0.val ≤ x.2.val ∧ x.2.val ≤ us.val.length ∧ x.1.path = S.path ∧
-      x.1.required_proofs = S.required_proofs ∧ x.1.buffers.updates = S.buffers.updates ∧
-      (CacheInv S.arena S.buffers.cursor.stack.val → (∀ y ∈ us.val, ValueFits y.2.2) →
-        CacheInv x.1.arena x.1.buffers.cursor.stack.val) ∧
-      x.1.arena.nodes.val.length + 3 * (us.val.length - x.2.val) ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
-      ∃ t, LInv x.1.arena x.1.root base L P0 x.1.buffers.cursor t ∧ UpdsOf base (us.val.take x.2.val) t0 t)
-  · rintro ⟨T, i⟩ ⟨hle, hi, hp, hr, hbuf, hcache, hlen, t, hT, hUt⟩
-    simp only at hle hi hp hr hbuf hcache hlen hT hUt
-    unfold arena.ArenaSparseSubtrie.update_leaves_loop.body
-    dsimp only
-    by_cases hlt : i.val < us.val.length
-    · rw [ite_eq_left (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt)]
-      rw [slice_index_ok us i hlt, bind_ok]
-      have hmem := List.getElem_mem hlt
-      generalize hx : us.val[i.val] = x at hmem
-      obtain ⟨key, fp, upd⟩ := x
-      obtain ⟨h0, hL⟩ := hok _ hmem
-      have hv : UpdateMode T upd := fun v he hv => hbuf.trans (hmode _ hmem v he hv)
-      apply spec_bind (apply_leaf_update_spec T hT i key fp h0 hL hbL upd hv (by omega))
-      rintro T' ⟨hp', hr', hbuf', hcache', hlen', t', hT', hU'⟩
-      obtain ⟨y, hy, hyv⟩ := usize_add_one i (by have := us.property; have := usize_max_lt_size; omega)
-      rw [hy, bind_ok, spec_ok]
-      dsimp only
-      rw [hyv]
-      refine ⟨⟨by omega, by omega, hp'.trans hp, hr'.trans hr, hbuf'.trans hbuf,
-        fun h hvs => hcache' (hcache h hvs) (hvs _ hmem), by omega, t', hT', ?_⟩, by omega⟩
-      rw [List.take_add_one, List.getElem?_eq_getElem hlt, hx]
-      exact UpdsOf.snoc hUt hU'
-    · rw [ite_eq_right (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt), spec_ok]
-      have he : i.val = us.val.length := by omega
-      rw [he, List.take_length] at hUt
-      exact ⟨hp, hr, hbuf, hcache, by omega, t, hT, hUt⟩
-  · exact ⟨le_refl _, hi0, rfl, rfl, rfl, fun h _ => h, le_refl _, ti, hI, hU⟩
+  apply spec_mono (update_leaves_loop_view S us i0 hbL hok hmode hi0 hI hU hcap (by simp))
+  rintro T ⟨hp, hb, hc, hl, -, rs, t, hr, hreq, hi, hu⟩
+  have hn := hreq.none (fun _ _ _ => hI.not_waiting)
+  subst rs
+  rw [accepted_all] at hu
+  exact ⟨hp, alloc.vec.Vec.ext _ _ (by simpa using hr), hb, hc, hl, t, hi, hu⟩
 
 /-! ## Draining the cursor -/
 
@@ -224,36 +168,80 @@ theorem drain_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_
 /-! ## update_leaves -/
 
 /-- The arena part of LInv, which holds before and after update_leaves. -/
-structure AInv (a : Arena) (root : arena.node_arena.Index) (base L : Nat) (t : ATrie) : Prop where
+structure AInv (a : Arena) (root : arena.node_arena.Index) (base L : Nat) (t : ATrie) (sparse : Bool := false) : Prop where
   wf : Wf a
   seekok : SeekOK a
   uniq : UniqParent a
   nodup : ChildNodup a
   free : ∀ p, ¬ ChildOf a p root.val
   emp : ∀ w s, nodesView a w = some (.EmptyRoot s) → w = root.val
-  den : ∃ f, subtreeAt f a root = some t
+  den : Presented sparse a root t
   canon : t = .empty ∨ Canonical t
   keys : KeysLen t (L - base)
 
 theorem LInv.ainv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0 : List (Fin 16)} {c : Cursor}
-    {t : ATrie} (h : LInv a root base L P0 c t) : AInv a root base L t :=
+    {t : ATrie} {sparse : Bool} (h : LInv a root base L P0 c t sparse) : AInv a root base L t sparse :=
   ⟨h.wf, h.seekok, h.uniq, h.nodup, h.free, h.emp, h.den, h.canon, h.keys⟩
 
-theorem AInv.sameShape {a a' : Arena} {root : arena.node_arena.Index} {base L : Nat} {t : ATrie}
-    (h : AInv a root base L t) (hs : SameShape a a') (hw : Wf a') : AInv a' root base L t := by
-  obtain ⟨f, ht⟩ := h.den
+theorem AInv.sameShape {a a' : Arena} {root : arena.node_arena.Index} {base L : Nat} {t : ATrie} {sparse : Bool}
+    (h : AInv a root base L t sparse) (hs : SameShape a a') (hw : Wf a') : AInv a' root base L t sparse := by
   refine ⟨hw, h.seekok.sameShape hs, hs.uniqParent h.uniq, hs.childNodup h.nodup, fun p hp => h.free p (hs.childOf hp),
-    fun w s hw' => ?_, ⟨f, by rw [hs.subtreeAt_eq]; exact ht⟩, h.canon, h.keys⟩
+    fun w s hw' => ?_, h.den.sameShape hs, h.canon, h.keys⟩
   obtain ⟨s', h'⟩ := hs.empty hw'
   exact h.emp w s' h'
 
-theorem AInv.root_occ {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {t : ATrie}
-    (h : AInv a root base L t) : ∃ n, nodesView a root.val = some n := by
-  obtain ⟨f, ht⟩ := h.den
-  obtain ⟨F, rfl⟩ := subtreeAt_pos ht
-  cases hn : nodesView a root.val with
-  | none => unfold subtreeAt at ht; rw [hn] at ht; simp at ht
-  | some n => exact ⟨n, rfl⟩
+theorem AInv.root_occ {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {t : ATrie} {sparse : Bool}
+    (h : AInv a root base L t sparse) : ∃ n, nodesView a root.val = some n := by
+  obtain ⟨_, _, ht, -⟩ := h.den.unpack
+  exact subtreeAt_occ ht
+
+/-- A batch on a sparse view. Read the deferred indices from the actual suffix
+of the request queue. The new bindings are exactly those of the accepted
+subsequence; no new hidden edges appeared and the drain restored the cache. -/
+theorem update_leaves_view (S : arena.ArenaSparseSubtrie) {L : Nat} {t : ATrie} {sparse : Bool}
+    (hA : AInv S.arena S.root S.path.nibbles.length L t sparse) (hbL : S.path.nibbles.length ≤ L) (us : Slice UEntry)
+    (hok : ∀ x ∈ us.val, UpdOK S.path.nibbles.length L S.path.nibbles x)
+    (hmode : ∀ x ∈ us.val, UpdateMode S x.2.2)
+    (hcap : S.arena.nodes.val.length + 3 * us.val.length ≤ TAG)
+    (hroom : sparse = true → S.required_proofs.val.length + us.val.length ≤ U32.max) :
+    arena.ArenaSparseSubtrie.update_leaves S us ⦃ S' =>
+      S'.path = S.path ∧
+      S'.buffers.updates = S.buffers.updates ∧
+      (SmallLeaves S.arena → CacheOK S.arena → (∀ x ∈ us.val, ValueFits x.2.2) →
+        SmallLeaves S'.arena ∧ CacheOK S'.arena) ∧
+      S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * us.val.length ∧
+      Protects S.arena S.root S'.arena S'.root ∧
+      ∃ rs t', S'.required_proofs.val = S.required_proofs.val ++ rs ∧
+        Requests S.arena S.root S.path.nibbles us.val rs ∧ AInv S'.arena S'.root S.path.nibbles.length L t' sparse ∧
+        UpdsOf S.path.nibbles.length (accepted us.val rs) t t' ⦄ := by
+  unfold arena.ArenaSparseSubtrie.update_leaves
+  simp only [core.slice.Slice.is_empty, bind_ok]
+  split
+  · rename_i hemp
+    have hnil : us.val = [] := by simpa [Slice.length] using hemp
+    rw [spec_ok]
+    exact ⟨rfl, rfl, fun hs hc _ => ⟨hs, hc⟩, by omega, .refl _ _, [], t, by simp,
+      .nil .., hA, by rw [accepted_all, hnil]; rfl⟩
+  · obtain ⟨c', e, hrs, hst, hei, hplen, -, hcp, -⟩ := cursor_reset_spec S.buffers.cursor S.arena S.root S.path
+    rw [hrs, bind_ok]
+    have hsinv : SInv S.arena S.root S.path.nibbles.length c'.path.nibbles c'.stack.val := by
+      refine ⟨by rw [hst]; trivial, ⟨e, [], hst, hei, hplen⟩, by rw [hcp], fun x hx => ?_⟩
+      rw [hst] at hx; simp only [List.mem_singleton] at hx; subst hx; rw [hei]; exact hA.root_occ
+    have hI : LInv S.arena S.root S.path.nibbles.length L S.path.nibbles c' t sparse :=
+      ⟨hA.wf, hA.seekok, hA.uniq, hA.nodup, hA.free, hA.emp, hsinv, by rw [hcp]; simp, hA.den, hA.canon, hA.keys⟩
+    apply spec_bind (update_leaves_loop_view (arena.ArenaSparseSubtrie.mk S.arena S.root S.path
+      { S.buffers with cursor := c' } S.required_proofs S.num_leaves S.num_dirty_leaves) us 0#usize (t0 := t) hbL hok
+      hmode (by simp) hI (by simp [UpdsOf]) (by simpa using hcap) (by simpa using hroom))
+    rintro S2 ⟨hp, hbuf, hcache, hlen, hkeep, rs, t', hr, hreq, hI', hU⟩
+    apply spec_bind (drain_spec S2.arena hI'.wf hI'.seekok S2.root _ S2.buffers.cursor hI'.sinv)
+    rintro ⟨ac1, na⟩ ⟨hstack, -, hw, -, hs, hl, moves⟩
+    simp only [uncurry_apply_pair, spec_ok]
+    simp only at hp hr hbuf hcache hlen hkeep hreq hw hs hstack hl moves
+    refine ⟨hp, hbuf, ?_, by show na.nodes.val.length ≤ _; rw [hs.length]; simpa using hlen,
+      hkeep.trans (hs.protects _), rs, t', hr, hreq, hI'.ainv.sameShape hs hw, hU⟩
+    intro hsmall hvalid hfit
+    have hci := (moves.cache hI'.uniq (hcache ⟨hsmall, hvalid.pending _⟩ hfit)).2
+    exact ⟨hci.1, hci.2.finish hstack hl (hI'.ainv.sameShape hs hw).free⟩
 
 /-- update_leaves on a subtrie at path P0 whose root denotes t (empty or canonical, keys of
 L - |P0| nibbles): for updates with L-nibble paths below P0, including deletions with collection
@@ -272,31 +260,16 @@ theorem update_leaves_spec (S : arena.ArenaSparseSubtrie) {L : Nat} {t : ATrie}
         SmallLeaves S'.arena ∧ CacheOK S'.arena) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * us.val.length ∧
       ∃ t', AInv S'.arena S'.root S.path.nibbles.length L t' ∧ UpdsOf S.path.nibbles.length us.val t t' ⦄ := by
-  unfold arena.ArenaSparseSubtrie.update_leaves
-  simp only [core.slice.Slice.is_empty, bind_ok]
-  split
-  · rename_i hemp
-    have hnil : us.val = [] := by simpa [Slice.length] using hemp
-    rw [spec_ok]
-    exact ⟨rfl, rfl, rfl, fun hs hc _ => ⟨hs, hc⟩, by omega, t, hA, by rw [hnil]; rfl⟩
-  · obtain ⟨c', e, hrs, hst, hei, hplen, -, hcp, -⟩ := cursor_reset_spec S.buffers.cursor S.arena S.root S.path
-    rw [hrs, bind_ok]
-    have hsinv : SInv S.arena S.root S.path.nibbles.length c'.path.nibbles c'.stack.val := by
-      refine ⟨by rw [hst]; trivial, ⟨e, [], hst, hei, hplen⟩, by rw [hcp], fun x hx => ?_⟩
-      rw [hst] at hx; simp only [List.mem_singleton] at hx; subst hx; rw [hei]; exact hA.root_occ
-    have hI : LInv S.arena S.root S.path.nibbles.length L S.path.nibbles c' t :=
-      ⟨hA.wf, hA.seekok, hA.uniq, hA.nodup, hA.free, hA.emp, hsinv, by rw [hcp]; simp, hA.den, hA.canon, hA.keys⟩
-    apply spec_bind (update_leaves_loop_spec (arena.ArenaSparseSubtrie.mk S.arena S.root S.path
-      { S.buffers with cursor := c' } S.required_proofs S.num_leaves S.num_dirty_leaves) us 0#usize (t0 := t) hbL hok
-      hmode (by simp) hI (by simp [UpdsOf]) (by simpa using hcap))
-    rintro S2 ⟨hp, hr, hbuf, hcache, hlen, t', hI', hU⟩
-    apply spec_bind (drain_spec S2.arena hI'.wf hI'.seekok S2.root _ S2.buffers.cursor hI'.sinv)
-    rintro ⟨ac1, na⟩ ⟨hstack, -, hw, -, hs, hl, moves⟩
-    simp only [uncurry_apply_pair, spec_ok]
-    simp only at hp hr hbuf hcache hlen hw hs hstack hl moves
-    refine ⟨hp, hr, hbuf, ?_, by show na.nodes.val.length ≤ _; rw [hs.length]; simpa using hlen, t', hI'.ainv.sameShape hs hw, hU⟩
-    intro hsmall hvalid hfit
-    have hci := (moves.cache hI'.uniq (hcache ⟨hsmall, hvalid.pending _⟩ hfit)).2
-    exact ⟨hci.1, hci.2.finish hstack hl (hI'.ainv.sameShape hs hw).free⟩
+  apply spec_mono (update_leaves_view S hA hbL us hok hmode hcap (by simp))
+  rintro T ⟨hp, hb, hc, hl, -, rs, t', hr, hreq, hi, hu⟩
+  have hn : rs = [] := by
+    apply hreq.none
+    rintro P key req ⟨v, ⟨_, hv⟩, hw⟩
+    obtain ⟨_, ht⟩ := hA.den
+    rw [subtreeAt_det hv ht] at hw
+    exact hw.not_full hA.canon
+  subst rs
+  rw [accepted_all] at hu
+  exact ⟨hp, alloc.vec.Vec.ext _ _ (by simpa using hr), hb, hc, hl, t', hi, hu⟩
 
 end reth_trie_sparse.spec

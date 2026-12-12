@@ -214,6 +214,16 @@ axiom core.option.Option.unwrap_or_default
   {T : Type _} (defaultDefaultInst : core.default.Default T) :
   Option T → Result T
 
+/-- [core::option::{core::option::Option<T>}::map_or]:
+    Source: '/rustc/library/core/src/option.rs', lines 1224:4-1227:28
+    Name pattern: [core::option::{core::option::Option<@T>}::map_or]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::map_or"]
+axiom core.option.Option.map_or
+  {T : Type _} {U : Type _} {F : Type _} (opsfunctionFnOnceFTupleTUInst :
+  core.ops.function.FnOnce F T U) :
+  Option T → U → F → Result U
+
 /-- [core::option::{core::option::Option<&'_0 T>}::copied]:
     Source: '/rustc/library/core/src/option.rs', lines 2135:4-2137:16
     Name pattern: [core::option::{core::option::Option<&'0 @T>}::copied]
@@ -1040,6 +1050,15 @@ axiom nybbles.nibbles.Nibbles.extend
 axiom nybbles.nibbles.Nibbles.truncate
   : nybbles.nibbles.Nibbles → Std.Usize → Result nybbles.nibbles.Nibbles
 
+/-- [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::NONE]
+    Source: 'crates/trie/common/src/target_v2.rs', lines 60:4-60:24
+    Name pattern: [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::NONE]
+    Visibility: public -/
+@[rust_const
+  "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::NONE"]
+axiom reth_trie_common.target_v2.ProofV2TargetParent.NONE
+  : Result reth_trie_common.target_v2.ProofV2TargetParent
+
 /-- [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new]:
     Source: 'crates/trie/common/src/target_v2.rs', lines 67:4-67:45
     Name pattern: [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new]
@@ -1048,6 +1067,17 @@ axiom nybbles.nibbles.Nibbles.truncate
   "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new"]
 axiom reth_trie_common.target_v2.ProofV2TargetParent.new
   : Std.Usize → Result reth_trie_common.target_v2.ProofV2TargetParent
+
+/-- [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::{impl core::ops::function::FnOnce<(usize,), reth_trie_common::target_v2::ProofV2TargetParent> for reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new}::call_once]:
+    Source: 'crates/trie/common/src/target_v2.rs', lines 67:4-67:45
+    Name pattern: [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::{core::ops::function::FnOnce<@, (usize), reth_trie_common::target_v2::ProofV2TargetParent>}::call_once]
+    Visibility: public -/
+@[rust_fun
+  "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::{core::ops::function::FnOnce<@, (usize), reth_trie_common::target_v2::ProofV2TargetParent>}::call_once"]
+axiom P.Insts.CoreOpsFunctionFnOnceTupleUsizeProofV2TargetParent.call_once
+  :
+  Std.Usize → Result reth_trie_common.target_v2.ProofV2TargetParent →
+    Std.Usize → Result reth_trie_common.target_v2.ProofV2TargetParent
 
 /-- [reth_trie_common::trie::{impl core::default::Default for reth_trie_common::trie::BranchNodeMasks}::default]:
     Source: 'crates/trie/common/src/trie.rs', lines 12:29-12:36
@@ -1263,13 +1293,6 @@ axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   :
   arena.node_arena.Index → core.fmt.Formatter → Result ((core.result.Result
     Unit core.fmt.Error) × core.fmt.Formatter)
-
-/-- [reth_trie_sparse::arena::blinded_proof_parent]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 168:0-177:1 -/
-axiom arena.blinded_proof_parent
-  :
-  arena.node_arena.NodeArena → arena.cursor.ArenaCursor → Result
-    reth_trie_common.target_v2.ProofV2TargetParent
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1237:4-1250:5 -/

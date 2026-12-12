@@ -2,8 +2,8 @@ import RethTrieSparse.Spec.DelLift
 
 /-! # Seek results for deletion
 
-A miss really is absence, and a hit under a two-child branch does not request a sibling
-proof in a fully revealed trie. Popping a found leaf preserves the update invariant. -/
+A miss really is absence, including in the completed trie. Popping a found leaf
+preserves the update invariant. -/
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
@@ -22,9 +22,9 @@ theorem SInv.head_le {a : Arena} {root base P st} (h : SInv a root base P st) {e
     rw [hp]; exact h.base_le
   | cons r l => exact SChain.last_pl_le l r h.chain
 
-theorem seek_miss_head {a : Arena} {e : Entry} {P : List (Fin 16)} {f t} {res : arena.cursor.SeekResult}
+theorem seek_miss_head {a : Arena} {e : Entry} {P : List (Fin 16)} {f t u} {res : arena.cursor.SeekResult}
     (hout : SeekOut a P res e) (hmiss : res = .EmptyRoot ∨ res = .Diverged ∨ ∃ x, res = .NoChild x)
-    (hok : SeekOK a) (ht : subtreeAt f a e.index = some t) (hc : Canonical t)
+    (hok : SeekOK a) (ht : subtreeAt f a e.index = some u) (hv : Hides u t) (hc : Canonical t)
     (hk : KeysLen t (P.length - e.path_len.val)) (hle : e.path_len.val ≤ P.length) :
     Del t t (P.drop e.path_len.val) := by
   apply del_miss
@@ -32,45 +32,47 @@ theorem seek_miss_head {a : Arena} {e : Entry} {P : List (Fin 16)} {f t} {res : 
   rcases hmiss with rfl | rfl | ⟨nib, rfl⟩
   · obtain ⟨s, hn⟩ := hout
     obtain ⟨g, rfl⟩ := subtreeAt_pos ht
-    simp [subtreeAt, hn] at ht; subst t; cases hc
+    simp [subtreeAt, hn] at ht; subst u; rw [hv.empty_iff.mp rfl] at hc; cases hc
   · obtain ⟨n, hn, hcase⟩ := hout
     rcases hcase with ⟨s, v, k, rfl, hne⟩ | ⟨k, ch, s, rfl, hne⟩ | ⟨hkind, hgeq, -⟩
-    · rw [subtreeAt_leaf hn ht] at hw
+    · rw [subtreeAt_leaf hn ht] at hv; cases hv
       simp only [ATrie.entries, List.mem_singleton, Prod.mk.injEq] at hw; exact hne hw.1.symm
-    · cases ch with
-      | Blinded r => exact canon_not_extBlinded ht hc _ _ _ hn
-      | Revealed j =>
-        obtain ⟨_, _, _, -, -, -, he⟩ := ext_tree hn ht
-        rw [he] at hw
-        obtain ⟨p, hp, -⟩ := (abstract.mem_ext_iff _ _ _ _).mp hw
-        apply hne; rw [hp]; simp
-    · exact Nat.not_lt_of_ge hgeq ((diverged_depth ht hc hk hle).2 _ hn hkind
-        (fun _ _ _ he => canon_not_extBlinded ht hc _ _ _ (he ▸ hn)))
+    · obtain ⟨_, rfl⟩ := hv.extension_node ht hc hn
+      obtain ⟨p, hp, -⟩ := (abstract.mem_ext_iff _ _ _ _).mp hw
+      apply hne; rw [hp]; simp
+    · exact Nat.not_lt_of_ge hgeq ((diverged_depth ht hv hc hk hle).2 _ hn hkind)
   · obtain ⟨n, j, B, x, hn, hj, hB, hpre, hx, -, hb⟩ := hout
     obtain ⟨g, rfl⟩ := subtreeAt_pos ht
     obtain ⟨C, ts, hC, hts, -⟩ := denotes_branchlike ht hn hj
     rw [hB] at hC; cases hC
     have hbr : BranchAt a e.index j n B := ⟨hn, hj, hB⟩
-    rw [subtreeAt_det ht (hbr.denote hok hts), drop_split hpre hx, abstract.mem_wrap_iff] at hw
+    rw [subtreeAt_det ht (hbr.denote hok hts)] at hv
+    obtain ⟨ds, rfl, hd, -⟩ := hv.unwrap hc
+    obtain ⟨_, hh, hl, hs⟩ := Hides.branch_iff.mp hd
+    cases hh
+    rw [drop_split hpre hx, abstract.mem_wrap_iff] at hw
     obtain ⟨p, he, hp⟩ := hw
     have heq := List.append_cancel_left he
     subst p
-    obtain ⟨y, c, r, hy, hxy, hm⟩ := (abstract.mem_branch_iff (slotsTree_get hts).1 _ _).mp hp
+    obtain ⟨y, c, r, hy, hxy, hm⟩ := (abstract.mem_branch_iff (hl.symm.trans (slotsTree_get hts).1) _ _).mp hp
     have := (List.cons.inj hxy).1; subst y
-    rw [slot_absent hts x.isLt hb] at hy; cases hy; simp [ATrie.entries] at hm
+    rw [(hs _ _ _ (slot_absent hts x.isLt hb) hy).empty_iff.mp rfl] at hm; simp [ATrie.entries] at hm
 
-theorem delete_miss {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a root base L P0 ac t)
+theorem delete_miss {a : Arena} {ac : Cursor} {root base L P0 t sparse} (h : LInv a root base L P0 ac t sparse)
     (hL : ac.path.nibbles.length = L) {e : Entry} (hl : ac.stack.val.getLast? = some e)
     {res : arena.cursor.SeekResult} (hout : SeekOut a ac.path.nibbles res e)
     (hmiss : res = .EmptyRoot ∨ res = .Diverged ∨ ∃ x, res = .NoChild x) :
-    Deleted a ac base L P0 t a ac root := by
+    Deleted a root ac base L P0 t a ac root sparse := by
   rcases h.canon with rfl | hc
-  · exact ⟨by omega, id, .empty, h, del_miss (by simp [ATrie.entries])⟩
-  obtain ⟨f, ht⟩ := h.den
-  obtain ⟨g, te, he, hcan, hk⟩ := head_depth h.seekok h.sinv hl (fun y _ s => h.noE hc _ s)
-    ht hc (hL ▸ h.keys)
-  have hd := seek_miss_head hout hmiss h.seekok he hcan hk (h.sinv.head_le hl)
-  exact same_head_delete h hc hl he he hd hcan (h.forest hc) (fun _ he => absurd rfl he) rfl (by omega) id
+  · exact ⟨by omega, id, .refl _ _, .empty, h, del_miss (by simp [ATrie.entries])⟩
+  obtain ⟨f, u, ht, hv⟩ := h.den.unpack
+  obtain ⟨g, view, te, he, hrel, hcan, hk, hmem⟩ := view_depth h.seekok h.sinv hl
+    (fun _ _ s => h.noE hc _ s) ht hv hc (hL ▸ h.keys)
+  have hd := seek_miss_head hout hmiss h.seekok he hrel.hides hcan hk (h.sinv.head_le hl)
+  refine ⟨by omega, id, .refl _ _, t, h, del_miss ?_⟩
+  intro w hw
+  have hh := (abstract.del_iff.mp hd _ _).mp (hmem w hw)
+  exact hh.1 rfl
 
 theorem cursor_head_path_eq (ac : Cursor) (e : Entry) (hl : ac.stack.val.getLast? = some e)
     (h : e.path_len.val ≤ ac.path.nibbles.length) :
@@ -108,48 +110,12 @@ theorem count_eq (B : BranchData) (m : Nat) (hm : m < 2 ^ 8) :
     rw [u8OfNat_val, u8OfNat_val] at hv; exact hv
   · intro h; apply UScalar.eq_of_val_eq; rw [u8OfNat_val, u8OfNat_val]; exact h
 
-theorem sibling_child_spec {a : Arena} {B : BranchData} {f ts} (h : FullSlots a B f ts) (hok : SeekOK a)
-    {x : Fin 16} (hx : (maskOf B).testBit x.val = true) (h2 : popcount16 (maskOf B) = 2) :
-    ∃ c, arena.nodes.ArenaSparseNodeBranch.sibling_child B (model.nibbleU8 x) = ok c ∧
-      arena.child_needs_collapse_proof a c = ok false := by
-  have hv : (model.nibbleU8 x).val = x.val := u8OfNat_val _ _
-  obtain ⟨r, hr, hnew⟩ := branch_child_idx_new_spec B.state_mask (model.nibbleU8 x) (by rw [hv]; exact x.isLt)
-  rw [hv] at hr hnew
-  have hbit : B.state_mask.bits.val.testBit x.val = true := hx
-  have hr2 := rank_lt_of_testBit x.isLt hx
-  rw [setBits_length, h2] at hr2
-  let d := Usize.wrapping_sub 1#usize (UScalar.cast .Usize r)
-  have hlt : d.val < (childrenOf B).length := by
-    rw [h.len, h2]
-    have hs := seek_usize_size_ge
-    have h1 : (1#usize : Usize).val = 1 := by simp
-    change rank (maskOf B) x.val < 2 at hr2
-    unfold d
-    rw [Usize.wrapping_sub_val_eq, u8_cast_usize_val, h1, hr]
-    change (1 + (UScalar.size .Usize - rank (maskOf B) x.val)) % UScalar.size .Usize < 2
-    rw [show 1 + (UScalar.size .Usize - rank (maskOf B) x.val) =
-        1 - rank (maskOf B) x.val + UScalar.size .Usize by omega, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    omega
-  have hd := List.getElem?_eq_getElem hlt
-  obtain ⟨ht, t, hsub, hc⟩ := h.live _ (List.getElem_mem hlt)
-  obtain ⟨n, hn⟩ := subtreeAt_occ hsub
-  have hproof := has_blinded_false hn (hok _ _ hn).2.1
-    (fun k r s he => canon_not_extBlinded hsub hc k r s (he ▸ hn))
-  refine ⟨(childrenOf B)[d.val], ?_, ?_⟩
-  · unfold arena.nodes.ArenaSparseNodeBranch.sibling_child
-    simp only [hnew, hbit, ite_true, bind_ok, lift, core.option.Option.expect, Result.ofOption,
-      arena.branch_child_idx.BranchChildIdx.get]
-    exact child_at_index hd
-  · simp [arena.child_needs_collapse_proof, revealed_index_spec, show ¬ TAG ≤ (childrenOf B)[d.val].val by omega,
-      core.option.Option.is_none_or,
-      arena.child_needs_collapse_proof.closure.Insts.CoreOpsFunctionFnOnceTupleIndexBool.call_once, hproof]
-
-theorem pop_leaf {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a root base L P0 ac t)
+theorem pop_leaf {a : Arena} {ac : Cursor} {root base L P0 t sparse} (h : LInv a root base L P0 ac t sparse)
     {es : List Entry} {p e : Entry} (hst : ac.stack.val = es ++ [p, e])
     (hout : SeekOut a ac.path.nibbles .RevealedLeaf e) :
     ∃ ac' a', arena.cursor.ArenaCursor.pop ac a = ok (e, ac', a') ∧
-      ac'.stack.val = es ++ [p] ∧ ac'.path = ac.path ∧ a'.nodes.val.length = a.nodes.val.length ∧
-      LInv a' root base L P0 ac' t ∧ SLink a' ac'.path.nibbles p e ∧
+      ac'.stack.val = es ++ [p] ∧ ac'.path = ac.path ∧ a'.nodes.val.length = a.nodes.val.length ∧ SameShape a a' ∧
+      LInv a' root base L P0 ac' t sparse ∧ SLink a' ac'.path.nibbles p e ∧
       SeekOut a' ac'.path.nibbles .RevealedLeaf e ∧
       (CacheInv a ac.stack.val → CacheInv a' ac'.stack.val) := by
   obtain ⟨s, v, k, hn, hk⟩ := hout
@@ -168,10 +134,9 @@ theorem pop_leaf {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a root b
   have moves : StackMoves a ac.stack.val a' ac'.stack.val := by
     rw [hst', hs]
     exact StackMoves.of_pop .start hn hS.chain (by simp) shape clean mark
-  obtain ⟨f, ht⟩ := h.den
-  refine ⟨_, _, hpop, hs, hp, shape.length, ⟨hw, h.seekok.sameShape shape, shape.uniqParent h.uniq,
+  refine ⟨_, _, hpop, hs, hp, shape.length, shape, ⟨hw, h.seekok.sameShape shape, shape.uniqParent h.uniq,
     shape.childNodup h.nodup, fun _ hc => h.free _ (shape.childOf hc), ?_, ?_, by rw [hp]; exact h.pre,
-    ⟨f, by rw [shape.subtreeAt_eq]; exact ht⟩, h.canon, h.keys⟩, by rw [hp]; exact hlink.sameShape shape,
+    h.den.sameShape shape, h.canon, h.keys⟩, by rw [hp]; exact hlink.sameShape shape,
     ?_, fun hi => (moves.cache h.uniq hi).2⟩
   · intro w s hw
     obtain ⟨s0, h0⟩ := shape.empty hw; exact h.emp w _ h0
@@ -184,11 +149,11 @@ theorem pop_leaf {a : Arena} {ac : Cursor} {root base L P0 t} (h : LInv a root b
       exact ⟨_, _, _, hn', by rw [hp]; exact hk⟩
     | _ => simp [erase] at he
 
-theorem Deleted.after_pop {a a' b : Arena} {ac ac' ac'' : Cursor} {base L P0 t r}
-    (hd : Deleted a' ac' base L P0 t b ac'' r) (hp : ac'.path = ac.path)
+theorem Deleted.after_pop {a a' b : Arena} {ac ac' ac'' : Cursor} {base L P0 t r root sparse}
+    (hd : Deleted a' root ac' base L P0 t b ac'' r sparse) (hp : ac'.path = ac.path)
     (hl : a'.nodes.val.length = a.nodes.val.length)
-    (hc : CacheInv a ac.stack.val → CacheInv a' ac'.stack.val) : Deleted a ac base L P0 t b ac'' r := by
-  obtain ⟨hlen, hcache, t', hi, hu⟩ := hd
-  exact ⟨by omega, fun h => hcache (hc h), t', hi, by rw [hp] at hu; exact hu⟩
+    (hc : CacheInv a ac.stack.val → CacheInv a' ac'.stack.val) (hs : SameShape a a') : Deleted a root ac base L P0 t b ac'' r sparse := by
+  obtain ⟨hlen, hcache, hkeep, t', hi, hu⟩ := hd
+  exact ⟨by omega, fun h => hcache (hc h), (hs.protects root).trans hkeep, t', hi, by rw [hp] at hu; exact hu⟩
 
 end reth_trie_sparse.spec

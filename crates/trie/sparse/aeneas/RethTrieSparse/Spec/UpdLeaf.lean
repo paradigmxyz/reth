@@ -100,7 +100,7 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .RevealedLeaf ⦃ r =>
       Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
-        (Canonical t → Canonical t') ⦄ := by
+        Put t t' (fp.nibbles.drop base) (model.toBytes value.val) ⦄ := by
   obtain ⟨s, v, k, hn, hk⟩ := hout
   apply spec_mono (upsert_leaf_revealed_spec a hwf c e hl hn root fp value)
   rintro ⟨res, a', c', root'⟩ ⟨-, -, hwf', hbl, -, v2, hv2, hview⟩
@@ -108,13 +108,14 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
   refine ⟨hwf', ?_⟩
   have hb : BlindedLe a a' := fun s r h => by rw [hbl]; exact h
   have hhead : ∀ fe te, subtreeAt fe a e.index = some te → ∃ g te', subtreeAt g a' e.index = some te' ∧
-      Upd te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) ∧ (Canonical te → Canonical te') := by
+      Upd te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) ∧ Put te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) := by
     intro fe te hlte
     have := subtreeAt_leaf hn hlte
     subst this
-    refine ⟨1, .leaf k.nibbles (model.toBytes value.val), ?_, ?_, fun _ => .leaf ?_⟩
+    rw [← hk]
+    refine ⟨1, .leaf k.nibbles (model.toBytes value.val), ?_, abstract.upd_leaf _ _ _,
+      Patch.on_visible (fun _ h => by cases h; rfl) (.leaf ?_) (abstract.upd_leaf _ _ _)⟩
     · unfold subtreeAt; rw [hview]; simp [hv2]
-    · rw [← hk]; exact abstract.upd_leaf _ _ _
     · intro h; apply hv
       simpa [ByteArray.size, model.toBytes] using h
   have hchg : ∀ z, nodesView a' z ≠ nodesView a z → z = e.index.val := by
@@ -129,7 +130,7 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     simp at hes; rw [hes] at h0; simp at h0; obtain ⟨rfl, -⟩ := h0
     rw [← h0i] at ht ⊢
     obtain ⟨g, te', h1, h2, h3⟩ := hhead f t ht
-    exact ⟨g, te', h1, h0p ▸ h2, h3⟩
+    exact ⟨g, te', h1, h0p ▸ h2, h0p ▸ h3⟩
   | cons r l =>
     rw [hes] at h0; simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
     have hc : SChain a fp.nibbles (r :: l ++ [e]) := hes ▸ hinv.chain
@@ -138,7 +139,7 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     have hne : ∀ y ∈ l ++ [e], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st) := by
       intro y hy; apply hnoE; rw [hes]; simpa using hy
     obtain ⟨g, tr', h1, h2, h3⟩ := lift_chain hb hok hnd hhead l r hc hka hne f t ht
-    exact ⟨g, tr', h1, h0p ▸ h2, h3⟩
+    exact ⟨g, tr', h1, h0p ▸ h2, h0p ▸ h3⟩
 
 /-! ## Upsert into an empty root -/
 

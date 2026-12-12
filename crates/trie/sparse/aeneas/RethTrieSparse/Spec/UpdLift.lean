@@ -1,3 +1,4 @@
+import RethTrieSparse.Spec.UpdPatch
 import RethTrieSparse.Spec.UpdSeek
 
 /-! # Leaf updates on the arena: lifting an update up the stack
@@ -102,7 +103,7 @@ theorem node_lift {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena.I
     (hsib : ∀ y : Nat, y < 16 → y ≠ x.val → (maskOf B).testBit y = true → ∀ c2,
       (childrenOf B)[rank (maskOf B) y]? = some c2 → c2.val < TAG → AgreeFrom a a' c2.val) :
     ∃ g t', subtreeAt g a' i = some t' ∧ Change t t' (shortKeyOf nod ++ x :: k) v ∧
-      (Canonical t → Canonical tc' → Canonical t') := by
+      (Patch tc tc' k v → Patch t t' (shortKeyOf nod ++ x :: k) v) := by
   rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
   · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
     rw [hn] at hB; cases hB
@@ -115,7 +116,7 @@ theorem node_lift {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena.I
     refine ⟨max f f' + 1, .branch (ts.set x.val tc'), ?_, ?_, ?_⟩
     · unfold subtreeAt; rw [hB']; simp [branchTree, hs]
     · simpa [shortKeyOf] using abstract.upd_branch hl hx' hu
-    · intro h1 h2; exact abstract.canonical_set h1 _ h2
+    · exact fun h => h.set hx'
   · cases ch with
     | Blinded r => simp [branchIdxOf] at hj
     | Revealed j0 =>
@@ -135,9 +136,7 @@ theorem node_lift {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena.I
         refine ⟨max f f' + 1, .ext k0.nibbles (.branch (ts.set x.val tc')), ?_, ?_, ?_⟩
         · unfold subtreeAt; rw [hn']; simp [hB', branchTree, hs]
         · simpa [shortKeyOf] using abstract.upd_ext (abstract.upd_branch hl hx' hu) k0.nibbles
-        · intro h1 h2
-          cases h1 with
-          | ext hk hbr hcb => exact abstract.canonical_ext_set (.ext hk hbr hcb) (abstract.canonical_set hcb _ h2) rfl
+        · exact fun h => (h.set hx').ext _
       | _ => simp [erase] at he
 
 /-! ## No cycles below a denoted node -/
@@ -261,9 +260,9 @@ theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : C
     {P : List (Fin 16)} {v : ByteArray → Prop} {r y : Entry} (hl : SLink a P r y) (hkept : ShapeKept a a' r)
     (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' y.index = some ty' ∧
-      Change ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
+      Change ty ty' (P.drop y.path_len.val) v ∧ Patch ty ty' (P.drop y.path_len.val) v) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-      Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
+      Change tr tr' (P.drop r.path_len.val) v ∧ Patch tr tr' (P.drop r.path_len.val) v := by
   intro f tr ht
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨nod', B', hn', he, hB', hchB, hmB⟩ := hkept nod j B hn hj hB
@@ -288,21 +287,17 @@ theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : C
     · have := rank_lt_rank h hzb; omega
     · have := rank_lt_rank h htb; omega
   obtain ⟨g', tr', h1, h2, h3⟩ := node_lift hb hn hn' he hj hB hB' hchB hmB ht htb hch hlt hty hty' hu hsib'
-  refine ⟨g', tr', h1, ?_, fun hc => h3 hc (hcan ?_)⟩
-  · rw [drop_split hpre hx, ← hpl]; exact h2
-  · obtain ⟨m, hm⟩ := ((hok _ _ hB).2.2.2 B rfl).2 _ (List.mem_of_getElem? hch) hlt
-    have hs := (hok _ _ hm).2.1
-    exact canonical_slots ht hn hj hB hts hc _ (List.getElem_mem _)
-      (subtreeAt_ne_empty hm (fun st h => hne st (h ▸ hm)) hs hty)
+  rw [drop_split hpre hx, ← hpl]
+  exact ⟨g', tr', h1, h2, h3 hcan⟩
 
 theorem lift_chain {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
     {P : List (Fin 16)} {v : ByteArray → Prop} {e : Entry}
     (hhead : ∀ fe te, subtreeAt fe a e.index = some te → ∃ g te', subtreeAt g a' e.index = some te' ∧
-      Change te te' (P.drop e.path_len.val) v ∧ (Canonical te → Canonical te')) :
+      Change te te' (P.drop e.path_len.val) v ∧ Patch te te' (P.drop e.path_len.val) v) :
     ∀ (l : List Entry) (r : Entry), SChain a P (r :: l ++ [e]) → KeptAlong a a' P (r :: l ++ [e]) →
       (∀ y ∈ l ++ [e], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st)) →
       ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-        Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr')
+        Change tr tr' (P.drop r.path_len.val) v ∧ Patch tr tr' (P.drop r.path_len.val) v
   | [], _, hc, hk, hne => lift_step hb hok hnd hc.1 hk.1 hk.2.1 (hne e (by simp)) hhead
   | y :: l, _, hc, hk, hne => lift_step hb hok hnd hc.1 hk.1 hk.2.1 (hne y (by simp))
       (lift_chain hb hok hnd hhead l y hc.2 hk.2.2 (fun z hz => hne z (List.mem_cons_of_mem _ hz)))

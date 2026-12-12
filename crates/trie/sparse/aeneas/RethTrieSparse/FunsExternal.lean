@@ -655,14 +655,6 @@ axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 
-/-- [reth_trie_sparse::arena::blinded_proof_parent]: the parent depth reported with a proof
-request. It does not change the trie, so it is left opaque. -/
-opaque arena.blinded_proof_parent :
-    arena.node_arena.NodeArena → arena.cursor.ArenaCursor →
-      Result reth_trie_common.target_v2.ProofV2TargetParent :=
-  fun _ _ => fail .panic
-
-
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
 rayon's parallel map. Left opaque (a definition with a hidden body, not an axiom): the theorem
 about `root` takes as a hypothesis that it hashes the subtries as the serial loop does. -/
@@ -823,7 +815,23 @@ def nybbles.nibbles.Nibbles.pack_to (n : nybbles.nibbles.Nibbles) (out : Slice S
 
 @[rust_fun "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new"]
 def reth_trie_common.target_v2.ProofV2TargetParent.new (len : Std.Usize) :
-    Result reth_trie_common.target_v2.ProofV2TargetParent := ok ⟨len⟩
+    Result reth_trie_common.target_v2.ProofV2TargetParent :=
+  if h : len.val < 64 then ok ⟨some ⟨len.val, h⟩⟩ else fail .panic
+
+@[rust_const "reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::NONE"]
+def reth_trie_common.target_v2.ProofV2TargetParent.NONE :
+    Result reth_trie_common.target_v2.ProofV2TargetParent := ok ⟨none⟩
+
+@[rust_fun "core::option::{core::option::Option<@T>}::map_or"]
+def core.option.Option.map_or {T U F : Type _} (inst : core.ops.function.FnOnce F T U)
+    (o : Option T) (default : U) (f : F) : Result U :=
+  match o with
+  | none => ok default
+  | some x => inst.call_once f x
+
+/-- Calling the function item passed to Option::map_or. -/
+def P.Insts.CoreOpsFunctionFnOnceTupleUsizeProofV2TargetParent.call_once
+    (f : Std.Usize → Result reth_trie_common.target_v2.ProofV2TargetParent) := f
 
 /-! ### `SmallVec` -/
 

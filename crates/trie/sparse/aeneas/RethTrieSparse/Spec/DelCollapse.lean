@@ -49,13 +49,16 @@ theorem push_one (k : nybbles.nibbles.Nibbles) (x : Fin 16) (h : k.nibbles.lengt
   exact ⟨_, rfl, by simp [model.nibbleU8, u8OfNat_val]⟩
 
 /-- The cursor's incoming path and the promoted short key fit the 64-nibble representation. -/
-theorem prepend_bound {K : List (Fin 16)} {t : ATrie} (hc : Canonical t) {m : Nat}
-    (hm : m ≤ 64) (hk : KeysLen (prependKey K t) m) :
+theorem prepend_bound {K : List (Fin 16)} {t T : ATrie} (hv : Hides (prependKey K t) T)
+    (hc : Canonical T) {m : Nat} (hm : m ≤ 64) (hk : KeysLen T m) :
     ∀ k, ((∃ v, t = .leaf k v) ∨ (∃ b, t = .ext k b)) → K.length + k.length ≤ 64 := by
   rintro k (⟨v, rfl⟩ | ⟨b, rfl⟩)
-  · have hh := hk (K ++ k) v (by simp [prependKey, ATrie.entries])
+  · rw [prependKey] at hv; cases hv
+    have hh := hk (K ++ k) v (by simp [ATrie.entries])
     rw [List.length_append] at hh; omega
-  · cases hc with
+  · rw [prependKey] at hv
+    obtain ⟨d, rfl, -⟩ := Hides.ext_iff.mp hv
+    cases hc with
     | ext _ _ hbc =>
       obtain ⟨p, w, hp⟩ := canonical_entry hbc
       have hh := hk ((K ++ k) ++ p) w ((abstract.mem_ext_iff _ _ _ _).mpr ⟨p, rfl, hp⟩)
@@ -91,7 +94,7 @@ theorem collapse_branch_spec (a : Arena) (hw : Wf a) (hok : SeekOK a) (root : Id
     {j : Idx} {n : Node} {B : BranchData} (h : BranchAt a e.index j n B)
     {f ts x y t} (hs : Sole a B f ts x y t)
     (hsk : (shortKeyOf n).length < 64) {m : Nat} (hm : m ≤ 64)
-    (hlen : KeysLen (prependKey (shortKeyOf n ++ [x]) t) m)
+    {T : ATrie} (hv : Hides (prependKey (shortKeyOf n ++ [x]) t) T) (hc : Canonical T) (hlen : KeysLen T m)
     (hcap : a.nodes.val.length < TAG) (Q : CollapseOutput → Prop)
     (hk : ∀ d flag, Wf d → Promoted a d y (shortKeyOf n ++ [x]) → blindedView d = blindedView a →
       d.nodes.val.length ≤ a.nodes.val.length + 1 →
@@ -112,7 +115,7 @@ theorem collapse_branch_spec (a : Arena) (hw : Wf a) (hok : SeekOK a) (root : Id
   obtain ⟨hw1, hv1, hb1⟩ := hback .TakenSubtrie rfl hw
   have hl1 := index_mut_len a y _ hnode _ back hmut .TakenSubtrie
   have htaken : nodesView (back .TakenSubtrie) y.val = some .TakenSubtrie := by rw [hv1, Function.update_self]
-  have bound := prepend_bound hs.can hm hlen
+  have bound := prepend_bound hv hc hm hlen
   unfold arena.ArenaParallelSparseTrie.collapse_branch
   simp only [head_index_spec ac e hl, branch_idx_spec _ _ _ h.node, h.idx, bind_ok, core.option.Option.expect,
     Result.ofOption, hpath, index_spec _ _ _ h.branch, branch_ref_branch, alloy_trie.mask.TrieMask.iter, hnext,
@@ -126,7 +129,7 @@ theorem collapse_branch_spec (a : Arena) (hw : Wf a) (hok : SeekOK a) (root : Id
     | EmptyRoot s =>
       have he := hs.sub; obtain ⟨g, rfl⟩ := subtreeAt_pos he
       have : t = .empty := by simpa [subtreeAt, hnode] using he.symm
-      have hc := hs.can; rw [this] at hc; cases hc
+      exact absurd this hs.live
     | Subtrie s => exact absurd rfl ((hok _ _ hnode).2.1 s)
     | TakenSubtrie => exact absurd rfl (hok _ _ hnode).1
     | Free => cases (nodesView_some.mp hnode).2
@@ -145,7 +148,7 @@ theorem collapse_branch_spec (a : Arena) (hw : Wf a) (hok : SeekOK a) (root : Id
         ⟨hw2, hprom, hb2.trans hb1, by simp only [hl2, hl1]; omega⟩)
     | Extension k ch s =>
       cases ch with
-      | Blinded r => exact absurd hnode (canon_not_extBlinded hs.sub hs.can _ _ _)
+      | Blinded r => exact absurd hnode (hs.ready.2 _ _ _)
       | Revealed z =>
         obtain ⟨g, C, tc, -, hC, -, heq⟩ := ext_tree hnode hs.sub
         have hlt : K.nibbles.length + k.nibbles.length ≤ 64 := by

@@ -278,6 +278,19 @@ def nybbles.nibbles.Nibbles.Insts.CoreHashHash : core.hash.Hash
     nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash corehashHasherInst
 }
 
+/-- Trait implementation: [reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::{impl core::ops::function::FnOnce<(usize,), reth_trie_common::target_v2::ProofV2TargetParent> for reth_trie_common::target_v2::{reth_trie_common::target_v2::ProofV2TargetParent}::new}]
+    Source: 'crates/trie/common/src/target_v2.rs', lines 67:4-67:45
+    Name pattern: [core::ops::function::FnOnce<@, (usize), reth_trie_common::target_v2::ProofV2TargetParent>] -/
+@[reducible, rust_trait_impl
+  "core::ops::function::FnOnce<@, (usize), reth_trie_common::target_v2::ProofV2TargetParent>"]
+def P.Insts.CoreOpsFunctionFnOnceTupleUsizeProofV2TargetParent :
+  core.ops.function.FnOnce (Std.Usize → Result
+  reth_trie_common.target_v2.ProofV2TargetParent) Std.Usize
+  reth_trie_common.target_v2.ProofV2TargetParent := {
+  call_once :=
+    P.Insts.CoreOpsFunctionFnOnceTupleUsizeProofV2TargetParent.call_once
+}
+
 /-- Trait implementation: [reth_trie_common::trie::{impl core::default::Default for reth_trie_common::trie::BranchNodeMasks}]
     Source: 'crates/trie/common/src/trie.rs', lines 12:29-12:36
     Name pattern: [core::default::Default<reth_trie_common::trie::BranchNodeMasks>] -/
@@ -1927,6 +1940,28 @@ def arena.has_blinded_branch
   | arena.nodes.ArenaSparseNode.TakenSubtrie => ok false
   | arena.nodes.ArenaSparseNode.Free => ok false
 partial_fixpoint
+
+/-- [reth_trie_sparse::arena::blinded_proof_parent]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 168:0-177:1 -/
+def arena.blinded_proof_parent
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor) :
+  Result reth_trie_common.target_v2.ProofV2TargetParent
+  := do
+  let o ← arena.cursor.ArenaCursor.head cursor
+  let acse ← core.option.Option.expect o (toStr "cursor is non-empty")
+  let b ← arena.has_blinded_branch arena_ acse.index
+  if b
+  then
+    let i ← arena.cursor.ArenaCursor.head_path_len cursor
+    let o1 ← lift (Usize.checked_sub i 1#usize)
+    let pvtp ← reth_trie_common.target_v2.ProofV2TargetParent.NONE
+    core.option.Option.map_or
+      P.Insts.CoreOpsFunctionFnOnceTupleUsizeProofV2TargetParent o1 pvtp
+      (reth_trie_common.target_v2.ProofV2TargetParent.new)
+  else
+    let i ←
+      arena.cursor.ArenaCursor.head_logical_branch_path_len cursor arena_
+    reth_trie_common.target_v2.ProofV2TargetParent.new i
 
 /-- [reth_trie_sparse::arena::split_needs_proof]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 180:0-189:1 -/

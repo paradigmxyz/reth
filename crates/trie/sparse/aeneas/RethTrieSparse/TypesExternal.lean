@@ -46,10 +46,10 @@ def std.collections.hash.set.Iter (K : Type _) : Type := Unit
 @[rust_type "alloc::rcs::arc::Arc", reducible]
 def alloc.rcs.arc.Arc (T : Type _) : Type _ := T
 
-/-- `ProofV2TargetParent`: the length of the path of the branch a proof is requested below. -/
+/-- `ProofV2TargetParent`: the known parent branch depth (strictly below 64), or no parent. -/
 @[rust_type "reth_trie_common::target_v2::ProofV2TargetParent"]
 structure reth_trie_common.target_v2.ProofV2TargetParent where
-  len : Std.Usize
+  len : Option (Fin 64)
 
 /-! Types whose contents the specifications talk about. -/
 

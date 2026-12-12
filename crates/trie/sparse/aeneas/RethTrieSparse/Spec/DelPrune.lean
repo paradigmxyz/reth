@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.DelSlots
+import RethTrieSparse.Spec.DelPatch
 
 /-! # Detaching a leaf
 
@@ -22,7 +22,7 @@ structure Forest (a : Arena) (root : Idx) : Prop where
   free : ∀ p, ¬ ChildOf a p root.val
   noE : ∀ w s, nodesView a w ≠ some (.EmptyRoot s)
 
-theorem LInv.forest {a : Arena} {root base L P0 c t} (h : LInv a root base L P0 c t)
+theorem LInv.forest {a : Arena} {root base L P0 c t sparse} (h : LInv a root base L P0 c t sparse)
     (hc : Canonical t) : Forest a root :=
   ⟨h.wf, h.seekok, h.uniq, h.nodup, h.free, h.noE hc⟩
 
@@ -134,12 +134,11 @@ theorem cache {P : List (Fin 16)} {e : Entry} {st : List Entry} (hi : e.index = 
   exact hEdit.in_place hI hc hl (by rw [hnew.node]; simp) h.blind
 
 theorem agree (hok : SeekOK a) (hu : UniqParent a) (hdup : ChildNodup a)
-    {f : Nat} {t : ATrie} (ht : subtreeAt f a i = some t)
-    (hf : ∀ c ∈ childrenOf B, c.val < TAG) :
-    ∀ c ∈ childrenOf B', AgreeFrom a b c.val := by
-  intro c hc w hw
+    {f : Nat} {t : ATrie} (ht : subtreeAt f a i = some t) :
+    ∀ c ∈ childrenOf B', c.val < TAG → AgreeFrom a b c.val := by
+  intro c hc ht' w hw
   have hm := h.erased.mem hc
-  have hcc := h.atNode.child hm (hf _ hm)
+  have hcc := h.atNode.child hm ht'
   have hne : c.val ≠ leaf.val := by
     intro he; have := UScalar.eq_of_val_eq he; subst c
     exact h.erased.absent (hdup _ _ h.atNode.branch) h.child h.tag hc
@@ -237,22 +236,34 @@ theorem forest {root : Idx} (ha : Forest a root) {s v k} (hl : nodesView a leaf.
 extension prefix (if any) and the remaining key lengths are unchanged. -/
 theorem denote {root : Idx} (ha : Forest a root) (hb : Forest b root)
     {s v k} (hl : nodesView a leaf.val = some (.Leaf s v k))
-    {f : Nat} {t : ATrie} (ht : subtreeAt (f + 1) a i = some t) (hc : Canonical t) :
-    ∃ ts, FullSlots b B' f ts ∧
+    {f : Nat} {u t : ATrie} (ht : subtreeAt (f + 1) a i = some u) (hv : Hides u t) (hc : Canonical t) :
+    ∃ ts, LiveSlots b B' f ts ∧
       subtreeAt (f + 1) b i = some (abstract.wrap (shortKeyOf n) (.branch ts)) ∧
-      Del t (abstract.wrap (shortKeyOf n) (.branch ts)) (shortKeyOf n ++ x :: k.nibbles) ∧
+      Reduced u (shortKeyOf n) ts (shortKeyOf n ++ x :: k.nibbles) ∧
       1 ≤ popcount16 (maskOf B') := by
-  obtain ⟨ts, hf, he, h2⟩ := h.atNode.full ha.seek ha.noE ht hc
-  obtain ⟨c, tc, hch, -, hsub, hslot, -⟩ := hf.at_bit h.bit
+  obtain ⟨ts, hf, he, h2⟩ := h.atNode.full ha.seek ha.noE ht hv hc
+  obtain ⟨c, tc, hch, hslot, -, hsub, -⟩ := hf.at_bit h.bit
   rw [h.child] at hch; cases hch
-  have heq := subtreeAt_leaf hl hsub
+  have heq := subtreeAt_leaf hl (hsub h.tag)
   subst tc
   have hf' := hf.erase h.erased (b := b) (fun _ _ h0 => by rw [h.blind]; exact h0)
-    (h.agree ha.seek ha.uniq ha.nodup ht (fun _ hm => (hf.live _ hm).1))
+    (h.agree ha.seek ha.uniq ha.nodup ht)
   obtain ⟨n', hn', hsk⟩ := h.updated
   refine ⟨_, hf', by rw [← hsk]; exact hn'.denote hb.seek hf'.slots, ?_, by have := h.erased.count; omega⟩
-  rw [he]
-  exact Del.wrap (abstract.upd_branch (slotsTree_get hf.slots).1 hslot (del_leaf _ _)) _
+  rw [he]; exact reduce_leaf (slotsTree_get hf.slots).1 hslot _
+
+theorem survivor (hdup : ChildNodup a) (hp : ∀ c ∈ childrenOf B, c ≠ leaf → CanPromote a c) :
+    ∀ c ∈ childrenOf B', CanPromote b c := by
+  intro c hc
+  have hne : c ≠ leaf := by
+    rintro rfl; exact h.erased.absent (hdup _ _ h.atNode.branch) h.child h.tag hc
+  obtain ⟨ht, he⟩ := hp c (h.erased.mem hc) hne
+  refine ⟨ht, ?_⟩
+  intro k r s hn
+  rcases h.classify hn with ⟨-, h0⟩ | ⟨_, _, -, h0⟩ | ⟨-, h0⟩
+  · cases h0
+  · cases h0
+  · exact he _ _ _ h0
 
 end Pruned
 

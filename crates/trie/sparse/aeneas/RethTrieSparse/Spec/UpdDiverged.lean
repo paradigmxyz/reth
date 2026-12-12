@@ -84,7 +84,7 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
     (hsib : ∀ y : Nat, y < 16 → y ≠ x.val → (maskOf B).testBit y = true → ∀ c2,
       (childrenOf B)[rank (maskOf B) y]? = some c2 → c2.val < TAG → AgreeFrom a a' c2.val) :
     ∃ g t', subtreeAt g a' i = some t' ∧ Change t t' (shortKeyOf nod ++ x :: k) v ∧
-      (Canonical t → Canonical tc' → Canonical t') := by
+      (Patch tc tc' k v → Patch t t' (shortKeyOf nod ++ x :: k) v) := by
   have hlen : rank (maskOf B) x.val < (childrenOf B).length := (List.getElem?_eq_some_iff.mp hc).1
   rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
   · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
@@ -98,7 +98,7 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
     refine ⟨max f f' + 1, .branch (ts.set x.val tc'), ?_, ?_, ?_⟩
     · unfold subtreeAt; rw [hB']; simp [branchTree, hs]
     · simpa [shortKeyOf] using abstract.upd_branch hl hx' hu
-    · intro h1 h2; exact abstract.canonical_set h1 _ h2
+    · exact fun h => h.set hx'
   · cases ch with
     | Blinded r => simp [branchIdxOf] at hj
     | Revealed j0 =>
@@ -113,9 +113,7 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
       refine ⟨max f f' + 1, .ext k0.nibbles (.branch (ts.set x.val tc')), ?_, ?_, ?_⟩
       · unfold subtreeAt; rw [hn2]; simp [hB', branchTree, hs]
       · simpa [shortKeyOf] using abstract.upd_ext (abstract.upd_branch hl hx' hu) k0.nibbles
-      · intro h1 h2
-        cases h1 with
-        | ext hk hbr hcb => exact abstract.canonical_ext_set (.ext hk hbr hcb) (abstract.canonical_set hcb _ h2) rfl
+      · exact fun h => (h.set hx').ext _
 
 
 theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
@@ -128,9 +126,9 @@ theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) 
       ∀ d, (childrenOf B)[d]? = some y.index → childrenOf B' = (childrenOf B).set d nb)
     (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' nb = some ty' ∧
-      Change ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
+      Change ty ty' (P.drop y.path_len.val) v ∧ Patch ty ty' (P.drop y.path_len.val) v) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-      Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
+      Change tr tr' (P.drop r.path_len.val) v ∧ Patch tr tr' (P.drop r.path_len.val) v := by
   intro f tr ht
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨hn', B', hB', hmB, hchB⟩ := hkept nod j B hn hj hB
@@ -156,12 +154,8 @@ theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) 
     · have := rank_lt_rank h hzb; omega
     · have := rank_lt_rank h htb; omega
   obtain ⟨g', tr', h1, h2, h3⟩ := node_replace hb hn hn' hj hB hB' hmB ht htb hch hlt hnbT hchB' hty hty' hu hsib'
-  refine ⟨g', tr', h1, ?_, fun hc => h3 hc (hcan ?_)⟩
-  · rw [drop_split hpre hx, ← hpl]; exact h2
-  · obtain ⟨m, hm⟩ := ((hok _ _ hB).2.2.2 B rfl).2 _ (List.mem_of_getElem? hch) hlt
-    have hs := (hok _ _ hm).2.1
-    exact canonical_slots ht hn hj hB hts hc _ (List.getElem_mem _)
-      (subtreeAt_ne_empty hm (fun st h => hne st (h ▸ hm)) hs hty)
+  rw [drop_split hpre hx, ← hpl]
+  exact ⟨g', tr', h1, h2, h3 hcan⟩
 
 
 theorem subtreeAt_det {a : Arena} {f f' : Nat} {i : arena.node_arena.Index} {t t' : ATrie}
@@ -199,10 +193,10 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     (hchg4 : ∀ w, nodesView a4 w ≠ nodesView a w → Reach a e.index.val w ∨ nodesView a w = none)
     (hsub : ∀ a'', BlindedLe a a'' → (∀ w, (Reach a e.index.val w ∨ nodesView a w = none) →
           nodesView a'' w = nodesView a4 w) → ∃ g, subtreeAt g a'' nb = some tn)
-    (hu : Change te tn (c.path.nibbles.drop e.path_len.val) v) (hcan : Canonical te → Canonical tn) :
+    (hu : Change te tn (c.path.nibbles.drop e.path_len.val) v) (hcan : Patch te tn (c.path.nibbles.drop e.path_len.val) v) :
     spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x => Wf x.2.1 ∧
       ∃ g t', subtreeAt g x.2.1 x.2.2 = some t' ∧ Change t t' (c.path.nibbles.drop base) v ∧
-        (Canonical t → Canonical t')) := by
+        Patch t t' (c.path.nibbles.drop base) v) := by
   obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
   obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
   rcases List.eq_nil_or_concat' es with rfl | ⟨l, p, rfl⟩
@@ -214,7 +208,7 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     obtain ⟨g, hg⟩ := hsub a4 (fun s r h => by rw [hbl4]; exact h) (fun w _ => rfl)
     rw [h0i] at hsubE
     have := subtreeAt_det ht hsubE; subst this
-    exact ⟨hwf4, g, tn, hg, h0p ▸ hu, hcan⟩
+    exact ⟨hwf4, g, tn, hg, h0p ▸ hu, h0p ▸ hcan⟩
   · have hst : c.stack.val = l ++ [p, e] := by rw [hes]; simp
     have hc := hinv.chain; rw [hst] at hc
     obtain ⟨hlA, hcp⟩ := SChain.split2 l hc
@@ -254,7 +248,7 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     have hjr : ¬ Reach a e.index.val j.val := fun h => no_cycle hok _ htj (Relation.TransGen.head' hje h)
     have hjocc : nodesView a j.val ≠ none := by rw [hBA]; simp
     have hy : ∀ fy ty, subtreeAt fy a e.index = some ty → ∃ g ty', subtreeAt g a' nb = some ty' ∧
-        Change ty ty' (c.path.nibbles.drop e.path_len.val) v ∧ (Canonical ty → Canonical ty') := by
+        Change ty ty' (c.path.nibbles.drop e.path_len.val) v ∧ Patch ty ty' (c.path.nibbles.drop e.path_len.val) v := by
       intro fy ty hty
       have := subtreeAt_det hsubE hty; subst this
       obtain ⟨g, hg⟩ := hsub a' hb' (fun w hw => by
@@ -302,7 +296,7 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
       simp only [List.nil_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
       rw [← h0i] at ht
       obtain ⟨g, tr', h1, h2, h3⟩ := hhead f t ht
-      exact ⟨g, tr', h0i ▸ h1, h0p ▸ h2, h3⟩
+      exact ⟨g, tr', h0i ▸ h1, h0p ▸ h2, h0p ▸ h3⟩
     | cons r l' =>
       simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
       rw [← h0i] at ht
@@ -322,7 +316,7 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
       have hne : ∀ y ∈ l' ++ [p], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st) := by
         intro y hy; apply hnoE; rw [hst]; simp at hy ⊢; tauto
       obtain ⟨g, tr', h1, h2, h3⟩ := lift_chain hb' hok hnd hhead l' r hcp hka hne f t ht
-      exact ⟨g, tr', h0i ▸ h1, h0p ▸ h2, h3⟩
+      exact ⟨g, tr', h0i ▸ h1, h0p ▸ h2, h0p ▸ h3⟩
 
 
 theorem diverged_kind {a : Arena} {P : List (Fin 16)} {e : Entry} (hout : SeekOut a P .Diverged e)
@@ -719,7 +713,7 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .Diverged ⦃ r =>
       (Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 r.2.2.2 = some t' ∧
-        Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ (Canonical t → Canonical t')) ∧
+        Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ Put t t' (fp.nibbles.drop base) (model.toBytes value.val)) ∧
       SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
       SInv r.2.1 r.2.2.2 base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp ∧
       r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ (∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s)) ∧
@@ -742,7 +736,7 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
   rw [slice_from_spec c.path _ e.path_len.val (by rw [u8_cast_usize_val]) hple, bind_ok]
   refine spec_bind (Pₘ := fun x : Bool × Arena × Cursor × arena.node_arena.Index => (Wf x.2.1 ∧ ∃ g t',
       subtreeAt g x.2.1 x.2.2.2 = some t' ∧ Upd t t' (c.path.nibbles.drop base) (model.toBytes value.val) ∧
-        (Canonical t → Canonical t')) ∧
+        Put t t' (c.path.nibbles.drop base) (model.toBytes value.val)) ∧
       SeekOK x.2.1 ∧ UniqParent x.2.1 ∧ ChildNodup x.2.1 ∧ (∀ p, ¬ ChildOf x.2.1 p x.2.2.2.val) ∧
       SInv x.2.1 x.2.2.2 base c.path.nibbles x.2.2.1.stack.val ∧ x.2.2.1.path = c.path ∧
       x.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ (∀ w s, nodesView x.2.1 w ≠ some (.EmptyRoot s)) ∧

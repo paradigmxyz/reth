@@ -37,7 +37,6 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --start-from '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' \
   --opaque '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::update_subtrie_hashes' \
   --opaque 'crate::arena::_::hash_subtries_in_parallel' \
-  --opaque 'crate::arena::blinded_proof_parent' \
   --opaque '{impl core::fmt::Debug for _}' \
   --opaque '{impl core::clone::Clone for _}' \
   --exclude "$m::iter" \

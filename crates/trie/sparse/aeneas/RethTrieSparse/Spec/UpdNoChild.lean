@@ -288,7 +288,7 @@ theorem node_insert {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena
     (hag : ∀ c2 ∈ childrenOf B, c2.val < TAG → AgreeFrom a a' c2.val)
     {k : List (Fin 16)} {v : ByteArray} (hu : Upd .empty tc' k v) :
     ∃ g t', subtreeAt g a' i = some t' ∧ Upd t t' (shortKeyOf nod ++ x :: k) v ∧
-      (Canonical t → Canonical tc' → Canonical t') := by
+      (Canonical tc' → Put t t' (shortKeyOf nod ++ x :: k) v) := by
   rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
   · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
     rw [hn] at hB; cases hB
@@ -300,7 +300,7 @@ theorem node_insert {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena
     refine ⟨max f f' + 1, .branch (ts.set x.val tc'), ?_, ?_, ?_⟩
     · unfold subtreeAt; rw [hB']; simp [branchTree, hs]
     · simpa [shortKeyOf, Upd] using abstract.upd_branch hl hx' hu
-    · intro h1 h2; exact abstract.canonical_set h1 _ h2
+    · intro hc'; exact (Patch.on_visible (fun _ h => by cases h; rfl) hc' hu).set hx'
   · cases ch with
     | Blinded r => simp [branchIdxOf] at hj
     | Revealed j0 =>
@@ -314,9 +314,7 @@ theorem node_insert {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena
       refine ⟨max f f' + 1, .ext k0.nibbles (.branch (ts.set x.val tc')), ?_, ?_, ?_⟩
       · unfold subtreeAt; rw [hn2]; simp [hB', branchTree, hs]
       · simpa [shortKeyOf, Upd] using abstract.upd_ext (abstract.upd_branch hl hx' hu) k0.nibbles
-      · intro h1 h2
-        cases h1 with
-        | ext hk hbr hcb => exact abstract.canonical_ext_set (.ext hk hbr hcb) (abstract.canonical_set hcb _ h2) rfl
+      · intro hc'; exact ((Patch.on_visible (fun _ h => by cases h; rfl) hc' hu).set hx').ext _
 
 theorem seekOK_nochild {a a3 : Arena} (hok : SeekOK a) {ei j z : arena.node_arena.Index} {nod : Node}
     {B B3 : BranchData} {ls : State} {lv : alloc.vec.Vec U8} {lk : nybbles.nibbles.Nibbles}
@@ -428,7 +426,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
         (∀ w s, nodesView r.2.1 w = some (.EmptyRoot s) → ∃ s', nodesView a w = some (.EmptyRoot s')) ∧
         (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ∧
         ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
-        (Canonical t → Canonical t') ⦄ := by
+        Put t t' (fp.nibbles.drop base) (model.toBytes value.val) ⦄ := by
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, rfl, htb⟩ := hout
   have hlt : e.path_len.val + (shortKeyOf nod).length < fp.nibbles.length := (List.getElem?_eq_some_iff.mp hx).1
   have h64 := fp.length_le
@@ -556,7 +554,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
     · subst h3; rw [hzfree] at hw; cases hw
     exact ⟨m, by rw [hother w h1 h2 h3]; exact hw⟩
   have hhead : ∀ fe te, subtreeAt fe a e.index = some te → ∃ g te', subtreeAt g (back3 B3) e.index = some te' ∧
-      Upd te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) ∧ (Canonical te → Canonical te') := by
+      Upd te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) ∧ Put te te' (fp.nibbles.drop e.path_len.val) (model.toBytes value.val) := by
     intro fe te hsub
     obtain ⟨F, rfl⟩ := subtreeAt_pos hsub
     obtain ⟨g, tj, htj⟩ := branchIdx_denotes hsub hn hj hB
@@ -571,12 +569,12 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
       exact ⟨.Dirty, by rw [hview, Function.update_of_ne hne]; simp [hks, withState]⟩
     obtain ⟨g', t', h1, h2, h3⟩ := node_insert hb hn hn' hj hB hB3' htb hm3 hc3 hlenB hzT hsub hleaf hag
       (abstract.upd_empty _ _)
-    refine ⟨g', t', h1, ?_, fun hc => h3 hc (.leaf ?_)⟩
-    · rw [drop_split hpre hx]; exact h2
+    rw [drop_split hpre hx]
+    refine ⟨g', t', h1, h2, h3 (.leaf ?_)⟩
     · intro h; apply hv
       simpa [ByteArray.size, model.toBytes] using h
   have hroot : (∃ g t', subtreeAt g (back3 B3) root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
-      (Canonical t → Canonical t')) ∧ SChain (back3 B3) fp.nibbles c.stack.val := by
+      Put t t' (fp.nibbles.drop base) (model.toBytes value.val)) ∧ SChain (back3 B3) fp.nibbles c.stack.val := by
     obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
     obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
     cases es with
@@ -584,7 +582,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
       simp at hes; rw [hes] at h0; simp at h0; obtain ⟨rfl, -⟩ := h0
       rw [← h0i] at ht
       obtain ⟨g, te', h1, h2, h3⟩ := hhead f t ht
-      refine ⟨⟨g, te', h0i ▸ h1, h0p ▸ h2, h3⟩, ?_⟩
+      refine ⟨⟨g, te', h0i ▸ h1, h0p ▸ h2, h0p ▸ h3⟩, ?_⟩
       rw [hes]; trivial
     | cons r l =>
       rw [hes] at h0; simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
@@ -594,7 +592,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
       have hne : ∀ y ∈ l ++ [e], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st) := by
         intro y hy; apply hnoE; rw [hes]; simpa using hy
       obtain ⟨g, tr', h1, h2, h3⟩ := lift_chain hb hok hnd hhead l r hc hka hne f t ht
-      refine ⟨⟨g, tr', h0i ▸ h1, h0p ▸ h2, h3⟩, ?_⟩
+      refine ⟨⟨g, tr', h0i ▸ h1, h0p ▸ h2, h0p ▸ h3⟩, ?_⟩
       rw [hes]; exact SChain.kept _ hc hka
   have hinv3 : SInv (back3 B3) root base c.path.nibbles c.stack.val := by
     rw [hpath]
