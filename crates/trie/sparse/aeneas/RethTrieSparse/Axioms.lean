@@ -1,4 +1,5 @@
 import RethTrieSparse.Spec.Encoding
+import RethTrieSparse.Spec.Blind
 import RethTrieSparse.Spec.Root
 import RethTrieSparse.Spec.UpdLeaf
 import RethTrieSparse.Spec.UpdInv
@@ -333,3 +334,19 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.new_update_leaves_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreDefaultDefault.default, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
 #guard_msgs (whitespace := lax) in
 #print axioms new_update_leaves_root
+
+/-- info: 'reth_trie_sparse.spec.Hides.ref_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hides.ref_eq
+
+/-- info: 'reth_trie_sparse.spec.Hides.height_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hides.height_le
+
+/-- info: 'reth_trie_sparse.spec.Hides.trans' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hides.trans
+
+/-- info: 'reth_trie_sparse.spec.root_spec_sparse' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms root_spec_sparse

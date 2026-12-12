@@ -80,6 +80,11 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   the root is not a branch, if the root denotes a trie holding exactly the entries of a secured EthLib
   trie, then `root()` does not panic and returns EthLib's `root` of that trie (the empty trie
   included).
+- `root_spec_sparse` (`Spec/Root.lean`, `Spec/Blind.lean`): the same guarantee holds if the arena
+  contains blinded children. `Hides view t` supplies a canonical completion `t` with exactly the
+  target entries: each hidden nonempty subtree is represented by its correct inline or hashed
+  node reference. The proof shows that hiding nodes preserves the reference and does not increase
+  the walk's height. It does not assume equality of the two roots or injectivity of Keccak.
 
 ### Leaf updates and deletions
 
@@ -203,8 +208,8 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
 - That the preconditions of `root_spec` hold after proof reveals and pruning.
-- Blinded nodes: `update_cached_rlp_root` and `root_spec` are stated for canonical, so fully revealed,
-  tries.
+- Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
+  canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
 - `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`:
   Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
 - The rest of `ArenaParallelSparseTrie` (proof reveal, subtrie scheduling, pruning).

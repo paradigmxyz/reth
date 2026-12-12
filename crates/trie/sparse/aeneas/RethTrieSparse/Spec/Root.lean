@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.WalkMain
+import RethTrieSparse.Spec.Blind
 import RethTrieSparse.Spec.RootSize
 
 /-! # root(): hashing the subtries, then the upper trie
@@ -747,11 +747,14 @@ theorem height_le_of_keys {t : ATrie} (ht : abstract.Canonical t) :
 
 theorem toBytes_empty_rlp : model.toBytes [128#u8] = ⟨#[0x80]⟩ := by decide
 
-/-- The paths may already be hashes. Only their length matters to the final as_hash(). -/
-theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)
+/-- **A sparse view has the Ethereum root of its completion.** At each hidden edge, require
+the stored bytes to be the node reference of the nonempty subtree they replace. The completed
+trie, not the sparse view, supplies the entries and the 64-nibble bound. -/
+theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (view t : ATrie)
+    (hview : Hides view t) (trie : Trie)
     (obj : List (List Nibble × ByteArray))
     (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
-    (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root t)
+    (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root view)
     (hsub : ∀ s, nodesView self.upper_arena self.root.val ≠ some (.Subtrie s))
     (hnosub : ∀ n, nodesView self.upper_arena self.root.val = some n → branchIdxOf n self.root = none →
       ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
@@ -769,7 +772,7 @@ theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.Tri
   rintro self1 ⟨hr1, hupd1, hwf1, hsim, hhs⟩
   have hok0 : NodesOK self1.upper_arena := nodesOK_of_hashed hpre hsim hhs
   have hok1 : CacheOK self1.upper_arena := hsim.cacheOK hok
-  have hden1 : Denotes self1.upper_arena self1.root t := by
+  have hden1 : Denotes self1.upper_arena self1.root view := by
     rw [hr1, hsim.denotes_iff]; exact ⟨f, ht⟩
   have hsub1 : ∀ s, nodesView self1.upper_arena self1.root.val ≠ some (.Subtrie s) := by
     intro s h
@@ -779,20 +782,35 @@ theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.Tri
     · exact hsub s hn0
     · exact hsub s0 hn0
   simp only [nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default, bind_ok]
+  have hheight : height view ≤ 64 := by
+    apply le_trans hview.height_le
+    rcases hcan with rfl | hc
+    · simp [height]
+    · exact height_le_of_keys hc hkeys
+  apply spec_bind (update_cached_rlp_spec self1.upper_arena self1.root ⟨[], by simp⟩ self1.buffers e view
+    hok0 hwf1 hok1 hupd1 hden1 (by simpa using hheight) hsub1)
+  rintro ⟨r, na, atb⟩ ⟨hc, -⟩
+  rw [hview.cachedRef_eq] at hc
   rcases hcan with rfl | hcan
-  · apply spec_bind (update_cached_rlp_spec self1.upper_arena self1.root ⟨[], by simp⟩ self1.buffers e .empty
-      hok0 hwf1 hok1 hupd1 hden1 (by simp [height]) hsub1)
-    rintro ⟨r, na, atb⟩ ⟨hc, -⟩
-    simp only [cachedRef, Option.some.injEq] at hc
+  · simp only [cachedRef, Option.some.injEq] at hc
     have h33 : r.bytes.length = 33 := by rw [← hc]; simp [model.keccakFixed, model.ofBytes_length, ByteArray.size]
     simp only [uncurry_apply_pair, alloy_trie.nodes.rlp.RlpNode.as_hash, h33, _root_.dite_true, bind_ok,
       core.option.Option.expect, Result.ofOption, spec_ok]
     refine ⟨_, by rw [abstract.root_eq_rootHash (Or.inl rfl) hprep hperm]; rfl, ?_⟩
     simp only [Array.make, ← hc, List.tail_cons, model.keccakFixed, toBytes_empty_rlp]
     rfl
-  · apply spec_bind (update_cached_rlp_root self1.upper_arena self1.root ⟨[], by simp⟩ self1.buffers e t trie obj
-      hok0 hwf1 hok1 hupd1 hden1 (by simpa using height_le_of_keys hcan hkeys) hsub1 hcan hprep hperm)
-    rintro ⟨r, na, atb⟩ ⟨enc, hEnc, hroot, href, -⟩
+  · have hne : t ≠ .empty := by rintro rfl; cases hcan
+    have hnode := ref_of_cachedRef hne hc
+    rw [abstract.ref_eq_of_canonical hcan] at hnode
+    obtain ⟨enc, hEnc, href⟩ : ∃ enc, t.enc = .ok enc ∧ model.toBytes r.bytes = abstract.refOf enc := by
+      cases he : t.enc with
+      | error err => rw [he] at hnode; simp [Functor.map, Except.map] at hnode
+      | ok enc =>
+        rw [he] at hnode
+        simp only [Functor.map, Except.map, Except.ok.injEq] at hnode
+        exact ⟨_, rfl, hnode.symm⟩
+    have hroot : EthLib.Execution.Trie.root abstract.keccak trie = .ok (abstract.keccak enc) := by
+      rw [abstract.root_eq_rootHash (Or.inr hcan) hprep hperm, abstract.ATrie.rootHash, hEnc]; rfl
     have hsize := abstract.root_enc_size hcan hkeys hEnc
     have href' : r.bytes = model.ofBytes (⟨#[0xa0]⟩ ++ ⟨(abstract.keccak enc).toArray⟩) := by
       rw [← ofBytes_toBytes r.bytes, href]; unfold abstract.refOf; simp [show ¬ enc.size < 32 by omega]
@@ -804,6 +822,23 @@ theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.Tri
     have htail : r.bytes.tail = model.ofBytes ⟨(abstract.keccak enc).toArray⟩ := by
       rw [href', ofBytes_append]; rfl
     rw [Array.make_val, htail, toBytes_ofBytes]
+
+/-- The paths may already be hashes. Only their length matters to the final as_hash(). -/
+theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)
+    (obj : List (List Nibble × ByteArray))
+    (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
+    (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root t)
+    (hsub : ∀ s, nodesView self.upper_arena self.root.val ≠ some (.Subtrie s))
+    (hnosub : ∀ n, nodesView self.upper_arena self.root.val = some n → branchIdxOf n self.root = none →
+      ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
+    (hcan : t = .empty ∨ abstract.Canonical t) (hkeys : abstract.KeysLen 64 t)
+    (hprep : prepareData abstract.keccak trie.data trie.secured = .ok obj) (hperm : obj.Perm t.entries)
+    (hpar : (∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) ∨
+      ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
+    arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root self e ⦃ r =>
+      ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
+  exact root_spec_sparse self e t t (.refl t) trie obj hwf hpre hok hupd hden hsub hnosub hcan hkeys hprep hperm hpar
 
 /-- **root() returns the Ethereum state root.**
 

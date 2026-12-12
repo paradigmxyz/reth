@@ -4,6 +4,7 @@ import RethTrieSparse.Spec.Encoding
 import RethTrieSparse.Spec.AbstractRoot
 import RethTrieSparse.Spec.WalkMain
 import RethTrieSparse.Spec.RootSize
+import RethTrieSparse.Spec.Blind
 import RethTrieSparse.Spec.Root
 import RethTrieSparse.Axioms
 import RethTrieSparse.Spec.UpdAbstract
