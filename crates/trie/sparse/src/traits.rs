@@ -15,7 +15,7 @@ use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2TargetParent};
 ///
 /// Epochs must increase monotonically. Nodes materialized from the parent state without being
 /// modified use [`Self::UNMODIFIED`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrieNodeEpoch(u64);
 
 impl TrieNodeEpoch {
@@ -212,6 +212,20 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
     /// The number of nodes converted to hash stubs.
     fn prune(&mut self, prune_before: TrieNodeEpoch) -> usize;
 
+    /// Returns the number of revealed nodes held in memory, including the root.
+    fn retained_nodes(&self) -> usize;
+
+    /// Adds the number of revealed nodes per modification epoch to `counts`.
+    ///
+    /// Counts each node under the epoch [`Self::prune`] compares against its cutoff, so
+    /// `prune(cutoff)` keeps the root and the nodes counted under epochs at or after `cutoff`.
+    /// Nodes revealed without being modified are counted under [`TrieNodeEpoch::UNMODIFIED`].
+    ///
+    /// # Preconditions
+    ///
+    /// The trie must not be dirty.
+    fn count_nodes_by_epoch(&self, counts: &mut HashMap<TrieNodeEpoch, usize>);
+
     /// Applies leaf updates to the sparse trie.
     ///
     /// When a [`LeafUpdate::Changed`] is successfully applied, it is removed from the
@@ -312,4 +326,16 @@ pub enum LeafLookup {
     Exists,
     /// Leaf does not exist (exclusion proof found).
     NonExistent,
+}
+
+/// Adds the node counts per epoch in `from` to `into`.
+#[cfg(feature = "std")]
+pub(crate) fn merge_epoch_counts(
+    mut into: HashMap<TrieNodeEpoch, usize>,
+    from: HashMap<TrieNodeEpoch, usize>,
+) -> HashMap<TrieNodeEpoch, usize> {
+    for (epoch, count) in from {
+        *into.entry(epoch).or_default() += count;
+    }
+    into
 }

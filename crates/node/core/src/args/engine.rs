@@ -54,6 +54,7 @@ pub struct DefaultEngineValues {
     cache_metrics_disabled: bool,
     slow_block_threshold: Option<Duration>,
     disable_sparse_trie_cache_pruning: bool,
+    sparse_trie_max_retained_nodes: Option<usize>,
     state_root_task_timeout: Option<String>,
     share_execution_cache_with_payload_builder: bool,
     share_sparse_trie_with_payload_builder: bool,
@@ -226,6 +227,12 @@ impl DefaultEngineValues {
         self
     }
 
+    /// Set the default number of nodes the sparse trie cache may hold before it is pruned
+    pub const fn with_sparse_trie_max_retained_nodes(mut self, v: Option<usize>) -> Self {
+        self.sparse_trie_max_retained_nodes = v;
+        self
+    }
+
     /// Set the default state root task timeout
     pub fn with_state_root_task_timeout(mut self, v: Option<String>) -> Self {
         self.state_root_task_timeout = v;
@@ -291,6 +298,7 @@ impl Default for DefaultEngineValues {
             cache_metrics_disabled: false,
             slow_block_threshold: None,
             disable_sparse_trie_cache_pruning: false,
+            sparse_trie_max_retained_nodes: None,
             state_root_task_timeout: Some("4s".to_string()),
             share_execution_cache_with_payload_builder: false,
             share_sparse_trie_with_payload_builder: false,
@@ -500,6 +508,20 @@ pub struct EngineArgs {
     #[arg(long = "engine.disable-sparse-trie-cache-pruning", default_value_t = DefaultEngineValues::get_global().disable_sparse_trie_cache_pruning)]
     pub disable_sparse_trie_cache_pruning: bool,
 
+    /// Keep the sparse trie cache across persisted blocks until it holds more than this many
+    /// account and storage trie nodes, then prune its least recently modified nodes down to three
+    /// quarters of the limit. Nodes modified within the in-memory block range are always kept.
+    ///
+    /// When not set, the cache is pruned to the in-memory block range whenever blocks are
+    /// persisted.
+    #[arg(
+        long = "engine.sparse-trie-max-retained-nodes",
+        value_name = "NODES",
+        conflicts_with = "disable_sparse_trie_cache_pruning",
+        default_value = Resettable::from(DefaultEngineValues::get_global().sparse_trie_max_retained_nodes.map(|v| v.to_string().into())),
+    )]
+    pub sparse_trie_max_retained_nodes: Option<usize>,
+
     /// Configure the timeout for the state root task before spawning a sequential fallback.
     /// If the state root task takes longer than this, a sequential computation starts in
     /// parallel and whichever finishes first is used.
@@ -621,6 +643,7 @@ impl Default for EngineArgs {
             cache_metrics_disabled,
             slow_block_threshold,
             disable_sparse_trie_cache_pruning,
+            sparse_trie_max_retained_nodes,
             state_root_task_timeout,
             share_execution_cache_with_payload_builder,
             share_sparse_trie_with_payload_builder,
@@ -655,6 +678,7 @@ impl Default for EngineArgs {
             cache_metrics_disabled,
             slow_block_threshold,
             disable_sparse_trie_cache_pruning,
+            sparse_trie_max_retained_nodes,
             state_root_task_timeout: state_root_task_timeout
                 .as_deref()
                 .map(|s| parse_duration(s).expect("valid default duration")),
@@ -762,6 +786,7 @@ impl EngineArgs {
             .without_cache_metrics(self.cache_metrics_disabled)
             .with_slow_block_threshold(self.slow_block_threshold)
             .with_disable_sparse_trie_cache_pruning(self.disable_sparse_trie_cache_pruning)
+            .with_sparse_trie_max_retained_nodes(self.sparse_trie_max_retained_nodes)
             .with_state_root_task_timeout(self.state_root_task_timeout.filter(|d| !d.is_zero()))
             .with_share_execution_cache_with_payload_builder(
                 self.share_execution_cache_with_payload_builder,
@@ -978,6 +1003,8 @@ mod tests {
             cache_metrics_disabled: true,
             slow_block_threshold: None,
             disable_sparse_trie_cache_pruning: true,
+            // conflicts with --engine.disable-sparse-trie-cache-pruning, covered by its own test
+            sparse_trie_max_retained_nodes: None,
             state_root_task_timeout: Some(Duration::from_secs(2)),
             share_execution_cache_with_payload_builder: false,
             share_sparse_trie_with_payload_builder: false,
@@ -1235,5 +1262,31 @@ mod tests {
         .args;
         assert!(args.share_sparse_trie_with_payload_builder);
         assert!(args.tree_config().share_sparse_trie_with_payload_builder());
+    }
+
+    #[test]
+    fn test_parse_sparse_trie_max_retained_nodes() {
+        let args = CommandParser::<EngineArgs>::parse_from(["reth"]).args;
+        assert_eq!(args.sparse_trie_max_retained_nodes, None);
+        assert_eq!(args.tree_config().sparse_trie_max_retained_nodes(), None);
+
+        let args = CommandParser::<EngineArgs>::parse_from([
+            "reth",
+            "--engine.sparse-trie-max-retained-nodes",
+            "1000000",
+        ])
+        .args;
+        assert_eq!(args.sparse_trie_max_retained_nodes, Some(1_000_000));
+        assert_eq!(args.tree_config().sparse_trie_max_retained_nodes(), Some(1_000_000));
+
+        let Err(err) = CommandParser::<EngineArgs>::try_parse_from([
+            "reth",
+            "--engine.sparse-trie-max-retained-nodes",
+            "1000000",
+            "--engine.disable-sparse-trie-cache-pruning",
+        ]) else {
+            panic!("a node limit must conflict with disabled pruning")
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }
