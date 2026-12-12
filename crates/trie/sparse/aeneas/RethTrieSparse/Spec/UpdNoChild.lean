@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.UpdLeaf
+import RethTrieSparse.Spec.UpdInv
 
 /-! # Leaf updates on the arena: a new child in an empty branch slot
 
@@ -422,7 +422,8 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
     (hcap : a.free.val ≠ [] ∨ a.nodes.val.length < TAG)
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value (.NoChild nib) ⦃ r =>
-      Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
+      Wf r.2.1 ∧ SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧
+        ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
         (Canonical t → Canonical t') ⦄ := by
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, rfl, htb⟩ := hout
   have hlt : e.path_len.val + (shortKeyOf nod).length < fp.nibbles.length := (List.getElem?_eq_some_iff.mp hx).1
@@ -598,11 +599,12 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   have hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles := by
     rw [hpath, commonPrefix_self]; exact hinv.base_le
   apply spec_bind (seek_spec _ hwf3 hok3 root base c fp hinv3 hbase)
-  rintro ⟨res, c', a4⟩ ⟨hwf4, -, hss4, -⟩
+  rintro ⟨res, c', a4⟩ ⟨hwf4, hok4, hss4, -⟩
   show spec (ok _) _
   rw [spec_ok]
   obtain ⟨g, t', h1, h2, h3⟩ := hroot.1
-  refine ⟨hwf4, g, t', ?_, h2, h3⟩
+  obtain ⟨hU3, hnd3⟩ := inv_nochild hok hU hnd hview hzfree hzT hn hj hB hrk hc3
+  refine ⟨hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, g, t', ?_, h2, h3⟩
   rw [hss4.subtreeAt_eq]; exact h1
 
 end reth_trie_sparse.spec
