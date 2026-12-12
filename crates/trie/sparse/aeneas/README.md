@@ -123,6 +123,13 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
 - `adopt_blinded_spec` and `mark_spec` (`Spec/Marks.lean`): adoption moves the side table and
   its free list without moving the source nodes. The new bitmap is empty; marking a handle
   sets exactly its untagged bit, including when the bitmap has to grow.
+- `sweep.sweep_blinded_spec` (`Spec/Sweep*.lean`): the full side-table sweep, including
+  truncation after the last marked slot. On the non-compacting path the free list is exactly
+  the unmarked indices below that end, in descending order. On the compacting path live RLPs
+  move to distinct positions given by their rank in the bitmap. Every branch handle is rewritten
+  accordingly, leaving revealed indices, masks and caches alone. With all referenced slots
+  marked and all marks in bounds, `sweep_blinded_sound` preserves the completed image of every
+  occupied node, handle ownership and the forest invariant.
 
 ### Leaf updates and deletions
 
@@ -229,6 +236,9 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
     range, `push_unchecked` past 64).
   - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled),
     `mem::take`, `Option`'s `?`, and the `Clone` impls of `Copy` types.
+  - Bitmap helpers model 64-bit population count and trailing zeros by testing the bits in
+    order. Vector truncation takes a prefix. Capacity is represented by length; the proof of
+    `shrink_excess_capacity` shows the result is independent of the capacity read.
   - Proof-node replacement uses an empty path and `EmptyRoot`. The error payload is erased
     to unit: only the success result occurs in the extracted subtrie reveal loop.
   - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
@@ -250,8 +260,7 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - The subtrie copying loop in `prune` is extracted, not yet proved.
 - Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
   canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
-- `NodeArena::iter`, `iter_mut` and `sweep_blinded`:
-  Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
+- `NodeArena::iter`: the shared iterator adapter is not translated.
 - The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, pruning).
 - Callers outside the model are not checked against the preconditions here.
 
@@ -287,4 +296,5 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `Spec/Decode.lean`, `Hydrate.lean`, `Reveal.lean` | decoding and opening a proof node |
 | `Spec/ProofPath.lean` … `RevealLoop.lean` | prefix order and the reveal batch |
 | `Spec/Cut.lean`, `Marks.lean` | pruning a cached edge and marking live handles |
+| `Spec/Sweep*.lean` | bitmap scans, recycling, compaction and handle relocation |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

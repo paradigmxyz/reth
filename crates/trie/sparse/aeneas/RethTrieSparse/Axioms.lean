@@ -33,6 +33,12 @@ import RethTrieSparse.Spec.ProofPair
 import RethTrieSparse.Spec.RevealLoop
 import RethTrieSparse.Spec.Cut
 import RethTrieSparse.Spec.Marks
+import RethTrieSparse.Spec.SweepBits
+import RethTrieSparse.Spec.SweepRange
+import RethTrieSparse.Spec.SweepFree
+import RethTrieSparse.Spec.SweepPack
+import RethTrieSparse.Spec.SweepRewrite
+import RethTrieSparse.Spec.Sweep
 
 /-! # The trust base of every theorem
 
@@ -417,3 +423,23 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.mark_spec' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms mark_spec
+
+/-- info: 'reth_trie_sparse.spec.sweep.collect_unmarked_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms sweep.collect_unmarked_spec
+
+/-- info: 'reth_trie_sparse.spec.sweep.pack_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms sweep.pack_spec
+
+/-- info: 'reth_trie_sparse.spec.sweep.compact_blinded_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms sweep.compact_blinded_spec
+
+/-- info: 'reth_trie_sparse.spec.sweep.sweep_blinded_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms sweep.sweep_blinded_spec
+
+/-- info: 'reth_trie_sparse.spec.sweep.sweep_blinded_sound' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms sweep.sweep_blinded_sound

@@ -117,6 +117,20 @@ axiom core.mem.take
 @[rust_fun "core::num::{u16}::count_ones"]
 axiom core.num.U16.count_ones : Std.U16 → Result Std.U32
 
+/-- [core::num::{u64}::count_ones]:
+    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 161:8-161:44; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1331:4-1355:5
+    Name pattern: [core::num::{u64}::count_ones]
+    Visibility: public -/
+@[rust_fun "core::num::{u64}::count_ones"]
+axiom core.num.U64.count_ones : Std.U64 → Result Std.U32
+
+/-- [core::num::{u64}::trailing_zeros]:
+    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 254:8-254:48; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1331:4-1355:5
+    Name pattern: [core::num::{u64}::trailing_zeros]
+    Visibility: public -/
+@[rust_fun "core::num::{u64}::trailing_zeros"]
+axiom core.num.U64.trailing_zeros : Std.U64 → Result Std.U32
+
 /-- [core::ops::range::{impl core::ops::range::RangeBounds<T> for core::ops::range::RangeFrom<T>}::end_bound]:
     Source: '/rustc/library/core/src/ops/range.rs', lines 1018:4-1018:36
     Name pattern: [core::ops::range::{core::ops::range::RangeBounds<core::ops::range::RangeFrom<@T>, @T>}::end_bound]
@@ -513,6 +527,15 @@ axiom alloc.vec.Vec.shrink_to_fit
     Visibility: public -/
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::shrink_to"]
 axiom alloc.vec.Vec.shrink_to
+  {T : Type _} (A : Type _) :
+  alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
+
+/-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
+    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
+    Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]
+    Visibility: public -/
+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
+axiom alloc.vec.Vec.truncate
   {T : Type _} (A : Type _) :
   alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
 
@@ -1074,6 +1097,16 @@ axiom smallvec.SmallVec.new
   Clause0_Item) :
   Result (smallvec.SmallVec A Clause0_Item)
 
+/-- [smallvec::{smallvec::SmallVec<A, Clause0_Item>}::len]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 1030:4-1030:30
+    Name pattern: [smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::len]
+    Visibility: public -/
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::len"]
+axiom smallvec.SmallVec.len
+  {A : Type _} {Clause0_Item : Type _} (ArrayInst : smallvec.Array A
+  Clause0_Item) :
+  smallvec.SmallVec A Clause0_Item → Result Std.Usize
+
 /-- [smallvec::{smallvec::SmallVec<A, Clause0_Item>}::push]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 1215:4-1215:42
     Name pattern: [smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::push]
@@ -1224,7 +1257,7 @@ axiom arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::Index}::fmt]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:9-263:14
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:9-281:14
     Visibility: public -/
 axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   :
@@ -1237,13 +1270,6 @@ axiom arena.blinded_proof_parent
   :
   arena.node_arena.NodeArena → arena.cursor.ArenaCursor → Result
     reth_trie_common.target_v2.ProofV2TargetParent
-
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 173:4-239:5 -/
-axiom arena.node_arena.NodeArena.sweep_blinded
-  :
-  arena.node_arena.NodeArena → arena.node_arena.BlindedMarks → Result
-    arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1237:4-1250:5 -/
@@ -1268,19 +1294,19 @@ axiom arena.node_arena.NodeArena.Insts.CoreCloneClone.clone
   : arena.node_arena.NodeArena → Result arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::Index}::clone]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:16-263:21
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:16-281:21
     Visibility: public -/
 axiom arena.node_arena.Index.Insts.CoreCloneClone.clone
   : arena.node_arena.Index → Result arena.node_arena.Index
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::BranchChild}::clone]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:9-312:14
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:9-330:14
     Visibility: public -/
 axiom arena.node_arena.BranchChild.Insts.CoreCloneClone.clone
   : arena.node_arena.BranchChild → Result arena.node_arena.BranchChild
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::BranchChild}::fmt]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 364:4-369:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 382:4-387:5
     Visibility: public -/
 axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
   :

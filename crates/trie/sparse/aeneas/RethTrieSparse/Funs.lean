@@ -473,13 +473,13 @@ def arena.nodes.ExtensionChild.revealed_index
   | arena.nodes.ExtensionChild.Blinded _ => ok none
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::Index}::get]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 278:4-280:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 296:4-298:5 -/
 def arena.node_arena.Index.get
   (self : arena.node_arena.Index) : Result Std.Usize := do
   ok (UScalar.cast .Usize self)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::ops::index::Index<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}::index]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 246:4-250:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 264:4-268:5
     Visibility: public -/
 def
   arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
@@ -756,7 +756,7 @@ def arena.nodes.ArenaSparseNode.state_mut
   | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}::eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:29-281:38
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex.eq
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -765,7 +765,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex.eq
   ok (self = other)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:29-281:38 -/
 @[reducible]
 impl_def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex :
   core.cmp.PartialEq arena.node_arena.Index arena.node_arena.Index := {
@@ -775,7 +775,7 @@ impl_def arena.node_arena.Index.Insts.CoreCmpPartialEqIndex :
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::ops::index::IndexMut<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}::index_mut]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 255:4-259:5
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 273:4-277:5
     Visibility: public -/
 def
   arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
@@ -1076,12 +1076,12 @@ def arena.nodes.ArenaSparseNode.branch_mut
     fail panic
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::BLINDED]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 317:4-317:33 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 335:4-335:33 -/
 @[global_simps, irreducible]
 def arena.node_arena.BranchChild.BLINDED : Result Std.U32 := 1#u32 <<< 31#i32
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::is_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 340:4-342:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 358:4-360:5 -/
 def arena.node_arena.BranchChild.is_blinded
   (self : arena.node_arena.BranchChild) : Result Bool := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -1089,7 +1089,7 @@ def arena.node_arena.BranchChild.is_blinded
   ok (i1 != 0#u32)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::revealed_index]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 345:4-351:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 363:4-369:5 -/
 def arena.node_arena.BranchChild.revealed_index
   (self : arena.node_arena.BranchChild) :
   Result (Option arena.node_arena.Index)
@@ -1100,7 +1100,7 @@ def arena.node_arena.BranchChild.revealed_index
   else ok (some self)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::revealed]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 324:4-327:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 342:4-345:5 -/
 def arena.node_arena.BranchChild.revealed
   (idx : arena.node_arena.Index) : Result arena.node_arena.BranchChild := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -1109,7 +1109,7 @@ def arena.node_arena.BranchChild.revealed
   ok idx
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:9-263:14 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:9-281:14 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreFmtDebug : core.fmt.Debug
   arena.node_arena.Index := {
@@ -2144,7 +2144,7 @@ def arena.node_arena.NodeArena.drain_node
     self.blinded_free)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::Index}::new]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 272:4-275:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 290:4-293:5 -/
 def arena.node_arena.Index.new
   (index : Std.Usize) : Result arena.node_arena.Index := do
   let i ← arena.node_arena.BranchChild.BLINDED
@@ -2314,7 +2314,7 @@ def traits.TrieNodeEpoch.Insts.CoreCmpPartialEqTrieNodeEpoch.eq
   ok (self = other)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::blinded_slot]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 354:4-360:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 372:4-378:5 -/
 def arena.node_arena.BranchChild.blinded_slot
   (self : arena.node_arena.BranchChild) : Result (Option Std.U32) := do
   let b ← arena.node_arena.BranchChild.is_blinded self
@@ -2333,7 +2333,7 @@ def arena.node_arena.WORD_BITS : Result Std.Usize :=
   ok (UScalar.cast .Usize core.num.U64.BITS)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BlindedMarks}::mark]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 297:4-304:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 315:4-322:5 -/
 def arena.node_arena.BlindedMarks.mark
   (self : arena.node_arena.BlindedMarks) (child : arena.node_arena.BranchChild)
   :
@@ -2361,8 +2361,473 @@ def arena.node_arena.BlindedMarks.mark
   let v1 := index_mut_back i6
   ok { words := v1 }
 
+/-- [reth_trie_sparse::arena::node_arena::shrink_excess_capacity]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 391:0-397:1 -/
+def arena.node_arena.shrink_excess_capacity
+  {T : Type _} (vec : alloc.vec.Vec T) : Result (alloc.vec.Vec T) := do
+  let i := alloc.vec.Vec.len vec
+  let i1 ← alloc.vec.Vec.capacity alloc.alloc.Global vec
+  let i2 ← i1 / 4#usize
+  if i <= i2
+  then
+    let i3 := alloc.vec.Vec.len vec
+    let i4 ← lift (Std.Usize.wrapping_mul i3 2#usize)
+    alloc.vec.Vec.shrink_to alloc.alloc.Global vec i4
+  else ok vec
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::collect_unmarked]: loop body 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 251:12-255:13 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.collect_unmarked_loop0_loop0.body
+  (idx : Std.Usize) (self : arena.node_arena.NodeArena) (unmarked : Std.U64) :
+  Result (ControlFlow (arena.node_arena.NodeArena × Std.U64)
+    arena.node_arena.NodeArena)
+  := do
+  if unmarked != 0#u64
+  then
+    let i ← lift (Std.U32.wrapping_sub core.num.U64.BITS 1#u32)
+    let i1 ← lift (core.num.U64.leading_zeros unmarked)
+    let bit ← lift (Std.U32.wrapping_sub i i1)
+    let i2 ← lift (Std.U64.wrapping_shl 1#u64 bit)
+    let unmarked1 ← lift (unmarked ^^^ i2)
+    let i3 ← lift (UScalar.cast .U32 idx)
+    let i4 ← lift (Std.U32.wrapping_mul i3 core.num.U64.BITS)
+    let i5 ← lift (Std.U32.wrapping_add i4 bit)
+    let v ← alloc.vec.Vec.push self.blinded_free i5
+    ok (cont (arena.node_arena.NodeArena.mk self.nodes self.free self.blinded
+      v, unmarked1))
+  else ok (done self)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::collect_unmarked]: loop 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 251:12-255:13 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.collect_unmarked_loop0_loop0
+  (self : arena.node_arena.NodeArena) (idx : Std.Usize) (unmarked : Std.U64) :
+  Result arena.node_arena.NodeArena
+  := do
+  loop
+    (fun (self1, unmarked1) =>
+      arena.node_arena.NodeArena.collect_unmarked_loop0_loop0.body idx self1
+      unmarked1)
+    (self, unmarked)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::collect_unmarked]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 242:8-256:9 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.collect_unmarked_loop0.body
+  (words : Slice Std.U64) (tail_bits : Std.U32)
+  (self : arena.node_arena.NodeArena) (idx : Std.Usize) :
+  Result (ControlFlow (arena.node_arena.NodeArena × Std.Usize)
+    arena.node_arena.NodeArena)
+  := do
+  if idx > 0#usize
+  then
+    let idx1 ← lift (Std.Usize.wrapping_sub idx 1#usize)
+    let i ← lift (Std.Usize.wrapping_add idx1 1#usize)
+    let i1 := Slice.len words
+    let covered ←
+      if i = i1
+      then
+        if tail_bits != 0#u32
+        then
+          do
+          let i2 ← lift (Std.U64.wrapping_shl 1#u64 tail_bits)
+          ok (Std.U64.wrapping_sub i2 1#u64)
+        else ok core.num.U64.MAX
+      else ok core.num.U64.MAX
+    let i2 ← Slice.index_usize words idx1
+    let i3 ← lift (~~~ i2)
+    let unmarked ← lift (i3 &&& covered)
+    let self1 ←
+      arena.node_arena.NodeArena.collect_unmarked_loop0_loop0 self idx1
+        unmarked
+    ok (cont (self1, idx1))
+  else ok (done self)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::collect_unmarked]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 242:8-256:9 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.collect_unmarked_loop0
+  (self : arena.node_arena.NodeArena) (words : Slice Std.U64)
+  (tail_bits : Std.U32) (idx : Std.Usize) :
+  Result arena.node_arena.NodeArena
+  := do
+  loop
+    (fun (self1, idx1) =>
+      arena.node_arena.NodeArena.collect_unmarked_loop0.body words tail_bits
+      self1 idx1)
+    (self, idx)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::collect_unmarked]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 239:4-257:5 -/
+def arena.node_arena.NodeArena.collect_unmarked
+  (self : arena.node_arena.NodeArena) (words : Slice Std.U64)
+  («end» : Std.Usize) :
+  Result arena.node_arena.NodeArena
+  := do
+  let i ← arena.node_arena.WORD_BITS
+  let i1 ← «end» % i
+  let tail_bits ← lift (UScalar.cast .U32 i1)
+  let idx := Slice.len words
+  arena.node_arena.NodeArena.collect_unmarked_loop0 self words tail_bits idx
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::blinded]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 352:4-355:5 -/
+def arena.node_arena.BranchChild.blinded
+  (slot : Std.U32) : Result arena.node_arena.BranchChild := do
+  let i ← arena.node_arena.BranchChild.BLINDED
+  let i1 ← lift (slot &&& i)
+  massert (i1 = 0#u32)
+  let i2 ← lift (slot ||| i)
+  ok i2
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop body 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 207:12-212:13 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.compact_blinded_loop0_loop0.body
+  (idx : Std.Usize) (self : arena.node_arena.NodeArena) (next : Std.Usize)
+  (marked : Std.U64) :
+  Result (ControlFlow (arena.node_arena.NodeArena × Std.Usize × Std.U64)
+    (arena.node_arena.NodeArena × Std.Usize))
+  := do
+  if marked != 0#u64
+  then
+    let i ← arena.node_arena.WORD_BITS
+    let i1 ← lift (Std.Usize.wrapping_mul idx i)
+    let i2 ← core.num.U64.trailing_zeros marked
+    let i3 ← lift (UScalar.cast .Usize i2)
+    let slot ← lift (Std.Usize.wrapping_add i1 i3)
+    let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut self.blinded)
+    let s1 ← core.slice.Slice.swap s next slot
+    let next1 ← lift (Std.Usize.wrapping_add next 1#usize)
+    let i4 ← lift (Std.U64.wrapping_sub marked 1#u64)
+    let marked1 ← lift (marked &&& i4)
+    let v := deref_mut_back s1
+    ok (cont (arena.node_arena.NodeArena.mk self.nodes self.free v
+      self.blinded_free, next1, marked1))
+  else ok (done (self, next))
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 207:12-212:13 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.compact_blinded_loop0_loop0
+  (self : arena.node_arena.NodeArena) (next : Std.Usize) (idx : Std.Usize)
+  (marked : Std.U64) :
+  Result (arena.node_arena.NodeArena × Std.Usize)
+  := do
+  loop
+    (fun (self1, next1, marked1) =>
+      arena.node_arena.NodeArena.compact_blinded_loop0_loop0.body idx self1
+      next1 marked1)
+    (self, next, marked)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 204:8-214:9 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.compact_blinded_loop0.body
+  (words : Slice Std.U64) (self : arena.node_arena.NodeArena)
+  (offsets : alloc.vec.Vec Std.U32) (next : Std.Usize) (idx : Std.Usize) :
+  Result (ControlFlow (arena.node_arena.NodeArena × (alloc.vec.Vec Std.U32) ×
+    Std.Usize × Std.Usize) (arena.node_arena.NodeArena × (alloc.vec.Vec
+    Std.U32) × Std.Usize))
+  := do
+  let i := Slice.len words
+  if idx < i
+  then
+    let i1 ← lift (UScalar.cast .U32 next)
+    let offsets1 ← alloc.vec.Vec.push offsets i1
+    let marked ← Slice.index_usize words idx
+    let (self1, next1) ←
+      arena.node_arena.NodeArena.compact_blinded_loop0_loop0 self next idx
+        marked
+    let idx1 ← lift (Std.Usize.wrapping_add idx 1#usize)
+    ok (cont (self1, offsets1, next1, idx1))
+  else ok (done (self, offsets, next))
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 204:8-214:9 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.compact_blinded_loop0
+  (self : arena.node_arena.NodeArena) (words : Slice Std.U64)
+  (offsets : alloc.vec.Vec Std.U32) (next : Std.Usize) (idx : Std.Usize) :
+  Result (arena.node_arena.NodeArena × (alloc.vec.Vec Std.U32) × Std.Usize)
+  := do
+  loop
+    (fun (self1, offsets1, next1, idx1) =>
+      arena.node_arena.NodeArena.compact_blinded_loop0.body words self1
+      offsets1 next1 idx1)
+    (self, offsets, next, idx)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop body 3:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 221:16-231:17 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.compact_blinded_loop1_loop0.body
+  (words : Slice Std.U64) (offsets : alloc.vec.Vec Std.U32)
+  (branch : arena.nodes.ArenaSparseNodeBranch) (d : Std.Usize) :
+  Result (ControlFlow (arena.nodes.ArenaSparseNodeBranch × Std.Usize)
+    (arena.nodes.ArenaSparseNodeState × (smallvec.SmallVec (Array
+    arena.node_arena.BranchChild 16#usize) arena.node_arena.BranchChild) ×
+    alloy_trie.mask.TrieMask × reth_trie_common.trie.BranchNodeMasks))
+  := do
+  let i ←
+    smallvec.SmallVec.len (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize) branch.children
+  if d < i
+  then
+    let bc ←
+      smallvec.SmallVec.Insts.CoreOpsIndexIndex.index
+        (Array.Insts.SmallvecArray arena.node_arena.BranchChild 16#usize)
+        (core.slice.index.SliceIndexUsizeSlice arena.node_arena.BranchChild)
+        branch.children d
+    let o ← arena.node_arena.BranchChild.blinded_slot bc
+    let sv ←
+      match o with
+      | none => ok branch.children
+      | some slot =>
+        do
+        let i1 ← lift (UScalar.cast .Usize slot)
+        let i2 ← arena.node_arena.WORD_BITS
+        let word ← i1 / i2
+        let bit ← slot % core.num.U64.BITS
+        let i3 ← Slice.index_usize words word
+        let i4 ← lift (Std.U64.wrapping_shl 1#u64 bit)
+        let i5 ← lift (Std.U64.wrapping_sub i4 1#u64)
+        let preceding ← lift (i3 &&& i5)
+        let i6 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U32)
+            offsets word
+        let i7 ← core.num.U64.count_ones preceding
+        let i8 ← lift (Std.U32.wrapping_add i6 i7)
+        let bc1 ← arena.node_arena.BranchChild.blinded i8
+        let (_, index_mut_back) ←
+          smallvec.SmallVec.Insts.CoreOpsIndexIndexMut.index_mut
+            (Array.Insts.SmallvecArray arena.node_arena.BranchChild 16#usize)
+            (core.slice.index.SliceIndexUsizeSlice
+            arena.node_arena.BranchChild) branch.children d
+        ok (index_mut_back bc1)
+    let d1 ← lift (Std.Usize.wrapping_add d 1#usize)
+    ok (cont ({ branch with children := sv }, d1))
+  else
+    ok (done (branch.state, branch.children, branch.state_mask,
+      branch.branch_masks))
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop 3:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 221:16-231:17 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.compact_blinded_loop1_loop0
+  (words : Slice Std.U64) (offsets : alloc.vec.Vec Std.U32)
+  (branch : arena.nodes.ArenaSparseNodeBranch) (d : Std.Usize) :
+  Result (arena.nodes.ArenaSparseNodeState × (smallvec.SmallVec (Array
+    arena.node_arena.BranchChild 16#usize) arena.node_arena.BranchChild) ×
+    alloy_trie.mask.TrieMask × reth_trie_common.trie.BranchNodeMasks)
+  := do
+  loop
+    (fun (branch1, d1) =>
+      arena.node_arena.NodeArena.compact_blinded_loop1_loop0.body words offsets
+      branch1 d1)
+    (branch, d)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop body 2:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 218:8-234:9 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.compact_blinded_loop1.body
+  (words : Slice Std.U64) (offsets : alloc.vec.Vec Std.U32)
+  (v : alloc.vec.Vec arena.nodes.ArenaSparseNode) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec arena.nodes.ArenaSparseNode) ×
+    Std.Usize) (alloc.vec.Vec arena.nodes.ArenaSparseNode))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let (asn, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        arena.nodes.ArenaSparseNode) v i
+    match asn with
+    | arena.nodes.ArenaSparseNode.EmptyRoot _ =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back asn
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.Branch branch =>
+      let (asns, sv, tm, bnm) ←
+        arena.node_arena.NodeArena.compact_blinded_loop1_loop0 words offsets
+          branch 0#usize
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 :=
+        index_mut_back (arena.nodes.ArenaSparseNode.Branch
+          {
+            state := asns,
+            children := sv,
+            state_mask := tm,
+            branch_masks := bnm
+          })
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.Extension _ _ _ =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back asn
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.Leaf _ _ _ =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back asn
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.Subtrie _ =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back asn
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.TakenSubtrie =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back arena.nodes.ArenaSparseNode.TakenSubtrie
+      ok (cont (v1, i2))
+    | arena.nodes.ArenaSparseNode.Free =>
+      let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
+      let v1 := index_mut_back arena.nodes.ArenaSparseNode.Free
+      ok (cont (v1, i2))
+  else ok (done v)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]: loop 2:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 218:8-234:9 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.compact_blinded_loop1
+  (v : alloc.vec.Vec arena.nodes.ArenaSparseNode) (words : Slice Std.U64)
+  (offsets : alloc.vec.Vec Std.U32) (i : Std.Usize) :
+  Result (alloc.vec.Vec arena.nodes.ArenaSparseNode)
+  := do
+  loop
+    (fun (v1, i1) => arena.node_arena.NodeArena.compact_blinded_loop1.body
+      words offsets v1 i1)
+    (v, i)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::compact_blinded]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 199:4-235:5 -/
+def arena.node_arena.NodeArena.compact_blinded
+  (self : arena.node_arena.NodeArena) (words : Slice Std.U64) :
+  Result arena.node_arena.NodeArena
+  := do
+  let i := Slice.len words
+  let offsets := alloc.vec.Vec.with_capacity Std.U32 i
+  let (self1, offsets1, next) ←
+    arena.node_arena.NodeArena.compact_blinded_loop0 self words offsets 0#usize
+      0#usize
+  let v ← alloc.vec.Vec.truncate alloc.alloc.Global self1.blinded next
+  let v1 ←
+    arena.node_arena.NodeArena.compact_blinded_loop1 self1.nodes words offsets1
+      0#usize
+  ok (arena.node_arena.NodeArena.mk v1 self1.free v self1.blinded_free)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 169:8-171:9 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.sweep_blinded_loop0.body
+  (words : alloc.vec.Vec Std.U64) (word_count : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if word_count > 0#usize
+  then
+    let i ← lift (Std.Usize.wrapping_sub word_count 1#usize)
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) words
+        i
+    if i1 = 0#u64
+    then
+      let word_count1 ← lift (Std.Usize.wrapping_sub word_count 1#usize)
+      ok (cont word_count1)
+    else ok (done word_count)
+  else ok (done word_count)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 169:8-171:9 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.sweep_blinded_loop0
+  (words : alloc.vec.Vec Std.U64) (word_count : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun word_count1 => arena.node_arena.NodeArena.sweep_blinded_loop0.body
+      words word_count1)
+    word_count
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]: loop body 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 184:8-187:9 -/
+@[rust_loop_body]
+def arena.node_arena.NodeArena.sweep_blinded_loop1.body
+  (words : Slice Std.U64) (live_count : Std.Usize) (idx : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i := Slice.len words
+  if idx < i
+  then
+    let i1 ← Slice.index_usize words idx
+    let i2 ← core.num.U64.count_ones i1
+    let i3 ← lift (UScalar.cast .Usize i2)
+    let live_count1 ← lift (Std.Usize.wrapping_add live_count i3)
+    let idx1 ← lift (Std.Usize.wrapping_add idx 1#usize)
+    ok (cont (live_count1, idx1))
+  else ok (done live_count)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]: loop 1:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 184:8-187:9 -/
+@[rust_loop]
+def arena.node_arena.NodeArena.sweep_blinded_loop1
+  (words : Slice Std.U64) (live_count : Std.Usize) (idx : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (live_count1, idx1) =>
+      arena.node_arena.NodeArena.sweep_blinded_loop1.body words live_count1
+      idx1)
+    (live_count, idx)
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 164:4-196:5 -/
+def arena.node_arena.NodeArena.sweep_blinded
+  (self : arena.node_arena.NodeArena) (marks : arena.node_arena.BlindedMarks) :
+  Result arena.node_arena.NodeArena
+  := do
+  let word_count := alloc.vec.Vec.len marks.words
+  let word_count1 ←
+    arena.node_arena.NodeArena.sweep_blinded_loop0 marks.words word_count
+  let «end» ←
+    if word_count1 = 0#usize
+    then ok 0#usize
+    else
+      do
+      let i ← arena.node_arena.WORD_BITS
+      let i1 ← lift (Std.Usize.wrapping_mul word_count1 i)
+      let i2 ← lift (Std.Usize.wrapping_sub word_count1 1#usize)
+      let i3 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+          marks.words i2
+      let i4 ← lift (core.num.U64.leading_zeros i3)
+      let i5 ← lift (UScalar.cast .Usize i4)
+      ok (Std.Usize.wrapping_sub i1 i5)
+  let v ← alloc.vec.Vec.truncate alloc.alloc.Global self.blinded «end»
+  let v1 ← alloc.vec.Vec.clear alloc.alloc.Global self.blinded_free
+  let words ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexRangeToUsizeSlice Std.U64)
+      marks.words { «end» := word_count1 }
+  let live_count ←
+    arena.node_arena.NodeArena.sweep_blinded_loop1 words 0#usize 0#usize
+  let self1 ←
+    if «end» > 0#usize
+    then
+      do
+      let i ← «end» / 4#usize
+      if live_count <= i
+      then
+        arena.node_arena.NodeArena.compact_blinded
+          (arena.node_arena.NodeArena.mk self.nodes self.free v v1) words
+      else
+        arena.node_arena.NodeArena.collect_unmarked
+          (arena.node_arena.NodeArena.mk self.nodes self.free v v1) words
+          «end»
+    else
+      arena.node_arena.NodeArena.collect_unmarked
+        (arena.node_arena.NodeArena.mk self.nodes self.free v v1) words «end»
+  let v2 ← arena.node_arena.shrink_excess_capacity self1.blinded
+  let v3 ← arena.node_arena.shrink_excess_capacity self1.blinded_free
+  ok (arena.node_arena.NodeArena.mk self1.nodes self1.free v2 v3)
+
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::adopt_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 163:4-168:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 154:4-159:5 -/
 def arena.node_arena.NodeArena.adopt_blinded
   (self : arena.node_arena.NodeArena) (src : arena.node_arena.NodeArena) :
   Result (arena.node_arena.BlindedMarks × arena.node_arena.NodeArena ×
@@ -2382,24 +2847,14 @@ def arena.node_arena.NodeArena.adopt_blinded
     arena.node_arena.NodeArena.mk src.nodes src.free v1 v3)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::shrink_nodes_to_fit]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 153:4-155:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 144:4-146:5 -/
 def arena.node_arena.NodeArena.shrink_nodes_to_fit
   (self : arena.node_arena.NodeArena) : Result arena.node_arena.NodeArena := do
   let v ← alloc.vec.Vec.shrink_to_fit alloc.alloc.Global self.nodes
   ok (arena.node_arena.NodeArena.mk v self.free self.blinded self.blinded_free)
 
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BranchChild}::blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 334:4-337:5 -/
-def arena.node_arena.BranchChild.blinded
-  (slot : Std.U32) : Result arena.node_arena.BranchChild := do
-  let i ← arena.node_arena.BranchChild.BLINDED
-  let i1 ← lift (slot &&& i)
-  massert (i1 = 0#u32)
-  let i2 ← lift (slot ||| i)
-  ok i2
-
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::insert_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 119:4-130:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 110:4-121:5 -/
 def arena.node_arena.NodeArena.insert_blinded
   (self : arena.node_arena.NodeArena) (rlp : alloy_trie.nodes.rlp.RlpNode) :
   Result (arena.node_arena.BranchChild × arena.node_arena.NodeArena)
@@ -3978,7 +4433,7 @@ def arena.nodes.ArenaSparseNode.from_proof_node
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::take_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 146:4-150:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 137:4-141:5 -/
 def arena.node_arena.NodeArena.take_blinded
   (self : arena.node_arena.NodeArena) (child : arena.node_arena.BranchChild) :
   Result (alloy_trie.nodes.rlp.RlpNode × arena.node_arena.NodeArena)
@@ -3996,7 +4451,7 @@ def arena.node_arena.NodeArena.take_blinded
   ok (rn1, arena.node_arena.NodeArena.mk self.nodes self.free v1 v)
 
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 137:4-139:5 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 128:4-130:5 -/
 def arena.node_arena.NodeArena.impl.blinded
   (self : arena.node_arena.NodeArena) (child : arena.node_arena.BranchChild) :
   Result alloy_trie.nodes.rlp.RlpNode
@@ -7147,7 +7602,7 @@ def arena.node_arena.NodeArena.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::ops::index::Index<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 242:0-251:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 260:0-269:1 -/
 @[reducible]
 def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode :
   core.ops.index.Index arena.node_arena.NodeArena arena.node_arena.Index
@@ -7157,7 +7612,7 @@ def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::ops::index::IndexMut<reth_trie_sparse::arena::node_arena::Index, reth_trie_sparse::arena::nodes::ArenaSparseNode> for reth_trie_sparse::arena::node_arena::NodeArena}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 253:0-260:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 271:0-278:1 -/
 @[reducible]
 def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode :
   core.ops.index.IndexMut arena.node_arena.NodeArena arena.node_arena.Index
@@ -7169,7 +7624,7 @@ def arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:16-263:21 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:16-281:21 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCloneClone : core.clone.Clone
   arena.node_arena.Index := {
@@ -7177,7 +7632,7 @@ def arena.node_arena.Index.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::Copy for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:23-263:27 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:23-281:27 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreMarkerCopy : core.marker.Copy
   arena.node_arena.Index := {
@@ -7185,21 +7640,21 @@ def arena.node_arena.Index.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::StructuralPartialEq for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:29-263:38 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:29-281:38 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq arena.node_arena.Index := {
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::Index}::assert_fields_are_eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:40-263:42
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:40-281:42
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpEq.assert_fields_are_eq
   (self : arena.node_arena.Index) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:40-263:42 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:40-281:42 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCmpEq : core.cmp.Eq arena.node_arena.Index
   := {
@@ -7209,7 +7664,7 @@ def arena.node_arena.Index.Insts.CoreCmpEq : core.cmp.Eq arena.node_arena.Index
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::hash::Hash for reth_trie_sparse::arena::node_arena::Index}::hash]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:44-263:48
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:44-281:48
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreHashHash.hash
   {__H : Type _} (corehashHasherInst : core.hash.Hasher __H)
@@ -7219,7 +7674,7 @@ def arena.node_arena.Index.Insts.CoreHashHash.hash
   U32.Insts.CoreHashHash.hash corehashHasherInst self state
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::hash::Hash for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:44-263:48 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:44-281:48 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreHashHash : core.hash.Hash
   arena.node_arena.Index := {
@@ -7228,7 +7683,7 @@ def arena.node_arena.Index.Insts.CoreHashHash : core.hash.Hash
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Ord for reth_trie_sparse::arena::node_arena::Index}::cmp]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:62-263:65
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:62-281:65
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpOrd.cmp
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -7237,7 +7692,7 @@ def arena.node_arena.Index.Insts.CoreCmpOrd.cmp
   ok (core.cmp.impls.OrdU32.cmp self other)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialOrd<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}::partial_cmp]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:50-263:60
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:50-281:60
     Visibility: public -/
 def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex.partial_cmp
   (self : arena.node_arena.Index) (other : arena.node_arena.Index) :
@@ -7247,7 +7702,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex.partial_cmp
   ok (some o)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialOrd<reth_trie_sparse::arena::node_arena::Index> for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:50-263:60 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:50-281:60 -/
 @[reducible]
 def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex : core.cmp.PartialOrd
   arena.node_arena.Index arena.node_arena.Index := {
@@ -7257,7 +7712,7 @@ def arena.node_arena.Index.Insts.CoreCmpPartialOrdIndex : core.cmp.PartialOrd
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Ord for reth_trie_sparse::arena::node_arena::Index}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:62-263:65 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 281:62-281:65 -/
 @[reducible]
 impl_def arena.node_arena.Index.Insts.CoreCmpOrd : core.cmp.Ord
   arena.node_arena.Index := {
@@ -7268,7 +7723,7 @@ impl_def arena.node_arena.Index.Insts.CoreCmpOrd : core.cmp.Ord
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:9-312:14 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:9-330:14 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreCloneClone : core.clone.Clone
   arena.node_arena.BranchChild := {
@@ -7276,7 +7731,7 @@ def arena.node_arena.BranchChild.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::Copy for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:16-312:20 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:16-330:20 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreMarkerCopy : core.marker.Copy
   arena.node_arena.BranchChild := {
@@ -7284,7 +7739,7 @@ def arena.node_arena.BranchChild.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::BranchChild> for reth_trie_sparse::arena::node_arena::BranchChild}::eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:22-330:31
     Visibility: public -/
 def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild.eq
   (self : arena.node_arena.BranchChild) (other : arena.node_arena.BranchChild)
@@ -7294,7 +7749,7 @@ def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild.eq
   ok (self = other)
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::PartialEq<reth_trie_sparse::arena::node_arena::BranchChild> for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:22-330:31 -/
 @[reducible]
 impl_def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild :
   core.cmp.PartialEq arena.node_arena.BranchChild arena.node_arena.BranchChild
@@ -7305,21 +7760,21 @@ impl_def arena.node_arena.BranchChild.Insts.CoreCmpPartialEqBranchChild :
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::marker::StructuralPartialEq for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:22-312:31 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:22-330:31 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq arena.node_arena.BranchChild := {
 }
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::BranchChild}::assert_fields_are_eq]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:33-312:35
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:33-330:35
     Visibility: public -/
 def arena.node_arena.BranchChild.Insts.CoreCmpEq.assert_fields_are_eq
   (self : arena.node_arena.BranchChild) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::cmp::Eq for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:33-312:35 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 330:33-330:35 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreCmpEq : core.cmp.Eq
   arena.node_arena.BranchChild := {
@@ -7330,25 +7785,11 @@ def arena.node_arena.BranchChild.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::BranchChild}]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 363:0-370:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 381:0-388:1 -/
 @[reducible]
 def arena.node_arena.BranchChild.Insts.CoreFmtDebug : core.fmt.Debug
   arena.node_arena.BranchChild := {
   fmt := arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
 }
-
-/-- [reth_trie_sparse::arena::node_arena::shrink_excess_capacity]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 373:0-379:1 -/
-def arena.node_arena.shrink_excess_capacity
-  {T : Type _} (vec : alloc.vec.Vec T) : Result (alloc.vec.Vec T) := do
-  let i := alloc.vec.Vec.len vec
-  let i1 ← alloc.vec.Vec.capacity alloc.alloc.Global vec
-  let i2 ← i1 / 4#usize
-  if i <= i2
-  then
-    let i3 := alloc.vec.Vec.len vec
-    let i4 ← lift (Std.Usize.wrapping_mul i3 2#usize)
-    alloc.vec.Vec.shrink_to alloc.alloc.Global vec i4
-  else ok vec
 
 end reth_trie_sparse

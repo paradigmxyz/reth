@@ -10,7 +10,7 @@ out=$(mktemp -d)
 cp "$root/Cargo.lock" "$out/Cargo.lock"
 trap 'cp "$out/Cargo.lock" "$root/Cargo.lock"; rm -rf "$out"' EXIT
 
-# Iterator adapters over nested borrows do not translate. Keep the sweep opaque.
+# The shared iterator uses adapters over nested borrows.
 m='crate::arena::node_arena::_'
 
 cd "$here/.."
@@ -40,8 +40,7 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --opaque 'crate::arena::blinded_proof_parent' \
   --opaque '{impl core::fmt::Debug for _}' \
   --opaque '{impl core::clone::Clone for _}' \
-  --exclude "$m::iter" --exclude "$m::iter_mut" \
-  --opaque "$m::sweep_blinded" \
+  --exclude "$m::iter" \
   -- -p reth-trie-sparse --config "patch.crates-io.tracing.path=\"$here/stubs/tracing\""
 
 aeneas -backend lean -dest "$out/lean" -split-files -no-progress-bar -abort-on-error -filter-trait-methods \

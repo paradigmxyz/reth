@@ -44,3 +44,9 @@ import RethTrieSparse.Spec.ProofPair
 import RethTrieSparse.Spec.RevealLoop
 import RethTrieSparse.Spec.Cut
 import RethTrieSparse.Spec.Marks
+import RethTrieSparse.Spec.SweepBits
+import RethTrieSparse.Spec.SweepRange
+import RethTrieSparse.Spec.SweepFree
+import RethTrieSparse.Spec.SweepPack
+import RethTrieSparse.Spec.SweepRewrite
+import RethTrieSparse.Spec.Sweep

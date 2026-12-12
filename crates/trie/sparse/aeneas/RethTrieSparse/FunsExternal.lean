@@ -114,7 +114,7 @@ def Slice.Insts.CoreConvertAsRefSlice.as_ref {T : Type _} (s : Slice T) : Result
 
 /-- Capacity is not modelled: it only decides when memory is released. -/
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::capacity"]
-axiom alloc.vec.Vec.capacity {T : Type _} (A : Type _) : alloc.vec.Vec T → Result Std.Usize
+def alloc.vec.Vec.capacity {T : Type _} (A : Type _) (v : alloc.vec.Vec T) : Result Std.Usize := ok v.len
 
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::shrink_to_fit"]
 def alloc.vec.Vec.shrink_to_fit {T : Type _} (A : Type _) (v : alloc.vec.Vec T) :
@@ -638,13 +638,6 @@ axiom arena.node_arena.NodeArena.Insts.CoreFmtDebug.fmt
 axiom arena.node_arena.NodeArena.Insts.CoreCloneClone.clone
   : arena.node_arena.NodeArena → Result arena.node_arena.NodeArena
 
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 168:4-234:5 -/
-axiom arena.node_arena.NodeArena.sweep_blinded
-  :
-  arena.node_arena.NodeArena → arena.node_arena.BlindedMarks → Result
-    arena.node_arena.NodeArena
-
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::Index}::fmt]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 258:9-258:14
     Visibility: public -/
@@ -945,3 +938,25 @@ def smallvec.SmallVec.Insts.CoreOpsIndexIndexMut.index_mut {A I T U : Type}
     (v : smallvec.SmallVec A T) (i : I) : Result (U × (U → smallvec.SmallVec A T)) := do
   let (x, back) ← inst.index_mut i v.items
   ok (x, fun y => ⟨back y⟩)
+
+/-! ## Bitmap sweep -/
+
+@[rust_fun "core::num::{u64}::count_ones"]
+def core.num.U64.count_ones (x : Std.U64) : Result Std.U32 :=
+  ok ⟨BitVec.ofNat 32 ((List.range 64).filter x.val.testBit).length⟩
+
+@[rust_fun "core::num::{u64}::trailing_zeros"]
+def core.num.U64.trailing_zeros (x : Std.U64) : Result Std.U32 :=
+  ok ⟨BitVec.ofNat 32 (((List.range 64).find? x.val.testBit).getD 64)⟩
+
+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
+def alloc.vec.Vec.truncate {T : Type _} (A : Type _) (v : alloc.vec.Vec T) (n : Std.Usize) :
+    Result (alloc.vec.Vec T) :=
+  ok (alloc.vec.Vec.from (v.val.take n.val) (by
+    have := v.property
+    rw [List.length_take]
+    omega))
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::len"]
+def smallvec.SmallVec.len {A : Type _} {T : Type _} (_ : smallvec.Array A T)
+    (v : smallvec.SmallVec A T) : Result Std.Usize := ok v.items.len

@@ -181,7 +181,7 @@ def arena.branch_child_idx.IteratorBranchChildIterPairBranchChildIdxU8.next.clos
 Unit
 
 /-- [reth_trie_sparse::arena::node_arena::Index]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 264:0-264:29 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 282:0-282:29 -/
 @[reducible]
 def arena.node_arena.Index := Std.U32
 
@@ -236,7 +236,7 @@ inductive arena.nodes.ArenaSparseNodeState where
 | Dirty : arena.nodes.ArenaSparseNodeState
 
 /-- [reth_trie_sparse::arena::node_arena::BranchChild]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 313:0-313:35 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 331:0-331:35 -/
 @[reducible]
 def arena.node_arena.BranchChild := Std.U32
 
@@ -547,7 +547,7 @@ def arena.take_extension_child.closure :=
   alloy_trie.nodes.extension.ExtensionNode
 
 /-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 287:0-289:1 -/
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 305:0-307:1 -/
 structure arena.node_arena.BlindedMarks where
   words : alloc.vec.Vec Std.U64
 
