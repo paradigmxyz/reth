@@ -4,6 +4,8 @@ mod cursor;
 #[cfg(verus_keep_ghost)]
 mod collapse_inv;
 #[cfg(verus_keep_ghost)]
+mod count_proofs;
+#[cfg(verus_keep_ghost)]
 mod kv_proofs;
 #[cfg(verus_keep_ghost)]
 mod layout_inv;
@@ -66,6 +68,11 @@ use {
         mask::{bit, popc, popc_below},
         mpt::*,
         rlp::*,
+    },
+    count_proofs::{
+        b2i, collapse_clean_leaf, dirty_count, dirty_up, head_clean_leaf, leaf_count,
+        lemma_collapse_counts, lemma_counts_at, lemma_counts_at2, lemma_dirty_up_branch,
+        lemma_dirty_up_masks, lemma_dirty_up_one, lemma_hash_counts, lemma_removed_counts, rooted,
     },
     node_arena::tag_bound,
     update_proofs::{leaves_full, lemma_hash_done, real_nodes, sub_inv},
@@ -617,6 +624,9 @@ fn record_branch_update(
         same_shape(*old(arena), *final(arena)),
         sub_inv(*old(arena), root, nibbles(base_path).len())
             ==> sub_inv(*final(arena), root, nibbles(base_path).len()),
+        rooted(*old(arena), root.slot()) ==> rooted(*final(arena), root.slot()),
+        dirty_up(*old(arena)) ==> dirty_up(*final(arena)),
+        rooted(*old(arena), root.slot()) && dirty_up(*old(arena)) ==> dirty_count(*final(arena)) == 0,
 ))]
 fn hash_trie(
     arena: &mut NodeArena,
@@ -648,6 +658,10 @@ fn hash_trie(
             lemma_ext_step(a0, *arena, dm, root, new_epoch);
             lemma_ref_eq(a0, *arena, dm, root.slot());
             lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+            if dirty_up(a0) {
+                lemma_dirty_up_one(a0, *arena, root.slot());
+            }
+            lemma_hash_counts(a0, *arena, dm, root.slot());
         }
         let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
         else {
@@ -671,6 +685,10 @@ fn hash_trie(
                     assert(a0.nodes_view().contains_key(i));
                 }
                 lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                if dirty_up(a0) {
+                    lemma_dirty_up_one(a0, *arena, root.slot());
+                }
+                lemma_hash_counts(a0, *arena, dm, root.slot());
             }
             return rlp_node;
         }
@@ -690,6 +708,10 @@ fn hash_trie(
                 }
                 lemma_ref_eq(a0, *arena, dm, root.slot());
                 lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                if dirty_up(a0) {
+                    lemma_dirty_up_one(a0, *arena, root.slot());
+                }
+                lemma_hash_counts(a0, *arena, dm, root.slot());
             }
             return rlp_node_buf.pop().expect("encode_leaf must push an RlpNode");
         }
@@ -700,6 +722,7 @@ fn hash_trie(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+                    lemma_hash_counts(a0, *arena, dm, root.slot());
                 }
                 return rlp_node;
             }
@@ -727,6 +750,7 @@ fn hash_trie(
             dm[root.slot()] == nibbles(base_path).len(),
             hash_walk(*arena, dm, root, cursor.entries(), cursor.pending_pop()),
             walk_open(*arena, cursor.entries(), cursor.pending_pop()),
+            dirty_up(a0) ==> dirty_up(*arena),
         ensures
             is_cached(arena.nodes_view()[root.slot()]),
         decreases uncached_below(*arena, tag_bound()),
@@ -790,6 +814,9 @@ fn hash_trie(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_ext_step(a1, *arena, dm, idx, new_epoch);
+                    if dirty_up(a0) {
+                        lemma_dirty_up_one(a1, *arena, idx.slot());
+                    }
                     lemma_evolves_trans(a0, a1, *arena);
                     lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
                     lemma_walk_progress(a1, *arena, idx.slot());
@@ -829,6 +856,9 @@ fn hash_trie(
             let ghost a2 = *arena;
             lemma_branch_step(a1, a2, dm, head_idx, new_epoch);
             assert(node_shape(a2, dm, head_idx.slot()));
+            if dirty_up(a0) {
+                lemma_dirty_up_branch(a1, a2, head_idx, new_epoch);
+            }
         }
         record_branch_update(
             arena,
@@ -843,6 +873,9 @@ fn hash_trie(
         proof! {
             let b = branch_idx_spec(a2, head_idx)->Some_0;
             lemma_masks_step(a2, *arena, dm, b.slot());
+            if dirty_up(a0) {
+                lemma_dirty_up_masks(a2, *arena, b.slot());
+            }
             lemma_evolves_trans(a1, a2, *arena);
             lemma_evolves_trans(a0, a1, *arena);
             lemma_hash_walk_evolves(a1, *arena, dm, root, s2);
@@ -866,6 +899,7 @@ fn hash_trie(
     proof! {
         lemma_ref_eq(a0, *arena, dm, root.slot());
         lemma_hash_done(a0, *arena, dm, root, nibbles(base_path).len());
+        lemma_hash_counts(a0, *arena, dm, root.slot());
     }
     rlp_node.clone()
 }
@@ -943,6 +977,7 @@ fn bytes_to_vec(value: &[u8]) -> Vec<u8> {
             nibbles(new_leaf_path),
             value@,
         ),
+        r == head_clean_leaf(*old(arena), *old(cursor)),
 ))]
 fn split_and_insert_leaf(
     arena: &mut NodeArena,
@@ -1191,6 +1226,7 @@ fn collapse_into_subtrie(subtrie: &mut ArenaSparseSubtrie, prefix: Nibbles, bran
         final(cursor).entries().last().plen() == old(cursor).entries().last().plen(),
         final(cursor).entries().last().next_dense() == old(cursor).entries().last().next_dense(),
         collapse_done(*old(arena), *final(arena), *old(cursor), final(cursor).entries().last().idx(), *old(root), *final(root)),
+        r == collapse_clean_leaf(*old(arena), *old(cursor)),
 ))]
 fn collapse_branch(
     arena: &mut NodeArena,
@@ -1502,6 +1538,8 @@ fn insert_leaf_child(
         r.0 == (node_state_spec(old(arena).nodes_view()[old(cursor).entries().last().idx().slot()])
             == Some(ArenaSparseNodeState::Dirty)),
         remove_done(*old(arena), *final(arena), *old(cursor), *final(cursor), *old(root), *final(root)),
+        leaf_count(*final(arena)) + 1 == leaf_count(*old(arena)),
+        dirty_count(*final(arena)) + b2i(r.0) == dirty_count(*old(arena)) + b2i(r.1),
 ))]
 fn remove_revealed_leaf(
     arena: &mut NodeArena,
@@ -1537,6 +1575,13 @@ fn remove_revealed_leaf(
         proof! {
             c0.lemma_wf();
             assert(c0.entries()[0] == c0.entries().last());
+            a0.lemma_dom_bound(head_idx.slot());
+            arena.lemma_dom_bound(root.slot());
+            if root.slot() == head_idx.slot() {
+                lemma_counts_at(a0, *arena, head_idx.slot());
+            } else {
+                lemma_counts_at2(a0, *arena, head_idx.slot(), root.slot());
+            }
         }
         return (removed_was_dirty, false);
     }
@@ -1595,6 +1640,7 @@ fn remove_revealed_leaf(
         assert(ap.nodes_view()[b].branch_spec().branch_masks == ob.branch_masks);
         assert(a1.nodes_view()[b] is Branch);
         assert(removed_from(a0, a1, c0, c1));
+        lemma_removed_counts(a0, a1, c0, c1);
     }
 
     // If the branch now has only one child, collapse it. The blinded sibling
@@ -1605,7 +1651,16 @@ fn remove_revealed_leaf(
             lemma_remove_collapse_req(a0, a1, c0, c1, dm);
             a1.lemma_room();
         }
-        collapse_branch(arena, cursor, root, updates)
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost root1 = *root;
+        }
+        let dirtied = collapse_branch(arena, cursor, root, updates);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_collapse_counts(a1, *arena, c1, cursor.entries().last().idx(), root1, *root);
+        }
+        dirtied
     } else {
         false
     };
@@ -4001,7 +4056,19 @@ struct ExArenaRequiredProof(ArenaRequiredProof);
 } // verus!
 
 /// Adds a leaf update's counter deltas to a subtrie's leaf counters.
-#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+///
+/// Verus checks that no cast or sum wraps when the counters and their sums fit in an `i64`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        *old(num_leaves) <= i64::MAX,
+        *old(num_dirty_leaves) <= i64::MAX,
+        0 <= *old(num_leaves) + deltas.num_leaves_delta <= i64::MAX,
+        0 <= *old(num_dirty_leaves) + deltas.num_dirty_leaves_delta <= i64::MAX,
+    ensures
+        *final(num_leaves) == *old(num_leaves) + deltas.num_leaves_delta,
+        *final(num_dirty_leaves) == *old(num_dirty_leaves) + deltas.num_dirty_leaves_delta,
+))]
 const fn add_counter_deltas(
     num_leaves: &mut u64,
     num_dirty_leaves: &mut u64,

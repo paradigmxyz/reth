@@ -7,7 +7,11 @@
 
 use super::{
     child_shape,
-    collapse_inv::lemma_collapse_inv,
+    collapse_inv::{lemma_collapse_inv, lemma_collapse_up},
+    count_proofs::{
+        child_of, dirty_in, is_dirty, lemma_child_moved, lemma_child_nibble, lemma_up_at,
+        lemma_up_frame, lemma_up_stack, up_at, up_ok,
+    },
     cursor::{
         branch_idx_spec, head_nibble, link_at, parent_branch_slot, stack_labeled, stack_linked,
         ArenaCursor,
@@ -459,6 +463,179 @@ pub(super) proof fn lemma_remove_step(
                 assert(c2.entries().last() == c2.entries()[0]);
                 assert(s1.last() == s1[0]);
             }
+        }
+    }
+}
+
+/// Removing a leaf below the root keeps `up_ok`: its parent branch drops it and becomes the dirty
+/// head with its entry.
+pub(super) proof fn lemma_removed_up(
+    a: NodeArena,
+    a1: NodeArena,
+    c: ArenaCursor,
+    c1: ArenaCursor,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        c.entries().len() > 1,
+        remove_req(a, c),
+        removed_from(a, a1, c, c1),
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a1, c1.entries()),
+{
+    lemma_removed_inv(a, a1, c, c1, dm, pm);
+    lemma_remove_facts(a, c, dm);
+    lemma_upd_wit(a1, c1);
+    let s = c.entries();
+    let s1 = c1.entries();
+    let t = s.len() - 1;
+    let h = s.last().idx().slot();
+    let p = s[t - 1].idx().slot();
+    let b = parent_branch_slot(a, c);
+    let ob = a.nodes_view()[b].branch_spec();
+    let nb = a1.nodes_view()[b].branch_spec();
+    assert(s[t] == s.last());
+    assert(s1[t - 1] == s1.last());
+    assert(stack_labeled(a, s, dm));
+    assert(stack_labeled(a1, s1, upd_wit(a1, c1).0));
+    assert(link_at(a, c, t));
+    assert(entry_has(a, s[t], h));
+    assert(entry_has(a, s[t - 1], p));
+    assert(entry_has(a, s[t - 1], b));
+    assert(entry_has(a, s[0], s[0].idx().slot()));
+    assert(entry_dirty(a1, s1.last()));
+    lemma_up_stack(a1, c1);
+    let m = |x: nat| on_stack(a, s, x);
+    assert(nodes_outside(a, a1, m));
+    // An entry below the head keeps its branch.
+    assert forall|j: int, i: nat| 0 <= j < t && #[trigger] entry_has(a, s[j], i) implies entry_has(a1, s1[j], i) by {
+        assert(s1[j] == s[j]);
+        let q = s[j].idx().slot();
+        assert(a.nodes_view().contains_key(q));
+        assert(q != h);
+        if q != p && q != b {
+            assert(a1.nodes_view()[q] == a.nodes_view()[q]);
+        }
+    }
+    assert forall|q: nat, x: nat| #[trigger] child_of(a, q, x) && a.nodes_view().contains_key(q) && m(q)
+        && a.nodes_view().contains_key(x) && !m(x)
+        && (dirty_in(a, x) ==> is_dirty(a, q) || stale_ok(a, s, q)) implies up_at(a1, s1, x) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], q);
+        if q == b {
+            assert(node_shape(a, dm, b));
+            let j0 = lemma_child_nibble(a, b, x);
+            a.lemma_dom_bound(h);
+            BranchChild::lemma_revealed_spec(s.last().idx());
+            assert(j0 != head_nibble(c));
+            assert(nb.child_at(j0) == ob.child_at(j0));
+            lemma_child_moved(a, b, a1, b, x, j0);
+            lemma_up_at(a1, s1, x, b);
+        } else if q == p {
+            assert(a.nodes_view()[p] is Extension);
+            assert(x == b);
+        } else {
+            assert(q != h);
+            assert(j < t - 1);
+            assert(a1.nodes_view()[q] == a.nodes_view()[q]);
+            assert(child_of(a1, q, x));
+            assert(entry_has(a1, s1[j], q));
+            assert(stale_ok(a1, s1, q));
+            lemma_up_at(a1, s1, x, q);
+        }
+    }
+    assert forall|x: nat| #[trigger] a1.nodes_view().contains_key(x) && m(x) && x != s1[0].idx().slot()
+        implies up_at(a1, s1, x) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], x);
+        assert(j != t);
+        assert(entry_has(a1, s1[j], x));
+        assert(on_stack(a1, s1, x));
+    }
+    assert(s1[0] == s[0]);
+    lemma_up_frame(a, a1, s, s1, m);
+}
+
+/// Removing the root leaf keeps `up_ok`: the new empty root is the only node that hangs nowhere.
+pub(super) proof fn lemma_remove_root_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, root2: Index)
+    requires
+        c.entries().len() == 1,
+        ({
+            let h = c.entries().last().idx().slot();
+            &&& a2.blinded_view() =~= a.blinded_view()
+            &&& a2.nodes_view().dom() =~= a.nodes_view().dom().remove(h).insert(root2.slot())
+            &&& a.nodes_view().contains_key(h)
+            &&& a.nodes_view()[h] is Leaf
+            &&& forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && i != root2.slot()
+                ==> a2.nodes_view()[i] == a.nodes_view()[i]
+            &&& root2.slot() == h || !a.nodes_view().contains_key(root2.slot())
+        }),
+        c2.entries().len() == 1,
+        c2.entries()[0].idx() == root2,
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c2.entries()),
+{
+    let s = c.entries();
+    let s2 = c2.entries();
+    let h = s.last().idx().slot();
+    let r = root2.slot();
+    assert(s[0] == s.last());
+    let m = |x: nat| x == h || x == r;
+    assert forall|i: nat| #[trigger] on_stack(a, s, i) implies m(i) by {
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], i);
+        assert(j == 0);
+    }
+    assert forall|i: nat| #[trigger] a.nodes_view().contains_key(i) && !m(i)
+        implies a2.nodes_view().contains_key(i) && a2.nodes_view()[i] == a.nodes_view()[i] by {
+        assert(a2.nodes_view().dom().contains(i));
+    }
+    assert forall|i: nat| #[trigger] a2.nodes_view().contains_key(i) && !m(i) implies a.nodes_view().contains_key(i) by {
+        assert(a2.nodes_view().dom().contains(i));
+    }
+    assert(nodes_outside(a, a2, m));
+    lemma_up_frame(a, a2, s, s2, m);
+}
+
+/// `remove_revealed_leaf` keeps `up_ok`.
+pub(super) proof fn lemma_remove_step_up(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    c2: ArenaCursor,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    root: Index,
+    root2: Index,
+)
+    requires
+        upd_inv(a, c, dm, pm),
+        remove_req(a, c),
+        super::no_subtrie_sibling(a, c),
+        c.entries()[0].idx() == root,
+        a2.wf(),
+        a2.blinded_view() =~= a.blinded_view(),
+        remove_done(a, a2, c, c2, root, root2),
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c2.entries()),
+{
+    let s = c.entries();
+    if s.len() == 1 {
+        assert(s[0] == s.last());
+        lemma_remove_root_up(a, a2, c, c2, root2);
+    } else {
+        let (a1, c1) = choose|a1: NodeArena, c1: ArenaCursor| #[trigger] removed_from(a, a1, c, c1)
+            && remove_tail(a, a1, a2, c, c1, c2, root, root2);
+        lemma_removed_inv(a, a1, c, c1, dm, pm);
+        lemma_removed_up(a, a1, c, c1, dm, pm);
+        if popc(a1.nodes_view()[parent_branch_slot(a, c)].branch_spec().state_mask@) == 1 {
+            lemma_upd_wit(a1, c1);
+            let dm1 = upd_wit(a1, c1).0;
+            let pm1 = upd_wit(a1, c1).1;
+            super::lemma_remove_collapse_req(a, a1, c, c1, dm);
+            lemma_collapse_up(a1, a2, c1, c2, dm1, pm1, root, root2);
         }
     }
 }

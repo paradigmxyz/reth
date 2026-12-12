@@ -24,6 +24,11 @@ use tracing::trace;
 #[cfg(verus_keep_ghost)]
 use {
     super::{
+        count_proofs::{
+            dirty_count, dirty_up, leaf_count, lemma_counts_at, lemma_counts_bound,
+            lemma_same_leaves_counts, lemma_split_counts, lemma_up_end, lemma_up_start, rooted,
+            up_ok,
+        },
         cursor::{
             branch_idx_spec, ext_key_len, head_linked, head_nibble, link_at, parent_branch_slot,
         },
@@ -35,8 +40,10 @@ use {
         },
         layout_inv::{lemma_homog_no_sibling, lemma_homog_remove, sib_homog},
         leaf_inv::{lemma_empty_root_inv, lemma_insert_child_inv, lemma_update_value_inv},
+        leaf_inv::{lemma_empty_root_up, lemma_insert_child_up, lemma_update_value_up},
         node_shape,
         remove_inv::lemma_remove_step,
+        remove_inv::lemma_remove_step_up,
         remove_req,
         root_proofs::{
             canon, hid_ok, lemma_canon_insert, lemma_canon_leaf_at, lemma_canon_remove,
@@ -44,6 +51,7 @@ use {
         },
         short_key_of,
         split_inv::lemma_split_inv,
+        split_inv::lemma_split_up,
         split_req, trie_shape,
         update_proofs::{
             leaves_full, lemma_drained_sub, lemma_reset_inv, lemma_upd_some, lemma_upd_wit,
@@ -339,6 +347,9 @@ proof fn lemma_split_pre(a: NodeArena, c: ArenaCursor, dm: IMap<nat, nat>, pm: I
         final(cursor).path_spec() == *full_path,
         final(cursor).entries()[0].idx() == *final(root),
         final(cursor).entries()[0].plen() == old(cursor).entries()[0].plen(),
+        leaf_count(*final(arena)) == leaf_count(*old(arena)) + r.1.num_leaves_delta,
+        dirty_count(*final(arena)) == dirty_count(*old(arena)) + r.1.num_dirty_leaves_delta,
+        up_ok(*old(arena), old(cursor).entries()) ==> up_ok(*final(arena), final(cursor).entries()),
 ))]
 pub(super) fn upsert_leaf_at(
     arena: &mut NodeArena,
@@ -371,6 +382,9 @@ pub(super) fn upsert_leaf_at(
             proof! {
                 lemma_canon_leaf_at(a0, *arena, head_idx.slot());
                 lemma_empty_root_inv(a0, *arena, c0, dm, pm);
+                if up_ok(a0, c0.entries()) {
+                    lemma_empty_root_up(a0, *arena, c0, dm, pm);
+                }
                 lemma_upd_some(*arena, *cursor, dm, pm);
                 lemma_head_op_on_path(a0, *arena, c0, dm, pm);
                 let n = c0.entries().len();
@@ -383,6 +397,8 @@ pub(super) fn upsert_leaf_at(
                 }
                 lemma_lift_req_simple(a0, *arena, c0, dm, pm, n - 1);
                 lemma_lift(a0, *arena, c0, dm, pm, n - 1, c0.entries()[n - 1].idx(), Ok(Some(value@)), 0);
+                a0.lemma_dom_bound(h);
+                lemma_counts_at(a0, *arena, h);
             }
             (
                 UpsertLeafResult::NewLeaf,
@@ -396,6 +412,9 @@ pub(super) fn upsert_leaf_at(
             proof! {
                 lemma_canon_leaf_at(a0, *arena, h);
                 lemma_update_value_inv(a0, *arena, c0, dm, pm);
+                if up_ok(a0, c0.entries()) {
+                    lemma_update_value_up(a0, *arena, c0, dm, pm);
+                }
                 lemma_upd_some(*arena, *cursor, dm, pm);
                 lemma_head_op_on_path(a0, *arena, c0, dm, pm);
                 let n = c0.entries().len();
@@ -407,6 +426,8 @@ pub(super) fn upsert_leaf_at(
                 }
                 lemma_lift_req_simple(a0, *arena, c0, dm, pm, n - 1);
                 lemma_lift(a0, *arena, c0, dm, pm, n - 1, c0.entries()[n - 1].idx(), Ok(Some(value@)), 0);
+                a0.lemma_dom_bound(h);
+                lemma_counts_at(a0, *arena, h);
             }
             (
                 UpsertLeafResult::Updated,
@@ -428,6 +449,9 @@ pub(super) fn upsert_leaf_at(
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_split_inv(a0, *arena, c0, *cursor, dm, pm, nibbles(full_path_from_head), value@, *old(root), *root);
+                if up_ok(a0, c0.entries()) {
+                    lemma_split_up(a0, *arena, c0, *cursor, dm, pm, nibbles(full_path_from_head), value@, *old(root), *root);
+                }
                 lemma_split_on_path(a0, *arena, c0, *cursor, dm, pm, cursor.entries().last().idx(), *old(root), *root,
                     nibbles(full_path_from_head), value@);
                 let n = c0.entries().len();
@@ -437,6 +461,8 @@ pub(super) fn upsert_leaf_at(
                 lemma_split_look(a0, *arena, c0, dm, pm, cursor.entries().last().idx(), *old(root), *root, value@);
                 lemma_split_lift_req(a0, *arena, c0, dm, pm, cursor.entries().last().idx(), *old(root), *root, value@);
                 lemma_lift(a0, *arena, c0, dm, pm, n - 1, cursor.entries().last().idx(), Ok(Some(value@)), 0);
+                lemma_split_counts(a0, *arena, c0, cursor.entries().last().idx(), *old(root), *root,
+                    nibbles(full_path_from_head), value@);
             }
             let result = if cursor.depth() >= 1 {
                 UpsertLeafResult::NewChild
@@ -461,7 +487,12 @@ pub(super) fn upsert_leaf_at(
                 lemma_canon_insert(a0, *arena, h, branch_idx_spec(a0, c0.entries().last().idx())->Some_0.slot(),
                     _new_leaf.slot(), child_nibble as nat);
                 lemma_insert_child_inv(a0, *arena, c0, dm, pm, child_nibble, _new_leaf, leaf_key);
+                if up_ok(a0, c0.entries()) {
+                    lemma_insert_child_up(a0, *arena, c0, dm, pm, child_nibble, _new_leaf, leaf_key);
+                }
                 lemma_head_op_on_path(a0, *arena, c0, dm, pm);
+                arena.lemma_dom_bound(_new_leaf.slot());
+                lemma_counts_at(a0, *arena, _new_leaf.slot());
             }
             #[cfg(verus_keep_ghost)]
             proof_decl! {
@@ -490,6 +521,7 @@ pub(super) fn upsert_leaf_at(
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_canon_same(a_ins, *arena);
+                lemma_same_leaves_counts(a_ins, *arena);
                 assert forall|r: Seq<u8>| #[trigger] look(*arena, old(root).slot(), r) == look(a_ins, old(root).slot(), r) by {
                     lemma_look_shape(a_ins, *arena, old(root).slot(), r);
                 }
@@ -545,6 +577,13 @@ pub(super) fn upsert_leaf_at(
             == nibbles(*full_path).take(old(cursor).entries()[0].plen() as int),
         final(cursor).entries()[0].idx() == *final(root),
         final(cursor).entries()[0].plen() == old(cursor).entries()[0].plen(),
+        r matches LeafUpdateStep::Applied(d) ==> {
+            &&& leaf_count(*final(arena)) == leaf_count(*old(arena)) + d.num_leaves_delta
+            &&& dirty_count(*final(arena)) == dirty_count(*old(arena)) + d.num_dirty_leaves_delta
+        },
+        !(r is Applied) ==> leaf_count(*final(arena)) == leaf_count(*old(arena))
+            && dirty_count(*final(arena)) == dirty_count(*old(arena)),
+        up_ok(*old(arena), old(cursor).entries()) ==> up_ok(*final(arena), final(cursor).entries()),
 ))]
 pub(super) fn apply_leaf_update(
     arena: &mut NodeArena,
@@ -573,6 +612,7 @@ pub(super) fn apply_leaf_update(
         assert(super::cursor::stack_labeled(a1, c1.entries(), dm));
         super::update_proofs::lemma_real_shape(*old(arena), a1);
         assert(real_nodes(a1));
+        lemma_same_leaves_counts(*old(arena), a1);
     }
     let blinded = match find_result {
         SeekResult::Blinded => true,
@@ -628,6 +668,9 @@ pub(super) fn apply_leaf_update(
             proof! {
                 super::lemma_real_no_subtrie_sibling(a1, c1);
                 lemma_remove_step(a1, *arena, c1, *cursor, dm, pm, root1, *root);
+                if up_ok(a1, c1.entries()) {
+                    lemma_remove_step_up(a1, *arena, c1, *cursor, dm, pm, root1, *root);
+                }
                 lemma_canon_remove(a1, *arena, c1, *cursor, root1, *root, dm, pm);
                 lemma_remove_on_path(a1, *arena, c1, *cursor, dm, pm, root1, *root);
                 lemma_remove_look(a1, *arena, c1, *cursor, dm, pm, root1, *root);
@@ -1033,8 +1076,14 @@ proof fn lemma_view_batch_step(
         !old(cursor).pending_pop(),
         forall|k: int| 0 <= k < sorted_updates@.len()
             ==> #[trigger] update_path_ok(sorted_updates@[k].1, path),
+        *old(num_leaves) == leaf_count(*old(arena)),
+        *old(num_dirty_leaves) == dirty_count(*old(arena)),
     ensures
         sub_inv(*final(arena), *final(root), nibbles(path).len()),
+        *final(num_leaves) == leaf_count(*final(arena)),
+        *final(num_dirty_leaves) == dirty_count(*final(arena)),
+        rooted(*old(arena), old(root).slot()) && dirty_up(*old(arena))
+            ==> rooted(*final(arena), final(root).slot()) && dirty_up(*final(arena)),
         forall|k: Seq<u8>| (forall|i: int| 0 <= i < sorted_updates@.len()
             ==> k != #[trigger] nibbles(sorted_updates@[i].1).skip(nibbles(path).len() as int))
             ==> #[trigger] look(*final(arena), final(root).slot(), k) == look(*old(arena), old(root).slot(), k),
@@ -1064,7 +1113,14 @@ pub(super) fn apply_leaf_updates(
 ) {
     cursor.reset(arena, *root, path);
     #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost ok0 = rooted(*old(arena), old(root).slot()) && dirty_up(*old(arena));
+    }
+    #[cfg(verus_keep_ghost)]
     proof! {
+        if ok0 {
+            lemma_up_start(*arena, cursor.entries());
+        }
         lemma_reset_inv(*arena, *cursor, *root, nibbles(path).len());
         super::update_proofs::lemma_sub_real(*arena, *root, nibbles(path).len());
         super::update_proofs::lemma_sub_canon(*arena, *root, nibbles(path).len());
@@ -1091,6 +1147,9 @@ pub(super) fn apply_leaf_updates(
                 ==> hid_ok(*arena, root.slot(), n, (64 - nibbles(path).len()) as nat),
             cursor.entries()[0].idx() == *root,
             cursor.entries()[0].plen() == nibbles(path).len(),
+            *num_leaves == leaf_count(*arena),
+            *num_dirty_leaves == dirty_count(*arena),
+            ok0 ==> up_ok(*arena, cursor.entries()),
             nibbles(cursor.path_spec()).take(nibbles(path).len() as int) == nibbles(path),
             forall|k: int| 0 <= k < sorted_updates@.len()
                 ==> #[trigger] update_path_ok(sorted_updates@[k].1, path),
@@ -1144,6 +1203,8 @@ pub(super) fn apply_leaf_updates(
                 implies hid_ok(*arena, root.slot(), n, (64 - nibbles(path).len()) as nat) by {
                 lemma_hid_keep(ap, *arena, rp.slot(), root.slot(), n, (64 - nibbles(path).len()) as nat);
             }
+            lemma_counts_bound(ap);
+            lemma_counts_bound(*arena);
         }
         #[cfg(verus_keep_ghost)]
         proof_decl! {
@@ -1226,6 +1287,10 @@ pub(super) fn apply_leaf_updates(
         lemma_canon_same(a1, *arena);
         super::update_proofs::lemma_real_shape(a1, *arena);
         lemma_drained_sub(*arena, *cursor, upd_wit(a1, c1).0, upd_wit(a1, c1).1);
+        lemma_same_leaves_counts(a1, *arena);
+        if ok0 {
+            lemma_up_end(*arena, cursor.entries(), upd_wit(a1, c1).1);
+        }
         assert forall|k: Seq<u8>| #[trigger] look(*arena, root.slot(), k) == look(a1, root.slot(), k) by {
             lemma_look_shape(a1, *arena, root.slot(), k);
         }

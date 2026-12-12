@@ -10,17 +10,23 @@
 use super::{
     child_shape,
     collapse_inv::{lemma_moved_branch, lemma_pb_ok},
+    count_proofs::{
+        child_of, dirty_in, is_dirty, lemma_child_at, lemma_child_moved, lemma_child_nibble,
+        lemma_child_shape, lemma_up_at, lemma_up_frame, lemma_up_stack, up_at, up_ok,
+    },
     cursor::{
         branch_idx_spec, head_nibble, link_at, parent_branch_slot, stack_labeled, stack_linked,
         ArenaCursor,
     },
-    ext_child_of, ext_child_slot, is_cached, node_shape, node_state_spec, short_key_of, split_done,
-    split_req, trie_shape,
+    ext_child_of, ext_child_slot, is_cached,
+    leaf_inv::lemma_nibble_dense,
+    node_shape, node_state_spec, short_key_of, split_done, split_req, trie_shape,
     update_proofs::{
         coh, entry_dirty, entry_has, labels_outside, leaves_full, lemma_coh_frame,
         lemma_kinds_frame, lemma_parents_frame, lemma_shape_frame, lemma_stack_closed,
-        lemma_stack_dm, lemma_upd_some, node_parents, nodes_outside, on_stack, parents_ok,
-        real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        lemma_stack_dm, lemma_upd_some, lemma_upd_wit, node_parents, nodes_outside, on_stack,
+        parents_ok, real_node, real_nodes, same_kind, stale_ok, up_closed, upd_inv, upd_inv_some,
+        upd_wit,
     },
     ArenaSparseNode, ArenaSparseNodeState, BranchChild, ExtensionChild, Index, NodeArena,
 };
@@ -1041,6 +1047,209 @@ pub(super) proof fn lemma_split_inv(a: NodeArena, a2: NodeArena, c: ArenaCursor,
     let pm2 = new_pm(a, a2, c, c2, p, pm);
     assert(upd_inv(a2, c2, dm2, pm2));
     lemma_upd_some(a2, c2, dm2, pm2);
+}
+
+/// After a split, a node of the arena outside the changed set whose parent is in it still hangs
+/// from a parent that is dirty or below the new, dirty head.
+#[verifier::spinoff_prover]
+proof fn lemma_split_up_old(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    c2: ArenaCursor,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    p: Seq<u8>,
+    v: Seq<u8>,
+    root: Index,
+    root2: Index,
+    q: nat,
+    x: nat,
+)
+    requires
+        spre(a, a2, c, c2, dm, pm, p, v, root, root2),
+        sfacts(a, a2, c, c2, dm, pm, p),
+        child_of(a, q, x),
+        a.nodes_view().contains_key(q),
+        big_m(a, a2, c, c2, p)(q),
+        a.nodes_view().contains_key(x),
+        !big_m(a, a2, c, c2, p)(x),
+        entry_dirty(a2, c2.entries().last()),
+    ensures
+        up_at(a2, c2.entries(), x),
+{
+    lemma_split_outside(a, a2, c, c2, dm, pm, p, v, root, root2);
+    let s = c.entries();
+    let s2 = c2.entries();
+    let t = s.len() - 1;
+    let h = hd(c);
+    let cs = css(a, c);
+    let n = ns(c2);
+    let bi = bis(a2, c2);
+    let li = lis(a, a2, c, c2, p);
+    let pb = parent_branch_slot(a, c);
+    assert(s[t] == s.last());
+    assert(s2[t] == s2.last());
+    assert(entry_has(a, s[t], h));
+    assert(entry_has(a, s[t], cs));
+    if q == h {
+        assert(a.nodes_view()[h] is Extension);
+        assert(x == cs);
+    } else if q == cs {
+        assert(is_ext(a, c));
+        if moved(a, c, p) {
+            lemma_child_shape(a, cs, a2, h, x);
+            lemma_up_at(a2, s2, x, h);
+        } else {
+            lemma_child_shape(a, cs, a2, cs, x);
+            lemma_up_at(a2, s2, x, cs);
+        }
+    } else if q == n || q == bi || q == li {
+        assert(false);
+    } else if has_pb(c) && q == pb {
+        let ob = a.nodes_view()[pb].branch_spec();
+        let b2 = a2.nodes_view()[pb].branch_spec();
+        assert(node_shape(a, dm, pb));
+        let j0 = lemma_child_nibble(a, pb, x);
+        assert(link_at(a, c, t));
+        a.lemma_dom_bound(h);
+        BranchChild::lemma_revealed_spec(s.last().idx());
+        assert(j0 != head_nibble(c));
+        assert(b2.child_at(j0) == ob.child_at(j0));
+        lemma_child_moved(a, pb, a2, pb, x, j0);
+        lemma_low_entry(a, a2, c, c2, dm, pm, p, v, root, root2, t - 1);
+        assert(s2[t - 1] == s[t - 1]);
+        assert(entry_has(a2, s2[t - 1], pb));
+        assert(stale_ok(a2, s2, pb));
+        lemma_up_at(a2, s2, x, pb);
+    } else {
+        assert(on_stack(a, s, q));
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], q);
+        assert(j != t);
+        lemma_low_entry(a, a2, c, c2, dm, pm, p, v, root, root2, j);
+        assert(s2[j] == s[j]);
+        assert(a2.nodes_view()[q] == a.nodes_view()[q]);
+        assert(child_of(a2, q, x));
+        assert(entry_has(a2, s2[j], q));
+        assert(stale_ok(a2, s2, q));
+        lemma_up_at(a2, s2, x, q);
+    }
+}
+
+/// After a split, each changed or stacked node hangs from a dirty parent or one below the new,
+/// dirty head.
+#[verifier::spinoff_prover]
+proof fn lemma_split_up_new(
+    a: NodeArena,
+    a2: NodeArena,
+    c: ArenaCursor,
+    c2: ArenaCursor,
+    dm: IMap<nat, nat>,
+    pm: IMap<nat, nat>,
+    p: Seq<u8>,
+    v: Seq<u8>,
+    root: Index,
+    root2: Index,
+    x: nat,
+)
+    requires
+        spre(a, a2, c, c2, dm, pm, p, v, root, root2),
+        sfacts(a, a2, c, c2, dm, pm, p),
+        a2.nodes_view().contains_key(x),
+        big_m(a, a2, c, c2, p)(x),
+        x != c2.entries()[0].idx().slot(),
+        forall|y: nat| #[trigger] on_stack(a2, c2.entries(), y) && y != c2.entries()[0].idx().slot()
+            ==> up_at(a2, c2.entries(), y),
+    ensures
+        up_at(a2, c2.entries(), x),
+{
+    lemma_split_outside(a, a2, c, c2, dm, pm, p, v, root, root2);
+    lemma_bi_ok(a, a2, c, c2, dm, pm, p, v, root, root2);
+    lemma_h_ok(a, a2, c, c2, dm, pm, p, v, root, root2);
+    let s = c.entries();
+    let s2 = c2.entries();
+    let t = s.len() - 1;
+    let h = hd(c);
+    let cs = css(a, c);
+    let n = ns(c2);
+    let bi = bis(a2, c2);
+    let li = lis(a, a2, c, c2, p);
+    let d = dd(a, c, p);
+    let k = kk(a, c);
+    let nb = a2.nodes_view()[bi].branch_spec();
+    assert(s[t] == s.last());
+    assert(s2[t] == s2.last());
+    if x == n || x == bi {
+        assert(entry_has(a2, s2[t], x));
+        assert(on_stack(a2, s2, x));
+    } else if x == li {
+        let nn = p[d as int] as nat;
+        assert(bit(nb.state_mask@, nn));
+        let kk2 = lemma_nibble_dense(nb, nn);
+        assert(child_of(a2, bi, li));
+        lemma_up_at(a2, s2, x, bi);
+    } else if x == h {
+        let o = k[d as int] as nat;
+        a.lemma_dom_bound(h);
+        lemma_child_at(a2, bi, o, s.last().idx());
+        lemma_up_at(a2, s2, x, bi);
+    } else if x == cs {
+        assert(is_ext(a, c));
+        assert(!moved(a, c, p));
+        assert(child_of(a2, h, cs));
+        lemma_up_at(a2, s2, x, h);
+    } else {
+        assert(on_stack(a, s, x));
+        let j = choose|j: int| 0 <= j < s.len() && #[trigger] entry_has(a, s[j], x);
+        assert(j != t);
+        lemma_low_entry(a, a2, c, c2, dm, pm, p, v, root, root2, j);
+        assert(s2[j] == s[j]);
+        assert(entry_has(a2, s2[j], x));
+        assert(on_stack(a2, s2, x));
+    }
+}
+
+/// A split keeps `up_ok`: the new nodes hang below the new, dirty head, and every other node keeps
+/// its parent or moves with it.
+pub(super) proof fn lemma_split_up(a: NodeArena, a2: NodeArena, c: ArenaCursor, c2: ArenaCursor, dm: IMap<nat, nat>, pm: IMap<nat, nat>, p: Seq<u8>, v: Seq<u8>, root: Index, root2: Index)
+    requires
+        upd_inv(a, c, dm, pm),
+        split_req(a, c, p),
+        a2.wf(),
+        split_done(a, a2, c, c2.entries().last().idx(), root, root2, p, v),
+        c2.wf(), !c2.pending_pop(), c2.path_spec() == c.path_spec(),
+        c2.entries().len() == c.entries().len(),
+        forall|i: int| 0 <= i < c2.entries().len() - 1 ==> #[trigger] c2.entries()[i] == c.entries()[i],
+        c2.entries().last().plen() == c.entries().last().plen(),
+        c.entries().last().plen() + p.len() == 64,
+        up_ok(a, c.entries()),
+    ensures
+        up_ok(a2, c2.entries()),
+{
+    lemma_split_inv(a, a2, c, c2, dm, pm, p, v, root, root2);
+    assert(spre(a, a2, c, c2, dm, pm, p, v, root, root2));
+    lemma_split_facts(a, a2, c, c2, dm, pm, p, v, root, root2);
+    lemma_split_outside(a, a2, c, c2, dm, pm, p, v, root, root2);
+    lemma_n_ok(a, a2, c, c2, dm, pm, p, v, root, root2);
+    lemma_upd_wit(a2, c2);
+    let s = c.entries();
+    let s2 = c2.entries();
+    let bm = big_m(a, a2, c, c2, p);
+    assert(stack_labeled(a2, s2, upd_wit(a2, c2).0));
+    assert(s2[s2.len() - 1] == s2.last());
+    assert(entry_dirty(a2, s2.last()));
+    lemma_up_stack(a2, c2);
+    assert(entry_has(a, s[0], s[0].idx().slot()));
+    assert forall|q: nat, x: nat| #[trigger] child_of(a, q, x) && a.nodes_view().contains_key(q) && bm(q)
+        && a.nodes_view().contains_key(x) && !bm(x)
+        && (dirty_in(a, x) ==> is_dirty(a, q) || stale_ok(a, s, q)) implies up_at(a2, s2, x) by {
+        lemma_split_up_old(a, a2, c, c2, dm, pm, p, v, root, root2, q, x);
+    }
+    assert forall|x: nat| #[trigger] a2.nodes_view().contains_key(x) && bm(x) && x != s2[0].idx().slot()
+        implies up_at(a2, s2, x) by {
+        lemma_split_up_new(a, a2, c, c2, dm, pm, p, v, root, root2, x);
+    }
+    lemma_up_frame(a, a2, s, s2, bm);
 }
 
 } // verus!
