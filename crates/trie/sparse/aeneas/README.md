@@ -75,6 +75,29 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   trie, then `root()` does not panic and returns EthLib's `root` of that trie (the empty trie
   included).
 
+### Leaf updates (in progress)
+
+`Spec/Upd*.lean` prove single steps of `update_leaves`. `Upd t t' k v` says that `t'` holds the
+entries of `t` with key `k` set to `v` (`Spec/UpdAbstract.lean`, which also proves it for the abstract
+cases: empty trie, existing leaf, leaf or extension split into a two-child branch, a changed child).
+
+- `seek_spec` (`Spec/UpdSeek.lean`): `ArenaCursor::seek` walks from the root along the key and stops at
+  the deepest node on it, reporting which `SeekResult` case applies; the cursor's stack is a chain of
+  parent/child links along the key (`SInv`). It needs `SeekOK`: no taken or subtrie nodes, extension
+  keys not empty and pointing at branches, one child per set bit.
+- `subtreeAt_frame`, `lift_chain` (`Spec/UpdArena.lean`, `Spec/UpdLift.lean`): when a node changes and the
+  rest of the arena below each ancestor is kept, every ancestor on the cursor's stack denotes its old trie
+  with the one child replaced. This needs that each node has one parent (`UniqParent`), a branch's
+  children are distinct (`ChildNodup`), and the arena has no cycles (from `SeekOK`).
+- `upsert_revealed_root`, `upsert_empty_root` (`Spec/UpdLeaf.lean`) and `upsert_nochild_root`
+  (`Spec/UpdNoChild.lean`): after a seek ending at a revealed leaf with the same key, at an empty root, or
+  at an empty slot of a branch, `upsert_leaf` keeps the arena well formed, and the root then denotes `t'`
+  with `Upd t t' key value` for its old trie `t`; if `t` was canonical, so is `t'`.
+
+Still open: the diverged case (`split_and_insert_leaf`), removals and branch collapse, that `SeekOK`,
+`UniqParent` and `ChildNodup` hold again after each step, the cached references during the loop and the
+drain, and composing the steps into `update_leaves`.
+
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
 
@@ -109,8 +132,7 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 ## Not covered
 
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
-- Leaf updates (`update_leaves` and what it calls: `split_and_insert_leaf`, `collapse_branch`, …):
-  they translate, but are not in `extract.sh` and nothing is proved about them.
+- Leaf updates beyond the steps above: the diverged case, removals, and `update_leaves` as a whole.
 - That the preconditions of `root_spec` (`UpperNodesOK`, `CacheOK`, the dirty state of ancestors)
   hold after proof reveals, leaf updates and pruning.
 - Blinded nodes: `update_cached_rlp_root` and `root_spec` are stated for canonical, so fully revealed,

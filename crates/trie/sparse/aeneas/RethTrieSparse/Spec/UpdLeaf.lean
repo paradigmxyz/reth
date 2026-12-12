@@ -140,4 +140,56 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     obtain ⟨g, tr', h1, h2, h3⟩ := lift_chain hb hok hnd hhead l r hc hka hne f t ht
     exact ⟨g, tr', h1, h0p ▸ h2, h3⟩
 
+/-! ## Upsert into an empty root -/
+
+theorem upsert_empty_root (a : Arena) (hwf : Wf a) (root : arena.node_arena.Index) (base : Nat) (c : Cursor)
+    (fp : nybbles.nibbles.Nibbles) (hinv : SInv a root base fp.nibbles c.stack.val) (e : Entry)
+    (hl : c.stack.val.getLast? = some e) (hout : SeekOut a fp.nibbles .EmptyRoot e)
+    (hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
+    {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
+    arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .EmptyRoot ⦃ r =>
+      r.2.2.1 = c ∧ r.2.2.2 = root ∧ Wf r.2.1 ∧ blindedView r.2.1 = blindedView a ∧
+      (∃ v2 : alloc.vec.Vec U8, ∃ k : nybbles.nibbles.Nibbles, v2.val = value.val ∧ k.nibbles = fp.nibbles.drop base ∧
+        nodesView r.2.1 = Function.update (nodesView a) root.val (some (.Leaf .Dirty v2 k))) ∧
+      ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
+        (Canonical t → Canonical t') ⦄ := by
+  obtain ⟨s, hn⟩ := hout
+  obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
+  obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
+  have hes0 : es = [] := by
+    cases es with
+    | nil => rfl
+    | cons r l => exact absurd hn (hnoE e (by rw [hes]; simp) s)
+  subst hes0
+  simp only [List.nil_append] at hes
+  rw [hes] at h0; simp only [List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
+  subst h0i h0p
+  have hle := hinv.base_le
+  obtain ⟨back, hback, hbp⟩ := index_mut_spec a e.index _ hn
+  have ht0 : t = .empty := by
+    obtain ⟨F, rfl⟩ := subtreeAt_pos ht
+    unfold subtreeAt at ht; rw [hn] at ht; simp at ht; exact ht.symm
+  subst ht0
+  unfold arena.ArenaParallelSparseTrie.upsert_leaf
+  simp only [cursor_head_spec c e hl, core.option.Option.expect, Result.ofOption, bind_ok,
+    arena.cursor.ArenaCursor.head_path_len, head_entry_spec c e hl, nybbles.nibbles.Nibbles.slice,
+    core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds, u8_cast_usize_val]
+  simp only [core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound,
+    core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound, bind_ok, u8_cast_usize_val,
+    List.take_length, le_refl, and_true]
+  rw [if_pos hle, bind_ok]
+  apply spec_bind (alloc.slice.Slice.to_vec_spec _ value (fun x _ => rfl))
+  intro v2 hv2
+  simp only [hback, bind_ok]
+  obtain ⟨hwf', hview, hbl⟩ := hbp (.Leaf .Dirty v2 ⟨fp.nibbles.drop e.path_len.val, by
+    have := fp.length_le; simp; omega⟩) rfl hwf
+  show spec (ok _) _
+  rw [spec_ok]
+  refine ⟨rfl, rfl, hwf', hbl, ⟨v2, _, by rw [hv2]; rfl, rfl, hview⟩, 1, .leaf (fp.nibbles.drop e.path_len.val)
+    (model.toBytes value.val), ?_, abstract.upd_empty _ _, fun _ => .leaf ?_⟩
+  · unfold subtreeAt; rw [hview]; simp [hv2]; rfl
+  · intro h; apply hv
+    simpa [ByteArray.size, model.toBytes] using h
+
+
 end reth_trie_sparse.spec
