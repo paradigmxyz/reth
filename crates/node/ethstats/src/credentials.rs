@@ -35,20 +35,14 @@ impl FromStr for EthstatsCredentials {
     /// * `Ok(EthstatsCredentials)` - Successfully parsed credentials
     /// * `Err(EthStatsError::InvalidUrl)` - Invalid format or missing separators
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.split('@').collect();
-        if parts.len() != 2 {
-            return Err(EthStatsError::InvalidUrl("Missing '@' separator".to_string()));
-        }
-        let creds = parts[0];
-        let mut host = parts[1].to_string();
-        let creds_parts: Vec<&str> = creds.split(':').collect();
-        if creds_parts.len() != 2 {
-            return Err(EthStatsError::InvalidUrl(
-                "Missing ':' separator in credentials".to_string(),
-            ));
-        }
-        let node_id = creds_parts[0].to_string();
-        let secret = creds_parts[1].to_string();
+        // Split on the last `@` and `:` like geth, so a secret may contain `@` and a node id both.
+        let (creds, host) = s
+            .rsplit_once('@')
+            .ok_or_else(|| EthStatsError::InvalidUrl("Missing '@' separator".to_string()))?;
+        let mut host = host.to_string();
+        let (node_id, secret) = creds.rsplit_once(':').ok_or_else(|| {
+            EthStatsError::InvalidUrl("Missing ':' separator in credentials".to_string())
+        })?;
 
         // Detect and strip protocol prefix if present
         let mut use_tls = false;
@@ -60,6 +54,20 @@ impl FromStr for EthstatsCredentials {
             host = stripped.to_string();
         }
 
-        Ok(Self { node_id, secret, host, use_tls })
+        Ok(Self { node_id: node_id.to_string(), secret: secret.to_string(), host, use_tls })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_credentials_with_separators_in_parts() {
+        let creds = EthstatsCredentials::from_str("my:node:p@ss@wss://stats.example.org").unwrap();
+        assert_eq!(creds.node_id, "my:node");
+        assert_eq!(creds.secret, "p@ss");
+        assert_eq!(creds.host, "stats.example.org");
+        assert!(creds.use_tls);
     }
 }
