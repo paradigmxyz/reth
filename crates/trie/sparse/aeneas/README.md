@@ -15,13 +15,14 @@ differ, keys may repeat, and an empty batch reads the root again. The only assum
 slots per update. [`new_update_leaves_root`](RethTrieSparse/Spec/UpdNew.lean) is the
 one-batch result.
 
-**From a root proof:** [`from_proof_root`](RethTrieSparse/Spec/Lifecycle.lean). Start at
+**From a root proof:** [`from_proof_history`](RethTrieSparse/Spec/Lifecycle.lean). Start at
 `ArenaParallelSparseTrie::default()`, install a valid root, hash it, reveal a proof slice,
-prune, reveal a second slice, update leaves and read the root. The result matches EthLib
-after applying exactly the updates not deferred for missing proofs. Supply all non-root
-nodes in the second slice and [`from_proof_complete`](RethTrieSparse/Spec/Lifecycle.lean)
-gives the unfiltered result and an empty request queue. Neither result assumes a starting
-arena, correct caches, or any intermediate state.
+prune, reveal a second slice, then alternate leaf updates and root reads. After **every**
+batch the returned bytes match EthLib's root after applying the edits not deferred for
+missing proofs. Supply all non-root nodes in the second slice and
+[`from_proof_history_complete`](RethTrieSparse/Spec/Lifecycle.lean) gives the unfiltered
+result with no proof requests. Neither result assumes a starting arena, correct caches
+or any intermediate state. The one-batch results are `from_proof_root` and `from_proof_complete`.
 
 These are **release-mode, single-arena compositions**, not the public parallel dispatcher.
 They drive the extracted subtrie method directly, then call the upper trie's `root()` on the
@@ -132,10 +133,10 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
 - [`hash_installed`](RethTrieSparse/Spec/Lifecycle.lean) views the installed nonempty arena,
   index and buffers as a single subtrie at the empty path (`asSingle`), hashes it, and proves
   the cache and ownership conditions needed for the rest of the sequence.
-- For `from_proof_root`, the completion must be nonempty and canonical. Both proof slices
+- For `from_proof_history`, the completion must be nonempty and canonical. Both proof slices
   must describe it, each with non-root ancestors supplied first. Paths are already hashed,
   64 nibbles long; values must fit the encoder (less than 2^30 bytes). For slice lengths
-  `a` and `b` and batch length `u`, the sufficient node and handle bounds are
+  `a` and `b` and `u` edits in total, the sufficient node and handle bounds are
   `1 + 2*(a+b) + 3*u ≤ 2^31` and `17 + 18*a + 16*b ≤ 2^31`, respectively. Validity of the
   proofs is a premise; the decoder is not an authenticator.
 
@@ -217,6 +218,15 @@ ownership, shape, cache, key-depth and size conditions at every handoff.
 - The final root equals EthLib's root after applying the other updates in input order.
   In particular, `pruning.prune_reveal_all_update_root` proves that supplying all
   non-root nodes leaves the request queue unchanged and applies the whole batch.
+
+[`batch_reads_spec`](RethTrieSparse/Spec/History.lean) reuses the state returned by
+each root call for the next batch. A readout pairs the newly appended request suffix
+with the actual returned hash. The proof uses the suffix to skip indices in **that batch**
+and applies the remaining edits in order to the previous list of bindings. Neither an
+edit nor a root read introduces a hidden edge. Every request, even several batches later,
+therefore points to a path already hidden before the first edit. After `prepare_proof_spec`,
+that path must be a non-root path of the original completion, absent from the second
+proof slice. The driver does not fetch proofs, clear the queue, or retry skipped edits.
 
 ### Leaf updates and deletions
 
@@ -336,7 +346,9 @@ Lean's standard three and the opaque items it lists.
   The extraction builds with debug assertions off, as in release builds, and with `tracing` replaced by
   a no-op stand-in (`stubs/`), so logging is not part of the model.
 - **The hand-written models** (`TypesExternal.lean`, `FunsExternal.lean`, `Model.lean`) of the code
-  the extraction does not cover. They are definitions, not axioms:
+  the extraction does not cover. The operations used on successful paths are definitions.
+  External types, formatters and hashing methods still mentioned by the theorems are listed
+  by the [axiom guards](RethTrieSparse/Axioms.lean). In particular:
   - `Nibbles` is a list of at most 64 nibbles; `RlpNode` is at most 33 bytes; `TrieMask` is a `u16`
     and its iterator yields the set bits in order; `SmallVec` is a list.
   - `LeafNodeRef::rlp`, `ExtensionNodeRef::rlp` and `BranchNodeRef::rlp` append EthLib's encoding
@@ -387,6 +399,8 @@ Lean's standard three and the opaque items it lists.
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 lake exe cache get
 lake build
+# Optional: replay the declarations and their imports in a fresh Lean environment.
+lake env leanchecker --fresh RethTrieSparse
 ```
 
 To regenerate the model after changing the Rust code, put `charon` (built from the commit in
