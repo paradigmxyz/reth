@@ -4,18 +4,21 @@
 //! produces neither reusable results nor state root hints.
 
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
+use alloy_primitives::{Address, B256, U256};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Database, DbResult, DynDatabase},
-    DatabaseError,
+    interpreter::{op, InstrStop, Interpreter},
+    DatabaseError, EvmTypes, Inspector, InspectorConfig,
 };
+use reth_concurrency::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use reth_execution_cache::{CachedStatus, ExecutionCache};
+use std::sync::Arc;
 
 /// Large batches typically contain many ABI-encoded arguments and have high gas limits.
 const MIN_GAS: u64 = 4_000_000;
 /// Skip small inputs, including high-gas calls with no batch arguments.
-const MIN_INPUT: usize = 2_048;
+pub(super) const MIN_INPUT: usize = 2_048;
 /// Read the initial cold slots normally to resolve proxies and common early contract checks.
 const COLD_PREFIX: usize = 8;
 /// Bound speculative I/O even when the probe follows a different branch than execution.
@@ -24,16 +27,53 @@ pub(super) const MAX_MISSES: usize = 4_096;
 const MAX_PARENT_READS: usize = 256;
 
 /// Bound the number of attempts to look past unresolved calls and branching storage reads.
-pub(super) const MAX_ROUNDS: usize = 3;
+const MAX_ROUNDS: usize = 3;
 
-/// Charge the full gas limit up front for the transaction in each round, even on cancellation.
-pub(super) fn reserve(tx: &impl Transaction, budget: &mut u64) -> bool {
-    if tx.gas_limit() < MIN_GAS || tx.input().len() < MIN_INPUT || tx.to().is_none() {
-        return false
+/// Reserve every pass up front, so concurrent probes and retries share one block gas budget.
+/// Unused passes are not refunded when another worker wins the race.
+pub(super) fn reserve(tx: &impl Transaction, budget: &mut u64) -> Option<usize> {
+    if tx.gas_limit() < MIN_GAS || tx.input().len() < MIN_INPUT || tx.is_create() {
+        return None
     }
-    let Some(remaining) = budget.checked_sub(tx.gas_limit()) else { return false };
-    *budget = remaining;
-    true
+    let mut rounds = 0;
+    while rounds < MAX_ROUNDS &&
+        let Some(remaining) = budget.checked_sub(tx.gas_limit())
+    {
+        *budget = remaining;
+        rounds += 1;
+    }
+    (rounds > 0).then_some(rounds)
+}
+
+/// Both the database and the interpreter must observe cancellation: a guessed value can send
+/// the probe into a loop that never reads the database again.
+#[derive(Clone)]
+pub(super) struct ProbeControl {
+    pub(super) index: usize,
+    pub(super) finished: Arc<AtomicBool>,
+    pub(super) terminate: Arc<AtomicBool>,
+    pub(super) executed: Arc<AtomicUsize>,
+}
+
+impl ProbeControl {
+    pub(super) fn cancelled(&self) -> bool {
+        self.finished.load(Ordering::Relaxed) ||
+            self.terminate.load(Ordering::Relaxed) ||
+            self.index < self.executed.load(Ordering::Relaxed)
+    }
+}
+
+impl<T: EvmTypes> Inspector<T> for ProbeControl {
+    fn inspector_config(&self) -> InspectorConfig {
+        // Every legacy bytecode loop must pass through a jump destination.
+        InspectorConfig::new().with_steps(std::iter::once(op::JUMPDEST).collect())
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if self.cancelled() {
+            interp.set_stop(InstrStop::Revert);
+        }
+    }
 }
 
 /// A cold read discovered by the throwaway execution.
@@ -44,16 +84,12 @@ pub(super) enum Miss {
 }
 
 impl Miss {
-    /// Load real parent values, including code for cold calls.
+    /// A cold account may only be a balance check. Let the next pass load code on demand
+    /// under its parent-read budget instead of fetching bytecode for every account.
     pub(super) fn fetch(&self, db: &mut dyn DynDatabase) -> DbResult<()> {
         match self {
             Self::Account(address) => {
-                if let Some(account) = db.get_account(address)? &&
-                    !account.code_hash.is_zero() &&
-                    account.code_hash != KECCAK256_EMPTY
-                {
-                    db.get_code_by_hash(&account.code_hash)?;
-                }
+                db.get_account(address)?;
             }
             Self::Storage(address, slot) => {
                 db.get_storage(address, slot)?;
@@ -167,6 +203,7 @@ impl Database for StorageProbe<'_> {
 mod tests {
     use super::*;
     use alloy_consensus::TxLegacy;
+    use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
     use alloy_primitives::{Bytes, TxKind};
     use evm2::evm::EmptyDB;
 
@@ -179,18 +216,41 @@ mod tests {
             input: Bytes::from(vec![0; MIN_INPUT]),
             ..Default::default()
         };
-        assert!(!reserve(&tx, &mut budget));
+        assert_eq!(reserve(&tx, &mut budget), None);
         tx.to = TxKind::Call(Address::ZERO);
         tx.gas_limit -= 1;
-        assert!(!reserve(&tx, &mut budget));
+        assert_eq!(reserve(&tx, &mut budget), None);
         tx.gas_limit += 1;
         tx.input = Bytes::new();
-        assert!(!reserve(&tx, &mut budget));
+        assert_eq!(reserve(&tx, &mut budget), None);
         assert_eq!(budget, MIN_GAS);
         tx.input = Bytes::from(vec![0; MIN_INPUT]);
-        assert!(reserve(&tx, &mut budget));
+        assert_eq!(reserve(&tx, &mut budget), Some(1));
         assert_eq!(budget, 0);
-        assert!(!reserve(&tx, &mut budget));
+        assert_eq!(reserve(&tx, &mut budget), None);
+    }
+
+    #[test]
+    fn retries_share_the_block_budget() {
+        let mut budget = MAX_TX_GAS_LIMIT_OSAKA;
+        let mut tx = TxLegacy {
+            gas_limit: MIN_GAS,
+            to: TxKind::Call(Address::ZERO),
+            input: Bytes::from(vec![0; MIN_INPUT]),
+            ..Default::default()
+        };
+        assert_eq!(reserve(&tx, &mut budget), Some(3));
+        assert_eq!(reserve(&tx, &mut budget), Some(1));
+        assert_eq!(reserve(&tx, &mut budget), None);
+        assert_eq!(budget, MAX_TX_GAS_LIMIT_OSAKA - 4 * MIN_GAS);
+        tx.gas_limit = MAX_TX_GAS_LIMIT_OSAKA / 2;
+        budget = MAX_TX_GAS_LIMIT_OSAKA;
+        assert_eq!(reserve(&tx, &mut budget), Some(2));
+        assert_eq!(budget, 0);
+        tx.gas_limit = u64::MAX;
+        budget = MAX_TX_GAS_LIMIT_OSAKA;
+        assert_eq!(reserve(&tx, &mut budget), None);
+        assert_eq!(budget, MAX_TX_GAS_LIMIT_OSAKA);
     }
 
     #[reth_concurrency::test]
