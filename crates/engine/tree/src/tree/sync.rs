@@ -115,7 +115,7 @@ where
         // in-memory blocks, which can still hold a block that backfill replaced at this height.
         let provider = self.provider.database_provider_ro()?;
 
-        // Pipeline unwound, memorize the invalid block.
+        // Pipeline unwound, memorize the invalid block if one is known.
         let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
             if let Some(bad_block) = bad_block {

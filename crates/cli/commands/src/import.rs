@@ -96,12 +96,16 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportComm
             total_decoded_blocks += result.total_decoded_blocks;
             total_decoded_txns += result.total_decoded_txns;
 
-            // Check if we stopped due to an invalid block
+            // Check if we stopped due to an invalid block or a detached head
             if result.stopped_on_invalid_block {
+                let cause = result.bad_block.map_or_else(
+                    || "a detached head".to_string(),
+                    |block| format!("invalid block {block}"),
+                );
                 info!(target: "reth::cli",
-                      "Stopped at last valid block {} due to invalid block {} in file: {}. Imported {} blocks, {} transactions",
+                      "Stopped at last valid block {} due to {} in file: {}. Imported {} blocks, {} transactions",
                       result.last_valid_block.unwrap_or(0),
-                      result.bad_block.unwrap_or(0),
+                      cause,
                       path.display(),
                       result.total_imported_blocks,
                       result.total_imported_txns);

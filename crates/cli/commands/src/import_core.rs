@@ -53,11 +53,11 @@ pub struct ImportResult {
     pub total_imported_blocks: usize,
     /// Total number of transactions imported into the database.
     pub total_imported_txns: usize,
-    /// Whether the import was stopped due to an invalid block.
+    /// Whether the import was stopped due to an invalid block or a detached head.
     pub stopped_on_invalid_block: bool,
-    /// The block number that was invalid, if any.
+    /// The block number that was invalid, or `None` after a detached head.
     pub bad_block: Option<u64>,
-    /// The last valid block number when stopped due to invalid block.
+    /// The last valid block number when stopped due to an invalid block or a detached head.
     pub last_valid_block: Option<u64>,
 }
 
@@ -231,13 +231,13 @@ where
 
             match result {
                 Ok(ControlFlow::Unwind { target, bad_block }) => {
-                    // An invalid block was encountered; stop at last valid block
+                    // An invalid block or a detached head was encountered; stop at last valid block
                     let bad = bad_block.map(|block| block.block.number);
                     warn!(
                         target: "reth::import",
                         bad_block = ?bad,
                         last_valid_block = target,
-                        "Invalid block encountered during import; stopping at last valid block"
+                        "Invalid block or detached head encountered during import; stopping at last valid block"
                     );
                     stopped_on_invalid_block = true;
                     bad_block_number = bad;
@@ -290,7 +290,7 @@ where
             total_imported_txns,
             bad_block = ?result.bad_block,
             last_valid_block = ?result.last_valid_block,
-            "Import stopped at last valid block due to invalid block"
+            "Import stopped at last valid block due to invalid block or detached head"
         );
     } else if !result.is_complete() {
         error!(target: "reth::import",
