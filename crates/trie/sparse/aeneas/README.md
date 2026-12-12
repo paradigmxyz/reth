@@ -86,6 +86,23 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   node reference. The proof shows that hiding nodes preserves the reference and does not increase
   the walk's height. It does not assume equality of the two roots or injectivity of Keccak.
 
+### Revealing a proof node
+
+- `Realizes.view` and `root_of_image` (`Spec/SparseView.lean`): assign each occupied slot its
+  completed subtree. An edge must point to its child or store the child's reference; a cached
+  node must store the reference of its image. These local checks imply the recursive `Hides`
+  relation, the shape and cache preconditions of the walk, and the EthLib result at a canonical
+  root with 64-nibble keys. This is for a single arena, with no embedded subtries.
+- `from_proof_node_spec` (`Spec/Decode.lean`): decoding a valid proof creates a node of the
+  specified image. Branches use exactly the mask-sized prefix of the RLP stack, with a distinct
+  fresh side-table handle per child. The decoder accepts an extension alone or paired with its
+  branch. Input validity is a hypothesis, not a claim that the Rust decoder authenticates proofs.
+- `reveal_branch` and `reveal_extension` (`Spec/Reveal.lean`): at a blinded child, opening the
+  selected edge with a matching proof preserves the completed image of every occupied index,
+  existing cursor links and cache validity. The old branch handle is released only after rewriting
+  the slot; extension hydration keeps the extension's cache and epoch. This assumes exclusive
+  ownership of each live handle and room for two nodes and sixteen handles per proof.
+
 ### Leaf updates and deletions
 
 `Spec/Upd*.lean` prove `update_leaves` and its composition with `root`. `Upd t t' k v` says that `t'` holds the
@@ -191,6 +208,8 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
     range, `push_unchecked` past 64).
   - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled),
     `mem::take`, `Option`'s `?`, and the `Clone` impls of `Copy` types.
+  - Proof-node replacement uses an empty path and `EmptyRoot`. The error payload is erased
+    to unit: only the success result occurs in the extracted subtrie reveal loop.
   - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
     collecting trie updates is not modelled. The constructor mentions the opaque default hash
     builder only in the unselected collection branch of `new(false)`.
@@ -207,10 +226,10 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
-- That the preconditions of `root_spec` hold after proof reveals and pruning.
+- The full proof batch and pruning loops are extracted, not yet proved.
 - Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
   canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
-- `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`:
+- `NodeArena::iter`, `iter_mut` and `sweep_blinded`:
   Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
 - The rest of `ArenaParallelSparseTrie` (proof reveal, subtrie scheduling, pruning).
 - Callers outside the model are not checked against the preconditions here.
@@ -243,4 +262,6 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `RethTrieSparse/Spec/WalkDefs.lean` … `WalkMain.lean` | the hashing walk, `update_cached_rlp` |
 | `RethTrieSparse/Spec/RootSize.lean` | the root's encoding is a hash |
 | `RethTrieSparse/Spec/Root.lean` | `update_subtrie_hashes` and `root()` |
+| `Spec/Blind.lean`, `SparseView.lean`, `SparseFrame.lean` | hidden edges and completed images |
+| `Spec/Decode.lean`, `Hydrate.lean`, `Reveal.lean` | decoding and opening a proof node |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

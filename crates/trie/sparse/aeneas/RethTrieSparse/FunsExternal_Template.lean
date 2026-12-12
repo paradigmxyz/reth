@@ -228,6 +228,26 @@ axiom core.option.Option.Insts.CoreCmpPartialEqOption.eq
   {T : Type _} (cmpPartialEqInst : core.cmp.PartialEq T T) :
   Option T → Option T → Result Bool
 
+/-- [core::option::{impl core::ops::try_trait::Try for core::option::Option<T>}::branch]:
+    Source: '/rustc/library/core/src/option.rs', lines 2875:4-2875:64
+    Name pattern: [core::option::{core::ops::try_trait::Try<core::option::Option<@T>>}::branch]
+    Visibility: public -/
+@[rust_fun
+  "core::option::{core::ops::try_trait::Try<core::option::Option<@T>>}::branch"]
+axiom core.option.Option.Insts.CoreOpsTry_traitTry.branch
+  {T : Type _} :
+  Option T → Result (core.ops.control_flow.ControlFlow (Option Never) T)
+
+/-- [core::option::{impl core::ops::try_trait::FromResidual<core::option::Option<!>> for core::option::Option<T>}::from_residual]:
+    Source: '/rustc/library/core/src/option.rs', lines 2889:4-2889:49
+    Name pattern: [core::option::{core::ops::try_trait::FromResidual<core::option::Option<@T>, core::option::Option<!>>}::from_residual]
+    Visibility: public -/
+@[rust_fun
+  "core::option::{core::ops::try_trait::FromResidual<core::option::Option<@T>, core::option::Option<!>>}::from_residual"]
+axiom
+  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+  (T : Type _) : Option Never → Result (Option T)
+
 /-- [core::slice::{[T]}::last]:
     Source: '/rustc/library/core/src/slice/mod.rs', lines 303:4-303:42
     Name pattern: [core::slice::{[@T]}::last]
@@ -635,6 +655,15 @@ axiom alloy_trie.mask.TrieMask.is_bit_set
 axiom alloy_trie.mask.TrieMask.count_bits
   : alloy_trie.mask.TrieMask → Result Std.U8
 
+/-- [alloy_trie::mask::{alloy_trie::mask::TrieMask}::first_set_bit_index]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 97:4-97:56
+    Name pattern: [alloy_trie::mask::{alloy_trie::mask::TrieMask}::first_set_bit_index]
+    Visibility: public -/
+@[rust_fun
+  "alloy_trie::mask::{alloy_trie::mask::TrieMask}::first_set_bit_index"]
+axiom alloy_trie.mask.TrieMask.first_set_bit_index
+  : alloy_trie.mask.TrieMask → Result (Option Std.U8)
+
 /-- [alloy_trie::mask::{alloy_trie::mask::TrieMask}::set_bit]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/mask.rs', lines 103:4-103:46
     Name pattern: [alloy_trie::mask::{alloy_trie::mask::TrieMask}::set_bit]
@@ -944,6 +973,24 @@ axiom nybbles.nibbles.Nibbles.slice
   core.ops.range.RangeBounds T0 Std.Usize) :
   nybbles.nibbles.Nibbles → T0 → Result nybbles.nibbles.Nibbles
 
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::join]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 917:4-917:44
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::join]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::join"]
+axiom nybbles.nibbles.Nibbles.join
+  :
+  nybbles.nibbles.Nibbles → nybbles.nibbles.Nibbles → Result
+    nybbles.nibbles.Nibbles
+
+/-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 930:4-930:38
+    Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push]
+    Visibility: public -/
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::push"]
+axiom nybbles.nibbles.Nibbles.push
+  : nybbles.nibbles.Nibbles → Std.U8 → Result nybbles.nibbles.Nibbles
+
 /-- [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push_unchecked]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/nybbles-0.4.8/src/nibbles.rs', lines 940:4-940:54
     Name pattern: [nybbles::nibbles::{nybbles::nibbles::Nibbles}::push_unchecked]
@@ -1007,6 +1054,15 @@ axiom reth_trie_common.trie.BranchNodeMasks.set_child_bits
   :
   reth_trie_common.trie.BranchNodeMasks → Std.U8 → Bool → Bool → Result
     reth_trie_common.trie.BranchNodeMasks
+
+/-- [reth_trie_common::trie::{reth_trie_common::trie::ProofTrieNode}::empty]:
+    Source: 'crates/trie/common/src/trie.rs', lines 70:4-70:26
+    Name pattern: [reth_trie_common::trie::{reth_trie_common::trie::ProofTrieNode}::empty]
+    Visibility: public -/
+@[rust_fun
+  "reth_trie_common::trie::{reth_trie_common::trie::ProofTrieNode}::empty"]
+axiom reth_trie_common.trie.ProofTrieNode.empty
+  : Result reth_trie_common.trie.ProofTrieNode
 
 /-- [smallvec::{smallvec::SmallVec<A, Clause0_Item>}::new]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 849:4-849:31
@@ -1084,6 +1140,20 @@ axiom smallvec.SmallVec.Insts.CoreOpsIndexIndex.index
   (coresliceindexSliceIndexISliceClause1_OutputInst :
   core.slice.index.SliceIndex I (Slice Clause0_Item) Clause1_Output) :
   smallvec.SmallVec A Clause0_Item → I → Result Clause1_Output
+
+/-- [smallvec::{impl core::ops::index::IndexMut<I, Clause1_Output> for smallvec::SmallVec<A, Clause0_Item>}::index_mut]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 2291:4-2291:55
+    Name pattern: [smallvec::{core::ops::index::IndexMut<smallvec::SmallVec<@A, @Clause0_Item>, @I, @Clause1_Output>}::index_mut]
+    Visibility: public -/
+@[rust_fun
+  "smallvec::{core::ops::index::IndexMut<smallvec::SmallVec<@A, @Clause0_Item>, @I, @Clause1_Output>}::index_mut"]
+axiom smallvec.SmallVec.Insts.CoreOpsIndexIndexMut.index_mut
+  {A : Type _} {I : Type _} {Clause0_Item : Type _} {Clause1_Output : Type _}
+  (ArrayInst : smallvec.Array A Clause0_Item)
+  (coresliceindexSliceIndexISliceClause1_OutputInst :
+  core.slice.index.SliceIndex I (Slice Clause0_Item) Clause1_Output) :
+  smallvec.SmallVec A Clause0_Item → I → Result (Clause1_Output ×
+    (Clause1_Output → smallvec.SmallVec A Clause0_Item))
 
 /-- [smallvec::{impl core::iter::traits::iterator::Iterator<Clause0_Item> for smallvec::IntoIter<A, Clause0_Item>}::next]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 2492:4-2492:41
@@ -1168,6 +1238,13 @@ axiom arena.blinded_proof_parent
   arena.node_arena.NodeArena → arena.cursor.ArenaCursor → Result
     reth_trie_common.target_v2.ProofV2TargetParent
 
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 173:4-239:5 -/
+axiom arena.node_arena.NodeArena.sweep_blinded
+  :
+  arena.node_arena.NodeArena → arena.node_arena.BlindedMarks → Result
+    arena.node_arena.NodeArena
+
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1237:4-1250:5 -/
 axiom arena.ArenaParallelSparseTrie.hash_subtries_in_parallel
@@ -1190,33 +1267,11 @@ axiom arena.node_arena.NodeArena.Insts.CoreFmtDebug.fmt
 axiom arena.node_arena.NodeArena.Insts.CoreCloneClone.clone
   : arena.node_arena.NodeArena → Result arena.node_arena.NodeArena
 
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::adopt_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 163:4-168:5 -/
-axiom arena.node_arena.NodeArena.adopt_blinded
-  :
-  arena.node_arena.NodeArena → arena.node_arena.NodeArena → Result
-    (arena.node_arena.BlindedMarks × arena.node_arena.NodeArena ×
-    arena.node_arena.NodeArena)
-
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 173:4-239:5 -/
-axiom arena.node_arena.NodeArena.sweep_blinded
-  :
-  arena.node_arena.NodeArena → arena.node_arena.BlindedMarks → Result
-    arena.node_arena.NodeArena
-
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::Index}::clone]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 263:16-263:21
     Visibility: public -/
 axiom arena.node_arena.Index.Insts.CoreCloneClone.clone
   : arena.node_arena.Index → Result arena.node_arena.Index
-
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BlindedMarks}::mark]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 297:4-304:5 -/
-axiom arena.node_arena.BlindedMarks.mark
-  :
-  arena.node_arena.BlindedMarks → arena.node_arena.BranchChild → Result
-    arena.node_arena.BlindedMarks
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::clone::Clone for reth_trie_sparse::arena::node_arena::BranchChild}::clone]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 312:9-312:14

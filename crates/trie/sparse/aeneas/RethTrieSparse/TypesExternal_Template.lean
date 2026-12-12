@@ -113,6 +113,13 @@ axiom alloy_trie.nodes.rlp.RlpNode : Type
 @[rust_type "nybbles::nibbles::Nibbles"]
 axiom nybbles.nibbles.Nibbles : Type
 
+/-- [reth_execution_errors::trie::SparseTrieError]
+    Source: 'crates/evm/execution-errors/src/trie.rs', lines 140:0-140:26
+    Name pattern: [reth_execution_errors::trie::SparseTrieError]
+    Visibility: public -/
+@[rust_type "reth_execution_errors::trie::SparseTrieError"]
+axiom reth_execution_errors.trie.SparseTrieError : Type
+
 /-- [reth_trie_common::target_v2::ProofV2TargetParent]
     Source: 'crates/trie/common/src/target_v2.rs', lines 56:0-56:30
     Name pattern: [reth_trie_common::target_v2::ProofV2TargetParent]

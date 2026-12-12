@@ -295,12 +295,12 @@ impl BlindedMarks {
     ///
     /// Panics if `child` is revealed.
     pub(super) fn mark(&mut self, child: BranchChild) {
-        let slot = child.blinded_slot().expect("child is revealed") as usize;
-        let idx = slot / WORD_BITS;
+        let slot = child.blinded_slot().expect("child is revealed");
+        let idx = slot as usize / WORD_BITS;
         if idx >= self.words.len() {
             self.words.resize(idx + 1, 0);
         }
-        self.words[idx] |= 1 << (slot % WORD_BITS);
+        self.words[idx] |= 1 << (slot % u64::BITS);
     }
 }
 

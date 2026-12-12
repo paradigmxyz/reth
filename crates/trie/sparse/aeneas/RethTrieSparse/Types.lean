@@ -56,6 +56,15 @@ structure core.ops.range.RangeBounds (Self : Type _) (T : Type _) where
 @[reducible, rust_type "alloy_primitives::bits::fixed::FixedBytes"]
 def alloy_primitives.bits.fixed.FixedBytes (N : Std.Usize) := Array Std.U8 N
 
+/-- [alloy_trie::nodes::branch::BranchNode]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 17:0-17:21
+    Name pattern: [alloy_trie::nodes::branch::BranchNode]
+    Visibility: public -/
+@[rust_type "alloy_trie::nodes::branch::BranchNode"]
+structure alloy_trie.nodes.branch.BranchNode where
+  stack : alloc.vec.Vec alloy_trie.nodes.rlp.RlpNode
+  state_mask : alloy_trie.mask.TrieMask
+
 /-- [alloy_trie::nodes::branch::BranchNodeRef]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/branch.rs', lines 104:0-104:28
     Name pattern: [alloy_trie::nodes::branch::BranchNodeRef]
@@ -78,6 +87,15 @@ structure alloy_trie.nodes.branch.BranchNodeCompact where
     (alloy_primitives.bits.fixed.FixedBytes 32#usize))
   root_hash : Option (alloy_primitives.bits.fixed.FixedBytes 32#usize)
 
+/-- [alloy_trie::nodes::extension::ExtensionNode]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/extension.rs', lines 20:0-20:24
+    Name pattern: [alloy_trie::nodes::extension::ExtensionNode]
+    Visibility: public -/
+@[rust_type "alloy_trie::nodes::extension::ExtensionNode"]
+structure alloy_trie.nodes.extension.ExtensionNode where
+  key : nybbles.nibbles.Nibbles
+  child : alloy_trie.nodes.rlp.RlpNode
+
 /-- [alloy_trie::nodes::extension::ExtensionNodeRef]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/extension.rs', lines 88:0-88:31
     Name pattern: [alloy_trie::nodes::extension::ExtensionNodeRef]
@@ -86,6 +104,15 @@ structure alloy_trie.nodes.branch.BranchNodeCompact where
 structure alloy_trie.nodes.extension.ExtensionNodeRef where
   key : nybbles.nibbles.Nibbles
   child : Slice Std.U8
+
+/-- [alloy_trie::nodes::leaf::LeafNode]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/leaf.rs', lines 18:0-18:19
+    Name pattern: [alloy_trie::nodes::leaf::LeafNode]
+    Visibility: public -/
+@[rust_type "alloy_trie::nodes::leaf::LeafNode"]
+structure alloy_trie.nodes.leaf.LeafNode where
+  key : nybbles.nibbles.Nibbles
+  value : alloc.vec.Vec Std.U8
 
 /-- [alloy_trie::nodes::leaf::LeafNodeRef]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/leaf.rs', lines 86:0-86:26
@@ -96,6 +123,19 @@ structure alloy_trie.nodes.leaf.LeafNodeRef where
   key : nybbles.nibbles.Nibbles
   value : Slice Std.U8
 
+/-- [alloy_trie::nodes::TrieNode]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/alloy-trie-0.9.9/src/nodes/mod.rs', lines 31:0-31:17
+    Name pattern: [alloy_trie::nodes::TrieNode]
+    Visibility: public -/
+@[discriminant isize, rust_type "alloy_trie::nodes::TrieNode"]
+inductive alloy_trie.nodes.TrieNode where
+| EmptyRoot : alloy_trie.nodes.TrieNode
+| Branch : alloy_trie.nodes.branch.BranchNode → alloy_trie.nodes.TrieNode
+| Extension :
+  alloy_trie.nodes.extension.ExtensionNode →
+  alloy_trie.nodes.TrieNode
+| Leaf : alloy_trie.nodes.leaf.LeafNode → alloy_trie.nodes.TrieNode
+
 /-- [reth_trie_common::trie::BranchNodeMasks]
     Source: 'crates/trie/common/src/trie.rs', lines 13:0-13:26
     Name pattern: [reth_trie_common::trie::BranchNodeMasks]
@@ -104,6 +144,16 @@ structure alloy_trie.nodes.leaf.LeafNodeRef where
 structure reth_trie_common.trie.BranchNodeMasks where
   hash_mask : alloy_trie.mask.TrieMask
   tree_mask : alloy_trie.mask.TrieMask
+
+/-- [reth_trie_common::trie::ProofTrieNode]
+    Source: 'crates/trie/common/src/trie.rs', lines 58:0-58:24
+    Name pattern: [reth_trie_common::trie::ProofTrieNode]
+    Visibility: public -/
+@[rust_type "reth_trie_common::trie::ProofTrieNode"]
+structure reth_trie_common.trie.ProofTrieNode where
+  path : nybbles.nibbles.Nibbles
+  node : alloy_trie.nodes.TrieNode
+  masks : Option reth_trie_common.trie.BranchNodeMasks
 
 /-- Trait declaration: [smallvec::Array]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.2/src/lib.rs', lines 2577:0-2577:22
@@ -162,7 +212,7 @@ inductive arena.cursor.NextResult where
 | Done : arena.cursor.NextResult
 
 /-- [reth_trie_sparse::arena::nodes::ExtensionChild]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 370:0-375:1 -/
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 373:0-378:1 -/
 @[discriminant isize]
 inductive arena.nodes.ExtensionChild where
 | Revealed : arena.node_arena.Index → arena.nodes.ExtensionChild
@@ -490,6 +540,25 @@ inductive traits.LeafUpdate where
 @[reducible]
 def arena.child_needs_collapse_proof.closure := arena.node_arena.NodeArena
 
+/-- [reth_trie_sparse::arena::take_extension_child::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 258:41-261:5 -/
+def arena.take_extension_child.closure :=
+  Slice reth_trie_common.trie.ProofTrieNode × Std.Usize ×
+  alloy_trie.nodes.extension.ExtensionNode
+
+/-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 287:0-289:1 -/
+structure arena.node_arena.BlindedMarks where
+  words : alloc.vec.Vec Std.U64
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::prune::CopyFrame]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 537:8-542:9 -/
+structure arena.ArenaSparseSubtrie.prune.CopyFrame where
+  new_idx : arena.node_arena.Index
+  branch_logical_path : nybbles.nibbles.Nibbles
+  state_mask : alloy_trie.mask.TrieMask
+  remaining_child_mask : alloy_trie.mask.TrieMask
+
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}]
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
 @[reducible]
@@ -520,6 +589,11 @@ inductive arena.UpsertLeafResult where
 | Updated : arena.UpsertLeafResult
 | NewLeaf : arena.UpsertLeafResult
 | NewChild : arena.UpsertLeafResult
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::reveal_nodes::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 742:25-742:98 -/
+@[reducible]
+def arena.ArenaSparseSubtrie.reveal_nodes.closure := arena.node_arena.NodeArena
 
 /-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::cached_hash::{closure}]
     Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 322:42-322:75 -/
@@ -554,10 +628,5 @@ structure arena.ArenaParallelSparseTrie where
   root : arena.node_arena.Index
   buffers : arena.ArenaTrieBuffers
   parallelism_thresholds : arena.ArenaParallelismThresholds
-
-/-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 287:0-289:1 -/
-structure arena.node_arena.BlindedMarks where
-  words : alloc.vec.Vec Std.U64
 
 end reth_trie_sparse

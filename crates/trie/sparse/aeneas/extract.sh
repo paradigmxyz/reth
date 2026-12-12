@@ -10,8 +10,7 @@ out=$(mktemp -d)
 cp "$root/Cargo.lock" "$out/Cargo.lock"
 trap 'cp "$out/Cargo.lock" "$root/Cargo.lock"; rm -rf "$out"' EXIT
 
-# Items of `NodeArena` that are not modelled. Aeneas can't translate the iterator adapters
-# (closures over nested borrows), so they are left out, along with the functions that use them.
+# Iterator adapters over nested borrows do not translate. Keep the sweep opaque.
 m='crate::arena::node_arena::_'
 
 cd "$here/.."
@@ -24,6 +23,9 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --start-from 'crate::arena::node_arena' \
   --start-from 'crate::arena::_::encode_leaf' \
   --start-from 'crate::arena::_::encode_blinded_extension' \
+  --start-from 'crate::arena::_::remove_pruned_node' \
+  --start-from 'crate::arena::_::reveal_nodes' \
+  --start-from 'crate::arena::_::prune' \
   --start-from 'crate::arena::_::update_cached_rlp' \
   --start-from 'crate::arena::_::upsert_leaf' \
   --start-from 'crate::arena::_::remove_leaf' \
@@ -39,7 +41,7 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --opaque '{impl core::fmt::Debug for _}' \
   --opaque '{impl core::clone::Clone for _}' \
   --exclude "$m::iter" --exclude "$m::iter_mut" \
-  --opaque "$m::sweep_blinded" --opaque "$m::adopt_blinded" --opaque "$m::mark" \
+  --opaque "$m::sweep_blinded" \
   -- -p reth-trie-sparse --config "patch.crates-io.tracing.path=\"$here/stubs/tracing\""
 
 aeneas -backend lean -dest "$out/lean" -split-files -no-progress-bar -abort-on-error -filter-trait-methods \

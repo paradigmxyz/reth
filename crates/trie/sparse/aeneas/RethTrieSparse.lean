@@ -33,3 +33,8 @@ import RethTrieSparse.Spec.DelLeaf
 import RethTrieSparse.Spec.UpdLoop
 import RethTrieSparse.Spec.UpdRoot
 import RethTrieSparse.Spec.UpdNew
+import RethTrieSparse.Spec.SparseView
+import RethTrieSparse.Spec.SparseFrame
+import RethTrieSparse.Spec.Decode
+import RethTrieSparse.Spec.Hydrate
+import RethTrieSparse.Spec.Reveal

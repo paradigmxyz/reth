@@ -22,6 +22,11 @@ import RethTrieSparse.Spec.DelLeaf
 import RethTrieSparse.Spec.UpdLoop
 import RethTrieSparse.Spec.UpdRoot
 import RethTrieSparse.Spec.UpdNew
+import RethTrieSparse.Spec.SparseView
+import RethTrieSparse.Spec.SparseFrame
+import RethTrieSparse.Spec.Decode
+import RethTrieSparse.Spec.Hydrate
+import RethTrieSparse.Spec.Reveal
 
 /-! # The trust base of every theorem
 
@@ -350,3 +355,23 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.root_spec_sparse' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
 #guard_msgs (whitespace := lax) in
 #print axioms root_spec_sparse
+
+/-- info: 'reth_trie_sparse.spec.root_of_image' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms root_of_image
+
+/-- info: 'reth_trie_sparse.spec.Realizes.view' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Realizes.view
+
+/-- info: 'reth_trie_sparse.spec.from_proof_node_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms from_proof_node_spec
+
+/-- info: 'reth_trie_sparse.spec.reveal_branch' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms reveal_branch
+
+/-- info: 'reth_trie_sparse.spec.reveal_extension' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms reveal_extension

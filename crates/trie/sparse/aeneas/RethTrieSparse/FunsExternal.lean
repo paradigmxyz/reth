@@ -638,14 +638,6 @@ axiom arena.node_arena.NodeArena.Insts.CoreFmtDebug.fmt
 axiom arena.node_arena.NodeArena.Insts.CoreCloneClone.clone
   : arena.node_arena.NodeArena → Result arena.node_arena.NodeArena
 
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::adopt_blinded]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 158:4-163:5 -/
-axiom arena.node_arena.NodeArena.adopt_blinded
-  :
-  arena.node_arena.NodeArena → arena.node_arena.NodeArena → Result
-    (arena.node_arena.BlindedMarks × arena.node_arena.NodeArena ×
-    arena.node_arena.NodeArena)
-
 /-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::sweep_blinded]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 168:4-234:5 -/
 axiom arena.node_arena.NodeArena.sweep_blinded
@@ -660,13 +652,6 @@ axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   :
   arena.node_arena.Index → core.fmt.Formatter → Result ((core.result.Result
     Unit core.fmt.Error) × core.fmt.Formatter)
-
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::BlindedMarks}::mark]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 292:4-299:5 -/
-axiom arena.node_arena.BlindedMarks.mark
-  :
-  arena.node_arena.BlindedMarks → arena.node_arena.BranchChild → Result
-    arena.node_arena.BlindedMarks
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::BranchChild}::fmt]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 359:4-364:5
@@ -923,3 +908,40 @@ axiom core.option.Option.Insts.CoreFmtDebug.fmt
 @[rust_fun "alloy_primitives::map::hasher::{core::default::Default<alloy_primitives::map::hasher::DefaultHashBuilder>}::default"]
 axiom alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreDefaultDefault.default
   : Result alloy_primitives.map.hasher.DefaultHashBuilder
+
+/-! ## Proof revelation and pruning -/
+
+@[rust_fun "core::option::{core::ops::try_trait::Try<core::option::Option<@T>>}::branch"]
+def core.option.Option.Insts.CoreOpsTry_traitTry.branch {T : Type _} (o : Option T) :
+    Result (core.ops.control_flow.ControlFlow (Option Never) T) :=
+  match o with
+  | some x => ok (.Continue x)
+  | none => ok (.Break none)
+
+@[rust_fun "core::option::{core::ops::try_trait::FromResidual<core::option::Option<@T>, core::option::Option<!>>}::from_residual"]
+def core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+    (T : Type _) (_ : Option Never) : Result (Option T) := ok none
+
+@[rust_fun "alloy_trie::mask::{alloy_trie::mask::TrieMask}::first_set_bit_index"]
+def alloy_trie.mask.TrieMask.first_set_bit_index (m : alloy_trie.mask.TrieMask) : Result (Option Std.U8) :=
+  if m.bits.val = 0 then ok none
+  else ok (some (u8OfNat (lowestBit m.bits.val) (by have := lowestBit_lt m.bits.val; omega)))
+
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::join"]
+def nybbles.nibbles.Nibbles.join (a b : nybbles.nibbles.Nibbles) : Result nybbles.nibbles.Nibbles :=
+  a.extend b
+
+@[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::push"]
+def nybbles.nibbles.Nibbles.push (a : nybbles.nibbles.Nibbles) (n : Std.U8) : Result nybbles.nibbles.Nibbles :=
+  if n.val < 16 then a.push_unchecked n else fail panic
+
+@[rust_fun "reth_trie_common::trie::{reth_trie_common::trie::ProofTrieNode}::empty"]
+def reth_trie_common.trie.ProofTrieNode.empty : Result reth_trie_common.trie.ProofTrieNode :=
+  ok ⟨⟨[], by simp⟩, .EmptyRoot, none⟩
+
+@[rust_fun "smallvec::{core::ops::index::IndexMut<smallvec::SmallVec<@A, @Clause0_Item>, @I, @Clause1_Output>}::index_mut"]
+def smallvec.SmallVec.Insts.CoreOpsIndexIndexMut.index_mut {A I T U : Type}
+    (_ : smallvec.Array A T) (inst : core.slice.index.SliceIndex I (Slice T) U)
+    (v : smallvec.SmallVec A T) (i : I) : Result (U × (U → smallvec.SmallVec A T)) := do
+  let (x, back) ← inst.index_mut i v.items
+  ok (x, fun y => ⟨back y⟩)

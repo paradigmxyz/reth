@@ -340,10 +340,13 @@ impl ArenaSparseNode {
                 value: leaf.value,
             },
             TrieNode::Branch(branch) => {
-                let children = branch.stack[..branch.state_mask.count_bits() as usize]
-                    .iter()
-                    .map(|rlp| arena.insert_blinded(rlp.clone()))
-                    .collect();
+                let stack = &branch.stack[..branch.state_mask.count_bits() as usize];
+                let mut children = SmallVec::new();
+                let mut i = 0;
+                while i < stack.len() {
+                    children.push(arena.insert_blinded(stack[i].clone()));
+                    i += 1;
+                }
                 Self::Branch(ArenaSparseNodeBranch {
                     state: ArenaSparseNodeState::Revealed,
                     children,

@@ -93,3 +93,7 @@ instance : Inhabited alloy_trie.nodes.rlp.RlpNode := ⟨⟨[], by simp⟩⟩
 @[rust_type "smallvec::IntoIter"]
 structure smallvec.IntoIter (A : Type _) (Clause0_Item : Type _) where
   items : List Clause0_Item
+
+/-- Only the Ok constructor of the reveal result occurs in this slice. -/
+@[rust_type "reth_execution_errors::trie::SparseTrieError"]
+def reth_execution_errors.trie.SparseTrieError := Unit

@@ -255,13 +255,13 @@ pub(super) fn take_extension_child(
     index: usize,
 ) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
-    nodes
-        .get(index + 1)
-        .is_some_and(|child| {
-            child.path == nodes[index].path.join(&extension.key) &&
-                matches!(child.node, TrieNode::Branch(_))
-        })
-        .then(|| mem::replace(&mut nodes[index + 1], ProofTrieNode::empty()))
+    if !nodes.get(index + 1).is_some_and(|child| {
+        child.path == nodes[index].path.join(&extension.key) &&
+            matches!(child.node, TrieNode::Branch(_))
+    }) {
+        return None;
+    }
+    Some(mem::replace(&mut nodes[index + 1], ProofTrieNode::empty()))
 }
 
 /// Moves a node into another arena, keeping an extension with its branch child.
@@ -484,16 +484,15 @@ impl ArenaSparseSubtrie {
             let mut child_path = frame.branch_logical_path;
             child_path.push(nibble);
 
-            let child_epoch = node_state_ref(&self.arena, old_child_idx)
-                .and_then(ArenaSparseNodeState::cached_epoch)
-                .expect("prune must run after hashing");
+            let Some(ArenaSparseNodeState::Cached { epoch, rlp_node }) =
+                node_state_ref(&self.arena, old_child_idx)
+            else {
+                panic!("prune must run after hashing");
+            };
 
-            if child_epoch.should_prune(prune_before) {
+            if epoch.should_prune(prune_before) {
                 let node = &self.arena[old_child_idx];
-                let rlp_node = node_state_ref(&self.arena, old_child_idx)
-                    .and_then(ArenaSparseNodeState::cached_rlp_node)
-                    .cloned()
-                    .expect("prune must run after hashing");
+                let rlp_node = rlp_node.clone();
                 trace!(
                     target: TRACE_TARGET,
                     path = ?child_path,
@@ -724,7 +723,8 @@ impl ArenaSparseSubtrie {
 
         let mut node_idx = 0;
         while node_idx < nodes.len() {
-            let find_result = self.buffers.cursor.seek(&mut self.arena, &nodes[node_idx].path);
+            let path = nodes[node_idx].path;
+            let find_result = self.buffers.cursor.seek(&mut self.arena, &path);
             let extension_child = if matches!(find_result, SeekResult::Blinded) {
                 take_extension_child(nodes, node_idx)
             } else {
@@ -2475,11 +2475,11 @@ impl ArenaParallelSparseTrie {
     fn remove_pruned_node(arena: &mut NodeArena, cursor: &mut ArenaCursor) -> ArenaSparseNode {
         // Entry paths are derived from the cursor's path, so read the head path before popping.
         let path = cursor.head_path();
-        let idx = cursor.head().expect("cursor is non-empty").index;
-        let rlp_node = node_state_ref(arena, idx)
-            .and_then(ArenaSparseNodeState::cached_rlp_node)
-            .cloned()
-            .expect("prune must run after hashing");
+        let idx = cursor.head_index();
+        let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, idx) else {
+            panic!("prune must run after hashing");
+        };
+        let rlp_node = rlp_node.clone();
         cursor.pop(arena);
         let node = arena.remove(idx).expect("node must exist to be pruned");
         if let Some(child) = node.extension_child() {

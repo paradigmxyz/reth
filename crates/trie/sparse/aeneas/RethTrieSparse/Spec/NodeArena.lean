@@ -560,12 +560,13 @@ theorem blindedView_some {a : Arena} {s : Nat} {r : RlpNode} :
 theorem cast_usize_u32 (x : U32) : ∃ u, (lift (UScalar.cast .Usize x) : Result Usize) = ok u ∧ u.val = x.val := by
   simp [lift]
 
-theorem insert_blinded_spec (a : Arena) (rlp : RlpNode) (hwf : Wf a)
+theorem insert_blinded_sizes (a : Arena) (rlp : RlpNode) (hwf : Wf a)
     (hcap : a.blinded_free.val ≠ [] ∨ a.blinded.val.length < TAG) :
     ∃ c a', arena.node_arena.NodeArena.insert_blinded a rlp = ok (c, a') ∧ Wf a' ∧
       TAG ≤ c.val ∧ blindedView a (c.val - TAG) = none ∧
       blindedView a' = Function.update (blindedView a) (c.val - TAG) (some rlp) ∧
-      nodesView a' = nodesView a := by
+      nodesView a' = nodesView a ∧
+      a'.nodes = a.nodes ∧ a'.blinded.val.length ≤ a.blinded.val.length + 1 := by
   unfold arena.node_arena.NodeArena.insert_blinded
   rcases List.eq_nil_or_concat a.blinded_free.val with hnil | ⟨l, x, hlx⟩
   · have hlt : a.blinded.val.length < TAG := by simp_all
@@ -578,7 +579,7 @@ theorem insert_blinded_spec (a : Arena) (rlp : RlpNode) (hwf : Wf a)
     have hslotv : slot.val = a.blinded.val.length := by
       simp [hslot, UScalar.cast_val_eq]; omega
     obtain ⟨c, hc, hcv⟩ := blinded_spec slot (by omega)
-    refine ⟨c, (arena.node_arena.NodeArena.mk (a.nodes) (a.free) (v2) (a.blinded_free)), ?_, ?_, by omega, ?_, ?_, rfl⟩
+    refine ⟨c, (arena.node_arena.NodeArena.mk (a.nodes) (a.free) (v2) (a.blinded_free)), ?_, ?_, by omega, ?_, ?_, rfl, rfl, by simp [hv2]⟩
     · simp [pop_nil _ hnil, BLINDED_eq, lift, massert, hm, hpush, ← hslot, hc, hlt]
     · obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hwf
       exact ⟨h1, by simp [hv2]; omega, h3, h4, h5, by simp [hnil]⟩
@@ -607,7 +608,7 @@ theorem insert_blinded_spec (a : Arena) (rlp : RlpNode) (hwf : Wf a)
       obtain ⟨y, hy, hyv⟩ := hm
       exact hnd.2.2 y.val (by simp; exact ⟨y, hy, rfl⟩) x.val (by simp) hyv
     refine ⟨c, (arena.node_arena.NodeArena.mk (a.nodes) (a.free) (alloc.vec.Vec.set a.blinded u rlp) (alloc.vec.Vec.from l hl)),
-      ?_, ?_, by omega, ?_, ?_, rfl⟩
+      ?_, ?_, by omega, ?_, ?_, rfl, rfl, by simp⟩
     · simp [hpop, hu, index_mut_usize_eq' _ _ hult, hc]
     · obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hwf
       refine ⟨h1, by simpa using h2, h3, h4, ?_, ?_⟩
@@ -624,6 +625,15 @@ theorem insert_blinded_spec (a : Arena) (rlp : RlpNode) (hwf : Wf a)
       · have hne : j ≠ u.val := by omega
         simp [hj, List.getElem?_set_ne (Ne.symm hne), List.concat_eq_append]
 
+theorem insert_blinded_spec (a : Arena) (rlp : RlpNode) (hwf : Wf a)
+    (hcap : a.blinded_free.val ≠ [] ∨ a.blinded.val.length < TAG) :
+    ∃ c a', arena.node_arena.NodeArena.insert_blinded a rlp = ok (c, a') ∧ Wf a' ∧
+      TAG ≤ c.val ∧ blindedView a (c.val - TAG) = none ∧
+      blindedView a' = Function.update (blindedView a) (c.val - TAG) (some rlp) ∧
+      nodesView a' = nodesView a := by
+  obtain ⟨c, b, he, hw, ht, hn, hb, hv, -⟩ := insert_blinded_sizes a rlp hwf hcap
+  exact ⟨c, b, he, hw, ht, hn, hb, hv⟩
+
 theorem impl_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : RlpNode)
     (hb : TAG ≤ c.val) (h : blindedView a (c.val - TAG) = some r) :
     arena.node_arena.NodeArena.impl.blinded a c = ok r := by
@@ -639,11 +649,12 @@ theorem impl_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : Rl
   unfold arena.node_arena.NodeArena.impl.blinded
   simp [ho, core.option.Option.expect, Result.ofOption, hu, alloc.vec.Vec.index_usize, hg]
 
-theorem take_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : RlpNode)
+theorem take_blinded_sizes (a : Arena) (c : arena.node_arena.BranchChild) (r : RlpNode)
     (hwf : Wf a) (hb : TAG ≤ c.val) (h : blindedView a (c.val - TAG) = some r) :
     ∃ a', arena.node_arena.NodeArena.take_blinded a c = ok (r, a') ∧ Wf a' ∧
       blindedView a' = Function.update (blindedView a) (c.val - TAG) none ∧
-      nodesView a' = nodesView a := by
+      nodesView a' = nodesView a ∧
+      a'.nodes = a.nodes ∧ a'.blinded.val.length = a.blinded.val.length := by
   obtain ⟨hnot, hget⟩ := blindedView_some.mp h
   obtain ⟨o, ho, hos, hnone⟩ := blinded_slot_spec c
   obtain ⟨s, rfl⟩ : ∃ s, o = some s := by
@@ -659,7 +670,7 @@ theorem take_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : Rl
   have hbl := hwf.blinded_free_length_le
   have hble := hwf.blinded_le
   obtain ⟨v, hpush, hvv⟩ := push_ex a.blinded_free s (by simp [U32.max, U32.numBits]; omega)
-  refine ⟨(arena.node_arena.NodeArena.mk (a.nodes) (a.free) (alloc.vec.Vec.set a.blinded u ⟨[], by simp⟩) (v)), ?_, ?_, ?_, rfl⟩
+  refine ⟨(arena.node_arena.NodeArena.mk (a.nodes) (a.free) (alloc.vec.Vec.set a.blinded u ⟨[], by simp⟩) (v)), ?_, ?_, ?_, rfl, rfl, by simp⟩
   · unfold arena.node_arena.NodeArena.take_blinded
     simp [ho, core.option.Option.expect, Result.ofOption, hpush, hu, index_mut_usize_eq' _ _ hlt, hel,
       core.mem.take, alloy_trie.nodes.rlp.RlpNode.Insts.CoreDefaultDefault,
@@ -688,6 +699,13 @@ theorem take_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : Rl
           or_false]
       simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, blindedView, hvv, hm, alloc.vec.Vec.set_val_eq, List.getElem?_set_ne (Ne.symm hne)]
 
+theorem take_blinded_spec (a : Arena) (c : arena.node_arena.BranchChild) (r : RlpNode)
+    (hwf : Wf a) (hb : TAG ≤ c.val) (h : blindedView a (c.val - TAG) = some r) :
+    ∃ a', arena.node_arena.NodeArena.take_blinded a c = ok (r, a') ∧ Wf a' ∧
+      blindedView a' = Function.update (blindedView a) (c.val - TAG) none ∧
+      nodesView a' = nodesView a := by
+  obtain ⟨b, he, hw, hb, hv, -⟩ := take_blinded_sizes a c r hwf hb h
+  exact ⟨b, he, hw, hb, hv⟩
 
 theorem with_capacity_spec (cap : Usize) :
     ∃ a, arena.node_arena.NodeArena.with_capacity cap = ok a ∧ Wf a ∧
@@ -812,9 +830,10 @@ theorem index_mut_tight (a : Arena) (idx : arena.node_arena.Index) (n : Node)
     · subst he; simp [hlt] at hi; subst hi; simp [isFree] at hn'
     · rw [List.getElem?_set_ne (Ne.symm he)] at hi; exact ht i hi
 
-theorem insert_len (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_arena.Index) (a' : Arena)
+theorem insert_sizes (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_arena.Index) (a' : Arena)
     (h : arena.node_arena.NodeArena.insert a node = ok (idx, a')) :
-    a'.nodes.val.length ≤ a.nodes.val.length + 1 := by
+    a'.nodes.val.length ≤ a.nodes.val.length + 1 ∧
+      a'.blinded = a.blinded := by
   unfold arena.node_arena.NodeArena.insert at h
   rcases List.eq_nil_or_concat a.free.val with hnil | ⟨l, x, hlx⟩
   · simp only [pop_nil _ hnil, bind_ok] at h
@@ -837,11 +856,16 @@ theorem insert_len (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_aren
     obtain ⟨-, rfl⟩ := h
     simp
 
+theorem insert_len (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_arena.Index) (a' : Arena)
+    (h : arena.node_arena.NodeArena.insert a node = ok (idx, a')) :
+    a'.nodes.val.length ≤ a.nodes.val.length + 1 := by
+  exact (insert_sizes a hwf node idx a' h).1
 
-theorem index_mut_len (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 : nodesView a idx.val = some n)
+theorem index_mut_sizes (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 : nodesView a idx.val = some n)
     (m : Node) (back : Node → Arena)
     (h : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx = ok (m, back))
-    (n' : Node) : (back n').nodes.val.length = a.nodes.val.length := by
+    (n' : Node) : (back n').nodes.val.length = a.nodes.val.length ∧
+      (back n').blinded = a.blinded := by
   obtain ⟨hget, hnf⟩ := nodesView_some.mp h0
   obtain ⟨u, hu, huv⟩ := Index.get_spec idx
   have hlt : u.val < a.nodes.val.length := by rw [huv]; exact (List.getElem?_eq_some_iff.mp hget).1
@@ -853,5 +877,11 @@ theorem index_mut_len (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 
     simp only [hu, bind_ok, index_mut_usize_eq _ _ hlt, hel]
     cases n <;> simp_all [isFree, massert]
   rw [heq] at h; simp at h; obtain ⟨-, rfl⟩ := h; simp
+
+theorem index_mut_len (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 : nodesView a idx.val = some n)
+    (m : Node) (back : Node → Arena)
+    (h : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx = ok (m, back))
+    (n' : Node) : (back n').nodes.val.length = a.nodes.val.length := by
+  exact (index_mut_sizes a idx n h0 m back h n').1
 
 end reth_trie_sparse.spec
