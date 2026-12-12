@@ -194,7 +194,7 @@ theorem Entered.update {a a' : Arena} {x : Entry} (h : Entered a x) (hs : SameSh
   refine ⟨f, t, n', by rw [hs.subtreeAt_eq]; exact ht, hn', ?_, hb⟩
   clear hn hn' ht
   cases nod <;> cases n' <;> simp only [erase] at he <;>
-    first | rfl | (simp at hk; done) | (cases he; done)
+    first | rfl | (simp at hk; done) | (cases he)
 
 theorem Core.update {a a' : Arena} {root : arena.node_arena.Index} {base : Nat} {c : Cursor}
     {es : List Entry} {e : Entry}

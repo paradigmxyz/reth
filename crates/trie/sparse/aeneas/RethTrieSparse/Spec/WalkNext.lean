@@ -53,8 +53,7 @@ theorem short_key_spec (nod : Node) :
       core.option.Option.unwrap_or_default]⟩
   | _ =>
     exact ⟨⟨[], by simp⟩, rfl, fun k => by simp [extension_key_spec, core.option.OptionShared0T.copied,
-      core.option.Option.unwrap_or_default, nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault,
-      nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default]⟩
+      core.option.Option.unwrap_or_default, nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default]⟩
 
 theorem Core.congr {a : Arena} {root : arena.node_arena.Index} {base : Nat} {c c' : Cursor}
     (h : Core a root base c) (hs : c'.stack.val = c.stack.val) (hp : c'.path = c.path) : Core a root base c' :=
@@ -80,8 +79,8 @@ theorem subtreeAt_pos {f : Nat} {a : Arena} {i : arena.node_arena.Index} {t : AT
 theorem chain_snoc {a : Arena} : ∀ {l : List Entry} {x y : Entry}, Chain a (l ++ [x]) → Link a x y →
     Chain a (l ++ [x, y])
   | [], _, _, _, hl => ⟨hl, trivial⟩
-  | [z], _, _, hc, hl => ⟨hc.1, hl, trivial⟩
-  | z :: w :: rest, x, y, hc, hl => ⟨hc.1, chain_snoc (l := w :: rest) hc.2 hl⟩
+  | [_], _, _, hc, hl => ⟨hc.1, hl, trivial⟩
+  | _ :: w :: rest, _, _, hc, hl => ⟨hc.1, chain_snoc (l := w :: rest) hc.2 hl⟩
 
 theorem descendable_kind {n : Node} (h : descendable n = true) : (n matches .Branch _ | .Extension ..) := by
   cases n <;> first | rfl | (exfalso; revert h; simp [descendable])
@@ -154,14 +153,14 @@ theorem descend_spec (a : Arena) (root : arena.node_arena.Index) (base : Nat) (Q
             hci, hcp, hcn, hpath, hnp'⟩
         · -- Nothing left to descend into: the head is ready.
           subst hd
-          rw [if_neg (by decide), spec_ok]
+          rw [ite_eq_right (by decide), spec_ok]
           refine ⟨rfl, hcore', e, nod, j, B, by rw [hv, hlast], hnd, hdesc, hj, hB, fun d' hd' => ?_⟩
           rcases Nat.lt_or_ge d' e.next_dense_idx.val with h | h
           · exact hdone j B hj hB d' h hd'
           · exact hnone d' h hd'.1 hd'
         · -- Descend into the child at dense position d.
           subst hd
-          rw [if_pos rfl, spec_ok]
+          rw [ite_eq_left rfl, spec_ok]
           obtain ⟨-, c'', nc, hc'', hcb', hnc, hdnc⟩ := hdesc'
           rw [hch] at hc''; cases hc''
           obtain ⟨tc, htc, hhc⟩ := denotes_child hts hdl hch hcb
@@ -274,24 +273,24 @@ theorem next_spec (a : Arena) (root : arena.node_arena.Index) (base : Nat) (c : 
   | false =>
     have hs := hh e hlast
     rw [hpop] at hs
-    simp only [hpop, Bool.false_eq_true, ite_false, bind_ok, uncurry_apply_pair]
+    simp only [Bool.false_eq_true, ite_false, bind_ok, uncurry_apply_pair]
     apply spec_bind (descend_spec a root base (IsCached a root) c hc hpop
       (fun e' he' => by rw [hlast] at he'; cases he'; simpa using hs) (fun h => absurd h hne))
     rintro ⟨nr, v, n, b⟩ hpost
     simp only [uncurry_apply_pair, spec_ok]
-    exact ⟨by first | rfl | trivial, hpost⟩
+    exact ⟨trivial, hpost⟩
   | true =>
     have hcached := hh e hlast
     rw [hpop] at hcached
     simp only [ite_true] at hcached
     obtain ⟨nod, r, ep, hnd, hst⟩ := hcached
     obtain ⟨c2, hp, hs2, hpath2, hnp2⟩ := cursor_pop_clean c a es e nod hes hnd hst
-    simp only [hpop, ite_true, hp, bind_ok, uncurry_apply_pair]
+    simp only [ite_true, hp, bind_ok, uncurry_apply_pair]
     have hc2 := hc.pop hes hs2 hpath2
     apply spec_bind (descend_spec a root base (IsCached a root) c2 hc2 hnp2 ?scan ?empty)
     · rintro ⟨nr, v, n, b⟩ hpost
       simp only [uncurry_apply_pair, spec_ok]
-      exact ⟨by first | rfl | trivial, hpost⟩
+      exact ⟨trivial, hpost⟩
     case scan =>
       intro p hp'
       rw [hs2] at hp'

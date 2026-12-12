@@ -6,16 +6,26 @@ and proofs about it. Node encodings and the root are checked against
 [EthLib](https://github.com/ethereum/EthLib)'s Lean specification of RLP and the Merkle Patricia
 Trie (Yellow Paper appendices B–D).
 
-**Start with `new_update_leaves_root`** in `RethTrieSparse/Spec/UpdNew.lean`. Starting at
-`ArenaSparseSubtrie::new(false)`, apply a slice of 64-nibble paths, then pass the resulting
-arena, root index and buffers to `root()`. The result is EthLib's root of the entries obtained
-by folding the same writes and deletions over an empty list. This theorem assumes only the
-path, value-size and arena-capacity bounds below, not an initial tree or cache invariant.
+**Start with [`new_batch_roots`](RethTrieSparse/Spec/History.lean).** Starting at
+`ArenaSparseSubtrie::new(false)`, alternate leaf-update batches and root reads. Every returned
+root matches EthLib's specification after the corresponding prefix of the updates. The next
+batch uses the actual arena, root index and buffers returned by the last read. Epochs may
+differ, keys may repeat, and an empty batch reads the root again. The only assumptions are
+64-nibble paths, values shorter than 2^30 bytes and room for the initial slot plus three
+slots per update. [`new_update_leaves_root`](RethTrieSparse/Spec/UpdNew.lean) is the
+one-batch result.
+
+These are **release-mode, single-arena compositions**, not the public parallel dispatcher.
+They drive the extracted subtrie method directly, then call the upper trie's `root()` on the
+returned arena. In a debug build, a nonempty batch on an empty subtrie trips the Rust
+precondition that the dispatcher should not keep an empty embedded subtrie. Neither that
+debug-only check nor the leaf-counter debug assertions are part of the model.
 
 **For a sparse input**, start with [`update_leaves_sparse_root`](RethTrieSparse/Spec/UpdSparse.lean).
 It compares the result against the complete trie, skipping exactly the indices that the Rust
-implementation appends to its proof-request queue. [`prune_reveal_root`](RethTrieSparse/Spec/Prune.lean)
-checks pruning, reopening a batch of hidden paths, then reading the root.
+implementation appends to its proof-request queue. For the whole sequence, see
+[`prune_reveal_update_root`](RethTrieSparse/Spec/Cycle.lean): prune, reveal a proof slice,
+edit the remaining sparse tree, then read the root.
 
 ## What is proved
 
@@ -90,6 +100,12 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   target entries: each hidden nonempty subtree is represented by its correct inline or hashed
   node reference. The proof shows that hiding nodes preserves the reference and does not increase
   the walk's height. It does not assume equality of the two roots or injectivity of Keccak.
+- `root_spec_effect` and [`root_reusable`](RethTrieSparse/Spec/Reread.lean) additionally
+  establish that the returned state satisfies the input conditions for the next call,
+  including when there are embedded subtries. The root is cached, collection stays off,
+  all cached references are correct, and hashed subtries are still `SubReady`.
+  `RootEffect.single` preserves the stronger update invariant and arena size in the
+  single-arena case, which is used by `new_batch_roots`.
 
 ### Revealing proofs
 
@@ -151,6 +167,24 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   if a proof slice is revealed before hashing, with all non-root ancestors supplied in prefix
   order and enough room for the additional nodes and handles. No assumptions about the
   intermediate arena or its returned root are needed.
+
+### Composing the operations
+
+[Cycle](RethTrieSparse/Spec/Cycle.lean) ties these proofs to the leaf-update proofs below.
+`pruning.prune_reveal_update_root` takes only conditions on the initial nonempty
+single arena and the inputs. The proof slice must describe nodes of the same completed trie,
+with non-root ancestors supplied first. Allow room for the pruning sweep, two node slots and
+sixteen handles per proof, plus three slots and one request per update. The proof derives
+ownership, shape, cache, key-depth and size conditions at every handoff.
+
+- [RevealLayout](RethTrieSparse/Spec/RevealLayout.lean) shows that an installed edge
+  only points to a newly allocated, previously unowned node. The final drain keeps the
+  ownership and cached-child properties needed to prune again.
+- [Remaining](RethTrieSparse/Spec/Remaining.lean) shows every new request after the update
+  batch addresses a genuine non-root node of the original trie **not supplied** in the slice.
+- The final root equals EthLib's root after applying the other updates in input order.
+  In particular, `pruning.prune_reveal_all_update_root` proves that supplying all
+  non-root nodes leaves the request queue unchanged and applies the whole batch.
 
 ### Leaf updates and deletions
 
@@ -263,10 +297,6 @@ later writes overwrite earlier writes to the same path.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
-
-Planted bugs in the Rust code are rejected, including: `insert` not writing a reused slot, `remove`
-not freeing the slot, `take_blinded` not freeing the side-table slot, `blinded_slot` keeping the tag
-bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()`.
 
 ## What is trusted
 

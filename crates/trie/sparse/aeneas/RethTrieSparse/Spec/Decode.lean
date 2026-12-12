@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.SparseFrame
+import RethTrieSparse.Spec.RevealLayout
 
 /-! # Decoding a proof node and allocating fresh blinded children -/
 
@@ -172,6 +172,7 @@ structure Built (a : Arena) (σ : Image) (t : ATrie) (n : Node) (b : Arena) (τ 
   grows : Grows a σ b τ
   image : NodeImage b τ n t
   fresh : FreshRefs b n
+  loose : Loose a b n
   state : stateOf n = some .Revealed
   size : b.nodes.val.length ≤ a.nodes.val.length + 1
   bound : b.blinded.val.length ≤ a.blinded.val.length + 16
@@ -194,7 +195,10 @@ theorem decode_branch (a : Arena) {σ} (h : Sound a σ) (p : ProofNode) {P : Pro
   simp only [uncurry_apply_pair, hm, bind_ok, spec_ok]
   let B : BranchData := ⟨.Revealed, cs, P.state_mask, m⟩
   obtain ⟨hs, hg, hi, hf⟩ := Collected.branch (B := B) h P hp rfl hr hc
-  exact ⟨B, rfl, ⟨hs, hg, .branch hi, hf, rfl, by rw [hc.nodes]; omega, by have := hc.bound; omega⟩, hc.nodes⟩
+  have loose : Loose a b (.Branch B) := by
+    refine ⟨.table hs.wf hs.real.seek (by unfold nodesView; rw [hc.nodes]), by simp, ?_, by simp⟩
+    rintro d c ⟨D, heq, hd⟩; cases heq; exact (hc.entry _ _ hd).1
+  exact ⟨B, rfl, ⟨hs, hg, .branch hi, hf, loose, rfl, by rw [hc.nodes]; omega, by have := hc.bound; omega⟩, hc.nodes⟩
 
 
 theorem StateFits.revealed {n} (h : stateOf n = some .Revealed) (t : ATrie) : StateFits n t := by
@@ -216,10 +220,12 @@ theorem from_proof_node_spec (a : Arena) {σ t} (h : Sound a σ) (p : ProofNode)
     cases hd with
     | leaf l hv =>
       rw [arena.nodes.ArenaSparseNode.from_proof_node, he, spec_ok]
-      exact ⟨by simp [HasPartner], σ, h, .refl _ _, .leaf _ _ _ hv, by simp [FreshRefs, Uses], rfl, by simp, by simp⟩
+      exact ⟨by simp [HasPartner], σ, h, .refl _ _, .leaf _ _ _ hv, by simp [FreshRefs, Uses],
+        ⟨.refl _, by simp, by simp [Uses], by simp⟩, rfl, by simp, by simp⟩
     | ext e hk hr =>
       rw [arena.nodes.ArenaSparseNode.from_proof_node, he, spec_ok]
-      exact ⟨by simp [HasPartner], σ, h, .refl _ _, .blinded _ _ _ hk hr, by simp [FreshRefs, Uses], rfl, by simp, by simp⟩
+      exact ⟨by simp [HasPartner], σ, h, .refl _ _, .blinded _ _ _ hk hr, by simp [FreshRefs, Uses],
+        ⟨.refl _, by simp, by simp [Uses], by simp⟩, rfl, by simp, by simp⟩
     | branch hb =>
       apply spec_mono (decode_branch a h p he hb cap)
       rintro _ ⟨-, -, hh, -⟩
@@ -234,11 +240,16 @@ theorem from_proof_node_spec (a : Arena) {σ t} (h : Sound a σ) (p : ProofNode)
     rintro ⟨node, b⟩ ⟨B', hn, hB, hv⟩
     dsimp only at hn hB hv ⊢
     subst node
-    obtain ⟨j, z, τ, hrun, hz, hg, -, hj, ht, -, hl, hc⟩ :=
+    obtain ⟨j, z, τ, hrun, hz, hg, hfree, hj, ht, -, hl, hc⟩ :=
       hB.sound.allocate hB.image hB.fresh (.revealed hB.state _) (by rw [hv]; exact room)
     simp only [uncurry_apply_pair, hrun, bind_ok, spec_ok]
-    refine ⟨by simp [HasPartner], τ, hz, hB.grows.trans hg, ?_, by simp [FreshRefs, Uses], rfl, by rwa [hv] at hl,
-      by rw [hc]; exact hB.bound⟩
+    have hview := insert_view hB.sound.wf hB.image.occupied (by rw [hv]; exact room) hrun
+    obtain ⟨keep, free⟩ := hB.loose.place hB.sound.real.seek hz hfree hview
+    have loose : Loose a z (.Extension e.key (.Revealed j) .Revealed) := by
+      refine ⟨keep, by simp, by simp [Uses], ?_⟩
+      intro k i s heq; cases heq; exact ⟨free, by rw [hj]; simp⟩
+    refine ⟨by simp [HasPartner], τ, hz, hB.grows.trans hg, ?_, by simp [FreshRefs, Uses], loose, rfl,
+      by rwa [hv] at hl, by rw [hc]; exact hB.bound⟩
     rw [← ht]
     exact .ext _ _ _ hk ⟨B', hj⟩
 

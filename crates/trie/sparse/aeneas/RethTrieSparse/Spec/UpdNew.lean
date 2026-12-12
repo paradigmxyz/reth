@@ -49,7 +49,7 @@ theorem subtrie_new_spec :
     core.option.Option.Insts.CoreDefaultDefault.default, Bool.false_eq_true, ite_false, spec_ok]
   exact ⟨rfl, rfl, rfl, h1, ha, hs, hc⟩
 
-/-- Construct an empty trie, apply the whole slice in order (including repeated paths
+/-- In the release model construct an empty trie, apply the whole slice in order (including repeated paths
 and deletions), and read the resulting arena's Ethereum root. -/
 theorem new_update_leaves_root (us : Slice UEntry) (hlen : ∀ x ∈ us.val, x.2.1.nibbles.length = 64)
     (hv : ∀ x ∈ us.val, ValueFits x.2.2) (hcap : 1 + 3 * us.val.length ≤ TAG)

@@ -246,8 +246,8 @@ theorem SChain.pl_le {a : Arena} {P : List (Fin 16)} :
 theorem SChain.append {a : Arena} {P : List (Fin 16)} :
     ∀ {l : List Entry} {x y : Entry}, SChain a P (l ++ [x]) → SLink a P x y → SChain a P (l ++ [x, y])
   | [], _, _, _, h => ⟨h, trivial⟩
-  | [z], _, _, hc, h => ⟨hc.1, h, trivial⟩
-  | z :: w :: l, x, y, hc, h => ⟨hc.1, SChain.append (l := w :: l) hc.2 h⟩
+  | [_], _, _, hc, h => ⟨hc.1, h, trivial⟩
+  | _ :: w :: l, _, _, hc, h => ⟨hc.1, SChain.append (l := w :: l) hc.2 h⟩
 
 theorem SChain.prefix {a : Arena} {P : List (Fin 16)} :
     ∀ {l l' : List Entry}, SChain a P (l ++ l') → SChain a P l
@@ -300,7 +300,7 @@ theorem head_entry_spec (c : Cursor) (e : Entry) (h : c.stack.val.getLast? = som
 theorem SInv.last {a : Arena} {root : arena.node_arena.Index} {base : Nat} {P : List (Fin 16)} {st : List Entry}
     (h : SInv a root base P st) : ∃ e, st.getLast? = some e := by
   obtain ⟨e, rest, rfl, -, -⟩ := h.bottom
-  exact ⟨_, List.getLast?_eq_getLast (by simp)⟩
+  exact ⟨_, List.getLast?_eq_some_getLast (by simp)⟩
 
 theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Index) (base : Nat)
     (fp : nybbles.nibbles.Nibbles) (c : Cursor) (hinv : SInv a root base fp.nibbles c.stack.val) :
@@ -333,13 +333,13 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
   generalize (⟨BitVec.ofNat _ fp.nibbles.length⟩ : Usize) = F at hFv ⊢
   rw [hsk] at hLv
   by_cases h1 : fp.nibbles.length < e.path_len.val + (shortKeyOf nod).length
-  · rw [if_pos (by rw [UScalar.lt_equiv, hFv, hLv]; exact h1), spec_ok]
+  · rw [ite_eq_left (by rw [UScalar.lt_equiv, hFv, hLv]; exact h1), spec_ok]
     refine ⟨rfl, e, hl, nod, hn, Or.inr (Or.inr ⟨?_, by omega, fun he => absurd he h1.ne⟩)⟩
     cases nod with
     | Branch b => rfl
     | Extension k c s => rfl
     | _ => simp only [shortKeyOf, List.length_nil, Nat.add_zero] at h1; omega
-  rw [if_neg (by rw [UScalar.lt_equiv, hFv, hLv]; exact h1)]
+  rw [ite_eq_right (by rw [UScalar.lt_equiv, hFv, hLv]; exact h1)]
   -- the branch step, shared by branches and extensions over a revealed branch
   have step : ∀ (j : arena.node_arena.Index) (B : BranchData), branchIdxOf nod e.index = some j →
       nodesView a j.val = some (.Branch B) → (fp.nibbles.drop e.path_len.val).take (shortKeyOf nod).length = shortKeyOf nod →
@@ -367,7 +367,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
     generalize fp.nibbles[L.val] = x at hx
     have hget : fp.get_unchecked L = ok (model.nibbleU8 x) := by
       unfold nybbles.nibbles.Nibbles.get_unchecked
-      rw [dif_pos hLlt]; congr; rw [List.getElem?_eq_getElem hLlt] at hx; cases hx; rfl
+      rw [dite_eq_left hLlt]; congr; rw [List.getElem?_eq_getElem hLlt] at hx; cases hx; rfl
     have hxv : (model.nibbleU8 x).val = x.val := u8OfNat_val _ _
     obtain ⟨r, hr, hnew⟩ := branch_child_idx_new_spec B.state_mask (model.nibbleU8 x) (by rw [hxv]; exact x.isLt)
     rw [hxv] at hr hnew
@@ -386,7 +386,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
       simp only [hidx, bind_ok, revealed_index_spec]
       by_cases hT : TAG ≤ ch.val
       · simp only [hT, ite_true, spec_ok]
-        exact ⟨by first | rfl | trivial, e, hl, nod, hn, hpre, by omega, Or.inr ⟨j, B, x, ch, hj, hB, hxL, htb, hch, hT⟩⟩
+        exact ⟨trivial, e, hl, nod, hn, hpre, by omega, Or.inr ⟨j, B, x, ch, hj, hB, hxL, htb, hch, hT⟩⟩
       · simp only [hT, ite_false]
         have hL1 : (L.wrapping_add 1#usize).val = L.val + 1 := by
           rw [Usize.wrapping_add_val_eq]; have h1 : (1#usize : Usize).val = 1 := by simp
@@ -415,32 +415,32 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
     · have htb'' : (maskOf B).testBit x.val = false := by simpa using htb
       have htb' : B.state_mask.bits.val.testBit x.val = false := htb''
       simp only [htb', Bool.false_eq_true, ite_false, bind_ok, spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, nod, j, B, x, hn, hj, hB, hpre, hxL, rfl, htb''⟩
+      exact ⟨trivial, e, hl, nod, j, B, x, hn, hj, hB, hpre, hxL, rfl, htb''⟩
   have hcast_le : (UScalar.cast .Usize e.path_len).val ≤ F.val := by rw [hpl, hFv]; exact hle
   cases nod with
   | EmptyRoot s =>
     have h0 : sk.nibbles = [] := by rw [hsk]; rfl
     simp only [nybbles.nibbles.Nibbles.is_empty, h0, List.isEmpty_nil, bind_ok, ite_true, spec_ok]
-    exact ⟨by first | rfl | trivial, e, hl, s, hn⟩
+    exact ⟨trivial, e, hl, s, hn⟩
   | Leaf s v k =>
     have h0 : sk.nibbles = [] := by rw [hsk]; rfl
     simp only [nybbles.nibbles.Nibbles.is_empty, h0, List.isEmpty_nil, bind_ok, ite_true,
-      nybbles.nibbles.Nibbles.slice_unchecked, hcast_le, true_and, hFv, le_refl, ite_true,
+      nybbles.nibbles.Nibbles.slice_unchecked, hFv, le_refl, ite_true,
       nybbles.nibbles.Nibbles.Insts.CoreCmpPartialEqNibbles.eq, hpl, List.take_length]
     simp only [hle, and_true, ite_true, bind_ok]
     by_cases hk : List.drop e.path_len.val fp.nibbles = k.nibbles
     · simp only [hk, beq_self_eq_true, ite_true, spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, s, v, k, hn, hk.symm⟩
+      exact ⟨trivial, e, hl, s, v, k, hn, hk.symm⟩
     · have hk' : (List.drop e.path_len.val fp.nibbles == k.nibbles) = false := by simpa using hk
       simp only [hk', Bool.false_eq_true, ite_false, spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inl ⟨s, v, k, rfl, fun h => hk h.symm⟩⟩
+      exact ⟨trivial, e, hl, _, hn, Or.inl ⟨s, v, k, rfl, fun h => hk h.symm⟩⟩
   | Branch b =>
     have h0 : sk.nibbles = [] := by rw [hsk]; rfl
     simp only [nybbles.nibbles.Nibbles.is_empty, h0, List.isEmpty_nil, bind_ok, ite_true]
     by_cases h2 : fp.nibbles.length = e.path_len.val
-    · rw [if_pos (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
-    · rw [if_neg (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
+    · rw [ite_eq_left (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
+      exact ⟨rfl, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
+    · rw [ite_eq_right (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
       exact step e.index b rfl hn (by simp [shortKeyOf]) (by simp [shortKeyOf] at h1 ⊢; omega)
   | Extension k ch s =>
     obtain ⟨hkne, hrev⟩ := hext k ch s rfl
@@ -449,7 +449,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
     have hLle : L.val ≤ fp.nibbles.length := by rw [hLv]; omega
     simp only [nybbles.nibbles.Nibbles.is_empty, hne, bind_ok, Bool.false_eq_true, ite_false,
       nybbles.nibbles.Nibbles.slice_unchecked]
-    rw [if_pos ⟨by rw [hpl, hLv]; omega, hLle⟩]
+    rw [ite_eq_left ⟨by rw [hpl, hLv]; omega, hLle⟩]
     simp only [bind_ok, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
       nybbles.nibbles.Nibbles.Insts.CoreCmpPartialEqNibbles.eq, hpl, hLv, hk0]
     have hsl : List.drop e.path_len.val (List.take (e.path_len.val + (shortKeyOf (.Extension k ch s)).length) fp.nibbles) =
@@ -464,18 +464,18 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
         obtain ⟨B, hB⟩ := hrev idx rfl
         simp only [index_spec a idx _ hB, branch_ref_branch, bind_ok]
         by_cases h2 : fp.nibbles.length = e.path_len.val + k.nibbles.length
-        · rw [if_pos (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
-          exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
-        · rw [if_neg (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
+        · rw [ite_eq_left (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
+          exact ⟨rfl, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
+        · rw [ite_eq_right (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
           exact step idx B rfl hB (by simpa [shortKeyOf] using hpre) (by simp [shortKeyOf] at h1 ⊢; omega)
       | Blinded r =>
         simp only [spec_ok]
-        exact ⟨by first | rfl | trivial, e, hl, _, hn, by simpa [shortKeyOf] using hpre,
+        exact ⟨trivial, e, hl, _, hn, by simpa [shortKeyOf] using hpre,
           by simp [shortKeyOf] at h1 ⊢; omega, Or.inl ⟨k, r, s, rfl⟩⟩
     · have hb : (List.take k.nibbles.length (List.drop e.path_len.val fp.nibbles) == k.nibbles) = false := by
         simpa using hpre
       simp only [hb, bind_ok, bind_tc_ok, Bool.false_eq_true, not_false_eq_true, decide_true, ite_true, spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inl ⟨k, ch, s, rfl, hpre⟩)⟩
+      exact ⟨trivial, e, hl, _, hn, Or.inr (Or.inl ⟨k, ch, s, rfl, hpre⟩)⟩
   | Subtrie st => exact absurd rfl (hns st)
   | TakenSubtrie => exact absurd rfl hnt
   | Free => exact absurd (nodesView_not_free hn) (by simp [isFree])
@@ -671,7 +671,7 @@ theorem StackMoves.of_pop {a b b' : Arena} {st es : List Entry} {e : Entry} {n :
       branchIdxOf pn p.index = some j ∧ nodesView b j.val = some (.Branch B) ∧
       nodesView b' = popMark b p.index.val pn j.val B) : StackMoves a st b' es := by
   refine .pop prev occ shape (fun hc => clean (.inl hc)) (fun hd => ?_)
-  have hp := List.getLast?_eq_getLast hne
+  have hp := List.getLast?_eq_some_getLast hne
   obtain ⟨pn, j, B, hn, hj, hB, hm⟩ := mark _ hp hd
   obtain ⟨nod, j', B', x, hn', hj', hB', -, -, -, hch, hlt, -⟩ := chain.last_link hp
   rw [hn] at hn'; cases hn'; rw [hj] at hj'; cases hj'; rw [hB] at hB'; cases hB'
@@ -689,15 +689,15 @@ theorem seek_loop0_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.
       SameShape a x.2 ∧ x.1.stack.val <+: c.stack.val ∧ StackMoves a c.stack.val x.2 x.1.stack.val)
   · rintro ⟨c', a'⟩ ⟨hi, hp, hw, hk, hs, hpre, moves⟩
     simp only at hi hp hw hk hs hpre moves
-    simp only [uncurry_apply_pair]
+    simp only
     unfold arena.cursor.ArenaCursor.seek_loop0.body
     obtain ⟨e, hl⟩ := hi.last
     obtain ⟨es, hes⟩ : ∃ es, c'.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
     by_cases hlen : 1 < c'.stack.val.length
-    · rw [if_pos (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen)]
+    · rw [ite_eq_left (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen)]
       simp only [head_entry_spec c' e hl, bind_ok, lift]
       by_cases hgt : common.val < e.path_len.val
-      · rw [if_pos (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val]; exact hgt)]
+      · rw [ite_eq_left (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val]; exact hgt)]
         have hne : es ≠ [] := by intro h; rw [hes, h] at hlen; simp at hlen
         obtain ⟨n, hn⟩ := hi.occ e (List.mem_of_getLast? hl)
         obtain ⟨-, hns, -, -⟩ := hk _ _ hn
@@ -717,9 +717,9 @@ theorem seek_loop0_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.
         · rw [hst]
           exact StackMoves.of_pop (hes ▸ moves) hn (hes ▸ hi.chain : SChain a' c.path.nibbles (es ++ [e])) hne hs' clean mark
         · rw [hst, hes]; simp
-      · rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val]; exact hgt), spec_ok]
+      · rw [ite_eq_right (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val]; exact hgt), spec_ok]
         exact ⟨hi, hp, hw, hk, hs, hpre, moves, fun e' he' => by rw [hl] at he'; cases he'; right; omega⟩
-    · rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen), spec_ok]
+    · rw [ite_eq_right (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen), spec_ok]
       exact ⟨hi, hp, hw, hk, hs, hpre, moves, fun _ _ => Or.inl (by simp only; omega)⟩
   · exact ⟨hinv, rfl, hwf, hok, SameShape.refl a, List.prefix_refl _, .start⟩
 
@@ -760,7 +760,7 @@ theorem seek_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_a
         ok (sr, self1, a1)) ⦃ _ ⦄
   rw [hh]
   simp only [bind_ok, lift]
-  rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val, hcv]; omega)]
+  rw [ite_eq_right (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val, hcv]; omega)]
   have hinv1 : SInv a1 root base fp.nibbles v.val := by
     refine ⟨SChain.transfer htk hi.chain (fun x hx => ?_), hi.bottom, by omega, hi.occ⟩
     have hc : SChain a1 c.path.nibbles (es ++ [e]) := hes ▸ hi.chain

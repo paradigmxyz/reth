@@ -48,7 +48,7 @@ theorem descend_call_spec (d : Std.Usize) (n : Node) :
 /-! ## Stack operations -/
 
 theorem cursor_push_spec (c : Cursor) (a : Arena) (idx : arena.node_arena.Index) (pl : Std.Usize)
-    (hpl : pl.val < 256) (hlen : c.stack.val.length < U32.max) :
+    (_hpl : pl.val < 256) (hlen : c.stack.val.length < U32.max) :
     ∃ c', arena.cursor.ArenaCursor.push c a idx pl = ok c' ∧
       c'.stack.val = c.stack.val ++ [{ index := idx, path_len := UScalar.cast .U8 pl, next_dense_idx := 0#u8 }] ∧
       c'.path = c.path ∧ c'.needs_pop = c.needs_pop := by
@@ -146,7 +146,7 @@ theorem iterMeasure_eq {m k : Nat} {it : arena.branch_child_idx.BranchChildIter}
     iterMeasure m it = (setBits m).length - k := by
   have he : ∃ k, IterAt it m k := ⟨k, h⟩
   unfold iterMeasure
-  rw [dite_cond_eq_true (eq_true he), (Classical.choose_spec he).unique h]
+  rw [dite_eq_left_of_eq_true (eq_true he), (Classical.choose_spec he).unique h]
 
 
 /-- What scanning the children of the head's branch from dense position `start` produces: no
@@ -202,7 +202,7 @@ theorem scan_spec (a : Arena) (B : BranchData) (bidx : arena.node_arena.Index) (
           | none => rw [List.getElem?_eq_none_iff] at h; omega
           | some c => exact ⟨c, rfl⟩
         have hsv := smallvec_index_spec B.children d c (by rw [hd]; exact hc)
-        simp only [hks, ite_false, index_spec a bidx _ hB, branch_ref_branch, hsv, revealed_index_spec, bind_ok, uncurry_apply_pair]
+        simp only [hks, ite_false, index_spec a bidx _ hB, branch_ref_branch, hsv, revealed_index_spec, bind_ok]
         by_cases hcb : TAG ≤ c.val
         · -- A blinded child: skip.
           simp only [hcb, ite_true, spec_ok]
@@ -227,8 +227,8 @@ theorem scan_spec (a : Arena) (B : BranchData) (bidx : arena.node_arena.Index) (
               simp only [List.length_take]; omega
             have hpush : (List.take hpl.val n.nibbles ++ sk.nibbles).length < 64 := by
               simp only [List.length_append, List.length_take]; omega
-            simp only [nybbles.nibbles.Nibbles.extend, dif_pos hext, bind_ok, nybbles.nibbles.Nibbles.push_unchecked,
-              dif_pos hpush, nybbles.nibbles.Nibbles.len]
+            simp only [nybbles.nibbles.Nibbles.extend, dite_eq_left hext, bind_ok, nybbles.nibbles.Nibbles.push_unchecked,
+              dite_eq_left hpush, nybbles.nibbles.Nibbles.len]
             have hn3 : (List.take hpl.val n.nibbles ++ sk.nibbles ++ [Fin.ofNat 16 nib.val]).length = hpl.val + sk.nibbles.length + 1 := by
               simp only [List.length_append, List.length_take, List.length_singleton]; omega
             have hlen3 : (⟨BitVec.ofNat _ (List.take hpl.val n.nibbles ++ sk.nibbles ++ [Fin.ofNat 16 nib.val]).length⟩ : Std.Usize).val =
@@ -236,7 +236,7 @@ theorem scan_spec (a : Arena) (B : BranchData) (bidx : arena.node_arena.Index) (
               rw [usize_ofNat_val _ (by rw [hn3]; omega), hn3]
             have hv0 : v.slice.val.length < U32.max := by show v.val.length < U32.max; rw [hv]; simp; omega
             simp (disch := simpa [alloc.vec.Vec.val, List.length_set] using hv0) only [arena.cursor.ArenaCursor.push, lift, bind_ok,
-              vec_push_eq, Slice.from_val, spec_ok]
+              vec_push_eq, spec_ok]
             right
             refine ⟨rfl, k, c, ?h', ?ce, hks', hk, hc, by omega, hdesc, fun d' h1 h2 => hdone d' h1 h2, ?stk, ?rest⟩
             case stk =>
@@ -246,13 +246,13 @@ theorem scan_spec (a : Arena) (B : BranchData) (bidx : arena.node_arena.Index) (
               show (Slice.from _ _).val ++ _ = _
               rw [Slice.from_val, e2]
               simp only [List.length_append, List.length_singleton, Nat.add_sub_cancel, List.set_append_right,
-                le_refl, Nat.sub_self, List.set_cons_zero, List.set_nil, List.append_assoc, List.singleton_append]
+                le_refl, Nat.sub_self, List.set_cons_zero, List.append_assoc, List.singleton_append]
               rfl
             case rest =>
               refine ⟨rfl, rfl, ?_, rfl, ?_, by simp, ?_, rfl⟩
               · have h8 : (UScalar.cast UScalarTy.U8 (UScalar.cast UScalarTy.Usize d)).val = k := by
                   rw [UScalar.cast_val_eq, hget]; simp only [UScalarTy.numBits]; omega
-                rw [U8.wrapping_add_val_eq, h8]; simp only [UScalarTy.numBits, U8.size, UScalar.size]; simp; omega
+                rw [U8.wrapping_add_val_eq, h8]; simp only [UScalarTy.numBits, UScalar.size]; simp; omega
               · rw [UScalar.cast_val_eq]
                 have hl : (List.take (↑hpl) n.nibbles).length + (sk.nibbles.length + 1) = hpl.val + sk.nibbles.length + 1 := by
                   simp only [List.length_take]; omega

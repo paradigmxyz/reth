@@ -63,7 +63,7 @@ theorem slot_of_dense {f : Nat} {a : Arena} {B : BranchData} {ts : List ATrie}
   simp only [Nat.zero_add] at this
   rw [← this]
   unfold slotTree
-  rw [if_pos hb, hr]
+  rw [ite_eq_left hb, hr]
   cases hc : (childrenOf B)[d]? with
   | none =>
     exfalso
@@ -71,7 +71,7 @@ theorem slot_of_dense {f : Nat} {a : Arena} {B : BranchData} {ts : List ATrie}
     have : (ts[(setBits (maskOf B))[d]]?).isSome := by
       rw [List.getElem?_eq_getElem (by omega)]; rfl
     rw [← h2] at this
-    unfold slotTree at this; rw [if_pos hb, hr, hc] at this; simp at this
+    unfold slotTree at this; rw [ite_eq_left hb, hr, hc] at this; simp at this
   | some c => exact ⟨c, rfl, rfl⟩
 
 theorem children_len {f : Nat} {a : Arena} {B : BranchData} {ts : List ATrie}
@@ -95,7 +95,7 @@ theorem denotes_branchlike {f : Nat} {a : Arena} {i : arena.node_arena.Index} {t
     simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
     simp only [branchTree, Option.map_eq_some_iff] at ht
     obtain ⟨ts, hts, rfl⟩ := ht
-    exact ⟨B, ts, hn, hts, by simp [height, shortKeyOf]; try omega⟩
+    exact ⟨B, ts, hn, hts, by simp [height, shortKeyOf]⟩
   | Extension k c st =>
     cases c with
     | Blinded r => simp [branchIdxOf] at hj
@@ -110,7 +110,7 @@ theorem denotes_branchlike {f : Nat} {a : Arena} {i : arena.node_arena.Index} {t
         | Branch B =>
           simp only [branchTree, Option.map_map, Option.map_eq_some_iff] at ht
           obtain ⟨ts, hts, rfl⟩ := ht
-          exact ⟨B, ts, rfl, hts, by simp [height, shortKeyOf]; try omega⟩
+          exact ⟨B, ts, rfl, hts, by simp [height, shortKeyOf]; omega⟩
         | _ => simp at ht
   | _ => simp [branchIdxOf] at hj
 
@@ -120,7 +120,7 @@ theorem denotes_child {f : Nat} {a : Arena} {B : BranchData} {ts : List ATrie}
     ∃ tc, subtreeAt f a c = some tc ∧ height tc ≤ heightList ts := by
   obtain ⟨c', hc', hslot⟩ := slot_of_dense hts hd
   rw [hc] at hc'; cases hc'
-  rw [if_neg (by omega)] at hslot
+  rw [ite_eq_right (by omega)] at hslot
   have hn := setBits_get_lt hd
   obtain ⟨hl, -⟩ := slotsTree_get hts
   rw [List.getElem?_eq_getElem (by omega)] at hslot

@@ -15,7 +15,7 @@ open reth_trie_sparse.abstract (ATrie Upd Canonical)
 theorem extend_from_slice_u8 (v : alloc.vec.Vec U8) (s : Slice U8) (h : v.length + s.length ≤ Usize.max) :
     alloc.vec.Vec.extend_from_slice core.clone.CloneU8 v s ⦃ v' => v'.val = v.val ++ s.val ⦄ := by
   unfold alloc.vec.Vec.extend_from_slice
-  rw [dif_pos h]
+  rw [dite_eq_left h]
   apply spec_bind (List.clone_spec (fun x _ => rfl))
   rintro l' ⟨hl', -⟩
   simp [hl']
@@ -57,7 +57,7 @@ theorem SLink.child_denotes {a : Arena} {P : List (Fin 16)} {x y : Entry} (hl : 
   rw [hB] at hB0; cases hB0
   obtain ⟨c, hc, hslot⟩ := slot_of_dense hts (rank_lt_of_testBit xn.isLt htb)
   rw [hch] at hc; cases hc
-  rw [setBits_getElem_rank xn.isLt htb, if_neg (show ¬ TAG ≤ y.index.val by omega)] at hslot
+  rw [setBits_getElem_rank xn.isLt htb, ite_eq_right (show ¬ TAG ≤ y.index.val by omega)] at hslot
   obtain ⟨hl16, -⟩ := slotsTree_get hts
   rw [List.getElem?_eq_getElem (by omega)] at hslot
   exact ⟨F, _, hslot.symm⟩
@@ -173,12 +173,11 @@ theorem upsert_empty_root (a : Arena) (hwf : Wf a) (root : arena.node_arena.Inde
   subst ht0
   unfold arena.ArenaParallelSparseTrie.upsert_leaf
   simp only [cursor_head_spec c e hl, core.option.Option.expect, Result.ofOption, bind_ok,
-    arena.cursor.ArenaCursor.head_path_len, head_entry_spec c e hl, nybbles.nibbles.Nibbles.slice,
-    core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds, u8_cast_usize_val]
+    arena.cursor.ArenaCursor.head_path_len, head_entry_spec c e hl, nybbles.nibbles.Nibbles.slice]
   simp only [core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound,
     core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound, bind_ok, u8_cast_usize_val,
     List.take_length, le_refl, and_true]
-  rw [if_pos hle, bind_ok]
+  rw [ite_eq_left hle, bind_ok]
   apply spec_bind (alloc.slice.Slice.to_vec_spec _ value (fun x _ => rfl))
   intro v2 hv2
   simp only [hback, bind_ok]

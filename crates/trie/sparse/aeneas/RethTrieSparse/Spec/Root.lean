@@ -34,10 +34,10 @@ def SubReady (s : Subtrie) : Prop :=
 
 /-- s' is s with the same nodes, every cached reference right and its root cached. -/
 def Hashed (s s' : Subtrie) : Prop :=
-  s'.root = s.root ∧ SameShape s.arena s'.arena ∧ CacheOK s'.arena ∧ IsCached s'.arena s'.root
+  s'.root = s.root ∧ SameShape s.arena s'.arena ∧ CacheOK s'.arena ∧ IsCached s'.arena s'.root ∧ SubReady s'
 
 theorem hashed_self {s : Subtrie} (hr : SubReady s) (hc : IsCached s.arena s.root) : Hashed s s :=
-  ⟨rfl, SameShape.refl _, hr.2.2.1, hc⟩
+  ⟨rfl, SameShape.refl _, hr.2.2.1, hc, hr⟩
 
 /-- A hashed subtrie is what the walk over the upper arena needs (the subtrie clause of NodeOK). -/
 theorem subtrie_clause {s s' : Subtrie} (hr : SubReady s) (hh : Hashed s s') :
@@ -45,7 +45,7 @@ theorem subtrie_clause {s s' : Subtrie} (hr : SubReady s) (hh : Hashed s s') :
       (∀ st, rn ≠ .EmptyRoot st) ∧ stateOf rn = some (.Cached r ep) ∧ CacheOK s'.arena ∧
       ChildReady s'.arena s'.root := by
   obtain ⟨-, -, -, -, ⟨t, ⟨f, ht⟩, -⟩, rn0, hrn0, hns0, hne0⟩ := hr
-  obtain ⟨hroot, hss, hok, nod, r, ep, hn, hst⟩ := hh
+  obtain ⟨hroot, hss, hok, ⟨nod, r, ep, hn, hst⟩, -⟩ := hh
   rw [hroot] at hn ⊢
   obtain ⟨n0, hn0, he⟩ := hss.nodesView_some hn
   rw [hrn0] at hn0
@@ -87,13 +87,24 @@ theorem subtrie_clause {s s' : Subtrie} (hr : SubReady s) (hh : Hashed s s') :
 /-- Hashing a subtrie that is ready to hash. -/
 theorem subtrie_hash_spec (s : Subtrie) (e : traits.TrieNodeEpoch) (hr : SubReady s) :
     arena.ArenaSparseSubtrie.update_cached_rlp s e ⦃ s' => Hashed s s' ⦄ := by
-  obtain ⟨hok0, hwf, hok, hupd, ⟨t, hden, hlen⟩, rn, hrn, hns, -⟩ := hr
+  obtain ⟨hok0, hwf, hok, hupd, ⟨t, hden, hlen⟩, rn, hrn, hns, hne⟩ := hr
   unfold arena.ArenaSparseSubtrie.update_cached_rlp
   apply spec_bind (update_cached_rlp_spec s.arena s.root s.path s.buffers e t hok0 hwf hok hupd hden hlen
     (fun s' h => hns s' (by rw [hrn] at h; cases h; rfl)))
-  rintro ⟨r, na, atb⟩ ⟨-, hss, -, hok', hc⟩
+  rintro ⟨r, na, atb⟩ ⟨-, hss, hw', hok', hbuf, hc⟩
   simp only [uncurry_apply_pair, spec_ok]
-  exact ⟨rfl, hss, hok', hc⟩
+  obtain ⟨n, hn, he⟩ := hss.symm.nodesView_some hrn
+  obtain ⟨f, ht⟩ := hden
+  refine ⟨rfl, hss, hok', hc, hok0.sameShape hss, hw', hok', hbuf,
+    ⟨t, ⟨f, by change subtreeAt f na s.root = some t; dsimp only at hss; rwa [hss.subtreeAt_eq]⟩, hlen⟩, n, hn, ?_, ?_⟩
+  · change ∀ x, n ≠ .Subtrie x
+    rintro x rfl
+    cases rn <;> simp [erase] at he
+    exact hns _ rfl
+  · change ∀ x, n ≠ .EmptyRoot x
+    rintro x rfl
+    cases rn <;> simp [erase] at he
+    exact hne _ rfl
 
 /-! ## The upper arena before and after -/
 
@@ -639,7 +650,9 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
       arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
     arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes self e ⦃ self' =>
       self'.root = self.root ∧ self'.buffers.updates = none ∧ Wf self'.upper_arena ∧
-        UpperSim self.upper_arena self'.upper_arena ∧ HashedSubs self.upper_arena self'.upper_arena ⦄ := by
+        UpperSim self.upper_arena self'.upper_arena ∧ HashedSubs self.upper_arena self'.upper_arena ∧
+        ((∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) →
+          self'.upper_arena.nodes.val.length = self.upper_arena.nodes.val.length) ⦄ := by
   unfold arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes
   rw [branch_idx_spec _ _ n hn]
   simp only [bind_ok]
@@ -648,7 +661,7 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
     have hnone : branchIdxOf n self.root = none := by
       cases h : branchIdxOf n self.root <;> simp_all [core.option.Option.is_none]
     rw [spec_ok]
-    exact ⟨rfl, hupd, hwf, UpperSim.refl _, fun i s0 s' h0 _ => absurd h0 (hnosub hnone i s0)⟩
+    exact ⟨rfl, hupd, hwf, UpperSim.refl _, fun i s0 s' h0 _ => absurd h0 (hnosub hnone i s0), fun _ => rfl⟩
   · apply spec_bind (take_spec self.upper_arena hwf hpre)
     rintro ⟨⟨taken, total⟩, a1⟩ htk
     simp only at htk
@@ -662,7 +675,7 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
       have hH : HashInv taken.val [] taken.val.length := by rw [hnil]; exact ⟨rfl, fun j x0 h => by simp at h⟩
       have hR : RestoreInv [] a1 a1 [] self.buffers := ⟨[], rfl, hwf1, rfl, hupd, by simp, by simp, fun _ _ => rfl⟩
       obtain ⟨-, hwf2, hsim, hhs⟩ := after_restore hpre (hnil ▸ htk) (by simpa [hnil] using hH) hR
-      exact ⟨rfl, hupd, hwf2, hsim, hhs⟩
+      exact ⟨rfl, hupd, hwf2, hsim, hhs, fun _ => htk.2.1⟩
     · rename_i hnonempty
       have par : ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
           arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize := by
@@ -680,14 +693,20 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
               t1 a1 self.buffers
             ok { self with upper_arena := na1, buffers := atb }) ⦃ self' =>
             self'.root = self.root ∧ self'.buffers.updates = none ∧ Wf self'.upper_arena ∧
-              UpperSim self.upper_arena self'.upper_arena ∧ HashedSubs self.upper_arena self'.upper_arena ⦄ := by
+              UpperSim self.upper_arena self'.upper_arena ∧ HashedSubs self.upper_arena self'.upper_arena ∧
+        ((∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) →
+          self'.upper_arena.nodes.val.length = self.upper_arena.nodes.val.length) ⦄ := by
         intro t1 hH
         obtain ⟨hNodup1, hT1⟩ := restore_pre htk hH
         apply spec_bind (restore_loop_spec t1.val hNodup1 a1 t1 self.buffers rfl hwf1 hupd hT1)
         rintro ⟨a2, atb2⟩ hR
         obtain ⟨hupd2, hwf2, hsim, hhs⟩ := after_restore hpre htk hH hR
         simp only [uncurry_apply_pair, spec_ok]
-        exact ⟨trivial, hupd2, hwf2, hsim, hhs⟩
+        refine ⟨trivial, hupd2, hwf2, hsim, hhs, ?_⟩
+        intro hnone
+        have hne : taken.val ≠ [] := by simpa using hnonempty
+        obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil _ hne
+        exact absurd (htk.2.2.2.2.2.1 x hx).2.1 (hnone _ _)
       split
       · exact spec_bind (hash_loop_spec e taken hr) finish
       · split
@@ -747,10 +766,19 @@ theorem height_le_of_keys {t : ATrie} (ht : abstract.Canonical t) :
 
 theorem toBytes_empty_rlp : model.toBytes [128#u8] = ⟨#[0x80]⟩ := by decide
 
-/-- **A sparse view has the Ethereum root of its completion.** At each hidden edge, require
-the stored bytes to be the node reference of the nonempty subtree they replace. The completed
-trie, not the sparse view, supplies the entries and the 64-nibble bound. -/
-theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (view t : ATrie)
+/-- The returned trie is the input after hashing its embedded subtries and
+then updating only states and masks. It is still in non-collecting mode. -/
+structure RootEffect (s s' : arena.ArenaParallelSparseTrie) : Prop where
+  index : s'.root = s.root
+  mode : s'.buffers.updates = none
+  wf : Wf s'.upper_arena
+  cache : CacheOK s'.upper_arena
+  cached : IsCached s'.upper_arena s'.root
+  stages : ∃ a, UpperSim s.upper_arena a ∧ HashedSubs s.upper_arena a ∧ SameShape a s'.upper_arena ∧
+    ((∀ i sub, nodesView s.upper_arena i ≠ some (.Subtrie sub)) → a.nodes.val.length = s.upper_arena.nodes.val.length)
+
+/-- The sparse root theorem, including the state returned by the mutable call. -/
+theorem root_spec_effect (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (view t : ATrie)
     (hview : Hides view t) (trie : Trie)
     (obj : List (List Nibble × ByteArray))
     (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
@@ -764,12 +792,12 @@ theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.Trie
       ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
       arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
     arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root self e ⦃ r =>
-      ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
+      RootEffect self r.2 ∧ ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
   obtain ⟨f, ht⟩ := hden
   obtain ⟨n, hn⟩ := subtreeAt_occ ht
   unfold arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root
   apply spec_bind (update_subtrie_hashes_spec self e hwf hpre hupd n hn (hnosub n hn) hpar)
-  rintro self1 ⟨hr1, hupd1, hwf1, hsim, hhs⟩
+  rintro self1 ⟨hr1, hupd1, hwf1, hsim, hhs, hsize⟩
   have hok0 : NodesOK self1.upper_arena := nodesOK_of_hashed hpre hsim hhs
   have hok1 : CacheOK self1.upper_arena := hsim.cacheOK hok
   have hden1 : Denotes self1.upper_arena self1.root view := by
@@ -789,14 +817,16 @@ theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.Trie
     · exact height_le_of_keys hc hkeys
   apply spec_bind (update_cached_rlp_spec self1.upper_arena self1.root ⟨[], by simp⟩ self1.buffers e view
     hok0 hwf1 hok1 hupd1 hden1 (by simpa using hheight) hsub1)
-  rintro ⟨r, na, atb⟩ ⟨hc, -⟩
+  rintro ⟨r, na, atb⟩ ⟨hc, hshape, hwf2, hok2, hu2, hcached⟩
+  have heffect : RootEffect self { self1 with upper_arena := na, buffers := atb } :=
+    ⟨hr1, hu2, hwf2, hok2, hcached, _, hsim, hhs, hshape, hsize⟩
   rw [hview.cachedRef_eq] at hc
   rcases hcan with rfl | hcan
   · simp only [cachedRef, Option.some.injEq] at hc
     have h33 : r.bytes.length = 33 := by rw [← hc]; simp [model.keccakFixed, model.ofBytes_length, ByteArray.size]
     simp only [uncurry_apply_pair, alloy_trie.nodes.rlp.RlpNode.as_hash, h33, _root_.dite_true, bind_ok,
       core.option.Option.expect, Result.ofOption, spec_ok]
-    refine ⟨_, by rw [abstract.root_eq_rootHash (Or.inl rfl) hprep hperm]; rfl, ?_⟩
+    refine ⟨heffect, _, by rw [abstract.root_eq_rootHash (Or.inl rfl) hprep hperm]; rfl, ?_⟩
     simp only [Array.make, ← hc, List.tail_cons, model.keccakFixed, toBytes_empty_rlp]
     rfl
   · have hne : t ≠ .empty := by rintro rfl; cases hcan
@@ -818,10 +848,31 @@ theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.Trie
       rw [href', model.ofBytes_length]; simp [ByteArray.size]
     simp only [uncurry_apply_pair, alloy_trie.nodes.rlp.RlpNode.as_hash, h33, _root_.dite_true, bind_ok,
       core.option.Option.expect, Result.ofOption, spec_ok]
-    refine ⟨_, hroot, ?_⟩
+    refine ⟨heffect, _, hroot, ?_⟩
     have htail : r.bytes.tail = model.ofBytes ⟨(abstract.keccak enc).toArray⟩ := by
       rw [href', ofBytes_append]; rfl
     rw [Array.make_val, htail, toBytes_ofBytes]
+
+/-- **A sparse view has the Ethereum root of its completion.** At each hidden edge, require
+the stored bytes to be the node reference of the nonempty subtree they replace. The completed
+trie, not the sparse view, supplies the entries and the 64-nibble bound. -/
+theorem root_spec_sparse (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (view t : ATrie)
+    (hview : Hides view t) (trie : Trie)
+    (obj : List (List Nibble × ByteArray))
+    (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
+    (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root view)
+    (hsub : ∀ s, nodesView self.upper_arena self.root.val ≠ some (.Subtrie s))
+    (hnosub : ∀ n, nodesView self.upper_arena self.root.val = some n → branchIdxOf n self.root = none →
+      ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
+    (hcan : t = .empty ∨ abstract.Canonical t) (hkeys : abstract.KeysLen 64 t)
+    (hprep : prepareData abstract.keccak trie.data trie.secured = .ok obj) (hperm : obj.Perm t.entries)
+    (hpar : (∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) ∨
+      ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
+    arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root self e ⦃ r =>
+      ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
+  exact spec_mono (root_spec_effect self e view t hview trie obj hwf hpre hok hupd hden hsub hnosub hcan
+    hkeys hprep hperm hpar) (fun _ h => h.2)
 
 /-- The paths may already be hashes. Only their length matters to the final as_hash(). -/
 theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)

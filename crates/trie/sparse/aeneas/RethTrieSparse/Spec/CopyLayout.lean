@@ -11,12 +11,6 @@ open reth_trie_sparse.abstract (ATrie Canonical)
 
 namespace pruning
 
-/-- Pruning inspects the epochs of children in branch slots. The physical branch
-under an extension is not a separate pruning decision. -/
-def CachedChildren (A : Arena) : Prop :=
-  ∀ i d c, RefAt A i d c → c.val < TAG →
-    ∃ n r ep, nodesView A c.val = some n ∧ stateOf n = some (.Cached r ep)
-
 structure Input (A : Arena) (σ : Image) (root : Idx) : Prop where
   sound : Sound A σ
   forest : Forest A root

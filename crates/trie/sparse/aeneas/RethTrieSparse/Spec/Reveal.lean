@@ -17,11 +17,12 @@ def EdgeAt (a : Arena) (j : Idx) (x : Fin 16) (c : Child) : Prop :=
 structure Opened (a : Arena) (σ : Image) (b : Arena) (τ : Image) : Prop where
   sound : Sound b τ
   grows : Opens a σ b τ
+  layout : Retains a b
   size : b.nodes.val.length ≤ a.nodes.val.length + 2
   bound : b.blinded.val.length ≤ a.blinded.val.length + 16
 
 theorem Opened.refl {a σ} (h : Sound a σ) : Opened a σ a σ :=
-  ⟨h, (Grows.refl _ _).opens, by omega, by omega⟩
+  ⟨h, (Grows.refl _ _).opens, .refl _, by omega, by omega⟩
 
 theorem BranchImage.get {a σ B ts} (h : BranchImage a σ B ts) {x : Fin 16} {c : Child}
     (hb : (maskOf B).testBit x.val = true) (hd : (childrenOf B)[rank (maskOf B) x.val]? = some c) :
@@ -45,13 +46,14 @@ theorem redirect_release {a σ b τ} (hs : Sound b τ) (hg : Grows a σ b τ)
     (ht : TAG ≤ c.val) (hx : ts[x.val]? = some t)
     (hr : blindedView a (c.val - TAG) = some r) (href : MatchesRef r t)
     (z : Idx) (hz : z.val < TAG) {m} (hm : nodesView b z.val = some m) (hzt : τ z.val = t)
+    (keep : Retains a b) (free : Unlinked a b z.val) (cached : ∃ ep, stateOf m = some (.Cached r ep))
     (d : arena.branch_child_idx.BranchChildIdx) (hdv : d.val = rank (maskOf B) x.val) :
     ∃ (back : BranchData → Arena) (put : Child → ChildVec) (v : Arena),
       arena.branch_data_mut b i = ok (B, back) ∧
       smallvec.SmallVec.Insts.CoreOpsIndexIndexMutBranchChildIdxClause0_Item.index_mut
         (Array.Insts.SmallvecArray arena.node_arena.BranchChild 16#usize) B.children d = ok (c, put) ∧
       arena.node_arena.NodeArena.take_blinded (back { B with children := put z }) c = ok (r, v) ∧
-      Sound v τ ∧ Opens b τ v τ ∧ EdgeAt v j x z ∧ nodesView v z.val = some m ∧
+      Sound v τ ∧ Opens b τ v τ ∧ Retains a v ∧ EdgeAt v j x z ∧ nodesView v z.val = some m ∧
         v.nodes.val.length = b.nodes.val.length ∧ v.blinded.val.length = b.blinded.val.length := by
   obtain ⟨hB', hτ⟩ := hg.nodes _ _ hB
   obtain ⟨bk, hbk, hpost⟩ := branch_write (i := i) (j := j) (hg.nodes _ _ hn).1 hj hB'
@@ -64,7 +66,9 @@ theorem redirect_release {a σ b τ} (hs : Sound b τ) (hg : Grows a σ b τ)
     exact ⟨⟨_, hm⟩, hzt, href.1⟩
   obtain ⟨hs', hop, hfree⟩ := hs.redirect hB' (hτ.trans he) hd ht hb hx htar hz hpz hw hv hbl
   obtain ⟨v, hv', hfinal, hvv, hsize, hbound⟩ := hs'.release ht (by rw [hbl]; exact hg.blind _ _ hr) hfree
-  refine ⟨bk, put, v, hbk, hp, hv', hfinal, hop.trans (.nodes hvv _), ?_, ?_,
+  obtain ⟨ep, hcache⟩ := cached
+  have layout := keep.branch hfinal hB' (hvv.trans hv) hpz free hz ⟨m, r, ep, hm, hcache⟩
+  refine ⟨bk, put, v, hbk, hp, hv', hfinal, hop.trans (.nodes hvv _), layout, ?_, ?_,
     by rw [hsize, hl], by rw [hbound, hbl']⟩
   · refine ⟨{ B with children := put z }, by rw [hvv, hv, Function.update_self], hb, ?_⟩
     change (put z).items.val[rank (maskOf B) x.val]? = _
@@ -111,11 +115,12 @@ theorem reveal_branch (a : Arena) {σ} (h : Sound a σ) (ac : Cursor) (p : Proof
   obtain ⟨⟨m, b⟩, hdecode, partner, τ, built⟩ :=
     spec_to_ok (from_proof_node_spec a h p q hp room (by omega))
   dsimp only at partner built
-  obtain ⟨z, u, putState, ρ, hins, hstate, hsound, hg, hz, hm, hzt, hsize, hbound⟩ :=
+  obtain ⟨z, u, putState, ρ, hins, hstate, hsound, hg, hkeep, hfree, hz, hm, hzt, hsize, hbound⟩ :=
     built.install href cap traits.TrieNodeEpoch.UNMODIFIED
-  obtain ⟨bk, put, v, hbk, hput, htake, hv, ho, hedge, hm', hl', hb'⟩ :=
-    redirect_release hsound hg hn hj hB he hb hd ht hx hr href z hz hm hzt d hdv
-  have hv' : Opened a σ v ρ := ⟨hv, hg.opens.trans ho, hl'.le.trans hsize, hb'.le.trans hbound⟩
+  obtain ⟨bk, put, v, hbk, hput, htake, hv, ho, hret, hedge, hm', hl', hb'⟩ :=
+    redirect_release hsound hg hn hj hB he hb hd ht hx hr href z hz hm hzt hkeep hfree
+      ⟨_, (built.image.with_state _).2⟩ d hdv
+  have hv' : Opened a σ v ρ := ⟨hv, hg.opens.trans ho, hret, hl'.le.trans hsize, hb'.le.trans hbound⟩
   rw [arena.ArenaParallelSparseTrie.reveal_node]
   simp only [cursor_head_spec ac e hl, bind_ok, core.option.Option.expect, Result.ofOption, index_spec a _ _ hn]
   have hk : (∃ B, n = .Branch B) ∨ ∃ k j s, n = .Extension k (.Revealed j) s := by
@@ -158,9 +163,11 @@ theorem reveal_extension (a : Arena) {σ} (h : Sound a σ) (ac : Cursor) (p : Pr
   subst n
   let state : State := .Cached r traits.TrieNodeEpoch.UNMODIFIED
   obtain ⟨her, hst⟩ := built.image.with_state state
-  obtain ⟨z, u, τ, hins, hu, hg, -, hz, ht, -, hl', hb'⟩ :=
+  obtain ⟨z, u, τ, hins, hu, hg, hfree, hz, ht, -, hl', hb'⟩ :=
     built.sound.allocate (built.image.erase_eq her) (built.fresh.erase_eq her)
       (fits_cached hst href) (by rw [hlen]; omega)
+  have hnew := insert_view built.sound.wf (built.image.erase_eq her).occupied (by rw [hlen]; omega) hins
+  obtain ⟨hkeep, hlink⟩ := (built.loose.erase_eq her).place built.sound.real.seek hu hfree hnew
   have grow := built.grows.trans hg
   obtain ⟨hn', ht'⟩ := grow.nodes _ _ hn
   obtain ⟨put, hput, hpost⟩ := index_mut_spec u e.index _ hn'
@@ -172,7 +179,7 @@ theorem reveal_extension (a : Arena) {σ} (h : Sound a σ) (ac : Cursor) (p : Pr
     exact .ext _ _ _ hk ⟨_, hz⟩
   obtain ⟨hsound, ho⟩ := hu.fill hw hn' hv hbl (.ext _ _ _ _) him (hu.real _ _ hn').2
   have hres : Opened a σ (put m) τ := by
-    refine ⟨hsound, grow.opens.trans ho, ?_, ?_⟩
+    refine ⟨hsound, grow.opens.trans ho, hkeep.ext hsound hn' hv hlink, ?_, ?_⟩
     · rw [hs]; rw [hlen] at hl'; omega
     · rw [hblind, hb']; exact built.bound
   have hdec : arena.nodes.ArenaSparseNode.from_proof_node a { p with node := .Branch B } none =

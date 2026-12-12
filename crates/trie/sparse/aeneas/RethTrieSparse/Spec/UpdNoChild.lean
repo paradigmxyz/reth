@@ -34,7 +34,7 @@ theorem rank_or_pow {m x : Nat} (hx : m.testBit x = false) :
 theorem popcount16_or_pow {m x : Nat} (hx16 : x < 16) (hx : m.testBit x = false) :
     popcount16 (m ||| 2 ^ x) = popcount16 m + 1 := by
   have := rank_or_pow hx 16
-  rw [if_pos hx16] at this
+  rw [ite_eq_left hx16] at this
   rw [← setBits_length, ← setBits_length]
   exact this
 
@@ -43,12 +43,12 @@ theorem setBitIf_val (m : alloy_trie.mask.TrieMask) (x : Nat) (h : x < 16) :
   have hb : m.bits.val ||| 2 ^ x < 2 ^ 16 :=
     Nat.or_lt_two_pow (by have := m.bits.hBounds; simpa [U16.numBits] using this) (Nat.pow_lt_pow_right (by omega) h)
   unfold setBitIf
-  simp only [ite_true, u16OfNat, UScalar.val, BitVec.toNat_ofNat]
+  simp only [ite_true, u16OfNat, UScalar.val]
   exact Nat.mod_eq_of_lt hb
 
 /-- ArenaSparseNodeBranch::set_child on an empty slot: the mask gains the bit and the child is
 inserted at its rank. -/
-theorem set_child_spec (B : BranchData) (x : Fin 16) (hx : (maskOf B).testBit x.val = false)
+theorem set_child_spec (B : BranchData) (x : Fin 16) (_hx : (maskOf B).testBit x.val = false)
     (hlen : (childrenOf B).length = popcount16 (maskOf B)) (c : arena.node_arena.BranchChild) :
     ∃ B', arena.nodes.ArenaSparseNodeBranch.set_child B (model.nibbleU8 x) c = ok B' ∧
       maskOf B' = maskOf B ||| 2 ^ x.val ∧
@@ -63,9 +63,9 @@ theorem set_child_spec (B : BranchData) (x : Fin 16) (hx : (maskOf B).testBit x.
   have h16 := popcount16_le (maskOf B)
   unfold arena.nodes.ArenaSparseNodeBranch.set_child
   simp only [arena.branch_child_idx.BranchChildIdx.insertion_point, hr, bind_ok,
-    alloy_trie.mask.TrieMask.set_bit, hxv, x.isLt, dif_pos, arena.branch_child_idx.BranchChildIdx.get,
+    alloy_trie.mask.TrieMask.set_bit, hxv, x.isLt, dite_eq_left, arena.branch_child_idx.BranchChildIdx.get,
     smallvec.SmallVec.insert, u8_cast_usize_val]
-  rw [dif_pos ⟨by simpa [childrenOf] using hrle, by simp [childrenOf] at hlen ⊢; scalar_tac⟩]
+  rw [dite_eq_left ⟨by simpa [childrenOf] using hrle, by simp [childrenOf] at hlen ⊢; scalar_tac⟩]
   simp only [bind_ok]
   refine ⟨_, rfl, setBitIf_val _ _ x.isLt, ?_, rfl, rfl⟩
   simp [childrenOf, hrv, hxv, maskOf]
@@ -82,7 +82,7 @@ theorem children_insert_rank {m x i : Nat} (hx : m.testBit x = false) (hi : m.te
   · have hxi : x < i := by omega
     have h1 : rank m x ≤ rank m i := rank_le_rank (by omega)
     simp only [hxi, ite_true]
-    rw [if_neg (by omega), if_neg (by omega)]
+    rw [ite_eq_right (by omega), ite_eq_right (by omega)]
     simp
 
 theorem slots_insert {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : BranchData} {x : Fin 16}
@@ -96,7 +96,7 @@ theorem slots_insert {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : B
   have hxe : ts[x.val]? = some .empty := by
     have := hget x.val x.isLt
     simp only [Nat.zero_add] at this
-    rw [← this]; unfold slotTree; rw [if_neg (by simp [hx])]
+    rw [← this]; unfold slotTree; rw [ite_eq_right (by simp [hx])]
   refine ⟨?_, hxe⟩
   apply slotsTree_of_get (by simp [hl])
   intro i hi
@@ -105,10 +105,10 @@ theorem slots_insert {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : B
   · subst hix
     rw [List.getElem?_set_self (by omega)]
     unfold slotTree
-    rw [hm, testBit_or_pow, if_pos (by simp), hch, rank_or_pow hx, if_neg (by omega), Nat.add_zero,
-      List.getElem?_insertIdx_self, if_pos (by rw [hlen, ← setBits_length]; exact rank_le_rank (by omega))]
+    rw [hm, testBit_or_pow, ite_eq_left (by simp), hch, rank_or_pow hx, ite_eq_right (by omega), Nat.add_zero,
+      List.getElem?_insertIdx_self, ite_eq_left (by rw [hlen, ← setBits_length]; exact rank_le_rank (by omega))]
     simp only
-    rw [if_neg (show ¬ TAG ≤ c.val by omega)]
+    rw [ite_eq_right (show ¬ TAG ≤ c.val by omega)]
     exact subtreeAt_mono (Nat.le_max_right _ _) htc'
   · rw [List.getElem?_set_ne (Ne.symm hix)]
     have hg := hget i hi
@@ -160,7 +160,7 @@ theorem reach_occ {a : Arena} (hok : SeekOK a) {f : Nat} {i : arena.node_arena.I
   · obtain ⟨f', yi, t', rfl, ht', -⟩ := transGen_pot hok h rfl ht
     exact occ_of_denotes ht'
 
-theorem sibAgree_of' {a a' : Arena} (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
+theorem sibAgree_of' {a a' : Arena} (hok : SeekOK a) (hU : UniqParent a) (_hnd : ChildNodup a)
     {P : List (Fin 16)} {x y : Entry} (hl : SLink a P x y) {f : Nat} {t : ATrie}
     (ht : subtreeAt f a x.index = some t)
     (hchg : ∀ z, nodesView a' z ≠ nodesView a z → Reach a y.index.val z ∨ nodesView a z = none) :
@@ -236,8 +236,7 @@ theorem slice_from_spec (fp : nybbles.nibbles.Nibbles) (K : Usize) (n : Nat) (hK
     nybbles.nibbles.Nibbles.slice (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize) fp
       { start := K } = ok ⟨fp.nibbles.drop n, by have := fp.length_le; simp; omega⟩ := by
   subst hK
-  simp [nybbles.nibbles.Nibbles.slice, core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds,
-    core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound,
+  simp [nybbles.nibbles.Nibbles.slice, core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound,
     core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound, hn]
 
 theorem branch_data_mut_spec2 (a : Arena) (i j : arena.node_arena.Index) (nod : Node) (B : BranchData)
@@ -432,8 +431,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   have h64 := fp.length_le
   unfold arena.ArenaParallelSparseTrie.upsert_leaf
   simp only [cursor_head_spec c e hl, core.option.Option.expect, Result.ofOption, bind_ok,
-    arena.cursor.ArenaCursor.head_logical_branch_path_len, head_entry_spec c e hl, lift, u8_cast_usize_val,
-    index_spec a e.index nod hn, extension_key_len_spec]
+    arena.cursor.ArenaCursor.head_logical_branch_path_len, head_entry_spec c e hl, lift, index_spec a e.index nod hn, extension_key_len_spec]
   have hK : ((Usize.wrapping_add (UScalar.cast UScalarTy.Usize e.path_len)
       (⟨BitVec.ofNat _ (shortKeyOf nod).length⟩ : Usize)).wrapping_add 1#usize).val =
       e.path_len.val + (shortKeyOf nod).length + 1 := by
@@ -461,8 +459,8 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   obtain ⟨hwf2, hview2, hss2⟩ := hback2 .Dirty hwf1
   have hj2 : branchIdxOf (withState nod .Dirty) e.index = some j := by
     rcases hkind with ⟨b, rfl⟩ | ⟨k, ch, s0, rfl⟩
-    · simpa [withState, branchIdxOf] using hj
-    · cases ch <;> simpa [withState, branchIdxOf] using hj
+    · exact hj
+    · cases ch <;> exact hj
   obtain ⟨B2, hB2, hmB2, hcB2⟩ : ∃ B2, nodesView (back2 .Dirty) j.val = some (.Branch B2) ∧
       maskOf B2 = maskOf B ∧ childrenOf B2 = childrenOf B := by
     rw [hview2]

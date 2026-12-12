@@ -1,6 +1,8 @@
-import RethTrieSparse.Spec.Abstract
-import EthLib.Execution.Proofs.Trie.Order
-import EthLib.Serialization.Proofs.Rlp.Loops
+module
+
+public import RethTrieSparse.Spec.Abstract
+public import EthLib.Execution.Proofs.Trie.Order
+public import EthLib.Serialization.Proofs.Rlp.Loops
 
 /-! # The abstract trie and EthLib's root
 
@@ -11,6 +13,8 @@ hash is EthLib's `root` of any trie whose prepared entries are a permutation of 
 RLP fails only for payloads of `2^64` bytes or more. The main equalities are stated on
 `Except`, so they hold whether or not the encodings succeed: `patricialize` meets the same
 failures, in the same order, as `ATrie.enc`. -/
+
+@[expose] public section
 
 namespace reth_trie_sparse.abstract
 

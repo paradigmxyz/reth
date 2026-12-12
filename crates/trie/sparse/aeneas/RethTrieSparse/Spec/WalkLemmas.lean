@@ -331,7 +331,7 @@ theorem setBits_getElem?_rank {m n : Nat} (hn : n < 16) (hb : m.testBit n = true
   have hs := setBits_split m n hn.le
   rw [show 16 - n = (15 - n) + 1 by omega, List.range_succ_eq_map] at hs
   rw [hs, List.getElem?_append_right (by simp [rank])]
-  simp [rank, List.filter_cons, hb]
+  simp [rank, hb]
 
 theorem rank_lt_length {m n : Nat} (hn : n < 16) (hb : m.testBit n = true) :
     rank m n < (setBits m).length := by
@@ -456,7 +456,7 @@ theorem iter_new_spec (mask : alloy_trie.mask.TrieMask) :
   have hm : mask.bits.val < 2 ^ 16 := by have := mask.bits.hBounds; simpa [U16.numBits] using this
   refine ⟨{ inner := { iter := ⟨mask.bits⟩, count := 0#usize } }, by simp [arena.branch_child_idx.BranchChildIter.new, alloy_trie.mask.TrieMask.iter, core.iter.traits.iterator.Iterator.enumerate.trait_default, core.iter.traits.iterator.Iterator.enumerate.default], hm, Nat.zero_le _, by simp, ?_⟩
   intro n
-  simp only [alloy_trie.mask.TrieMask.iter, Nat.zero_le, decide_true, Bool.and_true]
+  simp only [Nat.zero_le, decide_true, Bool.and_true]
   by_cases hn : n < 16
   · simp [hn]
   · have : mask.bits.val.testBit n = false :=
@@ -508,7 +508,7 @@ theorem iter_next_some {it : arena.branch_child_idx.BranchChildIter} {m k : Nat}
     · by_cases hb : m.testBit n = true
       · by_cases hr : rank m n = k
         · have : n = j := by rw [← hjdef]; exact eq_of_rank_eq hn hb hk hr
-          subst this; simp [hr, hrj]
+          subst this; simp [hr]
         · have hnj : n ≠ j := fun e => hr (e ▸ hrj)
           simp [hn, hb, hnj]; omega
       · simp [hb]
@@ -682,7 +682,7 @@ theorem branch_rlp_ref (sm : alloy_trie.mask.TrieMask) (m : Nat) (hm : sm.bits.v
     rw [ByteArray.size_append, ByteArray.size_append, toBytes_size, h80]; omega
   refine ⟨model.rlpNodeFromRlp (model.ofBytes (pre ++ (model.toBytes slots.flatten ++ ⟨#[0x80]⟩))), alloc.vec.Vec.from _ hlen, ?_, ?_⟩
   · have hk : popcount16 sm.bits.val ≤ cs.length := by rw [hm, hcs]
-    simp only [alloy_trie.nodes.branch.BranchNodeRef.rlp, Slice.from_val, hk, ite_true, hm, ← hcs,
+    simp only [alloy_trie.nodes.branch.BranchNodeRef.rlp, Slice.from_val, ite_true, hm, ← hcs,
       Nat.sub_self, List.drop_zero, hsl, model.branchEncoding, hEnc, le_refl]
     exact rlpInto_cleared _ hlen
   · simp only [ATrie.ref, hrefs, toBytes_rlpNodeFromRlp]
@@ -777,8 +777,8 @@ theorem smallvec_index_eq (sv : smallvec.SmallVec (Array arena.node_arena.Branch
     have := d.hBounds
     have : 2 ^ 32 ≤ 2 ^ UScalarTy.Usize.numBits :=
       Nat.pow_le_pow_right (by omega) (by rcases System.Platform.numBits_eq with h | h <;> simp [h])
-    simp [U8.numBits] at *
-    all_goals omega
+    simp at *
+    omega
   simp [smallvec.SmallVec.Insts.CoreOpsIndexIndexBranchChildIdxClause0_Item.index, smallvec.SmallVec.as_slice,
     arena.branch_child_idx.BranchChildIdx.get, Slice.index_usize, hc, hd]
 

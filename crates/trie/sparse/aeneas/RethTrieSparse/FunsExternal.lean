@@ -102,7 +102,7 @@ def core.slice.Slice.last {T : Type _} (s : Slice T) : Result (Option T) := ok s
 def core.slice.Slice.last_mut {T : Type _} (s : Slice T) : Result ((Option T) × (Option T → Slice T)) :=
   ok (s.val.getLast?, fun o => match o with
     | none => s
-    | some y => Slice.from (s.val.set (s.val.length - 1) y) (by have := s.property; simpa using this))
+    | some y => Slice.from (s.val.set (s.val.length - 1) y) (by simp))
 
 @[rust_fun "core::convert::{core::convert::AsRef<&'0 @T, @U>}::as_ref"]
 def Shared0T.Insts.CoreConvertAsRef.as_ref {T : Type _} {U : Type _} (AsRefInst : core.convert.AsRef T U)
@@ -803,7 +803,7 @@ def model.packNibbles : List (Fin 16) → List Std.U8
   | x :: y :: rest => u8OfNat (x.val * 16 + y.val) (by omega) :: model.packNibbles rest
 
 theorem model.packNibbles_length (l : List (Fin 16)) : (model.packNibbles l).length = (l.length + 1) / 2 := by
-  induction l using model.packNibbles.induct <;> simp_all [model.packNibbles] <;> omega
+  induction l using model.packNibbles.induct <;> simp_all [model.packNibbles]; omega
 
 /-- `pack_to(out)` writes the packed nibbles to the front of `out`; `out` too short panics. -/
 @[rust_fun "nybbles::nibbles::{nybbles::nibbles::Nibbles}::pack_to"]

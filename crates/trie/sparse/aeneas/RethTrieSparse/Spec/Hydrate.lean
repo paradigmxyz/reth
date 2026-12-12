@@ -245,7 +245,8 @@ theorem Built.install {a σ t n b τ r} (h : Built a σ t n b τ) (hr : MatchesR
     ∃ (z : Idx) (u : Arena) (back : State → Arena) (ρ : Image),
       arena.node_arena.NodeArena.insert b n = ok (z, u) ∧ arena.node_state_mut u z = ok (.Revealed, back) ∧
       let v := back (.Cached r ep)
-      Sound v ρ ∧ Grows a σ v ρ ∧ z.val < TAG ∧ nodesView v z.val = some (withState n (.Cached r ep)) ∧ ρ z.val = t ∧
+      Sound v ρ ∧ Grows a σ v ρ ∧ Retains a v ∧ Unlinked a v z.val ∧
+        z.val < TAG ∧ nodesView v z.val = some (withState n (.Cached r ep)) ∧ ρ z.val = t ∧
         v.nodes.val.length ≤ a.nodes.val.length + 2 ∧ v.blinded.val.length ≤ a.blinded.val.length + 16 := by
   obtain ⟨z, u, ρ, he, hu, hg, hnone, hn, ht, hlt, hl, hbl⟩ :=
     h.sound.allocate h.image h.fresh (.revealed h.state _) (by have := h.size; omega)
@@ -256,20 +257,25 @@ theorem Built.install {a σ t n b τ r} (h : Built a σ t n b τ) (hr : MatchesR
   obtain ⟨_, hv, _⟩ := hpost m (h.image.erase_eq her).occupied hu.wf
   have hres : arena.node_state_mut u z = ok (.Revealed, fun s => back (withState n s)) := by
     simp [arena.node_state_mut, hbk, state_mut_revealed h.image h.state]
-  refine ⟨z, u, _, ρ, he, hres, hu.same hshape ?_, ⟨?_, ?_⟩, hlt,
-    by rw [hv, Function.update_self], ht, ?_, ?_⟩
-  · intro i x hx
+  have hs : Sound (back m) ρ := by
+    apply hu.same hshape
+    intro i x hx
     rw [hv] at hx
     by_cases hi : i = z.val
     · rw [hi, Function.update_self] at hx; cases hx; rw [hi, ht]; exact fits_cached hst hr
     · rw [Function.update_of_ne hi] at hx; exact (hu.real _ _ hx).2
+  have hview := insert_view h.sound.wf h.image.occupied (by have := h.size; omega) he
+  rw [hview, Function.update_idem] at hv
+  obtain ⟨keep, free⟩ := (h.loose.erase_eq her).place h.sound.real.seek hs hnone hv
+  refine ⟨z, u, _, ρ, he, hres, hs, ⟨?_, ?_⟩, keep, free, hlt,
+    by rw [hv, Function.update_self], ht, ?_, ?_⟩
   · intro i x hx
     have hi : i ≠ z.val := by
       rintro rfl
       rw [(h.grows.nodes _ _ hx).1] at hnone; contradiction
     change nodesView (back m) i = _ ∧ _
     rw [hv, Function.update_of_ne hi]
-    exact (h.grows.trans hg).nodes _ _ hx
+    exact ⟨(h.grows.nodes _ _ hx).1, ((h.grows.trans hg).nodes _ _ hx).2⟩
   · intro i s hs
     rw [hshape.blindedView_eq]
     exact (h.grows.trans hg).blind _ _ hs

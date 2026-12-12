@@ -46,9 +46,9 @@ theorem slots_set {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : Bran
   · subst hix
     rw [List.getElem?_set_self (by omega)]
     unfold slotTree
-    rw [hm, if_pos hx, hch, hc]
+    rw [hm, ite_eq_left hx, hch, hc]
     simp only
-    rw [if_neg (show ¬ TAG ≤ c.val by omega)]
+    rw [ite_eq_right (show ¬ TAG ≤ c.val by omega)]
     exact subtreeAt_mono (Nat.le_max_right _ _) htc'
   · rw [List.getElem?_set_ne (Ne.symm hix)]
     have hg := hget i hi
@@ -89,7 +89,7 @@ theorem slot_child {f : Nat} {a : Arena} {B : BranchData} {ts : List ATrie} (hts
   have := hget x.val x.isLt
   simp only [Nat.zero_add] at this
   rw [← this]; unfold slotTree
-  rw [if_pos hx, hc]; simp only; rw [if_neg (show ¬ TAG ≤ c.val by omega)]; exact htc
+  rw [ite_eq_left hx, hc]; simp only; rw [ite_eq_right (show ¬ TAG ≤ c.val by omega)]; exact htc
 
 theorem node_lift {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena.Index} {nod nod' : Node}
     {B B' : BranchData} (hn : nodesView a i.val = some nod) (hn' : nodesView a' i.val = some nod')
@@ -213,7 +213,7 @@ theorem drop_split {P : List (Fin 16)} {pl : Nat} {sk : List (Fin 16)} {x : Fin 
   rfl
 
 /-- Every sibling of the next entry, under entry x's branch, still denotes what it did. -/
-def SibAgree (a a' : Arena) (P : List (Fin 16)) (x y : Entry) : Prop :=
+def SibAgree (a a' : Arena) (_P : List (Fin 16)) (x y : Entry) : Prop :=
   ∀ (nod : Node) (j : arena.node_arena.Index) (B : BranchData), nodesView a x.index.val = some nod →
     branchIdxOf nod x.index = some j → nodesView a j.val = some (.Branch B) →
     ∀ z : Nat, z < 16 → (maskOf B).testBit z = true → ∀ c2, (childrenOf B)[rank (maskOf B) z]? = some c2 →
@@ -256,9 +256,9 @@ theorem canonical_slots {a : Arena} {F : Nat} {i j : arena.node_arena.Index} {no
       | ext _ _ hcb => cases hcb with
         | branch _ _ hall => exact hall
 
-theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
+theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (_hok : SeekOK a) (hnd : ChildNodup a)
     {P : List (Fin 16)} {v : ByteArray → Prop} {r y : Entry} (hl : SLink a P r y) (hkept : ShapeKept a a' r)
-    (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
+    (hsib : SibAgree a a' P r y) (_hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' y.index = some ty' ∧
       Change ty ty' (P.drop y.path_len.val) v ∧ Patch ty ty' (P.drop y.path_len.val) v) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
@@ -272,7 +272,7 @@ theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : C
   have hd := rank_lt_of_testBit x.isLt htb
   obtain ⟨c, hc, hslot⟩ := slot_of_dense hts hd
   rw [hch] at hc; cases hc
-  rw [setBits_getElem_rank x.isLt htb, if_neg (show ¬ TAG ≤ y.index.val by omega)] at hslot
+  rw [setBits_getElem_rank x.isLt htb, ite_eq_right (show ¬ TAG ≤ y.index.val by omega)] at hslot
   obtain ⟨hl16, -⟩ := slotsTree_get hts
   rw [List.getElem?_eq_getElem (by omega)] at hslot
   have hty := hslot.symm
@@ -361,7 +361,7 @@ theorem branchIdx_denotes {a : Arena} {i j : arena.node_arena.Index} {nod : Node
   exact ⟨F + 1, .branch ts, by unfold subtreeAt; rw [hB]; simp [branchTree, hts]⟩
 
 /-- When every changed node lies below y, the siblings of y keep their subtrees. -/
-theorem sibAgree_of {a a' : Arena} (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
+theorem sibAgree_of {a a' : Arena} (hok : SeekOK a) (hU : UniqParent a) (_hnd : ChildNodup a)
     {P : List (Fin 16)} {x y : Entry} (hl : SLink a P x y) {f : Nat} {t : ATrie}
     (ht : subtreeAt f a x.index = some t)
     (hchg : ∀ z, nodesView a' z ≠ nodesView a z → Reach a y.index.val z) : SibAgree a a' P x y := by

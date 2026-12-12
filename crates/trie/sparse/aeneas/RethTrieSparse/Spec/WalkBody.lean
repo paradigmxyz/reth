@@ -40,8 +40,8 @@ theorem u8_cast_usize_val (x : U8) : (UScalar.cast .Usize x).val = x.val := by
   have := x.hBounds
   have : 2 ^ 32 ≤ 2 ^ UScalarTy.Usize.numBits :=
     Nat.pow_le_pow_right (by omega) (by rcases System.Platform.numBits_eq with h | h <;> simp [h])
-  simp [U8.numBits] at *
-  all_goals omega
+  simp at *
+  omega
 
 theorem cursor_head_path_spec (c : Cursor) (e : Entry) (h : c.stack.val.getLast? = some e)
     (hp : e.path_len.val ≤ c.path.nibbles.length) :
@@ -216,7 +216,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
     (hok0 : NodesOK a0) (hinv : WalkInv a0 root base a c) :
     arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0.body new_epoch a c rb buf none ⦃ r =>
       match r with
-      | .done y => WalkDone a0 root y.1
+      | .done y => WalkDone a0 root y.1 ∧ y.2.2.2.2 = none
       | .cont x' => (x'.2.2.2.2 = none ∧ WalkInv a0 root base x'.1 x'.2.1) ∧ descCount x'.1 < descCount a ⦄ := by
   obtain ⟨hss, hwf, hok, hinv', hne⟩ := hinv
   have hok1 := hok0.sameShape hss
@@ -230,7 +230,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
   | Done =>
     obtain ⟨-, hq⟩ := hpost
     simp only [spec_ok]
-    exact ⟨hss, hwf, hok, hq⟩
+    exact ⟨⟨hss, hwf, hok, hq⟩, trivial⟩
   | NonBranch =>
     obtain ⟨hnp, hc1, e, nod, hl, hn, hd, hj⟩ := hpost
     replace hc1 : Core a root base c1 := hc1.congr rfl rfl
@@ -259,7 +259,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
     have hcore := hc1.update hes hss' hfix hmono
     refine ⟨⟨by simp, hss.trans hss', hwf', hok', ⟨hcore, fun e' he' => ?_⟩, by rw [hes]; simp⟩, ?_⟩
     · rw [hl] at he'; cases he'
-      rw [if_pos hnp]
+      rw [ite_eq_left hnp]
       exact ⟨.Extension k (.Blinded r) (.Cached r' ep), r', ep, by rw [hview]; simp, rfl⟩
     · exact descCount_lt hss'.length (any_mono hmono) e.index.val (by simp [hn, hd])
         (by rw [hview]; simp [descendable])
@@ -326,7 +326,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
     have hunset : ∀ n < 16, (maskOf B).testBit n = false → ts[n]? = some .empty := by
       intro n hn hb
       have := (slotsTree_get hts).2 n hn
-      rw [← this]; simp only [Nat.zero_add]; unfold slotTree; rw [if_neg (by simp [hb])]
+      rw [← this]; simp only [Nat.zero_add]; unfold slotTree; rw [ite_eq_right (by simp [hb])]
     obtain ⟨rlp_node, rb3, hRlp, href⟩ := branch_rlp_ref B.state_mask (maskOf B) rfl buf2.val hbl2 buf2.property ts
       hts16 hset hunset
     simp only [alloy_trie.nodes.branch.BranchNodeRef.new, bind_ok, hderef, hRlp, uncurry_apply_pair]
@@ -390,7 +390,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
       rw [hview3]
       by_cases hij : e.index.val = j.val
       · simp [nod3, hij]
-      · simp [nod3, hij, Function.update_of_ne hij, hn2]
+      · simp [nod3, hij, hn2]
     have hkind3 : (∃ b, nod3 = .Branch b) ∨ (∃ k c s, nod3 = .Extension k c s) := by
       by_cases hij : e.index.val = j.val
       · exact Or.inl ⟨B3, by simp [nod3, hij]⟩
@@ -430,7 +430,7 @@ theorem body_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat) (new
     have hcore := hc1.update hes hssa hfix hmono
     refine ⟨⟨by simp, hss.trans hssa, hwf4, hok4, ⟨hcore, fun e' he' => ?_⟩, by rw [hes]; simp⟩, ?_⟩
     · rw [hl] at he'; cases he'
-      rw [if_pos hnp]
+      rw [ite_eq_left hnp]
       exact ⟨withState nod3 (.Cached rn1 ep2), rn1, ep2, by rw [hview4]; simp, stateOf_withState hkind3 _⟩
     · exact descCount_lt hssa.length (any_mono hmono) e.index.val (by simp [hn, hd])
         (by rw [hview4]; simp [descendable_withState_cached])

@@ -30,7 +30,7 @@ theorem head_last_nibble_spec (c : Cursor) (e : Entry) (hl : c.stack.val.getLast
     simp only [hne, _root_.dite_false, core.option.Option.map_some]
     show (do let m ← nybbles.nibbles.Nibbles.get_unchecked c.path z; ok (some m)) = _
     unfold nybbles.nibbles.Nibbles.get_unchecked
-    rw [dif_pos (by omega)]
+    rw [dite_eq_left (by omega)]
     simp [h2]
   · rw [hz]
     rw [hcv] at hs
@@ -215,9 +215,9 @@ theorem split_tree {kk Q : List (Fin 16)} {d : Nat} (hd : model.commonPrefix Q k
     have := commonPrefix_ne Q kk (by omega) (by omega)
     simp only [hd] at this; exact fun h => this h.symm
   have hk : Q.take d ++ kk[d] :: kk.drop (d + 1) = kk := by
-    rw [hpre, List.getElem_cons_drop_succ_eq_drop]; exact List.take_append_drop d kk
+    rw [hpre, List.getElem_cons_drop]; exact List.take_append_drop d kk
   have hq : Q.take d ++ Q[d] :: Q.drop (d + 1) = Q := by
-    rw [List.getElem_cons_drop_succ_eq_drop]; exact List.take_append_drop d Q
+    rw [List.getElem_cons_drop]; exact List.take_append_drop d Q
   have hcb : ∀ x, Canonical x → v.size ≠ 0 →
       Canonical (abstract.wrap (Q.take d) (abstract.twoBranch kk[d] x Q[d] (.leaf (Q.drop (d + 1)) v))) :=
     fun x hx hv => abstract.canonical_wrap (abstract.canonical_twoBranch hne hx (.leaf hv)) rfl
@@ -397,11 +397,10 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     rcases hkind with ⟨s, v0, rfl⟩ | ⟨ch, s, rfl⟩ <;> rfl
   obtain ⟨back, hback, hbackp⟩ := index_mut_spec a e.index nod hn
   unfold arena.ArenaParallelSparseTrie.split_and_insert_leaf
-  simp only [nybbles.nibbles.Nibbles.common_prefix_length, hd]
+  simp only [nybbles.nibbles.Nibbles.common_prefix_length]
   simp only [head_index_spec c e hl, index_spec a e.index nod hn, hsk, core.option.Option.expect, Result.ofOption,
-    bind_ok, nybbles.nibbles.Nibbles.common_prefix_length, nybbles.nibbles.Nibbles.get_unchecked, hdv, hd2, hd1,
-    _root_.dite_true, lift, slice_from_spec k _ (d + 1) hd1v (by omega), hback, core.mem.replace]
-  simp only [hd, hdv, hd1v, hd2, _root_.dite_true, bind_ok, slice_from_spec k _ (d + 1) hd1v (by omega)]
+    bind_ok, nybbles.nibbles.Nibbles.get_unchecked, lift, hback, core.mem.replace]
+  simp only [hd, hdv, hd2, _root_.dite_true, bind_ok, slice_from_spec k _ (d + 1) hd1v (by omega)]
   refine spec_bind (Pₘ := fun p : Arena × Bool => Wf p.1 ∧ A1Case a p.1 e.index.val ∧ blindedView p.1 = blindedView a ∧
       p.1.nodes.val.length = a.nodes.val.length ∧ (∀ w, nodesView p.1 w ≠ nodesView a w → Reach a e.index.val w) ∧
       (∃ m, nodesView p.1 e.index.val = some m) ∧ ∃ tOld,
@@ -454,7 +453,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
       have hpc : ChildOf a e.index.val ch.val := Or.inl ⟨k, ch, s, hn, rfl⟩
       simp only [nybbles.nibbles.Nibbles.is_empty, bind_ok]
       by_cases hemp : List.drop (d + 1) k.nibbles = []
-      · simp only [hemp, List.isEmpty_nil, ite_true, bind_ok]
+      · simp only [hemp, List.isEmpty_nil, ite_true]
         obtain ⟨a4, hrem, hwf4, hv4, hbl4, -, hlen4⟩ := remove_spec_len (back .TakenSubtrie) ch hwfT
         rw [hchT] at hrem
         have hn4 : nodesView a4 e.index.val = some .TakenSubtrie := by
@@ -508,7 +507,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
           simp only [subtreeAt, h, withState, branchTree_withState]
           exact branchTree_frame (frameP hb g) hb (desc_agree hok htr hn hB _ a'' hFrest hag) hbt
       · have hie : (List.drop (d + 1) k.nibbles).isEmpty = false := by simpa using hemp
-        simp only [hie, Bool.false_eq_true, ite_false, bind_ok]
+        simp only [hie, Bool.false_eq_true, ite_false]
         obtain ⟨back1, hb1, hb1p⟩ := index_mut_spec _ e.index _ hnT
         obtain ⟨hwf5, hv5, hbl5⟩ := hb1p (.Extension ⟨List.drop (d + 1) k.nibbles, by simp; omega⟩ (.Revealed ch) .Dirty) rfl hwfT
         have hlen5 := index_mut_len _ e.index _ hnT _ _ hb1 (.Extension ⟨List.drop (d + 1) k.nibbles, by simp; omega⟩ (.Revealed ch) .Dirty)
@@ -580,22 +579,22 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
       ((cl = e.index ∧ chh = z1 ∧ lo = k.nibbles[d] ∧ hi = Q.nibbles[d]) ∨
         (cl = z1 ∧ chh = e.index ∧ lo = Q.nibbles[d] ∧ hi = k.nibbles[d])) := by
     by_cases hlt : k.nibbles[d].val < Q.nibbles[d].val
-    · exact ⟨_, _, _, _, if_pos ((nibbleU8_lt _ _).mpr hlt), hlt, Or.inl ⟨rfl, rfl, rfl, rfl⟩⟩
+    · exact ⟨_, _, _, _, ite_eq_left ((nibbleU8_lt _ _).mpr hlt), hlt, Or.inl ⟨rfl, rfl, rfl, rfl⟩⟩
     · have hlt' : Q.nibbles[d].val < k.nibbles[d].val := by
         have : k.nibbles[d].val ≠ Q.nibbles[d].val := fun h => hne (Fin.ext h)
         omega
-      exact ⟨_, _, _, _, if_neg (fun h => hlt ((nibbleU8_lt _ _).mp h)), hlt', Or.inr ⟨rfl, rfl, rfl, rfl⟩⟩
+      exact ⟨_, _, _, _, ite_eq_right (fun h => hlt ((nibbleU8_lt _ _).mp h)), hlt', Or.inr ⟨rfl, rfl, rfl, rfl⟩⟩
   have hclT : cl.val < TAG := by rcases hsel with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> assumption
   have hchT : chh.val < TAG := by rcases hsel with ⟨-, rfl, -⟩ | ⟨-, rfl, -⟩ <;> assumption
   obtain ⟨sm, hsm, hsmv⟩ := bitor_two_val lo hi
   show spec (Std.bind _ _) _
   rw [hif, bind_ok]
   show spec (Std.bind _ _) _
-  simp only [hif, bind_ok, from_nibble_spec, hsm, smallvec.SmallVec.new, revealed_spec cl hclT,
+  simp only [bind_ok, from_nibble_spec, hsm, smallvec.SmallVec.new, revealed_spec cl hclT,
     revealed_spec chh hchT, smallvec.SmallVec.push, reth_trie_common.trie.BranchNodeMasks.Insts.CoreDefaultDefault.default]
   have hmx : 2 < Usize.max := by
     scalar_tac
-  rw [dif_pos (by simpa using (by omega : 0 < Usize.max)), bind_ok, dif_pos (by simpa using (by omega : 1 < Usize.max)), bind_ok]
+  rw [dite_eq_left (by simpa using (by omega : 0 < Usize.max)), bind_ok, dite_eq_left (by simpa using (by omega : 1 < Usize.max)), bind_ok]
   apply insert_bind (node := .Branch ⟨.Dirty, ⟨Slice.from [cl, chh] (by simp; omega)⟩, sm, ⟨zeroMask, zeroMask⟩⟩)
     (a := a2) (hwf := hwf2) (hnf := rfl) (hcap := by omega)
   intro z2 a3 hwf3 hz2T hz2free hview3 hbl3 hlen3
@@ -677,7 +676,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     intro h; apply hv; simpa [ByteArray.size, model.toBytes] using h
   by_cases hd0 : d = 0
   · have hem : (List.take d Q.nibbles).isEmpty = true := by simp [hd0]
-    rw [if_pos hem, bind_ok]
+    rw [ite_eq_left hem, bind_ok]
     show spec (Std.bind _ _) _
     have htn : abstract.wrap (Q.nibbles.take d) tb = tb := by simp [abstract.wrap, hd0]
     rw [htn] at hsplit
@@ -696,7 +695,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         · exact absurd h hd0
         · rw [h] at hd1; simp at hd1
       | cons => rfl
-    rw [if_neg (by simp [hem])]
+    rw [ite_eq_right (by simp [hem])]
     have hc3 : a3.nodes.val.length < TAG := by
       have h := Nat.le_trans hlen3 (Nat.add_le_add_right hlen2 1)
       exact Nat.lt_of_le_of_lt h (by omega)
@@ -735,6 +734,6 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
       have hz3'' := hag z3.val (hfresh _ hz3a1)
       rw [hview5, Function.update_self] at hz3''
       refine ⟨g + 1, ?_⟩
-      unfold subtreeAt; rw [hz3'']; simp only; rw [h1]; simp only [h2, Option.map_some, htn]
+      unfold subtreeAt; rw [hz3'']; simp only; rw [h1]; simp only [h2, Option.map_some]
 
 end reth_trie_sparse.spec

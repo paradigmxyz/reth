@@ -14,12 +14,12 @@ theorem walk_loop_spec (a0 : Arena) (root : arena.node_arena.Index) (base : Nat)
     (a : Arena) (c : Cursor) (rb : alloc.vec.Vec U8) (buf : alloc.vec.Vec RlpNode)
     (hok0 : NodesOK a0) (hinv : WalkInv a0 root base a c) :
     arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0 a new_epoch c rb buf none ⦃ r =>
-      WalkDone a0 root r.1 ⦄ := by
+      WalkDone a0 root r.1 ∧ r.2.2.2.2 = none ⦄ := by
   unfold arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0
   apply loop.spec_decr_nat (fun x => descCount x.1) (fun x => x.2.2.2.2 = none ∧ WalkInv a0 root base x.1 x.2.1)
   · rintro ⟨a, c, rb, buf, u⟩ ⟨hu, hinv⟩
     simp only at hu hinv; subst hu
-    simp only [uncurry_apply_pair]
+    simp only
     exact spec_mono (body_spec a0 root base new_epoch a c rb buf hok0 hinv) (fun r h => by cases r <;> exact h)
   · exact ⟨rfl, hinv⟩
 
@@ -29,7 +29,7 @@ theorem encode_dirty_branches_spec (a : Arena) (root : arena.node_arena.Index) (
     (ht : subtreeAt (f + 1) a root = some t) (hn : nodesView a root.val = some nod) (hd : descendable nod = true)
     (hlen : base_path.nibbles.length + height t ≤ 64) :
     arena.ArenaParallelSparseTrie.encode_dirty_branches a root base_path buffers new_epoch ⦃ r =>
-      WalkDone a root r.1 ⦄ := by
+      WalkDone a root r.1 ∧ r.2.updates = none ⦄ := by
   obtain ⟨c', e, hreset, hst, hidx, hpl, hnext, hpath, hnp⟩ := cursor_reset_spec buffers.cursor a root base_path
   unfold arena.ArenaParallelSparseTrie.encode_dirty_branches
   simp only [hreset, bind_ok, hupd]
@@ -80,7 +80,8 @@ theorem update_cached_rlp_spec (a : Arena) (root : arena.node_arena.Index) (base
     (hden : Denotes a root t) (hlen : base_path.nibbles.length + height t ≤ 64)
     (hsub : ∀ s, nodesView a root.val ≠ some (.Subtrie s)) :
     arena.ArenaParallelSparseTrie.update_cached_rlp a root base_path buffers new_epoch ⦃ r =>
-      cachedRef t = some r.1.bytes ∧ SameShape a r.2.1 ∧ Wf r.2.1 ∧ CacheOK r.2.1 ∧ IsCached r.2.1 root ⦄ := by
+      cachedRef t = some r.1.bytes ∧ SameShape a r.2.1 ∧ Wf r.2.1 ∧ CacheOK r.2.1 ∧
+        r.2.2.updates = none ∧ IsCached r.2.1 root ⦄ := by
   obtain ⟨f, ht⟩ := hden
   obtain ⟨f, rfl⟩ := subtreeAt_pos ht
   obtain ⟨nod, hn⟩ := subtreeAt_occ ht
@@ -97,19 +98,20 @@ theorem update_cached_rlp_spec (a : Arena) (root : arena.node_arena.Index) (base
     obtain ⟨back, hback, hbackp⟩ := index_mut_spec a root _ hn
     have key : ∀ ep, cachedRef .empty = some w.bytes ∧ SameShape a (back (.EmptyRoot (.Cached w ep))) ∧
         Wf (back (.EmptyRoot (.Cached w ep))) ∧ CacheOK (back (.EmptyRoot (.Cached w ep))) ∧
-        IsCached (back (.EmptyRoot (.Cached w ep))) root := by
+        buffers.updates = none ∧ IsCached (back (.EmptyRoot (.Cached w ep))) root := by
       intro ep
       obtain ⟨hwf', hview, -⟩ := hbackp (.EmptyRoot (.Cached w ep)) rfl hwf
       have hss := index_mut_sameShape a root hn hback (.EmptyRoot (.Cached w ep)) rfl
       refine ⟨hcr, hss, hwf', hok.update hss hview (fun f' t' r ep' ht' hst => ?_),
-        ⟨.EmptyRoot (.Cached w ep), w, ep, by rw [hview]; simp, rfl⟩⟩
+        hupd, ⟨.EmptyRoot (.Cached w ep), w, ep, by rw [hview]; simp, rfl⟩⟩
       rw [subtreeAt_emptyRoot hn ht']
       simp only [stateOf, Option.some.injEq, arena.nodes.ArenaSparseNodeState.Cached.injEq] at hst
       obtain ⟨rfl, -⟩ := hst; exact hcr
-    simp only [bind_ok, Bool.false_eq_true, ite_false, index_spec a root _ hn, hh, hw,
+    simp only [bind_ok, Bool.false_eq_true, ite_false, hh, hw,
       alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, hback, arena.nodes.ArenaSparseNode.state_mut,
       uncurry_apply_pair]
-    cases st <;> simp only [bind_ok, uncurry_apply_pair, spec_ok] <;> exact key _
+    cases st <;> simp only [bind_ok, spec_ok] <;>
+      exact key _
   | Leaf s v k =>
     have hv := (hok0 _ _ hn).1 s v k rfl
     obtain ⟨r, a', rb', buf', ep, hEnc, hvv, href, hss', hwf', hok', -, -, hnv⟩ :=
@@ -120,10 +122,10 @@ theorem update_cached_rlp_spec (a : Arena) (root : arena.node_arena.Index) (base
       split
       · rename_i h; rw [hvv] at h; simp at h
       · rename_i x h; rw [hvv] at h; simp at h; subst h; exact ⟨_, rfl⟩
-    simp only [bind_ok, Bool.false_eq_true, ite_false, index_spec a root _ hn, hEnc, uncurry_apply_pair, hpop,
+    simp only [bind_ok, Bool.false_eq_true, ite_false, hEnc, uncurry_apply_pair, hpop,
       core.option.Option.expect, Result.ofOption, spec_ok]
     have := subtreeAt_leaf hn ht; subst this
-    exact ⟨cachedRef_of_ref (by simp) href, hss', hwf', hok', ⟨_, r, ep, hnv, rfl⟩⟩
+    exact ⟨cachedRef_of_ref (by simp) href, hss', hwf', hok', hupd, ⟨_, r, ep, hnv, rfl⟩⟩
   | Extension k ch st =>
     cases ch with
     | Blinded r =>
@@ -145,51 +147,49 @@ theorem update_cached_rlp_spec (a : Arena) (root : arena.node_arena.Index) (base
         simp only [arena.ArenaParallelSparseTrie.encode_blinded_extension, hback, bind_ok, ite_true,
           uncurry_apply_pair, node_state_ref_plain _ root _ hn' (by intro s h; cases h), stateOf,
           alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, spec_ok]
-        exact ⟨hcached c ep rfl, hss, hwf', hok', ⟨_, c, ep, hn', rfl⟩⟩
+        exact ⟨hcached c ep rfl, hss, hwf', hok', hupd, ⟨_, c, ep, hn', rfl⟩⟩
       | Revealed =>
         obtain ⟨a', rb', r', ep, hEnc, hss', hwf', hok', hview⟩ :=
           encode_blinded_ext_walk a root buffers.rlp_buf new_epoch k r .Revealed hwf hok hn (by intro c ep h; cases h)
         have hn' : nodesView a' root.val = some (.Extension k (.Blinded r) (.Cached r' ep)) := by rw [hview]; simp
         simp only [hEnc, bind_ok, uncurry_apply_pair, node_state_ref_plain _ root _ hn' (by intro s h; cases h),
           stateOf, alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, spec_ok]
-        exact ⟨hok' _ root t _ r' ep (by rw [hss'.subtreeAt_eq]; exact ht) hn' rfl, hss', hwf', hok', ⟨_, r', ep, hn', rfl⟩⟩
+        exact ⟨hok' _ root t _ r' ep (by rw [hss'.subtreeAt_eq]; exact ht) hn' rfl, hss', hwf', hok', hupd, ⟨_, r', ep, hn', rfl⟩⟩
       | Dirty =>
         obtain ⟨a', rb', r', ep, hEnc, hss', hwf', hok', hview⟩ :=
           encode_blinded_ext_walk a root buffers.rlp_buf new_epoch k r .Dirty hwf hok hn (by intro c ep h; cases h)
         have hn' : nodesView a' root.val = some (.Extension k (.Blinded r) (.Cached r' ep)) := by rw [hview]; simp
         simp only [hEnc, bind_ok, uncurry_apply_pair, node_state_ref_plain _ root _ hn' (by intro s h; cases h),
           stateOf, alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, spec_ok]
-        exact ⟨hok' _ root t _ r' ep (by rw [hss'.subtreeAt_eq]; exact ht) hn' rfl, hss', hwf', hok', ⟨_, r', ep, hn', rfl⟩⟩
+        exact ⟨hok' _ root t _ r' ep (by rw [hss'.subtreeAt_eq]; exact ht) hn' rfl, hss', hwf', hok', hupd, ⟨_, r', ep, hn', rfl⟩⟩
     | Revealed j =>
-      simp only [bind_ok, Bool.false_eq_true, ite_false, index_spec a root _ hn,
-        node_state_ref_plain a root _ hn (by intro s h; cases h), stateOf]
+      simp only [bind_ok, Bool.false_eq_true, ite_false, node_state_ref_plain a root _ hn (by intro s h; cases h), stateOf]
       cases st with
       | Cached c ep =>
         simp only [alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, bind_ok, spec_ok]
-        exact ⟨hcached c ep rfl, SameShape.refl a, hwf, hok, ⟨_, c, ep, hn, rfl⟩⟩
+        exact ⟨hcached c ep rfl, SameShape.refl a, hwf, hok, hupd, ⟨_, c, ep, hn, rfl⟩⟩
       | _ =>
         split <;> (try (simp_all; done))
-        refine spec_bind (Pₘ := fun r => WalkDone a root r.1)
+        refine spec_bind (Pₘ := fun r => WalkDone a root r.1 ∧ r.2.updates = none)
           (encode_dirty_branches_spec a root base_path _ new_epoch f t _ hok0 hwf hok hupd ht hn rfl hlen) ?_
-        rintro ⟨a1, b1⟩ hdone
+        rintro ⟨a1, b1⟩ ⟨hdone, hbuf⟩
         obtain ⟨r, ep, hread, hcr⟩ := read_root ht hn hnsub hdone
         simp only [uncurry_apply_pair, hread, bind_ok, alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, spec_ok]
-        exact ⟨hcr, hdone.1, hdone.2.1, hdone.2.2.1, hdone.2.2.2⟩
+        exact ⟨hcr, hdone.1, hdone.2.1, hdone.2.2.1, hbuf, hdone.2.2.2⟩
   | Branch B =>
-    simp only [bind_ok, Bool.false_eq_true, ite_false, index_spec a root _ hn,
-      node_state_ref_plain a root _ hn (by intro s h; cases h), stateOf]
+    simp only [bind_ok, Bool.false_eq_true, ite_false, node_state_ref_plain a root _ hn (by intro s h; cases h), stateOf]
     cases hs : B.state with
     | Cached c ep =>
       simp only [alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, bind_ok, spec_ok]
-      exact ⟨hcached c ep (by simp [stateOf, hs]), SameShape.refl a, hwf, hok, ⟨_, c, ep, hn, by simp [stateOf, hs]⟩⟩
+      exact ⟨hcached c ep (by simp [stateOf, hs]), SameShape.refl a, hwf, hok, hupd, ⟨_, c, ep, hn, by simp [stateOf, hs]⟩⟩
     | _ =>
       split <;> (try (simp_all; done))
-      refine spec_bind (Pₘ := fun r => WalkDone a root r.1) (encode_dirty_branches_spec a root base_path _ new_epoch f t _
+      refine spec_bind (Pₘ := fun r => WalkDone a root r.1 ∧ r.2.updates = none) (encode_dirty_branches_spec a root base_path _ new_epoch f t _
         hok0 hwf hok hupd ht hn (by simp [descendable, hs]) hlen) ?_
-      rintro ⟨a1, b1⟩ hdone
+      rintro ⟨a1, b1⟩ ⟨hdone, hbuf⟩
       obtain ⟨r, ep, hread, hcr⟩ := read_root ht hn hnsub hdone
       simp only [uncurry_apply_pair, hread, bind_ok, alloy_trie.nodes.rlp.RlpNode.Insts.CoreCloneClone.clone, spec_ok]
-      exact ⟨hcr, hdone.1, hdone.2.1, hdone.2.2.1, hdone.2.2.2⟩
+      exact ⟨hcr, hdone.1, hdone.2.1, hdone.2.2.1, hbuf, hdone.2.2.2⟩
   | Subtrie s => exact absurd rfl (hnsub s)
   | TakenSubtrie => exact absurd rfl ((hok0 _ _ hn).2.2.2.1)
   | Free => have := nodesView_not_free hn; simp [isFree] at this

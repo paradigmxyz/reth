@@ -1,6 +1,5 @@
 import RethTrieSparse.Spec.UpdAbstract
 import RethTrieSparse.Spec.WalkLemmas
-import Mathlib.Logic.Relation
 
 /-! # Leaf updates on the arena: reachability and framing
 

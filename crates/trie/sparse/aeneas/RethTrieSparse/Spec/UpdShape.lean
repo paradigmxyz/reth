@@ -369,11 +369,11 @@ theorem idxNodup_set {l : List arena.node_arena.BranchChild} (h : IdxNodup l)
   rw [List.getElem?_set] at h1 h2
   by_cases e1 : r = d1 <;> by_cases e2 : r = d2
   · omega
-  · rw [if_pos e1] at h1; rw [if_neg e2] at h2
+  · rw [ite_eq_left e1] at h1; rw [ite_eq_right e2] at h2
     split at h1 <;> simp at h1; subst h1; exact absurd (List.mem_of_getElem? h2) hz
-  · rw [if_neg e1] at h1; rw [if_pos e2] at h2
+  · rw [ite_eq_right e1] at h1; rw [ite_eq_left e2] at h2
     split at h2 <;> simp at h2; subst h2; exact absurd (List.mem_of_getElem? h1) hz
-  · rw [if_neg e1] at h1; rw [if_neg e2] at h2; exact h d1 d2 c h1 h2 hT
+  · rw [ite_eq_right e1] at h1; rw [ite_eq_right e2] at h2; exact h d1 d2 c h1 h2 hT
 
 theorem split_parent_inv {a1 a4 a' : Arena} (hok : SeekOK a1) (hU : UniqParent a1) (hnd : ChildNodup a1)
     {ei nb z1 z2 : arena.node_arena.Index} {lf : Node} {NB : BranchData}
@@ -414,8 +414,8 @@ theorem split_parent_inv {a1 a4 a' : Arena} (hok : SeekOK a1) (hU : UniqParent a
     obtain ⟨d, hd⟩ := List.mem_iff_getElem?.mp hc
     rw [List.getElem?_set] at hd
     by_cases hdr : r = d
-    · subst hdr; rw [if_pos rfl, if_pos hrl] at hd; simp at hd; exact Or.inl hd.symm
-    · rw [if_neg hdr] at hd
+    · subst hdr; rw [ite_eq_left rfl, ite_eq_left hrl] at hd; simp at hd; exact Or.inl hd.symm
+    · rw [ite_eq_right hdr] at hd
       refine Or.inr ⟨List.mem_of_getElem? hd, fun hce => hdr ?_⟩
       have hce' : c = ei := UScalar.eq_of_val_eq hce
       subst hce'

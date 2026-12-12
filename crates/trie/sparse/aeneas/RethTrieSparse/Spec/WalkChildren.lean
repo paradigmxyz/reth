@@ -58,8 +58,7 @@ theorem CacheOK.update {a a' : Arena} {i : arena.node_arena.Index} {n' : Node}
 theorem epoch_max_ok (x y : traits.TrieNodeEpoch) :
     ∃ m, core.cmp.Ord.max.trait_default traits.TrieNodeEpoch.Insts.CoreCmpOrd x y = ok m := by
   simp only [core.cmp.Ord.max.trait_default, core.cmp.Ord.max.default, core.cmp.Ord.max_body,
-    traits.TrieNodeEpoch.Insts.CoreCmpOrd, traits.TrieNodeEpoch.Insts.CoreCmpPartialOrdTrieNodeEpoch,
-    core.cmp.PartialOrd.lt.trait_default, core.cmp.PartialOrd.lt.default, core.cmp.PartialOrd.lt_body,
+    core.cmp.PartialOrd.lt_body,
     traits.TrieNodeEpoch.Insts.CoreCmpPartialOrdTrieNodeEpoch.partial_cmp, traits.TrieNodeEpoch.Insts.CoreCmpOrd.cmp,
     bind_ok, bind_tc_ok]
   split <;> simp
@@ -222,7 +221,7 @@ def RefsUpTo (B : BranchData) (ts : List ATrie) (buf : List RlpNode) (k : Nat) :
     t.ref = .ok (model.toBytes r.bytes)
 
 /-- The state of the children loop. -/
-def ChildInv (a0 : Arena) (f : Nat) (head j : arena.node_arena.Index) (B : BranchData) (ts : List ATrie)
+def ChildInv (a0 : Arena) (_f : Nat) (_head _j : arena.node_arena.Index) (B : BranchData) (ts : List ATrie)
     (a : Arena) (buf : List RlpNode) (k : Nat) : Prop :=
   SameShape a0 a ∧ Wf a ∧ CacheOK a ∧ NonLeavesSame a0 a ∧ RefsUpTo B ts buf k ∧
     ∀ d c, d < (setBits (maskOf B)).length → (childrenOf B)[d]? = some c → c.val < TAG → ChildOK a c
@@ -258,7 +257,7 @@ theorem children_spec (a0 : Arena) (f : Nat) (head j : arena.node_arena.Index) (
   apply loop.spec_decr_nat (fun x => iterMeasure (maskOf B) x.1)
     (fun x => ∃ k, IterAt x.1 (maskOf B) k ∧ ChildInv a0 f head j B ts x.2.1 x.2.2.2.1.val k)
   · rintro ⟨it, a, rb, buf, ep⟩ ⟨k, hit, hss, hwf', hok', hnls, ⟨hbl, hrefs⟩, hch⟩
-    simp only [uncurry_apply_pair]
+    simp only
     unfold arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0.body
     simp only at hbl hrefs
     have hkle := hit.le
@@ -283,7 +282,7 @@ theorem children_spec (a0 : Arena) (f : Nat) (head j : arena.node_arena.Index) (
       simp only [hnx, bind_ok, uncurry_apply_pair, hbd, hsv, revealed_index_spec]
       by_cases hcb : TAG ≤ c.val
       · -- A blinded child: push the stored reference.
-        rw [if_pos hcb] at hslot
+        rw [ite_eq_left hcb] at hslot
         obtain ⟨t, ht⟩ := hts_n
         rw [ht] at hslot
         obtain ⟨r, hr, rfl⟩ : ∃ r, blindedView a0 (c.val - TAG) = some r ∧ blindedTree r = t := by
@@ -303,7 +302,7 @@ theorem children_spec (a0 : Arena) (f : Nat) (head j : arena.node_arena.Index) (
           refine ⟨blindedTree r, r, by rw [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hk]; simpa using ht,
             by rw [hvv, List.getElem?_append_right (by omega)]; simp [hbl], by simp [ATrie.ref, blindedTree]; rfl⟩
       · -- A revealed child.
-        rw [if_neg hcb] at hslot
+        rw [ite_eq_right hcb] at hslot
         simp only [hcb, ite_false]
         obtain ⟨t, ht⟩ := hts_n
         rw [ht] at hslot

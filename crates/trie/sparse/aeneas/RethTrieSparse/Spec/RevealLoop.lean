@@ -16,6 +16,7 @@ structure RevealInv (a : Arena) (σ : Image) (root : Idx) (base : Path) (ps : Pr
     (b : Arena) (τ : Image) (ac : Cursor) (ys : ProofSlice) (i : Usize) : Prop where
   sound : Sound b τ
   grows : Opens a σ b τ
+  layout : Retains a b
   inv : SInv b root base.length ac.path.nibbles ac.stack.val
   prefixEq : ac.path.nibbles.take base.length = base
   le : i.val ≤ ys.val.length
@@ -31,14 +32,14 @@ theorem Proofs.opens {a σ b τ root base t ps} (h : Proofs a root base t ps) (h
 
 theorem RevealInv.next {a σ root base ps b τ ac ys i} (h : RevealInv a σ root base ps b τ ac ys i)
     {d : Arena} {ν} {c : Cursor} {p : ProofNode} {q xs} {k : Usize}
-    (hopen : Opens b τ d ν) (hinv : SInv d root base.length p.path.nibbles c.stack.val) (hp : c.path = p.path)
+    (hopen : Opens b τ d ν) (hkeep : Retains b d) (hinv : SInv d root base.length p.path.nibbles c.stack.val) (hp : c.path = p.path)
     (hbase : p.path.nibbles.take base.length = base)
     (hl : d.nodes.val.length ≤ b.nodes.val.length + 2) (hb : d.blinded.val.length ≤ b.blinded.val.length + 16)
     (hs : Sound d ν) (hsel : Selected ys i p xs q) (hk : k.val = i.val + 1 + q.toList.length) (v : ProofNode)
     (hvis : ∀ z ∈ p :: q.toList, Visible d root (relative base z)) :
     RevealInv a σ root base ps d ν c (xs.set i v) k := by
   obtain ⟨hi, hle, hlen, hd, hrest⟩ := hsel.advance hk v h.rest hopen hvis
-  refine ⟨hs, h.grows.trans hopen, by rwa [hp], by rwa [hp], hle, hlen.trans h.len, by have := h.size; omega,
+  refine ⟨hs, h.grows.trans hopen, h.layout.trans hkeep, by rwa [hp], by rwa [hp], hle, hlen.trans h.len, by have := h.size; omega,
     by have := h.bound; omega, ?_, hrest⟩
   obtain ⟨prev, he, hv⟩ := h.seen
   refine ⟨prev ++ (p :: q.toList), by rw [he, hd, List.append_assoc], ?_⟩
@@ -51,6 +52,7 @@ structure Revealed (a : Arena) (σ : Image) (root : Idx) (base : Path) (ps : Pro
     (b : Arena) (τ : Image) : Prop where
   sound : Sound b τ
   grows : Opens a σ b τ
+  layout : Retains a b
   size : b.nodes.val.length ≤ a.nodes.val.length + 2 * ps.val.length
   bound : b.blinded.val.length ≤ a.blinded.val.length + 16 * ps.val.length
   seen : ∀ p ∈ ps.val, Visible b root (relative base p)
@@ -61,11 +63,11 @@ theorem RevealInv.finish {a σ root base ps b τ ac ys i} (h : RevealInv a σ ro
   have he := h.le
   obtain ⟨prev, hp, hv⟩ := h.seen
   rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt hi), List.append_nil] at hp
-  exact ⟨h.sound, h.grows, by have := h.size; omega, by have := h.bound; omega, by rwa [hp]⟩
+  exact ⟨h.sound, h.grows, h.layout, by have := h.size; omega, by have := h.bound; omega, by rwa [hp]⟩
 
 theorem Revealed.same {a σ root base ps b τ d} (h : Revealed a σ root base ps b τ)
-    (hs : SameShape b d) (hd : Sound d τ) : Revealed a σ root base ps d τ :=
-  ⟨hd, h.grows.trans (.same hs _), by rw [hs.length]; exact h.size, by rw [hs.2.2.1]; exact h.bound,
+    (hs : SameShape b d) (hkeep : Retains b d) (hd : Sound d τ) : Revealed a σ root base ps d τ :=
+  ⟨hd, h.grows.trans (.same hs _), h.layout.trans hkeep, by rw [hs.length]; exact h.size, by rw [hs.2.2.1]; exact h.bound,
     fun p hp => (h.seen _ hp).opens (.same hs τ)⟩
 
 set_option maxHeartbeats 1400000 in
@@ -129,7 +131,8 @@ theorem reveal_nodes_loop_spec (a : Arena) {σ} (h : Sound a σ) (root : Idx)
       rintro ⟨oi, z, val⟩ ⟨hread, ⟨ν, hz⟩, hvis⟩
       dsimp only at hread hz hvis ⊢
       obtain ⟨isLeaf, htest⟩ := leaf_counter_read z oi hread
-      have hI := loopInv.next (hop.trans hz.grows) (hz.grows.stack hsinv) hpath hvalid.prefixEq
+      have hI := loopInv.next (hop.trans hz.grows) (hmoves.retains.trans hz.layout)
+        (hz.grows.stack hsinv) hpath hvalid.prefixEq
         (by rw [← hshape.length]; exact hz.size) (by rw [← hshape.2.2.1]; exact hz.bound)
         hz.sound hsel hk val hvis
       have hdec : ps.val.length - k.val < ps.val.length - i.val := by omega
@@ -137,7 +140,7 @@ theorem reveal_nodes_loop_spec (a : Arena) {σ} (h : Sound a σ) (root : Idx)
         lift, spec_ok] <;> exact ⟨⟨ν, hI⟩, hdec⟩
     · rw [ite_eq_right (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt), spec_ok]
       exact ⟨τ, loopInv.finish hlt, loopInv.inv⟩
-  · exact ⟨σ, h, (Grows.refl _ _).opens, hi, hbase, Nat.zero_le _, rfl, by simp, by simp,
+  · exact ⟨σ, h, (Grows.refl _ _).opens, .refl _, hi, hbase, Nat.zero_le _, rfl, by simp, by simp,
       ⟨[], by simp, by simp⟩, by simpa using hp⟩
 
 
@@ -176,7 +179,7 @@ theorem reveal_nodes_spec (S : Subtrie) {σ} (h : Sound S.arena σ)
     have hnil : ps.val = [] := by simpa [Slice.length] using hempty
     rw [spec_ok]
     exact ⟨rfl, rfl, rfl, rfl, rfl, σ,
-      ⟨h, (Grows.refl _ _).opens, by simp, by simp, by simp [hnil]⟩,
+      ⟨h, (Grows.refl _ _).opens, .refl _, by simp, by simp, by simp [hnil]⟩,
       rfl, ho, h.real.ready h.wf ho hc ht⟩
   · obtain ⟨ac, e, hrs, hst, hei, hplen, -, hcp, -⟩ := cursor_reset_spec S.buffers.cursor S.arena S.root S.path
     rw [hrs, bind_ok]
@@ -191,7 +194,7 @@ theorem reveal_nodes_spec (S : Subtrie) {σ} (h : Sound S.arena σ)
     apply spec_bind (drain_spec b hrev.sound.wf hrev.sound.real.seek S.root _ c hI)
     rintro ⟨c', d⟩ ⟨-, -, -, -, hs, -, hm⟩
     dsimp only at hs hm ⊢
-    have hres := hrev.same hs (hm.sound hrev.sound)
+    have hres := hrev.same hs hm.retains (hm.sound hrev.sound)
     obtain ⟨_, hn⟩ := ho
     obtain ⟨ho', he⟩ := hres.grows.occ _ _ hn
     simp only [uncurry_apply_pair, spec_ok]

@@ -1,5 +1,6 @@
 import RethTrieSparse.Funs
 import RethTrieSparse.Spec.NodeArena
+import RethTrieSparse.Spec.Rlp
 import RethTrieSparse.Spec.Encoding
 import RethTrieSparse.Spec.AbstractRoot
 import RethTrieSparse.Spec.WalkMain
@@ -69,3 +70,8 @@ import RethTrieSparse.Spec.UpdGuard
 import RethTrieSparse.Spec.UpdApply
 import RethTrieSparse.Spec.UpdTickets
 import RethTrieSparse.Spec.UpdSparse
+import RethTrieSparse.Spec.RevealLayout
+import RethTrieSparse.Spec.Remaining
+import RethTrieSparse.Spec.Cycle
+import RethTrieSparse.Spec.Reread
+import RethTrieSparse.Spec.History

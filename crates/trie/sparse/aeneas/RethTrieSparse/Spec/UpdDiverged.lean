@@ -31,9 +31,9 @@ theorem slots_replace {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : 
   · subst hix
     rw [List.getElem?_set_self (by omega)]
     unfold slotTree
-    rw [hm, if_pos hx, hch, List.getElem?_set_self hlen]
+    rw [hm, ite_eq_left hx, hch, List.getElem?_set_self hlen]
     simp only
-    rw [if_neg (show ¬ TAG ≤ nb.val by omega)]
+    rw [ite_eq_right (show ¬ TAG ≤ nb.val by omega)]
     exact subtreeAt_mono (Nat.le_max_right _ _) htc'
   · rw [List.getElem?_set_ne (Ne.symm hix)]
     have hg := hget i hi
@@ -116,7 +116,7 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
       · exact fun h => (h.set hx').ext _
 
 
-theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
+theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (_hok : SeekOK a) (hnd : ChildNodup a)
     {P : List (Fin 16)} {v : ByteArray → Prop} {r y : Entry} (hl : SLink a P r y)
     {nb : arena.node_arena.Index} (hnbT : nb.val < TAG)
     (hkept : ∀ nod j B, nodesView a r.index.val = some nod → branchIdxOf nod r.index = some j →
@@ -124,7 +124,7 @@ theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) 
       (∀ k ch s, nod = .Extension k ch s → ∃ s', nodesView a' r.index.val = some (.Extension k ch s')) ∧
       ∃ B', nodesView a' j.val = some (.Branch B') ∧ maskOf B' = maskOf B ∧
       ∀ d, (childrenOf B)[d]? = some y.index → childrenOf B' = (childrenOf B).set d nb)
-    (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
+    (hsib : SibAgree a a' P r y) (_hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' nb = some ty' ∧
       Change ty ty' (P.drop y.path_len.val) v ∧ Patch ty ty' (P.drop y.path_len.val) v) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
@@ -139,7 +139,7 @@ theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) 
   have hd := rank_lt_of_testBit x.isLt htb
   obtain ⟨c, hc, hslot⟩ := slot_of_dense hts hd
   rw [hch] at hc; cases hc
-  rw [setBits_getElem_rank x.isLt htb, if_neg (show ¬ TAG ≤ y.index.val by omega)] at hslot
+  rw [setBits_getElem_rank x.isLt htb, ite_eq_right (show ¬ TAG ≤ y.index.val by omega)] at hslot
   obtain ⟨hl16, -⟩ := slotsTree_get hts
   rw [List.getElem?_eq_getElem (by omega)] at hslot
   have hty := hslot.symm
