@@ -677,6 +677,14 @@ axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 
+/-- [reth_trie_sparse::arena::blinded_proof_parent]: the parent depth reported with a proof
+request. It does not change the trie, so it is left opaque. -/
+opaque arena.blinded_proof_parent :
+    arena.node_arena.NodeArena → arena.cursor.ArenaCursor →
+      Result reth_trie_common.target_v2.ProofV2TargetParent :=
+  fun _ _ => fail .panic
+
+
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
 rayon's parallel map. Left opaque (a definition with a hidden body, not an axiom): the theorem
 about `root` takes as a hypothesis that it hashes the subtries as the serial loop does. -/

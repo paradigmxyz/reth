@@ -1161,8 +1161,15 @@ axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   arena.node_arena.Index → core.fmt.Formatter → Result ((core.result.Result
     Unit core.fmt.Error) × core.fmt.Formatter)
 
+/-- [reth_trie_sparse::arena::blinded_proof_parent]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 168:0-177:1 -/
+axiom arena.blinded_proof_parent
+  :
+  arena.node_arena.NodeArena → arena.cursor.ArenaCursor → Result
+    reth_trie_common.target_v2.ProofV2TargetParent
+
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1224:4-1237:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1237:4-1250:5 -/
 axiom arena.ArenaParallelSparseTrie.hash_subtries_in_parallel
   :
   alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) →

@@ -114,8 +114,10 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   canonical with keys of the remaining length), and the new trie is again canonical with keys of that
   length. The other three updates now also keep the root without a parent.
 
-Still open: removals and branch collapse,
-the cached references during the loop and the drain, and composing the steps into `update_leaves`.
+`update_leaves` itself is extracted: its loop body is `apply_leaf_update` (a `while` loop calling a
+helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).
+Still open: removals and branch collapse, the cached references during the loop and the drain, and
+composing the steps into `update_leaves`.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
@@ -144,6 +146,8 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
     collecting trie updates is not modelled.
 - **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
   axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
+- **Proof requests**: `blinded_proof_parent` (the depth reported with a proof request) is left
+  opaque the same way; it reads the trie but does not change it.
 - **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
   `patricialize`, `root`).
 - **Lean's kernel**.
@@ -151,7 +155,7 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 ## Not covered
 
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
-- Leaf updates beyond the steps above: the diverged case, removals, and `update_leaves` as a whole.
+- Leaf updates beyond the steps above: removals, and `update_leaves` as a whole.
 - That the preconditions of `root_spec` (`UpperNodesOK`, `CacheOK`, the dirty state of ancestors)
   hold after proof reveals, leaf updates and pruning.
 - Blinded nodes: `update_cached_rlp_root` and `root_spec` are stated for canonical, so fully revealed,

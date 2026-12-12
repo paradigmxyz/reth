@@ -200,7 +200,7 @@ structure arena.nodes.ArenaSparseNodeBranch where
   branch_masks : reth_trie_common.trie.BranchNodeMasks
 
 /-- [reth_trie_sparse::arena::ArenaRequiredProof]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 800:0-805:1 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 813:0-818:1 -/
 structure arena.ArenaRequiredProof where
   key : alloy_primitives.bits.fixed.FixedBytes 32#usize
   parent : reth_trie_common.target_v2.ProofV2TargetParent
@@ -477,43 +477,26 @@ theorem arena.node_arena.NodeArena.blinded_free._simpLemma_ (nodes :
 def arena.cursor.ArenaCursor.head_last_nibble.closure :=
   arena.cursor.ArenaCursor
 
+/-- [reth_trie_sparse::traits::LeafUpdate]
+    Source: 'crates/trie/sparse/src/traits.rs', lines 43:0-50:1
+    Visibility: public -/
+@[discriminant isize]
+inductive traits.LeafUpdate where
+| Changed : alloc.vec.Vec Std.U8 → traits.LeafUpdate
+| Touched : traits.LeafUpdate
+
 /-- [reth_trie_sparse::arena::child_needs_collapse_proof::{closure}]
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 193:38-193:74 -/
 @[reducible]
 def arena.child_needs_collapse_proof.closure := arena.node_arena.NodeArena
 
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::cached_hash::{closure}]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 322:42-322:75 -/
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
 @[reducible]
-def arena.nodes.ArenaSparseNode.cached_hash.closure :=
-  alloy_trie.nodes.rlp.RlpNode
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
-@[reducible]
-def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
-
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::is_cached::{closure}]
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 212:37-212:89 -/
-@[reducible]
-def arena.nodes.ArenaSparseNode.is_cached.closure := Unit
-
-/-- [reth_trie_sparse::arena::SubtrieCounterDeltas]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 767:0-770:1 -/
-structure arena.SubtrieCounterDeltas where
-  num_leaves_delta : Std.I64
-  num_dirty_leaves_delta : Std.I64
-
-/-- [reth_trie_sparse::arena::UpsertLeafResult]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 775:0-783:1 -/
-@[discriminant isize]
-inductive arena.UpsertLeafResult where
-| Updated : arena.UpsertLeafResult
-| NewLeaf : arena.UpsertLeafResult
-| NewChild : arena.UpsertLeafResult
+def arena.ArenaParallelSparseTrie.remove_leaf.closure := Std.U8
 
 /-- [reth_trie_sparse::arena::RemoveLeafResult]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 788:0-796:1 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 801:0-809:1 -/
 @[discriminant isize]
 inductive arena.RemoveLeafResult where
 | Removed : arena.RemoveLeafResult
@@ -524,8 +507,38 @@ inductive arena.RemoveLeafResult where
   reth_trie_common.target_v2.ProofV2TargetParent →
   arena.RemoveLeafResult
 
+/-- [reth_trie_sparse::arena::SubtrieCounterDeltas]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 780:0-783:1 -/
+structure arena.SubtrieCounterDeltas where
+  num_leaves_delta : Std.I64
+  num_dirty_leaves_delta : Std.I64
+
+/-- [reth_trie_sparse::arena::UpsertLeafResult]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 788:0-796:1 -/
+@[discriminant isize]
+inductive arena.UpsertLeafResult where
+| Updated : arena.UpsertLeafResult
+| NewLeaf : arena.UpsertLeafResult
+| NewChild : arena.UpsertLeafResult
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::cached_hash::{closure}]
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 322:42-322:75 -/
+@[reducible]
+def arena.nodes.ArenaSparseNode.cached_hash.closure :=
+  alloy_trie.nodes.rlp.RlpNode
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
+@[reducible]
+def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::is_cached::{closure}]
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 212:37-212:89 -/
+@[reducible]
+def arena.nodes.ArenaSparseNode.is_cached.closure := Unit
+
 /-- [reth_trie_sparse::arena::ArenaParallelismThresholds]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 812:0-829:1
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 825:0-842:1
     Visibility: public -/
 structure arena.ArenaParallelismThresholds where
   min_dirty_leaves : Std.U64
@@ -534,18 +547,13 @@ structure arena.ArenaParallelismThresholds where
   min_leaves_for_prune : Std.U64
 
 /-- [reth_trie_sparse::arena::ArenaParallelSparseTrie]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 898:0-907:1
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 911:0-920:1
     Visibility: public -/
 structure arena.ArenaParallelSparseTrie where
   upper_arena : arena.node_arena.NodeArena
   root : arena.node_arena.Index
   buffers : arena.ArenaTrieBuffers
   parallelism_thresholds : arena.ArenaParallelismThresholds
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2027:34-2027:56 -/
-@[reducible]
-def arena.ArenaParallelSparseTrie.remove_leaf.closure := Std.U8
 
 /-- [reth_trie_sparse::arena::node_arena::BlindedMarks]
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 287:0-289:1 -/

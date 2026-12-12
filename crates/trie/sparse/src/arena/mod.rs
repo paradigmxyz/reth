@@ -614,77 +614,11 @@ impl ArenaSparseSubtrie {
 
         self.buffers.cursor.reset(&self.arena, self.root, self.path);
 
-        for (idx, &(key, ref full_path, ref update)) in sorted_updates.iter().enumerate() {
-            let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
-
-            // If the path hits a blinded node, request a proof regardless of update type.
-            if matches!(find_result, SeekResult::Blinded) ||
-                split_needs_proof(&self.arena, &self.buffers.cursor, &find_result, update)
-            {
-                let proof_key = if matches!(find_result, SeekResult::Diverged) {
-                    ArenaParallelSparseTrie::nibbles_to_padded_b256(
-                        &self.buffers.cursor.head_logical_branch_path(&self.arena),
-                    )
-                } else {
-                    key
-                };
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
-                observe_proof_target(
-                    &self.arena,
-                    self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
-                    full_path,
-                    &[],
-                );
-                self.required_proofs.push((
-                    idx,
-                    ArenaRequiredProof {
-                        key: proof_key,
-                        parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
-                    },
-                ));
-                continue;
-            }
-
-            match update {
-                LeafUpdate::Changed(value) if !value.is_empty() => {
-                    // Upsert: insert or update a leaf with the given value.
-                    let (_result, deltas) = ArenaParallelSparseTrie::upsert_leaf(
-                        &mut self.arena,
-                        &mut self.buffers.cursor,
-                        &mut self.root,
-                        full_path,
-                        value,
-                        find_result,
-                    );
-                    self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
-                    self.num_dirty_leaves =
-                        (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
-                }
-                LeafUpdate::Changed(_) => {
-                    let (result, deltas) = ArenaParallelSparseTrie::remove_leaf(
-                        &mut self.arena,
-                        &mut self.buffers.cursor,
-                        &mut self.root,
-                        key,
-                        full_path,
-                        find_result,
-                        &mut self.buffers.updates,
-                    );
-                    self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
-                    self.num_dirty_leaves =
-                        (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
-
-                    // The removed leaf is already revealed, so only the blinded sibling needs a
-                    // proof. The caller retries the update once that sibling is revealed.
-                    if let RemoveLeafResult::NeedsProof { proof_key, parent, .. } = result {
-                        self.required_proofs
-                            .push((idx, ArenaRequiredProof { key: proof_key, parent }));
-                    }
-                }
-                LeafUpdate::Touched => {}
-            }
+        let mut idx = 0;
+        while idx < sorted_updates.len() {
+            let &(key, ref full_path, ref update) = &sorted_updates[idx];
+            self.apply_leaf_update(idx, key, full_path, update);
+            idx += 1;
         }
 
         // Drain remaining cursor entries, propagating dirty state.
@@ -692,6 +626,85 @@ impl ArenaSparseSubtrie {
 
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         self.debug_assert_counters();
+    }
+
+    /// Applies the update at `idx` of [`Self::update_leaves`]'s `sorted_updates`.
+    fn apply_leaf_update(
+        &mut self,
+        idx: usize,
+        key: B256,
+        full_path: &Nibbles,
+        update: &LeafUpdate,
+    ) {
+        let find_result = self.buffers.cursor.seek(&mut self.arena, full_path);
+
+        // If the path hits a blinded node, request a proof regardless of update type.
+        if matches!(find_result, SeekResult::Blinded) ||
+            split_needs_proof(&self.arena, &self.buffers.cursor, &find_result, update)
+        {
+            let proof_key = if matches!(find_result, SeekResult::Diverged) {
+                ArenaParallelSparseTrie::nibbles_to_padded_b256(
+                    &self.buffers.cursor.head_logical_branch_path(&self.arena),
+                )
+            } else {
+                key
+            };
+            #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+            let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
+            #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+            observe_proof_target(
+                &self.arena,
+                self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
+                full_path,
+                &[],
+            );
+            self.required_proofs.push((
+                idx,
+                ArenaRequiredProof {
+                    key: proof_key,
+                    parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
+                },
+            ));
+            return;
+        }
+
+        match update {
+            LeafUpdate::Changed(value) if !value.is_empty() => {
+                // Upsert: insert or update a leaf with the given value.
+                let (_result, deltas) = ArenaParallelSparseTrie::upsert_leaf(
+                    &mut self.arena,
+                    &mut self.buffers.cursor,
+                    &mut self.root,
+                    full_path,
+                    value,
+                    find_result,
+                );
+                self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
+                self.num_dirty_leaves =
+                    (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
+            }
+            LeafUpdate::Changed(_) => {
+                let (result, deltas) = ArenaParallelSparseTrie::remove_leaf(
+                    &mut self.arena,
+                    &mut self.buffers.cursor,
+                    &mut self.root,
+                    key,
+                    full_path,
+                    find_result,
+                    &mut self.buffers.updates,
+                );
+                self.num_leaves = (self.num_leaves as i64 + deltas.num_leaves_delta) as u64;
+                self.num_dirty_leaves =
+                    (self.num_dirty_leaves as i64 + deltas.num_dirty_leaves_delta) as u64;
+
+                // The removed leaf is already revealed, so only the blinded sibling needs a
+                // proof. The caller retries the update once that sibling is revealed.
+                if let RemoveLeafResult::NeedsProof { proof_key, parent, .. } = result {
+                    self.required_proofs.push((idx, ArenaRequiredProof { key: proof_key, parent }));
+                }
+            }
+            LeafUpdate::Touched => {}
+        }
     }
 
     /// Reveals nodes inside this subtrie. Uses [`ArenaCursor::seek`] to locate the ancestor
@@ -1346,7 +1359,7 @@ impl ArenaParallelSparseTrie {
                 let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
                 *arena[root].state_mut() =
                     ArenaSparseNodeState::Cached { rlp_node: rlp_node.clone(), epoch: node_epoch };
-                return rlp_node
+                return rlp_node;
             }
             ArenaSparseNode::Leaf { .. } => {
                 Self::encode_leaf(arena, root, rlp_buf, rlp_node_buf, new_epoch);
@@ -2951,7 +2964,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
             });
 
             if matches!(result, NextResult::Done) {
-                break
+                break;
             }
 
             let head_idx = cursor.head().expect("cursor is non-empty").index;

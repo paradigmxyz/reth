@@ -833,6 +833,45 @@ def arena.cursor.ArenaCursor.pop
         ok (entry, { self with stack := v, needs_pop := false }, arena1)
     else ok (entry, { self with stack := v, needs_pop := false }, arena_)
 
+/-- [reth_trie_sparse::arena::cursor::{reth_trie_sparse::arena::cursor::ArenaCursor}::drain]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 228:8-230:9 -/
+@[rust_loop_body]
+def arena.cursor.ArenaCursor.drain_loop.body
+  (self : arena.cursor.ArenaCursor) (arena_ : arena.node_arena.NodeArena) :
+  Result (ControlFlow (arena.cursor.ArenaCursor × arena.node_arena.NodeArena)
+    ((alloc.vec.Vec arena.cursor.ArenaCursorStackEntry) ×
+    nybbles.nibbles.Nibbles × Bool × arena.node_arena.NodeArena))
+  := do
+  let i := alloc.vec.Vec.len self.stack
+  if i > 1#usize
+  then
+    let (_, self1, arena1) ← arena.cursor.ArenaCursor.pop self arena_
+    ok (cont (self1, arena1))
+  else ok (done (self.stack, self.path, self.needs_pop, arena_))
+
+/-- [reth_trie_sparse::arena::cursor::{reth_trie_sparse::arena::cursor::ArenaCursor}::drain]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 228:8-230:9 -/
+@[rust_loop]
+def arena.cursor.ArenaCursor.drain_loop
+  (self : arena.cursor.ArenaCursor) (arena_ : arena.node_arena.NodeArena) :
+  Result ((alloc.vec.Vec arena.cursor.ArenaCursorStackEntry) ×
+    nybbles.nibbles.Nibbles × Bool × arena.node_arena.NodeArena)
+  := do
+  loop
+    (fun (self1, arena1) => arena.cursor.ArenaCursor.drain_loop.body self1
+      arena1)
+    (self, arena_)
+
+/-- [reth_trie_sparse::arena::cursor::{reth_trie_sparse::arena::cursor::ArenaCursor}::drain]:
+    Source: 'crates/trie/sparse/src/arena/cursor.rs', lines 225:4-231:5 -/
+def arena.cursor.ArenaCursor.drain
+  (self : arena.cursor.ArenaCursor) (arena_ : arena.node_arena.NodeArena) :
+  Result (arena.cursor.ArenaCursor × arena.node_arena.NodeArena)
+  := do
+  let (v, n, b, arena1) ←
+    arena.cursor.ArenaCursor.drain_loop { self with needs_pop := false } arena_
+  ok ({ stack := v, path := n, needs_pop := b }, arena1)
+
 /-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::extension_key]:
     Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 224:4-229:5 -/
 def arena.nodes.ArenaSparseNode.extension_key
@@ -1869,6 +1908,40 @@ def arena.has_blinded_branch
   | arena.nodes.ArenaSparseNode.Free => ok false
 partial_fixpoint
 
+/-- [reth_trie_sparse::arena::split_needs_proof]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 180:0-189:1 -/
+def arena.split_needs_proof
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
+  (result : arena.cursor.SeekResult) (update : traits.LeafUpdate) :
+  Result Bool
+  := do
+  let b ←
+    match result with
+    | arena.cursor.SeekResult.EmptyRoot => ok false
+    | arena.cursor.SeekResult.RevealedLeaf => ok false
+    | arena.cursor.SeekResult.Blinded => ok false
+    | arena.cursor.SeekResult.Diverged => ok true
+    | arena.cursor.SeekResult.NoChild _ => ok false
+    | arena.cursor.SeekResult.RevealedSubtrie => ok false
+  if b
+  then
+    let b1 ←
+      match update with
+      | traits.LeafUpdate.Changed value =>
+        do
+        let b2 ← alloc.vec.Vec.is_empty value
+        if b2
+        then ok false
+        else ok true
+      | traits.LeafUpdate.Touched => ok false
+    if b1
+    then
+      let o ← arena.cursor.ArenaCursor.head cursor
+      let acse ← core.option.Option.expect o (toStr "cursor is non-empty")
+      arena.has_blinded_branch arena_ acse.index
+    else ok false
+  else ok false
+
 /-- [reth_trie_sparse::arena::child_needs_collapse_proof::{impl core::ops::function::FnOnce<(reth_trie_sparse::arena::node_arena::Index,), bool> for reth_trie_sparse::arena::child_needs_collapse_proof::{closure}<'_0, '_1>}::call_once]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 193:38-193:74 -/
 def
@@ -2049,6 +2122,1179 @@ def arena.ArenaSparseSubtrie.new
   ok (arena.ArenaSparseSubtrie.mk arena1 root n { atb with updates := o }
     (alloc.vec.Vec.new (Std.Usize × arena.ArenaRequiredProof)) 0#u64 0#u64)
 
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::sibling_child]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 103:4-113:5 -/
+def arena.nodes.ArenaSparseNodeBranch.sibling_child
+  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
+  Result arena.node_arena.BranchChild
+  := do
+  let o ← arena.branch_child_idx.BranchChildIdx.new self.state_mask nibble
+  let child_idx ←
+    core.option.Option.expect o (toStr "nibble not found in state_mask")
+  let i ← arena.branch_child_idx.BranchChildIdx.get child_idx
+  let i1 ← lift (Std.Usize.wrapping_sub 1#usize i)
+  smallvec.SmallVec.Insts.CoreOpsIndexIndex.index (Array.Insts.SmallvecArray
+    arena.node_arena.BranchChild 16#usize)
+    (core.slice.index.SliceIndexUsizeSlice arena.node_arena.BranchChild)
+    self.children i1
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::unset_child_bit]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 71:4-73:5 -/
+def arena.nodes.ArenaSparseNodeBranch.unset_child_bit
+  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
+  Result arena.nodes.ArenaSparseNodeBranch
+  := do
+  let tm ← alloy_trie.mask.TrieMask.unset_bit self.state_mask nibble
+  ok { self with state_mask := tm }
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::remove_child]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 90:4-96:5 -/
+def arena.nodes.ArenaSparseNodeBranch.remove_child
+  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
+  Result arena.nodes.ArenaSparseNodeBranch
+  := do
+  let o ← arena.branch_child_idx.BranchChildIdx.new self.state_mask nibble
+  let child_idx ←
+    core.option.Option.expect o (toStr "nibble not found in state_mask")
+  let i ← arena.branch_child_idx.BranchChildIdx.get child_idx
+  let (_, sv) ←
+    smallvec.SmallVec.remove (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize) self.children i
+  let self1 ←
+    arena.nodes.ArenaSparseNodeBranch.unset_child_bit
+      { self with children := sv } nibble
+  ok { self1 with state := arena.nodes.ArenaSparseNodeState.Dirty }
+
+/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::remove]:
+    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 66:4-74:5 -/
+def arena.node_arena.NodeArena.remove
+  (self : arena.node_arena.NodeArena) (idx : arena.node_arena.Index) :
+  Result ((Option arena.nodes.ArenaSparseNode) × arena.node_arena.NodeArena)
+  := do
+  let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut self.nodes)
+  let i ← arena.node_arena.Index.get idx
+  let (o, get_mut_back) ←
+    core.slice.Slice.get_mut (core.slice.index.SliceIndexUsizeSlice
+      arena.nodes.ArenaSparseNode) s i
+  match o with
+  | none =>
+    let s1 := get_mut_back none
+    let v := deref_mut_back s1
+    ok (none, arena.node_arena.NodeArena.mk v self.free self.blinded
+      self.blinded_free)
+  | some slot =>
+    let b ←
+      match slot with
+      | arena.nodes.ArenaSparseNode.EmptyRoot _ => ok false
+      | arena.nodes.ArenaSparseNode.Branch _ => ok false
+      | arena.nodes.ArenaSparseNode.Extension _ _ _ => ok false
+      | arena.nodes.ArenaSparseNode.Leaf _ _ _ => ok false
+      | arena.nodes.ArenaSparseNode.Subtrie _ => ok false
+      | arena.nodes.ArenaSparseNode.TakenSubtrie => ok false
+      | arena.nodes.ArenaSparseNode.Free => ok true
+    if b
+    then
+      let s1 := get_mut_back o
+      let v := deref_mut_back s1
+      ok (none, arena.node_arena.NodeArena.mk v self.free self.blinded
+        self.blinded_free)
+    else
+      let (node, slot1) :=
+        core.mem.replace slot arena.nodes.ArenaSparseNode.Free
+      let v ← alloc.vec.Vec.push self.free idx
+      let s1 := get_mut_back (some slot1)
+      let v1 := deref_mut_back s1
+      ok (some node, arena.node_arena.NodeArena.mk v1 v self.blinded
+        self.blinded_free)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::collapse_branch]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2209:4-2357:5 -/
+def arena.ArenaParallelSparseTrie.collapse_branch
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
+  (root : arena.node_arena.Index) (updates : Option traits.SparseTrieUpdates) :
+  Result (Bool × arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
+    arena.node_arena.Index × (Option traits.SparseTrieUpdates))
+  := do
+  let branch_node_idx ← arena.cursor.ArenaCursor.head_index cursor
+  let o ← arena.cursor.branch_idx arena_ branch_node_idx
+  let branch_child_idx ←
+    core.option.Option.expect o (toStr "cursor head is a branch")
+  let branch_path ← arena.cursor.ArenaCursor.head_path cursor
+  let asn ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+      arena_ branch_child_idx
+  let branch ← arena.nodes.ArenaSparseNode.branch_ref asn
+  let tmi ← alloy_trie.mask.TrieMask.iter branch.state_mask
+  let (o1, _) ←
+    alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8.next
+      tmi
+  let remaining_nibble ←
+    core.option.Option.expect o1 (toStr "branch has at least one child")
+  let asn1 ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+      arena_ branch_node_idx
+  let o2 ← arena.nodes.ArenaSparseNode.extension_key asn1
+  let o3 ←
+    core.option.OptionShared0T.copied
+      nybbles.nibbles.Nibbles.Insts.CoreMarkerCopy o2
+  let branch_short_key ←
+    core.option.Option.unwrap_or_default
+      nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault o3
+  let (o4, as_mut_back) ← core.option.Option.as_mut updates
+  let updates1 ←
+    match o4 with
+    | none => ok (as_mut_back none)
+    | some trie_updates =>
+      do
+      let b ←
+        reth_trie_common.trie.BranchNodeMasks.is_empty branch.branch_masks
+      if b
+      then ok (as_mut_back o4)
+      else
+        let logical_path ←
+          arena.cursor.ArenaCursor.head_logical_branch_path cursor arena_
+        let b1 ← nybbles.nibbles.Nibbles.is_empty logical_path
+        if b1
+        then ok (as_mut_back o4)
+        else
+          let (_, hm) ←
+            std.collections.hash.map.HashMap.remove
+              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+              nybbles.nibbles.Nibbles.Insts.CoreHashHash
+              alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+              (core.borrow.Borrow.Blanket nybbles.nibbles.Nibbles)
+              nybbles.nibbles.Nibbles.Insts.CoreHashHash
+              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+              trie_updates.updated_nodes logical_path
+          let (_, hs) ←
+            std.collections.hash.set.HashSet.insert
+              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
+              nybbles.nibbles.Nibbles.Insts.CoreHashHash
+              alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
+              trie_updates.removed_nodes logical_path
+          ok (as_mut_back (some { updated_nodes := hm, removed_nodes := hs }))
+  let branch_short_key1 ←
+    nybbles.nibbles.Nibbles.push_unchecked branch_short_key remaining_nibble
+  let bc ←
+    smallvec.SmallVec.Insts.CoreOpsIndexIndex.index (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize)
+      (core.slice.index.SliceIndexUsizeSlice arena.node_arena.BranchChild)
+      branch.children 0#usize
+  let o5 ← arena.node_arena.BranchChild.revealed_index bc
+  let child_idx ←
+    core.option.Option.expect o5 (toStr "remaining child is revealed")
+  let (asn2, index_mut_back) ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+      arena_ child_idx
+  let (child, asn3) :=
+    core.mem.replace asn2 arena.nodes.ArenaSparseNode.TakenSubtrie
+  let (arena1, newly_dirtied_leaf) ←
+    match child with
+    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+    | arena.nodes.ArenaSparseNode.Branch _ =>
+      do
+      let arena2 := index_mut_back asn3
+      let (new_branch_idx, arena3) ←
+        arena.node_arena.NodeArena.insert arena2 child
+      let (asn4, index_mut_back1) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena3 new_branch_idx
+      let (_, state_mut_back) ← arena.nodes.ArenaSparseNode.state_mut asn4
+      let asn5 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+      let arena4 := index_mut_back1 asn5
+      let (_, index_mut_back2) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena4 child_idx
+      let arena5 :=
+        index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
+          branch_short_key1 (arena.nodes.ExtensionChild.Revealed
+          new_branch_idx) arena.nodes.ArenaSparseNodeState.Dirty)
+      ok (arena5, false)
+    | arena.nodes.ArenaSparseNode.Extension key child1 _ =>
+      do
+      let branch_short_key2 ←
+        nybbles.nibbles.Nibbles.extend branch_short_key1 key
+      let o6 ← arena.nodes.ExtensionChild.revealed_index child1
+      let arena2 ←
+        match o6 with
+        | none => ok (index_mut_back asn3)
+        | some index =>
+          do
+          let arena3 := index_mut_back asn3
+          let (asn4, index_mut_back1) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              arena3 index
+          let (_, state_mut_back) ←
+            arena.nodes.ArenaSparseNode.state_mut asn4
+          let asn5 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+          ok (index_mut_back1 asn5)
+      let (_, index_mut_back1) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena2 child_idx
+      let arena3 :=
+        index_mut_back1 (arena.nodes.ArenaSparseNode.Extension
+          branch_short_key2 child1 arena.nodes.ArenaSparseNodeState.Dirty)
+      ok (arena3, false)
+    | arena.nodes.ArenaSparseNode.Leaf state value key =>
+      do
+      let branch_short_key2 ←
+        nybbles.nibbles.Nibbles.extend branch_short_key1 key
+      let (arena2, b) ←
+        match state with
+        | arena.nodes.ArenaSparseNodeState.Revealed =>
+          let arena3 := index_mut_back asn3
+          ok (arena3, false)
+        | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
+          let arena3 := index_mut_back asn3
+          ok (arena3, false)
+        | arena.nodes.ArenaSparseNodeState.Dirty =>
+          let arena3 := index_mut_back asn3
+          ok (arena3, true)
+      let (_, index_mut_back1) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena2 child_idx
+      let arena3 :=
+        index_mut_back1 (arena.nodes.ArenaSparseNode.Leaf
+          arena.nodes.ArenaSparseNodeState.Dirty value branch_short_key2)
+      ok (arena3, ¬ b)
+    | arena.nodes.ArenaSparseNode.Subtrie subtrie =>
+      do
+      let (asn4, index_mut_back1) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          subtrie.arena subtrie.root
+      let (root_node, asn5) :=
+        core.mem.replace asn4 arena.nodes.ArenaSparseNode.TakenSubtrie
+      let (arena2, na, i) ←
+        match root_node with
+        | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+        | arena.nodes.ArenaSparseNode.Branch _ =>
+          do
+          let na1 := index_mut_back1 asn5
+          let (child1, na2) ← arena.node_arena.NodeArena.insert na1 root_node
+          let (_, index_mut_back2) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              na2 subtrie.root
+          let na3 :=
+            index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
+              branch_short_key1 (arena.nodes.ExtensionChild.Revealed child1)
+              arena.nodes.ArenaSparseNodeState.Dirty)
+          let (asn6, index_mut_back3) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              na3 child1
+          let (_, state_mut_back) ←
+            arena.nodes.ArenaSparseNode.state_mut asn6
+          let asn7 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+          let na4 := index_mut_back3 asn7
+          let arena3 := index_mut_back asn3
+          ok (arena3, na4, subtrie.num_dirty_leaves)
+        | arena.nodes.ArenaSparseNode.Extension key child1 _ =>
+          do
+          let branch_short_key2 ←
+            nybbles.nibbles.Nibbles.extend branch_short_key1 key
+          let o6 ← arena.nodes.ExtensionChild.revealed_index child1
+          let (arena3, na1) ←
+            match o6 with
+            | none =>
+              let na2 := index_mut_back1 asn5
+              let arena4 := index_mut_back asn3
+              ok (arena4, na2)
+            | some index =>
+              do
+              let na2 := index_mut_back1 asn5
+              let (asn6, index_mut_back2) ←
+                arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                  na2 index
+              let (_, state_mut_back) ←
+                arena.nodes.ArenaSparseNode.state_mut asn6
+              let asn7 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+              let na3 := index_mut_back2 asn7
+              let arena4 := index_mut_back asn3
+              ok (arena4, na3)
+          let (_, index_mut_back2) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              na1 subtrie.root
+          let na2 :=
+            index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
+              branch_short_key2 child1 arena.nodes.ArenaSparseNodeState.Dirty)
+          ok (arena3, na2, subtrie.num_dirty_leaves)
+        | arena.nodes.ArenaSparseNode.Leaf state value key =>
+          do
+          let branch_short_key2 ←
+            nybbles.nibbles.Nibbles.extend branch_short_key1 key
+          let (arena3, na1, b) ←
+            match state with
+            | arena.nodes.ArenaSparseNodeState.Revealed =>
+              let na2 := index_mut_back1 asn5
+              let arena4 := index_mut_back asn3
+              ok (arena4, na2, false)
+            | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
+              let na2 := index_mut_back1 asn5
+              let arena4 := index_mut_back asn3
+              ok (arena4, na2, false)
+            | arena.nodes.ArenaSparseNodeState.Dirty =>
+              let na2 := index_mut_back1 asn5
+              let arena4 := index_mut_back asn3
+              ok (arena4, na2, true)
+          let (_, index_mut_back2) ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+              na1 subtrie.root
+          let (na2, i1) ←
+            if ¬ b
+            then
+              do
+              let i2 ←
+                lift (Std.U64.wrapping_add subtrie.num_dirty_leaves 1#u64)
+              let na3 :=
+                index_mut_back2 (arena.nodes.ArenaSparseNode.Leaf
+                  arena.nodes.ArenaSparseNodeState.Dirty value
+                  branch_short_key2)
+              ok (na3, i2)
+            else
+              let na3 :=
+                index_mut_back2 (arena.nodes.ArenaSparseNode.Leaf
+                  arena.nodes.ArenaSparseNodeState.Dirty value
+                  branch_short_key2)
+              ok (na3, subtrie.num_dirty_leaves)
+          ok (arena3, na2, i1)
+        | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
+        | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+        | arena.nodes.ArenaSparseNode.Free => fail panic
+      let (_, index_mut_back2) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena2 child_idx
+      let arena3 :=
+        index_mut_back2 (arena.nodes.ArenaSparseNode.Subtrie
+          (arena.ArenaSparseSubtrie.mk na subtrie.root branch_path
+          subtrie.buffers subtrie.required_proofs subtrie.num_leaves i))
+      ok (arena3, false)
+    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+    | arena.nodes.ArenaSparseNode.Free => fail panic
+  let (cursor1, arena2, root1) ←
+    arena.cursor.ArenaCursor.replace_head_index cursor arena1 root child_idx
+  let (_, arena3) ← arena.node_arena.NodeArena.remove arena2 branch_node_idx
+  let b ←
+    core.cmp.PartialEq.ne.trait_default
+      arena.node_arena.Index.Insts.CoreCmpPartialEqIndex branch_node_idx
+      branch_child_idx
+  if b
+  then
+    let (_, arena4) ←
+      arena.node_arena.NodeArena.remove arena3 branch_child_idx
+    ok (newly_dirtied_leaf, arena4, cursor1, root1, updates1)
+  else ok (newly_dirtied_leaf, arena3, cursor1, root1, updates1)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnMut<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_mut]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
+def
+  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
+  (c : arena.ArenaParallelSparseTrie.remove_leaf.closure)
+  (tupled_args : Std.U8) :
+  Result (Bool × arena.ArenaParallelSparseTrie.remove_leaf.closure)
+  := do
+  ok (tupled_args != c, c)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnOnce<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_once]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
+def
+  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool.call_once
+  (c : arena.ArenaParallelSparseTrie.remove_leaf.closure) (i : Std.U8) :
+  Result Bool
+  := do
+  let (b, _) ←
+    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
+      c i
+  ok b
+
+/-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnOnce<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
+@[reducible]
+def
+  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool
+  : core.ops.function.FnOnce arena.ArenaParallelSparseTrie.remove_leaf.closure
+  Std.U8 Bool := {
+  call_once :=
+    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool.call_once
+}
+
+/-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnMut<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
+@[reducible]
+def
+  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool
+  : core.ops.function.FnMut arena.ArenaParallelSparseTrie.remove_leaf.closure
+  Std.U8 Bool := {
+  FnOnceInst :=
+    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool
+  call_mut :=
+    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
+}
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::nibbles_to_padded_b256]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1280:4-1284:5 -/
+def arena.ArenaParallelSparseTrie.nibbles_to_padded_b256
+  (path : nybbles.nibbles.Nibbles) :
+  Result (alloy_primitives.bits.fixed.FixedBytes 32#usize)
+  := do
+  let bytes := Array.repeat 32#usize 0#u8
+  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut bytes)
+  let s1 ← nybbles.nibbles.Nibbles.pack_to path s
+  let bytes1 := to_slice_mut_back s1
+  alloy_primitives.bits.fixed.FixedBytes.Insts.CoreConvertFromArrayU8N.from
+    bytes1
+
+/-- [reth_trie_sparse::arena::{impl core::default::Default for reth_trie_sparse::arena::SubtrieCounterDeltas}::default]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 779:16-779:23
+    Visibility: public -/
+def arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
+  : Result arena.SubtrieCounterDeltas := do
+  ok
+    {
+      num_leaves_delta := (core.default.DefaultI64.default),
+      num_dirty_leaves_delta := (core.default.DefaultI64.default)
+    }
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1996:4-2120:5 -/
+def arena.ArenaParallelSparseTrie.remove_leaf
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
+  (root : arena.node_arena.Index)
+  (key : alloy_primitives.bits.fixed.FixedBytes 32#usize)
+  (full_path : nybbles.nibbles.Nibbles) (find_result : arena.cursor.SeekResult)
+  (updates : Option traits.SparseTrieUpdates) :
+  Result ((arena.RemoveLeafResult × arena.SubtrieCounterDeltas) ×
+    arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
+    arena.node_arena.Index × (Option traits.SparseTrieUpdates))
+  := do
+  match find_result with
+  | arena.cursor.SeekResult.EmptyRoot =>
+    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
+    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
+  | arena.cursor.SeekResult.RevealedLeaf =>
+    let o ← arena.cursor.ArenaCursor.head cursor
+    let acse ← core.option.Option.expect o (toStr "cursor is non-empty")
+    let head_path ← arena.cursor.ArenaCursor.head_path cursor
+    let o1 ← arena.cursor.ArenaCursor.parent cursor
+    match o1 with
+    | none =>
+      let asn ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+          arena_ acse.index
+      let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
+      let i ← arena.cursor.ArenaCursor.depth cursor
+      if i = 0#usize
+      then
+        let (_, arena1) ← arena.node_arena.NodeArena.remove arena_ acse.index
+        let (root1, arena2) ←
+          arena.node_arena.NodeArena.insert arena1
+            (arena.nodes.ArenaSparseNode.EmptyRoot
+            arena.nodes.ArenaSparseNodeState.Dirty)
+        let cursor1 ←
+          arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
+        if removed_was_dirty
+        then
+          ok ((arena.RemoveLeafResult.Removed,
+            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := (-1)#i64
+            }), arena2, cursor1, root1, updates)
+        else
+          ok ((arena.RemoveLeafResult.Removed,
+            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64 }),
+            arena2, cursor1, root1, updates)
+      else
+        let (_, cursor1, arena1) ← arena.cursor.ArenaCursor.pop cursor arena_
+        let o2 ← arena.cursor.ArenaCursor.head cursor1
+        let parent_entry ←
+          core.option.Option.expect o2 (toStr "cursor is non-empty")
+        let o3 ← nybbles.nibbles.Nibbles.last head_path
+        let child_nibble ←
+          core.option.Option.expect o3 (toStr "non-root leaf")
+        let (_, arena2) ← arena.node_arena.NodeArena.remove arena1 acse.index
+        let (_, node_state_mut_back) ←
+          arena.node_state_mut arena2 parent_entry.index
+        let arena3 :=
+          node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+        let (parent_branch, branch_data_mut_back) ←
+          arena.branch_data_mut arena3 parent_entry.index
+        let parent_branch1 ←
+          arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch
+            child_nibble
+        let i1 ←
+          alloy_trie.mask.TrieMask.count_bits parent_branch1.state_mask
+        let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
+          if i1 = 1#u8
+          then
+            do
+            let arena5 := branch_data_mut_back parent_branch1
+            let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2) ←
+              arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1 root
+                updates
+            ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
+          else
+            let na := branch_data_mut_back parent_branch1
+            ok (na, cursor1, root, updates, false)
+        let i2 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
+        let i3 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
+        let i4 ← lift (Std.I64.wrapping_sub i2 i3)
+        ok ((arena.RemoveLeafResult.Removed,
+          { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i4 }),
+          arena4, cursor2, root1, updates1)
+    | some parent_entry =>
+      let o2 ← nybbles.nibbles.Nibbles.last head_path
+      let child_nibble ← core.option.Option.expect o2 (toStr "non-root leaf")
+      let parent_branch ← arena.branch_data arena_ parent_entry.index
+      let i ← alloy_trie.mask.TrieMask.count_bits parent_branch.state_mask
+      if i = 2#u8
+      then
+        let bc ←
+          arena.nodes.ArenaSparseNodeBranch.sibling_child parent_branch
+            child_nibble
+        let b ← arena.child_needs_collapse_proof arena_ bc
+        if b
+        then
+          let tmi ← alloy_trie.mask.TrieMask.iter parent_branch.state_mask
+          let (o3, _) ←
+            core.iter.traits.iterator.Iterator.find.default
+              alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8
+              arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool
+              tmi child_nibble
+          let sibling_nibble ←
+            core.option.Option.expect o3 (toStr "branch has two children")
+          let sibling_path ←
+            arena.cursor.ArenaCursor.parent_logical_branch_path cursor arena_
+          let sibling_path1 ←
+            nybbles.nibbles.Nibbles.push_unchecked sibling_path sibling_nibble
+          let sibling_path2 ←
+            arena.extend_blinded_branch_path arena_ bc sibling_path1
+          let fb ←
+            arena.ArenaParallelSparseTrie.nibbles_to_padded_b256 sibling_path2
+          let i1 ← nybbles.nibbles.Nibbles.len sibling_path
+          let pvtp ← reth_trie_common.target_v2.ProofV2TargetParent.new i1
+          let scd ←
+            arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
+          ok ((arena.RemoveLeafResult.NeedsProof key fb pvtp, scd), arena_,
+            cursor, root, updates)
+        else
+          let asn ←
+            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+              arena_ acse.index
+          let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
+          let i1 ← arena.cursor.ArenaCursor.depth cursor
+          if i1 = 0#usize
+          then
+            let (_, arena1) ←
+              arena.node_arena.NodeArena.remove arena_ acse.index
+            let (root1, arena2) ←
+              arena.node_arena.NodeArena.insert arena1
+                (arena.nodes.ArenaSparseNode.EmptyRoot
+                arena.nodes.ArenaSparseNodeState.Dirty)
+            let cursor1 ←
+              arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
+            if removed_was_dirty
+            then
+              ok ((arena.RemoveLeafResult.Removed,
+                {
+                  num_leaves_delta := (-1)#i64,
+                  num_dirty_leaves_delta := (-1)#i64
+                }), arena2, cursor1, root1, updates)
+            else
+              ok ((arena.RemoveLeafResult.Removed,
+                { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64
+                }), arena2, cursor1, root1, updates)
+          else
+            let (_, cursor1, arena1) ←
+              arena.cursor.ArenaCursor.pop cursor arena_
+            let o3 ← arena.cursor.ArenaCursor.head cursor1
+            let parent_entry1 ←
+              core.option.Option.expect o3 (toStr "cursor is non-empty")
+            let child_nibble1 ←
+              core.option.Option.expect o2 (toStr "non-root leaf")
+            let (_, arena2) ←
+              arena.node_arena.NodeArena.remove arena1 acse.index
+            let (_, node_state_mut_back) ←
+              arena.node_state_mut arena2 parent_entry1.index
+            let arena3 :=
+              node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+            let (parent_branch1, branch_data_mut_back) ←
+              arena.branch_data_mut arena3 parent_entry1.index
+            let parent_branch2 ←
+              arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch1
+                child_nibble1
+            let i2 ←
+              alloy_trie.mask.TrieMask.count_bits parent_branch2.state_mask
+            let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
+              if i2 = 1#u8
+              then
+                do
+                let arena5 := branch_data_mut_back parent_branch2
+                let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2)
+                  ←
+                  arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1
+                    root updates
+                ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
+              else
+                let na := branch_data_mut_back parent_branch2
+                ok (na, cursor1, root, updates, false)
+            let i3 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
+            let i4 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
+            let i5 ← lift (Std.I64.wrapping_sub i3 i4)
+            ok ((arena.RemoveLeafResult.Removed,
+              { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i5 }),
+              arena4, cursor2, root1, updates1)
+      else
+        let asn ←
+          arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+            arena_ acse.index
+        let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
+        let i1 ← arena.cursor.ArenaCursor.depth cursor
+        if i1 = 0#usize
+        then
+          let (_, arena1) ←
+            arena.node_arena.NodeArena.remove arena_ acse.index
+          let (root1, arena2) ←
+            arena.node_arena.NodeArena.insert arena1
+              (arena.nodes.ArenaSparseNode.EmptyRoot
+              arena.nodes.ArenaSparseNodeState.Dirty)
+          let cursor1 ←
+            arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
+          if removed_was_dirty
+          then
+            ok ((arena.RemoveLeafResult.Removed,
+              {
+                num_leaves_delta := (-1)#i64,
+                num_dirty_leaves_delta := (-1)#i64
+              }), arena2, cursor1, root1, updates)
+          else
+            ok ((arena.RemoveLeafResult.Removed,
+              { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64 }),
+              arena2, cursor1, root1, updates)
+        else
+          let (_, cursor1, arena1) ←
+            arena.cursor.ArenaCursor.pop cursor arena_
+          let o3 ← arena.cursor.ArenaCursor.head cursor1
+          let parent_entry1 ←
+            core.option.Option.expect o3 (toStr "cursor is non-empty")
+          let child_nibble1 ←
+            core.option.Option.expect o2 (toStr "non-root leaf")
+          let (_, arena2) ←
+            arena.node_arena.NodeArena.remove arena1 acse.index
+          let (_, node_state_mut_back) ←
+            arena.node_state_mut arena2 parent_entry1.index
+          let arena3 :=
+            node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+          let (parent_branch1, branch_data_mut_back) ←
+            arena.branch_data_mut arena3 parent_entry1.index
+          let parent_branch2 ←
+            arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch1
+              child_nibble1
+          let i2 ←
+            alloy_trie.mask.TrieMask.count_bits parent_branch2.state_mask
+          let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
+            if i2 = 1#u8
+            then
+              do
+              let arena5 := branch_data_mut_back parent_branch2
+              let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2)
+                ←
+                arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1
+                  root updates
+              ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
+            else
+              let na := branch_data_mut_back parent_branch2
+              ok (na, cursor1, root, updates, false)
+          let i3 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
+          let i4 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
+          let i5 ← lift (Std.I64.wrapping_sub i3 i4)
+          ok ((arena.RemoveLeafResult.Removed,
+            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i5 }),
+            arena4, cursor2, root1, updates1)
+  | arena.cursor.SeekResult.Blinded => fail panic
+  | arena.cursor.SeekResult.Diverged =>
+    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
+    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
+  | arena.cursor.SeekResult.NoChild _ =>
+    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
+    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
+  | arena.cursor.SeekResult.RevealedSubtrie => fail panic
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::set_child]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 77:4-82:5 -/
+def arena.nodes.ArenaSparseNodeBranch.set_child
+  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8)
+  (child : arena.node_arena.BranchChild) :
+  Result arena.nodes.ArenaSparseNodeBranch
+  := do
+  let insert_pos ←
+    arena.branch_child_idx.BranchChildIdx.insertion_point self.state_mask
+      nibble
+  let tm ← alloy_trie.mask.TrieMask.set_bit self.state_mask nibble
+  let i ← arena.branch_child_idx.BranchChildIdx.get insert_pos
+  let sv ←
+    smallvec.SmallVec.insert (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize) self.children i child
+  ok
+    {
+      self
+        with
+        state := arena.nodes.ArenaSparseNodeState.Dirty,
+        children := sv,
+        state_mask := tm
+    }
+
+/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::short_key]:
+    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 216:4-221:5 -/
+def arena.nodes.ArenaSparseNode.short_key
+  (self : arena.nodes.ArenaSparseNode) :
+  Result (Option nybbles.nibbles.Nibbles)
+  := do
+  match self with
+  | arena.nodes.ArenaSparseNode.EmptyRoot _ => ok none
+  | arena.nodes.ArenaSparseNode.Branch _ => ok none
+  | arena.nodes.ArenaSparseNode.Extension key _ _ => ok (some key)
+  | arena.nodes.ArenaSparseNode.Leaf _ _ key => ok (some key)
+  | arena.nodes.ArenaSparseNode.Subtrie _ => ok none
+  | arena.nodes.ArenaSparseNode.TakenSubtrie => ok none
+  | arena.nodes.ArenaSparseNode.Free => ok none
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::split_and_insert_leaf]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1774:4-1869:5 -/
+def arena.ArenaParallelSparseTrie.split_and_insert_leaf
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
+  (root : arena.node_arena.Index) (new_leaf_path : nybbles.nibbles.Nibbles)
+  (value : Slice Std.U8) :
+  Result (Bool × arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
+    arena.node_arena.Index)
+  := do
+  let old_child_idx ← arena.cursor.ArenaCursor.head_index cursor
+  let asn ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
+      arena_ old_child_idx
+  let o ← arena.nodes.ArenaSparseNode.short_key asn
+  let old_child_short_key ←
+    core.option.Option.expect o (toStr "top of stack is a leaf")
+  let diverge_len ←
+    nybbles.nibbles.Nibbles.common_prefix_length new_leaf_path
+      old_child_short_key
+  let old_child_nibble ←
+    nybbles.nibbles.Nibbles.get_unchecked old_child_short_key diverge_len
+  let i ← lift (Std.Usize.wrapping_add diverge_len 1#usize)
+  let old_child_suffix ←
+    nybbles.nibbles.Nibbles.slice
+      (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
+      old_child_short_key { start := i }
+  let (asn1, index_mut_back) ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+      arena_ old_child_idx
+  let (old_child, asn2) :=
+    core.mem.replace asn1 arena.nodes.ArenaSparseNode.TakenSubtrie
+  let (arena1, newly_dirtied_existing) ←
+    match old_child with
+    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+    | arena.nodes.ArenaSparseNode.Branch _ => fail panic
+    | arena.nodes.ArenaSparseNode.Extension _ ec _ =>
+      match ec with
+      | arena.nodes.ExtensionChild.Revealed child =>
+        do
+        let b ← nybbles.nibbles.Nibbles.is_empty old_child_suffix
+        let na ←
+          if b
+          then
+            do
+            let arena2 := index_mut_back asn2
+            let (o1, arena3) ← arena.node_arena.NodeArena.remove arena2 child
+            let branch ←
+              core.option.Option.expect o1 (toStr "extension child exists")
+            let (_, index_mut_back1) ←
+              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                arena3 old_child_idx
+            let arena4 := index_mut_back1 branch
+            let (asn3, index_mut_back2) ←
+              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                arena4 old_child_idx
+            let (_, state_mut_back) ←
+              arena.nodes.ArenaSparseNode.state_mut asn3
+            let asn4 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+            ok (index_mut_back2 asn4)
+          else
+            do
+            let arena2 := index_mut_back asn2
+            let (_, index_mut_back1) ←
+              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                arena2 old_child_idx
+            let arena3 :=
+              index_mut_back1 (arena.nodes.ArenaSparseNode.Extension
+                old_child_suffix ec arena.nodes.ArenaSparseNodeState.Dirty)
+            let (asn3, index_mut_back2) ←
+              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+                arena3 child
+            let (_, state_mut_back) ←
+              arena.nodes.ArenaSparseNode.state_mut asn3
+            let asn4 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+            ok (index_mut_back2 asn4)
+        ok (na, false)
+      | arena.nodes.ExtensionChild.Blinded _ => fail panic
+    | arena.nodes.ArenaSparseNode.Leaf state value1 _ =>
+      do
+      let (arena2, b) ←
+        match state with
+        | arena.nodes.ArenaSparseNodeState.Revealed =>
+          let arena3 := index_mut_back asn2
+          ok (arena3, false)
+        | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
+          let arena3 := index_mut_back asn2
+          ok (arena3, false)
+        | arena.nodes.ArenaSparseNodeState.Dirty =>
+          let arena3 := index_mut_back asn2
+          ok (arena3, true)
+      let (_, index_mut_back1) ←
+        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+          arena2 old_child_idx
+      let arena3 :=
+        index_mut_back1 (arena.nodes.ArenaSparseNode.Leaf
+          arena.nodes.ArenaSparseNodeState.Dirty value1 old_child_suffix)
+      ok (arena3, ¬ b)
+    | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
+    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+    | arena.nodes.ArenaSparseNode.Free => fail panic
+  let short_key ←
+    nybbles.nibbles.Nibbles.slice
+      (core.ops.range.RangeTo.Insts.CoreOpsRangeRangeBounds Std.Usize)
+      new_leaf_path { «end» := diverge_len }
+  let new_leaf_nibble ←
+    nybbles.nibbles.Nibbles.get_unchecked new_leaf_path diverge_len
+  let i1 ← lift (Std.Usize.wrapping_add diverge_len 1#usize)
+  let n ←
+    nybbles.nibbles.Nibbles.slice
+      (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
+      new_leaf_path { start := i1 }
+  let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
+  let (new_leaf_idx, arena2) ←
+    arena.node_arena.NodeArena.insert arena1 (arena.nodes.ArenaSparseNode.Leaf
+      arena.nodes.ArenaSparseNodeState.Dirty v n)
+  let (first_nibble, first_child, second_nibble, second_child) ←
+    if old_child_nibble < new_leaf_nibble
+    then ok (old_child_nibble, old_child_idx, new_leaf_nibble, new_leaf_idx)
+    else ok (new_leaf_nibble, new_leaf_idx, old_child_nibble, old_child_idx)
+  let tm ← alloy_trie.mask.TrieMask.from_nibble first_nibble
+  let tm1 ← alloy_trie.mask.TrieMask.from_nibble second_nibble
+  let state_mask ←
+    alloy_trie.mask.TrieMask.Insts.CoreOpsBitBitOrTrieMaskTrieMask.bitor tm tm1
+  let children ←
+    smallvec.SmallVec.new (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize)
+  let bc ← arena.node_arena.BranchChild.revealed first_child
+  let children1 ←
+    smallvec.SmallVec.push (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize) children bc
+  let bc1 ← arena.node_arena.BranchChild.revealed second_child
+  let children2 ←
+    smallvec.SmallVec.push (Array.Insts.SmallvecArray
+      arena.node_arena.BranchChild 16#usize) children1 bc1
+  let bnm ←
+    reth_trie_common.trie.BranchNodeMasks.Insts.CoreDefaultDefault.default
+  let (branch_child_idx, arena3) ←
+    arena.node_arena.NodeArena.insert arena2
+      (arena.nodes.ArenaSparseNode.Branch
+      {
+        state := arena.nodes.ArenaSparseNodeState.Dirty,
+        children := children2,
+        state_mask,
+        branch_masks := bnm
+      })
+  let b ← nybbles.nibbles.Nibbles.is_empty short_key
+  let (arena4, new_branch_idx) ←
+    if b
+    then ok (arena3, branch_child_idx)
+    else
+      do
+      let (new_branch_idx1, arena5) ←
+        arena.node_arena.NodeArena.insert arena3
+          (arena.nodes.ArenaSparseNode.Extension short_key
+          (arena.nodes.ExtensionChild.Revealed branch_child_idx)
+          arena.nodes.ArenaSparseNodeState.Dirty)
+      ok (arena5, new_branch_idx1)
+  let (cursor1, arena5, root1) ←
+    arena.cursor.ArenaCursor.replace_head_index cursor arena4 root
+      new_branch_idx
+  ok (newly_dirtied_existing, arena5, cursor1, root1)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::upsert_leaf]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1886:4-1979:5 -/
+def arena.ArenaParallelSparseTrie.upsert_leaf
+  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
+  (root : arena.node_arena.Index) (full_path : nybbles.nibbles.Nibbles)
+  (value : Slice Std.U8) (find_result : arena.cursor.SeekResult) :
+  Result ((arena.UpsertLeafResult × arena.SubtrieCounterDeltas) ×
+    arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
+    arena.node_arena.Index)
+  := do
+  let o ← arena.cursor.ArenaCursor.head cursor
+  let head ← core.option.Option.expect o (toStr "cursor is non-empty")
+  match find_result with
+  | arena.cursor.SeekResult.EmptyRoot =>
+    let i ← arena.cursor.ArenaCursor.head_path_len cursor
+    let n ←
+      nybbles.nibbles.Nibbles.slice
+        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
+        full_path { start := i }
+    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
+    let (_, index_mut_back) ←
+      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+        arena_ head.index
+    let arena1 :=
+      index_mut_back (arena.nodes.ArenaSparseNode.Leaf
+        arena.nodes.ArenaSparseNodeState.Dirty v n)
+    ok ((arena.UpsertLeafResult.NewLeaf,
+      { num_leaves_delta := 1#i64, num_dirty_leaves_delta := 1#i64 }), arena1,
+      cursor, root)
+  | arena.cursor.SeekResult.RevealedLeaf =>
+    let (asn, index_mut_back) ←
+      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+        arena_ head.index
+    match asn with
+    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
+    | arena.nodes.ArenaSparseNode.Branch _ => fail panic
+    | arena.nodes.ArenaSparseNode.Extension _ _ _ => fail panic
+    | arena.nodes.ArenaSparseNode.Leaf state v n =>
+      let v1 ← alloc.vec.Vec.clear alloc.alloc.Global v
+      let v2 ← alloc.vec.Vec.extend_from_slice core.clone.CloneU8 v1 value
+      let b ←
+        match state with
+        | arena.nodes.ArenaSparseNodeState.Revealed => ok false
+        | arena.nodes.ArenaSparseNodeState.Cached _ _ => ok false
+        | arena.nodes.ArenaSparseNodeState.Dirty => ok true
+      let i ← lift (IScalar.cast_fromBool .I64 (¬ b))
+      let arena1 :=
+        index_mut_back (arena.nodes.ArenaSparseNode.Leaf
+          arena.nodes.ArenaSparseNodeState.Dirty v2 n)
+      ok ((arena.UpsertLeafResult.Updated,
+        { num_leaves_delta := 0#i64, num_dirty_leaves_delta := i }), arena1,
+        cursor, root)
+    | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
+    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
+    | arena.nodes.ArenaSparseNode.Free => fail panic
+  | arena.cursor.SeekResult.Blinded => fail panic
+  | arena.cursor.SeekResult.Diverged =>
+    let i ← arena.cursor.ArenaCursor.head_path_len cursor
+    let full_path_from_head ←
+      nybbles.nibbles.Nibbles.slice
+        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
+        full_path { start := i }
+    let (split_dirtied_existing, arena1, cursor1, root1) ←
+      arena.ArenaParallelSparseTrie.split_and_insert_leaf arena_ cursor root
+        full_path_from_head value
+    let i1 ← arena.cursor.ArenaCursor.depth cursor1
+    let result ←
+      if i1 >= 1#usize
+      then ok arena.UpsertLeafResult.NewChild
+      else ok arena.UpsertLeafResult.NewLeaf
+    let i2 ← lift (IScalar.cast_fromBool .I64 split_dirtied_existing)
+    let i3 ← lift (Std.I64.wrapping_add 1#i64 i2)
+    ok ((result, { num_leaves_delta := 1#i64, num_dirty_leaves_delta := i3 }),
+      arena1, cursor1, root1)
+  | arena.cursor.SeekResult.NoChild child_nibble =>
+    let i ←
+      arena.cursor.ArenaCursor.head_logical_branch_path_len cursor arena_
+    let i1 ← lift (Std.Usize.wrapping_add i 1#usize)
+    let leaf_key ←
+      nybbles.nibbles.Nibbles.slice
+        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
+        full_path { start := i1 }
+    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
+    let (new_leaf, arena1) ←
+      arena.node_arena.NodeArena.insert arena_ (arena.nodes.ArenaSparseNode.Leaf
+        arena.nodes.ArenaSparseNodeState.Dirty v leaf_key)
+    let (_, node_state_mut_back) ← arena.node_state_mut arena1 head.index
+    let arena2 := node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
+    let (branch, branch_data_mut_back) ←
+      arena.branch_data_mut arena2 head.index
+    let bc ← arena.node_arena.BranchChild.revealed new_leaf
+    let branch1 ←
+      arena.nodes.ArenaSparseNodeBranch.set_child branch child_nibble bc
+    let arena3 := branch_data_mut_back branch1
+    let (_, cursor1, arena4) ←
+      arena.cursor.ArenaCursor.seek cursor arena3 full_path
+    ok ((arena.UpsertLeafResult.NewChild,
+      { num_leaves_delta := 1#i64, num_dirty_leaves_delta := 1#i64 }), arena4,
+      cursor1, root)
+  | arena.cursor.SeekResult.RevealedSubtrie => fail panic
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::apply_leaf_update]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 632:4-708:5 -/
+def arena.ArenaSparseSubtrie.apply_leaf_update
+  (self : arena.ArenaSparseSubtrie) (idx : Std.Usize)
+  (key : alloy_primitives.bits.fixed.FixedBytes 32#usize)
+  (full_path : nybbles.nibbles.Nibbles) (update : traits.LeafUpdate) :
+  Result arena.ArenaSparseSubtrie
+  := do
+  let (find_result, ac, na) ←
+    arena.cursor.ArenaCursor.seek self.buffers.cursor self.arena full_path
+  let b ←
+    match find_result with
+    | arena.cursor.SeekResult.EmptyRoot => ok false
+    | arena.cursor.SeekResult.RevealedLeaf => ok false
+    | arena.cursor.SeekResult.Blinded => ok true
+    | arena.cursor.SeekResult.Diverged => ok false
+    | arena.cursor.SeekResult.NoChild _ => ok false
+    | arena.cursor.SeekResult.RevealedSubtrie => ok false
+  if b
+  then
+    let b1 ←
+      match find_result with
+      | arena.cursor.SeekResult.EmptyRoot => ok false
+      | arena.cursor.SeekResult.RevealedLeaf => ok false
+      | arena.cursor.SeekResult.Blinded => ok false
+      | arena.cursor.SeekResult.Diverged => ok true
+      | arena.cursor.SeekResult.NoChild _ => ok false
+      | arena.cursor.SeekResult.RevealedSubtrie => ok false
+    let proof_key ←
+      if b1
+      then
+        do
+        let n ← arena.cursor.ArenaCursor.head_logical_branch_path ac na
+        arena.ArenaParallelSparseTrie.nibbles_to_padded_b256 n
+      else ok key
+    let pvtp ← arena.blinded_proof_parent na ac
+    let v ←
+      alloc.vec.Vec.push self.required_proofs (idx,
+        ({ key := proof_key, parent := pvtp } : arena.ArenaRequiredProof))
+    ok (arena.ArenaSparseSubtrie.mk na self.root self.path
+      { self.buffers with cursor := ac } v self.num_leaves
+      self.num_dirty_leaves)
+  else
+    let b1 ← arena.split_needs_proof na ac find_result update
+    if b1
+    then
+      let b2 ←
+        match find_result with
+        | arena.cursor.SeekResult.EmptyRoot => ok false
+        | arena.cursor.SeekResult.RevealedLeaf => ok false
+        | arena.cursor.SeekResult.Blinded => ok false
+        | arena.cursor.SeekResult.Diverged => ok true
+        | arena.cursor.SeekResult.NoChild _ => ok false
+        | arena.cursor.SeekResult.RevealedSubtrie => ok false
+      let proof_key ←
+        if b2
+        then
+          do
+          let n ← arena.cursor.ArenaCursor.head_logical_branch_path ac na
+          arena.ArenaParallelSparseTrie.nibbles_to_padded_b256 n
+        else ok key
+      let pvtp ← arena.blinded_proof_parent na ac
+      let v ←
+        alloc.vec.Vec.push self.required_proofs (idx,
+          ({ key := proof_key, parent := pvtp } : arena.ArenaRequiredProof))
+      ok (arena.ArenaSparseSubtrie.mk na self.root self.path
+        { self.buffers with cursor := ac } v self.num_leaves
+        self.num_dirty_leaves)
+    else
+      match update with
+      | traits.LeafUpdate.Changed value =>
+        let b2 ← alloc.vec.Vec.is_empty value
+        if b2
+        then
+          let ((result, deltas), na1, ac1, i, o) ←
+            arena.ArenaParallelSparseTrie.remove_leaf na ac self.root key
+              full_path find_result self.buffers.updates
+          let i1 ← lift (UScalar.hcast .I64 self.num_leaves)
+          let i2 ← lift (Std.I64.wrapping_add i1 deltas.num_leaves_delta)
+          let i3 ← lift (IScalar.hcast .U64 i2)
+          let i4 ← lift (UScalar.hcast .I64 self.num_dirty_leaves)
+          let i5 ←
+            lift (Std.I64.wrapping_add i4 deltas.num_dirty_leaves_delta)
+          let i6 ← lift (IScalar.hcast .U64 i5)
+          match result with
+          | arena.RemoveLeafResult.Removed =>
+            ok (arena.ArenaSparseSubtrie.mk na1 i self.path
+              { self.buffers with cursor := ac1, updates := o }
+              self.required_proofs i3 i6)
+          | arena.RemoveLeafResult.NotFound =>
+            ok (arena.ArenaSparseSubtrie.mk na1 i self.path
+              { self.buffers with cursor := ac1, updates := o }
+              self.required_proofs i3 i6)
+          | arena.RemoveLeafResult.NeedsProof _ proof_key parent =>
+            let v ←
+              alloc.vec.Vec.push self.required_proofs (idx,
+                ({ key := proof_key, parent } : arena.ArenaRequiredProof))
+            ok (arena.ArenaSparseSubtrie.mk na1 i self.path
+              { self.buffers with cursor := ac1, updates := o } v i3 i6)
+        else
+          let s := alloc.vec.Vec.deref value
+          let ((_, deltas), na1, ac1, i) ←
+            arena.ArenaParallelSparseTrie.upsert_leaf na ac self.root full_path
+              s find_result
+          let i1 ← lift (UScalar.hcast .I64 self.num_leaves)
+          let i2 ← lift (Std.I64.wrapping_add i1 deltas.num_leaves_delta)
+          let i3 ← lift (IScalar.hcast .U64 i2)
+          let i4 ← lift (UScalar.hcast .I64 self.num_dirty_leaves)
+          let i5 ←
+            lift (Std.I64.wrapping_add i4 deltas.num_dirty_leaves_delta)
+          let i6 ← lift (IScalar.hcast .U64 i5)
+          ok (arena.ArenaSparseSubtrie.mk na1 i self.path
+            { self.buffers with cursor := ac1 } self.required_proofs i3 i6)
+      | traits.LeafUpdate.Touched =>
+        ok (arena.ArenaSparseSubtrie.mk na self.root self.path
+          { self.buffers with cursor := ac } self.required_proofs
+          self.num_leaves self.num_dirty_leaves)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::update_leaves]: loop body 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 618:8-622:9 -/
+@[rust_loop_body]
+def arena.ArenaSparseSubtrie.update_leaves_loop.body
+  (sorted_updates : Slice ((alloy_primitives.bits.fixed.FixedBytes 32#usize) ×
+  nybbles.nibbles.Nibbles × traits.LeafUpdate))
+  (self : arena.ArenaSparseSubtrie) (idx : Std.Usize) :
+  Result (ControlFlow (arena.ArenaSparseSubtrie × Std.Usize)
+    arena.ArenaSparseSubtrie)
+  := do
+  let i := Slice.len sorted_updates
+  if idx < i
+  then
+    let (key, full_path, update) ← Slice.index_usize sorted_updates idx
+    let self1 ←
+      arena.ArenaSparseSubtrie.apply_leaf_update self idx key full_path update
+    let idx1 ← lift (Std.Usize.wrapping_add idx 1#usize)
+    ok (cont (self1, idx1))
+  else ok (done self)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::update_leaves]: loop 0:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 618:8-622:9 -/
+@[rust_loop]
+def arena.ArenaSparseSubtrie.update_leaves_loop
+  (self : arena.ArenaSparseSubtrie)
+  (sorted_updates : Slice ((alloy_primitives.bits.fixed.FixedBytes 32#usize) ×
+  nybbles.nibbles.Nibbles × traits.LeafUpdate)) (idx : Std.Usize) :
+  Result arena.ArenaSparseSubtrie
+  := do
+  loop
+    (fun (self1, idx1) => arena.ArenaSparseSubtrie.update_leaves_loop.body
+      sorted_updates self1 idx1)
+    (self, idx)
+
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::update_leaves]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 604:4-629:5 -/
+def arena.ArenaSparseSubtrie.update_leaves
+  (self : arena.ArenaSparseSubtrie)
+  (sorted_updates : Slice ((alloy_primitives.bits.fixed.FixedBytes 32#usize) ×
+  nybbles.nibbles.Nibbles × traits.LeafUpdate)) :
+  Result arena.ArenaSparseSubtrie
+  := do
+  let b ← core.slice.Slice.is_empty sorted_updates
+  if b
+  then ok self
+  else
+    let ac ←
+      arena.cursor.ArenaCursor.reset self.buffers.cursor self.arena self.root
+        self.path
+    let self1 ←
+      arena.ArenaSparseSubtrie.update_leaves_loop (arena.ArenaSparseSubtrie.mk
+        self.arena self.root self.path { self.buffers with cursor := ac }
+        self.required_proofs self.num_leaves self.num_dirty_leaves)
+        sorted_updates 0#usize
+    let (ac1, na) ←
+      arena.cursor.ArenaCursor.drain self1.buffers.cursor self1.arena
+    ok (arena.ArenaSparseSubtrie.mk na self1.root self1.path
+      { self1.buffers with cursor := ac1 } self1.required_proofs
+      self1.num_leaves self1.num_dirty_leaves)
+
 /-- [reth_trie_sparse::traits::{reth_trie_sparse::traits::TrieNodeEpoch}::UNMODIFIED]
     Source: 'crates/trie/sparse/src/traits.rs', lines 23:4-23:41
     Visibility: public -/
@@ -2056,7 +3302,7 @@ def arena.ArenaSparseSubtrie.new
 def traits.TrieNodeEpoch.UNMODIFIED : traits.TrieNodeEpoch := 0#u64
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_leaf]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1719:4-1746:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1732:4-1759:5 -/
 def arena.ArenaParallelSparseTrie.encode_leaf
   (arena_ : arena.node_arena.NodeArena) (idx : arena.node_arena.Index)
   (rlp_buf : alloc.vec.Vec Std.U8)
@@ -2117,7 +3363,7 @@ def arena.ArenaParallelSparseTrie.encode_leaf
   | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_blinded_extension]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1550:4-1572:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1563:4-1585:5 -/
 def arena.ArenaParallelSparseTrie.encode_blinded_extension
   (arena_ : arena.node_arena.NodeArena) (idx : arena.node_arena.Index)
   (rlp_buf : alloc.vec.Vec Std.U8) (new_epoch : traits.TrieNodeEpoch) :
@@ -2513,7 +3759,7 @@ def arena.nodes.ArenaSparseNode.is_cached
     o ()
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::Fn<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnPairUsizeShared2ArenaSparseNodeBool.call
   (c : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -2536,7 +3782,7 @@ def
   else ok false
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnMut<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call_mut]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared2ArenaSparseNodeBool.call_mut
   (state : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -2549,7 +3795,7 @@ def
   ok (b, ())
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnOnce<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}::call_once]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnOncePairUsizeShared2ArenaSparseNodeBool.call_once
   (c : arena.ArenaParallelSparseTrie.encode_dirty_branches.closure)
@@ -2562,7 +3808,7 @@ def
   ok b
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnOnce<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnOncePairUsizeShared2ArenaSparseNodeBool
@@ -2574,7 +3820,7 @@ def
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::FnMut<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared2ArenaSparseNodeBool
@@ -2588,7 +3834,7 @@ def
 }
 
 /-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{impl core::ops::function::Fn<(usize, &'_2 reth_trie_sparse::arena::nodes::ArenaSparseNode), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}<'_0, '_1>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1397:50-1400:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
 @[reducible]
 def
   arena.ArenaParallelSparseTrie.encode_dirty_branches.closure.Insts.CoreOpsFunctionFnPairUsizeShared2ArenaSparseNodeBool
@@ -2624,7 +3870,7 @@ def arena.nodes.ArenaSparseNode.hash_mask_bit
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1277:8-1298:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1290:8-1311:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.get_branch_masks_loop.body
   (arena_ : arena.node_arena.NodeArena)
@@ -2680,7 +3926,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks_loop.body
     ok (cont (iter2, bnm1, masks1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1277:8-1298:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1290:8-1311:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.get_branch_masks_loop
   (iter : arena.branch_child_idx.BranchChildIter)
@@ -2697,7 +3943,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks_loop
     (iter, bnm, masks)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::get_branch_masks]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1274:4-1301:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1287:4-1314:5 -/
 def arena.ArenaParallelSparseTrie.get_branch_masks
   (arena_ : arena.node_arena.NodeArena)
   (branch : arena.nodes.ArenaSparseNodeBranch) :
@@ -2710,7 +3956,7 @@ def arena.ArenaParallelSparseTrie.get_branch_masks
     branch.children branch.branch_masks masks
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop body 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1434:12-1487:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1447:12-1500:13 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0.body
   (new_epoch : traits.TrieNodeEpoch) (head_idx : arena.node_arena.Index)
@@ -2855,7 +4101,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0.body
         | arena.nodes.ArenaSparseNodeState.Dirty => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1434:12-1487:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1447:12-1500:13 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0
   (iter : arena.branch_child_idx.BranchChildIter)
@@ -2873,7 +4119,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0_loop0
     (iter, arena_, rlp_buf, rlp_node_buf, node_epoch)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1396:8-1546:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1409:8-1559:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0.body
   (new_epoch : traits.TrieNodeEpoch) (arena_ : arena.node_arena.NodeArena)
@@ -3105,7 +4351,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0.body
     ok (done (arena1, cursor1, rlp_buf, rlp_node_buf, updates))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1396:8-1546:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1409:8-1559:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0
   (arena_ : arena.node_arena.NodeArena) (new_epoch : traits.TrieNodeEpoch)
@@ -3123,7 +4369,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches_loop0
     (arena_, cursor, rlp_buf, rlp_node_buf, updates)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1379:4-1547:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1392:4-1560:5 -/
 def arena.ArenaParallelSparseTrie.encode_dirty_branches
   (arena_ : arena.node_arena.NodeArena) (root : arena.node_arena.Index)
   (base_path : nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers)
@@ -3138,7 +4384,7 @@ def arena.ArenaParallelSparseTrie.encode_dirty_branches
   ok (arena1, { cursor := cursor1, updates, rlp_buf, rlp_node_buf })
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_cached_rlp]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1316:4-1375:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1329:4-1388:5 -/
 def arena.ArenaParallelSparseTrie.update_cached_rlp
   (arena_ : arena.node_arena.NodeArena) (root : arena.node_arena.Index)
   (base_path : nybbles.nibbles.Nibbles) (buffers : arena.ArenaTrieBuffers)
@@ -3316,7 +4562,7 @@ def arena.ArenaParallelSparseTrie.update_cached_rlp
     | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaSparseSubtrie}::update_cached_rlp]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 749:4-760:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 762:4-773:5 -/
 def arena.ArenaSparseSubtrie.update_cached_rlp
   (self : arena.ArenaSparseSubtrie) (new_epoch : traits.TrieNodeEpoch) :
   Result arena.ArenaSparseSubtrie
@@ -3327,19 +4573,8 @@ def arena.ArenaSparseSubtrie.update_cached_rlp
   ok (arena.ArenaSparseSubtrie.mk na self.root self.path atb
     self.required_proofs self.num_leaves 0#u64)
 
-/-- [reth_trie_sparse::arena::{impl core::default::Default for reth_trie_sparse::arena::SubtrieCounterDeltas}::default]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 766:16-766:23
-    Visibility: public -/
-def arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
-  : Result arena.SubtrieCounterDeltas := do
-  ok
-    {
-      num_leaves_delta := (core.default.DefaultI64.default),
-      num_dirty_leaves_delta := (core.default.DefaultI64.default)
-    }
-
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::should_be_subtrie]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 921:4-923:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 934:4-936:5 -/
 def arena.ArenaParallelSparseTrie.should_be_subtrie
   (path_len : Std.Usize) : Result Bool := do
   ok (path_len = arena.UPPER_TRIE_MAX_DEPTH)
@@ -3401,52 +4636,10 @@ def arena.node_arena.NodeArena.insert_blinded
   let bc ← arena.node_arena.BranchChild.blinded slot
   ok (bc, arena.node_arena.NodeArena.mk self.nodes self.free v1 v)
 
-/-- [reth_trie_sparse::arena::node_arena::{reth_trie_sparse::arena::node_arena::NodeArena}::remove]:
-    Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 66:4-74:5 -/
-def arena.node_arena.NodeArena.remove
-  (self : arena.node_arena.NodeArena) (idx : arena.node_arena.Index) :
-  Result ((Option arena.nodes.ArenaSparseNode) × arena.node_arena.NodeArena)
-  := do
-  let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut self.nodes)
-  let i ← arena.node_arena.Index.get idx
-  let (o, get_mut_back) ←
-    core.slice.Slice.get_mut (core.slice.index.SliceIndexUsizeSlice
-      arena.nodes.ArenaSparseNode) s i
-  match o with
-  | none =>
-    let s1 := get_mut_back none
-    let v := deref_mut_back s1
-    ok (none, arena.node_arena.NodeArena.mk v self.free self.blinded
-      self.blinded_free)
-  | some slot =>
-    let b ←
-      match slot with
-      | arena.nodes.ArenaSparseNode.EmptyRoot _ => ok false
-      | arena.nodes.ArenaSparseNode.Branch _ => ok false
-      | arena.nodes.ArenaSparseNode.Extension _ _ _ => ok false
-      | arena.nodes.ArenaSparseNode.Leaf _ _ _ => ok false
-      | arena.nodes.ArenaSparseNode.Subtrie _ => ok false
-      | arena.nodes.ArenaSparseNode.TakenSubtrie => ok false
-      | arena.nodes.ArenaSparseNode.Free => ok true
-    if b
-    then
-      let s1 := get_mut_back o
-      let v := deref_mut_back s1
-      ok (none, arena.node_arena.NodeArena.mk v self.free self.blinded
-        self.blinded_free)
-    else
-      let (node, slot1) :=
-        core.mem.replace slot arena.nodes.ArenaSparseNode.Free
-      let v ← alloc.vec.Vec.push self.free idx
-      let s1 := get_mut_back (some slot1)
-      let v1 := deref_mut_back s1
-      ok (some node, arena.node_arena.NodeArena.mk v1 v self.blinded
-        self.blinded_free)
-
 mutual
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::migrate_nodes]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2419:4-2436:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2432:4-2449:5 -/
 def arena.ArenaParallelSparseTrie.migrate_nodes
   (dst : arena.node_arena.NodeArena) (src : arena.node_arena.NodeArena)
   (src_idx : arena.node_arena.Index) (dst_slot : Option arena.node_arena.Index)
@@ -3472,7 +4665,7 @@ def arena.ArenaParallelSparseTrie.migrate_nodes
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::migrate_children]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2447:16-2454:17 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2460:16-2467:17 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.migrate_children_loop
   (iter : core.slice.iter.IterMut arena.node_arena.BranchChild)
@@ -3490,7 +4683,7 @@ def arena.ArenaParallelSparseTrie.migrate_children_loop
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::migrate_children]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2447:16-2454:17 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2460:16-2467:17 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.migrate_children_loop.body
   (iter : core.slice.iter.IterMut arena.node_arena.BranchChild)
@@ -3527,7 +4720,7 @@ def arena.ArenaParallelSparseTrie.migrate_children_loop.body
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::migrate_children]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2441:4-2458:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2454:4-2471:5 -/
 def arena.ArenaParallelSparseTrie.migrate_children
   (dst : arena.node_arena.NodeArena) (src : arena.node_arena.NodeArena)
   (node : arena.nodes.ArenaSparseNode) :
@@ -3568,7 +4761,7 @@ end
 mutual
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::count_leaves_and_dirty]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2356:16-2362:17 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2369:16-2375:17 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.count_leaves_and_dirty_loop
   (iter : core.slice.iter.Iter arena.node_arena.BranchChild)
@@ -3583,7 +4776,7 @@ def arena.ArenaParallelSparseTrie.count_leaves_and_dirty_loop
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::count_leaves_and_dirty]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2356:16-2362:17 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2369:16-2375:17 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.count_leaves_and_dirty_loop.body
   (arena_ : arena.node_arena.NodeArena)
@@ -3608,7 +4801,7 @@ def arena.ArenaParallelSparseTrie.count_leaves_and_dirty_loop.body
 partial_fixpoint
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::count_leaves_and_dirty]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2347:4-2370:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2360:4-2383:5 -/
 def arena.ArenaParallelSparseTrie.count_leaves_and_dirty
   (arena_ : arena.node_arena.NodeArena) (idx : arena.node_arena.Index) :
   Result (Std.U64 × Std.U64)
@@ -3646,7 +4839,7 @@ partial_fixpoint
 end
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_in_subtrie]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 929:4-960:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 942:4-973:5 -/
 def arena.ArenaParallelSparseTrie.maybe_wrap_in_subtrie
   (self : arena.ArenaParallelSparseTrie) (child_idx : arena.node_arena.Index)
   (child_path : nybbles.nibbles.Nibbles) :
@@ -3699,7 +4892,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_in_subtrie
   else ok self
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_branch_children]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 974:8-978:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 987:8-991:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop0.body
   (sv : smallvec.SmallVec (Array arena.node_arena.BranchChild 16#usize)
@@ -3732,7 +4925,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop0.body
       ok (cont (iter1, children1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_branch_children]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 974:8-978:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 987:8-991:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop0
   (iter : arena.branch_child_idx.BranchChildIter)
@@ -3750,7 +4943,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop0
     (iter, children)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_branch_children]: loop body 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 980:8-987:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 993:8-1000:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop1.body
   (head_path : nybbles.nibbles.Nibbles)
@@ -3781,7 +4974,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop1.body
     ok (cont (iter1, self1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_branch_children]: loop 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 980:8-987:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 993:8-1000:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop1
   (iter : smallvec.IntoIter (Array (Std.U8 × arena.node_arena.Index) 4#usize)
@@ -3797,7 +4990,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children_loop1
     (iter, self)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_wrap_branch_children]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 966:4-988:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 979:4-1001:5 -/
 def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children
   (self : arena.ArenaParallelSparseTrie) (cursor : arena.cursor.ArenaCursor) :
   Result arena.ArenaParallelSparseTrie
@@ -3835,7 +5028,7 @@ def arena.ArenaParallelSparseTrie.maybe_wrap_branch_children
       head_path short_key
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1254:8-1256:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1267:8-1269:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0.body
   (iter : std.collections.hash.map.Keys nybbles.nibbles.Nibbles
@@ -3862,7 +5055,7 @@ def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0.body
     ok (cont (iter1, { dst_updates with removed_nodes := hs }))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1254:8-1256:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1267:8-1269:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0
   (iter : std.collections.hash.map.Keys nybbles.nibbles.Nibbles
@@ -3877,7 +5070,7 @@ def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop0
     (iter, dst_updates)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop body 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1260:8-1262:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1273:8-1275:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1.body
   (iter : std.collections.hash.set.Iter nybbles.nibbles.Nibbles)
@@ -3909,7 +5102,7 @@ def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1.body
     ok (cont (iter1, hm1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]: loop 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1260:8-1262:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1273:8-1275:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1
   (iter : std.collections.hash.set.Iter nybbles.nibbles.Nibbles)
@@ -3926,7 +5119,7 @@ def arena.ArenaParallelSparseTrie.merge_subtrie_updates_loop1
     (iter, hm)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::merge_subtrie_updates]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1245:4-1264:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1258:4-1277:5 -/
 def arena.ArenaParallelSparseTrie.merge_subtrie_updates
   (dst : Option traits.SparseTrieUpdates)
   (src : Option traits.SparseTrieUpdates) :
@@ -3975,7 +5168,7 @@ def arena.ArenaParallelSparseTrie.merge_subtrie_updates
         { updated_nodes := hm, removed_nodes := hs })
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::recycle_subtrie]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1044:4-1049:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1057:4-1062:5 -/
 def arena.ArenaParallelSparseTrie.recycle_subtrie
   (self : arena.ArenaParallelSparseTrie) (node : arena.nodes.ArenaSparseNode) :
   Result arena.ArenaParallelSparseTrie
@@ -3994,7 +5187,7 @@ def arena.ArenaParallelSparseTrie.recycle_subtrie
   | arena.nodes.ArenaSparseNode.Free => fail panic
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::recycle_subtrie_from_idx]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1052:4-1055:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1065:4-1068:5 -/
 def arena.ArenaParallelSparseTrie.recycle_subtrie_from_idx
   (self : arena.ArenaParallelSparseTrie) (idx : arena.node_arena.Index) :
   Result arena.ArenaParallelSparseTrie
@@ -4041,15 +5234,6 @@ def arena.nodes.ArenaSparseNode.is_empty_subtrie
   | arena.nodes.ArenaSparseNode.TakenSubtrie => ok false
   | arena.nodes.ArenaSparseNode.Free => ok false
 
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::unset_child_bit]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 71:4-73:5 -/
-def arena.nodes.ArenaSparseNodeBranch.unset_child_bit
-  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
-  Result arena.nodes.ArenaSparseNodeBranch
-  := do
-  let tm ← alloy_trie.mask.TrieMask.unset_bit self.state_mask nibble
-  ok { self with state_mask := tm }
-
 /-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeState}::to_dirty]:
     Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 32:4-34:5 -/
 def arena.nodes.ArenaSparseNodeState.to_dirty
@@ -4058,284 +5242,8 @@ def arena.nodes.ArenaSparseNodeState.to_dirty
   := do
   ok arena.nodes.ArenaSparseNodeState.Dirty
 
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::collapse_branch]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2196:4-2344:5 -/
-def arena.ArenaParallelSparseTrie.collapse_branch
-  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
-  (root : arena.node_arena.Index) (updates : Option traits.SparseTrieUpdates) :
-  Result (Bool × arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
-    arena.node_arena.Index × (Option traits.SparseTrieUpdates))
-  := do
-  let branch_node_idx ← arena.cursor.ArenaCursor.head_index cursor
-  let o ← arena.cursor.branch_idx arena_ branch_node_idx
-  let branch_child_idx ←
-    core.option.Option.expect o (toStr "cursor head is a branch")
-  let branch_path ← arena.cursor.ArenaCursor.head_path cursor
-  let asn ←
-    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-      arena_ branch_child_idx
-  let branch ← arena.nodes.ArenaSparseNode.branch_ref asn
-  let tmi ← alloy_trie.mask.TrieMask.iter branch.state_mask
-  let (o1, _) ←
-    alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8.next
-      tmi
-  let remaining_nibble ←
-    core.option.Option.expect o1 (toStr "branch has at least one child")
-  let asn1 ←
-    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-      arena_ branch_node_idx
-  let o2 ← arena.nodes.ArenaSparseNode.extension_key asn1
-  let o3 ←
-    core.option.OptionShared0T.copied
-      nybbles.nibbles.Nibbles.Insts.CoreMarkerCopy o2
-  let branch_short_key ←
-    core.option.Option.unwrap_or_default
-      nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault o3
-  let (o4, as_mut_back) ← core.option.Option.as_mut updates
-  let updates1 ←
-    match o4 with
-    | none => ok (as_mut_back none)
-    | some trie_updates =>
-      do
-      let b ←
-        reth_trie_common.trie.BranchNodeMasks.is_empty branch.branch_masks
-      if b
-      then ok (as_mut_back o4)
-      else
-        let logical_path ←
-          arena.cursor.ArenaCursor.head_logical_branch_path cursor arena_
-        let b1 ← nybbles.nibbles.Nibbles.is_empty logical_path
-        if b1
-        then ok (as_mut_back o4)
-        else
-          let (_, hm) ←
-            std.collections.hash.map.HashMap.remove
-              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
-              nybbles.nibbles.Nibbles.Insts.CoreHashHash
-              alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
-              (core.borrow.Borrow.Blanket nybbles.nibbles.Nibbles)
-              nybbles.nibbles.Nibbles.Insts.CoreHashHash
-              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
-              trie_updates.updated_nodes logical_path
-          let (_, hs) ←
-            std.collections.hash.set.HashSet.insert
-              nybbles.nibbles.Nibbles.Insts.CoreCmpEq
-              nybbles.nibbles.Nibbles.Insts.CoreHashHash
-              alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher
-              trie_updates.removed_nodes logical_path
-          ok (as_mut_back (some { updated_nodes := hm, removed_nodes := hs }))
-  let branch_short_key1 ←
-    nybbles.nibbles.Nibbles.push_unchecked branch_short_key remaining_nibble
-  let bc ←
-    smallvec.SmallVec.Insts.CoreOpsIndexIndex.index (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize)
-      (core.slice.index.SliceIndexUsizeSlice arena.node_arena.BranchChild)
-      branch.children 0#usize
-  let o5 ← arena.node_arena.BranchChild.revealed_index bc
-  let child_idx ←
-    core.option.Option.expect o5 (toStr "remaining child is revealed")
-  let (asn2, index_mut_back) ←
-    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-      arena_ child_idx
-  let (child, asn3) :=
-    core.mem.replace asn2 arena.nodes.ArenaSparseNode.TakenSubtrie
-  let (arena1, newly_dirtied_leaf) ←
-    match child with
-    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
-    | arena.nodes.ArenaSparseNode.Branch _ =>
-      do
-      let arena2 := index_mut_back asn3
-      let (new_branch_idx, arena3) ←
-        arena.node_arena.NodeArena.insert arena2 child
-      let (asn4, index_mut_back1) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena3 new_branch_idx
-      let (_, state_mut_back) ← arena.nodes.ArenaSparseNode.state_mut asn4
-      let asn5 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-      let arena4 := index_mut_back1 asn5
-      let (_, index_mut_back2) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena4 child_idx
-      let arena5 :=
-        index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
-          branch_short_key1 (arena.nodes.ExtensionChild.Revealed
-          new_branch_idx) arena.nodes.ArenaSparseNodeState.Dirty)
-      ok (arena5, false)
-    | arena.nodes.ArenaSparseNode.Extension key child1 _ =>
-      do
-      let branch_short_key2 ←
-        nybbles.nibbles.Nibbles.extend branch_short_key1 key
-      let o6 ← arena.nodes.ExtensionChild.revealed_index child1
-      let arena2 ←
-        match o6 with
-        | none => ok (index_mut_back asn3)
-        | some index =>
-          do
-          let arena3 := index_mut_back asn3
-          let (asn4, index_mut_back1) ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-              arena3 index
-          let (_, state_mut_back) ←
-            arena.nodes.ArenaSparseNode.state_mut asn4
-          let asn5 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-          ok (index_mut_back1 asn5)
-      let (_, index_mut_back1) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena2 child_idx
-      let arena3 :=
-        index_mut_back1 (arena.nodes.ArenaSparseNode.Extension
-          branch_short_key2 child1 arena.nodes.ArenaSparseNodeState.Dirty)
-      ok (arena3, false)
-    | arena.nodes.ArenaSparseNode.Leaf state value key =>
-      do
-      let branch_short_key2 ←
-        nybbles.nibbles.Nibbles.extend branch_short_key1 key
-      let (arena2, b) ←
-        match state with
-        | arena.nodes.ArenaSparseNodeState.Revealed =>
-          let arena3 := index_mut_back asn3
-          ok (arena3, false)
-        | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
-          let arena3 := index_mut_back asn3
-          ok (arena3, false)
-        | arena.nodes.ArenaSparseNodeState.Dirty =>
-          let arena3 := index_mut_back asn3
-          ok (arena3, true)
-      let (_, index_mut_back1) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena2 child_idx
-      let arena3 :=
-        index_mut_back1 (arena.nodes.ArenaSparseNode.Leaf
-          arena.nodes.ArenaSparseNodeState.Dirty value branch_short_key2)
-      ok (arena3, ¬ b)
-    | arena.nodes.ArenaSparseNode.Subtrie subtrie =>
-      do
-      let (asn4, index_mut_back1) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          subtrie.arena subtrie.root
-      let (root_node, asn5) :=
-        core.mem.replace asn4 arena.nodes.ArenaSparseNode.TakenSubtrie
-      let (arena2, na, i) ←
-        match root_node with
-        | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
-        | arena.nodes.ArenaSparseNode.Branch _ =>
-          do
-          let na1 := index_mut_back1 asn5
-          let (child1, na2) ← arena.node_arena.NodeArena.insert na1 root_node
-          let (_, index_mut_back2) ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-              na2 subtrie.root
-          let na3 :=
-            index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
-              branch_short_key1 (arena.nodes.ExtensionChild.Revealed child1)
-              arena.nodes.ArenaSparseNodeState.Dirty)
-          let (asn6, index_mut_back3) ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-              na3 child1
-          let (_, state_mut_back) ←
-            arena.nodes.ArenaSparseNode.state_mut asn6
-          let asn7 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-          let na4 := index_mut_back3 asn7
-          let arena3 := index_mut_back asn3
-          ok (arena3, na4, subtrie.num_dirty_leaves)
-        | arena.nodes.ArenaSparseNode.Extension key child1 _ =>
-          do
-          let branch_short_key2 ←
-            nybbles.nibbles.Nibbles.extend branch_short_key1 key
-          let o6 ← arena.nodes.ExtensionChild.revealed_index child1
-          let (arena3, na1) ←
-            match o6 with
-            | none =>
-              let na2 := index_mut_back1 asn5
-              let arena4 := index_mut_back asn3
-              ok (arena4, na2)
-            | some index =>
-              do
-              let na2 := index_mut_back1 asn5
-              let (asn6, index_mut_back2) ←
-                arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-                  na2 index
-              let (_, state_mut_back) ←
-                arena.nodes.ArenaSparseNode.state_mut asn6
-              let asn7 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-              let na3 := index_mut_back2 asn7
-              let arena4 := index_mut_back asn3
-              ok (arena4, na3)
-          let (_, index_mut_back2) ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-              na1 subtrie.root
-          let na2 :=
-            index_mut_back2 (arena.nodes.ArenaSparseNode.Extension
-              branch_short_key2 child1 arena.nodes.ArenaSparseNodeState.Dirty)
-          ok (arena3, na2, subtrie.num_dirty_leaves)
-        | arena.nodes.ArenaSparseNode.Leaf state value key =>
-          do
-          let branch_short_key2 ←
-            nybbles.nibbles.Nibbles.extend branch_short_key1 key
-          let (arena3, na1, b) ←
-            match state with
-            | arena.nodes.ArenaSparseNodeState.Revealed =>
-              let na2 := index_mut_back1 asn5
-              let arena4 := index_mut_back asn3
-              ok (arena4, na2, false)
-            | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
-              let na2 := index_mut_back1 asn5
-              let arena4 := index_mut_back asn3
-              ok (arena4, na2, false)
-            | arena.nodes.ArenaSparseNodeState.Dirty =>
-              let na2 := index_mut_back1 asn5
-              let arena4 := index_mut_back asn3
-              ok (arena4, na2, true)
-          let (_, index_mut_back2) ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-              na1 subtrie.root
-          let (na2, i1) ←
-            if ¬ b
-            then
-              do
-              let i2 ←
-                lift (Std.U64.wrapping_add subtrie.num_dirty_leaves 1#u64)
-              let na3 :=
-                index_mut_back2 (arena.nodes.ArenaSparseNode.Leaf
-                  arena.nodes.ArenaSparseNodeState.Dirty value
-                  branch_short_key2)
-              ok (na3, i2)
-            else
-              let na3 :=
-                index_mut_back2 (arena.nodes.ArenaSparseNode.Leaf
-                  arena.nodes.ArenaSparseNodeState.Dirty value
-                  branch_short_key2)
-              ok (na3, subtrie.num_dirty_leaves)
-          ok (arena3, na2, i1)
-        | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
-        | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
-        | arena.nodes.ArenaSparseNode.Free => fail panic
-      let (_, index_mut_back2) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena2 child_idx
-      let arena3 :=
-        index_mut_back2 (arena.nodes.ArenaSparseNode.Subtrie
-          (arena.ArenaSparseSubtrie.mk na subtrie.root branch_path
-          subtrie.buffers subtrie.required_proofs subtrie.num_leaves i))
-      ok (arena3, false)
-    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
-    | arena.nodes.ArenaSparseNode.Free => fail panic
-  let (cursor1, arena2, root1) ←
-    arena.cursor.ArenaCursor.replace_head_index cursor arena1 root child_idx
-  let (_, arena3) ← arena.node_arena.NodeArena.remove arena2 branch_node_idx
-  let b ←
-    core.cmp.PartialEq.ne.trait_default
-      arena.node_arena.Index.Insts.CoreCmpPartialEqIndex branch_node_idx
-      branch_child_idx
-  if b
-  then
-    let (_, arena4) ←
-      arena.node_arena.NodeArena.remove arena3 branch_child_idx
-    ok (newly_dirtied_leaf, arena4, cursor1, root1, updates1)
-  else ok (newly_dirtied_leaf, arena3, cursor1, root1, updates1)
-
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_collapse_or_remove_branch]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1082:16-1192:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1095:16-1205:5 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.maybe_collapse_or_remove_branch_loop.body
   (self : arena.ArenaParallelSparseTrie) (cursor : arena.cursor.ArenaCursor) :
@@ -4576,7 +5484,7 @@ def arena.ArenaParallelSparseTrie.maybe_collapse_or_remove_branch_loop.body
                    }, cursor1))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_collapse_or_remove_branch]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1082:16-1192:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1095:16-1205:5 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.maybe_collapse_or_remove_branch_loop
   (self : arena.ArenaParallelSparseTrie) (cursor : arena.cursor.ArenaCursor) :
@@ -4589,7 +5497,7 @@ def arena.ArenaParallelSparseTrie.maybe_collapse_or_remove_branch_loop
     (self, cursor)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::maybe_collapse_or_remove_branch]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1080:4-1192:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1093:4-1205:5 -/
 @[reducible]
 def arena.ArenaParallelSparseTrie.maybe_collapse_or_remove_branch
   (self : arena.ArenaParallelSparseTrie) (cursor : arena.cursor.ArenaCursor) :
@@ -4605,7 +5513,7 @@ def arena.node_arena.NodeArena.slots
   ok (alloc.vec.Vec.len self.nodes)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1203:8-1217:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1216:8-1230:9 -/
 @[rust_loop_body]
 def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop.body
   (arena_ : arena.node_arena.NodeArena)
@@ -4687,7 +5595,7 @@ def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop.body
   else ok (done (arena_, taken, total_dirty_leaves))
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1203:8-1217:9 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1216:8-1230:9 -/
 @[rust_loop]
 def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop
   (arena_ : arena.node_arena.NodeArena)
@@ -4703,7 +5611,7 @@ def arena.ArenaParallelSparseTrie.take_unhashed_subtries_loop
     (arena_, taken, total_dirty_leaves, slot)
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::take_unhashed_subtries]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1197:4-1219:5 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1210:4-1232:5 -/
 def arena.ArenaParallelSparseTrie.take_unhashed_subtries
   (arena_ : arena.node_arena.NodeArena) :
   Result (((alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie))
@@ -4715,665 +5623,8 @@ def arena.ArenaParallelSparseTrie.take_unhashed_subtries
       0#u64 0#usize
   ok ((taken, total_dirty_leaves), arena1)
 
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::nibbles_to_padded_b256]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1267:4-1271:5 -/
-def arena.ArenaParallelSparseTrie.nibbles_to_padded_b256
-  (path : nybbles.nibbles.Nibbles) :
-  Result (alloy_primitives.bits.fixed.FixedBytes 32#usize)
-  := do
-  let bytes := Array.repeat 32#usize 0#u8
-  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut bytes)
-  let s1 ← nybbles.nibbles.Nibbles.pack_to path s
-  let bytes1 := to_slice_mut_back s1
-  alloy_primitives.bits.fixed.FixedBytes.Insts.CoreConvertFromArrayU8N.from
-    bytes1
-
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNode}::short_key]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 216:4-221:5 -/
-def arena.nodes.ArenaSparseNode.short_key
-  (self : arena.nodes.ArenaSparseNode) :
-  Result (Option nybbles.nibbles.Nibbles)
-  := do
-  match self with
-  | arena.nodes.ArenaSparseNode.EmptyRoot _ => ok none
-  | arena.nodes.ArenaSparseNode.Branch _ => ok none
-  | arena.nodes.ArenaSparseNode.Extension key _ _ => ok (some key)
-  | arena.nodes.ArenaSparseNode.Leaf _ _ key => ok (some key)
-  | arena.nodes.ArenaSparseNode.Subtrie _ => ok none
-  | arena.nodes.ArenaSparseNode.TakenSubtrie => ok none
-  | arena.nodes.ArenaSparseNode.Free => ok none
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::split_and_insert_leaf]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1761:4-1856:5 -/
-def arena.ArenaParallelSparseTrie.split_and_insert_leaf
-  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
-  (root : arena.node_arena.Index) (new_leaf_path : nybbles.nibbles.Nibbles)
-  (value : Slice Std.U8) :
-  Result (Bool × arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
-    arena.node_arena.Index)
-  := do
-  let old_child_idx ← arena.cursor.ArenaCursor.head_index cursor
-  let asn ←
-    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-      arena_ old_child_idx
-  let o ← arena.nodes.ArenaSparseNode.short_key asn
-  let old_child_short_key ←
-    core.option.Option.expect o (toStr "top of stack is a leaf")
-  let diverge_len ←
-    nybbles.nibbles.Nibbles.common_prefix_length new_leaf_path
-      old_child_short_key
-  let old_child_nibble ←
-    nybbles.nibbles.Nibbles.get_unchecked old_child_short_key diverge_len
-  let i ← lift (Std.Usize.wrapping_add diverge_len 1#usize)
-  let old_child_suffix ←
-    nybbles.nibbles.Nibbles.slice
-      (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
-      old_child_short_key { start := i }
-  let (asn1, index_mut_back) ←
-    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-      arena_ old_child_idx
-  let (old_child, asn2) :=
-    core.mem.replace asn1 arena.nodes.ArenaSparseNode.TakenSubtrie
-  let (arena1, newly_dirtied_existing) ←
-    match old_child with
-    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
-    | arena.nodes.ArenaSparseNode.Branch _ => fail panic
-    | arena.nodes.ArenaSparseNode.Extension _ ec _ =>
-      match ec with
-      | arena.nodes.ExtensionChild.Revealed child =>
-        do
-        let b ← nybbles.nibbles.Nibbles.is_empty old_child_suffix
-        let na ←
-          if b
-          then
-            do
-            let arena2 := index_mut_back asn2
-            let (o1, arena3) ← arena.node_arena.NodeArena.remove arena2 child
-            let branch ←
-              core.option.Option.expect o1 (toStr "extension child exists")
-            let (_, index_mut_back1) ←
-              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-                arena3 old_child_idx
-            let arena4 := index_mut_back1 branch
-            let (asn3, index_mut_back2) ←
-              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-                arena4 old_child_idx
-            let (_, state_mut_back) ←
-              arena.nodes.ArenaSparseNode.state_mut asn3
-            let asn4 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-            ok (index_mut_back2 asn4)
-          else
-            do
-            let arena2 := index_mut_back asn2
-            let (_, index_mut_back1) ←
-              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-                arena2 old_child_idx
-            let arena3 :=
-              index_mut_back1 (arena.nodes.ArenaSparseNode.Extension
-                old_child_suffix ec arena.nodes.ArenaSparseNodeState.Dirty)
-            let (asn3, index_mut_back2) ←
-              arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-                arena3 child
-            let (_, state_mut_back) ←
-              arena.nodes.ArenaSparseNode.state_mut asn3
-            let asn4 := state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-            ok (index_mut_back2 asn4)
-        ok (na, false)
-      | arena.nodes.ExtensionChild.Blinded _ => fail panic
-    | arena.nodes.ArenaSparseNode.Leaf state value1 _ =>
-      do
-      let (arena2, b) ←
-        match state with
-        | arena.nodes.ArenaSparseNodeState.Revealed =>
-          let arena3 := index_mut_back asn2
-          ok (arena3, false)
-        | arena.nodes.ArenaSparseNodeState.Cached _ _ =>
-          let arena3 := index_mut_back asn2
-          ok (arena3, false)
-        | arena.nodes.ArenaSparseNodeState.Dirty =>
-          let arena3 := index_mut_back asn2
-          ok (arena3, true)
-      let (_, index_mut_back1) ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-          arena2 old_child_idx
-      let arena3 :=
-        index_mut_back1 (arena.nodes.ArenaSparseNode.Leaf
-          arena.nodes.ArenaSparseNodeState.Dirty value1 old_child_suffix)
-      ok (arena3, ¬ b)
-    | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
-    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
-    | arena.nodes.ArenaSparseNode.Free => fail panic
-  let short_key ←
-    nybbles.nibbles.Nibbles.slice
-      (core.ops.range.RangeTo.Insts.CoreOpsRangeRangeBounds Std.Usize)
-      new_leaf_path { «end» := diverge_len }
-  let new_leaf_nibble ←
-    nybbles.nibbles.Nibbles.get_unchecked new_leaf_path diverge_len
-  let i1 ← lift (Std.Usize.wrapping_add diverge_len 1#usize)
-  let n ←
-    nybbles.nibbles.Nibbles.slice
-      (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
-      new_leaf_path { start := i1 }
-  let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
-  let (new_leaf_idx, arena2) ←
-    arena.node_arena.NodeArena.insert arena1 (arena.nodes.ArenaSparseNode.Leaf
-      arena.nodes.ArenaSparseNodeState.Dirty v n)
-  let (first_nibble, first_child, second_nibble, second_child) ←
-    if old_child_nibble < new_leaf_nibble
-    then ok (old_child_nibble, old_child_idx, new_leaf_nibble, new_leaf_idx)
-    else ok (new_leaf_nibble, new_leaf_idx, old_child_nibble, old_child_idx)
-  let tm ← alloy_trie.mask.TrieMask.from_nibble first_nibble
-  let tm1 ← alloy_trie.mask.TrieMask.from_nibble second_nibble
-  let state_mask ←
-    alloy_trie.mask.TrieMask.Insts.CoreOpsBitBitOrTrieMaskTrieMask.bitor tm tm1
-  let children ←
-    smallvec.SmallVec.new (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize)
-  let bc ← arena.node_arena.BranchChild.revealed first_child
-  let children1 ←
-    smallvec.SmallVec.push (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize) children bc
-  let bc1 ← arena.node_arena.BranchChild.revealed second_child
-  let children2 ←
-    smallvec.SmallVec.push (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize) children1 bc1
-  let bnm ←
-    reth_trie_common.trie.BranchNodeMasks.Insts.CoreDefaultDefault.default
-  let (branch_child_idx, arena3) ←
-    arena.node_arena.NodeArena.insert arena2
-      (arena.nodes.ArenaSparseNode.Branch
-      {
-        state := arena.nodes.ArenaSparseNodeState.Dirty,
-        children := children2,
-        state_mask,
-        branch_masks := bnm
-      })
-  let b ← nybbles.nibbles.Nibbles.is_empty short_key
-  let (arena4, new_branch_idx) ←
-    if b
-    then ok (arena3, branch_child_idx)
-    else
-      do
-      let (new_branch_idx1, arena5) ←
-        arena.node_arena.NodeArena.insert arena3
-          (arena.nodes.ArenaSparseNode.Extension short_key
-          (arena.nodes.ExtensionChild.Revealed branch_child_idx)
-          arena.nodes.ArenaSparseNodeState.Dirty)
-      ok (arena5, new_branch_idx1)
-  let (cursor1, arena5, root1) ←
-    arena.cursor.ArenaCursor.replace_head_index cursor arena4 root
-      new_branch_idx
-  ok (newly_dirtied_existing, arena5, cursor1, root1)
-
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::set_child]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 77:4-82:5 -/
-def arena.nodes.ArenaSparseNodeBranch.set_child
-  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8)
-  (child : arena.node_arena.BranchChild) :
-  Result arena.nodes.ArenaSparseNodeBranch
-  := do
-  let insert_pos ←
-    arena.branch_child_idx.BranchChildIdx.insertion_point self.state_mask
-      nibble
-  let tm ← alloy_trie.mask.TrieMask.set_bit self.state_mask nibble
-  let i ← arena.branch_child_idx.BranchChildIdx.get insert_pos
-  let sv ←
-    smallvec.SmallVec.insert (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize) self.children i child
-  ok
-    {
-      self
-        with
-        state := arena.nodes.ArenaSparseNodeState.Dirty,
-        children := sv,
-        state_mask := tm
-    }
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::upsert_leaf]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1873:4-1966:5 -/
-def arena.ArenaParallelSparseTrie.upsert_leaf
-  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
-  (root : arena.node_arena.Index) (full_path : nybbles.nibbles.Nibbles)
-  (value : Slice Std.U8) (find_result : arena.cursor.SeekResult) :
-  Result ((arena.UpsertLeafResult × arena.SubtrieCounterDeltas) ×
-    arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
-    arena.node_arena.Index)
-  := do
-  let o ← arena.cursor.ArenaCursor.head cursor
-  let head ← core.option.Option.expect o (toStr "cursor is non-empty")
-  match find_result with
-  | arena.cursor.SeekResult.EmptyRoot =>
-    let i ← arena.cursor.ArenaCursor.head_path_len cursor
-    let n ←
-      nybbles.nibbles.Nibbles.slice
-        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
-        full_path { start := i }
-    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
-    let (_, index_mut_back) ←
-      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-        arena_ head.index
-    let arena1 :=
-      index_mut_back (arena.nodes.ArenaSparseNode.Leaf
-        arena.nodes.ArenaSparseNodeState.Dirty v n)
-    ok ((arena.UpsertLeafResult.NewLeaf,
-      { num_leaves_delta := 1#i64, num_dirty_leaves_delta := 1#i64 }), arena1,
-      cursor, root)
-  | arena.cursor.SeekResult.RevealedLeaf =>
-    let (asn, index_mut_back) ←
-      arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-        arena_ head.index
-    match asn with
-    | arena.nodes.ArenaSparseNode.EmptyRoot _ => fail panic
-    | arena.nodes.ArenaSparseNode.Branch _ => fail panic
-    | arena.nodes.ArenaSparseNode.Extension _ _ _ => fail panic
-    | arena.nodes.ArenaSparseNode.Leaf state v n =>
-      let v1 ← alloc.vec.Vec.clear alloc.alloc.Global v
-      let v2 ← alloc.vec.Vec.extend_from_slice core.clone.CloneU8 v1 value
-      let b ←
-        match state with
-        | arena.nodes.ArenaSparseNodeState.Revealed => ok false
-        | arena.nodes.ArenaSparseNodeState.Cached _ _ => ok false
-        | arena.nodes.ArenaSparseNodeState.Dirty => ok true
-      let i ← lift (IScalar.cast_fromBool .I64 (¬ b))
-      let arena1 :=
-        index_mut_back (arena.nodes.ArenaSparseNode.Leaf
-          arena.nodes.ArenaSparseNodeState.Dirty v2 n)
-      ok ((arena.UpsertLeafResult.Updated,
-        { num_leaves_delta := 0#i64, num_dirty_leaves_delta := i }), arena1,
-        cursor, root)
-    | arena.nodes.ArenaSparseNode.Subtrie _ => fail panic
-    | arena.nodes.ArenaSparseNode.TakenSubtrie => fail panic
-    | arena.nodes.ArenaSparseNode.Free => fail panic
-  | arena.cursor.SeekResult.Blinded => fail panic
-  | arena.cursor.SeekResult.Diverged =>
-    let i ← arena.cursor.ArenaCursor.head_path_len cursor
-    let full_path_from_head ←
-      nybbles.nibbles.Nibbles.slice
-        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
-        full_path { start := i }
-    let (split_dirtied_existing, arena1, cursor1, root1) ←
-      arena.ArenaParallelSparseTrie.split_and_insert_leaf arena_ cursor root
-        full_path_from_head value
-    let i1 ← arena.cursor.ArenaCursor.depth cursor1
-    let result ←
-      if i1 >= 1#usize
-      then ok arena.UpsertLeafResult.NewChild
-      else ok arena.UpsertLeafResult.NewLeaf
-    let i2 ← lift (IScalar.cast_fromBool .I64 split_dirtied_existing)
-    let i3 ← lift (Std.I64.wrapping_add 1#i64 i2)
-    ok ((result, { num_leaves_delta := 1#i64, num_dirty_leaves_delta := i3 }),
-      arena1, cursor1, root1)
-  | arena.cursor.SeekResult.NoChild child_nibble =>
-    let i ←
-      arena.cursor.ArenaCursor.head_logical_branch_path_len cursor arena_
-    let i1 ← lift (Std.Usize.wrapping_add i 1#usize)
-    let leaf_key ←
-      nybbles.nibbles.Nibbles.slice
-        (core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds Std.Usize)
-        full_path { start := i1 }
-    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 value
-    let (new_leaf, arena1) ←
-      arena.node_arena.NodeArena.insert arena_ (arena.nodes.ArenaSparseNode.Leaf
-        arena.nodes.ArenaSparseNodeState.Dirty v leaf_key)
-    let (_, node_state_mut_back) ← arena.node_state_mut arena1 head.index
-    let arena2 := node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-    let (branch, branch_data_mut_back) ←
-      arena.branch_data_mut arena2 head.index
-    let bc ← arena.node_arena.BranchChild.revealed new_leaf
-    let branch1 ←
-      arena.nodes.ArenaSparseNodeBranch.set_child branch child_nibble bc
-    let arena3 := branch_data_mut_back branch1
-    let (_, cursor1, arena4) ←
-      arena.cursor.ArenaCursor.seek cursor arena3 full_path
-    ok ((arena.UpsertLeafResult.NewChild,
-      { num_leaves_delta := 1#i64, num_dirty_leaves_delta := 1#i64 }), arena4,
-      cursor1, root)
-  | arena.cursor.SeekResult.RevealedSubtrie => fail panic
-
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::sibling_child]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 103:4-113:5 -/
-def arena.nodes.ArenaSparseNodeBranch.sibling_child
-  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
-  Result arena.node_arena.BranchChild
-  := do
-  let o ← arena.branch_child_idx.BranchChildIdx.new self.state_mask nibble
-  let child_idx ←
-    core.option.Option.expect o (toStr "nibble not found in state_mask")
-  let i ← arena.branch_child_idx.BranchChildIdx.get child_idx
-  let i1 ← lift (Std.Usize.wrapping_sub 1#usize i)
-  smallvec.SmallVec.Insts.CoreOpsIndexIndex.index (Array.Insts.SmallvecArray
-    arena.node_arena.BranchChild 16#usize)
-    (core.slice.index.SliceIndexUsizeSlice arena.node_arena.BranchChild)
-    self.children i1
-
-/-- [reth_trie_sparse::arena::nodes::{reth_trie_sparse::arena::nodes::ArenaSparseNodeBranch}::remove_child]:
-    Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 90:4-96:5 -/
-def arena.nodes.ArenaSparseNodeBranch.remove_child
-  (self : arena.nodes.ArenaSparseNodeBranch) (nibble : Std.U8) :
-  Result arena.nodes.ArenaSparseNodeBranch
-  := do
-  let o ← arena.branch_child_idx.BranchChildIdx.new self.state_mask nibble
-  let child_idx ←
-    core.option.Option.expect o (toStr "nibble not found in state_mask")
-  let i ← arena.branch_child_idx.BranchChildIdx.get child_idx
-  let (_, sv) ←
-    smallvec.SmallVec.remove (Array.Insts.SmallvecArray
-      arena.node_arena.BranchChild 16#usize) self.children i
-  let self1 ←
-    arena.nodes.ArenaSparseNodeBranch.unset_child_bit
-      { self with children := sv } nibble
-  ok { self1 with state := arena.nodes.ArenaSparseNodeState.Dirty }
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnMut<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_mut]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2027:34-2027:56 -/
-def
-  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
-  (c : arena.ArenaParallelSparseTrie.remove_leaf.closure)
-  (tupled_args : Std.U8) :
-  Result (Bool × arena.ArenaParallelSparseTrie.remove_leaf.closure)
-  := do
-  ok (tupled_args != c, c)
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnOnce<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_once]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2027:34-2027:56 -/
-def
-  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool.call_once
-  (c : arena.ArenaParallelSparseTrie.remove_leaf.closure) (i : Std.U8) :
-  Result Bool
-  := do
-  let (b, _) ←
-    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
-      c i
-  ok b
-
-/-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnOnce<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2027:34-2027:56 -/
-@[reducible]
-def
-  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool
-  : core.ops.function.FnOnce arena.ArenaParallelSparseTrie.remove_leaf.closure
-  Std.U8 Bool := {
-  call_once :=
-    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool.call_once
-}
-
-/-- Trait implementation: [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{impl core::ops::function::FnMut<(&'_6 u8,), bool> for reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2027:34-2027:56 -/
-@[reducible]
-def
-  arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool
-  : core.ops.function.FnMut arena.ArenaParallelSparseTrie.remove_leaf.closure
-  Std.U8 Bool := {
-  FnOnceInst :=
-    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnOnceTupleShared6U8Bool
-  call_mut :=
-    arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool.call_mut
-}
-
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1983:4-2107:5 -/
-def arena.ArenaParallelSparseTrie.remove_leaf
-  (arena_ : arena.node_arena.NodeArena) (cursor : arena.cursor.ArenaCursor)
-  (root : arena.node_arena.Index)
-  (key : alloy_primitives.bits.fixed.FixedBytes 32#usize)
-  (full_path : nybbles.nibbles.Nibbles) (find_result : arena.cursor.SeekResult)
-  (updates : Option traits.SparseTrieUpdates) :
-  Result ((arena.RemoveLeafResult × arena.SubtrieCounterDeltas) ×
-    arena.node_arena.NodeArena × arena.cursor.ArenaCursor ×
-    arena.node_arena.Index × (Option traits.SparseTrieUpdates))
-  := do
-  match find_result with
-  | arena.cursor.SeekResult.EmptyRoot =>
-    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
-    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
-  | arena.cursor.SeekResult.RevealedLeaf =>
-    let o ← arena.cursor.ArenaCursor.head cursor
-    let acse ← core.option.Option.expect o (toStr "cursor is non-empty")
-    let head_path ← arena.cursor.ArenaCursor.head_path cursor
-    let o1 ← arena.cursor.ArenaCursor.parent cursor
-    match o1 with
-    | none =>
-      let asn ←
-        arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-          arena_ acse.index
-      let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
-      let i ← arena.cursor.ArenaCursor.depth cursor
-      if i = 0#usize
-      then
-        let (_, arena1) ← arena.node_arena.NodeArena.remove arena_ acse.index
-        let (root1, arena2) ←
-          arena.node_arena.NodeArena.insert arena1
-            (arena.nodes.ArenaSparseNode.EmptyRoot
-            arena.nodes.ArenaSparseNodeState.Dirty)
-        let cursor1 ←
-          arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
-        if removed_was_dirty
-        then
-          ok ((arena.RemoveLeafResult.Removed,
-            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := (-1)#i64
-            }), arena2, cursor1, root1, updates)
-        else
-          ok ((arena.RemoveLeafResult.Removed,
-            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64 }),
-            arena2, cursor1, root1, updates)
-      else
-        let (_, cursor1, arena1) ← arena.cursor.ArenaCursor.pop cursor arena_
-        let o2 ← arena.cursor.ArenaCursor.head cursor1
-        let parent_entry ←
-          core.option.Option.expect o2 (toStr "cursor is non-empty")
-        let o3 ← nybbles.nibbles.Nibbles.last head_path
-        let child_nibble ←
-          core.option.Option.expect o3 (toStr "non-root leaf")
-        let (_, arena2) ← arena.node_arena.NodeArena.remove arena1 acse.index
-        let (_, node_state_mut_back) ←
-          arena.node_state_mut arena2 parent_entry.index
-        let arena3 :=
-          node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-        let (parent_branch, branch_data_mut_back) ←
-          arena.branch_data_mut arena3 parent_entry.index
-        let parent_branch1 ←
-          arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch
-            child_nibble
-        let i1 ←
-          alloy_trie.mask.TrieMask.count_bits parent_branch1.state_mask
-        let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
-          if i1 = 1#u8
-          then
-            do
-            let arena5 := branch_data_mut_back parent_branch1
-            let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2) ←
-              arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1 root
-                updates
-            ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
-          else
-            let na := branch_data_mut_back parent_branch1
-            ok (na, cursor1, root, updates, false)
-        let i2 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
-        let i3 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
-        let i4 ← lift (Std.I64.wrapping_sub i2 i3)
-        ok ((arena.RemoveLeafResult.Removed,
-          { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i4 }),
-          arena4, cursor2, root1, updates1)
-    | some parent_entry =>
-      let o2 ← nybbles.nibbles.Nibbles.last head_path
-      let child_nibble ← core.option.Option.expect o2 (toStr "non-root leaf")
-      let parent_branch ← arena.branch_data arena_ parent_entry.index
-      let i ← alloy_trie.mask.TrieMask.count_bits parent_branch.state_mask
-      if i = 2#u8
-      then
-        let bc ←
-          arena.nodes.ArenaSparseNodeBranch.sibling_child parent_branch
-            child_nibble
-        let b ← arena.child_needs_collapse_proof arena_ bc
-        if b
-        then
-          let tmi ← alloy_trie.mask.TrieMask.iter parent_branch.state_mask
-          let (o3, _) ←
-            core.iter.traits.iterator.Iterator.find.default
-              alloy_trie.mask.TrieMaskIter.Insts.CoreIterTraitsIteratorIteratorU8
-              arena.ArenaParallelSparseTrie.remove_leaf.closure.Insts.CoreOpsFunctionFnMutTupleShared6U8Bool
-              tmi child_nibble
-          let sibling_nibble ←
-            core.option.Option.expect o3 (toStr "branch has two children")
-          let sibling_path ←
-            arena.cursor.ArenaCursor.parent_logical_branch_path cursor arena_
-          let sibling_path1 ←
-            nybbles.nibbles.Nibbles.push_unchecked sibling_path sibling_nibble
-          let sibling_path2 ←
-            arena.extend_blinded_branch_path arena_ bc sibling_path1
-          let fb ←
-            arena.ArenaParallelSparseTrie.nibbles_to_padded_b256 sibling_path2
-          let i1 ← nybbles.nibbles.Nibbles.len sibling_path
-          let pvtp ← reth_trie_common.target_v2.ProofV2TargetParent.new i1
-          let scd ←
-            arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
-          ok ((arena.RemoveLeafResult.NeedsProof key fb pvtp, scd), arena_,
-            cursor, root, updates)
-        else
-          let asn ←
-            arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-              arena_ acse.index
-          let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
-          let i1 ← arena.cursor.ArenaCursor.depth cursor
-          if i1 = 0#usize
-          then
-            let (_, arena1) ←
-              arena.node_arena.NodeArena.remove arena_ acse.index
-            let (root1, arena2) ←
-              arena.node_arena.NodeArena.insert arena1
-                (arena.nodes.ArenaSparseNode.EmptyRoot
-                arena.nodes.ArenaSparseNodeState.Dirty)
-            let cursor1 ←
-              arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
-            if removed_was_dirty
-            then
-              ok ((arena.RemoveLeafResult.Removed,
-                {
-                  num_leaves_delta := (-1)#i64,
-                  num_dirty_leaves_delta := (-1)#i64
-                }), arena2, cursor1, root1, updates)
-            else
-              ok ((arena.RemoveLeafResult.Removed,
-                { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64
-                }), arena2, cursor1, root1, updates)
-          else
-            let (_, cursor1, arena1) ←
-              arena.cursor.ArenaCursor.pop cursor arena_
-            let o3 ← arena.cursor.ArenaCursor.head cursor1
-            let parent_entry1 ←
-              core.option.Option.expect o3 (toStr "cursor is non-empty")
-            let child_nibble1 ←
-              core.option.Option.expect o2 (toStr "non-root leaf")
-            let (_, arena2) ←
-              arena.node_arena.NodeArena.remove arena1 acse.index
-            let (_, node_state_mut_back) ←
-              arena.node_state_mut arena2 parent_entry1.index
-            let arena3 :=
-              node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-            let (parent_branch1, branch_data_mut_back) ←
-              arena.branch_data_mut arena3 parent_entry1.index
-            let parent_branch2 ←
-              arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch1
-                child_nibble1
-            let i2 ←
-              alloy_trie.mask.TrieMask.count_bits parent_branch2.state_mask
-            let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
-              if i2 = 1#u8
-              then
-                do
-                let arena5 := branch_data_mut_back parent_branch2
-                let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2)
-                  ←
-                  arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1
-                    root updates
-                ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
-              else
-                let na := branch_data_mut_back parent_branch2
-                ok (na, cursor1, root, updates, false)
-            let i3 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
-            let i4 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
-            let i5 ← lift (Std.I64.wrapping_sub i3 i4)
-            ok ((arena.RemoveLeafResult.Removed,
-              { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i5 }),
-              arena4, cursor2, root1, updates1)
-      else
-        let asn ←
-          arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexIndexArenaSparseNode.index
-            arena_ acse.index
-        let removed_was_dirty ← arena.nodes.ArenaSparseNode.is_dirty asn
-        let i1 ← arena.cursor.ArenaCursor.depth cursor
-        if i1 = 0#usize
-        then
-          let (_, arena1) ←
-            arena.node_arena.NodeArena.remove arena_ acse.index
-          let (root1, arena2) ←
-            arena.node_arena.NodeArena.insert arena1
-              (arena.nodes.ArenaSparseNode.EmptyRoot
-              arena.nodes.ArenaSparseNodeState.Dirty)
-          let cursor1 ←
-            arena.cursor.ArenaCursor.reset cursor arena2 root1 head_path
-          if removed_was_dirty
-          then
-            ok ((arena.RemoveLeafResult.Removed,
-              {
-                num_leaves_delta := (-1)#i64,
-                num_dirty_leaves_delta := (-1)#i64
-              }), arena2, cursor1, root1, updates)
-          else
-            ok ((arena.RemoveLeafResult.Removed,
-              { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := 0#i64 }),
-              arena2, cursor1, root1, updates)
-        else
-          let (_, cursor1, arena1) ←
-            arena.cursor.ArenaCursor.pop cursor arena_
-          let o3 ← arena.cursor.ArenaCursor.head cursor1
-          let parent_entry1 ←
-            core.option.Option.expect o3 (toStr "cursor is non-empty")
-          let child_nibble1 ←
-            core.option.Option.expect o2 (toStr "non-root leaf")
-          let (_, arena2) ←
-            arena.node_arena.NodeArena.remove arena1 acse.index
-          let (_, node_state_mut_back) ←
-            arena.node_state_mut arena2 parent_entry1.index
-          let arena3 :=
-            node_state_mut_back arena.nodes.ArenaSparseNodeState.Dirty
-          let (parent_branch1, branch_data_mut_back) ←
-            arena.branch_data_mut arena3 parent_entry1.index
-          let parent_branch2 ←
-            arena.nodes.ArenaSparseNodeBranch.remove_child parent_branch1
-              child_nibble1
-          let i2 ←
-            alloy_trie.mask.TrieMask.count_bits parent_branch2.state_mask
-          let (arena4, cursor2, root1, updates1, collapse_dirtied_leaf) ←
-            if i2 = 1#u8
-            then
-              do
-              let arena5 := branch_data_mut_back parent_branch2
-              let (collapse_dirtied_leaf1, arena6, cursor3, root2, updates2)
-                ←
-                arena.ArenaParallelSparseTrie.collapse_branch arena5 cursor1
-                  root updates
-              ok (arena6, cursor3, root2, updates2, collapse_dirtied_leaf1)
-            else
-              let na := branch_data_mut_back parent_branch2
-              ok (na, cursor1, root, updates, false)
-          let i3 ← lift (IScalar.cast_fromBool .I64 collapse_dirtied_leaf)
-          let i4 ← lift (IScalar.cast_fromBool .I64 removed_was_dirty)
-          let i5 ← lift (Std.I64.wrapping_sub i3 i4)
-          ok ((arena.RemoveLeafResult.Removed,
-            { num_leaves_delta := (-1)#i64, num_dirty_leaves_delta := i5 }),
-            arena4, cursor2, root1, updates1)
-  | arena.cursor.SeekResult.Blinded => fail panic
-  | arena.cursor.SeekResult.Diverged =>
-    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
-    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
-  | arena.cursor.SeekResult.NoChild _ =>
-    let scd ← arena.SubtrieCounterDeltas.Insts.CoreDefaultDefault.default
-    ok ((arena.RemoveLeafResult.NotFound, scd), arena_, cursor, root, updates)
-  | arena.cursor.SeekResult.RevealedSubtrie => fail panic
-
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2875:12-2878:13
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -5398,7 +5649,7 @@ def
   else ok (done taken)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 0:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2875:12-2878:13
     Visibility: public -/
 @[rust_loop]
 def
@@ -5415,7 +5666,7 @@ def
     (taken, i)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -5446,7 +5697,7 @@ def
     ok (cont (taken1, na1, { atb with updates := o1 }))
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 1:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop]
 def
@@ -5462,7 +5713,7 @@ def
     (taken, na, atb)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 2:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2875:12-2878:13
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -5487,7 +5738,7 @@ def
   else ok (done taken)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 2:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2862:12-2865:13
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2875:12-2878:13
     Visibility: public -/
 @[rust_loop]
 def
@@ -5504,7 +5755,7 @@ def
     (taken, i)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 3:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -5535,7 +5786,7 @@ def
     ok (cont (taken1, na1, { atb with updates := o1 }))
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 3:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop]
 def
@@ -5551,7 +5802,7 @@ def
     (taken, na, atb)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 4:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -5582,7 +5833,7 @@ def
     ok (cont (taken1, na1, { atb with updates := o1 }))
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop 4:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2871:8-2874:9
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2884:8-2887:9
     Visibility: public -/
 @[rust_loop]
 def
@@ -5598,7 +5849,7 @@ def
     (taken, na, atb)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2846:4-2875:5
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2859:4-2888:5
     Visibility: public -/
 def
   arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes
@@ -5646,7 +5897,7 @@ def
           ok { self with upper_arena := na1, buffers := atb }
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::root]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2816:4-2828:5
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2829:4-2841:5
     Visibility: public -/
 def arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root
   (self : arena.ArenaParallelSparseTrie) (new_epoch : traits.TrieNodeEpoch) :
