@@ -638,7 +638,14 @@ where
                 bytecode_hash,
                 authorities,
             } => {
-                let sender_id = self.get_sender_id(transaction.sender());
+                let (sender_id, authority_ids) = if let Some(auths) = authorities {
+                    let mut identifiers = self.identifiers.write();
+                    let sender_id = identifiers.sender_id_or_create(transaction.sender());
+                    let authority_ids = identifiers.sender_ids_or_create(auths);
+                    (sender_id, Some(authority_ids))
+                } else {
+                    (self.get_sender_id(transaction.sender()), None)
+                };
                 let transaction_id = TransactionId::new(sender_id, transaction.nonce());
 
                 // split the valid transaction and the blob sidecar if it has any
@@ -659,7 +666,7 @@ where
                     propagate,
                     timestamp,
                     origin,
-                    authority_ids: authorities.map(|auths| self.get_sender_ids(auths)),
+                    authority_ids,
                 };
 
                 let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
