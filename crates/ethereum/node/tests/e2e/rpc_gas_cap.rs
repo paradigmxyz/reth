@@ -26,6 +26,9 @@ use serde_json::{json, Value};
 /// Gas a caller asks for: far above the cap, far below values that overflow gas arithmetic.
 const REQUESTED_GAS: u64 = 1 << 40;
 
+/// Gas price of the priced shapes: above the base fee, so calls aren't rejected as underpriced.
+const GAS_PRICE: u128 = 20_000_000_000;
+
 /// A caller funded only through a state override.
 const OVERRIDE_FUNDED_CALLER: Address = address!("0x00000000000000000000000000000000000c0ffe");
 
@@ -221,8 +224,10 @@ impl Shape {
         match self {
             Self::ExplicitGas => request.from(funded).gas_limit(REQUESTED_GAS),
             Self::BlockGasLimit => request.from(funded),
-            Self::GasPriceWithOverrides => request.from(OVERRIDE_FUNDED_CALLER).gas_price(1),
-            Self::GasPrice => request.from(funded).gas_price(1),
+            Self::GasPriceWithOverrides => {
+                request.from(OVERRIDE_FUNDED_CALLER).gas_price(GAS_PRICE)
+            }
+            Self::GasPrice => request.from(funded).gas_price(GAS_PRICE),
         }
     }
 

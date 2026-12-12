@@ -372,6 +372,9 @@ pub enum EthTxEnvError {
     /// EIP-7702 transaction has no call target.
     #[error("EIP-7702 authorization list has invalid fields")]
     AuthorizationListInvalidFields,
+    /// EIP-1559 fee fields are set before London.
+    #[error("maxFeePerGas and maxPriorityFeePerGas are not valid before London is active")]
+    DynamicFeesBeforeLondon,
 }
 
 impl<Env> TryIntoTxEnv<RecoveredTxEnvelope, Env> for TransactionRequest
@@ -418,6 +421,13 @@ pub fn normalize_transaction_request(
         return Err(crate::CallFeesError::BlobTransactionMissingBlobHashes.into())
     }
     let input = request.input.clone().try_into_unique_input()?;
+    // As in geth, the fork check comes before the fee checks: before London the fee fields
+    // describe no transaction, whatever their values.
+    if (request.max_fee_per_gas.is_some() || request.max_priority_fee_per_gas.is_some()) &&
+        !evm_env.spec_id().into().enables(evm2::SpecId::LONDON)
+    {
+        return Err(EthTxEnvError::DynamicFeesBeforeLondon)
+    }
     let fees = CallFees::ensure_fees(
         request.gas_price.map(U256::from),
         request.max_fee_per_gas.map(U256::from),
@@ -530,21 +540,27 @@ fn transaction_request_to_evm2(
             max_fee_per_blob_gas: max_fee_per_blob_gas.unwrap_or_default().saturating_to(),
             input,
         })),
-        TxType::Eip7702 => TxEnvelope::Eip7702(
-            TxEip7702 {
-                chain_id,
-                nonce,
-                gas_limit,
-                max_fee_per_gas: gas_price,
-                max_priority_fee_per_gas,
-                to: to.to().copied().ok_or(EthTxEnvError::AuthorizationListInvalidFields)?,
-                value,
-                access_list,
-                authorization_list: authorization_list.unwrap_or_default(),
-                input,
+        TxType::Eip7702 => {
+            // No transaction type carries both blobs and an authorization list.
+            if blob_versioned_hashes.is_some() {
+                return Err(EthTxEnvError::AuthorizationListInvalidFields)
             }
-            .into(),
-        ),
+            TxEnvelope::Eip7702(
+                TxEip7702 {
+                    chain_id,
+                    nonce,
+                    gas_limit,
+                    max_fee_per_gas: gas_price,
+                    max_priority_fee_per_gas,
+                    to: to.to().copied().ok_or(EthTxEnvError::AuthorizationListInvalidFields)?,
+                    value,
+                    access_list,
+                    authorization_list: authorization_list.unwrap_or_default(),
+                    input,
+                }
+                .into(),
+            )
+        }
     };
     Ok(Recovered::new_unchecked(tx, caller))
 }

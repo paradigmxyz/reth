@@ -557,8 +557,10 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             }
 
             if request.as_ref().gas_limit().is_none() {
+                // Estimate at the latest block the fee defaults come from, keeping its number and
+                // base fee together. Matches geth's `setDefaults`.
                 let estimated_gas = self
-                    .estimate_gas_at(request.clone(), BlockId::pending(), EvmOverrides::default())
+                    .estimate_gas_at(request.clone(), BlockId::latest(), EvmOverrides::default())
                     .await?;
                 request.as_mut().set_gas_limit(estimated_gas.to());
             }
@@ -623,13 +625,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().populate_blob_hashes();
             }
 
-            if request.as_ref().gas_limit().is_none() {
-                let estimated_gas = self
-                    .estimate_gas_at(request.clone(), BlockId::pending(), EvmOverrides::default())
-                    .await?;
-                request.as_mut().set_gas_limit(estimated_gas.to());
-            }
-
+            // Fill the fees before estimating, as geth's setDefaults does: the estimate validates
+            // the fees, and an omitted fee cap would count as zero, below a supplied tip.
             if request.as_ref().gas_price().is_none() {
                 let tip = if let Some(tip) = request.as_ref().max_priority_fee_per_gas() {
                     tip
@@ -650,6 +647,15 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                     // `base_fee + min(tip, max_fee_per_gas - base_fee)`.
                     request.as_mut().set_max_fee_per_gas(base_fee as u128 * 2 + tip);
                 }
+            }
+
+            if request.as_ref().gas_limit().is_none() {
+                // Estimate at the latest block the fee defaults come from, keeping its number and
+                // base fee together. Matches geth's `setDefaults`.
+                let estimated_gas = self
+                    .estimate_gas_at(request.clone(), BlockId::latest(), EvmOverrides::default())
+                    .await?;
+                request.as_mut().set_gas_limit(estimated_gas.to());
             }
 
             let tx = self.converter().build_simulate_v1_transaction(request)?;
