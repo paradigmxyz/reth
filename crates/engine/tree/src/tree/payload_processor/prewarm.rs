@@ -190,7 +190,7 @@ where
             {
                 let pool = WorkerStatefulPool::new(pool);
                 let pool = &pool;
-                // Limit all extra execution per block to one Osaka-sized transaction. This is
+                // Limit extra execution per round to one Osaka-sized transaction. This is
                 // a scheduling budget, independent of the actual fork's validation rules.
                 let mut probe_budget = MAX_TX_GAS_LIMIT_OSAKA;
                 // Only use factories that support isolated execution. This capability is
@@ -504,53 +504,71 @@ where
             return
         }
         let mut misses = Vec::new();
-        ctx.with_probe_db(pool, |source| {
-            let db =
-                storage_probe::StorageProbe::new(source, saved.cache(), &mut misses, &cancelled);
-            let env =
-                ctx.env.evm_env.clone().with_nonce_check_disabled().with_balance_check_disabled();
-            let mut probe =
-                ctx.evm_config.clone().with_jit_support_enabled(false).evm_with_env(db, env);
-            let (tx_env, _) = tx.into_parts();
-            if let Err(err) = probe.transact_and_discard(&tx_env, |_| ()) {
-                trace!(
-                    target: "engine::tree::payload_processor::prewarm",
-                    %err, index, "Storage probe stopped"
+        let (tx_env, _) = tx.into_parts();
+        let mut remaining = storage_probe::MAX_MISSES;
+        for round in 0..storage_probe::MAX_ROUNDS {
+            misses.clear();
+            ctx.with_probe_db(pool, |source| {
+                let db = storage_probe::StorageProbe::new(
+                    source,
+                    saved.cache(),
+                    &mut misses,
+                    &cancelled,
+                    remaining,
                 );
-            }
-        });
-        if cancelled() || misses.is_empty() {
-            return
-        }
-        // Release the worker's thread-local EVM before yielding to other Rayon tasks.
-        misses.sort_unstable();
-        misses.dedup();
-        trace!(
-            target: "engine::tree::payload_processor::prewarm",
-            index, slots = misses.len(), "Prefetching probed storage"
-        );
-        let span = Span::current();
-        // Acquire the worker and clear its overlay once per batch, not once per key.
-        let batch_size = misses.len().div_ceil(pool.current_num_threads());
-        misses.par_chunks(batch_size).for_each(|batch| {
-            if cancelled() {
-                return
-            }
-            let _enter = span.enter();
-            ctx.with_probe_db(pool, |db| {
-                for (address, key) in batch {
-                    if cancelled() {
-                        break
-                    }
-                    if let Err(err) = db.get_storage(address, key) {
-                        trace!(
-                            target: "engine::tree::payload_processor::prewarm",
-                            %err, index, "Storage prefetch failed"
-                        );
-                    }
+                let env = ctx
+                    .env
+                    .evm_env
+                    .clone()
+                    .with_nonce_check_disabled()
+                    .with_balance_check_disabled();
+                let mut probe =
+                    ctx.evm_config.clone().with_jit_support_enabled(false).evm_with_env(db, env);
+                if let Err(err) = probe.transact_and_discard(&tx_env, |_| ()) {
+                    trace!(
+                        target: "engine::tree::payload_processor::prewarm",
+                        %err, index, "Storage probe stopped"
+                    );
                 }
             });
-        });
+            if cancelled() || misses.is_empty() {
+                return
+            }
+            // Release the worker's thread-local EVM before yielding to other Rayon tasks.
+            misses.sort_unstable();
+            misses.dedup();
+            trace!(
+                target: "engine::tree::payload_processor::prewarm",
+                index, round, count = misses.len(), "Prefetching probed reads"
+            );
+            let span = Span::current();
+            // Acquire the worker and clear its overlay once per batch, not once per key.
+            let batch_size = misses.len().div_ceil(pool.current_num_threads());
+            misses.par_chunks(batch_size).for_each(|batch| {
+                if cancelled() {
+                    return
+                }
+                let _enter = span.enter();
+                ctx.with_probe_db(pool, |db| {
+                    for miss in batch {
+                        if cancelled() {
+                            break
+                        }
+                        if let Err(err) = miss.fetch(db) {
+                            trace!(
+                                target: "engine::tree::payload_processor::prewarm",
+                                %err, index, "Storage prefetch failed"
+                            );
+                        }
+                    }
+                });
+            });
+            remaining -= misses.len();
+            if remaining == 0 || cancelled() {
+                return
+            }
+            // Reexecute with the newly fetched parent values to discover dependent reads.
+        }
     }
 
     /// Saves the warmed cache in `self.execution_cache` after prewarming completes.
