@@ -31,6 +31,8 @@ import RethTrieSparse.Spec.ProofPath
 import RethTrieSparse.Spec.ProofOrder
 import RethTrieSparse.Spec.ProofPair
 import RethTrieSparse.Spec.RevealLoop
+import RethTrieSparse.Spec.Cut
+import RethTrieSparse.Spec.Marks
 
 /-! # The trust base of every theorem
 
@@ -399,3 +401,19 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.reveal_nodes_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
 #guard_msgs (whitespace := lax) in
 #print axioms reveal_nodes_root
+
+/-- info: 'reth_trie_sparse.spec.remove_pruned_node_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms remove_pruned_node_spec
+
+/-- info: 'reth_trie_sparse.spec.remove_pruned_node_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms remove_pruned_node_root
+
+/-- info: 'reth_trie_sparse.spec.adopt_blinded_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms adopt_blinded_spec
+
+/-- info: 'reth_trie_sparse.spec.mark_spec' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms mark_spec

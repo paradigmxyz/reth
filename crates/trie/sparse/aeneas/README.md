@@ -112,6 +112,18 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
 - `reveal_nodes_root`: at the empty base path with 64-nibble keys, hashing the returned arena,
   index and buffers gives EthLib's root of the same completed entries.
 
+### Pruning
+
+- `remove_pruned_node_spec`, `remove_pruned_node_root` (`Spec/Cut.lean`): cutting a cached
+  non-root child replaces the correct branch slot with a fresh handle to the same reference.
+  If the child is an extension, its revealed backing branch is freed too. The parent remains
+  on the cursor, the live nodes keep their images and caches, and the root is still EthLib's
+  root of the original entries. This needs a valid cursor, a forest with unique child indices
+  and parents, no embedded subtries, and space for the extra reference.
+- `adopt_blinded_spec` and `mark_spec` (`Spec/Marks.lean`): adoption moves the side table and
+  its free list without moving the source nodes. The new bitmap is empty; marking a handle
+  sets exactly its untagged bit, including when the bitmap has to grow.
+
 ### Leaf updates and deletions
 
 `Spec/Upd*.lean` prove `update_leaves` and its composition with `root`. `Upd t t' k v` says that `t'` holds the
@@ -235,7 +247,7 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
-- The pruning loops are extracted, not yet proved.
+- The subtrie copying loop in `prune` is extracted, not yet proved.
 - Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
   canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
 - `NodeArena::iter`, `iter_mut` and `sweep_blinded`:
@@ -274,4 +286,5 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `Spec/Blind.lean`, `SparseView.lean`, `SparseFrame.lean` | hidden edges and completed images |
 | `Spec/Decode.lean`, `Hydrate.lean`, `Reveal.lean` | decoding and opening a proof node |
 | `Spec/ProofPath.lean` … `RevealLoop.lean` | prefix order and the reveal batch |
+| `Spec/Cut.lean`, `Marks.lean` | pruning a cached edge and marking live handles |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

@@ -274,10 +274,11 @@ theorem drain_node_spec (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h
 /-- Every free slot is on the free list. -/
 def Tight (a : Arena) : Prop := ∀ i : Nat, a.nodes.val[i]? = some .Free → i ∈ a.free.val.map (·.val)
 
-theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) :
+theorem remove_sizes (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) :
     ∃ a', arena.node_arena.NodeArena.remove a idx = ok (nodesView a idx.val, a') ∧ Wf a' ∧
       nodesView a' = Function.update (nodesView a) idx.val none ∧
-      blindedView a' = blindedView a ∧ (Tight a → Tight a') ∧ a'.nodes.val.length = a.nodes.val.length := by
+      blindedView a' = blindedView a ∧ (Tight a → Tight a') ∧
+      a'.nodes.val.length = a.nodes.val.length ∧ a'.blinded = a.blinded := by
   obtain ⟨u, hu, huv⟩ := Index.get_spec idx
   have hsl : a.nodes.slice[u]? = a.nodes.val[idx.val]? := by rw [← huv]; rfl
   have hbackv : ∀ o, ({ slice := a.nodes.slice.set_opt u o } : alloc.vec.Vec Node).val =
@@ -309,7 +310,7 @@ theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) 
       have : ({ slice := a.nodes.slice.set_opt u none } : alloc.vec.Vec Node) = a.nodes :=
         alloc.vec.Vec.ext _ _ (by rw [hbackv, set_opt_none])
       rw [this, arena_eta]
-    refine ⟨a, by simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, hv, ha], hwf, ?_, rfl, id, rfl⟩
+    refine ⟨a, by simp only [mk_nodes, mk_free, mk_blinded, mk_blinded_free, hv, ha], hwf, ?_, rfl, id, rfl, rfl⟩
     funext j; by_cases hj : j = idx.val <;> simp [Function.update, hj, hv]
   · have hlt : idx.val < a.nodes.val.length := (List.getElem?_eq_some_iff.mp hx).1
     have hset : ({ slice := a.nodes.slice.set_opt u (some .Free) } : alloc.vec.Vec Node) =
@@ -328,7 +329,7 @@ theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) 
           obtain ⟨hl', he'⟩ := List.getElem?_eq_some_iff.mp hx
           rw [← he']; exact List.set_getElem_self hl'
         rw [this, arena_eta]
-      refine ⟨a, by simp [hv, ha], hwf, ?_, rfl, id, rfl⟩
+      refine ⟨a, by simp [hv, ha], hwf, ?_, rfl, id, rfl, rfl⟩
       funext j; by_cases hj : j = idx.val <;> simp [Function.update, hj, hv]
     · have hnf : isFree n = false := by simpa using hn
       have hv : nodesView a idx.val = some n := nodesView_some.mpr ⟨hx, hnf⟩
@@ -336,7 +337,7 @@ theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) 
       have hnl := hwf.nodes_le
       obtain ⟨v, hpush, hvv⟩ := push_ex a.free idx (by simp [U32.max, U32.numBits]; omega)
       have hulen : u.val < a.nodes.val.length := by rw [huv]; exact hlt
-      refine ⟨(arena.node_arena.NodeArena.mk (alloc.vec.Vec.set a.nodes u .Free) (v) (a.blinded) (a.blinded_free)), ?_, ?_, ?_, rfl, ?_, by simp⟩
+      refine ⟨(arena.node_arena.NodeArena.mk (alloc.vec.Vec.set a.nodes u .Free) (v) (a.blinded) (a.blinded_free)), ?_, ?_, ?_, rfl, ?_, by simp, rfl⟩
       · rw [hv, ← hset]
         cases n <;> simp_all [isFree]
       · obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hwf
@@ -368,6 +369,13 @@ theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) 
         by_cases he : i = u.val
         · right; simp [he, huv]
         · left; rw [List.getElem?_set_ne (Ne.symm he)] at hi; exact ht i hi
+
+theorem remove_spec_len (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) :
+    ∃ a', arena.node_arena.NodeArena.remove a idx = ok (nodesView a idx.val, a') ∧ Wf a' ∧
+      nodesView a' = Function.update (nodesView a) idx.val none ∧
+      blindedView a' = blindedView a ∧ (Tight a → Tight a') ∧ a'.nodes.val.length = a.nodes.val.length := by
+  obtain ⟨b, he, hw, hv, hb, ht, hl, -⟩ := remove_sizes a idx hwf
+  exact ⟨b, he, hw, hv, hb, ht, hl⟩
 
 theorem remove_spec (a : Arena) (idx : arena.node_arena.Index) (hwf : Wf a) :
     ∃ a', arena.node_arena.NodeArena.remove a idx = ok (nodesView a idx.val, a') ∧ Wf a' ∧

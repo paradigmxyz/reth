@@ -42,3 +42,5 @@ import RethTrieSparse.Spec.ProofPath
 import RethTrieSparse.Spec.ProofOrder
 import RethTrieSparse.Spec.ProofPair
 import RethTrieSparse.Spec.RevealLoop
+import RethTrieSparse.Spec.Cut
+import RethTrieSparse.Spec.Marks
