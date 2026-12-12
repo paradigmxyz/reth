@@ -32,12 +32,11 @@
 //!   the root it computes after any sequence of updates is the MPT reference of the updated trie.
 //! - A subtrie's `update_leaves` (`apply_leaf_updates`) and hashing keep `sub_inv`: the subtrie is
 //!   a labelled tree rooted at its path, every leaf is complete and the cache is coherent. So the
-//!   update → hash cycle can repeat any number of times. Trusted around it: the
-//!   key and parent of each proof request, the runtime room check `assert_room`, and the caller's
-//!   promise that every update path is 64 nibbles long and starts with the subtrie's path.
-//!   `sub_inv` is assumed, not proven, for new subtries and after the sweep that ends a prune;
-//!   revealing keeps it (below). The upper trie's wrapping and unwrapping of subtries is not
-//!   covered (see below).
+//!   update → hash cycle can repeat any number of times. Trusted around it: the key and parent of
+//!   each proof request, the runtime room check `assert_room`, and the caller's promise that every
+//!   update path is 64 nibbles long and starts with the subtrie's path. `sub_inv` is assumed, not
+//!   proven, for new subtries and after the sweep that ends a prune; revealing keeps it (below).
+//!   The upper trie's wrapping and unwrapping of subtries is not covered (see below).
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it

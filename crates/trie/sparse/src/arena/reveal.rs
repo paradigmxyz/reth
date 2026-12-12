@@ -37,7 +37,9 @@ use {
         update_proofs::{
             lemma_drained_sub, lemma_reset_inv, lemma_sub_canon, sub_inv, upd_inv_some as _upd,
         },
-        update_proofs::{lemma_real_shape, lemma_upd_wit, real_nodes, seek_found, upd_inv_some, upd_wit},
+        update_proofs::{
+            lemma_real_shape, lemma_upd_wit, real_nodes, seek_found, upd_inv_some, upd_wit,
+        },
     },
     crate::verus::trace,
     alloy_trie::verus::{
