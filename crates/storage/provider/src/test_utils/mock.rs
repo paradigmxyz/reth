@@ -15,7 +15,7 @@ use alloy_consensus::{
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{
     keccak256,
-    map::{AddressMap, B256Map, HashMap},
+    map::{AddressMap, B256Map, B256Set, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -91,6 +91,10 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     snap_state_range_available: Arc<AtomicBool>,
     /// Number of snap state range view resolutions.
     snap_state_range_resolutions: Arc<AtomicUsize>,
+    /// Snap state roots whose views rebuild trie history, until one is resolved.
+    snap_state_unbuilt_roots: Arc<Mutex<B256Set>>,
+    /// Snap state roots rebuilt so far, in order.
+    snap_state_rebuilds: Arc<Mutex<Vec<B256>>>,
     /// Account range returned to snap handler tests.
     snap_account_range: Arc<Mutex<MockAccountRange>>,
     /// Storage roots returned to snap handler tests, keyed by hashed address.
@@ -145,6 +149,8 @@ where
             snap_state_reads_fail: self.snap_state_reads_fail.clone(),
             snap_state_range_available: self.snap_state_range_available.clone(),
             snap_state_range_resolutions: self.snap_state_range_resolutions.clone(),
+            snap_state_unbuilt_roots: self.snap_state_unbuilt_roots.clone(),
+            snap_state_rebuilds: self.snap_state_rebuilds.clone(),
             snap_account_range: self.snap_account_range.clone(),
             snap_storage_roots: self.snap_storage_roots.clone(),
             snap_storage_ranges: self.snap_storage_ranges.clone(),
@@ -177,6 +183,8 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             snap_state_reads_fail: Default::default(),
             snap_state_range_available: Default::default(),
             snap_state_range_resolutions: Default::default(),
+            snap_state_unbuilt_roots: Default::default(),
+            snap_state_rebuilds: Default::default(),
             snap_account_range: Default::default(),
             snap_storage_roots: Default::default(),
             snap_storage_ranges: Default::default(),
@@ -243,6 +251,16 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
     /// Returns the number of snap state range view resolutions.
     pub fn snap_state_range_resolutions(&self) -> usize {
         self.snap_state_range_resolutions.load(Ordering::Relaxed)
+    }
+
+    /// Makes views of `state_root` rebuild trie history for snap handler tests.
+    pub fn set_snap_state_unbuilt(&self, state_root: B256) {
+        self.snap_state_unbuilt_roots.lock().insert(state_root);
+    }
+
+    /// Returns the snap state roots rebuilt so far, in order.
+    pub fn snap_state_rebuilds(&self) -> Vec<B256> {
+        self.snap_state_rebuilds.lock().clone()
     }
 
     /// Sets the account proof returned to snap handler tests.
@@ -366,6 +384,8 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             snap_state_reads_fail: self.snap_state_reads_fail,
             snap_state_range_available: self.snap_state_range_available,
             snap_state_range_resolutions: self.snap_state_range_resolutions,
+            snap_state_unbuilt_roots: self.snap_state_unbuilt_roots,
+            snap_state_rebuilds: self.snap_state_rebuilds,
             snap_account_range: self.snap_account_range,
             snap_storage_roots: self.snap_storage_roots,
             snap_storage_ranges: self.snap_storage_ranges,
@@ -412,13 +432,20 @@ where
     T::Block: Clone,
     ChainSpec: Send + Sync + 'static,
 {
-    fn state_range_provider(&self, _state_root: B256) -> ProviderResult<Option<StateRangeView>> {
+    fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.snap_state_range_resolutions.fetch_add(1, Ordering::Relaxed);
+        if self.snap_state_unbuilt_roots.lock().remove(&state_root) {
+            self.snap_state_rebuilds.lock().push(state_root);
+        }
         self.ensure_snap_state_reads_succeed()?;
         if !self.snap_state_range_available.load(Ordering::Relaxed) {
             return Ok(None)
         }
         Ok(Some(Box::new(self.clone())))
+    }
+
+    fn state_range_rebuild_required(&self, state_root: B256) -> ProviderResult<bool> {
+        Ok(self.snap_state_unbuilt_roots.lock().contains(&state_root))
     }
 }
 

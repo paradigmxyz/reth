@@ -36,7 +36,7 @@ use reth_storage_api::{
     StorageRangeResult,
 };
 use reth_storage_errors::provider::ProviderResult;
-use reth_storage_overlay::{OverlayStateProvider, OwnedProvider};
+use reth_storage_overlay::{OverlayBuilder, OverlayStateProvider, OwnedProvider};
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedCursorFactory},
     metrics::TrieRootMetrics,
@@ -148,17 +148,32 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
         provider.state_by_hash(block_hash, true).map(Some)
     }
 
-    /// Resolves `state_root` into a range view over `provider`'s snapshot and the in-memory blocks
-    /// tracked when its transaction opened, preferring a canonical block of that snapshot with that
-    /// root over the persisted-history fallback.
-    ///
-    /// The snap attempt is read from `provider` too, so a bootstrap committing after the snapshot
-    /// was taken can't slip its downloads past the check.
+    /// Resolves `state_root` into a range view over `provider`'s snapshot, see
+    /// [`Self::state_range_overlay_builder`].
     fn state_range_view(
         &self,
         provider: ConsistentProvider<N>,
         state_root: B256,
     ) -> ProviderResult<Option<StateRangeView>> {
+        let Some(overlay_builder) = self.state_range_overlay_builder(&provider, state_root)? else {
+            return Ok(None)
+        };
+        Ok(Some(Box::new(HistoricalStateRangeView {
+            provider: provider.into_overlay_provider(overlay_builder),
+        })))
+    }
+
+    /// Resolves `state_root` into an overlay builder for `provider`'s snapshot and the in-memory
+    /// blocks tracked when its transaction opened, preferring a canonical block of that snapshot
+    /// with that root over the persisted-history fallback.
+    ///
+    /// The snap attempt is read from `provider` too, so a bootstrap committing after the snapshot
+    /// was taken can't slip its downloads past the check.
+    fn state_range_overlay_builder(
+        &self,
+        provider: &ConsistentProvider<N>,
+        state_root: B256,
+    ) -> ProviderResult<Option<OverlayBuilder<N::Primitives>>> {
         let database_provider = provider.database_provider();
         if database_provider.snap_attempt()?.is_some_and(|attempt| !attempt.is_verified()) {
             return Ok(None)
@@ -192,14 +207,12 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
             }
         };
         // Peers choose the root, so its reverts stay out of the cache the engine shares.
-        Ok(Some(Box::new(HistoricalStateRangeView {
-            provider: provider.into_overlay_provider(
-                self.database
-                    .overlay_manager()
-                    .overlay_builder(block_hash)
-                    .without_trie_revert_caching(),
-            ),
-        })))
+        Ok(Some(
+            self.database
+                .overlay_manager()
+                .overlay_builder(block_hash)
+                .with_bounded_trie_revert_caching(),
+        ))
     }
 }
 
@@ -240,6 +253,14 @@ impl<N: ProviderNodeTypes> StateRangeProviderFactory for BlockchainProvider<N> {
     /// `Execution` checkpoint is ahead of `Finish`.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.state_range_view(self.consistent_provider()?, state_root)
+    }
+
+    fn state_range_rebuild_required(&self, state_root: B256) -> ProviderResult<bool> {
+        let provider = self.consistent_provider()?;
+        let Some(overlay_builder) = self.state_range_overlay_builder(&provider, state_root)? else {
+            return Ok(false)
+        };
+        overlay_builder.requires_bounded_trie_reverts(provider.database_provider())
     }
 }
 
@@ -4167,10 +4188,14 @@ mod tests {
         // Resolving the anchor root must revert the later account and storage changes; state B
         // must not leak into the response.
         let provider = BlockchainProvider::new(factory)?;
+        assert!(!provider.state_range_rebuild_required(state_b_root)?);
+        assert!(provider.state_range_rebuild_required(anchor_root)?);
         let state =
             provider.state_range_provider(anchor_root)?.expect("retained root must resolve");
         let range = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
         assert_eq!(range.items, vec![(hashed_address, account_a)]);
+        // The first read rebuilt the reverts, which later views reuse.
+        assert!(!provider.state_range_rebuild_required(anchor_root)?);
 
         let storage_range = state
             .storage_range(hashed_address, B256::ZERO, B256::repeat_byte(0xff), 10_000)?

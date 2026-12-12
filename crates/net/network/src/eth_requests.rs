@@ -765,14 +765,23 @@ where
 /// At most [`MAX_CONCURRENT_STATE_RANGE_REQUESTS`] run at once, one per peer. A request that can't
 /// start waits in a queue of at most [`MAX_QUEUED_STATE_RANGE_REQUESTS`], one place per peer, for
 /// at most [`STATE_RANGE_REQUEST_QUEUE_TIMEOUT`].
+///
+/// A request whose root must be rebuilt first, which takes seconds, waits outside the slots while
+/// the root is rebuilt on its own task, one at a time, and is then served.
 #[derive(Debug, Default)]
 struct StateRangeRequests {
-    /// Requests being served on blocking tasks, with the peer each belongs to.
-    tasks: Vec<(PeerId, JoinHandle<()>)>,
+    /// Requests being served on blocking tasks, with their peer. A task returns its request if the
+    /// root must be rebuilt first.
+    tasks: Vec<(PeerId, JoinHandle<Option<IncomingStateRangeRequest>>)>,
     /// Requests waiting for a slot in `tasks`, oldest first.
     queue: VecDeque<IncomingStateRangeRequest>,
     /// Wakes the handler when the oldest queued request times out.
     queue_timeout: Option<Pin<Box<Sleep>>>,
+    /// Roots to rebuild, oldest first, with the requests waiting on each, at most one per peer.
+    /// The front one is being rebuilt.
+    rebuilds: VecDeque<(B256, Vec<IncomingStateRangeRequest>)>,
+    /// Rebuilds the front of `rebuilds` on a blocking task.
+    rebuild: Option<JoinHandle<()>>,
 }
 
 impl StateRangeRequests {
@@ -821,19 +830,114 @@ impl StateRangeRequests {
     where
         C: StateRangeProviderFactory + Clone + Send + 'static,
     {
-        let IncomingStateRangeRequest { peer_id, request, response, .. } = incoming;
+        let peer_id = incoming.peer_id;
         let client = client.clone();
         let span = Span::current();
         let task = reth_concurrency::_async::task::spawn_blocking(move || {
             let _guard = span.enter();
-            let empty = request.empty_response();
-            let result = request.serve(&client).unwrap_or_else(|error| {
-                debug!(target: "net::snap", %error, "failed to serve state range");
-                empty
-            });
-            let _ = response.send(Ok(result));
+            let result = match incoming.request.serve(&client) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Some(incoming),
+                Err(error) => {
+                    debug!(target: "net::snap", %error, "failed to serve state range");
+                    incoming.request.empty_response()
+                }
+            };
+            let _ = incoming.response.send(Ok(result));
+            None
         });
         self.tasks.push((peer_id, task));
+    }
+
+    /// Makes `incoming` wait for its root to be rebuilt, queuing the root if it isn't yet.
+    ///
+    /// Answers it empty if its peer already waits on a rebuild, or the root would not fit.
+    fn wait_for_rebuild(
+        &mut self,
+        incoming: IncomingStateRangeRequest,
+        metrics: &EthRequestHandlerMetrics,
+    ) {
+        self.remove_abandoned_rebuilds();
+        let root_hash = incoming.request.root_hash();
+        let queued = self.rebuilds.iter().position(|(root, _)| *root == root_hash);
+        if self
+            .rebuilds
+            .iter()
+            .flat_map(|(_, waiting)| waiting)
+            .any(|waiting| waiting.peer_id == incoming.peer_id) ||
+            (queued.is_none() && self.rebuilds.len() >= MAX_QUEUED_STATE_RANGE_REQUESTS)
+        {
+            debug!(
+                target: "net::snap",
+                peer_id=?incoming.peer_id,
+                %root_hash,
+                "state range rebuild not queued"
+            );
+            return incoming.reply_empty(metrics)
+        }
+        match queued {
+            Some(index) => self.rebuilds[index].1.push(incoming),
+            None => self.rebuilds.push_back((root_hash, vec![incoming])),
+        }
+    }
+
+    /// Drops waiting requests whose peer has gone, and the queued roots left without any, except
+    /// the front one, which is being rebuilt.
+    fn remove_abandoned_rebuilds(&mut self) {
+        for (_, waiting) in &mut self.rebuilds {
+            waiting.retain(|incoming| !incoming.response.is_closed());
+        }
+        let mut index = 0;
+        self.rebuilds.retain(|(_, waiting)| {
+            index += 1;
+            index == 1 || !waiting.is_empty()
+        });
+    }
+
+    /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
+    /// finishes.
+    fn poll_rebuild<C>(&mut self, cx: &mut Context<'_>, client: &C)
+    where
+        C: StateRangeProviderFactory + Clone + Send + 'static,
+    {
+        loop {
+            if let Some(task) = &mut self.rebuild {
+                let Poll::Ready(result) = Pin::new(task).poll(cx) else { return };
+                if let Err(error) = result {
+                    error!(target: "net::snap", %error, "state range rebuild task failed");
+                }
+                self.rebuild = None;
+                // Waiting requests go to the front of the queue, as served from the rebuilt root.
+                let waiting = self.rebuilds.pop_front().map(|(_, waiting)| waiting);
+                for incoming in waiting.into_iter().flatten().rev() {
+                    self.queue.push_front(IncomingStateRangeRequest {
+                        received: Instant::now(),
+                        ..incoming
+                    });
+                }
+            }
+            let Some(&(root_hash, _)) = self.rebuilds.front() else { return };
+            let client = client.clone();
+            let span = Span::current();
+            self.rebuild = Some(reth_concurrency::_async::task::spawn_blocking(move || {
+                let _guard = span.enter();
+                // The first read of a view rebuilds its trie history, which is retained for the
+                // views of later requests.
+                let rebuilt = client.state_range_provider(root_hash).and_then(|state| {
+                    state.map_or(Ok(()), |state| {
+                        state.account_range(B256::ZERO, B256::ZERO, 0).map(drop)
+                    })
+                });
+                if let Err(error) = rebuilt {
+                    debug!(
+                        target: "net::snap",
+                        %error,
+                        %root_hash,
+                        "failed to rebuild state range"
+                    );
+                }
+            }));
+        }
     }
 
     /// Drops queued requests whose peer has gone, and answers empty those that waited longer than
@@ -857,9 +961,11 @@ impl StateRangeRequests {
         }
     }
 
-    /// Frees the slots of finished tasks and starts queued requests, oldest first, in their place.
+    /// Frees the slots of finished tasks and starts queued requests, oldest first, in their place,
+    /// and advances the rebuilds.
     ///
-    /// Registers `cx` to be woken when a task finishes or the oldest queued request times out.
+    /// Registers `cx` to be woken when a task or rebuild finishes, or the oldest queued request
+    /// times out.
     fn poll<C>(&mut self, cx: &mut Context<'_>, client: &C, metrics: &EthRequestHandlerMetrics)
     where
         C: StateRangeProviderFactory + Clone + Send + 'static,
@@ -868,15 +974,23 @@ impl StateRangeRequests {
         // after the queue timeout fires so that it is armed for the next request.
         loop {
             self.remove_stale(metrics);
+            let mut waiting = Vec::new();
             self.tasks.retain_mut(|(_, task)| match Pin::new(task).poll(cx) {
                 Poll::Pending => true,
                 Poll::Ready(result) => {
-                    if let Err(error) = result {
-                        error!(target: "net::snap", %error, "state range task failed");
+                    match result {
+                        Ok(incoming) => waiting.extend(incoming),
+                        Err(error) => {
+                            error!(target: "net::snap", %error, "state range task failed")
+                        }
                     }
                     false
                 }
             });
+            for incoming in waiting {
+                self.wait_for_rebuild(incoming, metrics);
+            }
+            self.poll_rebuild(cx, client);
 
             let mut spawned = false;
             let mut index = 0;
@@ -957,16 +1071,31 @@ impl StateRangeRequest {
         }
     }
 
-    /// Serves the range from `client`.
-    fn serve(self, client: &impl StateRangeProviderFactory) -> ProviderResult<SnapResponse> {
+    /// Returns the state root the range is requested at.
+    const fn root_hash(&self) -> B256 {
         match self {
+            Self::Account(req) => req.root_hash,
+            Self::Storage(req) => req.root_hash,
+        }
+    }
+
+    /// Serves the range from `client`, or returns `None` if the root's trie history must be
+    /// rebuilt first.
+    fn serve(
+        &self,
+        client: &impl StateRangeProviderFactory,
+    ) -> ProviderResult<Option<SnapResponse>> {
+        if client.state_range_rebuild_required(self.root_hash())? {
+            return Ok(None)
+        }
+        Ok(Some(match self {
             Self::Account(req) => {
-                Self::serve_account_range(client, req).map(SnapResponse::AccountRange)
+                SnapResponse::AccountRange(Self::serve_account_range(client, req)?)
             }
             Self::Storage(req) => {
-                Self::serve_storage_ranges(client, req).map(SnapResponse::StorageRanges)
+                SnapResponse::StorageRanges(Self::serve_storage_ranges(client, req)?)
             }
-        }
+        }))
     }
 
     /// Serves a `GetAccountRange` request via [`StateRangeProviderFactory`].
@@ -977,7 +1106,7 @@ impl StateRangeRequest {
     /// trie, in which case no proof is needed.
     fn serve_account_range(
         client: &impl StateRangeProviderFactory,
-        req: GetAccountRangeMessage,
+        req: &GetAccountRangeMessage,
     ) -> ProviderResult<AccountRangeMessage> {
         let empty = AccountRangeMessage {
             request_id: req.request_id,
@@ -1018,7 +1147,7 @@ impl StateRangeRequest {
     /// looked up again.
     fn serve_storage_ranges(
         client: &impl StateRangeProviderFactory,
-        req: GetStorageRangesMessage,
+        req: &GetStorageRangesMessage,
     ) -> ProviderResult<StorageRangesMessage> {
         let empty = StorageRangesMessage {
             request_id: req.request_id,
@@ -1744,6 +1873,7 @@ mod tests {
             peer_id,
             reth_concurrency::_async::spawn(async move {
                 let _ = released.await;
+                None
             }),
         ));
         let busy_peer = PeerId::repeat_byte(1);
@@ -1854,7 +1984,7 @@ mod tests {
         handler.incoming_requests = ReceiverStream::new(incoming_rx);
         // The peer's task finished after the last poll, and it has another request queued.
         let peer_id = PeerId::default();
-        let finished = reth_concurrency::_async::spawn(async {});
+        let finished = reth_concurrency::_async::spawn(async { None });
         while !finished.is_finished() {
             tokio::task::yield_now().await;
         }
@@ -1965,6 +2095,111 @@ mod tests {
         )
         .await
         .expect("finished state range task must free its peer slot");
+    }
+
+    #[reth_concurrency::test]
+    async fn unbuilt_state_range_roots_are_served_once_rebuilt() {
+        let provider = MockEthProvider::default();
+        let hash = B256::repeat_byte(0x01);
+        provider.set_snap_account_range(vec![(hash, Account::default())], RangeEnd::Exhausted);
+        provider.set_snap_storage_root(hash, EMPTY_ROOT_HASH);
+        let unbuilt = [B256::repeat_byte(0xa1), B256::repeat_byte(0xa2)];
+        for root in unbuilt {
+            provider.set_snap_state_unbuilt(root);
+        }
+        let mut handler = snap_handler(provider.clone());
+
+        // Two peers on unbuilt roots and one on a built root.
+        let mut receivers = Vec::new();
+        for (byte, root_hash) in [(1, unbuilt[0]), (2, unbuilt[1]), (0xff, B256::ZERO)] {
+            let request = GetAccountRangeMessage {
+                request_id: 1,
+                root_hash,
+                starting_hash: B256::ZERO,
+                limit_hash: B256::repeat_byte(0xff),
+                response_bytes: SOFT_RESPONSE_LIMIT as u64,
+            };
+            let (response, rx) = oneshot::channel();
+            handler.on_snap_request(
+                PeerId::repeat_byte(byte),
+                SnapProtocolMessage::GetAccountRange(request),
+                response,
+            );
+            receivers.push(rx);
+        }
+        let mut responses = std::pin::pin!(futures::future::join_all(receivers));
+        let responses = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let _ = Pin::new(&mut handler).poll(cx);
+                responses.as_mut().poll(cx)
+            }),
+        )
+        .await
+        .expect("every request must be served");
+
+        for response in responses {
+            let Ok(Ok(SnapResponse::AccountRange(range))) = response else {
+                panic!("expected an account range, got {response:?}")
+            };
+            assert_eq!(range.accounts.len(), 1);
+        }
+        assert_eq!(provider.snap_state_rebuilds(), unbuilt);
+    }
+
+    #[reth_concurrency::test]
+    async fn state_range_requests_wait_on_one_rebuild_per_peer() {
+        let mut requests = StateRangeRequests::default();
+        let metrics = EthRequestHandlerMetrics::default();
+        let wait = |requests: &mut StateRangeRequests, peer: u8, root: u8| {
+            let SnapProtocolMessage::GetAccountRange(mut request) = account_range_request() else {
+                unreachable!("fixture is an account range request")
+            };
+            request.root_hash = B256::repeat_byte(root);
+            let (response, rx) = oneshot::channel();
+            requests.wait_for_rebuild(
+                IncomingStateRangeRequest {
+                    peer_id: PeerId::repeat_byte(peer),
+                    request: StateRangeRequest::Account(request),
+                    response,
+                    received: Instant::now(),
+                },
+                &metrics,
+            );
+            rx
+        };
+        let last = MAX_QUEUED_STATE_RANGE_REQUESTS as u8 + 1;
+        let mut waiting = vec![wait(&mut requests, 1, 1), wait(&mut requests, 2, 1)];
+        // The peer already waits on a rebuild.
+        let mut refused = vec![wait(&mut requests, 1, 2)];
+        waiting.extend((3..=last).map(|byte| wait(&mut requests, byte, byte)));
+        // The queue is full.
+        refused.push(wait(&mut requests, 0xff, 0xff));
+
+        assert_eq!(
+            requests
+                .rebuilds
+                .iter()
+                .map(|(root, waiting)| (*root, waiting.len()))
+                .collect::<Vec<_>>(),
+            std::iter::once((B256::repeat_byte(1), 2))
+                .chain((3..=last).map(|byte| (B256::repeat_byte(byte), 1)))
+                .collect::<Vec<_>>()
+        );
+        assert!(waiting
+            .iter_mut()
+            .all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
+        assert!(refused.iter_mut().all(|rx| rx.try_recv() == Ok(Ok(empty_account_range()))));
+
+        // Roots whose peers have gone make room, except the front one, which is being rebuilt.
+        waiting.drain(..2);
+        waiting.truncate(1);
+        let mut admitted = wait(&mut requests, 0xfe, 0xfe);
+        assert_eq!(admitted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(
+            requests.rebuilds.iter().map(|(root, _)| *root).collect::<Vec<_>>(),
+            [1, 3, 0xfe].map(B256::repeat_byte)
+        );
     }
 
     #[reth_concurrency::test]

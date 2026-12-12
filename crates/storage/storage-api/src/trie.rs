@@ -111,6 +111,12 @@ pub trait StateRangeProvider {
 pub trait StateRangeProviderFactory {
     /// Returns a view pinned to `state_root`, or `None` if that root is not retained.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>>;
+
+    /// Returns whether the first read of a view of `state_root` rebuilds its trie history, which
+    /// can take seconds. Only recently rebuilt roots stay retained.
+    fn state_range_rebuild_required(&self, _state_root: B256) -> ProviderResult<bool> {
+        Ok(false)
+    }
 }
 
 /// A range query's items and why the range ended where it did.
