@@ -117,7 +117,8 @@ not (
     test(=stream::tests::can_write_and_read) or
     test(=stream::tests::connection_should_timeout) or
     test(=stream::tests::incoming_eof_before_auth_is_unreadable_stream) or
-    test(=stream::tests::rejects_frame_larger_than_header_can_describe)
+    test(=stream::tests::rejects_frame_larger_than_header_can_describe) or
+    test(=stream::tests::rejects_incoming_frame_over_max_frame_size)
   )) or
   (binary_id(=reth-era-downloader) and (
     test(=client::tests::changing_archive_type_uses_a_separate_file_list) or
@@ -241,6 +242,7 @@ not (
     test(=session::tests::canceled_completed_dial_sends_disconnect) or
     test(=session::tests::cancellation_interrupts_stalled_ecies) or
     test(=session::tests::extra_protocol_waits_for_status_handshake) or
+    test(=session::tests::frame_over_payload_limit_is_rejected_at_header) or
     test(=session::tests::inbound_capacity_rejection_preserves_outbound_attempt) or
     test(=session::tests::incoming_hello_with_spoofed_identity_is_rejected) or
     test(=session::tests::matching_identity_establishes_session) or
