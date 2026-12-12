@@ -186,7 +186,7 @@ mod tests {
         poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn limited_call_reaches_inner_service_with_permit() {
         let inner = GatedService::default();
         let service = RpcRequestRateLimiter::new(1).layer(inner.clone());

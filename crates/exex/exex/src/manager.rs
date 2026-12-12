@@ -1,6 +1,5 @@
 use crate::{
-    event::RevertReceiptKind, wal::Wal, ExExEvent, ExExNotification, ExExNotifications,
-    FinishedExExHeight, RevertReceipt, WalHandle,
+    wal::Wal, ExExEvent, ExExNotification, ExExNotifications, FinishedExExHeight, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -8,6 +7,7 @@ use futures::StreamExt;
 use itertools::Itertools;
 use metrics::Gauge;
 use reth_chain_state::ForkChoiceStream;
+use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
@@ -20,10 +20,7 @@ use std::{
     future::{poll_fn, Future},
     ops::Not,
     pin::Pin,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 use tokio::sync::{
@@ -91,9 +88,8 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     ///
     /// If this is `None`, the `ExEx` has not emitted a `FinishedHeight` event.
     finished_height: Option<BlockNumHash>,
-    /// The number of sent notifications that revert blocks, plus unfinished checks of the `ExEx`
-    /// head, that the `ExEx`'s notification stream has not acknowledged with
-    /// [`ExExEvent::RevertReceived`] yet.
+    /// The number of sent notifications that revert blocks and that the `ExEx`'s notification
+    /// stream has not acknowledged with [`ExExEvent::RevertReceived`] yet.
     ///
     /// While it's not zero, [`ExExEvent::FinishedHeight`] events are stale: the `ExEx` sent them
     /// before receiving a revert, so they may name a reverted block.
@@ -520,9 +516,6 @@ where
                             "Ignoring finished height sent before the ExEx received a revert"
                         );
                     }
-                    ExExEvent::RevertReceived(RevertReceipt(
-                        RevertReceiptKind::HeadCheckStarted,
-                    )) => exex.unacknowledged_reverts += 1,
                     ExExEvent::RevertReceived(_) => {
                         // Only the stream of this ExEx sends receipts, once per revert it
                         // receives from the manager.
@@ -779,15 +772,11 @@ enum QueuedNotification<N: NodePrimitives> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        wal::{WalError, WalResult},
-        ExExHead, ExExNotificationsStream,
-    };
+    use crate::wal::{WalError, WalResult};
     use alloy_primitives::B256;
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use rand::Rng;
     use reth_chain_state::CanonStateNotification;
-    use reth_concurrency::sync::Runtime;
     use reth_db_common::init::init_genesis;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::RecoveredBlock;
@@ -808,7 +797,7 @@ mod tests {
         ForkChoiceStream::new(rx)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_delivers_events() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -828,7 +817,7 @@ mod tests {
         assert_eq!(received_event, event);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_has_exexs() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -850,7 +839,7 @@ mod tests {
             .has_exexs());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_has_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -933,7 +922,7 @@ mod tests {
         assert_eq!(exex_manager.next_id, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_update_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -982,7 +971,7 @@ mod tests {
         assert_eq!(exex_manager.current_capacity.load(Ordering::Relaxed), max_capacity);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1036,7 +1025,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_lower() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1093,7 +1082,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(10));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_greater() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1157,7 +1146,7 @@ mod tests {
         // assert_eq!(updated_exex_handle.finished_height, Some(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_exex_manager_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1224,7 +1213,7 @@ mod tests {
         assert_eq!(pinned_manager.buffer.len(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_handle_new() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1279,7 +1268,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_notification_if_finished_height_gt_chain_tip() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1329,7 +1318,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sends_commit_on_other_branch_below_finished_height() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1385,7 +1374,7 @@ mod tests {
 
     /// A `FinishedHeight` the ExEx sent before receiving a reorg names a reverted block, so the
     /// manager must rewind or ignore it rather than skip the next commit of the new branch.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ignores_finished_height_sent_before_revert_received() -> eyre::Result<()> {
         // The ExEx reports A4 either while the reorg waits for a slot or after it's sent.
         for report_while_reorg_waits in [true, false] {
@@ -1478,145 +1467,7 @@ mod tests {
         Ok(())
     }
 
-    /// The manager and an ExEx that reports every commit run as separate tasks, so a stale
-    /// `FinishedHeight` for a reverted block can race the reorg without skipping the next commit.
     #[reth_concurrency::test]
-    async fn concurrent_exex_receives_commit_after_reorg() -> eyre::Result<()> {
-        let provider_factory = create_test_provider_factory();
-        init_genesis(&provider_factory)?;
-        let provider = BlockchainProvider::new(provider_factory)?;
-        let temp_dir = tempfile::tempdir()?;
-        let wal = Wal::new(temp_dir.path())?;
-        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
-            "test_exex".to_string(),
-            Default::default(),
-            provider.clone(),
-            EthEvmConfig::mainnet(),
-            wal.handle(),
-        );
-        let exex_manager =
-            ExExManager::new(provider, vec![exex_handle], 10, wal, empty_finalized_header_stream());
-        let manager_handle = exex_manager.handle();
-
-        let block = |number, hash, parent_hash| {
-            let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
-            block.set_block_number(number);
-            block.set_hash(hash);
-            block.set_parent_hash(parent_hash);
-            block
-        };
-        let chain = |blocks| Arc::new(Chain::new(blocks, Default::default(), Default::default()));
-        let a2 = B256::repeat_byte(0xa2);
-        let a3 = block(3, B256::repeat_byte(0xa3), a2);
-        let a4 = block(4, B256::repeat_byte(0xa4), a3.hash());
-        let b3 = block(3, B256::repeat_byte(0xb3), a2);
-        let b4 = block(4, B256::repeat_byte(0xb4), b3.hash());
-        let sent = vec![
-            ExExNotification::ChainCommitted { new: chain(vec![a3.clone()]) },
-            ExExNotification::ChainCommitted { new: chain(vec![a4.clone()]) },
-            ExExNotification::ChainReorged { old: chain(vec![a3, a4]), new: chain(vec![b3]) },
-            ExExNotification::ChainCommitted { new: chain(vec![b4]) },
-        ];
-
-        let _manager = Runtime::spawn(exex_manager);
-        let expected = sent.len();
-        let exex = Runtime::spawn(async move {
-            let mut received = Vec::new();
-            while received.len() < expected &&
-                let Some(notification) = notifications.try_next().await?
-            {
-                if let Some(committed) = notification.committed_chain() {
-                    // A real ExEx awaits its own work before reporting, so the manager may send
-                    // the reorg first.
-                    tokio::task::yield_now().await;
-                    events_tx.send(ExExEvent::FinishedHeight(committed.tip().num_hash()))?;
-                }
-                received.push(notification);
-            }
-            eyre::Ok(received)
-        });
-        for notification in sent.clone() {
-            manager_handle.send(ExExNotificationSource::Pipeline, notification)?;
-        }
-
-        assert_eq!(exex.await?, sent);
-        Ok(())
-    }
-
-    /// After a restart from a checkpoint on a dropped fork, a `FinishedHeight` the ExEx reports
-    /// before taking the revert rebuilt from the WAL must not skip the canonical commit.
-    #[reth_concurrency::test]
-    async fn restart_stale_finished_height_does_not_skip_canonical_commit() -> eyre::Result<()> {
-        let mut rng = generators::rng();
-        let provider_factory = create_test_provider_factory();
-        let genesis_hash = init_genesis(&provider_factory)?;
-        let genesis = BlockNumHash::new(0, genesis_hash);
-        let provider = BlockchainProvider::new(provider_factory)?;
-        let temp_dir = tempfile::tempdir()?;
-        let wal = Wal::new(temp_dir.path())?;
-
-        // The ExEx processed A1..A2 before the node dropped that fork.
-        let fork = random_block_range(
-            &mut rng,
-            1..=2,
-            BlockRangeParams { parent: Some(genesis_hash), tx_count: 0..1, ..Default::default() },
-        );
-        let fork = Arc::new(Chain::<EthPrimitives>::new(
-            fork.into_iter()
-                .map(|block| block.try_recover().map_err(Into::into))
-                .collect::<eyre::Result<Vec<_>>>()?,
-            Default::default(),
-            Default::default(),
-        ));
-        let checkpoint = fork.tip().num_hash();
-        let fork_commit = ExExNotification::ChainCommitted { new: fork };
-        wal.commit(&fork_commit)?;
-
-        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
-            "test_exex".to_string(),
-            genesis,
-            provider.clone(),
-            EthEvmConfig::mainnet(),
-            wal.handle(),
-        );
-        notifications.set_with_head(ExExHead { block: checkpoint });
-        let exex_manager =
-            ExExManager::new(provider, vec![exex_handle], 10, wal, empty_finalized_header_stream());
-        let manager_handle = exex_manager.handle();
-
-        // The canonical chain B1..B2 reaches the tip of the dropped checkpoint.
-        let canonical = random_block_range(
-            &mut rng,
-            1..=2,
-            BlockRangeParams { parent: Some(genesis_hash), tx_count: 0..1, ..Default::default() },
-        );
-        let canonical_commit = ExExNotification::ChainCommitted {
-            new: Arc::new(Chain::new(
-                canonical
-                    .into_iter()
-                    .map(|block| block.try_recover().map_err(Into::into))
-                    .collect::<eyre::Result<Vec<_>>>()?,
-                Default::default(),
-                Default::default(),
-            )),
-        };
-
-        let _manager = Runtime::spawn(exex_manager);
-        // The restored ExEx reports its checkpoint before reading notifications.
-        events_tx.send(ExExEvent::FinishedHeight(checkpoint))?;
-        manager_handle.send(ExExNotificationSource::Pipeline, canonical_commit.clone())?;
-
-        let received = tokio::time::timeout(Duration::from_secs(10), async {
-            let revert = notifications.try_next().await?;
-            let commit = notifications.try_next().await?;
-            eyre::Ok([revert, commit])
-        })
-        .await??;
-        assert_eq!(received, [Some(fork_commit.into_inverted()), Some(canonical_commit)]);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_sends_chain_reorged_notification() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1659,7 +1510,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sends_chain_reverted_notification() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1699,7 +1550,7 @@ mod tests {
         assert_eq!(exex_handle.next_notification_id, 23);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_exex_wal() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -1815,7 +1666,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_deadlock_manager_wakes_after_buffer_clears() {
         // This test simulates the scenario where the buffer fills up, ingestion pauses,
         // and then space clears. We verify the manager wakes up to process pending items.
@@ -1847,7 +1698,7 @@ mod tests {
         let manager_handle = exex_manager.handle();
 
         // Spawn manager in background so it runs continuously
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             exex_manager.await.ok();
         });
 
@@ -1880,8 +1731,11 @@ mod tests {
         // We expect Notification #100 next.
         // If the wake_by_ref fix is missing, this will Time Out because the manager is sleeping
         // despite having empty buffer.
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(1), notifications.next()).await;
+        let result = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            notifications.next(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -1916,7 +1770,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_notifications_survive_backpressure() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
@@ -1983,8 +1837,8 @@ mod tests {
 
         // No further canonical update is needed to drain the entire queue.
         let mut finished_height = manager.handle().finished_height();
-        tokio::spawn(manager);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::spawn(manager);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             for (index, notification) in expected.iter().enumerate() {
                 if index > 0 {
                     assert_eq!(first_notifications.try_next().await?, Some(notification.clone()));
@@ -2007,7 +1861,7 @@ mod tests {
         let live_head = live.tip().num_hash();
         canonical.send(ExExNotificationSource::BlockchainTree, live.clone().into())?;
         let live = ExExNotification::from(live);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             assert_eq!(first_notifications.try_next().await?, Some(live.clone()));
             assert_eq!(second_notifications.try_next().await?, Some(live));
             eyre::Ok(())
@@ -2020,7 +1874,7 @@ mod tests {
         assert_eq!(*finished_height.borrow(), FinishedExExHeight::NotReady);
         first_events.send(ExExEvent::FinishedHeight(live_head))?;
         second_events.send(ExExEvent::FinishedHeight(live_head))?;
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             finished_height
                 .wait_for(|height| *height == FinishedExExHeight::Height(live_head.number)),
@@ -2029,7 +1883,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_notifications_follow_queued_handle_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
@@ -2057,8 +1911,8 @@ mod tests {
         canonical.send(ExExNotificationSource::BlockchainTree, updates[2].clone().into())?;
         assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
 
-        tokio::spawn(manager);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::spawn(manager);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             for notification in expected {
                 assert_eq!(notifications.try_next().await?, Some(notification));
             }
@@ -2068,7 +1922,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_finalization_keeps_queued_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::<EthPrimitives>::new(temp_dir.path())?;
@@ -2108,7 +1962,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_commit_error() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let directory = temp_dir.path().join("wal");
@@ -2128,7 +1982,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canonical_wal_missing_entry() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let mut manager = canonical_manager(Wal::new(temp_dir.path())?);
@@ -2147,7 +2001,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_capacity_accounts_for_queued_notifications() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;

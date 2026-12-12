@@ -9,7 +9,7 @@ use test_case::test_case;
 #[test_case("https://mainnet.era1.nimbus.team/"; "nimbus")]
 #[test_case("https://era1.ethportal.net/"; "ethportal")]
 #[test_case("https://era.ithaca.xyz/era1/index.html"; "ithaca")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_getting_era1_file_url_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -27,7 +27,7 @@ async fn test_getting_era1_file_url_after_fetching_file_list(url: &str) {
 #[test_case("https://mainnet.era1.nimbus.team/"; "nimbus")]
 #[test_case("https://era1.ethportal.net/"; "ethportal")]
 #[test_case("https://era.ithaca.xyz/era1/index.html"; "ithaca")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_getting_file_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -42,7 +42,8 @@ async fn test_getting_file_after_fetching_file_list(url: &str) {
     let actual_count = client.files_count().await;
     assert_eq!(actual_count, expected_count);
 
-    client.download_to_file(url).await.unwrap();
+    let path = client.download_to_file(url).await.unwrap();
+    assert_eq!(reth_fs_util::read(path).unwrap(), crate::ERA1_MAINNET_0);
 
     let expected_count = 1;
     let actual_count = client.files_count().await;
@@ -50,7 +51,7 @@ async fn test_getting_file_after_fetching_file_list(url: &str) {
 }
 
 #[test_case(ERE_ETHPANDAOPS_URL; "ethpandaops")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_getting_ere_file_url_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -66,7 +67,7 @@ async fn test_getting_ere_file_url_after_fetching_file_list(url: &str) {
 }
 
 #[test_case(ERE_ETHPANDAOPS_URL; "ethpandaops")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_getting_ere_file_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -89,7 +90,7 @@ async fn test_getting_ere_file_after_fetching_file_list(url: &str) {
 }
 
 #[test_case("https://mainnet.era.nimbus.team/"; "nimbus")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_getting_era_file_url_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();

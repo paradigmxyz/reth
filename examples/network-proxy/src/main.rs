@@ -31,7 +31,7 @@ use reth_ethereum::{
 };
 use reth_metrics::common::mpsc::memory_bounded_channel;
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -59,7 +59,7 @@ async fn main() -> eyre::Result<()> {
     // get a handle to the network to interact with it
     let handle = network.handle().clone();
 
-    tokio::task::spawn(async move {
+    reth_concurrency::_async::task::spawn(async move {
         // print network events
         let mut events = handle.event_listener();
         while let Some(event) = events.next().await {
@@ -70,16 +70,16 @@ async fn main() -> eyre::Result<()> {
     let handle = network.handle().clone();
 
     // spawn the network
-    tokio::task::spawn(network);
+    reth_concurrency::_async::task::spawn(network);
 
     // spawn task to fetch a header using another peer/network
-    tokio::task::spawn(async move {
+    reth_concurrency::_async::task::spawn(async move {
         run_peer(handle).await.unwrap();
     });
 
     loop {
         // receive incoming eth requests and transaction messages from the second peer
-        tokio::select! {
+        reth_concurrency::_async::select! {
               eth_request = requests_rx.recv() => {
                     let Some(eth_request) = eth_request else {break};
                     match eth_request {
@@ -125,7 +125,7 @@ async fn run_peer(handle: NetworkHandle) -> eyre::Result<()> {
     let network = NetworkManager::eth(config).await?;
     let peer = network.handle().clone();
     // spawn additional peer
-    tokio::task::spawn(network);
+    reth_concurrency::_async::task::spawn(network);
 
     // add the other peer as trusted
     // this will establish a connection to the first peer

@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth
 reth-codecs.workspace = true
 reth-primitives-traits.workspace = true
@@ -37,12 +38,12 @@ tokio = { workspace = true, features = ["sync"] }
 futures-util.workspace = true
 
 # misc
-aquamarine.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 auto_impl.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 assert_matches.workspace = true
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils"] }
@@ -50,11 +51,22 @@ reth-db-api.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-storage-overlay.workspace = true
 reth-tasks.workspace = true
-tokio = { workspace = true, features = ["sync", "rt-multi-thread"] }
 tokio-stream.workspace = true
 reth-testing-utils.workspace = true
 
 [features]
+fuzz = [
+    "reth-db-api/fuzz",
+    "reth-provider/fuzz",
+    "reth-static-file/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-prune/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-db/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-network-p2p/fuzz",
+]
 test-utils = [
     "reth-chainspec/test-utils",
     "reth-consensus/test-utils",

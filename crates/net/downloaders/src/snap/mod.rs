@@ -386,7 +386,8 @@ mod tests {
         AccountRangeDownloader::new(client, request, Runtime::test())
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn verifies_and_decodes_without_an_ambient_runtime() {
         let accounts = vec![(key(1), account(7)), (key(2), account(8))];
         let root_hash = root(&accounts);
@@ -402,7 +403,7 @@ mod tests {
         let client = Arc::new(TestSnapClient::new([response(peer, message)]));
 
         let downloader = downloader(Arc::clone(&client), request(root_hash)).unwrap();
-        let outcome = futures::executor::block_on(downloader).unwrap();
+        let outcome = reth_concurrency::_async::block_on(downloader).unwrap();
 
         assert_eq!(
             outcome,
@@ -418,7 +419,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_peer_is_reported_and_request_is_retried_at_high_priority() {
         let accounts = vec![(key(1), account(7))];
         let root_hash = root(&accounts);
@@ -445,7 +446,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unavailable_state_is_not_a_bad_peer_response() {
         let peer = PeerId::random();
         let message =
@@ -519,7 +520,8 @@ mod tests {
         assert_eq!(batch.range(1..3), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn invalid_request_range_is_rejected_before_submission() {
         let client = Arc::new(TestSnapClient::new(std::iter::empty()));
         let mut request = request(B256::repeat_byte(0x11));
@@ -533,7 +535,7 @@ mod tests {
         assert!(client.priorities().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn authenticates_then_trims_an_account_past_the_limit() {
         let accounts = vec![(key(1), account(7)), (key(3), account(8)), (key(4), account(9))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(1), key(3)]);
@@ -565,7 +567,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn range_running_past_the_limit_is_rejected() {
         let accounts = vec![(key(1), account(7)), (key(3), account(8)), (key(4), account(9))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(1), key(4)]);
@@ -591,7 +593,7 @@ mod tests {
         assert_eq!(client.reported().len(), attempts);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn account_at_the_limit_completes_the_requested_interval() {
         let accounts = vec![(key(1), account(7)), (key(2), account(8)), (key(3), account(9))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(1), key(2)]);
@@ -624,7 +626,7 @@ mod tests {
     }
 
     // The first account after the limit proves an empty interval.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn empty_interval_is_proven_by_the_first_account_after_the_limit() {
         let accounts = vec![(key(1), account(7)), (key(9), account(8))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(3), key(9)]);
@@ -654,7 +656,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn empty_interval_is_proven_without_a_boundary_account() {
         let accounts = vec![(key(1), account(7)), (key(9), account(8))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(3), key(5)]);
@@ -681,7 +683,7 @@ mod tests {
     }
 
     // A proof that continues past the limit completes the requested interval.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn range_ending_before_the_limit_needs_no_further_request() {
         let accounts = vec![(key(1), account(7)), (key(9), account(8))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(1)]);
@@ -709,7 +711,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn range_ending_before_a_covered_key_reports_more() {
         let accounts = vec![(key(1), account(7)), (key(3), account(8))];
         let (root_hash, proof) = root_and_proof(&accounts, &[key(1)]);
@@ -737,7 +739,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn request_errors_retry_without_duplicate_peer_penalties() {
         let accounts = vec![(key(1), account(7))];
         let root_hash = root(&accounts);
@@ -762,7 +764,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High, Priority::High]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stops_after_the_retry_budget_is_exhausted() {
         let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
         let responses = peers.map(|peer| {

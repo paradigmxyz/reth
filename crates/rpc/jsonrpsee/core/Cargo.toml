@@ -10,6 +10,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)'] }
 rust_2024_compatibility = { level = "warn", priority = -1 }
 missing_docs = "warn"
 missing_debug_implementations = "warn"
@@ -26,6 +27,7 @@ serde_json = { workspace = true, features = ["raw_value", "std"] }
 tracing = { workspace = true, features = ["std"] }
 
 # optional deps
+reth-concurrency = { workspace = true, optional = true, features = ["async"] }
 futures-util = { workspace = true, features = ["alloc"], optional = true }
 http = { workspace = true, optional = true }
 bytes = { workspace = true, features = ["std"], optional = true }
@@ -33,18 +35,23 @@ http-body = { version = "1", optional = true }
 http-body-util = { workspace = true, optional = true }
 rustc-hash = { workspace = true, features = ["std"], optional = true }
 rand = { workspace = true, optional = true }
-parking_lot = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 pin-project = { workspace = true, optional = true }
 
 [features]
+fuzz = [
+    "reth-concurrency?/fuzz",
+    "jsonrpsee-types/fuzz",
+    "jsonrpsee/fuzz",
+]
 default = []
 http-helpers = ["bytes", "futures-util", "http-body", "http-body-util", "http"]
 server = [
-    "futures-util",
+    "dep:reth-concurrency",
+    "bytes",
+    "futures-util/std",
     "rustc-hash/std",
-    "parking_lot",
     "rand",
     "tokio/rt",
     "tokio/sync",

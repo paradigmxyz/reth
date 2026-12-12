@@ -3,7 +3,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use reth_libmdbx::*;
 use tempfile::tempdir;
 
-#[test]
+#[reth_concurrency::test]
 fn test_open() {
     let dir = tempdir().unwrap();
 
@@ -17,7 +17,7 @@ fn test_open() {
     assert!(Environment::builder().set_flags(Mode::ReadOnly.into()).open(dir.path()).is_ok());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_begin_txn() {
     let dir = tempdir().unwrap();
 
@@ -38,7 +38,7 @@ fn test_begin_txn() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_open_db() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().set_max_dbs(1).open(dir.path()).unwrap();
@@ -48,7 +48,7 @@ fn test_open_db() {
     assert!(txn.open_db(Some("testdb")).is_err());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_create_db() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().set_max_dbs(11).open(dir.path()).unwrap();
@@ -59,7 +59,7 @@ fn test_create_db() {
     assert!(txn.open_db(Some("testdb")).is_ok())
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_close_database() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().set_max_dbs(10).open(dir.path()).unwrap();
@@ -69,7 +69,7 @@ fn test_close_database() {
     txn.open_db(Some("db")).unwrap();
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_sync() {
     let dir = tempdir().unwrap();
     {
@@ -82,7 +82,7 @@ fn test_sync() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_stat() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -114,7 +114,7 @@ fn test_stat() {
     assert_eq!(stat.entries(), 64);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_info() {
     let map_size = 1024 * 1024;
     let dir = tempdir().unwrap();
@@ -142,7 +142,7 @@ fn test_info() {
     assert!(env.is_read_only().unwrap());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_freelist() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();

@@ -133,7 +133,7 @@ mod tests {
         provider.tx_ref().get::<tables::Bytecodes>(keccak256(code)).unwrap().is_some()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn one_blob_answers_every_account_sharing_its_hash() {
         let shared = code(1);
         let accounts = vec![
@@ -162,7 +162,7 @@ mod tests {
         assert!(is_stored(&provider, &shared));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_that_does_not_hash_to_its_requested_hash_is_refused() {
         let wanted = code(1);
         let accounts = vec![(key(1), contract(1, &wanted))];
@@ -181,7 +181,7 @@ mod tests {
 
     // A delegation is exactly 23 bytes, but EIP-3541 only bars the prefix from London onwards, so
     // an older account can reference shorter code that starts with it.
-    #[test]
+    #[reth_concurrency::test]
     fn delegation_shaped_code_that_predates_eip_3541_is_kept_as_legacy_code() {
         let historical = bytes!("ef0100");
         let accounts = vec![(key(1), contract(1, &historical))];
@@ -196,7 +196,7 @@ mod tests {
         assert!(provider.missing_code(write, &[hash], usize::MAX).unwrap().is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_is_refused_once_the_attempt_no_longer_owns_the_state() {
         let wanted = code(1);
         let accounts = vec![(key(1), contract(1, &wanted))];

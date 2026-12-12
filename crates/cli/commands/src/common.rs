@@ -7,6 +7,7 @@ use clap::Parser;
 use eyre::WrapErr;
 use reth_chainspec::EthChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
+use reth_concurrency::_async::time::sleep;
 use reth_config::{config::EtlConfig, Config};
 use reth_consensus::noop::NoopConsensus;
 use reth_db::{init_db, open_db_read_only, DatabaseEnv};
@@ -37,7 +38,7 @@ use reth_stages::{
 };
 use reth_static_file::StaticFileProducer;
 use reth_storage_overlay::OverlayManager;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
@@ -119,6 +120,8 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
 
         let mut config = Config::from_path(&config_path)
             .wrap_err_with(|| format!("Could not load config file {config_path:?}"))?;
+        config.static_files = self.static_files.merge_with_config(config.static_files, false);
+        config.static_files.validate()?;
 
         // Make sure ETL doesn't default to /tmp/, but to whatever datadir is set to
         if config.stages.etl.dir.is_none() {
@@ -130,22 +133,26 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
 
         info!(target: "reth::cli", ?db_path, ?sf_path, "Opening storage");
         let genesis_block_number = self.chain.genesis().number.unwrap_or_default();
-        let (db, sfp) = match access {
+        let (db, sf_builder) = match access {
             AccessRights::RW | AccessRights::RwInconsistent => (
                 init_db(db_path, self.db.database_args())?,
-                StaticFileProviderBuilder::read_write(sf_path)
-                    .with_metrics()
-                    .with_genesis_block_number(genesis_block_number)
-                    .build()?,
+                StaticFileProviderBuilder::read_write(sf_path),
             ),
             AccessRights::RO | AccessRights::RoInconsistent => (
                 open_db_read_only(&db_path, self.db.database_args())?,
-                StaticFileProviderBuilder::read_only(sf_path)
-                    .with_metrics()
-                    .with_genesis_block_number(genesis_block_number)
-                    .build()?,
+                StaticFileProviderBuilder::read_only(sf_path),
             ),
         };
+        let blocks_per_file = if access.is_read_write() {
+            config.static_files.blocks_per_file_with_pruning(config.prune.segments.receipts)
+        } else {
+            config.static_files.as_blocks_per_file_map()
+        };
+        let sfp = sf_builder
+            .with_metrics()
+            .with_blocks_per_file_for_segments(&blocks_per_file)
+            .with_genesis_block_number(genesis_block_number)
+            .build()?;
         let rocksdb_provider = if !access.is_read_write() && !RocksDBProvider::exists(&rocksdb_path)
         {
             // RocksDB database doesn't exist yet (e.g. datadir restored from a snapshot
@@ -218,10 +225,16 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
         .with_minimum_pruning_distance(config.prune.minimum_pruning_distance)
         .with_bal_store(bal_store);
 
+        if matches!(access, AccessRights::RW) {
+            factory.recover_staged_import()?;
+        }
         // Check for consistency between database and static files.
         if !access.skips_consistency_check() &&
-            let Some(unwind_target) =
-                factory.static_file_provider().check_consistency(&factory.provider()?)?
+            let Some(unwind_target) = {
+                // Unwind waits for readers of the pre-commit state.
+                let provider = factory.provider()?;
+                factory.static_file_provider().check_consistency(&provider)?
+            }
         {
             if factory.db_ref().is_read_only()? {
                 warn!(target: "reth::cli", ?unwind_target, "Inconsistent storage. Restart node to heal.");
@@ -380,9 +393,37 @@ where
     type Components = Comp;
 }
 
+/// The delay before each retry of [`retry`].
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Calls `f` until it succeeds or has failed `max_retries + 1` times, and returns its last result.
+///
+/// Before each retry, the error is passed to `on_retry` and [`RETRY_DELAY`] elapses.
+pub(crate) async fn retry<T, E, Fut>(
+    max_retries: usize,
+    mut f: impl FnMut() -> Fut,
+    on_retry: impl Fn(&E),
+) -> Result<T, E>
+where
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut retries = 0;
+    loop {
+        match f().await {
+            Err(err) if retries < max_retries => {
+                on_retry(&err);
+                retries += 1;
+                sleep(RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn inconsistent_access_rights_skip_consistency_checks() {
@@ -394,5 +435,31 @@ mod tests {
         assert!(AccessRights::RoInconsistent.is_read_only_inconsistent());
         assert!(AccessRights::RoInconsistent.skips_consistency_check());
         assert!(!AccessRights::RO.skips_consistency_check());
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn retry_stops_at_first_success_or_after_max_retries() {
+        let attempts = Cell::new(0);
+        let reported = Cell::new(0);
+        let fail_until = |succeeds_at| {
+            attempts.set(attempts.get() + 1);
+            let attempt = attempts.get();
+            async move {
+                if attempt == succeeds_at {
+                    Ok(attempt)
+                } else {
+                    Err(attempt)
+                }
+            }
+        };
+        let on_retry = |_: &i32| reported.set(reported.get() + 1);
+
+        assert_eq!(retry(3, || fail_until(3), on_retry).await, Ok(3));
+        assert_eq!(reported.get(), 2);
+
+        attempts.set(0);
+        reported.set(0);
+        assert_eq!(retry(3, || fail_until(i32::MAX), on_retry).await, Err(4));
+        assert_eq!(reported.get(), 3);
     }
 }

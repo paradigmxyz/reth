@@ -12,36 +12,69 @@ description = "Concurrency primitives for native execution and fuzz simulation"
 workspace = true
 
 [dependencies]
-reth-primitives-traits.workspace = true
+once_cell.workspace = true
 
 # std
+dashmap = { workspace = true, features = ["inline"], optional = true }
+rand = { workspace = true, optional = true }
 reth-concurrency-macros = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
-parking_lot = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true, features = ["arc_lock"] }
 
 # fuzz
+indexmap = { workspace = true, optional = true }
 either = { workspace = true, optional = true }
 shuttle = { workspace = true, optional = true }
 shuttle-sync = { workspace = true, optional = true }
 shuttle-parking_lot = { workspace = true, optional = true, features = ["send_guard", "arc_lock"] }
 
-# async-test
-tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+# async
+futures = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true, features = ["rt"] }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(dst)'.dependencies]
+shuttle-tokio = { workspace = true, optional = true, features = ["rt", "macros"] }
 
 [features]
 default = ["std"]
+dashmap-serde = ["std", "dashmap/serde"]
 std = [
+    "dep:dashmap",
+    "dep:rand",
     "dep:reth-concurrency-macros",
-    "reth-primitives-traits/std",
+    "once_cell/std",
     "dep:crossbeam-channel",
     "dep:rayon",
     "dep:parking_lot",
     "either?/std",
+    "futures-util?/std",
 ]
-fuzz = ["std", "dep:either", "dep:shuttle", "shuttle-sync/shuttle", "shuttle-parking_lot/shuttle"]
-test-utils = ["reth-primitives-traits/test-utils"]
-async-test = ["std", "dep:tokio", "tokio/test-util"]
+fuzz = [
+    "dep:indexmap",
+    "std",
+    "dep:either",
+    "dep:shuttle",
+    "shuttle-sync/shuttle",
+    "shuttle-parking_lot/shuttle",
+    "shuttle-tokio?/shuttle",
+]
+async = [
+    "std",
+    "dep:tokio",
+    "dep:shuttle-tokio",
+    "dep:tokio-util",
+    "dep:futures-util",
+    "dep:futures",
+]
+async-test = ["async", "tokio/test-util"]
+# Makes native parking_lot guards Send; conflicts with parking_lot/deadlock_detection.
+send_guard = ["std", "parking_lot/send_guard"]
 
 # DST builds replace the native Rayon backend.
 [package.metadata.cargo-udeps.ignore]

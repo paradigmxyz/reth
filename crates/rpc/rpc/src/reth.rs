@@ -312,7 +312,7 @@ where
     T: Serialize,
 {
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -346,7 +346,7 @@ async fn finalized_chain_notifications<N>(
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -462,7 +462,7 @@ mod tests {
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
 
-    #[test]
+    #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
         let transitions = [
             (1, None, Some(0)),      // Zero-balance creation.

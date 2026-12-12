@@ -16,8 +16,8 @@ pub use crate::{
     cursor::{Cursor, Iter, IterDup},
     database::Database,
     environment::{
-        Environment, EnvironmentBuilder, EnvironmentKind, Geometry, HandleSlowReadersCallback,
-        HandleSlowReadersReturnCode, Info, PageSize, Stat,
+        default_page_size, Environment, EnvironmentBuilder, EnvironmentKind, Geometry,
+        HandleSlowReadersCallback, HandleSlowReadersReturnCode, Info, PageSize, Stat,
     },
     error::{Error, Result},
     flags::*,
@@ -46,7 +46,7 @@ mod test_utils {
     /// Regression test for <https://github.com/danburkert/lmdb-rs/issues/21>.
     /// This test reliably segfaults when run against lmdb compiled with opt level -O3 and newer
     /// GCC compilers.
-    #[test]
+    #[reth_concurrency::test]
     fn issue_21_regression() {
         const HEIGHT_KEY: [u8; 1] = [0];
 

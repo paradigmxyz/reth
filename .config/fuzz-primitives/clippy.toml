@@ -17,9 +17,7 @@ doc-valid-idents = [
 allow-dbg-in-tests = true
 
 # Loaded only by the DST primitive CI step, never by native or fuzz-only builds.
-# Tokio channels are temporarily exempt in all builds; retain their existing
-# async/blocking APIs instead of replacing them with selected sync channels.
-# These native waits are not controlled by the fuzz scheduler.
+# Tokio primitives are checked separately by the workspace async primitive gate.
 
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "Use reth_concurrency::sync selected primitives; native operations escape the fuzz scheduler." },

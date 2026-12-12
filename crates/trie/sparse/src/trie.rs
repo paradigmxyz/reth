@@ -51,8 +51,8 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
 
     /// Reveals the root from a V2 calculator batch, converting a blind trie into a revealed one.
     ///
-    /// `nodes` must contain the root and, for an extension root, its separate branch child.
-    /// The root and its branch may be consumed; other proof nodes are left for revelation.
+    /// `nodes` must contain the root. An extension's branch child may be revealed later.
+    /// The batch is preserved so [`Self::reveal_v2_proof_nodes`] can validate root-child pairs.
     /// The retention flag controls whether trie updates should be tracked.
     ///
     /// # Returns
@@ -72,7 +72,12 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
                 Box::default()
             };
 
-            revealed_trie.set_root(nodes, retain_updates)?;
+            let root = nodes
+                .iter()
+                .find(|node| node.path.is_empty())
+                .expect("calculator root batch must contain the root at the empty path");
+            // Keep the root in the batch for extension-child validation during revelation.
+            revealed_trie.set_root(root.clone(), retain_updates)?;
             *self = Self::Revealed(revealed_trie);
         }
 
@@ -83,17 +88,24 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     ///
     /// If `nodes` contains a node at the empty path it is used to reveal the root (transitioning
     /// the trie from blind to revealed). Otherwise the trie must already be revealed.
+    /// A failed initial revelation leaves the trie blind and reusable for another root.
     pub fn reveal_v2_proof_nodes(
         &mut self,
         nodes: &mut [ProofTrieNode],
         retain_updates: bool,
     ) -> SparseTrieResult<()> {
-        let trie = if self.is_blind() && nodes.iter().any(|node| node.path.is_empty()) {
+        let initializing = self.is_blind();
+        let trie = if initializing && nodes.iter().any(|node| node.path.is_empty()) {
             self.reveal_root(nodes, retain_updates)?
         } else {
             self.as_revealed_mut().ok_or(SparseTrieErrorKind::Blind)?
         };
-        trie.reveal_nodes(nodes)?;
+        if let Err(error) = trie.reveal_nodes(nodes) {
+            if initializing {
+                self.clear();
+            }
+            return Err(error);
+        }
 
         Ok(())
     }
