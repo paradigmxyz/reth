@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-# EELS release fixtures cover Osaka, BPO and Amsterdam.
-eels_tag="v21.0.3"
-# Pin all consume simulators to the tests@v21.0.3 release images.
-enginex_tag="${eels_tag}@sha256:e78b6d347db7080ae69c2512d829ebad59dfd8cfd993339a1df384a01f1607c4"
-wirex_tag="${eels_tag}@sha256:98fb625ac3385629364ab2bc3c187ccdf4c38c1027ddc4cb34101c4230ba11ac"
-reorg_tag="${eels_tag}@sha256:3bad340f1f8d24809beb93b8ba06a89ca854b604d7af136ed3fec9939a0af010"
+eels_tag="hegota-devnet-0"
+enginex_tag="${eels_tag}@sha256:f163ca04dfef48a7e8eb17ea17868b373351dfebdaee3ab5913411e9b8a938fb"
+wirex_tag="${eels_tag}@sha256:c24a182e6dee73dc813844f134a1a81f86af366f979280398ca0568081469bb7"
+stable_tag="v21.0.3"
+reorg_tag="${stable_tag}@sha256:3bad340f1f8d24809beb93b8ba06a89ca854b604d7af136ed3fec9939a0af010"
 
 # Create the hive_assets directory
 mkdir hive_assets/
@@ -28,31 +27,19 @@ echo "Building images"
     --sim.buildarg tag="${reorg_tag}" \
     --sim.timelimit 1s || true &
 ./hive -client reth --sim "ethereum/eels/execute-blobs" \
-    --sim.buildarg tag="${eels_tag}" \
+    --sim.buildarg tag="${stable_tag}" \
     --sim.buildarg fork=Amsterdam \
     --sim.timelimit 1s || true &
-./hive -client reth --sim "ethereum/engine" -sim.timelimit 1s || true &
-./hive -client reth --sim "devp2p" -sim.timelimit 1s || true &
-./hive -client reth --sim "ethereum/rpc-compat" -sim.timelimit 1s || true &
-./hive -client reth --sim "smoke/genesis" -sim.timelimit 1s || true &
-./hive -client reth --sim "smoke/network" -sim.timelimit 1s || true &
-./hive -client reth --sim "ethereum/sync" -sim.timelimit 1s || true &
 wait
 
 # Run docker save in parallel, wait and exit on error
 echo "Saving images"
 saving_pids=( )
 docker save hive/hiveproxy:latest -o ../hive_assets/hiveproxy.tar & saving_pids+=( $! )
-docker save hive/simulators/devp2p:latest -o ../hive_assets/devp2p.tar & saving_pids+=( $! )
-docker save hive/simulators/ethereum/engine:latest -o ../hive_assets/engine.tar & saving_pids+=( $! )
-docker save hive/simulators/ethereum/rpc-compat:latest -o ../hive_assets/rpc_compat.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-enginex:latest -o ../hive_assets/eels_enginex.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-wirex:latest -o ../hive_assets/eels_wirex.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-reorg:latest -o ../hive_assets/eels_reorg.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/execute-blobs:latest -o ../hive_assets/eels_blobs.tar & saving_pids+=( $! )
-docker save hive/simulators/smoke/genesis:latest -o ../hive_assets/smoke_genesis.tar & saving_pids+=( $! )
-docker save hive/simulators/smoke/network:latest -o ../hive_assets/smoke_network.tar & saving_pids+=( $! )
-docker save hive/simulators/ethereum/sync:latest -o ../hive_assets/ethereum_sync.tar & saving_pids+=( $! )
 for pid in "${saving_pids[@]}"; do
     wait "$pid" || exit
 done

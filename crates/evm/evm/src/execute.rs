@@ -3,23 +3,26 @@
 use crate::{ConfigureEvm, Database, DynDatabase, EvmEnv, TxEnvFor};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_consensus::{
-    transaction::{Either, Recovered, TransactionEnvelope},
-    BlockHeader as _, Header, Transaction, TxEip2930, TxEip4844, TxLegacy,
+    transaction::{Either, Recovered},
+    BlockHeader as _, Header, TxEip8141,
 };
 use alloy_eip7928::{
     bal::DecodedBal, compute_block_access_list_hash_with_buf, BlockAccessIndex, BlockAccessList,
 };
 use alloy_eips::{
     eip2718::{Typed2718, WithEncoded},
-    eip2930::AccessList,
+    eip8141::{Frame, FrameReceipt},
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use core::fmt::Debug;
-use evm2::interpreter::{Interpreter, Message, MessageResult};
+use evm2::{
+    ethereum::eip8141::FrameGas,
+    interpreter::{InstrStop, Interpreter, Message, MessageResult},
+    registry::{FrameTransactionError, HandlerError},
+};
 use reth_execution_types::{BlockExecutionResult, StateUpdate};
 use reth_primitives_traits::{
-    Block, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader, SignedTransaction,
-    TxTy,
+    Block, HeaderTy, NodePrimitives, ReceiptTy, RecoveredBlock, SealedHeader, TxTy,
 };
 use reth_storage_api::StateProvider;
 use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPostState};
@@ -31,32 +34,18 @@ use reth_execution_types::BundleSource;
 #[cfg(feature = "std")]
 use reth_primitives_traits::BlockTy;
 
-pub use evm2::block::{
-    map_database_error, map_handler_error, BlockTransactionResult, CommitChanges, GasOutput,
-    ReceiptBuilderCtx,
+pub use evm2::{
+    block::{
+        map_database_error, map_handler_error, BlockTransactionResult, CommitChanges, GasOutput,
+        ReceiptBuilder, ReceiptBuilderCtx,
+    },
+    ethereum::eip8141::FrameValidationResult,
+    tx::{FromRecoveredTx, FromTxWithEncoded, IntoTxEnv, TransactionEnvMut},
 };
 pub use reth_execution_errors::{
     BlockExecutionError, BlockValidationError, InternalBlockExecutionError, InvalidTxError,
 };
 pub use reth_execution_types::{BlockExecutionOutput, ExecutionOutcome};
-
-/// Builds chain-specific receipts from raw transaction execution results.
-#[auto_impl::auto_impl(&, Arc)]
-pub trait ReceiptBuilder {
-    /// Consensus transaction type accepted by the executor.
-    type Transaction: SignedTransaction + TransactionEnvelope<TxType: Send + 'static>;
-    /// Receipt produced by this builder.
-    type Receipt: reth_primitives_traits::Receipt;
-
-    /// Builds a receipt for the transaction execution result.
-    fn build_receipt<T: evm2::EvmTypes>(
-        &self,
-        ctx: ReceiptBuilderCtx<
-            <Self::Transaction as TransactionEnvelope>::TxType,
-            evm2::TxResult<T>,
-        >,
-    ) -> Self::Receipt;
-}
 
 /// A configured EVM instance.
 pub trait Evm {
@@ -91,6 +80,17 @@ pub trait Evm {
     ) -> Result<(I, evm2::TxResultWithState<Self::EvmTypes>), BlockExecutionError>
     where
         I: evm2::Inspector<Self::EvmTypes> + 'static;
+
+    /// Executes with a borrowed inspector, discarding writes without materializing detached state.
+    ///
+    /// The caller retains inspector observations on success and error.
+    fn transact_result_with_inspector<I>(
+        &mut self,
+        transaction: &Recovered<Self::Transaction>,
+        inspector: &mut I,
+    ) -> Result<evm2::TxResult<Self::EvmTypes>, BlockExecutionError>
+    where
+        I: evm2::Inspector<Self::EvmTypes>;
 
     /// Sets the inspector used by subsequent transactions.
     fn set_inspector<I>(&mut self, inspector: I)
@@ -145,6 +145,27 @@ pub trait Evm {
         transaction: &Recovered<Self::Transaction>,
         observe: impl FnOnce(&evm2::ExecutedTx<'_, '_, Self::EvmTypes>) -> R,
     ) -> Result<R, BlockExecutionError>;
+
+    /// Validates a frame prefix and returns the inspector together with the validation result.
+    ///
+    /// The inspector observes interpreted prefix execution. Prefix writes are discarded on both
+    /// success and error, and the inspector is detached before this method returns.
+    fn validate_frame_prefix_with_inspector<I>(
+        &mut self,
+        _: &Recovered<Self::Transaction>,
+        _: usize,
+        inspector: I,
+    ) -> (I, Result<FrameValidationResult, BlockExecutionError>)
+    where
+        I: evm2::Inspector<Self::EvmTypes>,
+    {
+        (
+            inspector,
+            Err(map_handler_error(HandlerError::InvalidFrameTransaction(
+                FrameTransactionError::PrefixRequiresFrameTransaction,
+            ))),
+        )
+    }
 }
 
 impl<'a, T: evm2::EvmTypes<Tx: Typed2718>> Evm for evm2::Evm<'a, T> {
@@ -185,6 +206,16 @@ impl<'a, T: evm2::EvmTypes<Tx: Typed2718>> Evm for evm2::Evm<'a, T> {
             .map(|executed| executed.detach())
             .map_err(map_handler_error);
         result.map(|result| (inspector, result))
+    }
+
+    fn transact_result_with_inspector<I: evm2::Inspector<T>>(
+        &mut self,
+        transaction: &Recovered<Self::Transaction>,
+        inspector: &mut I,
+    ) -> Result<evm2::TxResult<T>, BlockExecutionError> {
+        evm2::Evm::transact_with_inspector(self, transaction, inspector)
+            .map(|executed| executed.discard())
+            .map_err(map_handler_error)
     }
 
     fn set_inspector<I: evm2::Inspector<T> + 'a>(&mut self, inspector: I) {
@@ -251,6 +282,25 @@ impl<'a, T: evm2::EvmTypes<Tx: Typed2718>> Evm for evm2::Evm<'a, T> {
         let observed = observe(&executed);
         drop(executed);
         Ok(observed)
+    }
+
+    fn validate_frame_prefix_with_inspector<I>(
+        &mut self,
+        transaction: &Recovered<Self::Transaction>,
+        prefix_end: usize,
+        mut inspector: I,
+    ) -> (I, Result<FrameValidationResult, BlockExecutionError>)
+    where
+        I: evm2::Inspector<T>,
+    {
+        let result = evm2::Evm::validate_frame_prefix_with_inspector(
+            self,
+            transaction,
+            prefix_end,
+            &mut inspector,
+        )
+        .map_err(map_handler_error);
+        (inspector, result)
     }
 }
 
@@ -350,6 +400,34 @@ impl<T: evm2::EvmTypesHost, I: evm2::Inspector<T>> evm2::Inspector<T> for Traced
     ) {
         self.0.selfdestruct(contract, target, value, host);
     }
+
+    fn frame_transaction_start(
+        &mut self,
+        tx: &Arc<TxEip8141>,
+        gas: &FrameGas,
+        host: &mut T::Host<'_>,
+    ) {
+        self.0.frame_transaction_start(tx, gas, host);
+    }
+
+    fn frame_start(&mut self, index: usize, frame: &Frame, host: &mut T::Host<'_>) {
+        self.0.frame_start(index, frame, host);
+    }
+
+    fn frame_end(
+        &mut self,
+        index: usize,
+        receipt: &FrameReceipt,
+        output: &Bytes,
+        stop: InstrStop,
+        host: &mut T::Host<'_>,
+    ) {
+        self.0.frame_end(index, receipt, output, stop, host);
+    }
+
+    fn frame_transaction_end(&mut self, result: &evm2::TxResult<T>, host: &mut T::Host<'_>) {
+        self.0.frame_transaction_end(result, host);
+    }
 }
 
 /// A configured block executor.
@@ -430,6 +508,17 @@ pub trait BlockExecutor: Sized {
     /// transaction's result or execution error.
     fn validate_transaction_gas_limit(&mut self, gas_limit: u64)
         -> Result<(), BlockExecutionError>;
+
+    /// Validates all gas reservations declared by a transaction.
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError>
+    where
+        Self::Transaction: alloy_consensus::Transaction,
+    {
+        self.validate_transaction_gas_limit(alloy_consensus::Transaction::gas_limit(transaction))
+    }
 
     /// Executes a transaction and detaches its state changes without committing them.
     fn execute_transaction_without_commit(
@@ -1410,130 +1499,6 @@ pub trait ExecutableTxParts<TxEnv, T> {
     fn into_parts(self) -> (TxEnv, Self::Recovered);
 }
 
-/// Converts a recovered transaction into the configured transaction environment.
-pub trait FromRecoveredTx<T> {
-    /// Converts a recovered transaction into the configured transaction environment.
-    fn from_recovered_tx(tx: Recovered<T>) -> Self;
-}
-
-impl<T> FromRecoveredTx<T> for evm2::ethereum::TxEnvelope
-where
-    Self: From<T>,
-{
-    fn from_recovered_tx(tx: Recovered<T>) -> Self {
-        tx.into_inner().into()
-    }
-}
-
-impl<T, TxEnv> FromRecoveredTx<T> for Recovered<TxEnv>
-where
-    TxEnv: FromRecoveredTx<T>,
-{
-    fn from_recovered_tx(tx: Recovered<T>) -> Self {
-        let signer = tx.signer();
-        Self::new_unchecked(TxEnv::from_recovered_tx(tx), signer)
-    }
-}
-
-/// Converts a recovered transaction with its encoded bytes into the configured transaction
-/// environment.
-pub trait FromTxWithEncoded<T>: FromRecoveredTx<T> {
-    /// Converts a recovered transaction with its encoded bytes into the configured transaction
-    /// environment.
-    fn from_tx_with_encoded(tx: WithEncoded<Recovered<T>>) -> Self
-    where
-        Self: Sized,
-    {
-        Self::from_recovered_tx(tx.1)
-    }
-}
-
-impl<T> FromTxWithEncoded<T> for evm2::ethereum::TxEnvelope where Self: From<T> {}
-
-impl<T, TxEnv> FromTxWithEncoded<T> for Recovered<TxEnv>
-where
-    TxEnv: FromTxWithEncoded<T>,
-{
-    fn from_tx_with_encoded(tx: WithEncoded<Recovered<T>>) -> Self {
-        let signer = tx.1.signer();
-        Self::new_unchecked(TxEnv::from_tx_with_encoded(tx), signer)
-    }
-}
-
-/// Converts transaction wrappers into the configured transaction environment.
-pub trait IntoTxEnv<TxEnv> {
-    /// Converts this transaction wrapper into the configured transaction environment.
-    fn into_tx_env(self) -> TxEnv;
-}
-
-impl<T, TxEnv> IntoTxEnv<TxEnv> for Recovered<T>
-where
-    TxEnv: FromRecoveredTx<T>,
-{
-    fn into_tx_env(self) -> TxEnv {
-        TxEnv::from_recovered_tx(self)
-    }
-}
-
-impl<T, TxEnv> IntoTxEnv<TxEnv> for WithEncoded<Recovered<T>>
-where
-    TxEnv: FromTxWithEncoded<T>,
-{
-    fn into_tx_env(self) -> TxEnv {
-        TxEnv::from_tx_with_encoded(self)
-    }
-}
-
-/// Transaction environment that can be adjusted in place, e.g. by RPC simulations that re-execute
-/// a prepared transaction with a different gas limit or access list.
-///
-/// Implementations update the transaction fields only: values derived when the environment was
-/// created (sender, recovered authorities, or other cached metadata) are preserved.
-pub trait TransactionEnvMut: Transaction + Clone {
-    /// Sets the gas limit.
-    fn set_gas_limit(&mut self, gas_limit: u64);
-
-    /// Sets the access list.
-    fn set_access_list(&mut self, access_list: AccessList);
-}
-
-impl TransactionEnvMut for evm2::ethereum::TxEnvelope {
-    fn set_gas_limit(&mut self, gas_limit: u64) {
-        match self {
-            Self::Legacy(tx) => tx.gas_limit = gas_limit,
-            Self::Eip2930(tx) => tx.gas_limit = gas_limit,
-            Self::Eip1559(tx) => tx.gas_limit = gas_limit,
-            Self::Eip4844(tx) => AsMut::<TxEip4844>::as_mut(tx).gas_limit = gas_limit,
-            Self::Eip7702(tx) => tx.gas_limit = gas_limit,
-        }
-    }
-
-    fn set_access_list(&mut self, access_list: AccessList) {
-        match self {
-            // Legacy transactions cannot carry an access list, so upgrade them to EIP-2930 like an
-            // RPC request with an access list would be.
-            Self::Legacy(tx) => {
-                let TxLegacy { chain_id, nonce, gas_price, gas_limit, to, value, input } =
-                    core::mem::take(tx);
-                *self = Self::Eip2930(TxEip2930 {
-                    chain_id: chain_id.unwrap_or_default(),
-                    nonce,
-                    gas_price,
-                    gas_limit,
-                    to,
-                    value,
-                    access_list,
-                    input,
-                });
-            }
-            Self::Eip2930(tx) => tx.access_list = access_list,
-            Self::Eip1559(tx) => tx.access_list = access_list,
-            Self::Eip4844(tx) => AsMut::<TxEip4844>::as_mut(tx).access_list = access_list,
-            Self::Eip7702(tx) => tx.access_list = access_list,
-        }
-    }
-}
-
 impl<T: Clone, TxEnv> ExecutableTxParts<TxEnv, T> for Recovered<T>
 where
     TxEnv: FromRecoveredTx<T>,
@@ -1665,10 +1630,42 @@ impl<TxEnv, T: RecoveredTx<Tx>, Tx> ExecutableTxParts<TxEnv, Tx> for WithTxEnv<T
     }
 }
 
+/// Returns the execution tip for a frame transaction, excluding its blob charge.
+///
+/// `precharge` uses the escrow reported by native execution when present. Otherwise the escrow
+/// is reconstructed using Alloy's reserved gas limit and the selected block prices.
+pub fn frame_transaction_tip(
+    tx: &TxEip8141,
+    gas_used: u64,
+    base_fee: u64,
+    blob_charge: U256,
+    precharge: Option<U256>,
+) -> U256 {
+    let fees = &tx.fees;
+    let base_fee = U256::from(base_fee);
+    let used = U256::from(gas_used);
+    let precharge = precharge.unwrap_or_else(|| {
+        let maximum = U256::from(tx.calculate_gas_limit());
+        let required = (maximum * base_fee).saturating_add(blob_charge);
+        required.saturating_add(
+            fees.max_priority_fee_per_gas
+                .saturating_mul(maximum)
+                .min(fees.max_fee.saturating_sub(required)),
+        )
+    });
+    fees.max_priority_fee_per_gas
+        .saturating_mul(used)
+        .min(precharge.saturating_sub(used * base_fee).saturating_sub(blob_charge))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip2930::AccessListItem;
+    use alloy_consensus::{TxEip2930, TxLegacy};
+    use alloy_eips::{
+        eip2930::{AccessList, AccessListItem},
+        eip8141::{Frame, FrameLimits, FrameMode},
+    };
     use alloy_primitives::{Bytes, TxKind, U256};
 
     #[test]
@@ -1741,5 +1738,28 @@ mod tests {
         assert_parts(&Either::<_, Recovered<TxLegacy>>::Left(recovered.clone()));
         assert_parts(&Either::<Recovered<TxLegacy>, _>::Right(recovered.clone()));
         assert_parts(&WithTxEnv { tx_env: (), tx: Arc::new(recovered) });
+    }
+    #[test]
+    fn frame_tip_reconstructed_escrow_matches_native_escrow() {
+        let mut tx = TxEip8141 {
+            nonce_keys: Some(vec![]),
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 100_000, state: 0 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        tx.fees.max_fee = U256::from(1_000_000);
+        tx.fees.max_priority_fee_per_gas = U256::MAX;
+        let blob_charge = U256::from(200_000);
+        for precharge in [None, Some(tx.fees.max_fee)] {
+            assert_eq!(
+                frame_transaction_tip(&tx, 25_000, 3, blob_charge, precharge),
+                U256::from(725_000),
+            );
+            assert_eq!(frame_transaction_tip(&tx, 0, 3, blob_charge, precharge), U256::ZERO);
+        }
     }
 }

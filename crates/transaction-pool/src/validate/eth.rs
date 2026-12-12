@@ -1,10 +1,14 @@
 //! Ethereum transaction validator.
 
-use super::constants::DEFAULT_MAX_TX_INPUT_BYTES;
+use super::{
+    constants::{DEFAULT_MAX_TX_INPUT_BYTES, MAX_VERIFY_GAS},
+    FrameValidation, FrameValidationContext,
+};
 use crate::{
     blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
     error::{
-        Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
+        Eip4844PoolTransactionError, Eip7702PoolTransactionError, Eip8141PoolTransactionError,
+        InvalidPoolTransactionError,
     },
     metrics::TxPoolValidationMetrics,
     traits::TransactionOrigin,
@@ -21,7 +25,8 @@ use alloy_consensus::{
     BlockHeader,
 };
 use alloy_eips::{
-    eip4844::env_settings::EnvKzgSettings, eip7840::BlobParams, merge::SLOT_DURATION_SECS, BlockId,
+    eip2718::EIP8141_TX_TYPE_ID, eip4844::env_settings::EnvKzgSettings, eip7840::BlobParams,
+    merge::SLOT_DURATION_SECS, BlockId,
 };
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
@@ -34,7 +39,7 @@ use reth_concurrency::sync::{
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
     transaction::error::InvalidTransactionError, Account, BlockTy, GotExpected, HeaderTy,
-    SealedBlock,
+    SealedBlock, TxTy,
 };
 use reth_storage_api::{
     errors::ProviderError, AccountInfoReader, BlockReaderIdExt, BytecodeReader, StateProviderBox,
@@ -49,6 +54,37 @@ use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
 /// transaction passes or `Err` to reject it.
 pub type StatelessValidationFn<T> =
     Arc<dyn Fn(TransactionOrigin, &T) -> Result<(), InvalidPoolTransactionError> + Send + Sync>;
+
+/// Executes public frame validation against one pinned canonical state snapshot.
+pub type FrameValidationFn<T> =
+    Arc<dyn Fn(&T) -> Result<Arc<FrameValidation>, FrameValidationError> + Send + Sync>;
+
+/// Separates invalid frame transactions from failures of the canonical validation snapshot.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameValidationError {
+    /// The transaction violates consensus or public-pool policy.
+    #[error(transparent)]
+    Invalid(#[from] InvalidPoolTransactionError),
+    /// The canonical snapshot cannot provide the environment required for validation.
+    #[error("{0}")]
+    Unavailable(&'static str),
+    /// A provider or EVM configuration failed while validating the transaction.
+    #[error(transparent)]
+    Other(Box<dyn core::error::Error + Send + Sync>),
+}
+
+impl FrameValidationError {
+    /// Preserves a provider or configuration failure without rejecting the transaction as invalid.
+    pub fn other(error: impl core::error::Error + Send + Sync + 'static) -> Self {
+        Self::Other(Box::new(error))
+    }
+}
+
+impl From<ProviderError> for FrameValidationError {
+    fn from(error: ProviderError) -> Self {
+        Self::other(error)
+    }
+}
 
 /// Additional stateful validation function signature.
 ///
@@ -68,6 +104,7 @@ pub type StatefulValidationFn<T> = Arc<
 /// - EIP-1559
 /// - EIP-4844
 /// - EIP-7702
+/// - EIP-8141
 ///
 /// And enforces additional constraints such as:
 /// - Maximum transaction size
@@ -129,6 +166,10 @@ pub struct EthTransactionValidator<Client, T, Evm> {
     /// Optional additional stateful validation check applied at the end of
     /// [`validate_stateful`](Self::validate_stateful).
     additional_stateful_validation: Option<StatefulValidationFn<T>>,
+    /// Prefix executor using the pool's provider and EVM configuration.
+    frame_validation: Option<FrameValidationFn<T>>,
+    /// Only the built-in prefix executor guarantees the dependencies used for selective updates.
+    standard_frame_validation: bool,
 }
 
 impl<Client, Tx, Evm> fmt::Debug for EthTransactionValidator<Client, Tx, Evm> {
@@ -159,6 +200,44 @@ impl<Client, Tx, Evm> fmt::Debug for EthTransactionValidator<Client, Tx, Evm> {
 }
 
 impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
+    /// Installs public frame validation. Pool admission must also enforce reservations.
+    pub fn set_frame_validation(&mut self, validation: FrameValidationFn<Tx>) {
+        self.frame_validation = Some(validation);
+        self.standard_frame_validation = false;
+    }
+
+    /// Enables public frame validation using this pool's provider and configured EVM.
+    pub fn with_frame_validation(self) -> Self
+    where
+        Client: StateProviderFactory
+            + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>
+            + Clone
+            + 'static,
+        Tx: EthPoolTransaction<Consensus = TxTy<Evm::Primitives>>,
+        Evm: ConfigureEvm + 'static,
+    {
+        self.with_frame_validation_max_verify_gas(MAX_VERIFY_GAS)
+    }
+
+    /// Enables public frame validation with a cap no higher than the devnet admission limit.
+    pub fn with_frame_validation_max_verify_gas(mut self, max_verify_gas: u64) -> Self
+    where
+        Client: StateProviderFactory
+            + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>
+            + Clone
+            + 'static,
+        Tx: EthPoolTransaction<Consensus = TxTy<Evm::Primitives>>,
+        Evm: ConfigureEvm + 'static,
+    {
+        let client = self.client.clone();
+        let evm_config = self.evm_config.clone();
+        self.set_frame_validation(Arc::new(move |tx| {
+            super::frame::validate(&client, &evm_config, tx, max_verify_gas)
+        }));
+        self.standard_frame_validation = true;
+        self
+    }
+
     /// Returns the configured chain spec
     pub fn chain_spec(&self) -> Arc<Client::ChainSpec>
     where
@@ -474,9 +553,13 @@ where
             EIP7702_TX_TYPE_ID if !self.eip7702 => {
                 return Err(InvalidTransactionError::Eip7702Disabled.into())
             }
+            // Reject EIP-8141 transactions until Bogotá activates.
+            EIP8141_TX_TYPE_ID if !self.fork_tracker.is_bogota_activated() => {
+                return Err(InvalidTransactionError::TxTypeNotSupported.into())
+            }
             // Accept known transaction types when their respective fork is active
             LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP4844_TX_TYPE_ID |
-            EIP7702_TX_TYPE_ID => {}
+            EIP7702_TX_TYPE_ID | EIP8141_TX_TYPE_ID => {}
 
             ty if !self.other_tx_types.bit(ty as usize) => {
                 return Err(InvalidTransactionError::TxTypeNotSupported.into())
@@ -484,6 +567,18 @@ where
 
             _ => {}
         };
+
+        if transaction.is_eip8141() {
+            transaction
+                .validate_eip8141_structure()
+                .map_err(Eip8141PoolTransactionError::InvalidTransaction)?;
+
+            // Generic validators fail closed without the node's prefix executor. Explicitly
+            // local/private transactions retain their non-propagating devnet behavior.
+            if origin.is_external() && self.frame_validation.is_none() {
+                return Err(Eip8141PoolTransactionError::PublicMempoolValidationUnavailable.into())
+            }
+        }
 
         // Reject transactions with a nonce equal to U64::max according to EIP-2681
         if transaction.requires_nonce_bound_check() && transaction.nonce() == u64::MAX {
@@ -504,6 +599,14 @@ where
             );
             if tx_size > self.max_tx_input_bytes {
                 self.validation_metrics.rejected_oversized_data.increment(1);
+                return Err(InvalidPoolTransactionError::OversizedData {
+                    size: tx_size,
+                    limit: self.max_tx_input_bytes,
+                })
+            }
+        } else if transaction.is_blob_transaction() {
+            let tx_size = transaction.encoded_2718_consensus().len();
+            if tx_size > self.max_tx_input_bytes {
                 return Err(InvalidPoolTransactionError::OversizedData {
                     size: tx_size,
                     limit: self.max_tx_input_bytes,
@@ -530,10 +633,12 @@ where
 
         // Checks for gas limit
         let transaction_gas_limit = transaction.gas_limit();
+        let (execution_reservation, state_reservation) = transaction.gas_reservations();
+        let block_reservation = execution_reservation.max(state_reservation);
         let block_gas_limit = self.max_gas_limit();
-        if transaction_gas_limit > block_gas_limit {
+        if block_reservation > block_gas_limit {
             return Err(InvalidPoolTransactionError::ExceedsGasLimit(
-                transaction_gas_limit,
+                block_reservation,
                 block_gas_limit,
             ))
         }
@@ -549,7 +654,9 @@ where
         }
 
         // Ensure max_priority_fee_per_gas (if EIP1559) is less than max_fee_per_gas if any.
-        if transaction.max_priority_fee_per_gas() > Some(transaction.max_fee_per_gas()) {
+        if !transaction.is_eip8141() &&
+            transaction.max_priority_fee_per_gas() > Some(transaction.max_fee_per_gas())
+        {
             self.validation_metrics.rejected_tip_above_fee_cap.increment(1);
             return Err(InvalidTransactionError::TipAboveFeeCap.into())
         }
@@ -612,8 +719,8 @@ where
             })?;
 
         // light blob tx pre-checks
-        if transaction.is_eip4844() {
-            // Cancun fork is required for blob txs
+        if transaction.is_blob_transaction() {
+            // Cancun fork is required for blob txs, including blob-carrying frames.
             if !self.fork_tracker.is_cancun_activated() {
                 return Err(InvalidTransactionError::TxTypeNotSupported.into())
             }
@@ -642,7 +749,7 @@ where
         // Transaction gas limit validation (EIP-7825 for Osaka+)
         let tx_gas_limit_cap =
             self.fork_tracker.tx_gas_limit_cap.load(std::sync::atomic::Ordering::Relaxed);
-        if tx_gas_limit_cap > 0 && transaction.gas_limit() > tx_gas_limit_cap {
+        if tx_gas_limit_cap > 0 && execution_reservation > tx_gas_limit_cap {
             return Err(InvalidTransactionError::GasLimitTooHigh.into())
         }
 
@@ -668,19 +775,55 @@ where
         P: AccountInfoReader,
     {
         // Use provider to get account info
-        let account = match state.basic_account(transaction.sender_ref()) {
-            Ok(account) => account.unwrap_or_default(),
-            Err(err) => {
-                return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err))
+        let frame_metadata = if transaction.is_eip8141() && !origin.is_private() {
+            match &self.frame_validation {
+                Some(validate) => match validate(&transaction) {
+                    Ok(metadata) => Some(metadata),
+                    Err(FrameValidationError::Invalid(err)) => {
+                        return TransactionValidationOutcome::Invalid(transaction, err)
+                    }
+                    Err(err) => {
+                        return TransactionValidationOutcome::Error(
+                            *transaction.hash(),
+                            Box::new(err),
+                        )
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let account = if let Some(metadata) = frame_metadata {
+            let account = Account::new(
+                metadata.state_nonce,
+                metadata.sender_balance,
+                metadata.sender_code_hash,
+            );
+            if let Err(reason) = transaction.set_frame_validation(metadata) {
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    Eip8141PoolTransactionError::PublicMempoolPolicy(reason).into(),
+                )
+            }
+            account
+        } else {
+            match state.basic_account(transaction.sender_ref()) {
+                Ok(account) => account.unwrap_or_default(),
+                Err(err) => {
+                    return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err))
+                }
             }
         };
 
         // check for bytecode
-        match self.validate_sender_bytecode(&transaction, &account, &state) {
-            Err(outcome) => return outcome,
-            Ok(Err(err)) => return TransactionValidationOutcome::Invalid(transaction, err),
-            _ => {}
-        };
+        if !transaction.is_eip8141() {
+            match self.validate_sender_bytecode(&transaction, &account, &state) {
+                Err(outcome) => return outcome,
+                Ok(Err(err)) => return TransactionValidationOutcome::Invalid(transaction, err),
+                _ => {}
+            };
+        }
 
         // Checks for nonce
         if transaction.requires_nonce_check() &&
@@ -690,7 +833,9 @@ where
         }
 
         // checks for max cost not exceedng account_balance
-        if let Err(err) = self.validate_sender_balance(&transaction, &account) {
+        if !transaction.is_eip8141() &&
+            let Err(err) = self.validate_sender_balance(&transaction, &account)
+        {
             return TransactionValidationOutcome::Invalid(transaction, err)
         }
 
@@ -708,6 +853,8 @@ where
         }
 
         let authorities = self.recover_authorities(&transaction);
+        let unvalidated_frame =
+            transaction.is_eip8141() && transaction.frame_validation().is_none();
         // Return the valid transaction
         TransactionValidationOutcome::Valid {
             balance: account.balance,
@@ -715,12 +862,16 @@ where
             bytecode_hash: account.bytecode_hash,
             transaction: ValidTransaction::new(transaction, maybe_blob_sidecar),
             // by this point assume all external transactions should be propagated
-            propagate: match origin {
-                TransactionOrigin::External => true,
-                TransactionOrigin::Local => {
-                    self.local_transactions_config.propagate_local_transactions
+            propagate: if unvalidated_frame {
+                false
+            } else {
+                match origin {
+                    TransactionOrigin::External => true,
+                    TransactionOrigin::Local => {
+                        self.local_transactions_config.propagate_local_transactions
+                    }
+                    TransactionOrigin::Private => false,
                 }
-                TransactionOrigin::Private => false,
             },
             authorities,
         }
@@ -744,7 +895,9 @@ where
         {
             let is_eip7702 = if self.fork_tracker.is_prague_activated() {
                 match state.bytecode_by_hash(code_hash) {
-                    Ok(bytecode) => bytecode.is_some_and(|b| b.is_eip7702()),
+                    Ok(bytecode) => {
+                        bytecode.is_some_and(|b| b.is_eip7702() && !b.is_ecdsa_disabled())
+                    }
                     Err(err) => {
                         return Err(TransactionValidationOutcome::Error(
                             *transaction.hash(),
@@ -807,7 +960,7 @@ where
         let mut maybe_blob_sidecar = None;
 
         // heavy blob tx validation
-        if transaction.is_eip4844() {
+        if transaction.is_blob_transaction() {
             // extract the blob from the transaction
             match transaction.take_blob() {
                 EthBlobTransactionSidecar::None => {
@@ -971,6 +1124,10 @@ where
             self.fork_tracker.amsterdam.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
+        if self.chain_spec().is_bogota_active_at_timestamp(new_tip_block.timestamp()) {
+            self.fork_tracker.bogota.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
         self.fork_tracker
             .tip_timestamp
             .store(new_tip_block.timestamp(), std::sync::atomic::Ordering::Relaxed);
@@ -1056,6 +1213,26 @@ where
         Self::on_new_head_block(self, new_tip_block.header())
     }
 
+    fn frame_validation_context(
+        &self,
+        new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        if !self.standard_frame_validation ||
+            self.additional_stateless_validation.is_some() ||
+            self.additional_stateful_validation.is_some()
+        {
+            return None;
+        }
+        let Ok(env) = self.evm_config.evm_env(new_tip_block.header()) else {
+            return None;
+        };
+        Some(FrameValidationContext {
+            version: *env.version(),
+            base_fee: env.block_env().basefee,
+            blob_fee: env.block_env().blob_basefee,
+        })
+    }
+
     fn max_tx_input_bytes(&self) -> usize {
         Self::max_tx_input_bytes(self)
     }
@@ -1079,6 +1256,8 @@ pub struct EthTransactionValidatorBuilder<Client, Evm> {
     osaka: bool,
     /// Fork indicator whether we are in the Amsterdam hardfork.
     amsterdam: bool,
+    /// Fork indicator whether we are in the Bogotá hardfork.
+    bogota: bool,
     /// Timestamp of the tip block.
     tip_timestamp: u64,
     /// Max blob count at the block's timestamp.
@@ -1171,6 +1350,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             prague: chain_spec.is_prague_active_at_timestamp(tip.timestamp()),
             osaka: chain_spec.is_osaka_active_at_timestamp(tip.timestamp()),
             amsterdam: chain_spec.is_amsterdam_active_at_timestamp(tip.timestamp()),
+            bogota: chain_spec.is_bogota_active_at_timestamp(tip.timestamp()),
 
             tip_timestamp: tip.timestamp(),
 
@@ -1253,6 +1433,17 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
     /// Set the Amsterdam fork.
     pub const fn set_amsterdam(mut self, amsterdam: bool) -> Self {
         self.amsterdam = amsterdam;
+        self
+    }
+
+    /// Disables the Bogotá fork.
+    pub const fn no_bogota(self) -> Self {
+        self.set_bogota(false)
+    }
+
+    /// Sets the Bogotá fork activation state.
+    pub const fn set_bogota(mut self, bogota: bool) -> Self {
+        self.bogota = bogota;
         self
     }
 
@@ -1394,6 +1585,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             prague,
             osaka,
             amsterdam,
+            bogota,
             tip_timestamp,
             eip2718,
             eip1559,
@@ -1420,6 +1612,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             prague: AtomicBool::new(prague),
             osaka: AtomicBool::new(osaka),
             amsterdam: AtomicBool::new(amsterdam),
+            bogota: AtomicBool::new(bogota),
             tip_timestamp: AtomicU64::new(tip_timestamp),
             max_blob_count: AtomicU64::new(max_blob_count),
             max_initcode_size: AtomicUsize::new(validation_rules.max_initcode_size),
@@ -1453,6 +1646,8 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             eip7594,
             additional_stateless_validation: None,
             additional_stateful_validation: None,
+            frame_validation: None,
+            standard_frame_validation: false,
         }
     }
 
@@ -1489,6 +1684,8 @@ pub struct ForkTracker {
     pub osaka: AtomicBool,
     /// Tracks if amsterdam is activated at the block's timestamp.
     pub amsterdam: AtomicBool,
+    /// Tracks if Bogotá is activated at the block's timestamp.
+    pub bogota: AtomicBool,
     /// Tracks max blob count per transaction at the block's timestamp.
     pub max_blob_count: AtomicU64,
     /// Tracks the timestamp of the tip block.
@@ -1580,6 +1777,11 @@ impl ForkTracker {
         self.amsterdam.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Returns `true` if Bogotá fork is activated.
+    pub fn is_bogota_activated(&self) -> bool {
+        self.bogota.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Returns the timestamp of the tip block.
     pub fn tip_timestamp(&self) -> u64 {
         self.tip_timestamp.load(std::sync::atomic::Ordering::Relaxed)
@@ -1599,6 +1801,11 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
     transaction: &T,
     gas_rules: &EvmTransactionValidationGasRules,
 ) -> Result<(), InvalidPoolTransactionError> {
+    // Native frame validation owns the derived intrinsic and calldata-floor rules.
+    if transaction.is_eip8141() {
+        return Ok(())
+    }
+
     let access_list_accounts =
         transaction.access_list().map(|l| l.len()).unwrap_or_default() as u64;
     let access_list_storage_keys =
@@ -1641,7 +1848,7 @@ mod tests {
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
     use alloy_consensus::{
-        Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar,
+        Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar, TxEip8141,
     };
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
@@ -1650,13 +1857,15 @@ mod tests {
         eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
         eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
     };
-    use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
+    use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, B256, U256};
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::{Recovered, SignedTransaction};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_storage_api::AccountReader;
 
     fn test_evm_config() -> EthEvmConfig {
         EthEvmConfig::mainnet()
@@ -1718,6 +1927,348 @@ mod tests {
             alloy_consensus::transaction::Recovered::new_unchecked(signed, sender),
             200,
         )
+    }
+
+    fn eip8141_tx(chain_id: u64, sender: Address) -> EthPooledTransaction {
+        eip8141_tx_with_blobs(chain_id, sender, 0)
+    }
+
+    fn eip8141_tx_with_blobs(chain_id: u64, sender: Address, blobs: usize) -> EthPooledTransaction {
+        let tx = TxEip8141 {
+            chain_id,
+            sender,
+            frames: vec![Frame::default()],
+            fees: TransactionFees { max_priority_fee_per_gas: U256::ZERO, max_fee: U256::from(1) },
+            blob_versioned_hashes: vec![B256::repeat_byte(1); blobs],
+            ..Default::default()
+        };
+        let encoded_length = tx.eip2718_encoded_length();
+        let tx = reth_ethereum_primitives::TransactionSigned::Eip8141(tx.seal_slow());
+        EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(tx, sender),
+            encoded_length,
+        )
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_validated_prefix_still_checks_state_nonce() {
+        let sender = Address::repeat_byte(0x41);
+        for (tx_nonce, state_nonce, valid) in [(0, 0, true), (0, 1, false), (2, 1, true)] {
+            let provider = MockEthProvider::default().with_genesis_block();
+            let mut validator =
+                EthTransactionValidatorBuilder::new(provider.clone(), test_evm_config())
+                    .set_bogota(true)
+                    .build(InMemoryBlobStore::default());
+            validator.set_frame_validation(Arc::new(move |tx: &EthPooledTransaction| {
+                Ok(Arc::new(FrameValidation {
+                    sender,
+                    sender_nonce: tx.nonce(),
+
+                    state_nonce,
+                    sender_balance: U256::MAX,
+                    sender_code_hash: None,
+                    payer: sender,
+                    max_cost: U256::ZERO,
+                    payer_balance: U256::MAX,
+                    head_hash: B256::ZERO,
+                    dependencies: Default::default(),
+                    expires_at: None,
+
+                    exclusive_payer: false,
+                }))
+            }));
+            let mut frame = eip8141_tx(validator.chain_id(), sender)
+                .transaction
+                .as_eip8141()
+                .unwrap()
+                .clone()
+                .into_inner();
+            frame.nonce = tx_nonce;
+            let encoded_length = frame.eip2718_encoded_length();
+            let transaction = EthPooledTransaction::new(
+                alloy_consensus::transaction::Recovered::new_unchecked(
+                    reth_ethereum_primitives::TransactionSigned::Eip8141(frame.seal_slow()),
+                    sender,
+                ),
+                encoded_length,
+            );
+            let outcome =
+                validator.validate_stateful(TransactionOrigin::External, transaction, &provider);
+            if valid {
+                assert!(outcome.is_valid());
+            } else {
+                assert!(matches!(
+                    outcome,
+                    TransactionValidationOutcome::Invalid(
+                        _,
+                        InvalidPoolTransactionError::Consensus(
+                            InvalidTransactionError::NonceNotConsistent { tx: 0, state: 1 }
+                        )
+                    )
+                ));
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_provider_failure_preserves_source_and_is_not_invalid() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let mut validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), test_evm_config())
+                .set_bogota(true)
+                .build(InMemoryBlobStore::default());
+        validator.set_frame_validation(Arc::new(|_| {
+            Err(FrameValidationError::other(std::io::Error::other("frame snapshot unavailable")))
+        }));
+        let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(1));
+        let hash = *transaction.hash();
+        let outcome =
+            validator.validate_stateful(TransactionOrigin::External, transaction, &provider);
+        let TransactionValidationOutcome::Error(actual_hash, error) = outcome else {
+            panic!("provider failure must remain a validation service error")
+        };
+        assert_eq!(actual_hash, hash);
+        let FrameValidationError::Other(source) = error.downcast_ref().unwrap() else {
+            panic!("provider failure source was not preserved")
+        };
+        let source = source.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+        assert_eq!(source.to_string(), "frame snapshot unavailable");
+    }
+
+    #[reth_concurrency::test]
+    fn unavailable_frame_snapshot_is_not_invalid() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let mut validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), test_evm_config())
+                .set_bogota(true)
+                .build(InMemoryBlobStore::default());
+        validator.set_frame_validation(Arc::new(|_| {
+            Err(FrameValidationError::Unavailable("canonical head unavailable"))
+        }));
+        let outcome = validator.validate_stateful(
+            TransactionOrigin::External,
+            eip8141_tx(validator.chain_id(), Address::repeat_byte(1)),
+            &provider,
+        );
+        let TransactionValidationOutcome::Error(_, error) = outcome else {
+            panic!("an unavailable canonical snapshot must remain a validation service error")
+        };
+        assert!(matches!(
+            error.downcast_ref::<FrameValidationError>(),
+            Some(FrameValidationError::Unavailable("canonical head unavailable"))
+        ));
+    }
+
+    #[reth_concurrency::test]
+    fn frame_context_uses_evm_rules_and_falls_back_for_custom_validation() {
+        let provider = mock_provider();
+        let mut validator: EthTransactionValidator<_, EthPooledTransaction, _> =
+            EthTransactionValidatorBuilder::new(provider, test_evm_config())
+                .build(InMemoryBlobStore::default())
+                .with_frame_validation();
+        let mut block = reth_ethereum_primitives::Block::default();
+        block.header.gas_limit = 30_000_000;
+        block.header.base_fee_per_gas = Some(7);
+        let tip = SealedBlock::seal_slow(block);
+        let env = validator.evm_config.evm_env(tip.header()).unwrap();
+        assert_eq!(
+            validator.frame_validation_context(&tip),
+            Some(FrameValidationContext {
+                version: *env.version(),
+                base_fee: env.block_env().basefee,
+                blob_fee: env.block_env().blob_basefee,
+            })
+        );
+        validator.set_additional_stateless_validation(|_, _| Ok(()));
+        assert_eq!(validator.frame_validation_context(&tip), None);
+        validator.set_additional_stateless_validation_fn_opt(None);
+        validator.set_additional_stateful_validation(|_, _, _| Ok(()));
+        assert_eq!(validator.frame_validation_context(&tip), None);
+        validator.set_additional_stateful_validation_fn_opt(None);
+        validator.set_frame_validation(Arc::new(|_| {
+            Err(FrameValidationError::Unavailable("custom prefix executor"))
+        }));
+        assert_eq!(validator.frame_validation_context(&tip), None);
+    }
+
+    #[reth_concurrency::test]
+    fn frame_policy_failure_is_invalid() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let mut validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), test_evm_config())
+                .set_bogota(true)
+                .build(InMemoryBlobStore::default());
+        validator.set_frame_validation(Arc::new(|_| {
+            Err(FrameValidationError::Invalid(
+                Eip8141PoolTransactionError::PublicMempoolPolicy("invalid validation prefix")
+                    .into(),
+            ))
+        }));
+        let outcome = validator.validate_stateful(
+            TransactionOrigin::External,
+            eip8141_tx(validator.chain_id(), Address::repeat_byte(1)),
+            &provider,
+        );
+        assert!(matches!(
+            outcome,
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::Eip8141(
+                    Eip8141PoolTransactionError::PublicMempoolPolicy("invalid validation prefix")
+                )
+            )
+        ));
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_external_transactions_require_public_validation() {
+        let provider = mock_provider();
+        let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
+            .set_bogota(true)
+            .build(InMemoryBlobStore::default());
+        let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(0x41));
+
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::External, &transaction),
+            Err(InvalidPoolTransactionError::Eip8141(
+                Eip8141PoolTransactionError::PublicMempoolValidationUnavailable
+            ))
+        ));
+        let validator = validator.with_frame_validation();
+        validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_pool_validation_uses_configured_evm() {
+        let sender = Address::repeat_byte(0x41);
+        let balance = U256::from(1_000_000);
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().bogota_activated().build());
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let header = Header {
+            gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+            timestamp: 1,
+            base_fee_per_gas: Some(1),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: Some(1),
+            ..Default::default()
+        };
+        let head_hash = header.hash_slow();
+        provider
+            .add_block(head_hash, reth_ethereum_primitives::Block::new(header, Default::default()));
+        provider.add_account(
+            sender,
+            ExtendedAccount::new(0, balance).with_bytecode(hex!("60035f5faa00").into()),
+        );
+        for (configured, execution, valid) in [
+            (None, MAX_VERIFY_GAS, true),
+            (None, MAX_VERIFY_GAS + 1, false),
+            (Some(MAX_VERIFY_GAS + 1), MAX_VERIFY_GAS + 1, false),
+            (Some(MAX_VERIFY_GAS + 1), MAX_VERIFY_GAS, true),
+            (Some(MAX_VERIFY_GAS - 1), MAX_VERIFY_GAS, false),
+            (Some(MAX_VERIFY_GAS - 1), MAX_VERIFY_GAS - 1, true),
+            (Some(0), MAX_VERIFY_GAS, false),
+        ] {
+            let validator =
+                EthTransactionValidatorBuilder::new(provider.clone(), evm_config.clone())
+                    .build(InMemoryBlobStore::default());
+            let validator = match configured {
+                Some(limit) => validator.with_frame_validation_max_verify_gas(limit),
+                None => validator.with_frame_validation(),
+            };
+            let frame = TxEip8141 {
+                chain_id: validator.chain_id(),
+                sender,
+                nonce_keys: Some(vec![]),
+                frames: vec![Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution, state: 0 },
+                    ..Default::default()
+                }],
+                fees: TransactionFees { max_fee: balance, ..Default::default() },
+                ..Default::default()
+            };
+            let maximum_cost = frame.fees.max_fee;
+            let encoded_length = frame.eip2718_encoded_length();
+            let transaction = EthPooledTransaction::new(
+                alloy_consensus::transaction::Recovered::new_unchecked(
+                    reth_ethereum_primitives::TransactionSigned::Eip8141(frame.seal_slow()),
+                    sender,
+                ),
+                encoded_length,
+            );
+            let outcome = validator.validate_one(TransactionOrigin::External, transaction);
+            if !valid {
+                assert!(matches!(
+                    outcome,
+                    TransactionValidationOutcome::Invalid(
+                        _,
+                        InvalidPoolTransactionError::Eip8141(
+                            Eip8141PoolTransactionError::PublicMempoolPolicy(
+                                "verification gas budget exceeded"
+                            )
+                        )
+                    )
+                ));
+                continue;
+            }
+            let TransactionValidationOutcome::Valid { transaction, propagate, .. } = outcome else {
+                panic!("public frame validation failed: {outcome:?}")
+            };
+            let metadata = transaction.transaction().frame_validation().unwrap();
+            assert!(propagate);
+            assert_eq!(metadata.head_hash, head_hash);
+            assert_eq!(metadata.sender, sender);
+            assert_eq!(metadata.payer, sender);
+            assert_eq!(metadata.max_cost, maximum_cost);
+            assert_eq!(metadata.payer_balance, balance);
+            assert_eq!(provider.basic_account(&sender).unwrap().unwrap().balance, balance);
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_blob_count_obeys_active_limit() {
+        let provider = mock_provider();
+        let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
+            .set_bogota(true)
+            .set_cancun(true)
+            .build(InMemoryBlobStore::default());
+        validator.fork_tracker.max_blob_count.store(1, std::sync::atomic::Ordering::Relaxed);
+        let sender = Address::repeat_byte(0x41);
+        for count in [0, 1] {
+            let transaction = eip8141_tx_with_blobs(validator.chain_id(), sender, count);
+            validator.validate_stateless(TransactionOrigin::Local, &transaction).unwrap();
+        }
+        let transaction = eip8141_tx_with_blobs(validator.chain_id(), sender, 2);
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::Local, &transaction),
+            Err(InvalidPoolTransactionError::Eip4844(
+                Eip4844PoolTransactionError::TooManyEip4844Blobs { have: 2, permitted: 1 }
+            ))
+        ));
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_local_transaction_skips_eoa_and_sender_balance_checks() {
+        let sender = Address::repeat_byte(0x41);
+        let provider = mock_provider();
+        provider.add_account(
+            sender,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(Bytes::from_static(&[0x60, 0x00])),
+        );
+        let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
+            .set_bogota(true)
+            .build(InMemoryBlobStore::default());
+        let transaction = eip8141_tx(validator.chain_id(), sender);
+
+        assert!(matches!(
+            validator.validate_one(TransactionOrigin::Local, transaction),
+            TransactionValidationOutcome::Valid { propagate: false, .. }
+        ));
     }
 
     /// EIP-2780 replaces the flat 21k intrinsic base with a decomposed one: 12k base, plus a cold

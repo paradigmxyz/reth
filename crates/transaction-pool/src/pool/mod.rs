@@ -83,12 +83,13 @@ use crate::{
         AllPoolTransactions, BestTransactionsAttributes, BlockInfo, GetPooledTransactionLimit,
         NewBlobSidecar, PoolSize, PoolTransaction, PropagatedTransactions, TransactionOrigin,
     },
-    validate::{TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction},
-    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, TransactionOrdering,
-    TransactionValidator,
+    validate::{
+        FrameDependencies, TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction,
+    },
+    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, PoolUpdateKind, SubPoolLimit,
+    TransactionOrdering, TransactionValidator,
 };
-
-use alloy_consensus::Transaction;
+use alloy_consensus::{BlockHeader, Transaction};
 use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
@@ -102,7 +103,6 @@ use alloy_eips::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
         BlobTransactionSidecarVariant,
     },
-    Typed2718,
 };
 use reth_concurrency::sync::{
     atomic::{AtomicBool, Ordering},
@@ -115,9 +115,11 @@ use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 mod events;
+mod frame_revalidation;
 pub use best::{BestTransactionFilter, BestTransactionsWithPrioritizedSenders};
 pub use blob::{blob_tx_priority, fee_delta, BlobOrd, BlobTransactions};
 pub use events::{FullTransactionEvent, NewTransactionEvent, TransactionEvent};
+use frame_revalidation::FrameRevalidationQueue;
 pub use listener::{AllTransactionsEvents, TransactionEvents, TransactionListenerKind};
 pub use parked::{BasefeeOrd, ParkedOrd, ParkedPool, QueuedOrd};
 pub use pending::PendingPool;
@@ -161,6 +163,8 @@ where
     blob_store: S,
     /// The internal pool that manages all transactions.
     pool: RwLock<TxPool<T>>,
+    /// Withdrawn frames awaiting revalidation; always lock after `pool` when holding both.
+    frame_revalidation: Mutex<FrameRevalidationQueue<T::Transaction>>,
     /// Pool settings.
     config: PoolConfig,
     /// Manages listeners for transaction state change events.
@@ -193,6 +197,7 @@ where
             event_listener: Default::default(),
             has_event_listeners: AtomicBool::new(false),
             pool: RwLock::new(TxPool::new(ordering, config.clone())),
+            frame_revalidation: Default::default(),
             pending_transaction_listener: Default::default(),
             transaction_listener: Default::default(),
             blob_transaction_sidecar_listener: Default::default(),
@@ -220,8 +225,23 @@ where
     ///
     /// This will also notify subscribers about any transactions that were promoted to the pending
     /// pool due to fee changes.
+    /// A head change withdraws public frames until [`Self::revalidate_frame_transactions`] runs.
     pub fn set_block_info(&self, info: BlockInfo) {
-        let outcome = self.pool.write().set_block_info(info);
+        let outcome = {
+            let mut pool = self.pool.write();
+            let mut discarded = Vec::new();
+            if pool.block_info().last_seen_block_hash != info.last_seen_block_hash {
+                let hashes = pool.frame_transaction_hashes();
+                let mut queue = self.frame_revalidation.lock();
+                for tx in pool.remove_transactions(hashes) {
+                    discarded.extend(queue.insert(tx));
+                }
+                discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
+            }
+            let mut outcome = pool.set_block_info(info);
+            outcome.discarded.extend(discarded);
+            outcome
+        };
 
         // Notify subscribers about promoted transactions due to fee changes
         self.notify_on_transaction_updates(outcome.promoted, outcome.discarded);
@@ -522,7 +542,7 @@ where
     where
         <V as TransactionValidator>::Transaction: EthPoolTransaction,
     {
-        if transaction.is_eip4844() {
+        if transaction.is_blob_transaction() {
             let hash = *transaction.hash();
             let sidecar = match encoding {
                 BlobSidecarEncoding::WithBlobs => self.blob_store.get(hash).ok()??,
@@ -531,7 +551,7 @@ where
                     Arc::new(self.blob_store.get_without_blobs(hash).ok()??.into())
                 }
             };
-            transaction.transaction.clone().try_into_pooled_eip4844(sidecar)
+            transaction.transaction.clone().try_into_pooled_blob(sidecar)
         } else {
             transaction
                 .transaction
@@ -576,24 +596,70 @@ where
     }
 
     /// Updates the entire pool after a new block was executed.
+    /// Affected public frames are withdrawn atomically with advancing the canonical head.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
+        self.on_canonical_state_change_with_execution(update, None);
+    }
+
+    pub(crate) fn on_canonical_state_change_with_execution(
+        &self,
+        update: CanonicalStateUpdate<'_, V::Block>,
+        state: Option<&evm2::block::BundleState>,
+    ) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
+        let frame_context = self.validator.frame_validation_context(update.new_tip);
         let CanonicalStateUpdate {
             new_tip, changed_accounts, mined_transactions, update_kind, ..
         } = update;
         self.validator.on_new_head_block(new_tip);
 
+        let dependencies = FrameDependencies {
+            accounts: changed_accounts.iter().map(|account| account.address).collect(),
+            ..Default::default()
+        };
         let changed_senders = self.changed_senders(changed_accounts.into_iter());
 
         // update the pool
-        let outcome = self.pool.write().on_canonical_state_change(
-            block_info,
-            mined_transactions,
-            changed_senders,
-            update_kind,
-        );
+        let outcome = {
+            let mut pool = self.pool.write();
+            let previous = pool.block_info();
+            // Reorgs and gaps may omit dependencies; a changed gas limit affects every frame.
+            let full_revalidation = update_kind == PoolUpdateKind::Reorg ||
+                previous.last_seen_block_number.checked_add(1) != Some(new_tip.number()) ||
+                new_tip.parent_hash() != previous.last_seen_block_hash ||
+                previous.block_gas_limit != block_info.block_gas_limit;
+            let affected = pool.frame_transactions_for_update(
+                &dependencies,
+                state,
+                new_tip.timestamp(),
+                frame_context,
+                full_revalidation,
+            );
+            let mut queue = self.frame_revalidation.lock();
+            let mut discarded = Vec::new();
+            for hash in &mined_transactions {
+                queue.cancel(hash);
+            }
+            if !affected.is_empty() {
+                let mined = mined_transactions.iter().copied().collect::<B256Set>();
+                for tx in pool.remove_transactions(affected) {
+                    if !mined.contains(tx.hash()) {
+                        discarded.extend(queue.insert(tx));
+                    }
+                }
+            }
+            discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
+            let mut outcome = pool.on_canonical_state_change(
+                block_info,
+                mined_transactions,
+                changed_senders,
+                update_kind,
+            );
+            outcome.discarded.extend(discarded);
+            outcome
+        };
 
         // This will discard outdated transactions based on the account's nonce
         self.delete_discarded_blobs(outcome.discarded.iter());
@@ -602,15 +668,97 @@ where
         self.notify_on_new_state(outcome);
     }
 
+    /// Revalidates withdrawn transactions without restoring cancelled attempts.
+    ///
+    /// Head changes and validation errors retain ownership for a later maintenance pass.
+    /// Each candidate is attempted at most once per call.
+    pub async fn revalidate_frame_transactions(&self) {
+        let candidates = self.frame_revalidation.lock().snapshot();
+        for candidate in candidates {
+            let validation_head = self.block_info().last_seen_block_hash;
+            let validation = self
+                .validator
+                .validate_transaction(candidate.origin, candidate.transaction.clone())
+                .await;
+            if let TransactionValidationOutcome::Error(_, err) = &validation {
+                debug!(target: "txpool", tx_hash = ?candidate.hash(), %err,
+                    "deferring frame revalidation after validation error");
+                continue
+            }
+            let (meta, discarded) = {
+                let mut pool = self.pool.write();
+                let current_head = pool.block_info().last_seen_block_hash;
+                if current_head != validation_head ||
+                    validation
+                        .as_valid_transaction()
+                        .and_then(|tx| tx.transaction().frame_validation())
+                        .is_some_and(|metadata| metadata.head_hash != current_head)
+                {
+                    trace!(target: "txpool", tx_hash = ?candidate.hash(),
+                        "deferring frame revalidation until validation and pool heads agree");
+                    continue
+                }
+                // Explicit removal or a newer sender transaction cancels this exact attempt.
+                if !self.frame_revalidation.lock().take_current(&candidate) {
+                    continue
+                }
+                let (result, meta) = self.add_transaction(
+                    &mut pool,
+                    candidate.origin,
+                    validation,
+                    candidate.timestamp,
+                );
+                let discarded = match result {
+                    Ok(_) => {
+                        let discarded = pool.discard_worst();
+                        pool.update_size_metrics();
+                        discarded
+                    }
+                    Err(err) => {
+                        debug!(target: "txpool", tx_hash = ?candidate.hash(), %err,
+                            "discarding frame transaction after revalidation");
+                        // Terminal rejection releases the withdrawn transaction's sidecars.
+                        vec![Arc::clone(&candidate)]
+                    }
+                };
+                (meta, discarded)
+            };
+            if let Some(meta) = meta &&
+                !discarded.iter().any(|tx| tx.hash() == meta.added.hash())
+            {
+                self.on_added_transaction(meta);
+            }
+            if !discarded.is_empty() {
+                self.delete_discarded_blobs(discarded.iter());
+                self.with_event_listener(|listener| listener.discarded_many(&discarded));
+            }
+        }
+    }
+
     /// Performs account updates on the pool.
     ///
     /// This will either promote or discard transactions based on the new account state.
     ///
     /// This should be invoked when the pool drifted and accounts are updated manually
     pub fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
+        let dependencies = FrameDependencies {
+            accounts: accounts.iter().map(|account| account.address).collect(),
+            ..Default::default()
+        };
         let changed_senders = self.changed_senders(accounts.into_iter());
-        let UpdateOutcome { promoted, discarded } =
-            self.pool.write().update_accounts(changed_senders);
+        let UpdateOutcome { promoted, discarded } = {
+            let mut pool = self.pool.write();
+            let affected = pool.affected_frame_transactions(&dependencies, 0);
+            let mut queue = self.frame_revalidation.lock();
+            let mut discarded = Vec::new();
+            for tx in pool.remove_transactions(affected) {
+                discarded.extend(queue.insert(tx));
+            }
+            discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
+            let mut outcome = pool.update_accounts(changed_senders);
+            outcome.discarded.extend(discarded);
+            outcome
+        };
 
         self.notify_on_transaction_updates(promoted, discarded);
     }
@@ -638,20 +786,34 @@ where
                 bytecode_hash,
                 authorities,
             } => {
-                let sender_id = self.get_sender_id(transaction.sender());
-                let transaction_id = TransactionId::new(sender_id, transaction.nonce());
-
+                let sender = transaction.sender();
                 // split the valid transaction and the blob sidecar if it has any
                 let (transaction, blob_sidecar) = match transaction {
                     ValidTransaction::Valid(tx) => (tx, None),
                     ValidTransaction::ValidWithSidecar { transaction, sidecar } => {
                         debug_assert!(
-                            transaction.is_eip4844(),
-                            "validator returned sidecar for non EIP-4844 transaction"
+                            transaction.is_blob_transaction(),
+                            "validator returned sidecar for a transaction without blobs"
                         );
                         (transaction, Some(sidecar))
                     }
                 };
+
+                if transaction.frame_validation().is_some() &&
+                    self.frame_revalidation
+                        .lock()
+                        .contains_other_nonce(sender, transaction.nonce())
+                {
+                    return (
+                        Err(PoolError::other(
+                            *transaction.hash(),
+                            "sender frame transaction awaits revalidation",
+                        )),
+                        None,
+                    );
+                }
+                let sender_id = self.get_sender_id(sender);
+                let transaction_id = TransactionId::new(sender_id, transaction.nonce());
 
                 let tx = ValidPoolTransaction {
                     transaction,
@@ -673,9 +835,17 @@ where
                     sidecar.availability().set(Default::default());
                 }
                 let hash = *added.hash();
+                let transaction = match &added {
+                    AddedTransaction::Pending(added) => &added.transaction,
+                    AddedTransaction::Parked { transaction, .. } => transaction,
+                };
+                let cancelled_frame = self
+                    .frame_revalidation
+                    .lock()
+                    .cancel_replaced(transaction.sender(), transaction.nonce());
                 let state = added.transaction_state();
 
-                let meta = AddedTransactionMeta { added, blob_sidecar };
+                let meta = AddedTransactionMeta { added, blob_sidecar, cancelled_frame };
 
                 (Ok(AddedTransactionOutcome { hash, state }), Some(meta))
             }
@@ -815,6 +985,12 @@ where
     /// Performs blob storage operations and sends all notifications. This should be called
     /// after the pool write lock has been released to avoid blocking pool operations.
     fn on_added_transaction(&self, mut meta: AddedTransactionMeta<T::Transaction>) {
+        if let Some(cancelled) = meta.cancelled_frame.take() &&
+            cancelled.hash() != meta.added.hash()
+        {
+            self.delete_discarded_blobs(std::iter::once(&cancelled));
+            self.with_event_listener(|listener| listener.replaced(cancelled, *meta.added.hash()));
+        }
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
@@ -1143,11 +1319,18 @@ where
         &self,
         sender: Address,
     ) -> AllPoolTransactions<T::Transaction> {
-        let Some(sender_id) = self.sender_id(&sender) else { return Default::default() };
         let pool = self.get_pool_data();
         AllPoolTransactions {
-            pending: pool.pending_txs_by_sender(sender_id),
-            queued: pool.queued_txs_by_sender(sender_id),
+            pending: pool
+                .all()
+                .sender_lanes(sender)
+                .flat_map(|id| pool.pending_txs_by_sender(id))
+                .collect(),
+            queued: pool
+                .all()
+                .sender_lanes(sender)
+                .flat_map(|id| pool.queued_txs_by_sender(id))
+                .collect(),
         }
     }
 
@@ -1167,7 +1350,16 @@ where
         if hashes.is_empty() {
             return Vec::new()
         }
-        let removed = self.pool.write().remove_transactions(hashes);
+        let removed = {
+            let mut pool = self.pool.write();
+            let mut queue = self.frame_revalidation.lock();
+            let mut removed = Vec::new();
+            for hash in &hashes {
+                removed.extend(queue.remove(hash));
+            }
+            removed.extend(pool.remove_transactions(hashes));
+            removed
+        };
 
         self.with_event_listener(|listener| listener.discarded_many(&removed));
 
@@ -1183,7 +1375,23 @@ where
         if hashes.is_empty() {
             return Vec::new()
         }
-        let removed = self.pool.write().remove_transactions_and_descendants(hashes);
+        let removed = {
+            let mut pool = self.pool.write();
+            let mut queue = self.frame_revalidation.lock();
+            let mut cancelled = Vec::new();
+            for hash in &hashes {
+                if let Some(tx) = queue.remove(hash) {
+                    pool.remove_descendants(tx.id(), &mut cancelled);
+                    cancelled.push(tx);
+                }
+            }
+            let mut removed = pool.remove_transactions_and_descendants(hashes);
+            for tx in &removed {
+                cancelled.extend(queue.cancel_sender(tx.sender()));
+            }
+            removed.extend(cancelled);
+            removed
+        };
 
         self.with_event_listener(|listener| {
             for tx in &removed {
@@ -1199,8 +1407,14 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let Some(sender_id) = self.sender_id(&sender) else { return Vec::new() };
-        let removed = self.pool.write().remove_transactions_by_sender(sender_id);
+        let removed = {
+            let mut pool = self.pool.write();
+            let lanes = pool.all().sender_lanes(sender).collect::<Vec<_>>();
+            let mut removed: Vec<_> =
+                lanes.into_iter().flat_map(|id| pool.remove_transactions_by_sender(id)).collect();
+            removed.extend(self.frame_revalidation.lock().cancel_sender(sender));
+            removed
+        };
 
         self.with_event_listener(|listener| listener.discarded_many(&removed));
 
@@ -1219,7 +1433,12 @@ where
             return Vec::new()
         }
 
-        self.pool.write().prune_transactions(hashes)
+        let mut pool = self.pool.write();
+        let mut queue = self.frame_revalidation.lock();
+        for hash in &hashes {
+            queue.cancel(hash);
+        }
+        pool.prune_transactions(hashes)
     }
 
     /// Retains only transactions that are not present in the pool.
@@ -1256,8 +1475,8 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let Some(sender_id) = self.sender_id(&sender) else { return Vec::new() };
-        self.get_pool_data().get_transactions_by_sender(sender_id)
+        let pool = self.get_pool_data();
+        pool.all().sender_lanes(sender).flat_map(|id| pool.get_transactions_by_sender(id)).collect()
     }
 
     /// Returns a pending transaction sent by the given sender with the given nonce.
@@ -1275,8 +1494,8 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let Some(sender_id) = self.sender_id(&sender) else { return Vec::new() };
-        self.get_pool_data().queued_txs_by_sender(sender_id)
+        let pool = self.get_pool_data();
+        pool.all().sender_lanes(sender).flat_map(|id| pool.queued_txs_by_sender(id)).collect()
     }
 
     /// Returns all pending transactions filtered by predicate
@@ -1292,8 +1511,8 @@ where
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let Some(sender_id) = self.sender_id(&sender) else { return Vec::new() };
-        self.get_pending_transactions_by_sender_id(sender_id)
+        let pool = self.get_pool_data();
+        pool.all().sender_lanes(sender).flat_map(|id| pool.pending_txs_by_sender(id)).collect()
     }
 
     /// Returns all pending transactions for a resolved sender ID.
@@ -1502,6 +1721,23 @@ where
         self.blob_store_metrics.blobstore_entries.set(self.blob_store.blobs_len() as f64);
     }
 
+    /// Bounds withdrawn ownership by the pool's existing aggregate capacity.
+    fn frame_revalidation_limit(&self) -> SubPoolLimit {
+        [
+            self.config.pending_limit,
+            self.config.basefee_limit,
+            self.config.queued_limit,
+            self.config.blob_limit,
+        ]
+        .into_iter()
+        .fold(SubPoolLimit::new(0, 0), |total, limit| {
+            SubPoolLimit::new(
+                total.max_txs.saturating_add(limit.max_txs),
+                total.max_size.saturating_add(limit.max_size),
+            )
+        })
+    }
+
     /// Deletes all blob transactions that were discarded.
     fn delete_discarded_blobs<'a>(
         &'a self,
@@ -1509,7 +1745,7 @@ where
     ) {
         let blob_txs = transactions
             .into_iter()
-            .filter(|tx| tx.transaction.is_eip4844())
+            .filter(|tx| tx.transaction.is_blob_transaction())
             .map(|tx| *tx.hash())
             .collect();
         self.delete_blobs(blob_txs);
@@ -1532,6 +1768,8 @@ struct AddedTransactionMeta<T: PoolTransaction> {
     added: AddedTransaction<T>,
     /// Optional blob sidecar for EIP-4844 transactions
     blob_sidecar: Option<PooledBlobSidecar>,
+    /// An in-flight revalidation superseded by this newly admitted sender transaction.
+    cancelled_frame: Option<Arc<ValidPoolTransaction<T>>>,
 }
 
 /// Tracks an added transaction and all graph changes caused by adding it.
@@ -1675,7 +1913,9 @@ impl<T: PoolTransaction> AddedTransaction<T> {
 
     /// Returns the hash of the replaced transaction if it is a blob transaction.
     pub(crate) fn replaced_blob_transaction(&self) -> Option<B256> {
-        self.replaced().filter(|tx| tx.transaction.is_eip4844()).map(|tx| *tx.transaction.hash())
+        self.replaced()
+            .filter(|tx| tx.transaction.is_blob_transaction())
+            .map(|tx| *tx.transaction.hash())
     }
 
     /// Returns the hash of the transaction
@@ -1853,18 +2093,26 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
+        blobstore::{
+            BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore,
+            PooledBlobSidecar,
+        },
+        error::InvalidPoolTransactionError,
         identifier::SenderId,
         noop::MockTransactionValidator,
         test_utils::{
             testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
             TestPool, TestPoolBuilder,
         },
-        CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
-        TransactionPoolExt,
+        validate::{FrameValidation, FrameValidationError, ValidTransaction},
+        BlockInfo, CoinbaseTipOrdering, EthPooledTransaction, FullTransactionEvent,
+        GetPooledTransactionLimit, PoolConfig, SubPool, SubPoolLimit, TransactionEvent,
+        TransactionListenerKind, TransactionOrigin, TransactionPool, TransactionPoolExt,
+        TransactionValidationOutcome, ValidPoolTransaction,
     };
     use alloy_consensus::{
-        transaction::TxEip4844WithSidecar, SignableTransaction, Transaction, TxEip4844,
+        transaction::{TxEip4844WithSidecar, TxHashRef},
+        SignableTransaction, Transaction, TxEip4844, TxEip8141,
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
@@ -1873,11 +2121,13 @@ mod tests {
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
             BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
         },
+        eip8141::{Frame, TransactionFees},
     };
-    use alloy_primitives::{Signature, U256};
+    use alloy_primitives::{Address, Sealable, Signature, B256, U256};
     use futures_util::{FutureExt, StreamExt};
-    use reth_ethereum_primitives::PooledTransactionVariant;
-    use tokio::sync::mpsc::error::TryRecvError;
+    use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
+    use std::{collections::VecDeque, sync::Arc};
+    use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
@@ -2239,6 +2489,9 @@ mod tests {
         assert!(test_pool.get_pending_transaction_by_sender_and_nonce(sender, 0).is_none());
         assert!(test_pool.get_queued_transactions_by_sender(sender).is_empty());
         assert!(test_pool.get_pending_transactions_by_sender(sender).is_empty());
+        let transactions = test_pool.all_transactions_by_sender(sender);
+        assert!(transactions.pending.is_empty());
+        assert!(transactions.queued.is_empty());
         assert!(test_pool.get_highest_transaction_by_sender(sender).is_none());
         assert!(test_pool.get_highest_consecutive_transaction_by_sender(sender, 0).is_none());
         assert!(test_pool.remove_transactions_by_sender(sender).is_empty());
@@ -2364,6 +2617,488 @@ mod tests {
             assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct FrameRevalidationValidator {
+        outcomes: Mutex<VecDeque<TransactionValidationOutcome<EthPooledTransaction>>>,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+        context: Mutex<Option<crate::validate::FrameValidationContext>>,
+    }
+
+    impl TransactionValidator for FrameRevalidationValidator {
+        type Transaction = EthPooledTransaction;
+        type Block = reth_ethereum_primitives::Block;
+
+        async fn validate_transaction(
+            &self,
+            _origin: TransactionOrigin,
+            _transaction: Self::Transaction,
+        ) -> TransactionValidationOutcome<Self::Transaction> {
+            let gate = self.gate.lock().take();
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
+            self.outcomes.lock().pop_front().expect("one scripted validation per maintenance pass")
+        }
+
+        fn frame_validation_context(
+            &self,
+            _: &reth_primitives_traits::SealedBlock<Self::Block>,
+        ) -> Option<crate::validate::FrameValidationContext> {
+            *self.context.lock()
+        }
+    }
+
+    fn frame_revalidation_transaction(
+        head_hash: B256,
+        fee_per_gas: u64,
+        sender: Address,
+        nonce: u64,
+    ) -> EthPooledTransaction {
+        let mut tx = TxEip8141 {
+            chain_id: 1,
+            sender,
+            nonce,
+            nonce_keys: None,
+            frames: vec![Frame::default()],
+            fees: TransactionFees::default(),
+            blob_versioned_hashes: vec![B256::repeat_byte(1)],
+        };
+        tx.fees.max_fee = U256::from(fee_per_gas) * U256::from(tx.gas_limit());
+        let mut transaction = EthPooledTransaction::new(
+            Recovered::new_unchecked(TransactionSigned::Eip8141(tx.seal_slow()), sender),
+            0,
+        );
+        transaction
+            .set_frame_validation(Arc::new(FrameValidation {
+                sender,
+                sender_nonce: nonce,
+                state_nonce: nonce,
+                sender_balance: U256::MAX,
+                sender_code_hash: None,
+                payer: sender,
+                max_cost: U256::from(1_000_000),
+                payer_balance: U256::MAX,
+                head_hash,
+                dependencies: Default::default(),
+                expires_at: None,
+
+                exclusive_payer: false,
+            }))
+            .unwrap();
+        transaction
+    }
+
+    fn frame_revalidation_outcome(
+        mut transaction: EthPooledTransaction,
+        head_hash: B256,
+    ) -> TransactionValidationOutcome<EthPooledTransaction> {
+        Arc::make_mut(transaction.frame_validation.as_mut().unwrap()).head_hash = head_hash;
+        TransactionValidationOutcome::Valid {
+            balance: U256::MAX,
+            state_nonce: transaction.frame_validation.as_ref().unwrap().state_nonce,
+            bytecode_hash: None,
+            transaction: ValidTransaction::Valid(transaction),
+            propagate: true,
+            authorities: None,
+        }
+    }
+
+    fn frame_revalidation_pool(
+        config: PoolConfig,
+    ) -> (
+        PoolInner<
+            FrameRevalidationValidator,
+            CoinbaseTipOrdering<EthPooledTransaction>,
+            InMemoryBlobStore,
+        >,
+        EthPooledTransaction,
+    ) {
+        let pool = PoolInner::new(
+            FrameRevalidationValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            config,
+        );
+        let transaction =
+            frame_revalidation_transaction(B256::ZERO, 100, Address::repeat_byte(0x11), 0);
+        pool.add_transactions(
+            TransactionOrigin::External,
+            [frame_revalidation_outcome(transaction.clone(), B256::ZERO)],
+        )
+        .pop()
+        .unwrap()
+        .unwrap();
+        pool.blob_store
+            .insert(
+                *transaction.hash(),
+                BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::default()).into(),
+            )
+            .unwrap();
+        pool.set_block_info(BlockInfo {
+            last_seen_block_hash: B256::repeat_byte(1),
+            ..pool.block_info()
+        });
+        assert!(pool.get(transaction.hash()).is_none());
+        assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
+        (pool, transaction)
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_frame_update_revalidates_reorgs_gaps_and_gas_limit_changes() {
+        for mode in 0..4 {
+            let pool = PoolInner::new(
+                FrameRevalidationValidator::default(),
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                PoolConfig::default(),
+            );
+            *pool.validator.context.lock() = Some(crate::validate::FrameValidationContext {
+                version: evm2::Version::new(evm2::SpecId::BOGOTA),
+                base_fee: U256::ZERO,
+                blob_fee: U256::ZERO,
+            });
+            let mut block = reth_ethereum_primitives::Block::default();
+            block.header.gas_limit = 30_000_000;
+            let tip = reth_primitives_traits::SealedBlock::seal_slow(block.clone());
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &tip,
+                pending_block_base_fee: 0,
+                pending_block_blob_fee: None,
+                changed_accounts: vec![],
+                mined_transactions: vec![],
+                update_kind: PoolUpdateKind::Commit,
+            });
+            let tx = frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(1), 0);
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(tx.clone(), tip.hash())],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+            block.header.parent_hash = if mode == 2 { B256::ZERO } else { tip.hash() };
+            block.header.number = if mode == 1 { 2 } else { 1 };
+            if mode == 3 {
+                block.header.gas_limit -= 1;
+            }
+            let next = reth_primitives_traits::SealedBlock::seal_slow(block);
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &next,
+                pending_block_base_fee: 0,
+                pending_block_blob_fee: None,
+                changed_accounts: vec![],
+                mined_transactions: vec![],
+                update_kind: if mode == 0 { PoolUpdateKind::Reorg } else { PoolUpdateKind::Commit },
+            });
+            assert!(pool.get(tx.hash()).is_none(), "mode {mode}");
+            assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1, "mode {mode}");
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn canonical_frame_update_keeps_unaffected_transactions_available() {
+        let pool = PoolInner::new(
+            FrameRevalidationValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        *pool.validator.context.lock() = Some(crate::validate::FrameValidationContext {
+            version: evm2::Version::new(evm2::SpecId::BOGOTA),
+            base_fee: U256::ZERO,
+            blob_fee: U256::ZERO,
+        });
+        let mut block = reth_ethereum_primitives::Block::default();
+        block.header.gas_limit = 30_000_000;
+        let tip = reth_primitives_traits::SealedBlock::seal_slow(block.clone());
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &tip,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: vec![],
+            mined_transactions: vec![],
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let affected = frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(1), 0);
+        let unaffected =
+            frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(2), 0);
+        for tx in [&affected, &unaffected] {
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(tx.clone(), tip.hash())],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        }
+        let retained = pool.get(unaffected.hash()).unwrap();
+        block.header.parent_hash = tip.hash();
+        block.header.number = 1;
+        let next = reth_primitives_traits::SealedBlock::seal_slow(block);
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &next,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: vec![ChangedAccount::empty(affected.sender())],
+            mined_transactions: vec![],
+            update_kind: PoolUpdateKind::Commit,
+        });
+        assert!(pool.get(affected.hash()).is_none());
+        assert!(Arc::ptr_eq(&pool.get(unaffected.hash()).unwrap(), &retained));
+        pool.validator
+            .outcomes
+            .lock()
+            .push_back(frame_revalidation_outcome(affected.clone(), next.hash()));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(affected.hash()).is_some());
+        assert!(Arc::ptr_eq(&pool.get(unaffected.hash()).unwrap(), &retained));
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_retries_provider_head_ahead_of_pool() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let arrived = Instant::now() - std::time::Duration::from_secs(60);
+        {
+            let mut queue = pool.frame_revalidation.lock();
+            let mut candidate = queue.remove(transaction.hash()).unwrap();
+            Arc::make_mut(&mut candidate).timestamp = arrived;
+            assert!(queue.insert(candidate).is_none());
+        }
+        let mut events = pool.add_all_transactions_event_listener();
+        let provider_head = B256::repeat_byte(2);
+        pool.validator
+            .outcomes
+            .lock()
+            .push_back(frame_revalidation_outcome(transaction.clone(), provider_head));
+
+        pool.revalidate_frame_transactions().await;
+
+        assert!(pool.get(transaction.hash()).is_none());
+        assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
+        assert!(events.next().now_or_never().is_none());
+        pool.set_block_info(BlockInfo { last_seen_block_hash: provider_head, ..pool.block_info() });
+        pool.validator
+            .outcomes
+            .lock()
+            .push_back(frame_revalidation_outcome(transaction.clone(), provider_head));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(transaction.hash()).is_some());
+        assert_eq!(pool.get(transaction.hash()).unwrap().timestamp, arrived);
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
+        assert!(
+            matches!(events.next().now_or_never(), Some(Some(FullTransactionEvent::Pending(hash))) if hash == *transaction.hash())
+        );
+        assert!(events.next().now_or_never().is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_retries_unavailable_and_provider_errors() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let mut events = pool.add_all_transactions_event_listener();
+        for error in [
+            FrameValidationError::Unavailable("canonical head unavailable"),
+            FrameValidationError::other(std::io::Error::other("snapshot read failed")),
+        ] {
+            pool.validator.outcomes.lock().push_back(TransactionValidationOutcome::Error(
+                *transaction.hash(),
+                Box::new(error),
+            ));
+            pool.revalidate_frame_transactions().await;
+            assert!(pool.get(transaction.hash()).is_none());
+            assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
+            assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
+            assert!(events.next().now_or_never().is_none());
+        }
+        pool.validator.outcomes.lock().push_back(frame_revalidation_outcome(
+            transaction.clone(),
+            pool.block_info().last_seen_block_hash,
+        ));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(transaction.hash()).is_some());
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_defers_invalidation_when_pool_head_changes() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let (release, gate) = oneshot::channel();
+        *pool.validator.gate.lock() = Some(gate);
+        pool.validator.outcomes.lock().push_back(TransactionValidationOutcome::Invalid(
+            transaction.clone(),
+            InvalidPoolTransactionError::Underpriced,
+        ));
+        let revalidation = pool.revalidate_frame_transactions();
+        tokio::pin!(revalidation);
+        assert!(revalidation.as_mut().now_or_never().is_none());
+        pool.set_block_info(BlockInfo {
+            last_seen_block_hash: B256::repeat_byte(2),
+            ..pool.block_info()
+        });
+        release.send(()).unwrap();
+        revalidation.await;
+        assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
+        pool.validator.outcomes.lock().push_back(frame_revalidation_outcome(
+            transaction.clone(),
+            pool.block_info().last_seen_block_hash,
+        ));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(transaction.hash()).is_some());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_terminal_invalidation_deletes_sidecar() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let mut events = pool.add_all_transactions_event_listener();
+        pool.validator.outcomes.lock().push_back(TransactionValidationOutcome::Invalid(
+            transaction.clone(),
+            InvalidPoolTransactionError::Underpriced,
+        ));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(transaction.hash()).is_none());
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_none());
+        assert!(
+            matches!(events.next().now_or_never(), Some(Some(FullTransactionEvent::Invalid(hash))) if hash == *transaction.hash())
+        );
+        assert!(
+            matches!(events.next().now_or_never(), Some(Some(FullTransactionEvent::Discarded(hash))) if hash == *transaction.hash())
+        );
+        assert!(events.next().now_or_never().is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_does_not_restore_removed_inflight_candidate() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let (release, gate) = oneshot::channel();
+        *pool.validator.gate.lock() = Some(gate);
+        pool.validator.outcomes.lock().push_back(frame_revalidation_outcome(
+            transaction.clone(),
+            pool.block_info().last_seen_block_hash,
+        ));
+        let revalidation = pool.revalidate_frame_transactions();
+        tokio::pin!(revalidation);
+        assert!(revalidation.as_mut().now_or_never().is_none());
+        let removed = pool.remove_transactions(vec![*transaction.hash()]);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].hash(), transaction.hash());
+        release.send(()).unwrap();
+        revalidation.await;
+        assert!(pool.get(transaction.hash()).is_none());
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_revalidation_does_not_restore_replaced_inflight_candidate() {
+        let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let (release, gate) = oneshot::channel();
+        *pool.validator.gate.lock() = Some(gate);
+        pool.validator.outcomes.lock().push_back(frame_revalidation_outcome(
+            transaction.clone(),
+            pool.block_info().last_seen_block_hash,
+        ));
+        let revalidation = pool.revalidate_frame_transactions();
+        tokio::pin!(revalidation);
+        assert!(revalidation.as_mut().now_or_never().is_none());
+        let replacement = frame_revalidation_transaction(
+            pool.block_info().last_seen_block_hash,
+            200,
+            transaction.sender(),
+            0,
+        );
+        let replacement_hash = *replacement.hash();
+        pool.add_transactions(
+            TransactionOrigin::External,
+            [frame_revalidation_outcome(replacement, pool.block_info().last_seen_block_hash)],
+        )
+        .pop()
+        .unwrap()
+        .unwrap();
+        release.send(()).unwrap();
+        revalidation.await;
+        assert!(pool.get(transaction.hash()).is_none());
+        assert!(pool.get(&replacement_hash).is_some());
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_none());
+    }
+
+    #[reth_concurrency::test]
+    fn frame_revalidation_capacity_eviction_releases_sidecars() {
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(1, usize::MAX),
+            basefee_limit: SubPoolLimit::new(0, 0),
+            queued_limit: SubPoolLimit::new(0, 0),
+            blob_limit: SubPoolLimit::new(0, 0),
+            ..Default::default()
+        };
+        let (pool, old) = frame_revalidation_pool(config);
+        {
+            let mut queue = pool.frame_revalidation.lock();
+            let mut candidate = queue.remove(old.hash()).unwrap();
+            Arc::make_mut(&mut candidate).timestamp =
+                Instant::now() - std::time::Duration::from_secs(1);
+            assert!(queue.insert(candidate).is_none());
+        }
+        let new = frame_revalidation_transaction(
+            pool.block_info().last_seen_block_hash,
+            100,
+            Address::repeat_byte(0x22),
+            0,
+        );
+        pool.add_transactions(
+            TransactionOrigin::External,
+            [frame_revalidation_outcome(new.clone(), pool.block_info().last_seen_block_hash)],
+        )
+        .pop()
+        .unwrap()
+        .unwrap();
+        let mut events = pool.add_all_transactions_event_listener();
+
+        pool.set_block_info(BlockInfo {
+            last_seen_block_hash: B256::repeat_byte(2),
+            ..pool.block_info()
+        });
+
+        let remaining = pool.frame_revalidation.lock().snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].hash(), new.hash());
+        assert!(pool.blob_store.get(*old.hash()).unwrap().is_none());
+        assert!(
+            matches!(events.next().now_or_never(), Some(Some(FullTransactionEvent::Discarded(hash))) if hash == *old.hash())
+        );
+        assert!(events.next().now_or_never().is_none());
+    }
+
+    #[reth_concurrency::test]
+    fn frame_revalidation_rejects_another_nonce_without_losing_sidecars() {
+        let (pool, old) = frame_revalidation_pool(PoolConfig::default());
+        let new = frame_revalidation_transaction(
+            pool.block_info().last_seen_block_hash,
+            100,
+            old.sender(),
+            1,
+        );
+        let result = pool
+            .add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(new, pool.block_info().last_seen_block_hash)],
+            )
+            .pop()
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().kind.to_string(),
+            "sender frame transaction awaits revalidation"
+        );
+        assert_eq!(pool.frame_revalidation.lock().snapshot()[0].hash(), old.hash());
+        assert!(pool.blob_store.get(*old.hash()).unwrap().is_some());
+        pool.remove_transactions(vec![*old.hash()]);
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
     }
 
     #[reth_concurrency::test]
@@ -2532,7 +3267,7 @@ mod tests {
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .iter()
-            .map(|tx| *tx.hash())
+            .map(|tx| *tx.tx_hash())
             .collect::<Vec<_>>();
         // The unservable legacy sidecar doesn't count, so the served blobs reach the cap. A
         // transaction without blobs is still served past it.
@@ -2562,7 +3297,7 @@ mod tests {
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .iter()
-            .map(|tx| *tx.hash())
+            .map(|tx| *tx.tx_hash())
             .collect::<Vec<_>>();
         assert_eq!(served, servable);
     }

@@ -6,7 +6,9 @@ use crate::{helpers::estimate::EstimateCall, FromEvmError, FullEthApiTypes, RpcB
 use alloy_consensus::{transaction::Transaction, BlockHeader};
 use alloy_eip7928::BlockAccessIndex;
 use alloy_eips::{
-    eip1559::calc_effective_gas_price, eip2718::Typed2718, eip2930::AccessListResult,
+    eip1559::calc_effective_gas_price,
+    eip2718::{Decodable2718, Typed2718},
+    eip2930::AccessListResult,
 };
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Bytes, B256, U256};
@@ -23,8 +25,8 @@ use reth_errors::{ProviderError, RethError};
 use reth_evm::{
     database::StateProviderDatabase,
     execute::{BlockBuilder, BlockExecutor, BlockExecutorFactory, BlockTransactionResult},
-    BlockExecutorFor, BundleState, ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmTypesFor,
-    TransactionEnvMut, TxEnvFor, TxResultWithStateFor,
+    BlockExecutionError, BlockExecutorFor, BundleState, ConfigureEvm, Database, Evm, EvmEnv,
+    EvmEnvFor, EvmTypesFor, FromRecoveredTx, TransactionEnvMut, TxEnvFor, TxResultWithStateFor,
 };
 use reth_execution_types::BundleSource;
 use reth_primitives_traits::{BlockBody, BlockTy, Recovered, RecoveredBlock};
@@ -35,12 +37,18 @@ use reth_rpc_eth_types::{
         attach_bal_before_tx,
     },
     error::{AsEthApiError, FromEthApiError},
-    simulate::{self, EthSimulateError, SimulatedState},
+    simulate::{
+        self, EthSimulateError, FrameSimulationFrameResult, FrameSimulationPrefixShape,
+        FrameSimulationResult, SimulatedState,
+    },
     utils::CallManyBudget,
     EthApiError, RpcInvalidTransactionError, StateCacheDb,
 };
-use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider};
+use reth_storage_api::{BlockIdReader, BlockReaderIdExt, ProviderTx, StateProvider};
 use reth_tasks::cancel::is_cancelled;
+use reth_transaction_pool::validate::{
+    validate_frame_prefix, FramePrefixValidationError, FrameValidationPolicy,
+};
 use std::fmt;
 use tracing::{debug, trace};
 
@@ -288,6 +296,145 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         }
     }
 
+    /// Validates a canonical raw frame envelope and simulates its execution without committing.
+    /// Prefix validity follows public transaction-pool policy; the full execution retains the
+    /// selected block's nonce checks and reports each frame's outcome and independent gas use.
+    fn simulate_frame_transaction(
+        &self,
+        raw: Bytes,
+        block: Option<BlockId>,
+    ) -> impl Future<Output = Result<FrameSimulationResult, Self::Error>> + Send {
+        async move {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+            let transaction =
+                ProviderTx::<Self::Provider>::decode_2718_exact(&raw).map_err(|error| {
+                    EthApiError::InvalidParams(format!(
+                        "invalid frame transaction envelope: {error}"
+                    ))
+                })?;
+            let frame = transaction.frame_transaction().ok_or_else(|| {
+                EthApiError::InvalidParams("expected a canonical frame transaction envelope".into())
+            })?;
+            frame.validate().map_err(|error| {
+                EthApiError::InvalidParams(format!("invalid frame transaction: {error}"))
+            })?;
+            let requested_block = block.unwrap_or_default();
+            let (evm_env, at) = self.evm_env_at(requested_block).await?;
+            let derived_pending = requested_block.is_pending() && !at.is_pending();
+            let timestamp = evm_env.block_env().timestamp.saturating_to::<u64>();
+            if !self.provider().chain_spec().is_bogota_active_at_timestamp(timestamp) {
+                return Err(EthApiError::FrameTransactionsNotActive.into());
+            }
+            let max_cost = frame.fees.max_fee;
+            let chain_id = self.provider().chain_spec().chain_id();
+            if frame.chain_id != chain_id {
+                return Ok(FrameSimulationResult::invalid(
+                    max_cost,
+                    None,
+                    format!(
+                        "chain ID does not match the selected chain (have={}, want={chain_id})",
+                        frame.chain_id
+                    ),
+                ));
+            }
+            let policy = match FrameValidationPolicy::new(frame) {
+                Ok(policy) => policy,
+                Err(reason) => return Ok(FrameSimulationResult::invalid(max_cost, None, reason)),
+            };
+            let prefix_shape = Some(
+                FrameSimulationPrefixShape::from_validation_prefix(
+                    policy.prefix_end,
+                    frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count(),
+                    policy.deploy_index,
+                    policy.expiry_index,
+                )
+                .ok_or_else(|| {
+                    EthApiError::EvmCustom("unknown frame validation prefix shape".into())
+                })?,
+            );
+            let block_gas_limit = evm_env.block_env().gas_limit.saturating_to::<u64>();
+            simulate::ensure_frame_simulation_gas(
+                frame,
+                evm_env.version(),
+                (self.call_gas_limit() != 0).then_some(self.call_gas_limit()),
+                block_gas_limit,
+                block_gas_limit,
+            )
+            .map_err(Self::Error::from_eth_err)?;
+            let sender = frame.sender;
+            let tx_env = TxEnvFor::<Self::Evm>::from_recovered_tx(Recovered::new_unchecked(
+                transaction,
+                sender,
+            ));
+            self.spawn_with_state_at_block(at, move |this, mut db| {
+                let _permit = permit;
+                if derived_pending {
+                    this.apply_pending_block_state_changes(&mut db, &evm_env, at)?;
+                }
+                let mut prefix_env = evm_env.clone();
+                prefix_env.version_mut().features.remove(evm2::EvmFeatures::NONCE_CHECK);
+                let mut evm = this.evm_config().evm_with_env(&mut db, prefix_env);
+                let prefix = validate_frame_prefix(&mut evm, &tx_env, policy, timestamp);
+                drop(evm);
+                let prefix = match prefix {
+                    Ok((_, prefix)) => prefix,
+                    Err(FramePrefixValidationError::Database(error)) => {
+                        return Err(Self::Error::from_eth_err(error));
+                    }
+                    Err(FramePrefixValidationError::Execution(
+                        error @ BlockExecutionError::Internal(_),
+                    )) => {
+                        return Err(Self::Error::from_evm_err(error));
+                    }
+                    Err(FramePrefixValidationError::Policy { reason, max_cost }) => {
+                        return Ok(FrameSimulationResult::invalid(max_cost, prefix_shape, reason));
+                    }
+                    Err(error) => {
+                        return Ok(FrameSimulationResult::invalid(
+                            max_cost,
+                            prefix_shape,
+                            error.to_string(),
+                        ));
+                    }
+                };
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError.into())
+                }
+                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
+                let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
+                let gas_used = result.tx_gas_used();
+                let frame = result.frame.ok_or_else(|| {
+                    EthApiError::EvmCustom(
+                        "frame transaction execution returned a non-frame result".into(),
+                    )
+                })?;
+                Ok(FrameSimulationResult {
+                    valid: true,
+                    max_cost: prefix.max_cost,
+                    prefix_shape,
+                    payer: Some(frame.payer),
+                    violation: None,
+                    gas_used: Some(gas_used),
+                    frames: Some(
+                        frame
+                            .receipts
+                            .into_iter()
+                            .map(|receipt| FrameSimulationFrameResult {
+                                execution_gas: receipt.gas_used.execution,
+                                state_gas: receipt.gas_used.state,
+                                status: receipt.status,
+                            })
+                            .collect(),
+                    ),
+                })
+            })
+            .await
+        }
+    }
+
     /// Executes the call request (`eth_call`) and returns the output
     fn call(
         &self,
@@ -296,8 +443,20 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         overrides: EvmOverrides,
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
-            let res =
-                self.transact_call_at(request, block_number.unwrap_or_default(), overrides).await?;
+            let mut at = block_number.unwrap_or_default();
+            let request = if request.as_ref().frames.as_ref().is_some_and(|frames| {
+                frames
+                    .iter()
+                    .any(|frame| frame.execution_gas.is_none() || frame.state_gas.is_none())
+            }) {
+                if !at.is_pending() {
+                    (_, at) = self.evm_env_at(at).await?;
+                }
+                self.fill_frame_gas_at(request, at, overrides.clone()).await?
+            } else {
+                request
+            };
+            let res = self.transact_call_at(request, at, overrides).await?;
 
             Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(res.result)
         }
@@ -586,6 +745,36 @@ pub trait Call:
         self.eth_api_settings().compute_state_root_for_eth_simulate
     }
 
+    /// Applies pre-execution changes once when a derived pending environment uses parent state.
+    /// Historical and actual pending state already contain their block's pre-execution changes.
+    fn apply_pending_block_state_changes(
+        &self,
+        db: &mut StateCacheDb,
+        evm_env: &EvmEnvFor<Self::Evm>,
+        parent_id: BlockId,
+    ) -> Result<(), Self::Error>
+    where
+        Self: LoadPendingBlock,
+    {
+        let parent = self
+            .provider()
+            .sealed_header_by_id(parent_id)
+            .map_err(Self::Error::from_eth_err)?
+            .ok_or_else(|| EthApiError::HeaderNotFound(parent_id))?;
+        let context = self
+            .evm_config()
+            .context_for_next_block(&parent, self.next_env_attributes(&parent)?)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)?;
+        let changes = self
+            .evm_config()
+            .pre_block_state_changes(&mut *db, evm_env.clone(), context)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)?;
+        db.commit_source(&BundleSource(&changes));
+        Ok(())
+    }
+
     /// Returns the maximum memory the EVM can allocate per call frame in an RPC request.
     fn evm_memory_limit(&self) -> u64 {
         self.eth_api_settings().evm_memory_limit
@@ -704,7 +893,7 @@ pub trait Call:
                 let _permit = permit;
                 if is_cancelled() {
                     // callsite dropped the request
-                    return Err(EthApiError::InternalEthError.into())
+                    return Err(EthApiError::InternalEthError.into());
                 }
                 this.transact(db, evm_env, tx_env)
             })
@@ -764,8 +953,13 @@ pub trait Call:
         R: Send + 'static,
     {
         async move {
-            let (evm_env, at) = self.evm_env_at(at).await?;
+            let requested_block = at;
+            let (evm_env, at) = self.evm_env_at(requested_block).await?;
+            let derived_pending = requested_block.is_pending() && !at.is_pending();
             self.spawn_with_state_at_block(at, move |this, mut db| {
+                if derived_pending && request.as_ref().minimal_tx_type().is_eip8141() {
+                    this.apply_pending_block_state_changes(&mut db, &evm_env, at)?;
+                }
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
 
@@ -923,6 +1117,10 @@ pub trait Call:
         mut request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
         mut db: impl Database<Error: Into<EthApiError>>,
     ) -> Result<TxEnvFor<Self::Evm>, Self::Error> {
+        let is_frame = request.as_ref().minimal_tx_type().is_eip8141();
+        if is_frame {
+            request.as_mut().nonce_keys.get_or_insert_with(Vec::new);
+        }
         if request.as_ref().nonce().is_none() {
             let nonce = db
                 .get_account(&request.as_ref().from().unwrap_or_default())
@@ -964,6 +1162,8 @@ pub trait Call:
     {
         // track whether the request has a gas limit set
         let requested_gas = request.as_ref().gas_limit();
+        let is_frame = request.as_ref().minimal_tx_type().is_eip8141();
+        evm_env.version_mut().features.set(evm2::EvmFeatures::FRAME_PROOF_PLACEHOLDERS, is_frame);
 
         // Disable block gas limit check to allow executing transactions with higher gas limit (call
         // gas limit): https://github.com/paradigmxyz/reth/issues/18577
@@ -1001,7 +1201,9 @@ pub trait Call:
         evm_env.version_mut().memory_limit = self.evm_memory_limit();
 
         // set nonce to None so that the correct nonce is chosen by the EVM
-        request.as_mut().take_nonce();
+        if !is_frame {
+            request.as_mut().take_nonce();
+        }
 
         if let Some(block_overrides) = overrides.block {
             apply_block_overrides(*block_overrides, db, &mut evm_env);
@@ -1016,6 +1218,22 @@ pub trait Call:
         // converting again with a changed gas limit could change the recovered caller or fee payer
         // when the signature commits to the gas limit.
         let mut tx_env = self.create_txn_env(&evm_env, request, &mut *db)?;
+
+        if is_frame {
+            let frame = tx_env
+                .frame_transaction()
+                .ok_or_else(|| EthApiError::EvmCustom("missing frame transaction".into()))?;
+            let gas = evm2::ethereum::eip8141::FrameGas::calculate(frame, evm_env.version())
+                .map_err(reth_evm::execute::map_handler_error)
+                .map_err(Self::Error::from_evm_err)?;
+            if self.call_gas_limit() != 0 && gas.maximum > self.call_gas_limit() {
+                return Err(EthApiError::InvalidParams(
+                    "frame transaction exceeds the RPC gas cap".into(),
+                )
+                .into());
+            }
+            return Ok((evm_env, tx_env));
+        }
 
         if let Some(requested_gas) = requested_gas {
             let global_gas_cap = self.call_gas_limit();

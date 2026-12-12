@@ -155,9 +155,7 @@ mod tests {
             .with_balance_change(BalanceChange::new(index(1), U256::from(10)))
             .with_nonce_change(NonceChange::new(index(1), 1))
             .with_code_change(CodeChange::new(index(1), bytes!("6001")));
-
         let update = apply(&changes, DownloadedAccount::Unknown);
-
         assert_eq!(update.unresolved, vec![keccak256(ACCOUNT)]);
         assert!(update.state.is_empty());
         assert!(update.bytecodes.is_empty());

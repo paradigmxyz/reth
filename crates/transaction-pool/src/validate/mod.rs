@@ -16,9 +16,17 @@ use std::{fmt, fmt::Debug, future::Future};
 
 mod constants;
 mod eth;
+mod frame;
+mod frame_inspector;
+mod frame_policy;
+mod frame_state;
 mod task;
 
 pub use eth::*;
+pub use frame::{validate_frame_prefix, FramePrefixValidationError};
+pub use frame_inspector::FrameValidationInspector;
+pub use frame_policy::FrameValidationPolicy;
+pub use frame_state::*;
 
 pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 
@@ -240,6 +248,18 @@ pub trait TransactionValidator: Debug + Send + Sync {
     /// This can be used to update fork specific values (timestamp).
     fn on_new_head_block(&self, _new_tip_block: &SealedBlock<Self::Block>) {}
 
+    /// Returns the configured execution rules and fees for dependency-based frame revalidation.
+    ///
+    /// Return `None` when validity may depend on additional head inputs or the context is
+    /// unavailable. The pool then revalidates every frame. Reorgs and incomplete updates always
+    /// revalidate every frame regardless of this result.
+    fn frame_validation_context(
+        &self,
+        _new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        None
+    }
+
     /// Returns the largest transaction data, in bytes, this validator accepts. eth/72 uses it to
     /// skip blob bodies whose input plus access list is larger, so wrapping validators must
     /// forward it, or they fall back to the 128 KiB default.
@@ -293,6 +313,16 @@ where
         match self {
             Self::Left(v) => v.on_new_head_block(new_tip_block),
             Self::Right(v) => v.on_new_head_block(new_tip_block),
+        }
+    }
+
+    fn frame_validation_context(
+        &self,
+        new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        match self {
+            Self::Left(v) => v.frame_validation_context(new_tip_block),
+            Self::Right(v) => v.frame_validation_context(new_tip_block),
         }
     }
 
@@ -435,6 +465,12 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
         self.transaction.is_eip4844()
     }
 
+    /// Whether the transaction references blobs and requires a pooled sidecar.
+    #[inline]
+    pub fn is_blob_transaction(&self) -> bool {
+        self.transaction.is_blob_transaction()
+    }
+
     /// The heap allocated size of this transaction.
     pub(crate) fn size(&self) -> usize {
         self.transaction.size()
@@ -456,14 +492,13 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
         self.transaction.authorization_count()
     }
 
-    /// EIP-4844 blob transactions and normal transactions are treated as mutually exclusive per
-    /// account.
+    /// Blob transactions and normal transactions are treated as mutually exclusive per account.
     ///
     /// Returns true if the transaction is an EIP-4844 blob transaction and the other is not, or
     /// vice versa.
     #[inline]
     pub(crate) fn tx_type_conflicts_with(&self, other: &Self) -> bool {
-        self.is_eip4844() != other.is_eip4844()
+        self.is_blob_transaction() != other.is_blob_transaction()
     }
 
     /// Converts to this type into the consensus transaction of the pooled transaction.

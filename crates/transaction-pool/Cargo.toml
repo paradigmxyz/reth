@@ -12,6 +12,8 @@ description = "Transaction pool implementation"
 workspace = true
 
 [dependencies]
+evm2 = { workspace = true, features = ["std"] }
+
 reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chain-state.workspace = true
@@ -62,7 +64,6 @@ proptest-arbitrary-interop = { workspace = true, optional = true }
 
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
-evm2.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-tracing.workspace = true
 alloy-primitives = { workspace = true, features = ["rand"] }

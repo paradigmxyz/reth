@@ -1210,10 +1210,10 @@ impl StoredSidecar {
         tx: Recovered<T::Consensus>,
     ) -> Option<T> {
         match self {
-            Self::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
+            Self::Full(sidecar) => T::try_from_blob(tx, sidecar),
             Self::Cells(cells) => {
                 let sample = PooledBlobSidecar::from_cells(cells);
-                let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
+                let mut tx = T::try_from_blob(tx, sample.sidecar().clone())?;
                 tx.set_blob_sidecar(sample).then_some(tx)
             }
         }

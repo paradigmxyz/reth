@@ -2,9 +2,11 @@
 //!
 //! Transaction wrapper that labels transaction with its origin.
 
+use crate::EthApiError;
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::B256;
-use alloy_rpc_types_eth::TransactionInfo;
+use alloy_rpc_types_eth::{FrameRequest, TransactionInfo};
+use evm2::{version::GasId, Version};
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::{NodePrimitives, Recovered, SignedTransaction};
 use reth_rpc_convert::{RpcConvert, RpcTransaction};
@@ -111,5 +113,111 @@ impl<T> From<TransactionSource<T>> for Recovered<T> {
             TransactionSource::Pool(tx) => tx,
             TransactionSource::Block { transaction, .. } => transaction,
         }
+    }
+}
+
+/// Reserves calldata gas for omitted fixed-length protocol proofs using the active schedule.
+/// Returns zero for contract proofs or complete witnesses, and errors on gas overflow.
+pub fn frame_proof_padding_gas(
+    frames: &[FrameRequest],
+    version: &Version,
+) -> Result<u64, EthApiError> {
+    let overflow = || EthApiError::InvalidParams("proof data gas overflows".into());
+    let bytes = frames
+        .iter()
+        .try_fold(0u64, |sum, frame| {
+            let missing = u64::try_from(frame.missing_protocol_proof_bytes()).ok()?;
+            // Completing a claim can grow both the data-string and frame-list RLP prefixes.
+            let padded = if missing == 0 { 0 } else { missing.checked_add(2)? };
+            sum.checked_add(padded)
+        })
+        .ok_or_else(overflow)?;
+    if bytes == 0 {
+        return Ok(0);
+    }
+    let gp = &version.gas_params;
+    let tokens = gp
+        .get(GasId::TxTokenNonZeroByteMultiplier)
+        .max(gp.get(GasId::TxFloorZeroByteMultiplier))
+        .max(1);
+    bytes
+        .checked_mul(tokens)
+        .and_then(|tokens| {
+            tokens.checked_mul(gp.get(GasId::TxTokenCost).max(gp.get(GasId::TxFloorCostPerToken)))
+        })
+        .ok_or_else(overflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_eips::eip8141::{
+        Frame, FrameMode, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH,
+        LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+    };
+    use alloy_primitives::Bytes;
+    use evm2::{ethereum::eip8141::FrameGas, SpecId};
+
+    #[test]
+    fn frame_proof_padding_covers_native_gas_for_completed_witnesses() {
+        for (custom, execution_gas) in [(false, 0), (false, 30000), (true, 0)] {
+            let mut version = Version::new(SpecId::BOGOTA);
+            if custom {
+                version.gas_params.set(GasId::TxTokenNonZeroByteMultiplier, 1);
+                version.gas_params.set(GasId::TxFloorZeroByteMultiplier, 4);
+            }
+            let mut frames: Vec<FrameRequest> = [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER]
+                .into_iter()
+                .map(|target| FrameRequest {
+                    mode: FrameMode::Proof,
+                    target: target.into(),
+                    execution_gas: Some(execution_gas),
+                    state_gas: Some(0),
+                    data: Bytes::from(vec![1; 64]),
+                    ..Default::default()
+                })
+                .collect();
+            let mut tx = alloy_consensus::TxEip8141 {
+                frames: frames
+                    .iter()
+                    .cloned()
+                    .map(Frame::try_from)
+                    .collect::<Result<_, _>>()
+                    .unwrap(),
+                ..Default::default()
+            };
+            let unsigned = FrameGas::calculate(&tx, &version).unwrap();
+            let padding = frame_proof_padding_gas(&frames, &version).unwrap();
+            for (frame, length) in frames.iter_mut().zip([
+                SECP256K1_SIGNATURE_LENGTH,
+                LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH,
+            ]) {
+                frame.data = Bytes::from(vec![1; 64 + length]);
+            }
+            tx.frames =
+                frames.iter().cloned().map(Frame::try_from).collect::<Result<_, _>>().unwrap();
+            let completed = FrameGas::calculate(&tx, &version).unwrap();
+            assert!(completed.maximum > unsigned.maximum);
+            assert!(unsigned.maximum + padding >= completed.maximum);
+            assert_eq!(frame_proof_padding_gas(&frames, &version).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn frame_proof_padding_rejects_overflow_only_when_witnesses_are_missing() {
+        let mut version = Version::new(SpecId::BOGOTA);
+        version.gas_params.set(GasId::TxTokenNonZeroByteMultiplier, u32::MAX);
+        version.gas_params.set(GasId::TxTokenCost, u32::MAX);
+        let frames = [FrameRequest {
+            mode: FrameMode::Proof,
+            target: SECP256K1_VERIFIER.into(),
+            data: Bytes::from(vec![1; 64]),
+            ..Default::default()
+        }];
+        assert_eq!(
+            frame_proof_padding_gas(&frames, &version).unwrap_err().to_string(),
+            "proof data gas overflows"
+        );
+        assert_eq!(frame_proof_padding_gas(&[], &version).unwrap(), 0);
     }
 }

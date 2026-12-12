@@ -3,7 +3,7 @@
 use crate::{
     blobstore::BlobStore,
     metrics::TxPoolValidatorMetrics,
-    validate::{EthTransactionValidatorBuilder, TransactionValidatorError},
+    validate::{EthTransactionValidatorBuilder, FrameValidationContext, TransactionValidatorError},
     EthTransactionValidator, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
     TransactionValidator,
 };
@@ -316,6 +316,13 @@ where
 
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.validator.on_new_head_block(new_tip_block)
+    }
+
+    fn frame_validation_context(
+        &self,
+        new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        self.validator.frame_validation_context(new_tip_block)
     }
 
     fn max_tx_input_bytes(&self) -> usize {

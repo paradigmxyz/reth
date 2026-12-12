@@ -1604,7 +1604,7 @@ mod tests {
     use crate::test_utils::transactions::new_mock_session_with_capacity;
     use alloy_consensus::{
         constants::{EIP1559_TX_TYPE_ID, EIP4844_TX_TYPE_ID, LEGACY_TX_TYPE_ID},
-        transaction::{Recovered, TxEip4844WithSidecar},
+        transaction::{Recovered, TxEip4844WithSidecar, TxHashRef},
         SignableTransaction, TxEip1559, TxEip4844,
     };
     use alloy_eips::{

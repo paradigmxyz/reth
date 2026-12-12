@@ -28,37 +28,25 @@ use reth_chainspec::EthChainSpec;
 use reth_ethereum_forks::EthereumHardforks;
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use reth_evm::{
-    BlockExecutionError, BlockExecutionOutput, BlockExecutor, ExecutorTx, GasOutput,
-    ReceiptBuilder, ReceiptBuilderCtx, RecoveredTx,
+    BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockValidationError, ExecutorTx,
+    GasOutput, ReceiptBuilder, RecoveredTx,
 };
+use reth_primitives_traits::SignedTransaction;
 
 pub use evm2::block::ethereum::EthTransactionResultWithState;
-
-/// Adapts a reth [`ReceiptBuilder`] to evm2's receipt builder.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReceiptBuilderAdapter<R>(pub R);
-
-impl<R: ReceiptBuilder> evm2::block::ReceiptBuilder for ReceiptBuilderAdapter<R> {
-    type Transaction = R::Transaction;
-    type Receipt = R::Receipt;
-
-    fn build_receipt<T: EvmTypes>(
-        &self,
-        ctx: ReceiptBuilderCtx<<R::Transaction as TransactionEnvelope>::TxType, evm2::TxResult<T>>,
-    ) -> R::Receipt {
-        self.0.build_receipt::<T>(ctx)
-    }
-}
 
 /// Configured Ethereum block executor backed by evm2.
 #[expect(missing_debug_implementations)]
 pub struct EthBlockExecutor<'a, T = BaseEvmTypes, R = RethReceiptBuilder>
 where
     T: EvmTypes<Tx: Typed2718, TxResultExt: Send + Sync>,
-    R: ReceiptBuilder,
+    R: ReceiptBuilder<
+        Transaction: SignedTransaction + TransactionEnvelope<TxType: Send + 'static>,
+        Receipt: reth_primitives_traits::Receipt,
+    >,
 {
     /// evm2 executor that runs the block.
-    pub inner: evm2_eth::EthBlockExecutor<'a, T, ReceiptBuilderAdapter<R>>,
+    pub inner: evm2_eth::EthBlockExecutor<'a, T, R>,
     ctx: EthBlockExecutionCtx<'a>,
 }
 
@@ -76,7 +64,10 @@ fn evm2_ctx<'a>(ctx: &EthBlockExecutionCtx<'a>) -> evm2_eth::EthBlockExecutionCt
 impl<'a, T, R> EthBlockExecutor<'a, T, R>
 where
     T: EvmTypes<Tx: Typed2718, TxResultExt: Send + Sync>,
-    R: ReceiptBuilder,
+    R: ReceiptBuilder<
+        Transaction: SignedTransaction + TransactionEnvelope<TxType: Send + 'static>,
+        Receipt: reth_primitives_traits::Receipt,
+    >,
 {
     /// Creates a configured Ethereum block executor.
     pub fn new<C>(
@@ -94,12 +85,7 @@ where
             block_number,
             chain_spec.deposit_contract().map(|contract| contract.address),
         );
-        let inner = evm2_eth::EthBlockExecutor::new(
-            evm,
-            evm2_ctx(&ctx),
-            rules,
-            ReceiptBuilderAdapter(receipt_builder),
-        );
+        let inner = evm2_eth::EthBlockExecutor::new(evm, evm2_ctx(&ctx), rules, receipt_builder);
         Self { inner, ctx }
     }
 
@@ -127,7 +113,10 @@ where
 impl<'a, T, R> BlockExecutor for EthBlockExecutor<'a, T, R>
 where
     T: EvmTypes<Tx: Typed2718, TxResultExt: Send + Sync>,
-    R: ReceiptBuilder,
+    R: ReceiptBuilder<
+        Transaction: SignedTransaction + TransactionEnvelope<TxType: Send + 'static>,
+        Receipt: reth_primitives_traits::Receipt,
+    >,
 {
     type Transaction = R::Transaction;
     type Receipt = R::Receipt;
@@ -183,6 +172,13 @@ where
         transaction_gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
         self.inner.validate_transaction_gas_limit(transaction_gas_limit)
+    }
+
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas(transaction)
     }
 
     fn execute_transaction_with_commit_condition(
@@ -475,7 +471,11 @@ where
 
     fn after_committed_transaction(&mut self) -> Result<(), BlockExecutionError> {
         if let Some(receipt) = self.inner.inner.receipts.last_mut() {
-            receipt.cumulative_gas_used += self.receipt_gas_used_offset;
+            let cumulative_gas_used = receipt
+                .cumulative_gas_used()
+                .checked_add(self.receipt_gas_used_offset)
+                .ok_or(BlockValidationError::BlockGasExceeded)?;
+            receipt.set_cumulative_gas_used(cumulative_gas_used);
         }
         self.tx_counter += 1;
         while self.worker_segment.is_none() &&
@@ -594,6 +594,13 @@ where
         self.inner.validate_transaction_gas_limit(gas_limit)
     }
 
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas(transaction)
+    }
+
     fn execute_transaction_with_commit_condition(
         &mut self,
         transaction: impl ExecutorTx<Self>,
@@ -663,19 +670,23 @@ where
 mod tests {
     use super::*;
     use crate::dao_fork;
-    use alloy_consensus::{SignableTransaction, TxEip4844, TxLegacy};
+    use alloy_consensus::{SignableTransaction, TxEip4844, TxEip8141, TxLegacy, TxType};
     use alloy_eip7928::BlockAccessIndex;
-    use alloy_primitives::{address, Address, Bytes, Signature, TxKind, B256, U256};
+    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, FrameReceipt, FrameStatus};
+    use alloy_primitives::{address, Address, Bytes, Sealable, Signature, TxKind, B256, U256};
     use evm2::{
         block::ethereum::final_block_gas_used,
         bytecode::Bytecode,
         env::BlockEnv,
+        ethereum::eip8141::FrameGas,
         evm::{
-            AccountInfo, Database, Db, BUILDER_DEPOSIT_REQUEST_ADDRESS,
-            BUILDER_EXIT_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
+            AccountInfo, Database, Db, InMemoryDB, BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
             WITHDRAWAL_REQUEST_ADDRESS,
         },
-        interpreter::Word,
+        interpreter::{InstrStop, Word},
+        registry::HandlerError,
         BaseEvmTypes, SpecId,
     };
     use reth_chainspec::{Chain, ChainSpecBuilder, EthereumHardfork, ForkCondition};
@@ -762,6 +773,8 @@ mod tests {
             CONSOLIDATION_REQUEST_ADDRESS,
             BUILDER_DEPOSIT_REQUEST_ADDRESS,
             BUILDER_EXIT_REQUEST_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
         ] {
             database.accounts.insert(address, AccountInfo::default().with_code(code.clone()));
         }
@@ -1112,11 +1125,33 @@ mod tests {
             receipt_gas += gas.tx_gas_used();
             block_gas += segment_block_gas;
             let receipt = executor.receipts().last().unwrap();
-            assert!(receipt.success);
-            assert_eq!(receipt.cumulative_gas_used, receipt_gas);
+            assert!(receipt.success());
+            assert_eq!(receipt.cumulative_gas_used(), receipt_gas);
         }
         let (output, _) = executor.finish_with_block_access_list().unwrap();
         assert_eq!(output.result.gas_used, block_gas);
+    }
+
+    #[test]
+    fn big_block_receipt_offset_rejects_gas_overflow() {
+        let plan = EthBigBlockPlan::new(vec![segment(0, 1, B256::ZERO)], Vec::new(), 1);
+        let factory = super::super::factory::EthBigBlockExecutorFactory::new(
+            super::super::factory::EthBlockExecutorFactory::new(Arc::new(
+                ChainSpecBuilder::mainnet().paris_activated().build(),
+            )),
+        );
+        let evm = factory
+            .evm_with_env(Db::new(TestDatabase::default()), plan.segments[0].evm_env.clone());
+        let mut executor = factory.create_executor(evm, plan);
+        executor.inner.inner.receipts.push(Receipt::standard(TxType::Legacy, true, 1, Vec::new()));
+        executor.receipt_gas_used_offset = u64::MAX;
+
+        assert!(matches!(
+            executor.after_committed_transaction(),
+            Err(BlockExecutionError::Validation(BlockValidationError::BlockGasExceeded))
+        ));
+        assert_eq!(executor.inner.inner.receipts[0].cumulative_gas_used(), 1);
+        assert_eq!(executor.tx_counter, 0);
     }
 
     #[test]
@@ -1176,6 +1211,264 @@ mod tests {
         };
         executor.execute_transaction(blob_tx(0)).expect("seven blobs fit the first segment cap");
         let err = executor.execute_transaction(blob_tx(1)).unwrap_err();
-        assert!(err.to_string().contains("too many blobs: have 7, max 6"), "{err}");
+        assert!(matches!(
+            err,
+            BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. })
+                if error.as_any().downcast_ref::<HandlerError>()
+                    == Some(&HandlerError::TooManyBlobs { have: 7, max: 6 })
+        ));
+    }
+
+    #[test]
+    fn frame_admission_reserves_execution_and_state_independently() {
+        let factory = super::super::factory::EthBlockExecutorFactory::new(Arc::new(
+            ChainSpecBuilder::mainnet().bogota_activated().build(),
+        ));
+        let env = EthEvmEnv::new(
+            SpecId::BOGOTA,
+            BlockEnv::<BaseEvmTypes> { gas_limit: U256::from(1_000_000), ..Default::default() },
+            1,
+        );
+        let sender = Address::with_last_byte(0x42);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &sender,
+            AccountInfo::default()
+                .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa00"))),
+        );
+        let evm = factory.evm_with_env(db, env);
+        let mut executor = factory.create_executor(evm, segment(0, 1, B256::ZERO).ctx);
+        let payload = TxEip8141 {
+            chain_id: 1,
+            sender,
+            nonce_keys: Some(vec![]),
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 600_000, state: 600_000 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gas = FrameGas::calculate(&payload, executor.evm().version()).unwrap();
+        let transaction =
+            Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender);
+        assert!(gas.maximum > 1_000_000);
+        executor.validate_transaction_gas(transaction.inner()).unwrap();
+        executor.execute_transaction_without_commit(transaction.clone()).unwrap();
+        for (execution_used, state_used, required) in
+            [(1_000_001 - gas.execution, 0, gas.execution), (0, 1_000_001 - gas.state, gas.state)]
+        {
+            executor.inner.block_regular_gas_used = execution_used;
+            executor.inner.block_state_gas_used = state_used;
+            assert!(matches!(
+                executor.validate_transaction_gas(transaction.inner()),
+                Err(BlockExecutionError::Validation(
+                    BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                        transaction_gas_limit,
+                        block_available_gas,
+                    }
+                )) if transaction_gas_limit == required && block_available_gas == required - 1
+            ));
+            assert!(
+                matches!(executor.execute_transaction_without_commit(transaction.clone()), Err(BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit,
+                    block_available_gas,
+                }
+            )) if transaction_gas_limit == required && block_available_gas == required - 1)
+            );
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FrameHookRecorder {
+        payload: Option<Arc<TxEip8141>>,
+        gas: Option<FrameGas>,
+        starts: Vec<usize>,
+        ends: Vec<(usize, FrameReceipt, Bytes, InstrStop)>,
+        final_frame: Option<evm2::FrameTransactionResult>,
+    }
+
+    impl<T: evm2::EvmTypesHost> evm2::Inspector<T> for FrameHookRecorder {
+        fn frame_transaction_start(
+            &mut self,
+            tx: &Arc<TxEip8141>,
+            gas: &FrameGas,
+            _: &mut T::Host<'_>,
+        ) {
+            self.payload = Some(Arc::clone(tx));
+            self.gas = Some(*gas);
+        }
+
+        fn frame_start(&mut self, index: usize, _: &Frame, _: &mut T::Host<'_>) {
+            self.starts.push(index);
+        }
+
+        fn frame_end(
+            &mut self,
+            index: usize,
+            receipt: &FrameReceipt,
+            output: &Bytes,
+            stop: InstrStop,
+            _: &mut T::Host<'_>,
+        ) {
+            self.ends.push((index, receipt.clone(), output.clone(), stop));
+        }
+
+        fn frame_transaction_end(&mut self, result: &evm2::TxResult<T>, _: &mut T::Host<'_>) {
+            self.final_frame = result.frame.clone();
+        }
+    }
+
+    #[test]
+    fn block_tracing_retains_frame_hooks_and_outputs() {
+        for succeeds in [false, true] {
+            let sender = Address::repeat_byte(0xa0);
+            let body = Address::repeat_byte(0xb0);
+            let assertion = Address::repeat_byte(0xc0);
+            let mut db = InMemoryDB::default();
+            for (address, code) in [
+                (sender, Bytes::from_static(&alloy_primitives::hex!("60035f5faa00"))),
+                (body, Bytes::from_static(&alloy_primitives::hex!("60ab5f5360015ff3"))),
+                (
+                    assertion,
+                    if succeeds {
+                        Bytes::from_static(&[0])
+                    } else {
+                        Bytes::from_static(&alloy_primitives::hex!("5f5ffd"))
+                    },
+                ),
+            ] {
+                db.insert_account_info(
+                    &address,
+                    AccountInfo::default().with_code(Bytecode::new_legacy(code)),
+                );
+            }
+            let factory = EthBlockExecutorFactory::new(Arc::new(
+                ChainSpecBuilder::mainnet().bogota_activated().build(),
+            ));
+            let env = EthEvmEnv::new(
+                SpecId::BOGOTA,
+                BlockEnv::<BaseEvmTypes> { gas_limit: U256::from(1_000_000), ..Default::default() },
+                1,
+            );
+            let evm = factory.evm_with_env(db, env);
+            let mut executor = factory.create_executor(evm, segment(0, 1, B256::ZERO).ctx);
+            let payload = TxEip8141 {
+                chain_id: 1,
+                sender,
+                nonce_keys: Some(vec![]),
+                frames: [
+                    (FrameMode::Verify, sender, 3),
+                    (FrameMode::Sender, body, 0),
+                    (FrameMode::Sender, assertion, 0),
+                ]
+                .into_iter()
+                .map(|(mode, target, flags)| Frame {
+                    mode,
+                    target: target.into(),
+                    flags,
+                    limits: FrameLimits { execution: 50_000, state: 0 },
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            };
+            let gas = FrameGas::calculate(&payload, executor.evm().version()).unwrap();
+            let transaction = Recovered::new_unchecked(
+                TransactionSigned::Eip8141(payload.clone().seal_slow()),
+                sender,
+            );
+            let (inspector, _) = executor
+                .inspect_transaction_without_commit(transaction, FrameHookRecorder::default())
+                .unwrap();
+            assert_eq!(inspector.payload.as_deref(), Some(&payload));
+            assert_eq!(inspector.gas, Some(gas));
+            assert_eq!(inspector.starts, vec![0, 1, 2]);
+            assert_eq!(inspector.ends.len(), 3);
+            assert_eq!(inspector.ends[1].0, 1);
+            assert_eq!(inspector.ends[1].1.status, FrameStatus::Success);
+            assert_eq!(inspector.ends[1].2, Bytes::from_static(&[0xab]));
+            assert_eq!(inspector.ends[1].3, InstrStop::Return);
+            assert_eq!(
+                inspector.ends[2].3,
+                if succeeds { InstrStop::Stop } else { InstrStop::Revert }
+            );
+            let final_frame = inspector.final_frame.unwrap();
+            assert_eq!(final_frame.receipts.len(), 3);
+            assert_eq!(final_frame.receipts[0].status, FrameStatus::Success);
+            assert_eq!(final_frame.receipts[1].status, FrameStatus::Success);
+            assert_eq!(
+                final_frame.receipts[2].status,
+                if succeeds { FrameStatus::Success } else { FrameStatus::Failure }
+            );
+            assert_eq!(final_frame.rolled_back, vec![false, false, false]);
+            assert_eq!(final_frame.outputs[1], Bytes::from_static(&[0xab]));
+        }
+    }
+
+    #[test]
+    fn big_block_collects_pq_requests_at_each_active_segment() {
+        for first_active in [false, true] {
+            let mut database = TestDatabase::default();
+            insert_request_contracts(&mut database);
+            // Each system call increments a counter and returns it as opaque request data.
+            let code =
+                Bytecode::new_legacy(alloy_primitives::bytes!("5f54600101805f555f5260205ff3"));
+            for address in
+                [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+            {
+                database.accounts.insert(address, AccountInfo::default().with_code(code.clone()));
+            }
+            let segments =
+                [if first_active { SpecId::BOGOTA } else { SpecId::AMSTERDAM }, SpecId::BOGOTA]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, spec)| {
+                        let mut segment = segment(0, index as u64 + 1, B256::ZERO);
+                        segment.evm_env = EthEvmEnv::new(spec, segment.evm_env.block, 1);
+                        segment.ctx.parent_beacon_block_root = Some(B256::ZERO);
+                        segment
+                    })
+                    .collect();
+            let plan = EthBigBlockPlan::new(segments, Vec::new(), 0);
+            let factory = super::super::factory::EthBigBlockExecutorFactory::new(
+                EthBlockExecutorFactory::new(Arc::new(
+                    ChainSpecBuilder::mainnet().bogota_activated().build(),
+                )),
+            );
+            let evm = factory.evm_with_env(Db::new(database), plan.segments[0].evm_env.clone());
+            let mut executor = factory.create_executor(evm, plan);
+            executor.enable_block_access_list_builder();
+            executor.apply_pre_execution_changes().unwrap();
+            let (output, bal) = executor.finish_with_prepared_block_access_list().unwrap();
+            let count = if first_active { 2 } else { 1 };
+            assert_eq!(output.result.requests.len(), count * 2);
+            for (index, requests) in output.result.requests.as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(
+                    requests[0][0],
+                    evm2_eth::execution::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE
+                );
+                assert_eq!(
+                    requests[1][0],
+                    evm2_eth::execution::BUILDER_PQ_REGISTRATION_REQUEST_TYPE
+                );
+                for request in requests {
+                    assert_eq!(U256::from_be_slice(&request[1..]), U256::from(index + 1));
+                }
+            }
+            let bal = bal.unwrap();
+            for address in
+                [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+            {
+                assert_eq!(output.storage(&address, U256::ZERO), Some(U256::from(count)));
+                let changes = &bal.accounts[&address].storage.storage[&U256::ZERO].changes;
+                assert_eq!(changes.len(), count);
+                assert_eq!(changes.last().unwrap().block_access_index, BlockAccessIndex::new(3));
+            }
+            assert_eq!(output.result.gas_used, 0);
+            assert!(output.result.receipts.is_empty());
+        }
     }
 }

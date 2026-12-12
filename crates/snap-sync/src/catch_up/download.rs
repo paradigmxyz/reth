@@ -108,7 +108,7 @@ where
             .context
             .commit(move |provider| {
                 let mut progress = None;
-                for (block, list) in applied {
+                for (block, list) in &applied {
                     progress = Some(provider.commit_block_access_list(
                         write,
                         block.block,
