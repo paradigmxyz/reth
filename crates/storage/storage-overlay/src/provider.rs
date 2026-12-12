@@ -2,16 +2,17 @@ use crate::{
     database_state_frontiers, multiproof_calculator::OverlayMultiProofCalculator, ExecutionOverlay,
     OverlayBuilder, StateTrieOverlay,
 };
-use alloy_primitives::{map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
+use alloy_primitives::{
+    map::{B256Map, DefaultHashBuilder},
+    Address, BlockHash, BlockNumber, B256, U256,
+};
 use metrics::{Counter, Histogram};
+use reth_concurrency::sync::dashmap::{self, DashMap};
 use reth_db_api::{cursor::DbDupCursorRO, tables, transaction::DbTx, DatabaseError};
 use reth_errors::{ProviderError, ProviderResult};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_metrics::Metrics;
-use reth_primitives_traits::{
-    dashmap::{self, DashMap},
-    Account, NodePrimitives,
-};
+use reth_primitives_traits::{Account, NodePrimitives};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
     AccountReader, BlockHashReader, BlockNumReader, BytecodeReader, ChangeSetReader, DBProvider,
@@ -24,8 +25,7 @@ use reth_trie::{
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
-    proof::{Proof, StorageProof as TrieStorageProof},
-    proof_v2::ProofCursorMetrics,
+    proof_v2::{MultiProofCalculator, ProofCursorMetrics},
     trie_cursor::{
         InMemoryTrieCursor, InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory,
         TrieStorageCursor,
@@ -37,8 +37,7 @@ use reth_trie::{
     StorageMultiProof, StorageProof, StorageRoot, TrieInputSorted,
 };
 use reth_trie_db::{
-    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseStateRoot,
-    DatabaseStorageProof, DatabaseStorageRoot, DatabaseStorageTrieCursor,
+    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseStorageTrieCursor,
     DatabaseTrieCursorFactory, LegacyKeyAdapter, PackedAccountsTrie, PackedKeyAdapter,
     PackedStoragesTrie,
 };
@@ -646,7 +645,18 @@ where
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let input =
                 self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), false)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes(self.provider().tx(), input)?)
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root()?)
         })
     }
 
@@ -657,10 +667,18 @@ where
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let input =
                 self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), true)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes_with_updates(
-                self.provider().tx(),
-                input,
-            )?)
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root_with_updates()?)
         })
     }
 
@@ -701,15 +719,32 @@ where
     ) -> ProviderResult<B256> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let hashed_address = alloy_primitives::keccak256(address);
-            let input = self.build_overlay(
+            let mut input = self.build_overlay(
                 TrieInputSorted::from_state(
                     HashedPostState::from_hashed_storage(hashed_address, hashed_storage)
                         .into_sorted(),
                 ),
                 false,
             )?;
-            <DbStorageRoot<'_, _, A>>::overlay_root(self.provider().tx(), address, input)
-                .map_err(|err| ProviderError::Database(err.into()))
+            StorageRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+                address,
+                input
+                    .prefix_sets
+                    .storage_prefix_sets
+                    .remove(&alloy_primitives::keccak256(address))
+                    .unwrap_or_default()
+                    .freeze(),
+            )
+            .root()
+            .map_err(|err| ProviderError::Database(err.into()))
         })
     }
 
@@ -739,11 +774,21 @@ where
                 ),
                 false,
             )?;
-            <DbStorageProof<'_, _, A>>::overlay_storage_multiproof(
-                self.provider().tx(),
-                address,
-                slots,
-                input,
+            MultiProofCalculator::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(self.provider().tx()),
+                    &input.state,
+                ),
+                input.prefix_sets.freeze(),
+                Default::default(),
+            )
+            .storage_multiproof(
+                alloy_primitives::keccak256(address),
+                slots.iter().map(alloy_primitives::keccak256),
             )
             .map_err(ProviderError::from)
         })
@@ -766,7 +811,7 @@ where
             let TrieInputSorted { nodes, state, prefix_sets } =
                 self.build_overlay(TrieInputSorted::default(), false)?;
             let tx = self.provider().tx();
-            Proof::new(
+            MultiProofCalculator::new(
                 InMemoryTrieCursorFactory::new(
                     DatabaseTrieCursorFactory::<_, A>::new(tx),
                     nodes.as_ref(),
@@ -775,8 +820,9 @@ where
                     DatabaseHashedCursorFactory::new(tx),
                     state.as_ref(),
                 ),
+                prefix_sets.freeze(),
+                Default::default(),
             )
-            .with_prefix_sets_mut(prefix_sets)
             .account_proof(address, slots)
             .map_err(ProviderError::from)
         })
@@ -1082,7 +1128,8 @@ pub(crate) struct OverlayStateProviderFactoryMetrics {
     state_trie_overlay_cache_misses: Counter,
 }
 
-type StateTrieOverlayCache = Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay>>;
+type StateTrieOverlayCache =
+    Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay, DefaultHashBuilder>>;
 
 #[derive(Clone, Debug)]
 struct CachedExecutionOverlay {
@@ -1096,13 +1143,6 @@ struct HistoricalFallback {
     account_history_block_number: Option<BlockNumber>,
     storage_history_block_number: Option<BlockNumber>,
 }
-
-type DbStateRoot<'a, TX, A> =
-    StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageRoot<'a, TX, A> =
-    StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageProof<'a, TX, A> =
-    TrieStorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 
 #[doc(hidden)]
 #[derive(Debug)]

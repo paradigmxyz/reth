@@ -205,7 +205,7 @@ fn extend_blinded_branch_path(arena: &NodeArena, child: BranchChild, path: &mut 
 
 /// Sorts and compacts proof batches, which may combine overlapping calculator outputs.
 /// All records for a path describe the same node; keep any supplied persistence masks.
-fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
+pub(super) fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
     nodes.sort_unstable_by_key(|node| node.path);
     let mut len = 0;
     for index in 0..nodes.len() {
@@ -225,7 +225,7 @@ fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
 
 /// Reject a non-branch record at an extension's child path before changing the arena.
 /// A missing child is valid: its reference remains blinded until a later proof.
-fn validate_extension_child(
+pub(super) fn validate_extension_child(
     node: &ProofTrieNode,
     child: Option<&ProofTrieNode>,
 ) -> SparseTrieResult<()> {
@@ -245,7 +245,10 @@ fn validate_extension_child(
 }
 
 /// Takes an adjacent branch proof when it accompanies an extension.
-fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
+pub(super) fn take_extension_child(
+    nodes: &mut [ProofTrieNode],
+    index: usize,
+) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
     nodes
         .get(index + 1)
@@ -3525,7 +3528,7 @@ mod tests {
                 actual_updates.updated_nodes.into_iter().collect::<Vec<_>>();
             expected_updated_nodes.sort();
             actual_updated_nodes.sort();
-            pretty_assertions::assert_eq!(
+            similar_asserts::assert_eq!(
                 expected_updated_nodes,
                 actual_updated_nodes,
                 "updated nodes mismatch"
@@ -3537,7 +3540,7 @@ mod tests {
                 actual_updates.removed_nodes.into_iter().collect::<Vec<_>>();
             expected_removed_nodes.sort();
             actual_removed_nodes.sort();
-            pretty_assertions::assert_eq!(
+            similar_asserts::assert_eq!(
                 expected_removed_nodes,
                 actual_removed_nodes,
                 "removed nodes mismatch"

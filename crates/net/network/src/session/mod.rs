@@ -27,8 +27,8 @@ use reth_concurrency::_async::time;
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
     errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    protocol::Protocol, BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream,
-    EthVersion, HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
+    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
+    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
     HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
@@ -54,7 +54,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::PollSender;
-use tracing::{error, instrument, trace};
+use tracing::{instrument, trace};
 
 use crate::session::active::{
     request_timeout_interval, BroadcastItemCounter, RANGE_UPDATE_INTERVAL,
@@ -241,19 +241,11 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         self.hello_message.clone()
     }
 
-    /// Adds an additional protocol handler to the `RLPx` sub-protocol list, unless built-in
-    /// `snap/2` is enabled.
+    /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
     ///
-    /// Sessions that share another subprotocol can't serve `snap/2`, so the configuration is
-    /// rejected as [`NetworkManager::new`](crate::NetworkManager::new) rejects it at startup.
+    /// Callers reject the protocol first if built-in `snap/2` is enabled (see
+    /// [`NetworkError::SnapWithSubprotocols`](crate::error::NetworkError::SnapWithSubprotocols)).
     pub(crate) fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        if self.hello_message.contains_protocol(&Protocol::snap_2()) {
-            error!(
-                target: "net::session",
-                "Rejected RLPx subprotocol: built-in snap/2 cannot be combined with other RLPx subprotocols"
-            );
-            return
-        }
         self.extra_protocols.push(protocol)
     }
 

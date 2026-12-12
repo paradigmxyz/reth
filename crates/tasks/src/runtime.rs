@@ -31,8 +31,7 @@ use reth_concurrency::{
 };
 use std::{num::NonZeroUsize, pin::pin, sync::Arc};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, error, Span};
-use tracing_futures::Instrument;
+use tracing::{debug, error, Instrument, Span};
 
 #[cfg(feature = "rayon")]
 use crate::pool::{build_pool_with_panic_handler, BlockingTaskGuard, BlockingTaskPool, WorkerPool};

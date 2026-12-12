@@ -11,7 +11,7 @@ use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
-use reth_rpc_api::MevSimApiServer;
+use reth_rpc_api::{BoundedMevSendBundle, MevSimApiServer};
 use reth_rpc_eth_api::{
     helpers::{block::LoadBlock, Call, EthTransactions},
     FromEthApiError, FromEvmError,
@@ -19,17 +19,12 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, EthApiError, RpcInvalidTransactionError,
 };
+use reth_rpc_server_types::constants::{MAX_SIM_BUNDLE_DEPTH, MAX_SIM_BUNDLE_ITEMS};
 use reth_storage_api::ProviderTx;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use std::{sync::Arc, time::Duration};
 use tracing::trace;
-
-/// Maximum bundle depth
-const MAX_NESTED_BUNDLE_DEPTH: usize = 5;
-
-/// Maximum body size
-const MAX_BUNDLE_BODY_SIZE: usize = 50;
 
 /// Default simulation timeout
 pub(crate) const DEFAULT_SIM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,7 +137,7 @@ where
 {
     /// Flattens a potentially nested bundle into a list of individual transactions in a
     /// `FlattenedBundleItem` with their associated metadata. This handles recursive bundle
-    /// processing up to `MAX_NESTED_BUNDLE_DEPTH` and `MAX_BUNDLE_BODY_SIZE`, preserving
+    /// processing up to `MAX_SIM_BUNDLE_DEPTH` and `MAX_SIM_BUNDLE_ITEMS`, preserving
     /// inclusion and refund settings from parent bundles.
     fn parse_and_flatten_bundle(
         &self,
@@ -158,7 +153,7 @@ where
 
         while let Some((current_bundle, mut idx, depth)) = stack.pop() {
             // Check max depth
-            if depth > MAX_NESTED_BUNDLE_DEPTH {
+            if depth > MAX_SIM_BUNDLE_DEPTH {
                 return Err(EthApiError::InvalidParams(EthSimBundleError::MaxDepth.to_string()));
             }
 
@@ -179,7 +174,7 @@ where
             }
 
             // Validate bundle body size
-            if current_bundle.bundle_body.len() > MAX_BUNDLE_BODY_SIZE {
+            if current_bundle.bundle_body.len() > MAX_SIM_BUNDLE_ITEMS {
                 return Err(EthApiError::InvalidParams(
                     EthSimBundleError::BundleTooLarge.to_string(),
                 ));
@@ -303,6 +298,7 @@ where
         let parent_header = parent.clone_sealed_header();
         let mut evm_env =
             self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         let permit = self
             .eth_api()
@@ -497,9 +493,10 @@ where
 {
     async fn sim_bundle(
         &self,
-        request: MevSendBundle,
+        request: BoundedMevSendBundle,
         overrides: SimBundleOverrides,
     ) -> RpcResult<SimBundleResponse> {
+        let request = request.0;
         trace!("mev_simBundle called, request: {:?}, overrides: {:?}", request, overrides);
 
         let override_timeout = overrides.timeout;
@@ -676,7 +673,7 @@ mod tests {
                 overridden_coinbase,
             ),
         ] {
-            let response = api.sim_bundle(bundle(number), overrides.clone()).await.unwrap();
+            let response = api.sim_bundle(bundle(number).into(), overrides.clone()).await.unwrap();
             assert!(response.success);
             assert_eq!(response.state_block, 0);
             let tip = (2_000_000_000u64 - base_fee).min(1_000_000_000);
@@ -706,13 +703,26 @@ mod tests {
             assert_eq!(log.log_index, Some(0));
 
             // Nonzero inclusion bounds reach the simulation check instead of failing parsing.
-            let err = api.sim_bundle(bundle(number + 1), overrides.clone()).await.unwrap_err();
+            let err =
+                api.sim_bundle(bundle(number + 1).into(), overrides.clone()).await.unwrap_err();
             assert!(err.message().contains("invalid inclusion"), "{err}");
             if number > 1 {
-                let err = api.sim_bundle(bundle(number - 1), overrides).await.unwrap_err();
+                let err = api.sim_bundle(bundle(number - 1).into(), overrides).await.unwrap_err();
                 assert!(err.message().contains("invalid inclusion"), "{err}");
             }
         }
+
+        // The RPC rejects the first item past the budget before alloy decodes the body, which
+        // would otherwise fail on the empty item.
+        let body = [r#"{"tx":"0x00","canRevert":false}"#; MAX_SIM_BUNDLE_ITEMS].join(",");
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"mev_simBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1"}},"body":[{body},{{}}]}},{{}}]}}"#
+        );
+        let (response, _) = api.into_rpc().raw_json_request(&request, 1).await.unwrap();
+        assert_eq!(
+            response,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bundle item count exceeds limit 50 at line 1 column 1654"}}"#
+        );
     }
 
     fn create_test_bundle(tx_bytes: Vec<Bytes>) -> MevSendBundle {
@@ -956,18 +966,22 @@ mod tests {
 
         let capped = api(21_000);
         assert_eq!(
-            capped.sim_bundle(bundle.clone(), overrides).await.unwrap_err(),
+            capped.sim_bundle(bundle.clone().into(), overrides).await.unwrap_err(),
             ErrorObjectOwned::from(EthApiError::InvalidTransaction(
                 RpcInvalidTransactionError::GasTooHigh
             ))
         );
         assert_eq!(
-            capped.sim_bundle(bundle.clone(), SimBundleOverrides::default()).await.unwrap_err(),
+            capped
+                .sim_bundle(bundle.clone().into(), SimBundleOverrides::default())
+                .await
+                .unwrap_err(),
             ErrorObjectOwned::from(EthApiError::InvalidParams(
                 EthBundleError::BundleGasLimitExceeded(21_000).to_string()
             ))
         );
-        let response = api(0).sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
+        let response =
+            api(0).sim_bundle(bundle.into(), SimBundleOverrides::default()).await.unwrap();
         assert_eq!(response.gas_used, 42_000);
     }
 
@@ -1040,7 +1054,8 @@ mod tests {
                 refund_config,
             });
 
-            let response = api.sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
+            let response =
+                api.sim_bundle(bundle.into(), SimBundleOverrides::default()).await.unwrap();
             assert_eq!(response.gas_used, 42_000 + SBUNDLE_PAYOUT_MAX_COST * payouts);
             assert_eq!(response.refundable_value, coinbase_payment);
         }
@@ -1060,7 +1075,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            api.sim_bundle(bundle, overrides).await.unwrap_err(),
+            api.sim_bundle(bundle.into(), overrides).await.unwrap_err(),
             ErrorObjectOwned::from(EthApiError::InvalidParams(
                 EthSimBundleError::NegativeProfit.to_string()
             ))

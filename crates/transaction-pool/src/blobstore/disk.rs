@@ -1,9 +1,12 @@
 //! A simple diskstore for blobs
 
-use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
-    without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+use crate::{
+    blobstore::{
+        cells::{merge_cells, missing_hashes},
+        without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
+        BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+    },
+    traits::EthPoolTransaction,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
@@ -18,6 +21,8 @@ use alloy_primitives::{
 use alloy_rlp::{Decodable, Encodable, Header};
 use reth_concurrency::sync::parking_lot::{Mutex, RwLock};
 use reth_lru::LruMap;
+use reth_primitives_traits::Recovered;
+use smallvec::SmallVec;
 use std::{
     fmt, fs,
     io::{self, Read, Seek, SeekFrom},
@@ -128,7 +133,8 @@ impl DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -211,7 +217,8 @@ impl DiskFileBlobStore {
                 result.iter().enumerate().filter(|(_, cells_and_proofs)| cells_and_proofs.is_none())
             {
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -295,6 +302,7 @@ impl BlobStore for DiskFileBlobStore {
         let mut stat = BlobStoreCleanupStat::default();
         let mut subsize = 0;
         let mut removed = 0;
+        let mut deleted = B256Set::default();
         debug!(target:"txpool::blob", num_blobs=%txs_to_delete.len(), "Removing blobs from disk");
         for tx in txs_to_delete {
             // An insert can cancel deletion after the snapshot. Check and unlink under the same
@@ -310,10 +318,12 @@ impl BlobStore for DiskFileBlobStore {
                     stat.delete_succeed += 1;
                     subsize += filesize;
                     removed += 1;
+                    deleted.insert(tx);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // Already deleted, and uncounted, by an earlier or concurrent cleanup
                     stat.delete_succeed += 1;
+                    deleted.insert(tx);
                 }
                 Err(e) => {
                     stat.delete_failed += 1;
@@ -324,6 +334,9 @@ impl BlobStore for DiskFileBlobStore {
             self.inner.cell_sidecars.write().remove(&tx);
             self.inner.rebuilt.remove(&tx);
             self.inner.computed.remove(&tx);
+        }
+        if !deleted.is_empty() {
+            self.inner.unindex_deleted(deleted);
         }
         self.inner.size_tracker.sub_size(subsize as usize);
         self.inner.size_tracker.sub_len(removed);
@@ -434,7 +447,8 @@ impl BlobStore for DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -513,7 +527,10 @@ impl BlobStore for DiskFileBlobStore {
             let mut versioned_to_txhashes = self.inner.versioned_hashes_to_txhash.lock();
             for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                 if !result[idx] &&
-                    let Some(tx_hash) = versioned_to_txhashes.get(requested_hash).copied()
+                    let Some(tx_hash) = versioned_to_txhashes
+                        .get(requested_hash)
+                        .and_then(|txs| txs.last())
+                        .copied()
                 {
                     missing_tx_hashes.push((idx, tx_hash));
                 }
@@ -583,11 +600,11 @@ struct DiskFileBlobStoreInner {
     // Acquire before `txs_to_delete` when changing a file and its deletion status together.
     file_lock: RwLock<()>,
     txs_to_delete: RwLock<B256Set>,
-    /// Tracks of known versioned hashes and a transaction they exist in
+    /// Tracks known versioned hashes and the transactions they exist in.
     ///
-    /// Note: It is possible that one blob can appear in multiple transactions but this only tracks
-    /// the most recent one.
-    versioned_hashes_to_txhash: Mutex<LruMap<B256, B256, FbBuildHasher<32>>>,
+    /// Entries are added once the sidecar file is written and dropped by `cleanup`, both under
+    /// `file_lock`. Every listed transaction has a file, so lookups read only the newest.
+    versioned_hashes_to_txhash: Mutex<LruMap<B256, SmallVec<[TxHash; 1]>, FbBuildHasher<32>>>,
     // Transactions stored as cell sidecars. They are not in `versioned_hashes_to_txhash`, which
     // only points to full sidecars.
     cell_sidecars: RwLock<B256Map<CellSidecarFile>>,
@@ -644,17 +661,10 @@ impl DiskFileBlobStoreInner {
         let mut buf = Vec::with_capacity(data.rlp_encoded_fields_length());
         data.rlp_encode_fields(&mut buf);
 
-        {
-            // cache the versioned hashes to tx hash
-            let mut map = self.versioned_hashes_to_txhash.lock();
-            data.versioned_hashes().for_each(|hash| {
-                map.insert(hash, tx);
-            });
-        }
+        let data = Arc::new(data);
+        self.blob_cache.lock().insert(tx, Arc::clone(&data));
 
-        self.blob_cache.lock().insert(tx, Arc::new(data));
-
-        let size = self.write_one_encoded(tx, &buf)?;
+        let size = self.write_one_encoded(tx, &buf, &data)?;
 
         self.size_tracker.add_size(size);
         self.size_tracker.inc_len(1);
@@ -667,29 +677,19 @@ impl DiskFileBlobStoreInner {
         txs: Vec<(B256, BlobTransactionSidecarVariant)>,
     ) -> Result<(), BlobStoreError> {
         let raw = txs
-            .iter()
+            .into_iter()
             .map(|(tx, data)| {
                 let mut buf = Vec::with_capacity(data.rlp_encoded_fields_length());
                 data.rlp_encode_fields(&mut buf);
-                (*tx, self.blob_disk_file(*tx), buf)
+                (tx, self.blob_disk_file(tx), buf, Arc::new(data))
             })
             .collect::<Vec<_>>();
 
         {
-            // cache versioned hashes to tx hash
-            let mut map = self.versioned_hashes_to_txhash.lock();
-            for (tx, data) in &txs {
-                data.versioned_hashes().for_each(|hash| {
-                    map.insert(hash, *tx);
-                });
-            }
-        }
-
-        {
             // cache blobs
             let mut cache = self.blob_cache.lock();
-            for (tx, data) in txs {
-                cache.insert(tx, Arc::new(data));
+            for (tx, _, _, data) in &raw {
+                cache.insert(*tx, Arc::clone(data));
             }
         }
 
@@ -697,7 +697,7 @@ impl DiskFileBlobStoreInner {
         let mut num = 0;
         {
             let _lock = self.file_lock.write();
-            for (tx, path, data) in raw {
+            for (tx, path, data, sidecar) in raw {
                 let replaced = match self.replace_cells(tx, &path, &data) {
                     Ok(replaced) => replaced,
                     Err(err) => {
@@ -719,12 +719,38 @@ impl DiskFileBlobStoreInner {
                 }
                 // The sidecar belongs to a live transaction again once the insert succeeds.
                 self.txs_to_delete.write().remove(&tx);
+                self.index_versioned_hashes(tx, &sidecar);
             }
         }
         self.size_tracker.add_size(add);
         self.size_tracker.inc_len(num);
 
         Ok(())
+    }
+
+    // Lists `tx` under its versioned hashes once its file is written. Called with `file_lock`
+    // held for writing, so `unindex_deleted` cannot drop it after a new insert.
+    fn index_versioned_hashes(&self, tx: TxHash, sidecar: &BlobTransactionSidecarVariant) {
+        let mut map = self.versioned_hashes_to_txhash.lock();
+        for hash in sidecar.versioned_hashes() {
+            if let Some(txs) = map.get_or_insert(hash, SmallVec::new) &&
+                !txs.contains(&tx)
+            {
+                txs.push(tx);
+            }
+        }
+    }
+
+    // Drops the transactions `cleanup` deleted from the index, keeping those inserted again since,
+    // and frees the lists they leave empty.
+    fn unindex_deleted(&self, mut deleted: B256Set) {
+        let _lock = self.file_lock.write();
+        deleted.retain(|tx| !self.blob_disk_file(*tx).is_file());
+        self.versioned_hashes_to_txhash.lock().retain(|_, txs| {
+            txs.retain(|tx| !deleted.contains(tx));
+            txs.shrink_to_fit();
+            !txs.is_empty()
+        });
     }
 
     // Replaces the cell file of `tx` at `path` with its full sidecar, returning `false` if there
@@ -953,7 +979,12 @@ impl DiskFileBlobStoreInner {
 
     /// Writes the blob data for the given transaction hash to the disk, replacing its cell file.
     #[inline]
-    fn write_one_encoded(&self, tx: B256, data: &[u8]) -> Result<usize, DiskFileBlobStoreError> {
+    fn write_one_encoded(
+        &self,
+        tx: B256,
+        data: &[u8],
+        sidecar: &BlobTransactionSidecarVariant,
+    ) -> Result<usize, DiskFileBlobStoreError> {
         trace!(target:"txpool::blob", "[{:?}] writing blob file", tx);
         let mut add = 0;
         let path = self.blob_disk_file(tx);
@@ -970,6 +1001,7 @@ impl DiskFileBlobStoreInner {
                 add = data.len();
             }
             self.txs_to_delete.write().remove(&tx);
+            self.index_versioned_hashes(tx, sidecar);
         }
         Ok(add)
     }
@@ -1136,16 +1168,54 @@ struct CellSidecarFile {
 }
 
 // A sidecar decoded from its blob file.
-pub(super) enum StoredSidecar {
+pub(crate) enum StoredSidecar {
     Full(BlobTransactionSidecarVariant),
     Cells(BlobTransactionCellSidecar),
 }
 
 impl StoredSidecar {
-    fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
+    pub(crate) fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
         match data.split_first() {
             Some((&CELL_SIDECAR_TAG, mut cells)) => decode_cells(&mut cells).map(Self::Cells),
             _ => BlobTransactionSidecarVariant::rlp_decode_fields(&mut &data[..]).map(Self::Full),
+        }
+    }
+
+    // Encodes the sidecar as its blob file, the inverse of `decode`.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Full(sidecar) => {
+                let mut buf = Vec::with_capacity(sidecar.rlp_encoded_fields_length());
+                sidecar.rlp_encode_fields(&mut buf);
+                buf
+            }
+            Self::Cells(cells) => encode_cells(cells),
+        }
+    }
+
+    // Returns the sidecar the blob store holds for `hash`, or its sampled cells.
+    pub(crate) fn load(
+        blob_store: &dyn BlobStore,
+        hash: TxHash,
+    ) -> Result<Option<Self>, BlobStoreError> {
+        if let Some(sidecar) = blob_store.get(hash)? {
+            return Ok(Some(Self::Full(Arc::unwrap_or_clone(sidecar))))
+        }
+        Ok(blob_store.get_cell_sidecar(hash)?.map(Self::Cells))
+    }
+
+    // Reattaches the sidecar to its blob transaction, keeping a sample's cells and mask.
+    pub(crate) fn into_pool_transaction<T: EthPoolTransaction>(
+        self,
+        tx: Recovered<T::Consensus>,
+    ) -> Option<T> {
+        match self {
+            Self::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
+            Self::Cells(cells) => {
+                let sample = PooledBlobSidecar::from_cells(cells);
+                let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
+                tx.set_blob_sidecar(sample).then_some(tx)
+            }
         }
     }
 }
@@ -1946,5 +2016,46 @@ mod tests {
             StoredSidecar::decode(&file_with(&kept.cells()[1..], &[])).err(),
             Some(alloy_rlp::Error::Custom("cell sidecar counts do not match"))
         );
+    }
+
+    #[reth_concurrency::test]
+    fn disk_deleted_duplicate_keeps_shared_blob() {
+        for batched in [false, true] {
+            let (store, _dir) = tmp_uncached_store();
+            let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+            let (surviving, deleted) = (TxHash::random(), TxHash::random());
+            let txs = vec![(surviving, sidecar.clone()), (deleted, sidecar)];
+            if batched {
+                store.insert_all(wrapped_blobs(txs)).unwrap();
+            } else {
+                for (tx, sidecar) in txs {
+                    store.insert(tx, sidecar.into()).unwrap();
+                }
+            }
+
+            // Deleting the newest transaction with the blob must not hide the surviving one.
+            store.delete(deleted).unwrap();
+            store.cleanup();
+            assert_eq!(
+                store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+                vec![Some(expected)]
+            );
+            assert_eq!(
+                store
+                    .get_by_versioned_hashes_v4(&[versioned_hash], BlobCellMask::from_bits(1))
+                    .unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![Some(Cell::default())],
+                    proofs: vec![Some(Bytes48::default())],
+                })]
+            );
+            assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+
+            // `cleanup` drops the deleted transaction but keeps one whose file exists again.
+            store.inner.unindex_deleted(B256Set::from_iter([surviving]));
+            let indexed =
+                store.inner.versioned_hashes_to_txhash.lock().get(&versioned_hash).cloned();
+            assert_eq!(indexed.unwrap().as_slice(), [surviving]);
+        }
     }
 }

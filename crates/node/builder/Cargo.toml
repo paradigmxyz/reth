@@ -77,7 +77,6 @@ tokio-stream.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
 
 ## misc
-aquamarine.workspace = true
 eyre.workspace = true
 jsonrpsee.workspace = true
 fdlimit.workspace = true
@@ -98,6 +97,7 @@ reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-concurrency/fuzz",
     "reth-basic-payload-builder/fuzz",
     "reth-chain-state/fuzz",

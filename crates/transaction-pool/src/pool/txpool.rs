@@ -49,10 +49,6 @@ use std::{
 };
 use tracing::{trace, warn};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-// TODO: Inlined diagram due to a bug in aquamarine library, should become an include when it's
-// fixed. See https://github.com/mersinvald/aquamarine/issues/50
-// include_mmd!("docs/mermaid/txpool.mmd")
 /// A pool that manages transactions.
 ///
 /// This pool maintains the state of all transactions and stores them accordingly.
@@ -73,10 +69,10 @@ use tracing::{trace, warn};
 ///   discard([discard])
 ///   production([Block Production])
 ///   new([New Block])
-///   A[Incoming Tx] --> B[Validation] -->|ins
+///   A[Incoming Tx] --> B[Validation] -->|insert| pool
 ///   pool --> |if ready + blobfee too low| B4
 ///   pool --> |if ready| B1
-///   pool --> |if ready + basfee too low| B2
+///   pool --> |if ready + basefee too low| B2
 ///   pool --> |nonce gap or lack of funds| B3
 ///   pool --> |update| pool
 ///   B1 --> |best| production
@@ -699,7 +695,12 @@ impl<T: TransactionOrdering> TxPool<T> {
             self.process_updates(updates.drain(..), &mut outcome);
             self.all_transactions.sender_info.extend(changed_senders);
         } else {
-            self.all_transactions.sender_info.extend(changed_senders);
+            // Only track senders that still have transactions: mined transactions were already
+            // pruned, and nothing else removes info of a sender without transactions.
+            let tx_counter = &self.all_transactions.tx_counter;
+            self.all_transactions.sender_info.extend(
+                changed_senders.into_iter().filter(|(sender, _)| tx_counter.contains_key(sender)),
+            );
             #[expect(clippy::iter_with_drain, reason = "retain the scratch buffer allocation")]
             self.process_updates(updates.drain(..), &mut outcome);
         }
@@ -4425,6 +4426,32 @@ mod tests {
         pool.add_transaction(stale, U256::from(1_000), 0, None).unwrap();
         assert_eq!(pool.pending_pool.len(), 1);
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_update_drops_info_of_senders_without_transactions() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let block_info = pool.block_info();
+
+        let tx = MockTransaction::eip1559();
+        let validated = f.validated(tx.clone());
+        let sender = validated.sender_id();
+        pool.add_transaction(validated, U256::from(1_000), 0, None).unwrap();
+
+        // The block mines the sender's only transaction and changes its account.
+        let changed = FxHashMap::from_iter([(
+            sender,
+            SenderInfo { state_nonce: 1, balance: U256::from(1_000) },
+        )]);
+        pool.on_canonical_state_change(
+            block_info,
+            vec![*tx.get_hash()],
+            changed,
+            PoolUpdateKind::Commit,
+        );
+        assert!(pool.is_empty());
+        assert!(pool.all_transactions.sender_info.is_empty());
     }
 
     #[reth_concurrency::test]
