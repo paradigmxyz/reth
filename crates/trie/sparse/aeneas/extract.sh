@@ -43,7 +43,7 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --include "${trie}::set_updates" \
   --include "${trie}::root" \
   --include "${trie}::update_subtrie_hashes" \
-  --opaque 'crate::arena::_::hash_subtries_in_parallel' \
+  --opaque 'crate::arena::_::map_in_parallel' \
   --opaque '{impl core::fmt::Debug for _}' \
   --opaque '{impl core::clone::Clone for _}' \
   --exclude "$m::iter" \
@@ -55,6 +55,11 @@ aeneas -backend lean -dest "$out/lean" -split-files -no-progress-bar -abort-on-e
 # Aeneas keeps Rust's local names; a local called `arena` shadows the `arena` namespace of the
 # generated definitions in Lean. Rename such locals.
 perl -pi -e 's{(?<![:\w./])arena(?![\w.:/])}{arena_}g' "$out/lean/Funs.lean" "$out/lean/Types.lean"
+
+# Expand the generated epoch abbreviation in the parallel closure, and strip the
+# trailing blank line Aeneas writes after the last declaration in each template.
+perl -pi -e 's/\btne\b/epoch/g' "$out/lean/Funs.lean"
+perl -0777 -pi -e 's/\n+\z/\n/' "$out"/lean/*_Template.lean
 
 mkdir -p "$here/RethTrieSparse"
 cp "$out/lean/Types.lean" "$out/lean/Funs.lean" "$here/RethTrieSparse/"

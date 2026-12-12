@@ -80,8 +80,7 @@ theorem batch_roots_spec (thresholds : arena.ArenaParallelismThresholds) (bs : L
     have hperm := (fold_updates_perm us.val hx).trans (hm.perm ha.canon ha'.canon)
     apply spec_bind (root_spec_effect ⟨T.arena, T.root, T.buffers, thresholds⟩ epoch t' t' (.refl _) _ _ ha'.wf (ha'.upper hs') hc' (hu'.trans hu)
       ha'.den (ha'.seekok.noSub _) (fun _ _ _ => ha'.seekok.noSub) ha'.canon
-        (by rintro ⟨k, v⟩; exact ha'.keys k v) (prepare_paths ha'.canon ha'.keys hperm) hperm
-      (.inl ha'.seekok.noSub))
+        (by rintro ⟨k, v⟩; exact ha'.keys k v) (prepare_paths ha'.canon ha'.keys hperm) hperm)
     rintro ⟨hash, U⟩ ⟨heffect, h, he, hbytes⟩
     dsimp only at heffect hbytes ⊢
     obtain ⟨ha'', hs'', hlen⟩ := heffect.single ha' hs'

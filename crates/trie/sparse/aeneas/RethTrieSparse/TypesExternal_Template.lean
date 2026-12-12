@@ -141,3 +141,9 @@ axiom smallvec.SmallVec (A : Type _) (Clause0_Item : Type _) : Type
 @[rust_type "smallvec::IntoIter"]
 axiom smallvec.IntoIter (A : Type _) (Clause0_Item : Type _) : Type
 
+/-- [tracing::Entered]
+    Source: 'crates/trie/sparse/aeneas/stubs/tracing/src/lib.rs', lines 18:0-18:22
+    Name pattern: [tracing::Entered]
+    Visibility: public -/
+@[rust_type "tracing::Entered"]
+axiom tracing.Entered : Type

@@ -163,6 +163,13 @@ structure reth_trie_common.trie.ProofTrieNode where
 structure smallvec.Array (Self : Type _) (Self_Item : Type _) where
   size : Result Std.Usize
 
+/-- [tracing::Span]
+    Source: 'crates/trie/sparse/aeneas/stubs/tracing/src/lib.rs', lines 10:0-10:15
+    Name pattern: [tracing::Span]
+    Visibility: public -/
+@[reducible, rust_type "tracing::Span"]
+def tracing.Span := Unit
+
 /-- [reth_trie_sparse::arena::branch_child_idx::BranchChildIdx]
     Source: 'crates/trie/sparse/src/arena/branch_child_idx.rs', lines 14:0-14:37 -/
 @[reducible]
@@ -560,7 +567,7 @@ structure arena.ArenaSparseSubtrie.prune.CopyFrame where
   remaining_child_mask : alloy_trie.mask.TrieMask
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::remove_leaf::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2040:34-2040:56 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2028:34-2028:56 -/
 @[reducible]
 def arena.ArenaParallelSparseTrie.remove_leaf.closure := Std.U8
 
@@ -602,7 +609,7 @@ def arena.nodes.ArenaSparseNode.cached_hash.closure :=
   alloy_trie.nodes.rlp.RlpNode
 
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::encode_dirty_branches::{closure}]
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1410:50-1413:13 -/
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1398:50-1401:13 -/
 @[reducible]
 def arena.ArenaParallelSparseTrie.encode_dirty_branches.closure := Unit
 
@@ -628,5 +635,10 @@ structure arena.ArenaParallelSparseTrie where
   root : arena.node_arena.Index
   buffers : arena.ArenaTrieBuffers
   parallelism_thresholds : arena.ArenaParallelismThresholds
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes::{closure}]
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2869:49-2873:13 -/
+def arena.SparseTrieArenaParallelSparseTrie.update_subtrie_hashes.closure :=
+  tracing.Span × traits.TrieNodeEpoch
 
 end reth_trie_sparse

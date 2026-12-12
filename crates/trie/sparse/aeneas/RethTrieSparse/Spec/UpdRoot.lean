@@ -165,7 +165,7 @@ theorem update_leaves_ready (S : Subtrie) {t : ATrie} (hA : AInv S.arena S.root 
 
 /-- **Updating an arena, then reading its root gives EthLib's root of the updated entries.**
 The subtrie is rooted at the empty path; use its returned arena, index and buffers as the
-upper trie. No subtries can occur here, so this needs no hypothesis about parallel hashing. -/
+upper trie. No embedded subtries occur in this composition. -/
 theorem update_leaves_root (S : Subtrie) (hpath : S.path.nibbles = []) {t : ATrie}
     (hA : AInv S.arena S.root 0 64 t) (hs : SmallLeaves S.arena) (hc : CacheOK S.arena)
     (hu : S.buffers.updates = none) (us : Slice UEntry) (hok : ∀ x ∈ us.val, UpdOK 0 64 [] x)
@@ -184,6 +184,6 @@ theorem update_leaves_root (S : Subtrie) (hpath : S.path.nibbles = []) {t : ATri
   have hp := hm.perm hA.canon ha.canon
   exact root_spec_of_keys _ epoch t' _ _ ha.wf hupper hc' hu' ha.den (ha.seekok.noSub _)
     (fun _ _ _ => ha.seekok.noSub) ha.canon (by rintro ⟨k, v⟩; exact ha.keys k v)
-    (prepare_paths ha.canon ha.keys hp) hp (.inl ha.seekok.noSub)
+    (prepare_paths ha.canon ha.keys hp) hp
 
 end reth_trie_sparse.spec

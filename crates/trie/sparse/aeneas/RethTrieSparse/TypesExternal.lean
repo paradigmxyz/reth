@@ -97,3 +97,7 @@ structure smallvec.IntoIter (A : Type _) (Clause0_Item : Type _) where
 /-- Only the Ok constructor of the reveal result occurs in this slice. -/
 @[rust_type "reth_execution_errors::trie::SparseTrieError"]
 def reth_execution_errors.trie.SparseTrieError := Unit
+
+/-- The no-op tracing stub's span guard carries no data. -/
+@[reducible, rust_type "tracing::Entered"]
+def tracing.Entered := Unit

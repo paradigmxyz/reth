@@ -134,7 +134,7 @@ theorem Installed.root {s t} (h : Installed s t) (hc : t = .empty ∨ Canonical 
   have hsub := h.sound.real.seek.noSub
   exact root_spec_effect s e u t hv _ _ h.sound.wf h.sound.real.upper h.sound.real.cache h.mode hd
     (hsub _) (fun _ _ _ => hsub) hc (by rintro ⟨k, v⟩; exact hk k v)
-    (prepare_paths hc hk (.refl _)) (.refl _) (.inl hsub)
+    (prepare_paths hc hk (.refl _)) (.refl _)
 
 theorem set_root_spec {s : Upper} (h : Blank s) (p : ProofNode) {t} (hp : RootProof p t) :
     arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.set_root s p false ⦃ r =>

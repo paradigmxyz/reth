@@ -204,6 +204,6 @@ theorem root_of_image (S : Subtrie) {σ} (hw : Wf S.arena) (hi : Realizes S.aren
   rw [he] at hh
   exact root_spec_sparse _ epoch v t hh _ _ hw hi.upper hi.cache hu hv (hi.seek.noSub _)
     (fun _ _ _ => hi.seek.noSub) hc (by rintro ⟨k, v⟩; exact hk k v)
-    (prepare_paths hc hk (.refl _)) (.refl _) (.inl hi.seek.noSub)
+    (prepare_paths hc hk (.refl _)) (.refl _)
 
 end reth_trie_sparse.spec

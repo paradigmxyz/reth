@@ -1231,22 +1231,10 @@ impl ArenaParallelSparseTrie {
         (taken, total_dirty_leaves)
     }
 
-    /// Hashes the given subtries in parallel.
-    ///
-    /// The model of this crate (see `aeneas/`) treats it as hashing them one after another.
-    fn hash_subtries_in_parallel(
-        taken: Vec<(Index, Box<ArenaSparseSubtrie>)>,
-        new_epoch: TrieNodeEpoch,
-    ) -> Vec<(Index, Box<ArenaSparseSubtrie>)> {
-        let parent_span = tracing::Span::current();
-        taken
-            .into_par_iter()
-            .map(|(idx, mut subtrie)| {
-                let _guard = parent_span.enter();
-                subtrie.update_cached_rlp(new_epoch);
-                (idx, subtrie)
-            })
-            .collect()
+    /// Parallel map over owned inputs, preserving their order. The Aeneas model
+    /// supplies the iterator semantics; the closure is extracted from the caller.
+    fn map_in_parallel<T: Send>(items: Vec<T>, f: impl Fn(T) -> T + Send + Sync) -> Vec<T> {
+        items.into_par_iter().map(f).collect()
     }
 
     /// Merges updates from a subtrie's buffer into the parent's buffer.
@@ -2877,7 +2865,12 @@ impl SparseTrie for ArenaParallelSparseTrie {
                 i += 1;
             }
         } else {
-            taken = Self::hash_subtries_in_parallel(taken, new_epoch);
+            let parent_span = tracing::Span::current();
+            taken = Self::map_in_parallel(taken, |(idx, mut subtrie)| {
+                let _guard = parent_span.enter();
+                subtrie.update_cached_rlp(new_epoch);
+                (idx, subtrie)
+            });
         }
 
         // Put each subtrie back into the slot it was taken from, collecting its trie updates.

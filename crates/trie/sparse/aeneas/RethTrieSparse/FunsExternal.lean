@@ -661,14 +661,19 @@ axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
-rayon's parallel map. Left opaque (a definition with a hidden body, not an axiom): the theorem
-about `root` takes as a hypothesis that it hashes the subtries as the serial loop does. -/
-opaque arena.ArenaParallelSparseTrie.hash_subtries_in_parallel :
-    alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) → traits.TrieNodeEpoch →
-      Result (alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie)) :=
-  fun _ _ => fail .panic
+@[rust_fun "tracing::{tracing::Span}::current"]
+def tracing.Span.current : Result tracing.Span := ok ()
 
+@[rust_fun "tracing::{tracing::Span}::enter"]
+def tracing.Span.enter (_ : tracing.Span) : Result tracing.Entered := ok ()
+
+/-- The ordered result of Vec::into_par_iter().map(f).collect::<Vec<_>>()
+on owned elements. The worker comes from the extracted Rust, not this model. -/
+def arena.ArenaParallelSparseTrie.map_in_parallel {T F : Type}
+    (inst : core.ops.function.Fn F T T) (items : alloc.vec.Vec T) (f : F) :
+    Result (alloc.vec.Vec T) := do
+  let ys ← List.mapM_with_length (inst.call f) items.val
+  ok (.from ys.val (le_trans ys.property.le items.property))
 
 /-! ## Used by the leaf updates -/
 

@@ -64,7 +64,7 @@ theorem update_leaves_sparse_root (S : Subtrie) (hpath : S.path.nibbles = []) {t
   have hp := hm.perm hA.canon ha.canon
   apply spec_bind (root_spec_sparse _ epoch u t' hview.hides _ _ ha.wf hupper hc' hu' ⟨f, ht⟩
     (ha.seekok.noSub _) (fun _ _ _ => ha.seekok.noSub) ha.canon (by rintro ⟨k, v⟩; exact ha.keys k v)
-    (prepare_paths ha.canon ha.keys hp) hp (.inl ha.seekok.noSub))
+    (prepare_paths ha.canon ha.keys hp) hp)
   rintro r ⟨h, he, hh⟩
   rw [spec_ok]; exact ⟨rs, h, hr, hreq, he, hh⟩
 

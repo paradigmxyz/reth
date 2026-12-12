@@ -96,6 +96,10 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   the right reference, and every node of the upper arena denotes the same trie as before
   (`UpperSim`). The precondition (`UpperNodesOK`) is `NodesOK` with "subtrie roots are cached"
   replaced by "subtries are ready to hash" (`SubReady`).
+- [`hash_parallel_eq_loop`](RethTrieSparse/Spec/Root.lean): for subtries ready to
+  hash, the extracted parallel worker returns exactly the same vector as the serial
+  loop, including each slot index, buffer and epoch. The theorem uses the ordered
+  map model below, not an assumption about the worker or equality of the roots.
 - `root_enc_size`: with 64-nibble keys, the RLP of a non-empty canonical trie is at least 33 bytes, so
   its reference is a hash and the `expect` on `as_hash()` in `root()` cannot fail.
   `keys_of_secured`: a secured EthLib trie has 64-nibble keys.
@@ -315,7 +319,7 @@ from a changed child up to the root.
   passing the returned arena, root index and buffers to `root()` gives EthLib's root of a list model
   which applies the updates in order. Paths are already hashes: `pathTrie` packs them into bytes and
   doesn't hash the keys again. This composition covers a single fully revealed arena (no embedded
-  subtries), so it doesn't need the rayon hypothesis. It is not a proof of the parallel dispatcher.
+  subtries). It is not a proof of the parallel update dispatcher.
 
 `update_leaves` is extracted with its loop body as `apply_leaf_update` (a `while` loop calling a
 helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).
@@ -355,8 +359,11 @@ Lean's standard three and the opaque items it lists.
     clearing them returns unit and their iterators are empty. Neither `new(false)` nor
     `set_root(p, false)` selects the collection branch. The request queue is a vector;
     its contents are modelled.
-- **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
-  axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
+- **Rayon**: the one-line generic `map_in_parallel` helper is modelled by Aeneas's
+  `List.mapM_with_length`. For independent, owned inputs, collecting the results of a
+  vector's parallel iterator into a vector preserves input order and applies the supplied
+  function to each element. The worker that calls `update_cached_rlp` is extracted.
+  Scheduling, resource exhaustion and Rayon's implementation are not verified.
 - **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
   `patricialize`, `root`).
 - **Lean's kernel**.

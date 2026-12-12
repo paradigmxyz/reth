@@ -1309,6 +1309,20 @@ axiom
 axiom Array.Insts.SmallvecArray.size
   (T : Type _) (N : Std.Usize) : Result Std.Usize
 
+/-- [tracing::{tracing::Span}::current]:
+    Source: 'crates/trie/sparse/aeneas/stubs/tracing/src/lib.rs', lines 21:4-21:34
+    Name pattern: [tracing::{tracing::Span}::current]
+    Visibility: public -/
+@[rust_fun "tracing::{tracing::Span}::current"]
+axiom tracing.Span.current : Result tracing.Span
+
+/-- [tracing::{tracing::Span}::enter]:
+    Source: 'crates/trie/sparse/aeneas/stubs/tracing/src/lib.rs', lines 27:4-27:44
+    Name pattern: [tracing::{tracing::Span}::enter]
+    Visibility: public -/
+@[rust_fun "tracing::{tracing::Span}::enter"]
+axiom tracing.Span.enter : tracing.Span → Result tracing.Entered
+
 /-- [reth_trie_sparse::arena::nodes::{impl core::fmt::Debug for reth_trie_sparse::arena::nodes::ArenaSparseNode}::fmt]:
     Source: 'crates/trie/sparse/src/arena/nodes.rs', lines 139:9-139:14
     Visibility: public -/
@@ -1325,13 +1339,12 @@ axiom arena.node_arena.Index.Insts.CoreFmtDebug.fmt
   arena.node_arena.Index → core.fmt.Formatter → Result ((core.result.Result
     Unit core.fmt.Error) × core.fmt.Formatter)
 
-/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::hash_subtries_in_parallel]:
-    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1237:4-1250:5 -/
-axiom arena.ArenaParallelSparseTrie.hash_subtries_in_parallel
-  :
-  alloc.vec.Vec (arena.node_arena.Index × arena.ArenaSparseSubtrie) →
-    traits.TrieNodeEpoch → Result (alloc.vec.Vec (arena.node_arena.Index ×
-    arena.ArenaSparseSubtrie))
+/-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::map_in_parallel]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 1236:4-1238:5 -/
+axiom arena.ArenaParallelSparseTrie.map_in_parallel
+  {T : Type _} {T1 : Type _} (coreopsfunctionFnT1TupleTTInst :
+  core.ops.function.Fn T1 T T) :
+  alloc.vec.Vec T → T1 → Result (alloc.vec.Vec T)
 
 /-- [reth_trie_sparse::arena::node_arena::{impl core::fmt::Debug for reth_trie_sparse::arena::node_arena::NodeArena}::fmt]:
     Source: 'crates/trie/sparse/src/arena/node_arena.rs', lines 18:9-18:14
@@ -1366,4 +1379,3 @@ axiom arena.node_arena.BranchChild.Insts.CoreFmtDebug.fmt
   :
   arena.node_arena.BranchChild → core.fmt.Formatter → Result
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
-
