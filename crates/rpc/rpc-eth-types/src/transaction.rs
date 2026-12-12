@@ -153,8 +153,7 @@ mod tests {
     use super::*;
     use alloy_eips::eip8141::{
         Frame, FrameMode, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH,
-        LEANSPHINCS_VERIFIER, P256_SIGNATURE_LENGTH, P256_VERIFIER, SECP256K1_SIGNATURE_LENGTH,
-        SECP256K1_VERIFIER,
+        LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
     };
     use alloy_primitives::Bytes;
     use evm2::{ethereum::eip8141::FrameGas, SpecId};
@@ -167,18 +166,17 @@ mod tests {
                 version.gas_params.set(GasId::TxTokenNonZeroByteMultiplier, 1);
                 version.gas_params.set(GasId::TxFloorZeroByteMultiplier, 4);
             }
-            let mut frames: Vec<FrameRequest> =
-                [SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER]
-                    .into_iter()
-                    .map(|target| FrameRequest {
-                        mode: FrameMode::Proof,
-                        target: target.into(),
-                        execution_gas: Some(execution_gas),
-                        state_gas: Some(0),
-                        data: Bytes::from(vec![1; 64]),
-                        ..Default::default()
-                    })
-                    .collect();
+            let mut frames: Vec<FrameRequest> = [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER]
+                .into_iter()
+                .map(|target| FrameRequest {
+                    mode: FrameMode::Proof,
+                    target: target.into(),
+                    execution_gas: Some(execution_gas),
+                    state_gas: Some(0),
+                    data: Bytes::from(vec![1; 64]),
+                    ..Default::default()
+                })
+                .collect();
             let mut tx = alloy_consensus::TxEip8141 {
                 frames: frames
                     .iter()
@@ -192,7 +190,6 @@ mod tests {
             let padding = frame_proof_padding_gas(&frames, &version).unwrap();
             for (frame, length) in frames.iter_mut().zip([
                 SECP256K1_SIGNATURE_LENGTH,
-                P256_SIGNATURE_LENGTH,
                 LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH,
             ]) {
                 frame.data = Bytes::from(vec![1; 64 + length]);
