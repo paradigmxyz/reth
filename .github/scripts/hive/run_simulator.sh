@@ -5,13 +5,14 @@ cd hivetests/
 
 sim="${1}"
 limit="${2}"
+parallelism="${3:-4}"
 
 run_hive() {
     hive \
   --sim "${sim}" \
   --sim.limit "${limit}" \
   --sim.limit.exact=false \
-  --sim.parallelism 4 \
+  --sim.parallelism "$parallelism" \
   --client reth \
   2>&1 | tee /tmp/log || true
 }
