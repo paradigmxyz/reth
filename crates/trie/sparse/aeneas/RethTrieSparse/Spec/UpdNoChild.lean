@@ -433,7 +433,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
     (hcap : a.free.val ≠ [] ∨ a.nodes.val.length < TAG) (hroot' : ∀ p, ¬ ChildOf a p root.val)
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value (.NoChild nib) ⦃ r =>
-      Wf r.2.1 ∧ SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
+      r.2.2.2 = root ∧ Wf r.2.1 ∧ SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
         (SInv r.2.1 root base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp) ∧
         r.2.1.nodes.val.length ≤ a.nodes.val.length + 1 ∧
         (∀ w s, nodesView r.2.1 w = some (.EmptyRoot s) → ∃ s', nodesView a w = some (.EmptyRoot s')) ∧
@@ -620,7 +620,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   obtain ⟨hU3, hnd3, hcz⟩ := inv_nochild hok hU hnd hview hzfree hzT hn hj hB hrk hc3
   have hrz : root.val ≠ z.val := by
     intro h; apply subtreeAt_ne_none ht; rw [h]; exact hzfree
-  refine ⟨hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, ⟨hinv4, hpath4⟩, ?_, fun w s hw => ?_, g, t', ?_, h2, h3⟩
+  refine ⟨rfl, hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, ⟨hinv4, hpath4⟩, ?_, fun w s hw => ?_, g, t', ?_, h2, h3⟩
   · rcases hcz p _ (hss4.childOf hp) with h | h
     · exact hroot' p h
     · exact hrz h

@@ -117,11 +117,21 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   `upsert_diverged_root`: after each of the four updates the cursor's stack is again a valid seek
   stack for the inserted key (so the next `seek` may start from it), the arena grows by at most 0, 0,
   1 and 3 nodes, and no new `EmptyRoot` node appears.
+- `apply_leaf_update_spec` (`Spec/UpdLoop.lean`): one key of `update_leaves`, a `Touched` update or a
+  `Changed` one with a nonempty value, keeps the loop invariant `LInv` (the arena invariants above,
+  `EmptyRoot` only at the root, the cursor a seek stack whose path starts with the subtrie's path, the
+  root denoting an empty or canonical trie whose keys all have the same length) and applies the update
+  to the trie. On a fully revealed canonical trie the seek never ends at a blinded node or a subtrie and
+  no proof is requested.
+- `update_leaves_spec`: for updates whose paths all have the same length and start with the subtrie's
+  path, `update_leaves` (cursor reset, the loop, the drain back to the root) keeps the arena invariants
+  (`AInv`), leaves the subtrie's path and proof requests alone, adds at most 3 nodes per update, and
+  the root then denotes the trie with every update applied in order (`UpdsOf`).
 
-`update_leaves` itself is extracted: its loop body is `apply_leaf_update` (a `while` loop calling a
+`update_leaves` is extracted with its loop body as `apply_leaf_update` (a `while` loop calling a
 helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).
-Still open: removals and branch collapse, the cached references during the loop and the drain, and
-composing the steps into `update_leaves`.
+Still open: removals and branch collapse, and that the node states the drain leaves are the ones
+`root_spec` expects.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.

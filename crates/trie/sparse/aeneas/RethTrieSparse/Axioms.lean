@@ -7,14 +7,16 @@ import RethTrieSparse.Spec.UpdShape
 import RethTrieSparse.Spec.UpdSplit
 import RethTrieSparse.Spec.UpdDiverged
 import RethTrieSparse.Spec.UpdDepth
+import RethTrieSparse.Spec.UpdLoop
 
 /-! # The trust base of every theorem
 
 Each theorem may use only Lean's three standard axioms and what the model leaves opaque: an
 external type that only appears inside node types (`DefaultHashBuilder`),
 `Debug::fmt`, which only builds the messages of panics the proofs show unreachable, and the hasher
-of the trie-update maps, which the walk only reaches when it collects trie updates (the theorems
-here take none).
+of the trie-update maps and of the set of requested proofs (keyed by `Nibbles`), which the walk only
+reaches when it collects trie updates and update_leaves only when it requests a proof (the theorems
+here take no trie updates and show that no proof is requested).
 The parallel hashing of subtries (`hash_subtries_in_parallel`, rayon) is an opaque definition, not
 an axiom: `root_spec` takes as a hypothesis that it computes what the serial loop computes.
 A `sorry` or a new axiom changes the output, and the build fails. -/
@@ -228,3 +230,11 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.upsert_diverged_canon' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
 #guard_msgs (whitespace := lax) in
 #print axioms upsert_diverged_canon
+
+/-- info: 'reth_trie_sparse.spec.apply_leaf_update_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms apply_leaf_update_spec
+
+/-- info: 'reth_trie_sparse.spec.update_leaves_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms update_leaves_spec
