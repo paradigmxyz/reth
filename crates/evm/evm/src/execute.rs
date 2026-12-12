@@ -510,6 +510,9 @@ pub trait BlockExecutor: Sized {
         -> Result<(), BlockExecutionError>;
 
     /// Validates all gas reservations declared by a transaction.
+    ///
+    /// Executors that support separate frame execution and state gas reservations must override
+    /// this method. The default checks the transaction's aggregate gas limit.
     fn validate_transaction_gas(
         &mut self,
         transaction: &Self::Transaction,

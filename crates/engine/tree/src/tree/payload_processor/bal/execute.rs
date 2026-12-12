@@ -22,10 +22,7 @@
 //! validation. This module only logs the first divergence between the received BAL and the BAL
 //! rebuilt from canonical execution.
 
-use super::{
-    ordered_outputs::{ordered_worker_outputs, OrderedWorkerOutputError},
-    worker, BalExecutionError,
-};
+use super::{ordered_outputs::ordered_worker_outputs, worker, BalExecutionError};
 use alloy_eip7928::{
     bal::{Bal, DecodedBal},
     compute_block_access_list_hash, BlockAccessList,
@@ -40,7 +37,7 @@ use reth_concurrency::sync::{
 use reth_engine_primitives::BlockAccessListDecodeError;
 use reth_evm::{
     BlockExecutionOutput, BlockExecutor, BlockExecutorFactory, BlockExecutorFor, ConfigureEvm,
-    Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor,
+    Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor, RecoveredTx,
 };
 use reth_primitives_traits::ReceiptTy;
 use reth_tasks::Runtime;
@@ -69,7 +66,7 @@ pub fn execute_block<'a, Evm, Tx, Err, DB, MakeDb>(
 >
 where
     Evm: ConfigureEvm + 'static,
-    Tx: ExecutableTxFor<Evm> + Send + 'a,
+    Tx: ExecutableTxFor<Evm, Recovered: Send + 'a> + Send + 'a,
     Err: core::error::Error + Send + Sync + 'static,
     DB: Database + Send + 'a,
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'a,
@@ -111,7 +108,7 @@ fn execute_block_inner<'scope, Evm, Tx, Err, DB, MakeDb>(
 >
 where
     Evm: ConfigureEvm + 'scope,
-    Tx: ExecutableTxFor<Evm> + Send + 'scope,
+    Tx: ExecutableTxFor<Evm, Recovered: Send + 'scope> + Send + 'scope,
     Err: core::error::Error + Send + Sync + 'static,
     DB: Database + Send + 'scope,
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'scope,
@@ -161,28 +158,11 @@ where
     let mut senders = Vec::with_capacity(transaction_count);
     let mut last_sent_len = 0;
     for output in ordered_worker_outputs(&result_rx, transaction_count) {
-        let output = match output {
-            Ok(output) => output,
-            Err(OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-                tx_index,
-                tx_gas_limit,
-                source,
-            })) => {
-                // Block-gas admission is adjudicated in transaction order and takes
-                // precedence over the failure at this slot.
-                canonical_executor.validate_transaction_gas_limit(tx_gas_limit)?;
-
-                // The transaction is admitted, so its execution failure is the block's
-                // verdict: a BAL miss proves the received BAL diverges from this execution.
-                return Err(
-                    worker::BalWorkerError::Execution { tx_index, tx_gas_limit, source }.into()
-                );
-            }
-            Err(error) => return Err(error.into()),
-        };
-        canonical_executor.validate_transaction_gas_limit(output.tx_gas_limit)?;
-        canonical_executor.commit_transaction(output.result)?;
-        senders.push(output.signer);
+        let output = output?;
+        // Ordered gas admission takes precedence over a speculative execution failure.
+        canonical_executor.validate_transaction_gas(output.transaction.tx())?;
+        canonical_executor.commit_transaction(output.result?)?;
+        senders.push(*output.transaction.signer());
 
         let current_len = canonical_executor.receipts().len();
         if current_len > last_sent_len {
@@ -233,7 +213,8 @@ impl AbortGuard {
 mod tests {
 
     use super::*;
-    use alloy_consensus::{BlockHeader, Header, TxLegacy};
+    use crate::tree::payload_processor::bal::ordered_outputs::OrderedWorkerOutputError;
+    use alloy_consensus::{BlockHeader, Header, Transaction as _, TxEip8141, TxLegacy};
     use alloy_eip7928::{
         bal::Bal as AlloyBal, AccountChanges, BlockAccessIndex, BlockAccessList, CodeChange,
     };
@@ -242,10 +223,15 @@ mod tests {
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE},
         eip7251::{CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_CODE},
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees, ATOMIC_BATCH_FLAG},
     };
-    use alloy_primitives::{Bytes, B256, U256};
-    use evm2::evm::{
-        CacheDB, EmptyDB, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+    use alloy_primitives::{Bytes, Sealable, B256, U256};
+    use evm2::{
+        ethereum::eip8141::FrameGas,
+        evm::{
+            CacheDB, EmptyDB, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+        },
     };
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
@@ -299,7 +285,12 @@ mod tests {
                 .with_nonce(1)
                 .with_code(Bytecode::new_raw(CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone())),
         );
-        for address in [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS] {
+        for address in [
+            BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+        ] {
             db.insert_account_info(
                 &address,
                 AccountInfo::default()
@@ -363,16 +354,15 @@ mod tests {
         rx
     }
 
-    fn run_execute_block<Tx, DB, MakeDb>(
+    fn run_execute_block<DB, MakeDb>(
         runtime: &Runtime,
         evm_config: EthEvmConfig,
         make_db: MakeDb,
         input_bal: Arc<DecodedBal>,
         block: &SealedBlock<Block>,
-        txs: Vec<Tx>,
+        txs: Vec<Recovered<TransactionSigned>>,
     ) -> Result<BlockExecutionOutput<Receipt>, BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -380,16 +370,15 @@ mod tests {
             .map(|(output, _)| output)
     }
 
-    fn run_execute_block_full<Tx, DB, MakeDb>(
+    fn run_execute_block_full<DB, MakeDb>(
         runtime: &Runtime,
         evm_config: EthEvmConfig,
         make_db: MakeDb,
         input_bal: Arc<DecodedBal>,
         block: &SealedBlock<Block>,
-        txs: Vec<Tx>,
+        txs: Vec<Recovered<TransactionSigned>>,
     ) -> Result<(BlockExecutionOutput<Receipt>, BlockAccessList), BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -560,7 +549,7 @@ mod tests {
             db_factory(system_contracts_db()),
             to_arc_decoded(input_bal),
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         )
         .expect("empty BAL block should execute");
         assert!(output.receipts.is_empty());
@@ -781,7 +770,7 @@ mod tests {
             db_factory(system_contracts_db()),
             received,
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         )
         .expect("BAL execution should return the rebuilt list");
         assert_ne!(compute_block_access_list_hash(&built_bal), tampered_hash);
@@ -800,7 +789,7 @@ mod tests {
             failing_make_db,
             to_arc_decoded(BlockAccessList::default()),
             &block,
-            Vec::<Recovered<TransactionSigned>>::new(),
+            Vec::new(),
         );
         assert!(matches!(result, Err(BalExecutionError::Provider(_))));
     }
@@ -1127,18 +1116,14 @@ mod tests {
         let mut outputs = ordered_worker_outputs(&result_rx, 3);
         let output = outputs.next().unwrap().unwrap();
         assert_eq!(output.index, 0);
-        assert_eq!(output.signer, tx1.signer());
+        assert_eq!(output.transaction.signer(), tx1.signer());
         let mut serial = evm_config.executor_for_block(pre_block_db, &block).unwrap();
         serial.apply_pre_execution_changes().unwrap();
         let expected = serial.execute_transaction_without_commit(tx1).unwrap();
-        assert_eq!(output.result.result(), expected.result());
-        assert!(matches!(
-            outputs.next().unwrap(),
-            Err(OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-                tx_index: 1,
-                ..
-            }))
-        ));
+        assert_eq!(output.result.unwrap().result(), expected.result());
+        let output = outputs.next().unwrap().unwrap();
+        assert_eq!(output.index, 1);
+        assert!(matches!(output.result, Err(reth_evm::BlockExecutionError::Validation(_))));
         let error = outputs.next().unwrap().err().unwrap();
         assert!(matches!(
             error,
@@ -1221,6 +1206,195 @@ mod tests {
                 };
                 assert_eq!(parallel_error.to_string(), serial_error.to_string());
             }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn shadow_mixed_frame_transactions() {
+        let evm_config =
+            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()));
+        let sender = Address::with_last_byte(0x42);
+        let contract = Address::repeat_byte(0xab);
+        let conditional = Address::repeat_byte(0xcd);
+        let recipient = Address::repeat_byte(0xef);
+        let key = generate_key(&mut rng());
+        let signer = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
+        for rollback in [false, true] {
+            let mut db = system_contracts_db();
+            insert_funded(&mut db, signer, U256::from(10u64.pow(18)));
+            for (address, code) in [
+                (sender, alloy_primitives::bytes!("60035f5faa00")),
+                // Increment storage and emit a log, so rollback affects both state and receipts.
+                (contract, alloy_primitives::bytes!("5f546001015f5560aa5f5260205fa000")),
+                (
+                    conditional,
+                    if rollback { alloy_primitives::bytes!("5f5ffd") } else { Bytes::new() },
+                ),
+            ] {
+                db.insert_account_info(
+                    &address,
+                    AccountInfo::default()
+                        .with_balance(U256::from(10u64.pow(18)))
+                        .with_nonce(1)
+                        .with_code(Bytecode::new_legacy(code)),
+                );
+            }
+            let mut payload = TxEip8141 {
+                chain_id: 1,
+                sender,
+                nonce: 1,
+                nonce_keys: Some(vec![]),
+                frames: vec![
+                    Frame {
+                        mode: FrameMode::Verify,
+                        flags: 3,
+                        limits: FrameLimits { execution: 20_000, state: 0 },
+                        ..Default::default()
+                    },
+                    Frame {
+                        mode: FrameMode::Sender,
+                        flags: ATOMIC_BATCH_FLAG,
+                        target: contract.into(),
+                        value: U256::from(1),
+                        limits: FrameLimits { execution: 600_000, state: 600_000 },
+                        ..Default::default()
+                    },
+                    Frame {
+                        mode: FrameMode::Sender,
+                        flags: ATOMIC_BATCH_FLAG,
+                        target: conditional.into(),
+                        limits: FrameLimits { execution: 20_000, state: 0 },
+                        ..Default::default()
+                    },
+                    Frame {
+                        mode: FrameMode::Sender,
+                        flags: ATOMIC_BATCH_FLAG,
+                        target: contract.into(),
+                        limits: FrameLimits { execution: 20_000, state: 60_000 },
+                        ..Default::default()
+                    },
+                    Frame {
+                        mode: FrameMode::Sender,
+                        target: contract.into(),
+                        limits: FrameLimits { execution: 20_000, state: 60_000 },
+                        ..Default::default()
+                    },
+                ],
+                fees: TransactionFees {
+                    max_fee: U256::from(2_000_000),
+                    max_priority_fee_per_gas: U256::from(1),
+                },
+                ..Default::default()
+            };
+            let frame = Recovered::new_unchecked(
+                TransactionSigned::Eip8141(payload.clone().seal_slow()),
+                sender,
+            );
+            assert!(frame.gas_limit() > 1_000_000);
+            payload.nonce += 1;
+            let txs = vec![
+                signed_transfer!(key, signer, recipient, 1, 0, 100_000),
+                frame,
+                signed_transfer!(key, signer, recipient, 1, 1, 100_000),
+                Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender),
+            ];
+            assert_shadow_equal(
+                evm_config.clone(),
+                db,
+                empty_amsterdam_block_with_gas_limit(B256::ZERO, 1_000_000),
+                txs,
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_gas_admission_matches_serial_execution() {
+        let evm_config =
+            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()));
+        let sender = Address::with_last_byte(0x42);
+        let recipient = Address::repeat_byte(0xef);
+        let key = generate_key(&mut rng());
+        let signer = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
+        let mut db = system_contracts_db();
+        insert_funded(&mut db, signer, U256::from(10u64.pow(18)));
+        db.insert_account_info(
+            &sender,
+            AccountInfo::default()
+                .with_nonce(1)
+                .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa00"))),
+        );
+        let block_gas_limit = 1_000_000;
+        let first = signed_transfer!(key, signer, recipient, 1, 0, block_gas_limit);
+        let reference_block = empty_amsterdam_block(B256::ZERO);
+        let admission_block = empty_amsterdam_block_with_gas_limit(B256::ZERO, block_gas_limit);
+        let version = evm_config.evm_env(admission_block.header()).unwrap().version;
+        for (execution, complete_bal) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut serial = evm_config.executor_for_block(db.clone(), &admission_block).unwrap();
+            serial.apply_pre_execution_changes().unwrap();
+            let first_gas = serial.execute_transaction(first.clone()).unwrap();
+            let used =
+                if execution { first_gas.regular_gas_used() } else { first_gas.state_gas_used() };
+            assert!(used > 0);
+            let available = block_gas_limit - used;
+            let mut payload = TxEip8141 {
+                chain_id: 1,
+                sender,
+                nonce: 1,
+                nonce_keys: Some(vec![]),
+                frames: vec![Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution: 20_000, state: 0 },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            if execution {
+                payload.frames.push(Frame {
+                    mode: FrameMode::Sender,
+                    target: recipient.into(),
+                    limits: FrameLimits { execution: 0, state: 0 },
+                    ..Default::default()
+                });
+                let gas = FrameGas::calculate(&payload, &version).unwrap();
+                payload.frames[1].limits.execution = available + 1 - gas.execution;
+            } else {
+                payload.frames[0].limits.state = available + 1;
+            }
+            let frame =
+                Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender);
+            let txs = vec![first.clone(), frame.clone()];
+            let bal = reference_bal_for_block(
+                &evm_config,
+                db.clone(),
+                &reference_block,
+                if complete_bal { &txs } else { &txs[..1] },
+            );
+            let block = empty_amsterdam_block_with_gas_limit(
+                compute_block_access_list_hash(&bal),
+                block_gas_limit,
+            );
+            let error = serial.execute_transaction(frame).unwrap_err();
+            assert!(matches!(
+                error.as_validation(),
+                Some(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit,
+                    block_available_gas,
+                }) if *transaction_gas_limit == available + 1 && *block_available_gas == available
+            ));
+            let Err(BalExecutionError::Execution(parallel)) = run_execute_block(
+                &Runtime::test(),
+                evm_config.clone(),
+                db_factory(db.clone()),
+                to_arc_decoded(bal),
+                &block,
+                txs,
+            ) else {
+                panic!("expected frame admission error");
+            };
+            assert_eq!(parallel.to_string(), error.to_string());
         }
     }
 }
