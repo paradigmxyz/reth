@@ -113,6 +113,10 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   inserted key's length, the depth facts `upsert_diverged_root` assumes hold (the head's subtree is
   canonical with keys of the remaining length), and the new trie is again canonical with keys of that
   length. The other three updates now also keep the root without a parent.
+- `upsert_revealed_sinv`, `upsert_empty_sinv` (`Spec/UpdStep.lean`), `upsert_nochild_root` and
+  `upsert_diverged_root`: after each of the four updates the cursor's stack is again a valid seek
+  stack for the inserted key (so the next `seek` may start from it), the arena grows by at most 0, 0,
+  1 and 3 nodes, and no new `EmptyRoot` node appears.
 
 `update_leaves` itself is extracted: its loop body is `apply_leaf_update` (a `while` loop calling a
 helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).

@@ -252,7 +252,7 @@ theorem upsert_revealed_inv (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
       SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ ∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val ⦄ := by
   obtain ⟨s, v, k, hn, -⟩ := hout
   apply spec_mono (upsert_leaf_revealed_spec a hwf c e hl hn root fp value)
-  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, v2, -, hview⟩
+  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, -, v2, -, hview⟩
   subst hr'
   have hc := childOf_update_leaf hview hn (by intros; simp) (by intros; simp)
   obtain ⟨g1, g2, g3⟩ := inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
@@ -279,10 +279,39 @@ theorem upsert_empty_inv (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqPar
     | cons r l => exact absurd hn (hnoE e (by rw [hes]; simp) s)
   obtain ⟨s, hn⟩ := hroot
   apply spec_mono (upsert_empty_root a hwf root base c fp hinv e hl hout hnoE ht value hv)
-  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, ⟨v2, k, -, -, hview⟩, -⟩
+  rintro ⟨res, a', c', root'⟩ ⟨-, hr', -, -, -, ⟨v2, k, -, -, hview⟩, -⟩
   subst hr'
   have hc := childOf_update_leaf hview hn (by intros; simp) (by intros; simp)
   obtain ⟨g1, g2, g3⟩ := inv_update_leaf hview hn (by intros; simp) (by intros; simp) hok hU hnd
   exact ⟨g1, g2, g3, fun p h => hroot' p ((hc p _).mp h)⟩
+
+/-! ## Where EmptyRoot nodes can be -/
+
+theorem noE_update {F : Nat → Option Node} {j : Nat} {n : Node} (hn : ∀ s, n ≠ .EmptyRoot s)
+    (h : ∀ w s, F w ≠ some (.EmptyRoot s)) : ∀ w s, Function.update F j (some n) w ≠ some (.EmptyRoot s) := by
+  intro w s hw
+  by_cases hj : w = j
+  · subst hj; rw [Function.update_self] at hw; exact hn s (Option.some.inj hw)
+  · rw [Function.update_of_ne hj] at hw; exact h w s hw
+
+theorem noE_update_none {F : Nat → Option Node} {j : Nat}
+    (h : ∀ w s, F w ≠ some (.EmptyRoot s)) : ∀ w s, Function.update F j none w ≠ some (.EmptyRoot s) := by
+  intro w s hw
+  by_cases hj : w = j
+  · subst hj; rw [Function.update_self] at hw; cases hw
+  · rw [Function.update_of_ne hj] at hw; exact h w s hw
+
+theorem empty_of_update {F : Nat → Option Node} {j : Nat} {n : Node} (hn : ∀ s, n ≠ .EmptyRoot s) {w : Nat}
+    {s : State} (hw : Function.update F j (some n) w = some (.EmptyRoot s)) : F w = some (.EmptyRoot s) := by
+  by_cases hj : w = j
+  · subst hj; rw [Function.update_self] at hw; exact absurd (Option.some.inj hw) (hn s)
+  · rwa [Function.update_of_ne hj] at hw
+
+theorem SameShape.empty {a a' : Arena} (h : SameShape a a') {w : Nat} {s : State}
+    (hw : nodesView a' w = some (.EmptyRoot s)) : ∃ s', nodesView a w = some (.EmptyRoot s') := by
+  obtain ⟨n, hn, he⟩ := h.nodesView_some hw
+  cases n with
+  | EmptyRoot s' => exact ⟨s', hn⟩
+  | _ => simp [erase] at he
 
 end reth_trie_sparse.spec

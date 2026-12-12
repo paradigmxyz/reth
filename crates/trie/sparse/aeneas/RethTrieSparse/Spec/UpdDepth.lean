@@ -167,13 +167,16 @@ theorem upsert_diverged_canon (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Un
     (hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hguard : ∀ k r s, nodesView a e.index.val ≠ some (.Extension k (.Blinded r) s))
     (hcap : a.nodes.val.length + 3 ≤ TAG) (hroot : ∀ p, ¬ ChildOf a p root.val)
+    (hneA : ∀ w s, nodesView a w ≠ some (.EmptyRoot s))
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (hcan : Canonical t)
     (hkl : KeysLen t (fp.nibbles.length - base)) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .Diverged ⦃ r =>
       (Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 r.2.2.2 = some t' ∧
         Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ Canonical t' ∧
         KeysLen t' (fp.nibbles.length - base)) ∧
-      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ ∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val ⦄ := by
+      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
+      SInv r.2.1 r.2.2.2 base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp ∧
+      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ ∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s) ⦄ := by
   have hple : e.path_len.val ≤ fp.nibbles.length := by
     obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
     have := hinv.base_le
@@ -186,7 +189,7 @@ theorem upsert_diverged_canon (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Un
   obtain ⟨g, te, hsubE, hcte, hkte⟩ := head_depth hok hinv hl hnoE ht hcan hkl
   obtain ⟨hleafD, hinnerD⟩ := diverged_depth hsubE hcte hkte hple
   apply spec_mono (upsert_diverged_root a hwf hok hU hnd root base c fp hinv hpath e hl hout hnoE hleafD
-    (fun nod hn hk => hinnerD nod hn hk (fun k r s h => hguard k r s (h ▸ hn))) hguard hcap hroot ht value hv)
+    (fun nod hn hk => hinnerD nod hn hk (fun k r s h => hguard k r s (h ▸ hn))) hguard hcap hroot hneA ht value hv)
   rintro r ⟨⟨hwf', g', t', h1, h2, h3⟩, hi⟩
   refine ⟨⟨hwf', g', t', h1, h2, h3 hcan, keysLen_upd hkl h2 (by simp)⟩, hi⟩
 

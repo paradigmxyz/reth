@@ -812,4 +812,46 @@ theorem index_mut_tight (a : Arena) (idx : arena.node_arena.Index) (n : Node)
     · subst he; simp [hlt] at hi; subst hi; simp [isFree] at hn'
     · rw [List.getElem?_set_ne (Ne.symm he)] at hi; exact ht i hi
 
+theorem insert_len (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_arena.Index) (a' : Arena)
+    (h : arena.node_arena.NodeArena.insert a node = ok (idx, a')) :
+    a'.nodes.val.length ≤ a.nodes.val.length + 1 := by
+  unfold arena.node_arena.NodeArena.insert at h
+  rcases List.eq_nil_or_concat a.free.val with hnil | ⟨l, x, hlx⟩
+  · simp only [pop_nil _ hnil, bind_ok] at h
+    revert h
+    cases arena.node_arena.Index.new a.nodes.len <;> simp
+    cases hp : alloc.vec.Vec.push a.nodes node <;> simp
+    intro _ h; subst h
+    unfold alloc.vec.Vec.push at hp
+    dsimp only at hp
+    split_ifs at hp
+    · simp at hp; subst hp; simp
+    · simp at hp
+  · obtain ⟨hl, hpop⟩ := pop_concat _ _ _ (by simpa using hlx)
+    obtain ⟨u, hu, huv⟩ := Index.get_spec x
+    have hxmem : x ∈ a.free.val := by simp [hlx]
+    have hxfree := hwf.free_slot x hxmem
+    have hxlt : u.val < a.nodes.val.length := by
+      rw [huv]; exact (List.getElem?_eq_some_iff.mp hxfree).1
+    simp [hpop, hu, index_mut_usize_eq' _ _ hxlt] at h
+    obtain ⟨-, rfl⟩ := h
+    simp
+
+
+theorem index_mut_len (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 : nodesView a idx.val = some n)
+    (m : Node) (back : Node → Arena)
+    (h : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx = ok (m, back))
+    (n' : Node) : (back n').nodes.val.length = a.nodes.val.length := by
+  obtain ⟨hget, hnf⟩ := nodesView_some.mp h0
+  obtain ⟨u, hu, huv⟩ := Index.get_spec idx
+  have hlt : u.val < a.nodes.val.length := by rw [huv]; exact (List.getElem?_eq_some_iff.mp hget).1
+  have hel : a.nodes.val[u.val] = n := by
+    have := (List.getElem?_eq_some_iff.mp hget).2; simp only [huv]; exact this
+  have heq : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx =
+      ok (n, fun n' => (arena.node_arena.NodeArena.mk (alloc.vec.Vec.set a.nodes u n') (a.free) (a.blinded) (a.blinded_free))) := by
+    unfold arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+    simp only [hu, bind_ok, index_mut_usize_eq _ _ hlt, hel]
+    cases n <;> simp_all [isFree, massert]
+  rw [heq] at h; simp at h; obtain ⟨-, rfl⟩ := h; simp
+
 end reth_trie_sparse.spec

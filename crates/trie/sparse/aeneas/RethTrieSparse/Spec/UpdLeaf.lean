@@ -26,7 +26,7 @@ theorem upsert_leaf_revealed_spec (a : Arena) (hwf : Wf a) (c : Cursor) (e : Ent
     (fp : nybbles.nibbles.Nibbles) (value : Slice U8) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .RevealedLeaf ⦃ r =>
       r.2.2.1 = c ∧ r.2.2.2 = root ∧ Wf r.2.1 ∧ blindedView r.2.1 = blindedView a ∧
-      ∃ v2 : alloc.vec.Vec U8, v2.val = value.val ∧
+      r.2.1.nodes.val.length = a.nodes.val.length ∧ ∃ v2 : alloc.vec.Vec U8, v2.val = value.val ∧
         nodesView r.2.1 = Function.update (nodesView a) e.index.val (some (.Leaf .Dirty v2 k)) ⦄ := by
   obtain ⟨back, hback, hbp⟩ := index_mut_spec a e.index _ hn
   unfold arena.ArenaParallelSparseTrie.upsert_leaf
@@ -42,11 +42,11 @@ theorem upsert_leaf_revealed_spec (a : Arena) (hwf : Wf a) (c : Cursor) (e : Ent
       back (.Leaf .Dirty v2 k), c, root)) (fun r : (arena.UpsertLeafResult × arena.SubtrieCounterDeltas) ×
         arena.node_arena.NodeArena × arena.cursor.ArenaCursor × arena.node_arena.Index =>
       r.2.2.1 = c ∧ r.2.2.2 = root ∧ Wf r.2.1 ∧ blindedView r.2.1 = blindedView a ∧
-      ∃ v2 : alloc.vec.Vec U8, v2.val = value.val ∧
+      r.2.1.nodes.val.length = a.nodes.val.length ∧ ∃ v2 : alloc.vec.Vec U8, v2.val = value.val ∧
         nodesView r.2.1 = Function.update (nodesView a) e.index.val (some (.Leaf .Dirty v2 k))) := by
     intro i
     rw [spec_ok]
-    exact ⟨rfl, rfl, hwf', hbl, v2, by rw [hv2]; simp [alloc.vec.Vec.new], hview⟩
+    exact ⟨rfl, rfl, hwf', hbl, index_mut_len a e.index _ hn _ back hback _, v2, by rw [hv2]; simp [alloc.vec.Vec.new], hview⟩
   cases s <;> simp only [bind_ok, lift] <;> exact post _
 
 theorem SLink.child_denotes {a : Arena} {P : List (Fin 16)} {x y : Entry} (hl : SLink a P x y) {f : Nat}
@@ -103,7 +103,7 @@ theorem upsert_revealed_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
         (Canonical t → Canonical t') ⦄ := by
   obtain ⟨s, v, k, hn, hk⟩ := hout
   apply spec_mono (upsert_leaf_revealed_spec a hwf c e hl hn root fp value)
-  rintro ⟨res, a', c', root'⟩ ⟨-, -, hwf', hbl, v2, hv2, hview⟩
+  rintro ⟨res, a', c', root'⟩ ⟨-, -, hwf', hbl, -, v2, hv2, hview⟩
   simp only at hwf' hbl hview ⊢
   refine ⟨hwf', ?_⟩
   have hb : BlindedLe a a' := fun s r h => by rw [hbl]; exact h
@@ -149,7 +149,7 @@ theorem upsert_empty_root (a : Arena) (hwf : Wf a) (root : arena.node_arena.Inde
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .EmptyRoot ⦃ r =>
       r.2.2.1 = c ∧ r.2.2.2 = root ∧ Wf r.2.1 ∧ blindedView r.2.1 = blindedView a ∧
-      (∃ v2 : alloc.vec.Vec U8, ∃ k : nybbles.nibbles.Nibbles, v2.val = value.val ∧ k.nibbles = fp.nibbles.drop base ∧
+      r.2.1.nodes.val.length = a.nodes.val.length ∧ (∃ v2 : alloc.vec.Vec U8, ∃ k : nybbles.nibbles.Nibbles, v2.val = value.val ∧ k.nibbles = fp.nibbles.drop base ∧
         nodesView r.2.1 = Function.update (nodesView a) root.val (some (.Leaf .Dirty v2 k))) ∧
       ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
         (Canonical t → Canonical t') ⦄ := by
@@ -185,7 +185,7 @@ theorem upsert_empty_root (a : Arena) (hwf : Wf a) (root : arena.node_arena.Inde
     have := fp.length_le; simp; omega⟩) rfl hwf
   show spec (ok _) _
   rw [spec_ok]
-  refine ⟨rfl, rfl, hwf', hbl, ⟨v2, _, by rw [hv2]; rfl, rfl, hview⟩, 1, .leaf (fp.nibbles.drop e.path_len.val)
+  refine ⟨rfl, rfl, hwf', hbl, index_mut_len a e.index _ hn _ back hback _, ⟨v2, _, by rw [hv2]; rfl, rfl, hview⟩, 1, .leaf (fp.nibbles.drop e.path_len.val)
     (model.toBytes value.val), ?_, abstract.upd_empty _ _, fun _ => .leaf ?_⟩
   · unfold subtreeAt; rw [hview]; simp [hv2]; rfl
   · intro h; apply hv

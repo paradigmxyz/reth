@@ -103,7 +103,7 @@ theorem replace_head_parent (c : Cursor) (a : Arena) (hwf : Wf a) (root nb : are
       (childrenOf B)[rank (maskOf B) x.val]? = some e.index ∧
       sv.items.val = (childrenOf B).set (rank (maskOf B) x.val) nb ∧
       Wf a' ∧ nodesView a' = Function.update (nodesView a) j.val (some (.Branch { B with children := sv })) ∧
-      blindedView a' = blindedView a := by
+      blindedView a' = blindedView a ∧ a'.nodes.val.length = a.nodes.val.length := by
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨h1, h2⟩ := List.getElem?_eq_some_iff.mp hx
   have hp : e.path_len.val ≤ c.path.nibbles.length := by omega
@@ -138,7 +138,7 @@ theorem replace_head_parent (c : Cursor) (a : Arena) (hwf : Wf a) (root nb : are
   simp only [hgi]
   obtain ⟨hw', hv', hb'⟩ := himp (.Branch { B with children := { items := B.children.items.set (UScalar.cast UScalarTy.Usize r) nb } }) rfl hwf
   refine ⟨{ c with stack := { slice := back (some { e with index := nb }) } }, _, nod, j, B, x, { items := B.children.items.set (UScalar.cast UScalarTy.Usize r) nb }, by simp, hv, rfl,
-    hn, hj, hB, hx, htb, hch, ?_, hw', hv', hb'⟩
+    hn, hj, hB, hx, htb, hch, ?_, hw', hv', hb', index_mut_len a j _ hB _ imb him _⟩
   simp [childrenOf, hcr]
 
 
@@ -177,48 +177,6 @@ theorem slots_two {f : Nat} {a : Arena} {B : BranchData} {lo hi : Fin 16} (hlh :
   · rw [List.getElem?_set_ne (Ne.symm h2), List.getElem?_set_ne (Ne.symm h1), List.getElem?_replicate_of_lt hi16]
     simp [h1, h2]
 
-
-theorem insert_len (a : Arena) (hwf : Wf a) (node : Node) (idx : arena.node_arena.Index) (a' : Arena)
-    (h : arena.node_arena.NodeArena.insert a node = ok (idx, a')) :
-    a'.nodes.val.length ≤ a.nodes.val.length + 1 := by
-  unfold arena.node_arena.NodeArena.insert at h
-  rcases List.eq_nil_or_concat a.free.val with hnil | ⟨l, x, hlx⟩
-  · simp only [pop_nil _ hnil, bind_ok] at h
-    revert h
-    cases arena.node_arena.Index.new a.nodes.len <;> simp
-    cases hp : alloc.vec.Vec.push a.nodes node <;> simp
-    intro _ h; subst h
-    unfold alloc.vec.Vec.push at hp
-    dsimp only at hp
-    split_ifs at hp
-    · simp at hp; subst hp; simp
-    · simp at hp
-  · obtain ⟨hl, hpop⟩ := pop_concat _ _ _ (by simpa using hlx)
-    obtain ⟨u, hu, huv⟩ := Index.get_spec x
-    have hxmem : x ∈ a.free.val := by simp [hlx]
-    have hxfree := hwf.free_slot x hxmem
-    have hxlt : u.val < a.nodes.val.length := by
-      rw [huv]; exact (List.getElem?_eq_some_iff.mp hxfree).1
-    simp [hpop, hu, index_mut_usize_eq' _ _ hxlt] at h
-    obtain ⟨-, rfl⟩ := h
-    simp
-
-
-theorem index_mut_len (a : Arena) (idx : arena.node_arena.Index) (n : Node) (h0 : nodesView a idx.val = some n)
-    (m : Node) (back : Node → Arena)
-    (h : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx = ok (m, back))
-    (n' : Node) : (back n').nodes.val.length = a.nodes.val.length := by
-  obtain ⟨hget, hnf⟩ := nodesView_some.mp h0
-  obtain ⟨u, hu, huv⟩ := Index.get_spec idx
-  have hlt : u.val < a.nodes.val.length := by rw [huv]; exact (List.getElem?_eq_some_iff.mp hget).1
-  have hel : a.nodes.val[u.val] = n := by
-    have := (List.getElem?_eq_some_iff.mp hget).2; simp only [huv]; exact this
-  have heq : arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut a idx =
-      ok (n, fun n' => (arena.node_arena.NodeArena.mk (alloc.vec.Vec.set a.nodes u n') (a.free) (a.blinded) (a.blinded_free))) := by
-    unfold arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
-    simp only [hu, bind_ok, index_mut_usize_eq _ _ hlt, hel]
-    cases n <;> simp_all [isFree, massert]
-  rw [heq] at h; simp at h; obtain ⟨-, rfl⟩ := h; simp
 
 theorem remove_len (a : Arena) (hwf : Wf a) (idx : arena.node_arena.Index) (o : Option Node) (a' : Arena)
     (h : arena.node_arena.NodeArena.remove a idx = ok (o, a')) : a'.nodes.val.length = a.nodes.val.length := by
@@ -387,6 +345,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         (∀ a'', BlindedLe a a'' → (∀ w, (Reach a e.index.val w ∨ nodesView a w = none) →
           nodesView a'' w = nodesView a4 w) → ∃ g, subtreeAt g a'' nb = some tn) →
         Upd te tn Q.nibbles (model.toBytes value.val) → (Canonical te → Canonical tn) →
+        a4.nodes.val.length ≤ a.nodes.val.length + 3 →
         spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x => Pr (flag, x.2.1, x.1, x.2.2))) :
     spec (arena.ArenaParallelSparseTrie.split_and_insert_leaf a c root Q value) Pr := by
   have h64 := Q.length_le
@@ -683,7 +642,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     rw [htn] at hsplit
     apply spec_bind (hk a3 z2 tb flag hwf3
       ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
-        Or.inl ⟨rfl, by rw [hview3, hview2]⟩⟩ hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (fun hc => hsplit.2 hc hvs))
+        Or.inl ⟨rfl, by rw [hview3, hview2]⟩⟩ hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (fun hc => hsplit.2 hc hvs) (by omega))
     · rintro ⟨c1, a5, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag
       obtain ⟨g, h1, h2⟩ := hB'' a'' hb (fun w _ hw => hag w hw)
@@ -721,7 +680,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     apply spec_bind (hk a5 z3 (.ext (Q.nibbles.take d) tb) flag hwf5
       ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
         Or.inr ⟨_, _, hne0, hz3a1, hz31, hz32, by rw [hview5, hview3, hview2]⟩⟩ (by rw [hbl5, hbl3a]) hz3T (hchg a5 hchg5) ?_ hsplit.1
-      (fun hc => hsplit.2 hc hvs))
+      (fun hc => hsplit.2 hc hvs) (by have := insert_len a3 hwf3 _ z3 a5 hins3; omega))
     · rintro ⟨c1, a6, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag
       obtain ⟨g, h1, h2⟩ := hB'' a'' hb (fun w hw3 hw => by

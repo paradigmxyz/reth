@@ -250,6 +250,17 @@ theorem branch_data_mut_spec2 (a : Arena) (i j : arena.node_arena.Index) (nod : 
   simp [arena.branch_data_mut, branch_idx_spec a i nod hn, hj, core.option.Option.expect, Result.ofOption, hback,
       arena.nodes.ArenaSparseNode.branch_mut]
 
+theorem branch_data_mut_len (a : Arena) (i j : arena.node_arena.Index) (nod : Node) (B : BranchData)
+    (hn : nodesView a i.val = some nod) (hj : branchIdxOf nod i = some j) (hB : nodesView a j.val = some (.Branch B))
+    (back : BranchData → Arena) (h : arena.branch_data_mut a i = ok (B, back)) (B' : BranchData) :
+    (back B').nodes.val.length = a.nodes.val.length := by
+  obtain ⟨back0, hback, -⟩ := index_mut_spec a j _ hB
+  have heq : arena.branch_data_mut a i = ok (B, fun B' => back0 (.Branch B')) := by
+    simp [arena.branch_data_mut, branch_idx_spec a i nod hn, hj, core.option.Option.expect, Result.ofOption, hback,
+      arena.nodes.ArenaSparseNode.branch_mut]
+  rw [heq] at h; simp only [ok.injEq, Prod.mk.injEq, true_and] at h; subst h
+  exact index_mut_len a j _ hB _ back0 hback _
+
 theorem SLink.kept {a a' : Arena} {P : List (Fin 16)} {x y : Entry} (hl : SLink a P x y)
     (hk : ShapeKept a a' x) : SLink a' P x y := by
   obtain ⟨nod, j, B, xn, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
@@ -423,6 +434,9 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value (.NoChild nib) ⦃ r =>
       Wf r.2.1 ∧ SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
+        (SInv r.2.1 root base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp) ∧
+        r.2.1.nodes.val.length ≤ a.nodes.val.length + 1 ∧
+        (∀ w s, nodesView r.2.1 w = some (.EmptyRoot s) → ∃ s', nodesView a w = some (.EmptyRoot s')) ∧
         ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
         (Canonical t → Canonical t') ⦄ := by
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, rfl, htb⟩ := hout
@@ -599,17 +613,26 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   have hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles := by
     rw [hpath, commonPrefix_self]; exact hinv.base_le
   apply spec_bind (seek_spec _ hwf3 hok3 root base c fp hinv3 hbase)
-  rintro ⟨res, c', a4⟩ ⟨hwf4, hok4, hss4, -⟩
+  rintro ⟨res, c', a4⟩ ⟨hwf4, hok4, hss4, hinv4, hpath4, -⟩
   show spec (ok _) _
   rw [spec_ok]
   obtain ⟨g, t', h1, h2, h3⟩ := hroot.1
   obtain ⟨hU3, hnd3, hcz⟩ := inv_nochild hok hU hnd hview hzfree hzT hn hj hB hrk hc3
   have hrz : root.val ≠ z.val := by
     intro h; apply subtreeAt_ne_none ht; rw [h]; exact hzfree
-  refine ⟨hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, g, t', ?_, h2, h3⟩
+  refine ⟨hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, ⟨hinv4, hpath4⟩, ?_, fun w s hw => ?_, g, t', ?_, h2, h3⟩
   · rcases hcz p _ (hss4.childOf hp) with h | h
     · exact hroot' p h
     · exact hrz h
+  · have hl3 := branch_data_mut_len _ e.index j _ B2 hn2 hj2 hB2 back3 hbdm B3
+    have hl1 := insert_len a hwf _ z a1 hins
+    rw [hss4.length, hl3, hss2.length]; omega
+  · obtain ⟨s', hw'⟩ := hss4.empty hw
+    rw [hview] at hw'
+    have hns : ∀ s, withState nod .Dirty ≠ .EmptyRoot s := by
+      intro s h; rcases hkind with ⟨b, rfl⟩ | ⟨k, ch, s0, rfl⟩ <;> simp [withState] at h
+    exact ⟨s', empty_of_update (fun _ h => by cases h) (empty_of_update hns
+      (empty_of_update (fun _ h => by cases h) hw'))⟩
   rw [hss4.subtreeAt_eq]; exact h1
 
 end reth_trie_sparse.spec
