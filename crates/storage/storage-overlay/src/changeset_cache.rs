@@ -167,6 +167,10 @@ where
 /// roots finish meanwhile, so this keeps about twice as many as finish in that time.
 const MAX_BOUNDED_RANGES: u32 = 8;
 
+// Most trie nodes retained across bounded ranges, about 400 MB at the ~200 bytes a node took in
+// measurements. Ranges grow with the trie depth, so on mainnet this binds before the count.
+const MAX_BOUNDED_RANGE_NODES: usize = 2_000_000;
+
 /// Thread-safe changeset cache.
 ///
 /// The `RwLock` enables concurrent reads while ensuring exclusive access for writes.
@@ -175,7 +179,7 @@ pub(crate) struct ChangesetCache {
     inner: RwLock<ChangesetCacheInner>,
     /// Reverts of the ranges peers chose most recently. Kept apart from `inner`, which only evicts
     /// by block number, so peers can't grow it.
-    bounded_ranges: Mutex<LruMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>>,
+    bounded_ranges: Mutex<BoundedRanges>,
 }
 
 impl Default for ChangesetCache {
@@ -192,7 +196,7 @@ impl ChangesetCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: RwLock::new(ChangesetCacheInner::new()),
-            bounded_ranges: Mutex::new(LruMap::new(MAX_BOUNDED_RANGES)),
+            bounded_ranges: Mutex::new(BoundedRanges::new(MAX_BOUNDED_RANGE_NODES)),
         }
     }
 
@@ -450,7 +454,7 @@ impl ChangesetCache {
         range: &RangeInclusive<BlockNumber>,
         finish: BlockNumHash,
     ) -> bool {
-        self.bounded_ranges.lock().contains(&ChangesetRangeKey::new(
+        self.bounded_ranges.lock().ranges.contains(&ChangesetRangeKey::new(
             *range.start(),
             *range.end(),
             finish.hash,
@@ -478,7 +482,7 @@ impl ChangesetCache {
             + StorageSettingsCache,
     {
         let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
-        if let Some(accumulated_reverts) = self.bounded_ranges.lock().get(&key) {
+        if let Some(accumulated_reverts) = self.bounded_ranges.lock().ranges.get(&key) {
             return Ok(Arc::clone(accumulated_reverts))
         }
         // Persistence moves `finish` past a retained range, so extend it by the newly persisted
@@ -521,6 +525,7 @@ impl ChangesetCache {
         let Some((key, reverts)) = self
             .bounded_ranges
             .lock()
+            .ranges
             .iter()
             .filter(|(key, _)| key.start_block == *range.start() && key.end_block < *range.end())
             .max_by_key(|(key, _)| key.end_block)
@@ -686,6 +691,43 @@ impl ChangesetRangeKey {
 
     const fn single(block_number: BlockNumber, block_hash: B256) -> Self {
         Self::new(block_number, block_number, block_hash)
+    }
+}
+
+// Reverts of the ranges peers chose, bounded both in count and in trie nodes.
+#[derive(Debug)]
+struct BoundedRanges {
+    ranges: LruMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>,
+    // Trie nodes held across `ranges`.
+    nodes: usize,
+    max_nodes: usize,
+}
+
+impl BoundedRanges {
+    fn new(max_nodes: usize) -> Self {
+        Self { ranges: LruMap::new(MAX_BOUNDED_RANGES), nodes: 0, max_nodes }
+    }
+
+    // Retains `reverts`, evicting the least recently used ranges until it fits. The newest range
+    // is always kept, so the requests waiting on its rebuild can be served from it.
+    fn insert(&mut self, key: ChangesetRangeKey, reverts: Arc<TrieUpdatesSorted>) {
+        self.remove(&key);
+        let nodes = reverts.total_len();
+        while self.nodes + nodes > self.max_nodes &&
+            let Some((_, evicted)) = self.ranges.pop_oldest()
+        {
+            self.nodes -= evicted.total_len();
+        }
+        if let Some((_, evicted)) = self.ranges.insert(key, reverts) {
+            self.nodes -= evicted.total_len();
+        }
+        self.nodes += nodes;
+    }
+
+    fn remove(&mut self, key: &ChangesetRangeKey) {
+        if let Some(removed) = self.ranges.remove(key) {
+            self.nodes -= removed.total_len();
+        }
     }
 }
 
@@ -1957,13 +1999,13 @@ mod tests {
             .unwrap();
         assert_eq!(extended, cold);
         assert_eq!(
-            cache.bounded_ranges.lock().iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             vec![ChangesetRangeKey::new(1, 3, finish.hash)]
         );
 
         // A retained range ending at a block that is no longer canonical is not extended.
         let mut bounded_ranges = cache.bounded_ranges.lock();
-        bounded_ranges.clear();
+        *bounded_ranges = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
         bounded_ranges.insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
         drop(bounded_ranges);
         let rebuilt = cache
@@ -1972,5 +2014,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rebuilt, cold);
+    }
+
+    // The bounded ranges evict the least recently used ones until the newest fits in the node
+    // budget, and always keep the newest.
+    #[test]
+    fn bounded_ranges_evict_to_node_budget() {
+        let reverts = |nodes: u8| {
+            Arc::new(TrieUpdatesSorted::new(
+                (0..nodes).map(|n| (Nibbles::from_nibbles([n >> 4, n & 0xf]), None)).collect(),
+                B256Map::default(),
+            ))
+        };
+        let key = |block| ChangesetRangeKey::single(block, B256::ZERO);
+        let state = |ranges: &BoundedRanges| {
+            (ranges.ranges.iter().map(|(key, _)| key.end_block).collect::<Vec<_>>(), ranges.nodes)
+        };
+        let mut ranges = BoundedRanges::new(10);
+        for block in 1..=3 {
+            ranges.insert(key(block), reverts(4));
+        }
+        assert_eq!(state(&ranges), (vec![3, 2], 8));
+
+        // Replacing a range counts only its new nodes.
+        ranges.insert(key(2), reverts(1));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
+
+        // A range over the budget evicts every other one and is still kept.
+        ranges.insert(key(4), reverts(12));
+        assert_eq!(state(&ranges), (vec![4], 12));
+
+        ranges.insert(key(4), reverts(2));
+        assert_eq!(state(&ranges), (vec![4], 2));
+        ranges.remove(&key(4));
+        assert_eq!(state(&ranges), (vec![], 0));
     }
 }
