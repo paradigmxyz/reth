@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::{fetch_missing_columns, BlobFetcher, MAX_CUSTODY_PROVIDERS};
+use blob::{fetch_missing_columns, BlobFetcher, StoreError, MAX_CUSTODY_PROVIDERS};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -1475,7 +1475,7 @@ where
                 let Some(peer) = self.peers.get(&peer_id) else { return };
                 (peer.version(), peer.client_version.clone())
             }
-            TransactionSource::Response { version, client_version } => {
+            TransactionSource::Response { version, client_version, .. } => {
                 (*version, client_version.clone())
             }
         };
@@ -1589,9 +1589,14 @@ where
 
         // eth/72 peers send blob transactions without their blobs, per EIP-8070. Their bodies
         // wait in the blob fetcher for their cells, which then hands them back for the import.
+        let mut has_mismatched_sidecar = false;
         if version.is_eth72_or_newer() {
             for tx in new_txs.extract_if(.., |tx| tx.is_eip4844()) {
-                has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
+                match self.blob_fetcher.body(peer_id, tx) {
+                    Ok(()) => {}
+                    Err(StoreError::Mismatched(_)) => has_mismatched_sidecar = true,
+                    Err(_) => has_bad_transactions = true,
+                }
             }
         }
 
@@ -1612,7 +1617,14 @@ where
             trace!(target: "net::tx", num_txs=%num_already_seen_by_peer, ?peer_id, client=%client_version, "Peer sent already seen transactions");
         }
 
-        if has_bad_transactions {
+        // Unlike an invalid transaction, a sidecar that can't belong to its transaction is wrong
+        // under any validation rules, like invalid cells. A closed session's breach only reports.
+        let session_closed =
+            matches!(source, TransactionSource::Response { session_closed: true, .. });
+        if has_mismatched_sidecar && !session_closed {
+            self.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions);
+            self.metrics.reported_bad_transactions.increment(1);
+        } else if has_bad_transactions || has_mismatched_sidecar {
             // peer sent us invalid transactions
             self.report_peer_bad_transactions(peer_id)
         }
@@ -1765,11 +1777,12 @@ where
                 report_peer,
                 version,
                 client_version,
+                session_closed,
             } => {
                 self.import_transactions(
                     peer_id,
                     transactions,
-                    TransactionSource::Response { version, client_version },
+                    TransactionSource::Response { version, client_version, session_closed },
                 );
                 if report_peer {
                     self.report_peer(peer_id, ReputationChangeKind::BadTransactions);
@@ -2538,6 +2551,8 @@ enum TransactionSource {
         /// Session metadata remains available after the responding peer disconnects.
         version: EthVersion,
         client_version: Arc<str>,
+        // Whether the session that served the response closed before it was processed.
+        session_closed: bool,
     },
 }
 
@@ -2765,7 +2780,9 @@ mod tests {
         eip2718::Encodable2718,
         eip2930::{AccessList, AccessListItem},
         eip4844::{Blob, BlobTransactionSidecar, BlobTransactionValidationError, Bytes48},
-        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
+        },
     };
     use alloy_primitives::{address, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
@@ -2984,7 +3001,7 @@ mod tests {
                     TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
                 manager.blob_fetcher.on_announcement(peer, &mut announcement);
             }
-            assert!(manager.blob_fetcher.body(first, tx.clone()));
+            assert!(manager.blob_fetcher.body(first, tx.clone()).is_ok());
             assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
             let Ok(PeerRequest::GetCells { request, .. }) = first_rx.try_recv() else {
                 panic!("expected a GetCells request")
@@ -3271,6 +3288,135 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn mismatched_body_disconnects_its_sender_and_is_fetched_again() {
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        let ids = [1, 2].map(PeerId::repeat_byte);
+        let mut rxs = ids.map(|id| {
+            let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
+            manager.peers.insert(id, peer);
+            rx
+        });
+        let (mut tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let EthBlobTransactionSidecar::Present(_) = tx.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let mut sidecar = cells.without_blobs();
+        sidecar.commitments[0] = Default::default();
+        let body = tx
+            .clone()
+            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)))
+            .unwrap()
+            .into_inner();
+        let announcement = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![body.encode_2718_len()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        };
+        for id in ids {
+            manager.on_new_pooled_transaction_hashes(id, announcement.clone().into());
+        }
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
+            panic!("expected a body request")
+        };
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        poll_once(&mut manager).await;
+
+        // Its commitments don't match the versioned hashes, so only its sender is disconnected.
+        assert!(!manager.peers.contains_key(&ids[0]));
+        assert!(manager.peers.contains_key(&ids[1]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[0]
+        ));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
+        ));
+
+        // The body is then fetched again from the other announcer.
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { request, response }) = rxs[1].try_recv() else {
+            panic!("expected a body request")
+        };
+        assert_eq!(request.0, vec![hash]);
+
+        // A legacy sidecar, which honest peers send before Osaka, only lowers its sender's
+        // reputation and keeps its session.
+        let legacy = tx
+            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip4844(
+                Default::default(),
+            )))
+            .unwrap()
+            .into_inner();
+        response.send(Ok(PooledTransactions(vec![legacy]))).unwrap();
+        poll_once(&mut manager).await;
+        assert!(manager.peers.contains_key(&ids[1]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[1]
+        ));
+        assert!(network.try_recv_handle_message().is_err());
+    }
+
+    #[reth_concurrency::test]
+    async fn mismatched_body_from_a_closed_session_keeps_the_new_one() {
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        let ids = [1, 2].map(PeerId::repeat_byte);
+        let mut rxs = ids.map(|id| {
+            let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
+            manager.peers.insert(id, peer);
+            rx
+        });
+        let (mut tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let EthBlobTransactionSidecar::Present(_) = tx.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let mut sidecar = cells.without_blobs();
+        sidecar.commitments[0] = Default::default();
+        let body = tx
+            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)))
+            .unwrap()
+            .into_inner();
+        let announcement = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![body.encode_2718_len()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        };
+        for id in ids {
+            manager.on_new_pooled_transaction_hashes(id, announcement.clone().into());
+        }
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
+            panic!("expected a body request")
+        };
+
+        // The sender reconnects before its mismatched body is processed, so the new session is
+        // only reported, not disconnected.
+        manager.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
+            peer_id: ids[0],
+            reason: None,
+        }));
+        let (peer, _rx) = new_mock_session(ids[0], EthVersion::Eth72);
+        manager.peers.insert(ids[0], peer);
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        poll_once(&mut manager).await;
+        assert!(manager.peers.contains_key(&ids[0]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[0]
+        ));
+        assert!(network.try_recv_handle_message().is_err());
     }
 
     fn valid_eth_pool_transaction(

@@ -6,7 +6,7 @@ use alloy_eips::{
     eip4844::{
         c_kzg::{self, CkzgError},
         env_settings::EnvKzgSettings,
-        BlobTransactionValidationError,
+        BlobTransactionValidationError, BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
     eip7594::{
         BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
@@ -93,16 +93,26 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let Some(sidecar) = tx.blob_sidecar() else { return Err(StoreError::Unsupported) };
         let Some(sidecar) = sidecar.as_eip7594() else { return Err(StoreError::Invalid) };
         let Some(hashes) = tx.blob_versioned_hashes() else { return Err(StoreError::Invalid) };
-        // The commitments are bound to the transaction hash through the versioned hashes, while
-        // the proofs are only checked against the cells.
         // Cells can't cover more blobs than a transaction carries, so such a body never finishes.
         if !sidecar.blobs.is_empty() ||
             hashes.is_empty() ||
-            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize ||
-            sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
-            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize
         {
             return Err(StoreError::Invalid)
+        }
+        // Charging the cells up front means a stored body can always get them. The sidecar is
+        // charged by blob count, so a padded mismatched one can't inflate the room its retry needs.
+        let size = tx.size() +
+            hashes.len() *
+                (BYTES_PER_COMMITMENT +
+                    CELLS_PER_EXT_BLOB * BYTES_PER_PROOF +
+                    BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
+        // The commitments are bound to the transaction hash through the versioned hashes, while
+        // the proofs are only checked against the cells.
+        if sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
+            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+        {
+            return Err(StoreError::Mismatched(size))
         }
         // The pool refuses larger blob transactions, measured as it does, so such a body would only
         // take room. It isn't malformed, since another pool can be set to accept it.
@@ -115,11 +125,6 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         if self.body.is_some() {
             return Err(StoreError::Duplicate)
         }
-        // Charging the cells up front means a stored body can always get them. The transaction
-        // size leaves out the sidecar, whose proofs are most of the body.
-        let size = tx.size() +
-            sidecar.size() +
-            hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
         if size > room {
             return Err(StoreError::NoRoom(size))
         }
@@ -375,7 +380,21 @@ mod tests {
             unverified.body(PeerId::random(), with_blobs, usize::MAX, usize::MAX),
             Err(StoreError::Invalid)
         );
-        // Commitments must match the versioned hashes.
+        // Commitments must match the versioned hashes, and the error holds what a valid body needs.
+        let charged = UnverifiedBlobTx::default()
+            .body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX)
+            .unwrap();
+        // Extra proofs pad the body, but its retry is charged what a valid body needs.
+        let mut extra_proofs = tx.clone();
+        let mut sidecar = cells.without_blobs();
+        sidecar.cell_proofs.extend_from_within(..);
+        assert!(extra_proofs.set_blob_sidecar(PooledBlobSidecar::from(
+            BlobTransactionSidecarVariant::Eip7594(sidecar)
+        )));
+        assert_eq!(
+            unverified.body(PeerId::random(), extra_proofs, usize::MAX, usize::MAX),
+            Err(StoreError::Mismatched(charged))
+        );
         let mut wrong_commitment = tx;
         let mut sidecar = cells.without_blobs();
         sidecar.commitments[0] = Default::default();
@@ -384,7 +403,7 @@ mod tests {
         )));
         assert_eq!(
             unverified.body(PeerId::random(), wrong_commitment, usize::MAX, usize::MAX),
-            Err(StoreError::Invalid)
+            Err(StoreError::Mismatched(charged))
         );
         // A body with more blobs than a transaction can carry.
         let (too_many, _) = blob_tx_without_blobs(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
