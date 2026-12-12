@@ -365,20 +365,12 @@ where
                 break
             }
 
-            let Some(mut block_receipts) =
-                self.client.receipts_by_block(BlockHashOrNumber::Hash(hash)).unwrap_or_default()
-            else {
-                break
+            let block_receipts = if idx == 0 && first_block_receipt_index > 0 {
+                self.receipts_from_index(hash, first_block_receipt_index)
+            } else {
+                self.client.receipts_by_block(BlockHashOrNumber::Hash(hash))
             };
-
-            if idx == 0 && first_block_receipt_index > 0 {
-                let skip = first_block_receipt_index as usize;
-                if skip >= block_receipts.len() {
-                    block_receipts.clear();
-                } else {
-                    block_receipts.drain(0..skip);
-                }
-            }
+            let Some(block_receipts) = block_receipts.unwrap_or_default() else { break };
 
             let block_size = block_receipts.length();
             if receipts.is_empty() {
@@ -415,6 +407,36 @@ where
         }
 
         let _ = response.send(Ok(Receipts70 { last_block_incomplete, receipts }));
+    }
+
+    /// Returns the receipts of the block from receipt index `skip` onward.
+    ///
+    /// Only the requested receipts are read. Returns `None` if the block or its receipts are
+    /// unavailable, like [`receipts_by_block`].
+    ///
+    /// [`receipts_by_block`]: reth_storage_api::ReceiptProvider::receipts_by_block
+    fn receipts_from_index(
+        &self,
+        hash: B256,
+        skip: u64,
+    ) -> ProviderResult<Option<Vec<C::Receipt>>> {
+        let Some(number) = self.client.block_number(hash)? else { return Ok(None) };
+        let Some(body) = self.client.block_body_indices(number)? else { return Ok(None) };
+        let Some(first_tx_num) = body.first_tx_num.checked_add(skip) else {
+            return Ok(Some(Vec::new()))
+        };
+        let tx_range = first_tx_num..body.next_tx_num();
+        if tx_range.is_empty() {
+            return Ok(Some(Vec::new()))
+        }
+
+        let expected = tx_range.end - tx_range.start;
+        let receipts = self.client.receipts_by_tx_range(tx_range)?;
+        // The receipts are read by transaction number, so the block must still be canonical.
+        if receipts.len() as u64 != expected || self.client.block_hash(number)? != Some(hash) {
+            return Ok(None)
+        }
+        Ok(Some(receipts))
     }
 
     #[inline]
@@ -2451,7 +2473,8 @@ mod tests {
         }
     }
 
-    /// Stores the receipts as block `number` and returns the block hash.
+    /// Stores the receipts as block `number` after all stored transactions and returns the block
+    /// hash.
     fn insert_receipts_block(
         provider: &MockEthProvider,
         number: u64,
@@ -2459,6 +2482,12 @@ mod tests {
     ) -> B256 {
         let hash = B256::with_last_byte(number as u8);
         provider.add_header(hash, Header { number, ..Default::default() });
+        let mut indices = provider.block_body_indices.lock();
+        let first_tx_num =
+            indices.values().map(|body| body.next_tx_num()).max().unwrap_or_default();
+        let body = indices.entry(number).or_default();
+        body.first_tx_num = first_tx_num;
+        body.tx_count = receipts.len() as u64;
         provider.add_receipts(number, receipts);
         hash
     }
@@ -2595,6 +2624,58 @@ mod tests {
             }))
             .unwrap();
         requester.decode_message(encoded.as_ref().into()).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn receipts70_reads_only_receipts_after_first_block_index() {
+        let provider = MockEthProvider::default();
+        insert_receipts_block(&provider, 1, vec![receipt_with_data(1); 2]);
+        let receipts = (1..=4).map(receipt_with_data).collect::<Vec<_>>();
+        let hash = insert_receipts_block(&provider, 2, receipts.clone());
+
+        let resp = get_receipts70(provider.clone(), 1, vec![hash]).await;
+
+        assert_eq!(
+            resp,
+            Receipts70 { last_block_incomplete: false, receipts: vec![receipts[1..].to_vec()] }
+        );
+        assert_eq!(provider.receipts_read(), 3);
+    }
+
+    #[test_case(4; "index at receipt count")]
+    #[test_case(u64::MAX; "index at u64 max")]
+    #[reth_concurrency::test]
+    async fn receipts70_reads_no_receipts_when_first_block_index_is_past_its_end(
+        first_block_receipt_index: u64,
+    ) {
+        let provider = MockEthProvider::default();
+        let first_hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1); 4]);
+        let second = vec![receipt_with_data(2); 2];
+        let second_hash = insert_receipts_block(&provider, 2, second.clone());
+
+        let resp = get_receipts70(
+            provider.clone(),
+            first_block_receipt_index,
+            vec![first_hash, second_hash],
+        )
+        .await;
+
+        assert_eq!(
+            resp,
+            Receipts70 { last_block_incomplete: false, receipts: vec![Vec::new(), second] }
+        );
+        // Only the second block is read.
+        assert_eq!(provider.receipts_read(), 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn receipts70_ends_at_unknown_first_block_with_index() {
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1); 2]);
+
+        let resp = get_receipts70(provider, 1, vec![B256::repeat_byte(0xff), hash]).await;
+
+        assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: Vec::new() });
     }
 
     /// Encodes a receipts response with the largest possible request ID.
