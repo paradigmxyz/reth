@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ./hive_assets
-          key: hive-assets-hegota-${{ steps.hive-commit.outputs.hash }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff') }}
+          key: hive-assets-hegota-${{ steps.hive-commit.outputs.hash }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff', '.github/scripts/hive/wirex-replace-stalled-client.patch') }}
 
       - name: Build hive assets
         if: steps.cache-hive.outputs.cache-hit != 'true'
@@ -137,6 +137,7 @@ jobs:
           # consume-wirex
           - sim: ethereum/eels/consume-wirex
             limit: .*tests/bogota.*
+            parallelism: 6
           - sim: ethereum/eels/consume-wirex
             limit: .*tests/amsterdam.*
           - sim: ethereum/eels/consume-wirex
@@ -232,17 +233,19 @@ jobs:
         env:
           SCENARIO_SIM: ${{ matrix.scenario.sim }}
           SCENARIO_LIMIT: ${{ matrix.scenario.limit }}
+          PARALLELISM: ${{ matrix.scenario.parallelism || 4 }}
         run: |
           FILTER="${SCENARIO_LIMIT:-.*}"
           echo "filter: $FILTER"
           start_time=$SECONDS
           simulator_status=0
-          .github/scripts/hive/run_simulator.sh "$SCENARIO_SIM" "$FILTER" || simulator_status=$?
+          .github/scripts/hive/run_simulator.sh "$SCENARIO_SIM" "$FILTER" "$PARALLELISM" || simulator_status=$?
           elapsed=$((SECONDS - start_time))
           printf 'Simulator runtime: %ss\n' "$elapsed"
           {
             printf "Simulator: \`%s\`\n\n" "$SCENARIO_SIM"
             printf "Filter: \`%s\`\n\n" "$FILTER"
+            printf 'Workers: %s\n\n' "$PARALLELISM"
             printf 'Runtime: **%ss** (simulator only).\n' "$elapsed"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$simulator_status"
