@@ -107,6 +107,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     prune_modes: Arc<PruneModes>,
     /// The earliest block whose history has not expired.
     earliest_block_number: Arc<AtomicU64>,
+    /// Number of receipts returned by receipt reads.
+    receipts_read: Arc<AtomicUsize>,
 }
 
 /// Optional mock account entries paired with why the range ended.
@@ -154,6 +156,7 @@ where
             tx: self.tx.clone(),
             prune_modes: self.prune_modes.clone(),
             earliest_block_number: self.earliest_block_number.clone(),
+            receipts_read: self.receipts_read.clone(),
         }
     }
 }
@@ -186,6 +189,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             tx: Default::default(),
             prune_modes: Default::default(),
             earliest_block_number: Default::default(),
+            receipts_read: Default::default(),
         }
     }
 }
@@ -348,6 +352,11 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.earliest_block_number.store(number, Ordering::Relaxed);
     }
 
+    /// Returns the number of receipts returned by receipt reads so far.
+    pub fn receipts_read(&self) -> usize {
+        self.receipts_read.load(Ordering::Relaxed)
+    }
+
     /// Set chain spec.
     pub fn with_chain_spec<C>(self, chain_spec: C) -> MockEthProvider<T, C> {
         MockEthProvider {
@@ -375,6 +384,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             tx: self.tx,
             prune_modes: self.prune_modes,
             earliest_block_number: self.earliest_block_number,
+            receipts_read: self.receipts_read,
         }
     }
 
@@ -817,25 +827,40 @@ where
     ) -> ProviderResult<Option<Vec<Self::Receipt>>> {
         let receipts_lock = self.receipts.lock();
 
-        match block {
+        let receipts = match block {
             BlockHashOrNumber::Hash(hash) => {
                 // Find block number by hash first
                 let headers_lock = self.headers.lock();
-                if let Some(header) = headers_lock.get(&hash) {
-                    Ok(receipts_lock.get(&header.number()).cloned())
-                } else {
-                    Ok(None)
-                }
+                headers_lock.get(&hash).and_then(|header| receipts_lock.get(&header.number()))
             }
-            BlockHashOrNumber::Number(number) => Ok(receipts_lock.get(&number).cloned()),
+            BlockHashOrNumber::Number(number) => receipts_lock.get(&number),
+        };
+        if let Some(receipts) = receipts {
+            self.receipts_read.fetch_add(receipts.len(), Ordering::Relaxed);
         }
+        Ok(receipts.cloned())
     }
 
     fn receipts_by_tx_range(
         &self,
-        _range: impl RangeBounds<TxNumber>,
+        range: impl RangeBounds<TxNumber>,
     ) -> ProviderResult<Vec<Self::Receipt>> {
-        Ok(vec![])
+        let indices_lock = self.block_body_indices.lock();
+        let receipts_lock = self.receipts.lock();
+
+        let mut blocks = indices_lock
+            .iter()
+            .filter_map(|(number, body)| Some((body, receipts_lock.get(number)?)))
+            .collect::<Vec<_>>();
+        blocks.sort_unstable_by_key(|(body, _)| body.first_tx_num);
+        let receipts = blocks
+            .into_iter()
+            .flat_map(|(body, receipts)| body.tx_num_range().zip(receipts))
+            .filter(|(tx_num, _)| range.contains(tx_num))
+            .map(|(_, receipt)| receipt.clone())
+            .collect::<Vec<_>>();
+        self.receipts_read.fetch_add(receipts.len(), Ordering::Relaxed);
+        Ok(receipts)
     }
 
     fn receipts_by_block_range(
