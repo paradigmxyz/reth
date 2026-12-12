@@ -1,0 +1,33 @@
+# A no-op stand-in for `tracing`, used only by ../../extract.sh so that Charon sees code without
+# logging. The version must match the real crate in Cargo.lock.
+[package]
+name = "tracing"
+version = "0.1.44"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+tracing-attributes = { path = "../tracing-attributes" }
+
+[features]
+default = ["std", "attributes"]
+async-await = []
+attributes = []
+log = []
+log-always = []
+max_level_debug = []
+max_level_error = []
+max_level_info = []
+max_level_off = []
+max_level_trace = []
+max_level_warn = []
+release_max_level_debug = []
+release_max_level_error = []
+release_max_level_info = []
+release_max_level_off = []
+release_max_level_trace = []
+release_max_level_warn = []
+std = []
+valuable = []

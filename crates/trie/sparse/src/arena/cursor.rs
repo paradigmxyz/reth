@@ -94,10 +94,25 @@ impl ArenaCursor {
         self.stack.last()
     }
 
+    /// Returns the arena index of the head node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stack is empty.
+    pub(super) fn head_index(&self) -> Index {
+        match self.stack.last() {
+            Some(entry) => entry.index,
+            None => panic!("cursor is non-empty"),
+        }
+    }
+
     /// Returns the entry below the top of the stack (the parent of the head), or `None`.
     pub(super) fn parent(&self) -> Option<&ArenaCursorStackEntry> {
         let len = self.stack.len();
-        (len >= 2).then(|| &self.stack[len - 2])
+        if len < 2 {
+            return None;
+        }
+        Some(&self.stack[len - 2])
     }
 
     /// Returns the depth of the head node (0 for the root).
@@ -180,10 +195,8 @@ impl ArenaCursor {
             path = ?self.entry_path(&entry),
             "Popped stack entry",
         );
-        let node = &arena[entry.index];
-
         #[cfg(debug_assertions)]
-        if let ArenaSparseNode::Subtrie(s) = node {
+        if let ArenaSparseNode::Subtrie(s) = &arena[entry.index] {
             let entry_path = self.path.slice_unchecked(0, entry.path_len as usize);
             debug_assert_eq!(
                 s.path, entry_path,
@@ -192,15 +205,14 @@ impl ArenaCursor {
             );
         }
 
-        if let Some(parent) = self.stack.last() {
-            let child_is_dirty = matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty));
-            if child_is_dirty {
-                let parent_branch_idx =
-                    branch_idx(arena, parent.index).expect("parent must be a branch or extension");
-                *arena[parent.index].state_mut() = ArenaSparseNodeState::Dirty;
-                if parent_branch_idx != parent.index {
-                    *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
-                }
+        if let Some(&ArenaCursorStackEntry { index: parent_index, .. }) = self.stack.last() &&
+            arena[entry.index].is_dirty()
+        {
+            let parent_branch_idx =
+                branch_idx(arena, parent_index).expect("parent must be a branch or extension");
+            *arena[parent_index].state_mut() = ArenaSparseNodeState::Dirty;
+            if parent_branch_idx != parent_index {
+                *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
             }
         }
 
@@ -228,7 +240,7 @@ impl ArenaCursor {
     /// Equivalent to `head_logical_branch_path(arena).len()` but avoids constructing the path.
     pub(super) fn head_logical_branch_path_len(&self, arena: &NodeArena) -> usize {
         let head = self.head_entry();
-        head.path_len as usize + arena[head.index].extension_key().map_or(0, Nibbles::len)
+        head.path_len as usize + arena[head.index].extension_key_len()
     }
 
     /// Returns the logical path of the parent branch entry (second from top of the stack).
@@ -247,7 +259,7 @@ impl ArenaCursor {
         new_idx: Index,
     ) {
         let child_nibble = self.head_last_nibble();
-        let head = self.stack.last_mut().expect("cursor must have head");
+        let Some(head) = self.stack.last_mut() else { panic!("cursor must have head") };
         let old_idx = head.index;
         head.index = new_idx;
 
@@ -329,8 +341,8 @@ impl ArenaCursor {
 
                 if should_descend(child_depth, &arena[child_idx]) {
                     // Record where to resume iteration when we return to this entry.
-                    self.stack.last_mut().expect("head exists").next_dense_idx =
-                        branch_child_idx.get() as u8 + 1;
+                    let Some(head) = self.stack.last_mut() else { unreachable!("head exists") };
+                    head.next_dense_idx = branch_child_idx.get() as u8 + 1;
                     self.path.truncate(head_path_len);
                     self.path.extend(&short_key);
                     self.path.push_unchecked(nibble);
