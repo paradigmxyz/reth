@@ -16,6 +16,8 @@ mod leaf_update;
 mod node_arena;
 mod nodes;
 #[cfg(verus_keep_ghost)]
+mod prune_inv;
+#[cfg(verus_keep_ghost)]
 mod remove_inv;
 mod reveal;
 #[cfg(verus_keep_ghost)]
@@ -42,7 +44,7 @@ use cursor::{
     link_at, num_children, parent_branch_slot, pop_dirties, pop_req, pushed_link, stack_labeled,
     stack_linked, start_of, walked, ArenaCursorStackEntry,
 };
-use node_arena::{BranchChild, Index, NodeArena};
+use node_arena::{BlindedMarks, BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
 
 use crate::{
@@ -3657,16 +3659,329 @@ fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<Pro
 }
 
 /// Moves a node into another arena, keeping an extension with its branch child.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        old(dst).wf(),
+        old(src).wf(),
+        prune_inv::moveable(*old(src), idx.slot()),
+        old(dst).room() >= prune_inv::move_count(old(src).nodes_view()[idx.slot()]),
+    ensures
+        final(dst).wf(),
+        final(src).wf(),
+        prune_inv::moved(*old(dst), *old(src), *final(dst), *final(src), idx.slot(), r.slot()),
+))]
 fn move_node(dst: &mut NodeArena, src: &mut NodeArena, idx: Index) -> Index {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        dst.lemma_room();
+        src.lemma_not_free(idx.slot());
+    }
     let node = src.drain_node(idx);
     let new_idx = dst.insert(node);
     if let Some(child_idx) = dst[new_idx].extension_child() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            dst.lemma_room();
+            src.lemma_not_free(child_idx.slot());
+        }
         let child = src.drain_node(child_idx);
         let new_child_idx = dst.insert(child);
         let ArenaSparseNode::Extension { child, .. } = &mut dst[new_idx] else { unreachable!() };
         *child = ExtensionChild::Revealed(new_child_idx);
     }
     new_idx
+}
+
+/// A branch whose children [`copy_retained`] is walking.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+struct CopyFrame {
+    new_idx: Index,
+    branch_logical_path: Nibbles,
+    state_mask: TrieMask,
+    remaining_child_mask: TrieMask,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CopyFrame {
+    /// Takes the next child to walk: its dense position, nibble and reference.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            prune_inv::frame_ready(*new_arena, *old(self)),
+        ensures
+            prune_inv::next_child_done(*new_arena, *old(self), *final(self), r),
+    ))]
+    fn next_child(&mut self, new_arena: &NodeArena) -> Option<(usize, u8, BranchChild)> {
+        let b = branch_data(new_arena, self.new_idx);
+
+        if self.remaining_child_mask.is_empty() {
+            return None;
+        }
+        let nibble = self.remaining_child_mask.get().trailing_zeros() as u8;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::bits::axiom_u16_trailing_zeros(self.remaining_child_mask@);
+            assert(bit(self.remaining_child_mask@, nibble as nat));
+            alloy_trie::verus::mask::lemma_popc_below_strict(self.state_mask@, nibble as nat, 16);
+        }
+        self.remaining_child_mask.unset_bit(nibble);
+        let child_idx = BranchChildIdx::new(self.state_mask, nibble)
+            .expect("remaining_child_mask must be a subset of state_mask");
+
+        Some((child_idx.get(), nibble, b.children.as_slice()[child_idx.get()]))
+    }
+}
+
+/// Prepares a retained node for copying, returning a stack frame when the node has children
+/// to walk.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        prune_inv::retained_ready(*new_arena, new_idx.slot(), nibbles(node_path).len()),
+        *old(new_num_leaves) < u64::MAX,
+    ensures
+        prune_inv::prepared(*new_arena, new_idx, node_path, r),
+        *final(new_num_leaves) == *old(new_num_leaves) + if r is None
+            && new_arena.nodes_view()[new_idx.slot()] is Leaf { 1int } else { 0int },
+))]
+fn prepare_retained_node(
+    new_arena: &NodeArena,
+    new_idx: Index,
+    node_path: Nibbles,
+    new_num_leaves: &mut u64,
+) -> Option<CopyFrame> {
+    if branch_idx(new_arena, new_idx).is_none() {
+        if matches!(&new_arena[new_idx], ArenaSparseNode::Leaf { .. }) {
+            *new_num_leaves += 1;
+        }
+        return None;
+    }
+    let b = branch_data(new_arena, new_idx);
+
+    let mut branch_logical_path = node_path;
+    if let Some(key) = new_arena[new_idx].extension_key() {
+        branch_logical_path.extend(key);
+    }
+
+    Some(CopyFrame {
+        new_idx,
+        branch_logical_path,
+        state_mask: b.state_mask,
+        remaining_child_mask: b.state_mask,
+    })
+}
+
+/// Copies the subtrie at `root` from `arena` into `new_arena`, which has adopted `arena`'s side
+/// table of blinded children, collapsing nodes last modified before `prune_before` into hash stubs.
+/// Records every blinded child of the copy in `marks` and counts the copied leaves in
+/// `new_num_leaves`. Returns the root of the copy.
+///
+/// Verus proves that the copy keeps the subtrie invariant and holds the same key/value map: a stub
+/// holds its node's cached reference, which is the MPT reference of the keys below it.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(new_root =>
+    requires
+        prune_inv::copy_req(*old(new_arena), *old(arena), root, nibbles(path).len()),
+        *old(new_num_leaves) == 0,
+    ensures
+        prune_inv::copy_ens(
+            old(arena).with_side_table(*old(new_arena)),
+            root,
+            nibbles(path).len(),
+            *final(new_arena),
+            new_root,
+            *final(marks),
+        ),
+))]
+fn copy_retained(
+    new_arena: &mut NodeArena,
+    arena: &mut NodeArena,
+    root: Index,
+    path: Nibbles,
+    prune_before: TrieNodeEpoch,
+    marks: &mut BlindedMarks,
+    new_num_leaves: &mut u64,
+) -> Index {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a0 = old(arena).with_side_table(*old(new_arena));
+        let ghost plen = nibbles(path).len();
+        let ghost dm = prune_inv::sub_witness(a0, root.slot(), plen).0;
+        let ghost pm = prune_inv::sub_witness(a0, root.slot(), plen).1;
+        let ghost br0 = old(new_arena).blinded_room();
+        let ghost d0 = *old(new_arena);
+        let ghost s0 = *old(arena);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        prune_inv::lemma_copy_req(*old(new_arena), *old(arena), root, plen);
+    }
+    // The subtrie root is retained by the owning upper trie.
+    let new_root = move_node(new_arena, arena, root);
+    let first = prepare_retained_node(new_arena, new_root, path, new_num_leaves);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost nf0 = first;
+        let ghost n0 = a0.nodes_view()[root.slot()];
+        let ghost mut g = prune_inv::g_moved(IMap::empty(), *new_arena, n0, root.slot(), new_root.slot());
+        let ghost mut h = prune_inv::h_moved(IMap::empty(), *new_arena, n0, root.slot(), new_root.slot());
+        let ghost mut rm = prune_inv::rm_moved(IMap::empty(), *new_arena, new_root);
+        let ghost mut gone = prune_inv::drained_i(a0, root.slot());
+        let ghost mut k: nat = prune_inv::move_count(n0) as nat;
+        let ghost mut p: nat = 0;
+    }
+    let mut stack = Vec::new();
+    if let Some(frame) = first {
+        stack.push(frame);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(stack@ == prune_inv::st_pushed(Seq::empty(), nf0));
+        prune_inv::lemma_init(a0, dm, pm, root.slot(), plen, d0, s0, *new_arena, *arena, *marks, new_root, path, nf0);
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut gst = stack@;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            gst == stack@,
+            prune_inv::copy_base(a0, dm, pm, root.slot(), plen, br0),
+            prune_inv::cinv(a0, dm, pm, root.slot(), br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, gst),
+            g.contains_key(new_root.slot()),
+            g[new_root.slot()] == root.slot(),
+            *new_num_leaves <= k,
+        ensures
+            gst.len() == 0,
+        decreases a0.slot_count() - gone.len(), prune_inv::weight(stack@),
+    ))]
+    while let Some(frame) = stack.last_mut() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost a = *new_arena;
+            let ghost s = *arena;
+            let ghost mk = *marks;
+            let ghost st = gst;
+            new_arena.lemma_room();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(prune_inv::frame_ok(a, dm, g, rm, st[st.len() - 1]));
+        }
+        let Some((child_pos, nibble, child)) = frame.next_child(new_arena) else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stack@ =~= st);
+            }
+            stack.pop();
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stack@ =~= st.drop_last());
+                prune_inv::lemma_step_pop(a0, dm, pm, root.slot(), br0, a, s, mk, g, h, rm, gone, k, p, st);
+                gst = stack@;
+            }
+            continue;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost f1 = *frame;
+            let ghost fb = prune_inv::frame_branch(a, st.last());
+            prune_inv::lemma_take(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child);
+        }
+
+        let Some(old_child_idx) = child.revealed_index() else {
+            // A blinded child needs no rewrite, its slot survived the adoption.
+            marks.mark(child);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                prune_inv::lemma_step_blinded(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, *marks);
+                rm = rm.insert(fb, f1.remaining_child_mask@);
+                gst = stack@;
+            }
+            continue;
+        };
+
+        let parent_new_idx = frame.new_idx;
+        let mut child_path = frame.branch_logical_path;
+        child_path.push_unchecked(nibble);
+
+        let child_epoch = node_state_ref(arena, old_child_idx)
+            .and_then(ArenaSparseNodeState::cached_epoch)
+            .expect("prune must run after hashing");
+
+        if child_epoch.should_prune(prune_before) {
+            let node = &arena[old_child_idx];
+            let rlp_node = node_state_ref(arena, old_child_idx)
+                .and_then(ArenaSparseNodeState::cached_rlp_node)
+                .cloned()
+                .expect("prune must run after hashing");
+            trace!(
+                target: TRACE_TARGET,
+                path = ?child_path,
+                variant = %AsRef::<str>::as_ref(node),
+                cached_rlp_node = ?rlp_node,
+                "pruning node",
+            );
+            let new_child = new_arena.insert_blinded(rlp_node);
+            marks.mark(new_child);
+            branch_data_mut(new_arena, parent_new_idx).children.as_mut_slice()[child_pos] =
+                new_child;
+            let node = arena.drain_node(old_child_idx);
+            if let Some(child) = node.extension_child() {
+                arena.drain_node(child);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                prune_inv::lemma_step_prune(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, *new_arena, *arena, *marks, new_child);
+                gone = gone + prune_inv::drained_i(a0, child.slot());
+                p = p + 1;
+                rm = rm.insert(fb, f1.remaining_child_mask@);
+                gst = stack@;
+            }
+        } else {
+            let new_child_idx = move_node(new_arena, arena, old_child_idx);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                new_arena.lemma_dom_bound(new_child_idx.slot());
+            }
+            let next = prepare_retained_node(new_arena, new_child_idx, child_path, new_num_leaves);
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost a1 = *new_arena;
+                let ghost s1 = *arena;
+                let ghost nf = next;
+            }
+            if let Some(frame) = next {
+                stack.push(frame);
+            }
+            branch_data_mut(new_arena, parent_new_idx).children.as_mut_slice()[child_pos] =
+                BranchChild::revealed(new_child_idx);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let n = a0.nodes_view()[child.slot()];
+                assert(stack@ == prune_inv::st_pushed(st.update(st.len() - 1, f1), nf));
+                prune_inv::lemma_step_move(a0, dm, pm, root.slot(), plen, br0, a, s, mk, g, h, rm, gone, k, p, st, f1, child_pos, nibble, child, a1, s1, new_child_idx, child_path, nf, *new_arena);
+                let g2 = prune_inv::g_moved(g, a1, n, child.slot(), new_child_idx.slot());
+                let h2 = prune_inv::h_moved(h, a1, n, child.slot(), new_child_idx.slot());
+                let rm2 = prune_inv::rm_moved(rm.insert(fb, f1.remaining_child_mask@), a1, new_child_idx);
+                g = g2;
+                h = h2;
+                rm = rm2;
+                gone = gone + prune_inv::drained_i(a0, child.slot());
+                k = k + prune_inv::move_count(n) as nat;
+                gst = stack@;
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(gst.len() == 0);
+        assert(gst =~= Seq::<CopyFrame>::empty());
+        prune_inv::lemma_fin(a0, dm, pm, root.slot(), plen, br0, *new_arena, *arena, *marks, g, h, rm, gone, k, p, new_root.slot());
+        prune_inv::lemma_copy_ens(a0, dm, pm, root, plen, *new_arena, *marks, g, h, new_root);
+    }
+    new_root
 }
 
 /// Compacts an arena by BFS-copying all reachable nodes into a fresh arena, dropping
@@ -3860,69 +4175,15 @@ impl ArenaSparseSubtrie {
         let mut marks = new_arena.adopt_blinded(&mut self.arena);
         let mut new_num_leaves = 0u64;
 
-        // The subtrie root is retained by the owning upper trie.
-        let new_root = move_node(&mut new_arena, &mut self.arena, self.root);
-        let mut stack = Vec::new();
-        if let Some(frame) =
-            prepare_retained_node(&new_arena, new_root, self.path, &mut new_num_leaves)
-        {
-            stack.push(frame);
-        }
-
-        while let Some(frame) = stack.last_mut() {
-            let Some((child_pos, nibble, child)) = frame.next_child(&new_arena) else {
-                stack.pop();
-                continue;
-            };
-
-            let Some(old_child_idx) = child.revealed_index() else {
-                // A blinded child needs no rewrite, its slot survived the adoption.
-                marks.mark(child);
-                continue;
-            };
-
-            let parent_new_idx = frame.new_idx;
-            let mut child_path = frame.branch_logical_path;
-            child_path.push(nibble);
-
-            let child_epoch = node_state_ref(&self.arena, old_child_idx)
-                .and_then(ArenaSparseNodeState::cached_epoch)
-                .expect("prune must run after hashing");
-
-            if child_epoch.should_prune(prune_before) {
-                let node = &self.arena[old_child_idx];
-                let rlp_node = node_state_ref(&self.arena, old_child_idx)
-                    .and_then(ArenaSparseNodeState::cached_rlp_node)
-                    .cloned()
-                    .expect("prune must run after hashing");
-                trace!(
-                    target: TRACE_TARGET,
-                    path = ?child_path,
-                    variant = %AsRef::<str>::as_ref(node),
-                    cached_rlp_node = ?rlp_node,
-                    "pruning node",
-                );
-                let new_child = new_arena.insert_blinded(rlp_node);
-                marks.mark(new_child);
-                branch_data_mut(&mut new_arena, parent_new_idx).children[child_pos] = new_child;
-                let node = self.arena.drain_node(old_child_idx);
-                if let Some(child) = node.extension_child() {
-                    self.arena.drain_node(child);
-                }
-            } else {
-                let new_child_idx = move_node(&mut new_arena, &mut self.arena, old_child_idx);
-                if let Some(frame) = prepare_retained_node(
-                    &new_arena,
-                    new_child_idx,
-                    child_path,
-                    &mut new_num_leaves,
-                ) {
-                    stack.push(frame);
-                }
-                branch_data_mut(&mut new_arena, parent_new_idx).children[child_pos] =
-                    BranchChild::revealed(new_child_idx);
-            }
-        }
+        let new_root = copy_retained(
+            &mut new_arena,
+            &mut self.arena,
+            self.root,
+            self.path,
+            prune_before,
+            &mut marks,
+            &mut new_num_leaves,
+        );
 
         new_arena.sweep_blinded(marks);
         new_arena.shrink_nodes_to_fit();
@@ -3934,56 +4195,7 @@ impl ArenaSparseSubtrie {
 
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         self.debug_assert_counters();
-        return pruned;
-
-        struct CopyFrame {
-            new_idx: Index,
-            branch_logical_path: Nibbles,
-            state_mask: TrieMask,
-            remaining_child_mask: TrieMask,
-        }
-
-        impl CopyFrame {
-            fn next_child(&mut self, new_arena: &NodeArena) -> Option<(usize, u8, BranchChild)> {
-                let b = branch_data(new_arena, self.new_idx);
-
-                let nibble = self.remaining_child_mask.first_set_bit_index()?;
-                self.remaining_child_mask.unset_bit(nibble);
-                let child_idx = BranchChildIdx::new(self.state_mask, nibble)
-                    .expect("remaining_child_mask must be a subset of state_mask");
-
-                Some((child_idx.get(), nibble, b.children[child_idx]))
-            }
-        }
-
-        /// Prepares a retained node for copying, returning a stack frame when the node has children
-        /// to walk.
-        fn prepare_retained_node(
-            new_arena: &NodeArena,
-            new_idx: Index,
-            node_path: Nibbles,
-            new_num_leaves: &mut u64,
-        ) -> Option<CopyFrame> {
-            if branch_idx(new_arena, new_idx).is_none() {
-                if matches!(&new_arena[new_idx], ArenaSparseNode::Leaf { .. }) {
-                    *new_num_leaves += 1;
-                }
-                return None;
-            }
-            let b = branch_data(new_arena, new_idx);
-
-            let mut branch_logical_path = node_path;
-            if let Some(key) = new_arena[new_idx].extension_key() {
-                branch_logical_path.extend(key);
-            }
-
-            Some(CopyFrame {
-                new_idx,
-                branch_logical_path,
-                state_mask: b.state_mask,
-                remaining_child_mask: b.state_mask,
-            })
-        }
+        pruned
     }
 
     /// Applies leaf updates within this subtrie. Uses the same walk-down-with-cursor pattern as

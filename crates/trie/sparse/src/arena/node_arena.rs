@@ -9,6 +9,7 @@ use reth_trie_common::RlpNode;
 use vstd::prelude::*;
 
 /// Bits per word of a [`BlindedMarks`] bitmap.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const WORD_BITS: usize = u64::BITS as usize;
 
 /// Arena of trie nodes addressed by an [`Index`].
@@ -35,6 +36,8 @@ impl NodeArena {
             r.nodes_view().is_empty(),
             r.blinded_view().is_empty(),
             r.free_count() == 0,
+            r.side_table_empty(),
+            r.blinded_room() == tag_bound(),
     ))]
     pub(super) const fn new() -> Self {
         Self { nodes: Vec::new(), free: Vec::new(), blinded: Vec::new(), blinded_free: Vec::new() }
@@ -46,6 +49,9 @@ impl NodeArena {
             r.wf(),
             r.nodes_view().is_empty(),
             r.blinded_view().is_empty(),
+            r.room() == tag_bound(),
+            r.side_table_empty(),
+            r.blinded_room() == tag_bound(),
     ))]
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self { nodes: Vec::with_capacity(capacity), ..Self::new() }
@@ -60,6 +66,7 @@ impl NodeArena {
         ensures
             final(self).wf(),
             final(self).room() + 1 == old(self).room(),
+            final(self).blinded_room() == old(self).blinded_room(),
             !old(self).nodes_view().contains_key(idx.slot()),
             final(self).nodes_view() =~= old(self).nodes_view().insert(idx.slot(), node),
             final(self).blinded_view() =~= old(self).blinded_view(),
@@ -278,12 +285,28 @@ impl NodeArena {
     /// The copy must record every child it carries over in the returned marks and finish with
     /// [`Self::sweep_blinded`], which reclaims unreferenced slots and may rewrite the blinded
     /// children stored in this arena. Blinded handles must not be retained across the sweep.
-    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(marks =>
+        requires
+            old(self).wf(),
+            old(src).wf(),
+            old(self).side_table_empty(),
+        ensures
+            final(self).wf(),
+            final(src).wf(),
+            final(self).nodes_view() == old(self).nodes_view(),
+            final(self).room() == old(self).room(),
+            final(self).blinded_view() == old(src).blinded_view(),
+            final(self).blinded_room() == old(src).blinded_room(),
+            final(src).nodes_view() == old(src).nodes_view(),
+            final(src).slot_count() == old(src).slot_count(),
+            final(src).with_side_table(*final(self)) == *old(src),
+    ))]
     pub(super) fn adopt_blinded(&mut self, src: &mut Self) -> BlindedMarks {
         debug_assert!(self.blinded.is_empty(), "adopting into a non-empty side table");
-        self.blinded = core::mem::take(&mut src.blinded);
-        self.blinded_free = core::mem::take(&mut src.blinded_free);
-        BlindedMarks { words: alloc::vec![0; self.blinded.len().div_ceil(WORD_BITS)] }
+        // Swapping with this arena's empty side table leaves `src` one that Verus can see is empty.
+        core::mem::swap(&mut self.blinded, &mut src.blinded);
+        core::mem::swap(&mut self.blinded_free, &mut src.blinded_free);
+        BlindedMarks::for_slots(self.blinded.len())
     }
 
     /// Reclaims unmarked slots in the side table adopted by [`Self::adopt_blinded`].
@@ -428,23 +451,65 @@ impl Index {
 ///
 /// See [`NodeArena::adopt_blinded`].
 #[must_use = "adopted blinded children must be marked and swept"]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) struct BlindedMarks {
     words: Vec<u64>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl BlindedMarks {
+    /// Returns marks for a side table of `len` slots, none of them marked.
+    #[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+    fn for_slots(len: usize) -> Self {
+        Self { words: alloc::vec![0; len.div_ceil(WORD_BITS)] }
+    }
+
     /// Records that `child`'s slot is still referenced.
     ///
     /// # Panics
     ///
     /// Panics if `child` is revealed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            child.is_blinded_spec(),
+        ensures
+            final(self).has(child.slot()),
+            forall|s: nat| #[trigger] old(self).has(s) ==> final(self).has(s),
+    ))]
     pub(super) fn mark(&mut self, child: BranchChild) {
         let slot = child.blinded_slot().expect("child is revealed") as usize;
         let idx = slot / WORD_BITS;
         if idx >= self.words.len() {
             self.words.resize(idx + 1, 0);
         }
-        self.words[idx] |= 1 << (slot % WORD_BITS);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost w1 = self.words@;
+            assert forall|s: nat| #[trigger] old(self).has(s) implies s / 64 < w1.len()
+                && w1[(s / 64) as int] == old(self).words@[(s / 64) as int] by {}
+        }
+        let word = self.words[idx] | (1 << (slot % WORD_BITS));
+        self.words[idx] = word;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let w0 = w1[idx as int];
+            let b = (slot % 64) as u64;
+            assert(((w0 | (1u64 << b)) >> b) & 1u64 == 1u64) by (bit_vector)
+                requires
+                    b < 64,
+            ;
+            assert forall|s: nat| #[trigger] old(self).has(s) implies self.has(s) by {
+                if s / 64 == idx {
+                    let j = (s % 64) as u64;
+                    assert(((w0 >> j) & 1u64 == 1u64) ==> (((w0 | (1u64 << b)) >> j) & 1u64 == 1u64))
+                        by (bit_vector)
+                        requires
+                            j < 64,
+                            b < 64,
+                    ;
+                }
+            }
+        }
     }
 }
 
@@ -675,7 +740,59 @@ impl vstd::std_specs::core::IndexSpecImpl<Index> for NodeArena {
     }
 }
 
+impl BlindedMarks {
+    /// Whether `slot` is marked.
+    pub closed spec fn has(&self, slot: nat) -> bool {
+        &&& slot / 64 < self.words@.len()
+        &&& (self.words@[(slot / 64) as int] >> ((slot % 64) as u64)) & 1u64 == 1u64
+    }
+}
+
 impl NodeArena {
+    /// `self`'s nodes with `other`'s side table of blinded children, as before
+    /// [`Self::adopt_blinded`] moved it from `self` to `other`.
+    pub closed spec fn with_side_table(self, other: NodeArena) -> NodeArena {
+        NodeArena { nodes: self.nodes, free: self.free, blinded: other.blinded, blinded_free: other.blinded_free }
+    }
+
+    pub proof fn lemma_with_side_table(self, other: NodeArena)
+        requires
+            self.wf(),
+            other.wf(),
+        ensures
+            self.with_side_table(other).wf(),
+            self.with_side_table(other).nodes_view() == self.nodes_view(),
+            self.with_side_table(other).blinded_view() == other.blinded_view(),
+            self.with_side_table(other).slot_count() == self.slot_count(),
+    {
+        assert(self.with_side_table(other).nodes_view() =~= self.nodes_view());
+        assert(self.with_side_table(other).blinded_view() =~= other.blinded_view());
+    }
+
+    /// The side table of blinded children holds no slots, free or live.
+    pub closed spec fn side_table_empty(&self) -> bool {
+        self.blinded@.len() == 0
+    }
+
+    /// An occupied slot does not hold a tombstone.
+    pub proof fn lemma_not_free(&self, i: nat)
+        requires
+            self.nodes_view().contains_key(i),
+        ensures
+            !(self.nodes_view()[i] is Free),
+    {
+    }
+
+    /// Occupied slots lie below the slot count, which fits below the tag bit.
+    pub proof fn lemma_dom_slot(&self, i: nat)
+        requires
+            self.wf(),
+        ensures
+            self.nodes_view().contains_key(i) ==> i < self.slot_count(),
+            self.slot_count() <= tag_bound(),
+    {
+    }
+
     /// The occupied slots and their nodes.
     pub closed spec fn nodes_view(&self) -> IMap<nat, ArenaSparseNode> {
         IMap::new(

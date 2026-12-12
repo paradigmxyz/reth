@@ -17,7 +17,7 @@
 //!
 //! - `NodeArena`: inserting, removing, draining and indexing nodes, and the side table of blinded
 //!   children, against a map-based model with a free-list invariant; no panics on the verified
-//!   paths. `adopt_blinded`, `sweep_blinded` and the iterators are not verified yet.
+//!   paths. `adopt_blinded` is verified; `sweep_blinded` and the iterators are not yet.
 //! - `Index` and `BranchChild`: the tag-bit packing.
 //! - Branch child bookkeeping: `set_child`, `remove_child`, `sibling_child` and `BranchChildIdx`.
 //! - Hashing: the node encoders and the cursor walk in `update_cached_rlp` (`hash_trie`), which
@@ -35,8 +35,9 @@
 //!   update → hash cycle can repeat any number of times. Trusted around it: the
 //!   key and parent of each proof request, the runtime room check `assert_room`, and the caller's
 //!   promise that every update path is 64 nibbles long and starts with the subtrie's path.
-//!   `sub_inv` is assumed, not proven, for new subtries and after prune; revealing keeps it
-//!   (below). The upper trie's wrapping and unwrapping of subtries is not covered (see below).
+//!   `sub_inv` is assumed, not proven, for new subtries and after the sweep that ends a prune;
+//!   revealing keeps it (below). The upper trie's wrapping and unwrapping of subtries is not
+//!   covered (see below).
 //! - What the updates do to the keys (`kv_proofs`): `look(arena, node, key)` follows a key down the
 //!   revealed trie to a leaf's value, to no leaf, or to a blinded node that hides the answer. After
 //!   `apply_leaf_update` the updated key looks up the new value (nothing, for a removal; what it
@@ -118,6 +119,18 @@
 //!   it, the other operations are not yet proven to), room for two nodes and 16 blinded children
 //!   per proof node, and proof node paths that start with the subtrie's path. `seek` accepts paths
 //!   of any length for this. The leaf counter and the upper trie's `reveal_nodes` are not covered.
+//! - Pruning (`prune_inv`): `copy_retained`, the walk inside `ArenaSparseSubtrie::prune`, copies
+//!   the retained nodes into a fresh arena and turns each pruned node into a blinded stub holding
+//!   its cached `RlpNode`. From `sub_inv` with every node cached, the copy keeps `sub_inv` (so
+//!   `canon`). It also keeps the key/value map: for an outside map `n` with `hid_ok` and `m =
+//!   view(old, root, n)`, `hid_ok(new, new_root, m)` holds and `view(new, new_root, m) == m`. A
+//!   stub holds the MPT reference of the keys below it because a cached node holds its own
+//!   reference (`coherent`), which is `mpt_ref` of its view (`lemma_ref_mpt`). The view is stated
+//!   for `m` rather than `n`: `n` need not agree with the revealed leaves that a stub now hides.
+//!   Blinded children keep their stored references, every blinded child of the copy is marked for
+//!   the sweep, and the walk ends. Trusted: the side table has room for a stub per node. Not
+//!   verified: `sweep_blinded` (which may renumber the side table), `shrink_nodes_to_fit`, the leaf
+//!   recount, and `prune` itself, which calls them and `adopt_blinded` around the copy.
 //! - This module holds the remaining trusted declarations: opaque types that verified code passes
 //!   around without looking inside, specs for `core::mem`, `SmallVec` and `Nibbles` methods that
 //!   `vstd` lacks, and bit-vector facts. `SmallVec`, `Nibbles` and `RlpNode` are declared by
