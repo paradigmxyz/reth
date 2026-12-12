@@ -1053,8 +1053,9 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> BlockReader
         Ok(vec![])
     }
 
-    fn block_by_transaction_id(&self, _id: TxNumber) -> ProviderResult<Option<BlockNumber>> {
-        Ok(None)
+    fn block_by_transaction_id(&self, id: TxNumber) -> ProviderResult<Option<BlockNumber>> {
+        let lock = self.block_body_indices.lock();
+        Ok(lock.iter().filter(|(_, body)| body.contains_tx(id)).map(|(number, _)| *number).min())
     }
 }
 

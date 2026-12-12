@@ -422,17 +422,21 @@ where
     ) -> ProviderResult<Option<Vec<C::Receipt>>> {
         let Some(number) = self.client.block_number(hash)? else { return Ok(None) };
         let Some(body) = self.client.block_body_indices(number)? else { return Ok(None) };
-        let Some(first_tx_num) = body.first_tx_num.checked_add(skip) else {
-            return Ok(Some(Vec::new()))
-        };
-        let tx_range = first_tx_num..body.next_tx_num();
-        if tx_range.is_empty() {
-            return Ok(Some(Vec::new()))
-        }
-
+        let end = body.next_tx_num();
+        let tx_range = body.first_tx_num.saturating_add(skip).min(end)..end;
         let expected = tx_range.end - tx_range.start;
-        let receipts = self.client.receipts_by_tx_range(tx_range)?;
-        // The receipts are read by transaction number, so the block must still be canonical.
+        let receipts = if expected == 0 {
+            Vec::new()
+        } else {
+            let receipts = self.client.receipts_by_tx_range(tx_range)?;
+            // The block indices and the receipts can come from different sources while a reorg is
+            // persisted, so the last receipt must belong to this block.
+            if self.client.block_by_transaction_id(end - 1)? != Some(number) {
+                return Ok(None)
+            }
+            receipts
+        };
+        // The block is read by number, so it must still be canonical, even if no receipts remain.
         if receipts.len() as u64 != expected || self.client.block_hash(number)? != Some(hash) {
             return Ok(None)
         }
@@ -1287,7 +1291,7 @@ mod tests {
     };
     use reth_primitives_traits::Account;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-    use reth_storage_api::noop::NoopProvider;
+    use reth_storage_api::{noop::NoopProvider, BlockHashReader};
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         test_utils::{blob_tx_without_blobs, testing_pool, MockTransaction},
@@ -2673,8 +2677,23 @@ mod tests {
         let provider = MockEthProvider::default();
         let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1); 2]);
 
-        let resp = get_receipts70(provider, 1, vec![B256::repeat_byte(0xff), hash]).await;
+        let resp = get_receipts70(provider.clone(), 1, vec![B256::repeat_byte(0xff), hash]).await;
+        assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: Vec::new() });
 
+        // A reorged-out block at the same height ends the response too, even when its index skips
+        // all of its receipts.
+        provider.add_header(B256::repeat_byte(0xee), Header { number: 1, ..Default::default() });
+        let canonical = provider.block_hash(1).unwrap().unwrap();
+        let stale = if canonical == hash { B256::repeat_byte(0xee) } else { hash };
+        let resp = get_receipts70(provider.clone(), 2, vec![stale]).await;
+        assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: Vec::new() });
+
+        // A stale block whose indices point at the transactions of another block ends it as well.
+        let other = insert_receipts_block(&provider, 2, vec![receipt_with_data(2); 2]);
+        let body = provider.block_body_indices.lock()[&2];
+        provider.add_header(B256::repeat_byte(0xdd), Header { number: 3, ..Default::default() });
+        provider.block_body_indices.lock().insert(3, body);
+        let resp = get_receipts70(provider, 1, vec![B256::repeat_byte(0xdd), other]).await;
         assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: Vec::new() });
     }
 
