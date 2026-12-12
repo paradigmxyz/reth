@@ -176,7 +176,8 @@ theorem upsert_diverged_canon (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Un
         KeysLen t' (fp.nibbles.length - base)) ∧
       SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
       SInv r.2.1 r.2.2.2 base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp ∧
-      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ ∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s) ⦄ := by
+      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ (∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s)) ∧
+      (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ⦄ := by
   have hple : e.path_len.val ≤ fp.nibbles.length := by
     obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
     have := hinv.base_le

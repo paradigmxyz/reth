@@ -650,18 +650,44 @@ theorem SInv.pop {a : Arena} {root : arena.node_arena.Index} {base : Nat} {P : L
     simp only [List.cons_append, List.cons.injEq] at h0
     exact ⟨y, ys, rfl, h0.1 ▸ h0i, h0.1 ▸ h0p⟩
 
+/-- A seek and a drain both pop a suffix and propagate dirty states. Keep that information
+rather than just the final shape, so the cache proof can follow each delayed invalidation. -/
+inductive StackMoves (a : Arena) (st : List Entry) : Arena → List Entry → Prop where
+  | start : StackMoves a st a st
+  | descend {b u v} : StackMoves a st b u → u <+: v → StackMoves a st b v
+  | pop {b b' es e n} (prev : StackMoves a st b (es ++ [e])) (occ : nodesView b e.index.val = some n)
+      (shape : SameShape b b') (clean : isDirtyB n = false → b' = b)
+      (mark : isDirtyB n = true → ∃ p pn j B, es.getLast? = some p ∧
+        nodesView b p.index.val = some pn ∧ branchIdxOf pn p.index = some j ∧
+        nodesView b j.val = some (.Branch B) ∧ ChildOf b j.val e.index.val ∧
+        nodesView b' = popMark b p.index.val pn j.val B) : StackMoves a st b' es
+
+theorem StackMoves.of_pop {a b b' : Arena} {st es : List Entry} {e : Entry} {n : Node} {P : List (Fin 16)}
+    (prev : StackMoves a st b (es ++ [e])) (occ : nodesView b e.index.val = some n)
+    (chain : SChain b P (es ++ [e])) (hne : es ≠ []) (shape : SameShape b b')
+    (clean : (isDirtyB n = false ∨ es = []) → b' = b)
+    (mark : ∀ p, es.getLast? = some p → isDirtyB n = true → ∃ pn j B, nodesView b p.index.val = some pn ∧
+      branchIdxOf pn p.index = some j ∧ nodesView b j.val = some (.Branch B) ∧
+      nodesView b' = popMark b p.index.val pn j.val B) : StackMoves a st b' es := by
+  refine .pop prev occ shape (fun hc => clean (.inl hc)) (fun hd => ?_)
+  have hp := List.getLast?_eq_getLast hne
+  obtain ⟨pn, j, B, hn, hj, hB, hm⟩ := mark _ hp hd
+  obtain ⟨nod, j', B', x, hn', hj', hB', -, -, -, hch, hlt, -⟩ := chain.last_link hp
+  rw [hn] at hn'; cases hn'; rw [hj] at hj'; cases hj'; rw [hB] at hB'; cases hB'
+  exact ⟨_, _, _, _, hp, hn, hj, hB, .inr ⟨_, _, hB, List.mem_of_getElem? hch, hlt, rfl⟩, hm⟩
+
 theorem seek_loop0_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_arena.Index) (base : Nat)
     (c : Cursor) (common : Usize) (hinv : SInv a root base c.path.nibbles c.stack.val) :
     arena.cursor.ArenaCursor.seek_loop0 c a common ⦃ r =>
       SInv r.2.2.2 root base c.path.nibbles r.1.val ∧ r.2.1 = c.path ∧
         Wf r.2.2.2 ∧ SeekOK r.2.2.2 ∧ SameShape a r.2.2.2 ∧ r.1.val <+: c.stack.val ∧
-        ∀ e, r.1.val.getLast? = some e → (r.1.val.length ≤ 1 ∨ e.path_len.val ≤ common.val) ⦄ := by
+        StackMoves a c.stack.val r.2.2.2 r.1.val ∧ ∀ e, r.1.val.getLast? = some e → (r.1.val.length ≤ 1 ∨ e.path_len.val ≤ common.val) ⦄ := by
   unfold arena.cursor.ArenaCursor.seek_loop0
   apply loop.spec_decr_nat (fun x => x.1.stack.val.length)
     (fun x => SInv x.2 root base c.path.nibbles x.1.stack.val ∧ x.1.path = c.path ∧ Wf x.2 ∧ SeekOK x.2 ∧
-      SameShape a x.2 ∧ x.1.stack.val <+: c.stack.val)
-  · rintro ⟨c', a'⟩ ⟨hi, hp, hw, hk, hs, hpre⟩
-    simp only at hi hp hw hk hs hpre
+      SameShape a x.2 ∧ x.1.stack.val <+: c.stack.val ∧ StackMoves a c.stack.val x.2 x.1.stack.val)
+  · rintro ⟨c', a'⟩ ⟨hi, hp, hw, hk, hs, hpre, moves⟩
+    simp only at hi hp hw hk hs hpre moves
     simp only [uncurry_apply_pair]
     unfold arena.cursor.ArenaCursor.seek_loop0.body
     obtain ⟨e, hl⟩ := hi.last
@@ -680,26 +706,29 @@ theorem seek_loop0_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.
           have hc : SChain a' c.path.nibbles (es ++ [e]) := hes ▸ hi.chain
           obtain ⟨nod, j, B, x, hnod, hj, hB, -⟩ := hc.last_link hp'
           exact ⟨nod, j, B, hnod, hj, hB⟩
-        obtain ⟨c'', a'', hpop, hst, hpath, -, hw', hs', -, -⟩ := cursor_pop_spec c' a' hw es e n hes hn hns hpar
+        obtain ⟨c'', a'', hpop, hst, hpath, -, hw', hs', clean, mark⟩ := cursor_pop_spec c' a' hw es e n hes hn hns hpar
         simp only [hpop, bind_ok]
         show spec (ok (ControlFlow.cont (c'', a''))) _
         rw [spec_ok]
-        refine ⟨⟨?_, by rw [hpath, hp], hw', hk.sameShape hs', hs.trans hs', ?_⟩, ?_⟩
+        refine ⟨⟨?_, by rw [hpath, hp], hw', hk.sameShape hs', hs.trans hs', ?_, ?_⟩, ?_⟩
         · rw [hst]; exact ((hes ▸ hi : SInv a' root base c.path.nibbles (es ++ [e])).pop hne).sameShape hs'
         · rw [hst]; exact (List.prefix_append es [e]).trans (hes ▸ hpre)
+        · rw [hst]
+          exact StackMoves.of_pop (hes ▸ moves) hn (hes ▸ hi.chain : SChain a' c.path.nibbles (es ++ [e])) hne hs' clean mark
         · rw [hst, hes]; simp
       · rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, u8_cast_usize_val]; exact hgt), spec_ok]
-        exact ⟨hi, hp, hw, hk, hs, hpre, fun e' he' => by rw [hl] at he'; cases he'; right; omega⟩
+        exact ⟨hi, hp, hw, hk, hs, hpre, moves, fun e' he' => by rw [hl] at he'; cases he'; right; omega⟩
     · rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen), spec_ok]
-      exact ⟨hi, hp, hw, hk, hs, hpre, fun _ _ => Or.inl (by simp only; omega)⟩
-  · exact ⟨hinv, rfl, hwf, hok, SameShape.refl a, List.prefix_refl _⟩
+      exact ⟨hi, hp, hw, hk, hs, hpre, moves, fun _ _ => Or.inl (by simp only; omega)⟩
+  · exact ⟨hinv, rfl, hwf, hok, SameShape.refl a, List.prefix_refl _, .start⟩
 
 theorem seek_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_arena.Index) (base : Nat)
     (c : Cursor) (fp : nybbles.nibbles.Nibbles) (hinv : SInv a root base c.path.nibbles c.stack.val)
     (hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles) :
     arena.cursor.ArenaCursor.seek c a fp ⦃ r =>
       Wf r.2.2 ∧ SeekOK r.2.2 ∧ SameShape a r.2.2 ∧ SInv r.2.2 root base fp.nibbles r.2.1.stack.val ∧
-        r.2.1.path = fp ∧ ∃ e, r.2.1.stack.val.getLast? = some e ∧ SeekOut r.2.2 fp.nibbles r.1 e ⦄ := by
+        r.2.1.path = fp ∧ StackMoves a c.stack.val r.2.2 r.2.1.stack.val ∧
+        ∃ e, r.2.1.stack.val.getLast? = some e ∧ SeekOut r.2.2 fp.nibbles r.1 e ⦄ := by
   unfold arena.cursor.ArenaCursor.seek
   simp only [nybbles.nibbles.Nibbles.common_prefix_length, bind_ok]
   obtain ⟨htk, hcl, hcl'⟩ := commonPrefix_spec c.path.nibbles fp.nibbles
@@ -707,8 +736,8 @@ theorem seek_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_a
   have hcv : (⟨BitVec.ofNat _ (model.commonPrefix c.path.nibbles fp.nibbles)⟩ : Usize).val =
       model.commonPrefix c.path.nibbles fp.nibbles := usize_ofNat_val _ (by omega)
   apply spec_bind (seek_loop0_spec a hwf hok root base c _ hinv)
-  rintro ⟨v, n, b, a1⟩ ⟨hi, hp, hw, hk, hs, hpre, hlast⟩
-  simp only at hi hp hw hk hs hpre hlast ⊢
+  rintro ⟨v, n, b, a1⟩ ⟨hi, hp, hw, hk, hs, hpre, moves, hlast⟩
+  simp only at hi hp hw hk hs hpre moves hlast ⊢
   obtain ⟨e, hl⟩ := hi.last
   obtain ⟨es, hes⟩ : ∃ es, v.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
   have hle : e.path_len.val ≤ model.commonPrefix c.path.nibbles fp.nibbles := by
@@ -737,9 +766,9 @@ theorem seek_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_a
     have := hc.le_last x (hes ▸ hx)
     omega
   apply spec_bind (seek_loop1_spec a1 hk root base fp { stack := v, path := fp, needs_pop := b } hinv1)
-  rintro ⟨sr, c1⟩ ⟨hi1, hp1, -, -, e1, hl1, ho1⟩
+  rintro ⟨sr, c1⟩ ⟨hi1, hp1, -, hpre1, e1, hl1, ho1⟩
   show spec (ok (sr, c1, a1)) _
   rw [spec_ok]
-  exact ⟨hw, hk, hs, hi1, hp1, e1, hl1, ho1⟩
+  exact ⟨hw, hk, hs, hi1, hp1, moves.descend hpre1, e1, hl1, ho1⟩
 
 end reth_trie_sparse.spec

@@ -396,7 +396,7 @@ theorem replace_inv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chil
   obtain ⟨a1, z1, z2, lf, NB, hA1, hz1, hz2, hz12, hz1T, hz2T, hlf, hNB, hpop, h4⟩ := hsh
   obtain ⟨hok1, hU1, hnd1, he1, hag1, hpar1⟩ := a1_inv hok hU hnd hA1
   have hea : ∃ m, nodesView a e.index.val = some m := by
-    rcases hA1 with ⟨_, _, _, _, _, _, h, -⟩ | ⟨_, _, _, _, _, _, h, -⟩ | ⟨_, _, _, _, h, -⟩ <;> exact ⟨_, h⟩
+    rcases hA1 with ⟨_, _, _, _, h, -⟩ | ⟨_, _, _, _, _, h, -⟩ | ⟨_, _, _, _, h, -⟩ <;> exact ⟨_, h⟩
   have heT : e.index.val < TAG := by
     obtain ⟨m, hm⟩ := hea
     have := (List.getElem?_eq_some_iff.mp (nodesView_some.mp hm).1).1; omega
@@ -523,7 +523,7 @@ theorem splitShape_noE {a a4 : Arena} {ei nb : arena.node_arena.Index} (h : Spli
     intro B s h; simp [withState] at h
   have h1 : ∀ w s, nodesView a1 w ≠ some (.EmptyRoot s) := by
     intro w s
-    rcases hA1 with ⟨s, v, k, s', v', k', -, hv1⟩ | ⟨k, ch, s, B, k', s', -, -, -, hv1⟩ | ⟨k, ch, s, B, -, -, hv1⟩
+    rcases hA1 with ⟨s, v, k, k', -, hv1⟩ | ⟨k, ch, s, B, k', -, -, -, hv1⟩ | ⟨k, ch, s, B, -, -, hv1⟩
     · rw [hv1]; exact noE_update (fun _ h => by cases h) hne w _
     · rw [hv1]; exact noE_update (hws B) (noE_update (fun _ h => by cases h) hne) w _
     · rw [hv1]; exact noE_update (hws B) (noE_update_none hne) w _
@@ -532,6 +532,46 @@ theorem splitShape_noE {a a4 : Arena} {ei nb : arena.node_arena.Index} (h : Spli
   · rw [hv4]; exact noE_update (fun _ h => by cases h) (noE_update (fun _ h => by cases h) h1) w s
   · rw [hv4]
     exact noE_update (fun _ h => by cases h) (noE_update (fun _ h => by cases h) (noE_update (fun _ h => by cases h) h1)) w s
+
+/-- Replacing a logical head either changes the root or rewrites one dense child slot.
+F is the view after the local edit but before redirecting the incoming edge. -/
+def Repoint (a : Arena) (F : Nat → Option Node) (b : Arena)
+    (root root' old new : arena.node_arena.Index) : Prop :=
+  (old = root ∧ root' = new ∧ nodesView b = F) ∨
+  (root' = root ∧ ∃ (j : Nat) (B : BranchData) (d : Nat) (sv : ChildVec),
+    nodesView a j = some (.Branch B) ∧ F j = some (.Branch B) ∧
+    (childrenOf B)[d]? = some old ∧ old.val < TAG ∧ new.val < TAG ∧
+    sv.items.val = (childrenOf B).set d new ∧
+    nodesView b = Function.update F j (some (.Branch { B with children := sv })))
+
+theorem Repoint.cache {a b : Arena} {F D} {root root' new : arena.node_arena.Index}
+    {e : Entry} {P : List (Fin 16)} {st st' : List Entry}
+    (h : Repoint a F b root root' e.index new) (hu : UniqParent a) (hf : ∀ p, ¬ ChildOf a p root.val)
+    (hEdit : Edit a e.index.val F D) (hI : CacheInv a st) (hc : SChain a P st)
+    (hl : st.getLast? = some e) (hm : { e with index := new } ∈ st')
+    (hd : ∃ n, F new.val = some n ∧ isDirtyB n = true) (hb : blindedView b = blindedView a) :
+    CacheInv b st' := by
+  rcases h with ⟨he, -, hv⟩ | ⟨-, j, B, d, sv, hB, hB', hch, ht, ht', hsv, hv⟩
+  · exact hEdit.commit hI hc hl hm (by change DirtyAt b new.val; unfold DirtyAt; rwa [hv]) hb
+      (.inr (fun p hp => absurd (he ▸ hp) (hf p))) (fun _ => .inl (by rw [hv]))
+  · have hbj : nodesView b j = some (.Branch { B with children := sv }) := by rw [hv, Function.update_self]
+    have hco : ChildOf a j e.index.val := .inr ⟨_, _, hB, List.mem_of_getElem? hch, ht, rfl⟩
+    have hcn : ChildOf b j new.val := by
+      refine .inr ⟨_, new, hbj, List.mem_of_getElem? (i := d) ?_, ht', rfl⟩
+      show sv.items.val[d]? = _
+      rw [hsv]; exact List.getElem?_set_self (List.getElem?_eq_some_iff.mp hch).1
+    have hd' : DirtyAt b new.val := by
+      by_cases hn : new.val = j
+      · rw [hn] at hd ⊢
+        obtain ⟨n, hn, hd⟩ := hd
+        rw [hB'] at hn; cases hn; exact ⟨_, hbj, hd⟩
+      · unfold DirtyAt; rw [hv, Function.update_of_ne hn]; exact hd
+    refine hEdit.commit hI hc hl hm hd' hb (.inr ?_) ?_
+    · intro p hp; rw [hu _ _ _ hp hco]; exact .single hcn
+    · intro i
+      by_cases he : i = j
+      · subst i; exact .inr ⟨.single hcn, _, hbj⟩
+      · exact .inl (by rw [hv, Function.update_of_ne he])
 
 theorem replace_sinv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
     (root : arena.node_arena.Index) (base : Nat) (c : Cursor)
@@ -543,7 +583,9 @@ theorem replace_sinv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     (hne4 : ∀ w s, nodesView a4 w ≠ some (.EmptyRoot s)) :
     spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x =>
       SInv x.2.1 x.2.2 base c.path.nibbles x.1.stack.val ∧ x.1.path = c.path ∧
-      x.2.1.nodes.val.length = a4.nodes.val.length ∧ ∀ w s, nodesView x.2.1 w ≠ some (.EmptyRoot s)) := by
+      x.2.1.nodes.val.length = a4.nodes.val.length ∧ (∀ w s, nodesView x.2.1 w ≠ some (.EmptyRoot s)) ∧
+      Repoint a (nodesView a4) x.2.1 root x.2.2 e.index nb ∧ { e with index := nb } ∈ x.1.stack.val ∧
+      blindedView x.2.1 = blindedView a4) := by
   obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
   obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
   rcases List.eq_nil_or_concat' es with rfl | ⟨l, p, rfl⟩
@@ -552,7 +594,8 @@ theorem replace_sinv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     have hp : e.path_len.val ≤ c.path.nibbles.length := h0p ▸ hinv.base_le
     obtain ⟨c', hr, hst', hpath'⟩ := replace_head_root c a4 root nb e hes hp
     rw [hr, spec_ok]
-    refine ⟨⟨by rw [hst']; trivial, ⟨_, [], hst', rfl, h0p⟩, hinv.base_le, fun y hy => ?_⟩, hpath', rfl, hne4⟩
+    refine ⟨⟨by rw [hst']; trivial, ⟨_, [], hst', rfl, h0p⟩, hinv.base_le, fun y hy => ?_⟩, hpath', rfl, hne4,
+      .inl ⟨h0i, rfl, rfl⟩, by simp [hst'], rfl⟩
     rw [hst', List.mem_singleton] at hy; subst hy
     exact Option.ne_none_iff_exists'.mp hnb4
   · have hst : c.stack.val = l ++ [p, e] := by rw [hes]; simp
@@ -624,9 +667,18 @@ theorem replace_sinv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
         simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
         rw [← h0i] at ht
         exact SChain.kept _ hcp (keptAlong_of_below (a' := a') hok hU hnd hchg' l' r hcp f t ht)
+    have hBA' : nodesView a4 j.val = nodesView a j.val := by
+      by_contra hne
+      obtain ⟨gj, tj, htj⟩ := branchIdx_denotes htp hnA hjA hBA
+      have hje : ChildOf a j.val e.index.val := .inr ⟨_, _, hBA, List.mem_of_getElem? hchA, hltA, rfl⟩
+      rcases hchg4 _ hne with hrj | hnone
+      · exact no_cycle hok _ htj (Relation.TransGen.head' hje hrj)
+      · rw [hBA] at hnone; cases hnone
+    have hrpt : Repoint a (nodesView a4) a' root root e.index nb :=
+      .inr ⟨rfl, j.val, B, _, sv, by rw [← hBA']; exact hB4, hB4, hch4, hltA, hnbT, hsv, hv'⟩
     have hch' : SChain a' c.path.nibbles c'.stack.val := by rw [hst']; exact SChain.join2 l hpre hlink
     refine ⟨⟨hch', ?_, hinv.base_le, fun y hy => ?_⟩, hpath', hlen',
-      fun w s => by rw [hv']; exact noE_update (fun _ h => by cases h) hne4 w s⟩
+      (fun w s => by rw [hv']; exact noE_update (fun _ h => by cases h) hne4 w s), hrpt, by simp [hst'], hbl'⟩
     · rw [hst']
       cases l with
       | nil =>
@@ -670,7 +722,8 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
         Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ (Canonical t → Canonical t')) ∧
       SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ (∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val) ∧
       SInv r.2.1 r.2.2.2 base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp ∧
-      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ ∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s) ⦄ := by
+      r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ (∀ w s, nodesView r.2.1 w ≠ some (.EmptyRoot s)) ∧
+      (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ⦄ := by
   subst hpath
   obtain ⟨nod, k, hn, hkind, hd1, hd2⟩ := diverged_kind hout hleafD hinnerD hguard
   obtain ⟨fe, te, hsubE⟩ := head_denotes hinv hl ht
@@ -692,17 +745,21 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
         (Canonical t → Canonical t')) ∧
       SeekOK x.2.1 ∧ UniqParent x.2.1 ∧ ChildNodup x.2.1 ∧ (∀ p, ¬ ChildOf x.2.1 p x.2.2.2.val) ∧
       SInv x.2.1 x.2.2.2 base c.path.nibbles x.2.2.1.stack.val ∧ x.2.2.1.path = c.path ∧
-      x.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ ∀ w s, nodesView x.2.1 w ≠ some (.EmptyRoot s))
+      x.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ∧ (∀ w s, nodesView x.2.1 w ≠ some (.EmptyRoot s)) ∧
+      (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv x.2.1 x.2.2.1.stack.val))
     (split_spec a hwf hok c root e hl _ value nod hn k hkind hd1 hd2 hcap hsubE hv _ ?_) ?_
-  · intro a4 nb tn flag hwf4 hsh hbl4 hnbT hchg4 hsub hu hcan hlen4
+  · intro a4 nb tn flag hwf4 hsh hEdit4 hbl4 hnbT hchg4 hsub hu hcan hlen4
     obtain ⟨g4, hg4⟩ := hsub a4 (fun s r h => by rw [hbl4]; exact h) (fun w _ => rfl)
     refine spec_mono (spec_and (spec_and
       (replace_lift a hok hU hnd root base c hinv e hl hnoE ht hsubE a4 nb tn hwf4 hbl4 hnbT hchg4 hsub hu hcan)
       (replace_inv a hok hU hnd root base c hinv e hl hroot ht hcap a4 nb hwf4 hsh hnbT hchg4))
       (replace_sinv a hok hU hnd root base c hinv e hl ht a4 nb hwf4 hnbT (subtreeAt_ne_none hg4) hchg4
         (splitShape_noE hsh hneA))) ?_
-    rintro x ⟨⟨h1, h2, h3, h4, h5⟩, h6, h7, h8, h9⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, h7, by simp only at h8 ⊢; omega, h9⟩
+    rintro x ⟨⟨h1, h2, h3, h4, h5⟩, h6, h7, h8, h9, hrpt, hm, hb⟩
+    refine ⟨h1, h2, h3, h4, h5, h6, h7, by simp only at h8 ⊢; omega, h9, ?_⟩
+    intro hI hlen
+    obtain ⟨hd, D, hEdit⟩ := hEdit4 hU hI.1 hlen
+    exact hrpt.cache hU hroot hEdit hI hinv.chain hl hm hd (hb.trans hbl4)
   · rintro ⟨flag, a1, c1, r1⟩ hpost
     simp only [arena.cursor.ArenaCursor.depth, bind_ok]
     show spec (Std.bind (ite _ _ _) _) _

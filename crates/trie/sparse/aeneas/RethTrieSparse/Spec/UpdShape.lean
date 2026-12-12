@@ -33,12 +33,12 @@ theorem seekOKAt_mono {a a1 : Arena} {n : Node} (h : SeekOKAt a n)
     exact hocc B c hB hc hcT m hm
 
 def A1Case (a a1 : Arena) (ei : Nat) : Prop :=
-  (∃ s v k s' v' k', nodesView a ei = some (.Leaf s v k) ∧
-      nodesView a1 = Function.update (nodesView a) ei (some (.Leaf s' v' k'))) ∨
+  (∃ s v k k', nodesView a ei = some (.Leaf s v k) ∧
+      nodesView a1 = Function.update (nodesView a) ei (some (.Leaf .Dirty v k'))) ∨
   (∃ (k : nybbles.nibbles.Nibbles) (ch : arena.node_arena.Index) (s : State) (B : BranchData)
-      (k' : nybbles.nibbles.Nibbles) (s' : State), nodesView a ei = some (.Extension k (.Revealed ch) s) ∧
+      (k' : nybbles.nibbles.Nibbles), nodesView a ei = some (.Extension k (.Revealed ch) s) ∧
       nodesView a ch.val = some (.Branch B) ∧ k'.nibbles ≠ [] ∧
-      nodesView a1 = Function.update (Function.update (nodesView a) ei (some (.Extension k' (.Revealed ch) s')))
+      nodesView a1 = Function.update (Function.update (nodesView a) ei (some (.Extension k' (.Revealed ch) .Dirty)))
         ch.val (some (withState (.Branch B) .Dirty))) ∨
   (∃ (k : nybbles.nibbles.Nibbles) (ch : arena.node_arena.Index) (s : State) (B : BranchData), nodesView a ei = some (.Extension k (.Revealed ch) s) ∧
       nodesView a ch.val = some (.Branch B) ∧
@@ -178,7 +178,7 @@ theorem a1_inv {a a1 : Arena} {ei : Nat} (hok : SeekOK a) (hU : UniqParent a) (h
     SeekOK a1 ∧ UniqParent a1 ∧ ChildNodup a1 ∧ (∃ m, nodesView a1 ei = some m) ∧
       (∀ w, nodesView a1 w ≠ nodesView a w → w = ei ∨ ChildOf a ei w) ∧
       ∀ p y, ChildOf a1 p y → ∃ p', ChildOf a p' y := by
-  rcases h with ⟨s, v, k, s', v', k', hn, hv1⟩ | ⟨k, ch, s, B, k', s', hn, hB, hk', hv1⟩ | ⟨k, ch, s, B, hn, hB, hv1⟩
+  rcases h with ⟨s, v, k, k', hn, hv1⟩ | ⟨k, ch, s, B, k', hn, hB, hk', hv1⟩ | ⟨k, ch, s, B, hn, hB, hv1⟩
   · obtain ⟨h1, h2, h3⟩ := inv_update_leaf hv1 hn (by intros; simp) (by intros; simp) hok hU hnd
     have hc := childOf_update_leaf hv1 hn (by intros; simp) (by intros; simp)
     refine ⟨h1, h2, h3, ⟨_, by rw [hv1, Function.update_self]⟩, fun w hw => ?_, fun p y h => ⟨p, (hc p y).mp h⟩⟩

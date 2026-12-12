@@ -634,7 +634,8 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
     (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hupd : self.buffers.updates = none)
     (n : Node) (hn : nodesView self.upper_arena self.root.val = some n)
     (hnosub : branchIdxOf n self.root = none → ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
-    (hpar : ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+    (hpar : (∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) ∨
+      ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
       arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
     arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes self e ⦃ self' =>
       self'.root = self.root ∧ self'.buffers.updates = none ∧ Wf self'.upper_arena ∧
@@ -662,7 +663,17 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
       have hR : RestoreInv [] a1 a1 [] self.buffers := ⟨[], rfl, hwf1, rfl, hupd, by simp, by simp, fun _ _ => rfl⟩
       obtain ⟨-, hwf2, hsim, hhs⟩ := after_restore hpre (hnil ▸ htk) (by simpa [hnil] using hH) hR
       exact ⟨rfl, hupd, hwf2, hsim, hhs⟩
-    · have finish : ∀ t1 : alloc.vec.Vec (arena.node_arena.Index × Subtrie),
+    · rename_i hnonempty
+      have par : ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+          arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize := by
+        rcases hpar with hnone | h
+        · have hem : taken.val = [] := by
+            by_contra hne
+            obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil _ hne
+            exact hnone _ _ (htk.2.2.2.2.2.1 x hx).2.1
+          simp [hem] at hnonempty
+        · exact h
+      have finish : ∀ t1 : alloc.vec.Vec (arena.node_arena.Index × Subtrie),
           HashInv taken.val t1.val taken.val.length →
           (do
             let (na1, atb) ← arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop1
@@ -684,7 +695,7 @@ theorem update_subtrie_hashes_spec (self : arena.ArenaParallelSparseTrie) (e : t
           refine spec_bind (hash_loop_spec e taken hr) (fun t1 hH => ?_)
           simp only [loop3_eq]
           exact finish t1 hH
-        · rw [hpar]
+        · rw [par]
           refine spec_bind (hash_loop_spec e taken hr) (fun t1 hH => ?_)
           simp only [loop4_eq]
           exact finish t1 hH
@@ -736,24 +747,18 @@ theorem height_le_of_keys {t : ATrie} (ht : abstract.Canonical t) :
 
 theorem toBytes_empty_rlp : model.toBytes [128#u8] = ⟨#[0x80]⟩ := by decide
 
-/-- **root() returns the Ethereum state root.**
-
-On an arena trie whose upper arena is well formed (UpperNodesOK, its subtries ready to hash) with
-right cached references and no trie updates collected, whose root denotes a trie holding exactly
-the entries of a secured EthLib trie, root() returns EthLib's root of that trie and does not panic.
-
-The hypothesis hpar is the one assumption about code outside the model: rayon's parallel map in
-hash_subtries_in_parallel computes what the serial loop computes. -/
-theorem root_spec (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)
+/-- The paths may already be hashes. Only their length matters to the final as_hash(). -/
+theorem root_spec_of_keys (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)
     (obj : List (List Nibble × ByteArray))
     (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
     (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root t)
     (hsub : ∀ s, nodesView self.upper_arena self.root.val ≠ some (.Subtrie s))
     (hnosub : ∀ n, nodesView self.upper_arena self.root.val = some n → branchIdxOf n self.root = none →
       ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
-    (hcan : t = .empty ∨ abstract.Canonical t) (hsec : trie.secured = true)
+    (hcan : t = .empty ∨ abstract.Canonical t) (hkeys : abstract.KeysLen 64 t)
     (hprep : prepareData abstract.keccak trie.data trie.secured = .ok obj) (hperm : obj.Perm t.entries)
-    (hpar : ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+    (hpar : (∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s)) ∨
+      ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
       arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
     arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root self e ⦃ r =>
       ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
@@ -773,8 +778,6 @@ theorem root_spec (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpo
     rcases hs with rfl | ⟨s0, _, rfl, -, -, -⟩
     · exact hsub s hn0
     · exact hsub s0 hn0
-  have hkeys : abstract.KeysLen 64 t := fun x hx =>
-    abstract.keys_of_secured (hsec ▸ hprep) x (hperm.mem_iff.mpr hx)
   simp only [nybbles.nibbles.Nibbles.Insts.CoreDefaultDefault.default, bind_ok]
   rcases hcan with rfl | hcan
   · apply spec_bind (update_cached_rlp_spec self1.upper_arena self1.root ⟨[], by simp⟩ self1.buffers e .empty
@@ -801,5 +804,30 @@ theorem root_spec (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpo
     have htail : r.bytes.tail = model.ofBytes ⟨(abstract.keccak enc).toArray⟩ := by
       rw [href', ofBytes_append]; rfl
     rw [Array.make_val, htail, toBytes_ofBytes]
+
+/-- **root() returns the Ethereum state root.**
+
+On an arena trie whose upper arena is well formed (UpperNodesOK, its subtries ready to hash) with
+right cached references and no trie updates collected, whose root denotes a trie holding exactly
+the entries of a secured EthLib trie, root() returns EthLib's root of that trie and does not panic.
+
+The hypothesis hpar is the one assumption about code outside the model: rayon's parallel map in
+hash_subtries_in_parallel computes what the serial loop computes. -/
+theorem root_spec (self : arena.ArenaParallelSparseTrie) (e : traits.TrieNodeEpoch) (t : ATrie) (trie : Trie)
+    (obj : List (List Nibble × ByteArray))
+    (hwf : Wf self.upper_arena) (hpre : UpperNodesOK self.upper_arena) (hok : CacheOK self.upper_arena)
+    (hupd : self.buffers.updates = none) (hden : Denotes self.upper_arena self.root t)
+    (hsub : ∀ s, nodesView self.upper_arena self.root.val ≠ some (.Subtrie s))
+    (hnosub : ∀ n, nodesView self.upper_arena self.root.val = some n → branchIdxOf n self.root = none →
+      ∀ i s, nodesView self.upper_arena i ≠ some (.Subtrie s))
+    (hcan : t = .empty ∨ abstract.Canonical t) (hsec : trie.secured = true)
+    (hprep : prepareData abstract.keccak trie.data trie.secured = .ok obj) (hperm : obj.Perm t.entries)
+    (hpar : ∀ v e', arena.ArenaParallelSparseTrie.hash_subtries_in_parallel v e' =
+      arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.update_subtrie_hashes_loop0 e' v 0#usize) :
+    arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.root self e ⦃ r =>
+      ∃ h, EthLib.Execution.Trie.root abstract.keccak trie = .ok h ∧ model.toBytes r.1.val = ⟨h.toArray⟩ ⦄ := by
+  have hkeys : abstract.KeysLen 64 t := fun x hx =>
+    abstract.keys_of_secured (hsec ▸ hprep) x (hperm.mem_iff.mpr hx)
+  exact root_spec_of_keys self e t trie obj hwf hpre hok hupd hden hsub hnosub hcan hkeys hprep hperm (.inr hpar)
 
 end reth_trie_sparse.spec

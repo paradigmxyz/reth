@@ -77,7 +77,7 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
 
 ### Leaf updates (in progress)
 
-`Spec/Upd*.lean` prove single steps of `update_leaves`. `Upd t t' k v` says that `t'` holds the
+`Spec/Upd*.lean` prove `update_leaves` and its composition with `root`. `Upd t t' k v` says that `t'` holds the
 entries of `t` with key `k` set to `v` (`Spec/UpdAbstract.lean`, which also proves it for the abstract
 cases: empty trie, existing leaf, leaf or extension split into a two-child branch, a changed child).
 
@@ -88,7 +88,7 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
 - `subtreeAt_frame`, `lift_chain` (`Spec/UpdArena.lean`, `Spec/UpdLift.lean`): when a node changes and the
   rest of the arena below each ancestor is kept, every ancestor on the cursor's stack denotes its old trie
   with the one child replaced. This needs that each node has one parent (`UniqParent`), a branch's
-  children are distinct (`ChildNodup`), and the arena has no cycles (from `SeekOK`).
+  children are distinct (`ChildNodup`), and there are no cycles below a node that denotes a trie.
 - `upsert_revealed_root`, `upsert_empty_root` (`Spec/UpdLeaf.lean`) and `upsert_nochild_root`
   (`Spec/UpdNoChild.lean`): after a seek ending at a revealed leaf with the same key, at an empty root, or
   at an empty slot of a branch, `upsert_leaf` keeps the arena well formed, and the root then denotes `t'`
@@ -126,12 +126,24 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
 - `update_leaves_spec`: for updates whose paths all have the same length and start with the subtrie's
   path, `update_leaves` (cursor reset, the loop, the drain back to the root) keeps the arena invariants
   (`AInv`), leaves the subtrie's path and proof requests alone, adds at most 3 nodes per update, and
-  the root then denotes the trie with every update applied in order (`UpdsOf`).
+  the root then denotes the trie with every update applied in order (`UpdsOf`). The proof does not
+  need the input to be sorted.
+- `StackMoves.cache`, `Pending.finish` and `Edit.commit` (`Spec/UpdCache.lean`): any stale cache is
+  above a dirty node still on the stack. Editing a subtree makes every rewritten node dirty or free,
+  except for the parent slot redirected to the new dirty head. Popping a dirty node marks both its
+  logical parent and that parent's physical branch dirty. After the drain only the parentless root
+  remains on the stack, so every cached reference is right.
+- `update_leaves_ready`, `update_leaves_root` (`Spec/UpdRoot.lean`): with 64-nibble paths, a correct
+  initial cache, no trie-update collection, leaf values shorter than 2^30 bytes, and room for three
+  slots per update, a nonempty result is ready for the subtrie hashing pass. At the empty base path,
+  passing the returned arena, root index and buffers to `root()` gives EthLib's root of a list model
+  which applies the updates in order. Paths are already hashes: `pathTrie` packs them into bytes and
+  doesn't hash the keys again. This composition covers a single fully revealed arena (no embedded
+  subtries), so it doesn't need the rayon hypothesis. It is not a proof of the parallel dispatcher.
 
 `update_leaves` is extracted with its loop body as `apply_leaf_update` (a `while` loop calling a
 helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).
-Still open: removals and branch collapse, and that the node states the drain leaves are the ones
-`root_spec` expects.
+Still open: removals and branch collapse.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.

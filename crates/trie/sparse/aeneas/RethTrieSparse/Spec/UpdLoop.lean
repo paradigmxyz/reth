@@ -196,16 +196,17 @@ theorem seek_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {P0
     (hfp0 : fp.nibbles.take base = P0) (hbL : base ≤ fp.nibbles.length) :
     arena.cursor.ArenaCursor.seek c a fp ⦃ r => LInv r.2.2 root base L P0 r.2.1 t ∧ r.2.1.path = fp ∧
       r.2.2.nodes.val.length = a.nodes.val.length ∧
+      (CacheInv a c.stack.val → CacheInv r.2.2 r.2.1.stack.val) ∧
       ∃ e, r.2.1.stack.val.getLast? = some e ∧ SeekOut r.2.2 fp.nibbles r.1 e ⦄ := by
   have hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles :=
     commonPrefix_ge _ _ _ hI.sinv.base_le hbL (by rw [hI.pre, hfp0])
   apply spec_mono (seek_spec a hI.wf hI.seekok root base c fp hI.sinv hbase)
-  rintro ⟨res, c', a'⟩ ⟨hwf, hok, hss, hsinv, hpath, e, hl, hout⟩
+  rintro ⟨res, c', a'⟩ ⟨hwf, hok, hss, hsinv, hpath, moves, e, hl, hout⟩
   simp only at hwf hok hss hsinv hpath hl hout ⊢
   obtain ⟨f, ht⟩ := hI.den
   refine ⟨⟨hwf, hok, hss.uniqParent hI.uniq, hss.childNodup hI.nodup, fun p hp => hI.free p (hss.childOf hp),
     fun w s hw => ?_, by rw [hpath]; exact hsinv, by rw [hpath]; exact hfp0,
-    ⟨f, by rw [hss.subtreeAt_eq]; exact ht⟩, hI.canon, hI.keys⟩, hpath, hss.length, e, hl, hout⟩
+    ⟨f, by rw [hss.subtreeAt_eq]; exact ht⟩, hI.canon, hI.keys⟩, hpath, hss.length, fun h => (moves.cache hI.uniq h).2, e, hl, hout⟩
   obtain ⟨s', h⟩ := hss.empty hw
   exact hI.emp w s' h
 
@@ -214,7 +215,8 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
     (hL : fp.nibbles.length = L) (res : arena.cursor.SeekResult) (e : Entry) (hl : c.stack.val.getLast? = some e)
     (hout : SeekOut a fp.nibbles res e) (hcap : a.nodes.val.length + 3 ≤ TAG) (value : Slice U8)
     (hv : value.val ≠ []) :
-    arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value res ⦃ r => ∃ t',
+    arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value res ⦃ r =>
+      (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ∧ ∃ t',
       LInv r.2.1 r.2.2.2 base L P0 r.2.2.1 t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
       r.2.1.nodes.val.length ≤ a.nodes.val.length + 3 ⦄ := by
   obtain ⟨f, ht⟩ := hI.den
@@ -235,7 +237,7 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
       refine spec_mono (spec_and (spec_and (upsert_empty_root a hI.wf root base c fp hsinv e hl hout hnoE ht value hv)
         (upsert_empty_inv a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv e hl hout hnoE hI.free ht value hv))
         (upsert_empty_sinv a hI.wf root base c fp hsinv hpath e hl hout hnoE ht value hv)) ?_
-      rintro ⟨res', a', c', root'⟩ ⟨⟨⟨hc', hr', hwf', -, hlen', ⟨v2, k, hv2, -, hview⟩, g, t', h1, h2, -⟩,
+      rintro ⟨res', a', c', root'⟩ ⟨⟨⟨hc', hr', hwf', hbl, hlen', ⟨v2, k, hv2, -, hview⟩, g, t', h1, h2, -⟩,
         hok', hU', hnd', hfree'⟩, hsinv', hpath', -⟩
       simp only at hc' hr' hwf' hlen' hview h1 hok' hU' hnd' hfree' hsinv' hpath' ⊢
       subst hc' hr'
@@ -243,6 +245,13 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
         obtain ⟨G, rfl⟩ := subtreeAt_pos h1
         unfold subtreeAt at h1; rw [hview, Function.update_self] at h1
         simp only [Option.some.injEq] at h1; exact h1.symm
+      constructor
+      · intro hcache hvlen
+        have hlast : c'.stack.val.getLast? = some e0 := by simp [hst]
+        have hEdit : Edit a e0.index.val (nodesView a') (· = e0.index.val) := by
+          rw [h0i, hview]
+          exact .start (.leaf (by rw [hv2]; exact hvlen) _)
+        exact hEdit.in_place hcache hsinv.chain hlast (by rw [h0i, hview]; simp) hbl
       refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => hI.emp w s ?_, by rw [hpath']; exact hsinv',
         by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr ?_, hku h2⟩, h2, by omega⟩
       · rw [hview] at hw; exact empty_of_update (fun _ h => by cases h) hw
@@ -269,10 +278,16 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
         (upsert_revealed_root a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv e hl hout hnoE ht value hv))
         (upsert_revealed_inv a hI.wf hI.seekok hI.uniq hI.nodup root c fp e hl hout hI.free value))
         (upsert_revealed_sinv a hI.wf root base c fp hsinv hpath e hl hout value)) ?_
-      rintro ⟨res', a', c', root'⟩ ⟨⟨⟨⟨hc', hr', -, -, hlen', v2, -, hview⟩, hwf', g, t', h1, h2, h3⟩,
+      rintro ⟨res', a', c', root'⟩ ⟨⟨⟨⟨hc', hr', -, hbl, hlen', v2, hv2, hview⟩, hwf', g, t', h1, h2, h3⟩,
         hok', hU', hnd', hfree'⟩, hsinv', hpath', -⟩
       simp only at hc' hr' hlen' hview hwf' h1 hok' hU' hnd' hfree' hsinv' hpath' ⊢
       subst hc' hr'
+      constructor
+      · intro hcache hvlen
+        have hEdit : Edit a e.index.val (nodesView a') (· = e.index.val) := by
+          rw [hview]
+          exact .start (.leaf (by rw [hv2]; exact hvlen) _)
+        exact hEdit.in_place hcache hsinv.chain hl (by rw [hview]; simp) hbl
       refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
         by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr (h3 hcan), hku h2⟩, h2, by omega⟩
       rw [hview] at hw
@@ -283,17 +298,17 @@ theorem upsert_linv {a : Arena} {root : arena.node_arena.Index} {base L : Nat} {
         intro k r s h; rw [hn] at h; exact hb k r s (Option.some.inj h)
       refine spec_mono (upsert_diverged_canon a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv hpath e hl
         hout hnoE hguard hcap hI.free hneA ht hcan hkl value hv) ?_
-      rintro ⟨res', a', c', root'⟩ ⟨⟨hwf', g, t', h1, h2, h3, h4⟩, hok', hU', hnd', hfree', hsinv', hpath', hlen', hne'⟩
+      rintro ⟨res', a', c', root'⟩ ⟨⟨hwf', g, t', h1, h2, h3, h4⟩, hok', hU', hnd', hfree', hsinv', hpath', hlen', hne', hcache⟩
       simp only at hwf' h1 hok' hU' hnd' hfree' hsinv' hpath' hlen' hne' ⊢
-      exact ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => absurd hw (hne' w s), by rw [hpath']; exact hsinv',
+      exact ⟨hcache, t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => absurd hw (hne' w s), by rw [hpath']; exact hsinv',
         by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr h3, hL ▸ h4⟩, h2, hlen'⟩
     | NoChild nib =>
       refine spec_mono (upsert_nochild_root a hI.wf hI.seekok hI.uniq hI.nodup root base c fp hsinv hpath e hl nib
         hout hnoE (Or.inr (by omega)) hI.free ht value hv) ?_
-      rintro ⟨res', a', c', root'⟩ ⟨hr', hwf', hok', hU', hnd', hfree', ⟨hsinv', hpath'⟩, hlen', hemp', g, t', h1, h2, h3⟩
+      rintro ⟨res', a', c', root'⟩ ⟨hr', hwf', hok', hU', hnd', hfree', ⟨hsinv', hpath'⟩, hlen', hemp', hcache, g, t', h1, h2, h3⟩
       simp only at hr' hwf' hok' hU' hnd' hfree' hsinv' hpath' hlen' hemp' h1 ⊢
       subst hr'
-      refine ⟨t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
+      refine ⟨hcache, t', ⟨hwf', hok', hU', hnd', hfree', fun w s hw => ?_, by rw [hpath']; exact hsinv',
         by rw [hpath']; exact hpre, ⟨g, h1⟩, Or.inr (h3 hcan), hku h2⟩, h2, by omega⟩
       obtain ⟨s', h⟩ := hemp' w s hw
       exact absurd h (hneA w s')
@@ -305,6 +320,9 @@ def UpdOf : traits.LeafUpdate → List (Fin 16) → ATrie → ATrie → Prop
   | .Touched, _, t, t' => t' = t
   | .Changed v, k, t, t' => Upd t t' k (model.toBytes v.val)
 
+/-- A Changed value fits the encoder's RLP length bound. -/
+def ValueFits (upd : traits.LeafUpdate) : Prop := ∀ v, upd = .Changed v → v.val.length < 2 ^ 30
+
 /-- One key of update_leaves: apply_leaf_update keeps LInv and applies the update to the trie,
 for a Touched update or a Changed one with a nonempty value. -/
 theorem apply_leaf_update_spec (S : arena.ArenaSparseSubtrie) {base L : Nat} {P0 : List (Fin 16)} {t : ATrie}
@@ -315,11 +333,13 @@ theorem apply_leaf_update_spec (S : arena.ArenaSparseSubtrie) {base L : Nat} {P0
     (hcap : S.arena.nodes.val.length + 3 ≤ TAG) :
     arena.ArenaSparseSubtrie.apply_leaf_update S idx key fp upd ⦃ S' =>
       S'.path = S.path ∧ S'.required_proofs = S.required_proofs ∧
+      S'.buffers.updates = S.buffers.updates ∧
+      (CacheInv S.arena S.buffers.cursor.stack.val → ValueFits upd → CacheInv S'.arena S'.buffers.cursor.stack.val) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 ∧
       ∃ t', LInv S'.arena S'.root base L P0 S'.buffers.cursor t' ∧ UpdOf upd (fp.nibbles.drop base) t t' ⦄ := by
   unfold arena.ArenaSparseSubtrie.apply_leaf_update
   apply spec_bind (seek_linv hI fp hfp0 (by omega))
-  rintro ⟨res, ac, na⟩ ⟨hI1, hpath, hlen, e, hl, hout⟩
+  rintro ⟨res, ac, na⟩ ⟨hI1, hpath, hlen, hseek, e, hl, hout⟩
   simp only at hI1 hpath hlen hl hout ⊢
   have hres := hI1.result (by rw [hpath]; exact hL) hl (by rw [hpath]; exact hout)
   have hcap' : na.nodes.val.length + 3 ≤ TAG := by omega
@@ -334,7 +354,7 @@ theorem apply_leaf_update_spec (S : arena.ArenaSparseSubtrie) {base L : Nat} {P0
     cases upd with
     | Touched =>
       rw [spec_ok]
-      refine ⟨rfl, rfl, ?_, t, hI1, rfl⟩
+      refine ⟨rfl, rfl, rfl, fun h _ => hseek h, ?_, t, hI1, rfl⟩
       show na.nodes.val.length ≤ S.arena.nodes.val.length + 3
       omega
     | Changed v =>
@@ -344,11 +364,11 @@ theorem apply_leaf_update_spec (S : arena.ArenaSparseSubtrie) {base L : Nat} {P0
       simp only [alloc.vec.Vec.is_empty, alloc.vec.Vec.length, hv0, decide_false, bind_ok, Bool.false_eq_true,
         ↓reduceIte]
       apply spec_bind (upsert_linv hI1 fp hpath hL _ e hl hout hcap' (alloc.vec.Vec.deref v) (hd ▸ hv))
-      rintro ⟨⟨r0, deltas⟩, na1, ac1, i⟩ ⟨t', hI', hu, hlen'⟩
+      rintro ⟨⟨r0, deltas⟩, na1, ac1, i⟩ ⟨hcache, t', hI', hu, hlen'⟩
       simp only at hI' hlen'
       rw [hd] at hu
       simp only [uncurry_apply_pair, lift, bind_ok, spec_ok]
-      refine ⟨rfl, rfl, ?_, t', hI', hu⟩
+      refine ⟨rfl, rfl, rfl, fun h hvf => hcache (hseek h) (by rw [hd]; exact hvf v rfl), ?_, t', hI', hu⟩
       show na1.nodes.val.length ≤ S.arena.nodes.val.length + 3
       omega
 
@@ -393,16 +413,21 @@ theorem update_leaves_loop_spec (S : arena.ArenaSparseSubtrie) (us : Slice UEntr
     (hcap : S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ≤ TAG) :
     arena.ArenaSparseSubtrie.update_leaves_loop S us i0 ⦃ S' =>
       S'.path = S.path ∧ S'.required_proofs = S.required_proofs ∧
+      S'.buffers.updates = S.buffers.updates ∧
+      (CacheInv S.arena S.buffers.cursor.stack.val → (∀ x ∈ us.val, ValueFits x.2.2) →
+        CacheInv S'.arena S'.buffers.cursor.stack.val) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
       ∃ t', LInv S'.arena S'.root base L P0 S'.buffers.cursor t' ∧ UpdsOf base us.val t0 t' ⦄ := by
   unfold arena.ArenaSparseSubtrie.update_leaves_loop
   apply loop.spec_decr_nat (fun x => us.val.length - x.2.val)
     (fun x => i0.val ≤ x.2.val ∧ x.2.val ≤ us.val.length ∧ x.1.path = S.path ∧
-      x.1.required_proofs = S.required_proofs ∧
+      x.1.required_proofs = S.required_proofs ∧ x.1.buffers.updates = S.buffers.updates ∧
+      (CacheInv S.arena S.buffers.cursor.stack.val → (∀ y ∈ us.val, ValueFits y.2.2) →
+        CacheInv x.1.arena x.1.buffers.cursor.stack.val) ∧
       x.1.arena.nodes.val.length + 3 * (us.val.length - x.2.val) ≤ S.arena.nodes.val.length + 3 * (us.val.length - i0.val) ∧
       ∃ t, LInv x.1.arena x.1.root base L P0 x.1.buffers.cursor t ∧ UpdsOf base (us.val.take x.2.val) t0 t)
-  · rintro ⟨T, i⟩ ⟨hle, hi, hp, hr, hlen, t, hT, hUt⟩
-    simp only at hle hi hp hr hlen hT hUt
+  · rintro ⟨T, i⟩ ⟨hle, hi, hp, hr, hbuf, hcache, hlen, t, hT, hUt⟩
+    simp only at hle hi hp hr hbuf hcache hlen hT hUt
     unfold arena.ArenaSparseSubtrie.update_leaves_loop.body
     dsimp only
     by_cases hlt : i.val < us.val.length
@@ -413,19 +438,20 @@ theorem update_leaves_loop_spec (S : arena.ArenaSparseSubtrie) (us : Slice UEntr
       obtain ⟨key, fp, upd⟩ := x
       obtain ⟨h0, hL, hv⟩ := hok _ hmem
       apply spec_bind (apply_leaf_update_spec T hT i key fp h0 hL hbL upd hv (by omega))
-      rintro T' ⟨hp', hr', hlen', t', hT', hU'⟩
+      rintro T' ⟨hp', hr', hbuf', hcache', hlen', t', hT', hU'⟩
       obtain ⟨y, hy, hyv⟩ := usize_add_one i (by have := us.property; have := usize_max_lt_size; omega)
       rw [hy, bind_ok, spec_ok]
       dsimp only
       rw [hyv]
-      refine ⟨⟨by omega, by omega, hp'.trans hp, hr'.trans hr, by omega, t', hT', ?_⟩, by omega⟩
+      refine ⟨⟨by omega, by omega, hp'.trans hp, hr'.trans hr, hbuf'.trans hbuf,
+        fun h hvs => hcache' (hcache h hvs) (hvs _ hmem), by omega, t', hT', ?_⟩, by omega⟩
       rw [List.take_succ, List.getElem?_eq_getElem hlt, hx]
       exact UpdsOf.snoc hUt hU'
     · rw [if_neg (by rw [UScalar.lt_equiv, Slice.len_val]; exact hlt), spec_ok]
       have he : i.val = us.val.length := by omega
       rw [he, List.take_length] at hUt
-      exact ⟨hp, hr, by omega, t, hT, hUt⟩
-  · exact ⟨le_refl _, hi0, rfl, rfl, le_refl _, ti, hI, hU⟩
+      exact ⟨hp, hr, hbuf, hcache, by omega, t, hT, hUt⟩
+  · exact ⟨le_refl _, hi0, rfl, rfl, rfl, fun h _ => h, le_refl _, ti, hI, hU⟩
 
 /-! ## Draining the cursor -/
 
@@ -433,13 +459,13 @@ theorem drain_loop_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.
     (c : Cursor) (hinv : SInv a root base c.path.nibbles c.stack.val) (hnp : c.needs_pop = false) :
     arena.cursor.ArenaCursor.drain_loop c a ⦃ r =>
       SInv r.2.2.2 root base c.path.nibbles r.1.val ∧ r.2.1 = c.path ∧ Wf r.2.2.2 ∧ SeekOK r.2.2.2 ∧
-        SameShape a r.2.2.2 ∧ r.1.val.length = 1 ⦄ := by
+        SameShape a r.2.2.2 ∧ r.1.val.length = 1 ∧ StackMoves a c.stack.val r.2.2.2 r.1.val ⦄ := by
   unfold arena.cursor.ArenaCursor.drain_loop
   apply loop.spec_decr_nat (fun x => x.1.stack.val.length)
     (fun x => SInv x.2 root base c.path.nibbles x.1.stack.val ∧ x.1.path = c.path ∧ x.1.needs_pop = false ∧
-      Wf x.2 ∧ SeekOK x.2 ∧ SameShape a x.2)
-  · rintro ⟨c', a'⟩ ⟨hi, hp, hn0, hw, hk, hs⟩
-    simp only at hi hp hn0 hw hk hs
+      Wf x.2 ∧ SeekOK x.2 ∧ SameShape a x.2 ∧ StackMoves a c.stack.val x.2 x.1.stack.val)
+  · rintro ⟨c', a'⟩ ⟨hi, hp, hn0, hw, hk, hs, moves⟩
+    simp only at hi hp hn0 hw hk hs moves
     unfold arena.cursor.ArenaCursor.drain_loop.body
     dsimp only
     obtain ⟨e, hl⟩ := hi.last
@@ -455,29 +481,31 @@ theorem drain_loop_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.
         have hc : SChain a' c.path.nibbles (es ++ [e]) := hes ▸ hi.chain
         obtain ⟨nod, j, B, x, hnod, hj, hB, -⟩ := hc.last_link hp'
         exact ⟨nod, j, B, hnod, hj, hB⟩
-      obtain ⟨c'', a'', hpop, hst, hpath, hnp', hw', hs', -, -⟩ := cursor_pop_spec c' a' hw es e n hes hn hns hpar
+      obtain ⟨c'', a'', hpop, hst, hpath, hnp', hw', hs', clean, mark⟩ := cursor_pop_spec c' a' hw es e n hes hn hns hpar
       simp only [hpop, bind_ok]
       show spec (ok (ControlFlow.cont (c'', a''))) _
       rw [spec_ok]
-      refine ⟨⟨?_, by rw [hpath, hp], hnp', hw', hk.sameShape hs', hs.trans hs'⟩, ?_⟩
+      refine ⟨⟨?_, by rw [hpath, hp], hnp', hw', hk.sameShape hs', hs.trans hs', ?_⟩, ?_⟩
       · rw [hst]; exact ((hes ▸ hi : SInv a' root base c.path.nibbles (es ++ [e])).pop hne).sameShape hs'
+      · rw [hst]
+        exact StackMoves.of_pop (hes ▸ moves) hn (hes ▸ hi.chain : SChain a' c.path.nibbles (es ++ [e])) hne hs' clean mark
       · rw [hst, hes]; simp
     · rw [if_neg (by rw [GT.gt, UScalar.lt_equiv, alloc.vec.Vec.len_val]; simpa using hlen), spec_ok]
-      refine ⟨hi, hp, hw, hk, hs, ?_⟩
+      refine ⟨hi, hp, hw, hk, hs, ?_, moves⟩
       obtain ⟨e0, rest, h0, -, -⟩ := hi.bottom
       rw [h0] at hlen ⊢; simp only [List.length_cons] at hlen ⊢; omega
-  · exact ⟨hinv, rfl, hnp, hwf, hok, SameShape.refl a⟩
+  · exact ⟨hinv, rfl, hnp, hwf, hok, SameShape.refl a, .start⟩
 
 theorem drain_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (root : arena.node_arena.Index) (base : Nat)
     (c : Cursor) (hinv : SInv a root base c.path.nibbles c.stack.val) :
     arena.cursor.ArenaCursor.drain c a ⦃ r =>
       SInv r.2 root base c.path.nibbles r.1.stack.val ∧ r.1.path = c.path ∧ Wf r.2 ∧ SeekOK r.2 ∧
-        SameShape a r.2 ∧ r.1.stack.val.length = 1 ⦄ := by
+        SameShape a r.2 ∧ r.1.stack.val.length = 1 ∧ StackMoves a c.stack.val r.2 r.1.stack.val ⦄ := by
   unfold arena.cursor.ArenaCursor.drain
   apply spec_bind (drain_loop_spec a hwf hok root base { c with needs_pop := false } hinv rfl)
-  rintro ⟨v, n, b, a1⟩ ⟨hi, hp, hw, hk, hs, h1⟩
+  rintro ⟨v, n, b, a1⟩ ⟨hi, hp, hw, hk, hs, h1, moves⟩
   simp only [uncurry_apply_pair, spec_ok]
-  exact ⟨hi, hp, hw, hk, hs, h1⟩
+  exact ⟨hi, hp, hw, hk, hs, h1, moves⟩
 
 /-! ## update_leaves -/
 
@@ -524,6 +552,9 @@ theorem update_leaves_spec (S : arena.ArenaSparseSubtrie) {L : Nat} {t : ATrie}
     (hcap : S.arena.nodes.val.length + 3 * us.val.length ≤ TAG) :
     arena.ArenaSparseSubtrie.update_leaves S us ⦃ S' =>
       S'.path = S.path ∧ S'.required_proofs = S.required_proofs ∧
+      S'.buffers.updates = S.buffers.updates ∧
+      (SmallLeaves S.arena → CacheOK S.arena → (∀ x ∈ us.val, ValueFits x.2.2) →
+        SmallLeaves S'.arena ∧ CacheOK S'.arena) ∧
       S'.arena.nodes.val.length ≤ S.arena.nodes.val.length + 3 * us.val.length ∧
       ∃ t', AInv S'.arena S'.root S.path.nibbles.length L t' ∧ UpdsOf S.path.nibbles.length us.val t t' ⦄ := by
   unfold arena.ArenaSparseSubtrie.update_leaves
@@ -532,7 +563,7 @@ theorem update_leaves_spec (S : arena.ArenaSparseSubtrie) {L : Nat} {t : ATrie}
   · rename_i hemp
     have hnil : us.val = [] := by simpa [Slice.length] using hemp
     rw [spec_ok]
-    exact ⟨rfl, rfl, by omega, t, hA, by rw [hnil]; rfl⟩
+    exact ⟨rfl, rfl, rfl, fun hs hc _ => ⟨hs, hc⟩, by omega, t, hA, by rw [hnil]; rfl⟩
   · obtain ⟨c', e, hrs, hst, hei, hplen, -, hcp, -⟩ := cursor_reset_spec S.buffers.cursor S.arena S.root S.path
     rw [hrs, bind_ok]
     have hsinv : SInv S.arena S.root S.path.nibbles.length c'.path.nibbles c'.stack.val := by
@@ -543,11 +574,14 @@ theorem update_leaves_spec (S : arena.ArenaSparseSubtrie) {L : Nat} {t : ATrie}
     apply spec_bind (update_leaves_loop_spec (arena.ArenaSparseSubtrie.mk S.arena S.root S.path
       { S.buffers with cursor := c' } S.required_proofs S.num_leaves S.num_dirty_leaves) us 0#usize (t0 := t) hbL hok
       (by simp) hI (by simp [UpdsOf]) (by simpa using hcap))
-    rintro S2 ⟨hp, hr, hlen, t', hI', hU⟩
+    rintro S2 ⟨hp, hr, hbuf, hcache, hlen, t', hI', hU⟩
     apply spec_bind (drain_spec S2.arena hI'.wf hI'.seekok S2.root _ S2.buffers.cursor hI'.sinv)
-    rintro ⟨ac1, na⟩ ⟨-, -, hw, -, hs, -⟩
+    rintro ⟨ac1, na⟩ ⟨hstack, -, hw, -, hs, hl, moves⟩
     simp only [uncurry_apply_pair, spec_ok]
-    simp only at hp hr hlen hw hs
-    refine ⟨hp, hr, by show na.nodes.val.length ≤ _; rw [hs.length]; simpa using hlen, t', hI'.ainv.sameShape hs hw, hU⟩
+    simp only at hp hr hbuf hcache hlen hw hs hstack hl moves
+    refine ⟨hp, hr, hbuf, ?_, by show na.nodes.val.length ≤ _; rw [hs.length]; simpa using hlen, t', hI'.ainv.sameShape hs hw, hU⟩
+    intro hsmall hvalid hfit
+    have hci := (moves.cache hI'.uniq (hcache ⟨hsmall, hvalid.pending _⟩ hfit)).2
+    exact ⟨hci.1, hci.2.finish hstack hl (hI'.ainv.sameShape hs hw).free⟩
 
 end reth_trie_sparse.spec

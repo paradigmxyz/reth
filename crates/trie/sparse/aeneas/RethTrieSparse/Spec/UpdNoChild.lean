@@ -1,4 +1,4 @@
-import RethTrieSparse.Spec.UpdInv
+import RethTrieSparse.Spec.UpdCache
 
 /-! # Leaf updates on the arena: a new child in an empty branch slot
 
@@ -390,17 +390,6 @@ theorem seekOK_nochild {a a3 : Arena} (hok : SeekOK a) {ei j z : arena.node_aren
   · obtain ⟨m, hm⟩ := (g4 B' hB').2 c hc hcT
     exact hocc _ _ hm
 
-theorem branchIdx_step {a : Arena} {i j : arena.node_arena.Index} {nod : Node}
-    (hn : nodesView a i.val = some nod) (hj : branchIdxOf nod i = some j) :
-    i.val = j.val ∨ ChildOf a i.val j.val := by
-  rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k, c, s, rfl⟩
-  · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj; exact Or.inl rfl
-  · cases c with
-    | Blinded r => simp [branchIdxOf] at hj
-    | Revealed j0 =>
-      simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
-      exact Or.inr (Or.inl ⟨k, j0, s, hn, rfl⟩)
-
 theorem agree_children {a a3 : Arena} (hok : SeekOK a) {ei j z : arena.node_arena.Index} {nod : Node}
     {B : BranchData} (hn : nodesView a ei.val = some nod) (hj : branchIdxOf nod ei = some j)
     (hB : nodesView a j.val = some (.Branch B)) {g : Nat} {tj : ATrie} (htj : subtreeAt g a j = some tj)
@@ -437,6 +426,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
         (SInv r.2.1 root base fp.nibbles r.2.2.1.stack.val ∧ r.2.2.1.path = fp) ∧
         r.2.1.nodes.val.length ≤ a.nodes.val.length + 1 ∧
         (∀ w s, nodesView r.2.1 w = some (.EmptyRoot s) → ∃ s', nodesView a w = some (.EmptyRoot s')) ∧
+        (CacheInv a c.stack.val → value.val.length < 2 ^ 30 → CacheInv r.2.1 r.2.2.1.stack.val) ∧
         ∃ g t', subtreeAt g r.2.1 root = some t' ∧ Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧
         (Canonical t → Canonical t') ⦄ := by
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, rfl, htb⟩ := hout
@@ -492,7 +482,7 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   have hlen : (childrenOf B2).length = popcount16 (maskOf B2) := by
     rw [hmB2, hcB2]; exact ((hok _ _ hB).2.2.2 B rfl).1
   have htb2 : (maskOf B2).testBit x.val = false := by rw [hmB2]; exact htb
-  obtain ⟨B3, hsc, hm3, hc3, -, -⟩ := set_child_spec B2 x htb2 hlen z
+  obtain ⟨B3, hsc, hm3, hc3, hdirty3, -⟩ := set_child_spec B2 x htb2 hlen z
   obtain ⟨hwf3, hview3, hbl3⟩ := hback3 B3 hwf2
   rw [hins, bind_ok]
   show spec (do
@@ -613,14 +603,14 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
   have hbase : base ≤ model.commonPrefix c.path.nibbles fp.nibbles := by
     rw [hpath, commonPrefix_self]; exact hinv.base_le
   apply spec_bind (seek_spec _ hwf3 hok3 root base c fp hinv3 hbase)
-  rintro ⟨res, c', a4⟩ ⟨hwf4, hok4, hss4, hinv4, hpath4, -⟩
+  rintro ⟨res, c', a4⟩ ⟨hwf4, hok4, hss4, hinv4, hpath4, moves, -⟩
   show spec (ok _) _
   rw [spec_ok]
   obtain ⟨g, t', h1, h2, h3⟩ := hroot.1
   obtain ⟨hU3, hnd3, hcz⟩ := inv_nochild hok hU hnd hview hzfree hzT hn hj hB hrk hc3
   have hrz : root.val ≠ z.val := by
     intro h; apply subtreeAt_ne_none ht; rw [h]; exact hzfree
-  refine ⟨rfl, hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, ⟨hinv4, hpath4⟩, ?_, fun w s hw => ?_, g, t', ?_, h2, h3⟩
+  refine ⟨rfl, hwf4, hok4, hss4.uniqParent hU3, hss4.childNodup hnd3, fun p hp => ?_, ⟨hinv4, hpath4⟩, ?_, fun w s hw => ?_, ?_, g, t', ?_, h2, h3⟩
   · rcases hcz p _ (hss4.childOf hp) with h | h
     · exact hroot' p h
     · exact hrz h
@@ -633,6 +623,19 @@ theorem upsert_nochild_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uniq
       intro s h; rcases hkind with ⟨b, rfl⟩ | ⟨k, ch, s0, rfl⟩ <;> simp [withState] at h
     exact ⟨s', empty_of_update (fun _ h => by cases h) (empty_of_update hns
       (empty_of_update (fun _ h => by cases h) hw'))⟩
+  · intro hI hvlen
+    refine (moves.cache hU3 ?_).2
+    have hv2len : v2.val.length < 2 ^ 30 := by rw [hv2] at hvlen; exact hvlen
+    have hEdit : Edit a e.index.val (nodesView (back3 B3))
+        (fun w => w = j.val ∨ w = z.val ∨ w = e.index.val) := by
+      rw [hview, Function.update_comm hze]
+      refine (((Edit.start (.mark hj)).write (fun p hp => absurd hzfree (child_occ hok hp))
+        (.leaf hv2len _)).write ?_ (.branch hdirty3))
+      intro p hp
+      rcases hej with heq | hchild
+      · exact .inl heq.symm
+      · exact .inr (.inr (hU _ _ _ hp hchild))
+    exact hEdit.in_place hI hinv.chain hl (by obtain ⟨_, hh⟩ := hocc3 _ _ hn; rw [hh]; simp) hbA
   rw [hss4.subtreeAt_eq]; exact h1
 
 end reth_trie_sparse.spec
