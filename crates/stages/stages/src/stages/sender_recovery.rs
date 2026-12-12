@@ -10,8 +10,9 @@ use reth_db_api::{cursor::DbCursorRW, table::Value, tables, transaction::DbTxMut
 use reth_primitives_traits::FastInstant as Instant;
 use reth_primitives_traits::{GotExpected, NodePrimitives, SignedTransaction};
 use reth_provider::{
-    BlockReader, DBProvider, EitherWriter, HeaderProvider, ProviderError, PruneCheckpointReader,
-    PruneCheckpointWriter, StaticFileProviderFactory, StatsReader, StorageSettingsCache,
+    BlockReader, DBProvider, EitherWriter, EitherWriterDestination, HeaderProvider, ProviderError,
+    PruneCheckpointReader, PruneCheckpointWriter, StaticFileProviderFactory, StatsReader,
+    StorageSettingsCache,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -101,22 +102,52 @@ where
             .flatten() &&
             target_prunable_block > input.checkpoint().block_number
         {
-            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
+            // A jar that already has a tx range accepts only the next tx number.
+            // `prune_static_files` checkpoints the last deleted jar, not a block in the middle of
+            // a jar that still has rows. Fast-forwarding past that tip, while the next block stays
+            // in the same jar, skips tx numbers. `PruneMode::Full` does not append.
+            let mut skip_to = target_prunable_block;
+            if !prune_mode.is_full() && EitherWriterDestination::senders(provider).is_static_file()
+            {
+                let static_files = provider.static_file_provider();
+                if let Some(tip) = static_files
+                    .get_highest_static_file_block(StaticFileSegment::TransactionSenders) &&
+                    static_files
+                        .get_highest_static_file_tx(StaticFileSegment::TransactionSenders)
+                        .is_some() &&
+                    target_prunable_block > tip &&
+                    static_files.find_fixed_range(StaticFileSegment::TransactionSenders, tip) ==
+                        static_files.find_fixed_range(
+                            StaticFileSegment::TransactionSenders,
+                            target_prunable_block.saturating_add(1),
+                        )
+                {
+                    skip_to = tip;
+                }
+            }
 
-            if provider.get_prune_checkpoint(PruneSegment::SenderRecovery)?.is_none() {
-                let target_prunable_tx_number = provider
-                    .block_body_indices(target_prunable_block)?
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
-                    .last_tx_num();
+            if skip_to > input.checkpoint().block_number {
+                input.checkpoint = Some(StageCheckpoint::new(skip_to));
 
-                provider.save_prune_checkpoint(
-                    PruneSegment::SenderRecovery,
-                    PruneCheckpoint {
-                        block_number: Some(target_prunable_block),
-                        tx_number: Some(target_prunable_tx_number),
-                        prune_mode,
-                    },
-                )?;
+                // Only a range this stage does not write is already pruned. Clamping leaves the
+                // rows in the jar, and a checkpoint here would make the pruner skip them.
+                if skip_to == target_prunable_block &&
+                    provider.get_prune_checkpoint(PruneSegment::SenderRecovery)?.is_none()
+                {
+                    let target_prunable_tx_number = provider
+                        .block_body_indices(target_prunable_block)?
+                        .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
+                        .last_tx_num();
+
+                    provider.save_prune_checkpoint(
+                        PruneSegment::SenderRecovery,
+                        PruneCheckpoint {
+                            block_number: Some(target_prunable_block),
+                            tx_number: Some(target_prunable_tx_number),
+                            prune_mode,
+                        },
+                    )?;
+                }
             }
         }
 
@@ -650,6 +681,110 @@ mod tests {
             .static_file_provider()
             .get_highest_static_file_block(StaticFileSegment::TransactionSenders);
         assert_eq!(Some(target), highest_block);
+    }
+
+    /// A distance prune whose fast-forward stays inside the current senders jar must keep
+    /// appending at the next tx number. The jar already ends at `senders_tip`, and `target -
+    /// distance + 1` is still in that jar, so skipping to `target - distance` would append a later
+    /// tx and `append_with_tx_number` would return `UnexpectedStaticFileTxNumber` on every start.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_fast_forward_within_existing_senders_segment() {
+        // C, D, T. Default static files hold 500_000 blocks, so every block is in jar 0.
+        let (senders_tip, distance, target) = (50, 20, 100);
+        let mut rng = generators::rng();
+        let runner = SenderRecoveryTestRunner::default();
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+
+        // Genesis has no txs. Blocks 1..=T have one each, so the first pass leaves a non-empty
+        // senders jar ending at C.
+        let blocks = (0..=target)
+            .map(|number| {
+                random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(B256::ZERO),
+                        tx_count: Some(u8::from(number > 0)),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        runner
+            .db
+            .insert_blocks(blocks.iter(), StorageKind::Static)
+            .expect("failed to insert blocks");
+
+        let run = |prune_mode, input| {
+            let provider = runner.db.factory.database_provider_rw().expect("provider");
+            let mut stage = SenderRecoveryStage { commit_threshold: u64::MAX, prune_mode };
+            let result = stage.execute(&provider, input)?;
+            provider.commit().expect("commit");
+            Ok::<_, StageError>(result)
+        };
+
+        let first = run(
+            None,
+            ExecInput { target: Some(senders_tip), checkpoint: Some(StageCheckpoint::new(0)) },
+        );
+        assert_matches!(
+            first,
+            Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == senders_tip
+        );
+
+        let static_files = runner.db.factory.static_file_provider();
+        let tip_tx = static_files
+            .get_highest_static_file_tx(StaticFileSegment::TransactionSenders)
+            .expect("senders jar has rows");
+        assert_eq!(
+            static_files.get_highest_static_file_block(StaticFileSegment::TransactionSenders),
+            Some(senders_tip)
+        );
+
+        // T - D = 80, still inside the jar that ends at C. The next recovered block is 81.
+        let second = run(
+            Some(PruneMode::Distance(distance)),
+            ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(senders_tip)) },
+        );
+        assert_matches!(
+            second,
+            Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == target
+        );
+
+        let provider = runner.db.factory.provider().expect("provider");
+        let next_tx = provider
+            .block_body_indices(senders_tip + 1)
+            .expect("body indices")
+            .expect("block after the senders tip")
+            .first_tx_num();
+        // The row the broken fast-forward skipped is the next tx after C.
+        assert_eq!(next_tx, tip_tx + 1);
+        let expected_sender =
+            blocks[(senders_tip + 1) as usize].body().transactions[0].recover_signer().unwrap();
+        assert_eq!(provider.transaction_sender(next_tx).unwrap(), Some(expected_sender));
+
+        let last_tx = provider
+            .block_body_indices(target)
+            .expect("body indices")
+            .expect("target block")
+            .last_tx_num();
+        assert_eq!(
+            runner
+                .db
+                .factory
+                .static_file_provider()
+                .get_highest_static_file_block(StaticFileSegment::TransactionSenders),
+            Some(target)
+        );
+        assert_eq!(
+            runner
+                .db
+                .factory
+                .static_file_provider()
+                .get_highest_static_file_tx(StaticFileSegment::TransactionSenders),
+            Some(last_tx)
+        );
     }
 
     /// Execute the stage twice with input range that exceeds the commit threshold
