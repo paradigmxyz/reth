@@ -1,5 +1,6 @@
 use crate::{
-    BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt, StreamBackfillJob, WalHandle,
+    event::RevertReceiptKind, BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt,
+    StreamBackfillJob, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -376,7 +377,7 @@ where
     E: ConfigureEvm,
 {
     /// Creates a new [`ExExNotificationsWithHead`].
-    const fn new(
+    fn new(
         node_head: BlockNumHash,
         provider: P,
         evm_config: E,
@@ -384,6 +385,7 @@ where
         wal_handle: WalHandle<E::Primitives>,
         exex_head: ExExHead,
     ) -> Self {
+        notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
         Self {
             initial_local_head: node_head,
             provider,
@@ -412,10 +414,14 @@ where
         self
     }
 
-    /// Drops the notifications buffered during backfill, acknowledging them to the manager.
+    /// Drops the notifications buffered during backfill and an unfinished head check,
+    /// acknowledging them to the manager.
     ///
     /// Called when the stream is reconfigured, which discards its state.
     fn drop_pending_notifications(&mut self) {
+        if self.pending_check_canonical {
+            self.notifications.send_receipt(RevertReceiptKind::Received);
+        }
         for notification in self.pending_notifications.drain(..) {
             self.notifications.acknowledge(&notification);
         }
@@ -584,9 +590,15 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
     /// Must be called once for every received notification, when the stream yields it to the
     /// `ExEx`, skips it or drops it, so that the receipt precedes the `ExEx`'s next events.
     fn acknowledge(&self, notification: &ExExNotification<N>) {
+        if notification.reverted_chain().is_some() {
+            self.send_receipt(RevertReceiptKind::Received);
+        }
+    }
+
+    // Sends a receipt if the manager tracks them.
+    fn send_receipt(&self, kind: RevertReceiptKind) {
         if let Some(events) = &self.revert_receipts &&
-            notification.reverted_chain().is_some() &&
-            events.send(ExExEvent::RevertReceived(RevertReceipt(()))).is_err()
+            events.send(ExExEvent::RevertReceived(RevertReceipt(kind))).is_err()
         {
             debug!(target: "exex::notifications", "ExEx manager is gone, revert receipt not sent");
         }
@@ -610,6 +622,7 @@ where
             }
 
             // ExEx head is on the canonical chain, we no longer need to check it
+            this.notifications.send_receipt(RevertReceiptKind::Received);
             this.pending_check_canonical = false;
         }
 
@@ -1028,10 +1041,22 @@ mod tests {
             panic!("expected the backfill of A2")
         };
         assert_eq!(new.tip().num_hash(), a2.num_hash());
+        // Only the finished head check is acknowledged so far.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
         assert!(events_rx.try_recv().is_err());
         // The revert is acknowledged once it is yielded from the buffer.
         assert_eq!(notifications.next().await.transpose()?, Some(revert));
-        assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(())));
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -1074,6 +1099,14 @@ mod tests {
                 notifications.next().await.transpose()?,
                 Some(ExExNotification::ChainCommitted { .. })
             ));
+            assert_eq!(
+                events_rx.try_recv()?,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+            );
+            assert_eq!(
+                events_rx.try_recv()?,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            );
             assert!(events_rx.try_recv().is_err());
 
             match reconfiguration {
@@ -1083,9 +1116,26 @@ mod tests {
             }
             assert_eq!(
                 events_rx.try_recv(),
-                Ok(ExExEvent::RevertReceived(RevertReceipt(()))),
+                Ok(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))),
                 "{reconfiguration}"
             );
+            // A new head starts a new head check.
+            if reconfiguration != "set_without_head" {
+                assert_eq!(
+                    events_rx.try_recv(),
+                    Ok(ExExEvent::RevertReceived(RevertReceipt(
+                        RevertReceiptKind::HeadCheckStarted
+                    ))),
+                    "{reconfiguration}"
+                );
+                // Discarding the new head before polling must also finish its check.
+                notifications.set_without_head();
+                assert_eq!(
+                    events_rx.try_recv()?,
+                    ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+                );
+            }
+            assert!(events_rx.try_recv().is_err(), "{reconfiguration}");
         }
 
         Ok(())
@@ -1169,8 +1219,21 @@ mod tests {
         stream.notifications.revert_receipts = Some(events_tx);
         let yielded = stream.with_head(ExExHead { block: exex_head }).try_collect().await?;
 
+        // The head check completes before the stream handles the queued notifications.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
         let mut receipts = 0;
-        while events_rx.try_recv().is_ok() {
+        while let Ok(event) = events_rx.try_recv() {
+            assert_eq!(
+                event,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            );
             receipts += 1;
         }
         Ok((yielded, receipts))
