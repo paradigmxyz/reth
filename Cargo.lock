@@ -8389,7 +8389,6 @@ dependencies = [
  "alloy-rlp",
  "assert_matches",
  "codspeed-criterion-compat",
- "discv5",
  "enr",
  "itertools 0.14.0",
  "parking_lot",
@@ -8398,6 +8397,7 @@ dependencies = [
  "reth-ethereum-forks",
  "reth-lru",
  "reth-net-banlist",
+ "reth-net-kbucket",
  "reth-net-nat",
  "reth-network-peers",
  "reth-tracing",
@@ -9384,6 +9384,14 @@ version = "2.12.1"
 dependencies = [
  "alloy-primitives",
  "ipnet",
+ "reth-concurrency",
+]
+
+[[package]]
+name = "reth-net-kbucket"
+version = "2.12.1"
+dependencies = [
+ "proptest",
  "reth-concurrency",
 ]
 
