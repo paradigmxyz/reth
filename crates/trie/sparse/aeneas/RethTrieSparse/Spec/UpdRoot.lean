@@ -36,8 +36,8 @@ theorem applyEntry_nodup {xs : Entries} (base : Nat) (x : UEntry) (h : xs.Nodup)
     · exact h.filter _
     · exact List.nodup_cons.mpr ⟨by simp, h.filter _⟩
 
-theorem applyEntry_step {base L : Nat} {P0 : List Nibble} {xs : Entries} {x : UEntry} {t tm : ATrie}
-    (hok : UpdOK base L P0 x) (hu : UpdOf x.2.2 (x.2.1.nibbles.drop base) t tm)
+theorem applyEntry_step {base : Nat} {xs : Entries} {x : UEntry} {t tm : ATrie}
+    (hu : UpdOf x.2.2 (x.2.1.nibbles.drop base) t tm)
     (he : ∀ z, z ∈ xs ↔ z ∈ t.entries) : ∀ z, z ∈ applyEntry base xs x ↔ z ∈ tm.entries := by
   obtain ⟨key, fp, upd⟩ := x
   rintro ⟨p, w⟩
@@ -45,20 +45,24 @@ theorem applyEntry_step {base L : Nat} {P0 : List Nibble} {xs : Entries} {x : UE
   | Touched =>
     change tm = t at hu; subst tm; exact he _
   | Changed v =>
-    have hv := hok.2.2 v rfl
-    change abstract.Upd t tm _ _ at hu
-    rw [hu p w]
-    simp only [applyEntry, hv, ite_false, List.mem_cons, Prod.mk.injEq, List.mem_filter, decide_eq_true_eq,
-      he, ne_eq]
-    tauto
+    by_cases hv : v.val = []
+    · simp only [UpdOf, hv, ite_true, abstract.del_iff] at hu
+      rw [hu p w]
+      simp only [applyEntry, hv, ite_true, List.mem_filter, decide_eq_true_eq, he, ne_eq]
+      tauto
+    · simp only [UpdOf, hv, ite_false] at hu
+      rw [hu p w]
+      simp only [applyEntry, hv, ite_false, List.mem_cons, Prod.mk.injEq, List.mem_filter, decide_eq_true_eq,
+        he, ne_eq]
+      tauto
 
 theorem entries_nodup {t : ATrie} (h : t = .empty ∨ Canonical t) : t.entries.Nodup := by
   rcases h with rfl | h
   · simp [ATrie.entries]
   · exact List.Nodup.of_map Prod.fst h.nodup_keys
 
-theorem UpdsOf.perm {base L : Nat} {P0 : List Nibble} {us : List UEntry} {t t' : ATrie}
-    (h : UpdsOf base us t t') (hok : ∀ x ∈ us, UpdOK base L P0 x)
+theorem UpdsOf.perm {base : Nat} {us : List UEntry} {t t' : ATrie}
+    (h : UpdsOf base us t t')
     (hc : t = .empty ∨ Canonical t) (hc' : t' = .empty ∨ Canonical t') :
     (us.foldl (applyEntry base) t.entries).Perm t'.entries := by
   suffices ∀ xs : Entries, xs.Nodup → (∀ z, z ∈ xs ↔ z ∈ t.entries) →
@@ -73,8 +77,7 @@ theorem UpdsOf.perm {base L : Nat} {P0 : List Nibble} {us : List UEntry} {t t' :
   | cons x us ih =>
     intro xs hxs he
     obtain ⟨tm, hu, hus⟩ := h
-    exact ih hus (fun y hy => hok _ (List.mem_cons_of_mem _ hy)) _ (applyEntry_nodup base x hxs)
-      (applyEntry_step (hok _ List.mem_cons_self) hu he)
+    exact ih hus _ (applyEntry_nodup base x hxs) (applyEntry_step hu he)
 
 theorem values_full {t : ATrie} (h : Canonical t) : ∀ x ∈ t.entries, x.2.size ≠ 0 := by
   induction h with
@@ -151,7 +154,7 @@ theorem update_leaves_ready (S : Subtrie) {t : ATrie} (hA : AInv S.arena S.root 
       S'.path = S.path ∧ S'.required_proofs = S.required_proofs ∧ S'.buffers.updates = none ∧
       UpperNodesOK S'.arena ∧ CacheOK S'.arena ∧ ∃ t', AInv S'.arena S'.root S.path.nibbles.length 64 t' ∧
         UpdsOf S.path.nibbles.length us.val t t' ∧ (t' ≠ .empty → SubReady S') ⦄ := by
-  apply spec_mono (update_leaves_spec S hA S.path.length_le us hok hcap)
+  apply spec_mono (update_leaves_spec S hA S.path.length_le us hok (fun _ _ _ _ _ => hu) hcap)
   rintro S' ⟨hp, hr, hb, hcache, -, t', ha, hm⟩
   obtain ⟨hs', hc'⟩ := hcache hs hc hv
   have hu' := hb.trans hu
@@ -176,7 +179,7 @@ theorem update_leaves_root (S : Subtrie) (hpath : S.path.nibbles = []) {t : ATri
     (by rw [hpath]; exact hok) hv hcap)
   rintro S' ⟨-, -, hu', hupper, hc', t', ha, hm, -⟩
   rw [hpath, List.length_nil] at ha hm
-  have hp := hm.perm hok hA.canon ha.canon
+  have hp := hm.perm hA.canon ha.canon
   exact root_spec_of_keys _ epoch t' _ _ ha.wf hupper hc' hu' ha.den (ha.seekok.noSub _)
     (fun _ _ _ => ha.seekok.noSub) ha.canon (by rintro ⟨k, v⟩; exact ha.keys k v)
     (prepare_paths ha.canon ha.keys hp) hp (.inl ha.seekok.noSub)

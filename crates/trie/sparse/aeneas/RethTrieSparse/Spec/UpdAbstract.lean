@@ -2,7 +2,7 @@ import RethTrieSparse.Spec.RootSize
 
 /-! # Leaf updates on the abstract trie
 
-§Upd t t' k v§: t' holds the entries of t, with key k set to v. The arena proofs show each leaf
+`Upd t t' k v`: t' holds the entries of t, with key k set to v. The arena proofs show each leaf
 update turns the trie the root denotes into one related this way, slot by slot up the cursor
 stack (upd_branch, upd_ext), from one of the base cases at the stack head. -/
 
@@ -57,26 +57,35 @@ theorem mem_ext_iff (k : List Nibble) (c : ATrie) (p : List Nibble) (w : ByteArr
   · rintro ⟨r, rfl, hr⟩
     exact List.mem_map.mpr ⟨(r, w), hr, rfl⟩
 
-/-- t' holds the entries of t, with key k set to v. -/
-def Upd (t t' : ATrie) (k : List Nibble) (v : ByteArray) : Prop :=
-  ∀ p w, (p, w) ∈ t'.entries ↔ (p = k ∧ w = v) ∨ (p ≠ k ∧ (p, w) ∈ t.entries)
+/-- How the entries change at one key. The predicate describes exactly the new values there:
+equality with the written bytes for an upsert, false for a deletion. -/
+def Change (t t' : ATrie) (k : List Nibble) (atKey : ByteArray → Prop) : Prop :=
+  ∀ p w, (p, w) ∈ t'.entries ↔ (p = k ∧ atKey w) ∨ (p ≠ k ∧ (p, w) ∈ t.entries)
 
-theorem upd_ext {c c' : ATrie} {k : List Nibble} {v : ByteArray} (h : Upd c c' k v) (K : List Nibble) :
-    Upd (.ext K c) (.ext K c') (K ++ k) v := by
+def Upd (t t' : ATrie) (k : List Nibble) (v : ByteArray) : Prop := Change t t' k (· = v)
+
+def Del (t t' : ATrie) (k : List Nibble) : Prop := Change t t' k (fun _ => False)
+
+theorem del_iff {t t' : ATrie} {k : List Nibble} :
+    Del t t' k ↔ ∀ p w, (p, w) ∈ t'.entries ↔ p ≠ k ∧ (p, w) ∈ t.entries := by
+  simp [Del, Change]
+
+theorem upd_ext {c c' : ATrie} {k : List Nibble} {v : ByteArray → Prop} (h : Change c c' k v) (K : List Nibble) :
+    Change (.ext K c) (.ext K c') (K ++ k) v := by
   intro p w
   rw [mem_ext_iff, mem_ext_iff]
   constructor
   · rintro ⟨r, rfl, hr⟩
-    rcases (h r w).mp hr with ⟨rfl, rfl⟩ | ⟨hne, hr⟩
-    · exact Or.inl ⟨rfl, rfl⟩
+    rcases (h r w).mp hr with ⟨rfl, hw⟩ | ⟨hne, hr⟩
+    · exact Or.inl ⟨rfl, hw⟩
     · exact Or.inr ⟨fun he => hne (List.append_cancel_left he), r, rfl, hr⟩
-  · rintro (⟨rfl, rfl⟩ | ⟨hne, r, rfl, hr⟩)
-    · exact ⟨k, rfl, (h k w).mpr (Or.inl ⟨rfl, rfl⟩)⟩
+  · rintro (⟨rfl, hw⟩ | ⟨hne, r, rfl, hr⟩)
+    · exact ⟨k, rfl, (h k w).mpr (Or.inl ⟨rfl, hw⟩)⟩
     · exact ⟨r, rfl, (h r w).mpr (Or.inr ⟨fun he => hne (by rw [he]), hr⟩)⟩
 
 theorem upd_branch {cs : List ATrie} (hlen : cs.length = 16) {n : Nibble} {c c' : ATrie}
-    (hc : cs[n.val]? = some c) {k : List Nibble} {v : ByteArray} (h : Upd c c' k v) :
-    Upd (.branch cs) (.branch (cs.set n.val c')) (n :: k) v := by
+    (hc : cs[n.val]? = some c) {k : List Nibble} {v : ByteArray → Prop} (h : Change c c' k v) :
+    Change (.branch cs) (.branch (cs.set n.val c')) (n :: k) v := by
   intro p w
   rw [mem_branch_iff (by simpa using hlen), mem_branch_iff hlen]
   constructor
@@ -85,14 +94,14 @@ theorem upd_branch {cs : List ATrie} (hlen : cs.length = 16) {n : Nibble} {c c' 
     · subst hmn
       rw [List.getElem?_set_self (by rw [hlen]; exact m.isLt)] at hd
       cases hd
-      rcases (h r w).mp hr with ⟨rfl, rfl⟩ | ⟨hne, hr⟩
-      · exact Or.inl ⟨rfl, rfl⟩
+      rcases (h r w).mp hr with ⟨rfl, hw⟩ | ⟨hne, hr⟩
+      · exact Or.inl ⟨rfl, hw⟩
       · exact Or.inr ⟨fun he => hne (List.cons.inj he).2, m, c, r, hc, rfl, hr⟩
     · rw [List.getElem?_set_ne (fun he => hmn (Fin.ext he.symm))] at hd
       exact Or.inr ⟨fun he => hmn (List.cons.inj he).1, m, d, r, hd, rfl, hr⟩
-  · rintro (⟨rfl, rfl⟩ | ⟨hne, m, d, r, hd, rfl, hr⟩)
+  · rintro (⟨rfl, hw⟩ | ⟨hne, m, d, r, hd, rfl, hr⟩)
     · exact ⟨n, c', k, List.getElem?_set_self (by rw [hlen]; exact n.isLt), rfl,
-        (h k w).mpr (Or.inl ⟨rfl, rfl⟩)⟩
+        (h k w).mpr (Or.inl ⟨rfl, hw⟩)⟩
     · by_cases hmn : m = n
       · subst hmn
         rw [hc] at hd

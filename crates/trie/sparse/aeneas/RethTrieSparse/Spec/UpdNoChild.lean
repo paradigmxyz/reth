@@ -299,7 +299,7 @@ theorem node_insert {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena
     obtain ⟨hs, hx'⟩ := slots_insert hb hx hm hch hlen hcT hts htc' hag
     refine ⟨max f f' + 1, .branch (ts.set x.val tc'), ?_, ?_, ?_⟩
     · unfold subtreeAt; rw [hB']; simp [branchTree, hs]
-    · simpa [shortKeyOf] using abstract.upd_branch hl hx' hu
+    · simpa [shortKeyOf, Upd] using abstract.upd_branch hl hx' hu
     · intro h1 h2; exact abstract.canonical_set h1 _ h2
   · cases ch with
     | Blinded r => simp [branchIdxOf] at hj
@@ -313,7 +313,7 @@ theorem node_insert {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena
       obtain ⟨hs, hx'⟩ := slots_insert hb hx hm hch hlen hcT hts htc' hag
       refine ⟨max f f' + 1, .ext k0.nibbles (.branch (ts.set x.val tc')), ?_, ?_, ?_⟩
       · unfold subtreeAt; rw [hn2]; simp [hB', branchTree, hs]
-      · simpa [shortKeyOf] using abstract.upd_ext (abstract.upd_branch hl hx' hu) k0.nibbles
+      · simpa [shortKeyOf, Upd] using abstract.upd_ext (abstract.upd_branch hl hx' hu) k0.nibbles
       · intro h1 h2
         cases h1 with
         | ext hk hbr hcb => exact abstract.canonical_ext_set (.ext hk hbr hcb) (abstract.canonical_set hcb _ h2) rfl

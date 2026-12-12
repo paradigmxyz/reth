@@ -11,7 +11,7 @@ open Aeneas Aeneas.Std Aeneas.Std.WP Result
 namespace reth_trie_sparse.spec
 
 open reth_trie_sparse
-open reth_trie_sparse.abstract (ATrie Upd Canonical)
+open reth_trie_sparse.abstract (ATrie Change Upd Canonical)
 
 theorem slotsTree_of_get {f : Nat} {a : Arena} {B : BranchData} :
     ∀ {k n : Nat} {ts : List ATrie}, ts.length = k → (∀ i, i < k → slotTree f a B (n + i) = ts[i]?) →
@@ -98,10 +98,10 @@ theorem node_lift {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_arena.I
     {x : Fin 16} (hx : (maskOf B).testBit x.val = true) {c : arena.node_arena.BranchChild}
     (hc : (childrenOf B)[rank (maskOf B) x.val]? = some c) (hcT : c.val < TAG)
     {tc tc' : ATrie} (htc : subtreeAt f a c = some tc) {f' : Nat} (htc' : subtreeAt f' a' c = some tc')
-    {k : List (Fin 16)} {v : ByteArray} (hu : Upd tc tc' k v)
+    {k : List (Fin 16)} {v : ByteArray → Prop} (hu : Change tc tc' k v)
     (hsib : ∀ y : Nat, y < 16 → y ≠ x.val → (maskOf B).testBit y = true → ∀ c2,
       (childrenOf B)[rank (maskOf B) y]? = some c2 → c2.val < TAG → AgreeFrom a a' c2.val) :
-    ∃ g t', subtreeAt g a' i = some t' ∧ Upd t t' (shortKeyOf nod ++ x :: k) v ∧
+    ∃ g t', subtreeAt g a' i = some t' ∧ Change t t' (shortKeyOf nod ++ x :: k) v ∧
       (Canonical t → Canonical tc' → Canonical t') := by
   rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
   · simp only [branchIdxOf, Option.some.injEq] at hj; subst hj
@@ -258,12 +258,12 @@ theorem canonical_slots {a : Arena} {F : Nat} {i j : arena.node_arena.Index} {no
         | branch _ _ hall => exact hall
 
 theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
-    {P : List (Fin 16)} {v : ByteArray} {r y : Entry} (hl : SLink a P r y) (hkept : ShapeKept a a' r)
+    {P : List (Fin 16)} {v : ByteArray → Prop} {r y : Entry} (hl : SLink a P r y) (hkept : ShapeKept a a' r)
     (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' y.index = some ty' ∧
-      Upd ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
+      Change ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-      Upd tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
+      Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
   intro f tr ht
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨nod', B', hn', he, hB', hchB, hmB⟩ := hkept nod j B hn hj hB
@@ -296,13 +296,13 @@ theorem lift_step {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : C
       (subtreeAt_ne_empty hm (fun st h => hne st (h ▸ hm)) hs hty)
 
 theorem lift_chain {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
-    {P : List (Fin 16)} {v : ByteArray} {e : Entry}
+    {P : List (Fin 16)} {v : ByteArray → Prop} {e : Entry}
     (hhead : ∀ fe te, subtreeAt fe a e.index = some te → ∃ g te', subtreeAt g a' e.index = some te' ∧
-      Upd te te' (P.drop e.path_len.val) v ∧ (Canonical te → Canonical te')) :
+      Change te te' (P.drop e.path_len.val) v ∧ (Canonical te → Canonical te')) :
     ∀ (l : List Entry) (r : Entry), SChain a P (r :: l ++ [e]) → KeptAlong a a' P (r :: l ++ [e]) →
       (∀ y ∈ l ++ [e], ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st)) →
       ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-        Upd tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr')
+        Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr')
   | [], _, hc, hk, hne => lift_step hb hok hnd hc.1 hk.1 hk.2.1 (hne e (by simp)) hhead
   | y :: l, _, hc, hk, hne => lift_step hb hok hnd hc.1 hk.1 hk.2.1 (hne y (by simp))
       (lift_chain hb hok hnd hhead l y hc.2 hk.2.2 (fun z hz => hne z (List.mem_cons_of_mem _ hz)))

@@ -6,6 +6,12 @@ and proofs about it. Node encodings and the root are checked against
 [EthLib](https://github.com/ethereum/EthLib)'s Lean specification of RLP and the Merkle Patricia
 Trie (Yellow Paper appendices B–D).
 
+**Start with `new_update_leaves_root`** in `RethTrieSparse/Spec/UpdNew.lean`. Starting at
+`ArenaSparseSubtrie::new(false)`, apply a slice of 64-nibble paths, then pass the resulting
+arena, root index and buffers to `root()`. The result is EthLib's root of the entries obtained
+by folding the same writes and deletions over an empty list. This theorem assumes only the
+path, value-size and arena-capacity bounds below, not an initial tree or cache invariant.
+
 ## What is proved
 
 ### The arena
@@ -75,11 +81,12 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   trie, then `root()` does not panic and returns EthLib's `root` of that trie (the empty trie
   included).
 
-### Leaf updates (in progress)
+### Leaf updates and deletions
 
 `Spec/Upd*.lean` prove `update_leaves` and its composition with `root`. `Upd t t' k v` says that `t'` holds the
-entries of `t` with key `k` set to `v` (`Spec/UpdAbstract.lean`, which also proves it for the abstract
-cases: empty trie, existing leaf, leaf or extension split into a two-child branch, a changed child).
+entries of `t` with key `k` set to `v`. `Del t t' k` says the same with that key removed.
+Both are instances of `Change` (`Spec/UpdAbstract.lean`), so the same lemmas lift both operations
+from a changed child up to the root.
 
 - `seek_spec` (`Spec/UpdSeek.lean`): `ArenaCursor::seek` walks from the root along the key and stops at
   the deepest node on it, reporting which `SeekResult` case applies; the cursor's stack is a chain of
@@ -117,8 +124,17 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   `upsert_diverged_root`: after each of the four updates the cursor's stack is again a valid seek
   stack for the inserted key (so the next `seek` may start from it), the arena grows by at most 0, 0,
   1 and 3 nodes, and no new `EmptyRoot` node appears.
-- `apply_leaf_update_spec` (`Spec/UpdLoop.lean`): one key of `update_leaves`, a `Touched` update or a
-  `Changed` one with a nonempty value, keeps the loop invariant `LInv` (the arena invariants above,
+- `remove_leaf_spec` (`Spec/DelLeaf.lean`): removing a missing key is a no-op. Removing the last leaf
+  creates an empty root and resets the cursor to the base path. Otherwise `remove_child` clears
+  exactly one mask bit and erases its dense child. The remaining slots stay canonical, and their
+  number is the population count of the new mask (`Spec/DelSlots.lean`, `Spec/DelPrune.lean`).
+- `collapse_branch_spec`, `pruned_unary` (`Spec/DelCollapse.lean`, `Spec/DelLift.lean`): if only
+  one child remains, prepend the old extension and the remaining nibble to that child's short key.
+  A remaining branch moves to a fresh slot under a new extension. Redirect the parent or root
+  and free the obsolete nodes. This preserves the entries, even if the deleted slot is reused,
+  and the result is canonical again.
+- `apply_leaf_update_spec` (`Spec/UpdLoop.lean`): a touch, a nonempty write or a deletion (a
+  `Changed` update with an empty value) keeps the loop invariant `LInv` (the arena invariants above,
   `EmptyRoot` only at the root, the cursor a seek stack whose path starts with the subtrie's path, the
   root denoting an empty or canonical trie whose keys all have the same length) and applies the update
   to the trie. On a fully revealed canonical trie the seek never ends at a blinded node or a subtrie and
@@ -143,7 +159,9 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
 
 `update_leaves` is extracted with its loop body as `apply_leaf_update` (a `while` loop calling a
 helper, which Aeneas translates, where the `for` loop over `iter().enumerate()` was not).
-Still open: removals and branch collapse.
+For deletion, the proof assumes trie-update collection is disabled (`UpdateMode`). This restriction
+is not needed for touch and upsert batches. No proof of sortedness or uniqueness is needed:
+later writes overwrite earlier writes to the same path.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
@@ -169,7 +187,8 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
   - `Vec::pop`, `clear`, `shrink_to`/`shrink_to_fit` (identity: capacity is not modelled),
     `mem::take`, `Option`'s `?`, and the `Clone` impls of `Copy` types.
   - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
-    collecting trie updates is not modelled.
+    collecting trie updates is not modelled. The constructor mentions the opaque default hash
+    builder only in the unselected collection branch of `new(false)`.
 - **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
   axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
 - **Proof requests**: `blinded_proof_parent` (the depth reported with a proof request) is left
@@ -181,9 +200,9 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 ## Not covered
 
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
-- Leaf updates beyond the steps above: removals, and `update_leaves` as a whole.
-- That the preconditions of `root_spec` (`UpperNodesOK`, `CacheOK`, the dirty state of ancestors)
-  hold after proof reveals, leaf updates and pruning.
+- Updating an upper arena with embedded subtries (including the separate
+  `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
+- That the preconditions of `root_spec` hold after proof reveals and pruning.
 - Blinded nodes: `update_cached_rlp_root` and `root_spec` are stated for canonical, so fully revealed,
   tries.
 - `NodeArena::iter`, `iter_mut`, `adopt_blinded`, `sweep_blinded` and `BlindedMarks::mark`:

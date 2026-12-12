@@ -11,7 +11,7 @@ open Aeneas Aeneas.Std Aeneas.Std.WP Result
 namespace reth_trie_sparse.spec
 
 open reth_trie_sparse
-open reth_trie_sparse.abstract (ATrie Upd Canonical)
+open reth_trie_sparse.abstract (ATrie Change Upd Canonical)
 
 theorem slots_replace {a a' : Arena} (hb : BlindedLe a a') {f f' : Nat} {B B' : BranchData}
     (hm : maskOf B' = maskOf B) {x : Fin 16} (hx : (maskOf B).testBit x.val = true)
@@ -80,10 +80,10 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
     (hc : (childrenOf B)[rank (maskOf B) x.val]? = some c) (hcT : c.val < TAG) (hnbT : nb.val < TAG)
     (hch : childrenOf B' = (childrenOf B).set (rank (maskOf B) x.val) nb)
     {tc tc' : ATrie} (htc : subtreeAt f a c = some tc) {f' : Nat} (htc' : subtreeAt f' a' nb = some tc')
-    {k : List (Fin 16)} {v : ByteArray} (hu : Upd tc tc' k v)
+    {k : List (Fin 16)} {v : ByteArray → Prop} (hu : Change tc tc' k v)
     (hsib : ∀ y : Nat, y < 16 → y ≠ x.val → (maskOf B).testBit y = true → ∀ c2,
       (childrenOf B)[rank (maskOf B) y]? = some c2 → c2.val < TAG → AgreeFrom a a' c2.val) :
-    ∃ g t', subtreeAt g a' i = some t' ∧ Upd t t' (shortKeyOf nod ++ x :: k) v ∧
+    ∃ g t', subtreeAt g a' i = some t' ∧ Change t t' (shortKeyOf nod ++ x :: k) v ∧
       (Canonical t → Canonical tc' → Canonical t') := by
   have hlen : rank (maskOf B) x.val < (childrenOf B).length := (List.getElem?_eq_some_iff.mp hc).1
   rcases branchIdxOf_kind hj with ⟨b, rfl⟩ | ⟨k0, ch, s, rfl⟩
@@ -119,7 +119,7 @@ theorem node_replace {a a' : Arena} (hb : BlindedLe a a') {i j : arena.node_aren
 
 
 theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) (hnd : ChildNodup a)
-    {P : List (Fin 16)} {v : ByteArray} {r y : Entry} (hl : SLink a P r y)
+    {P : List (Fin 16)} {v : ByteArray → Prop} {r y : Entry} (hl : SLink a P r y)
     {nb : arena.node_arena.Index} (hnbT : nb.val < TAG)
     (hkept : ∀ nod j B, nodesView a r.index.val = some nod → branchIdxOf nod r.index = some j →
       nodesView a j.val = some (.Branch B) →
@@ -128,9 +128,9 @@ theorem lift_step_replace {a a' : Arena} (hb : BlindedLe a a') (hok : SeekOK a) 
       ∀ d, (childrenOf B)[d]? = some y.index → childrenOf B' = (childrenOf B).set d nb)
     (hsib : SibAgree a a' P r y) (hne : ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
     (hy : ∀ fy ty, subtreeAt fy a y.index = some ty → ∃ g ty', subtreeAt g a' nb = some ty' ∧
-      Upd ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
+      Change ty ty' (P.drop y.path_len.val) v ∧ (Canonical ty → Canonical ty')) :
     ∀ f tr, subtreeAt f a r.index = some tr → ∃ g tr', subtreeAt g a' r.index = some tr' ∧
-      Upd tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
+      Change tr tr' (P.drop r.path_len.val) v ∧ (Canonical tr → Canonical tr') := by
   intro f tr ht
   obtain ⟨nod, j, B, x, hn, hj, hB, hpre, hx, htb, hch, hlt, hpl⟩ := hl
   obtain ⟨hn', B', hB', hmB, hchB⟩ := hkept nod j B hn hj hB
@@ -192,16 +192,16 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     (root : arena.node_arena.Index) (base : Nat) (c : Cursor)
     (hinv : SInv a root base c.path.nibbles c.stack.val) (e : Entry) (hl : c.stack.val.getLast? = some e)
     (hnoE : ∀ y ∈ c.stack.val.tail, ∀ st, nodesView a y.index.val ≠ some (.EmptyRoot st))
-    {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) {v : ByteArray}
+    {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) {v : ByteArray → Prop}
     {fe : Nat} {te : ATrie} (hsubE : subtreeAt fe a e.index = some te)
     (a4 : Arena) (nb : arena.node_arena.Index) (tn : ATrie) (hwf4 : Wf a4) (hbl4 : blindedView a4 = blindedView a)
     (hnbT : nb.val < TAG)
     (hchg4 : ∀ w, nodesView a4 w ≠ nodesView a w → Reach a e.index.val w ∨ nodesView a w = none)
     (hsub : ∀ a'', BlindedLe a a'' → (∀ w, (Reach a e.index.val w ∨ nodesView a w = none) →
           nodesView a'' w = nodesView a4 w) → ∃ g, subtreeAt g a'' nb = some tn)
-    (hu : Upd te tn (c.path.nibbles.drop e.path_len.val) v) (hcan : Canonical te → Canonical tn) :
+    (hu : Change te tn (c.path.nibbles.drop e.path_len.val) v) (hcan : Canonical te → Canonical tn) :
     spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x => Wf x.2.1 ∧
-      ∃ g t', subtreeAt g x.2.1 x.2.2 = some t' ∧ Upd t t' (c.path.nibbles.drop base) v ∧
+      ∃ g t', subtreeAt g x.2.1 x.2.2 = some t' ∧ Change t t' (c.path.nibbles.drop base) v ∧
         (Canonical t → Canonical t')) := by
   obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
   obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
@@ -254,7 +254,7 @@ theorem replace_lift (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : Chi
     have hjr : ¬ Reach a e.index.val j.val := fun h => no_cycle hok _ htj (Relation.TransGen.head' hje h)
     have hjocc : nodesView a j.val ≠ none := by rw [hBA]; simp
     have hy : ∀ fy ty, subtreeAt fy a e.index = some ty → ∃ g ty', subtreeAt g a' nb = some ty' ∧
-        Upd ty ty' (c.path.nibbles.drop e.path_len.val) v ∧ (Canonical ty → Canonical ty') := by
+        Change ty ty' (c.path.nibbles.drop e.path_len.val) v ∧ (Canonical ty → Canonical ty') := by
       intro fy ty hty
       have := subtreeAt_det hsubE hty; subst this
       obtain ⟨g, hg⟩ := hsub a' hb' (fun w hw => by

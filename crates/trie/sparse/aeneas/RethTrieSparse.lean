@@ -19,5 +19,16 @@ import RethTrieSparse.Spec.UpdSplit
 import RethTrieSparse.Spec.UpdDiverged
 import RethTrieSparse.Spec.UpdDepth
 import RethTrieSparse.Spec.UpdStep
+import RethTrieSparse.Spec.UpdState
+import RethTrieSparse.Spec.DelSlots
+import RethTrieSparse.Spec.DelPrune
+import RethTrieSparse.Spec.DelTrim
+import RethTrieSparse.Spec.DelPromote
+import RethTrieSparse.Spec.DelCollapse
+import RethTrieSparse.Spec.DelLift
+import RethTrieSparse.Spec.DelSeek
+import RethTrieSparse.Spec.DelLast
+import RethTrieSparse.Spec.DelLeaf
 import RethTrieSparse.Spec.UpdLoop
 import RethTrieSparse.Spec.UpdRoot
+import RethTrieSparse.Spec.UpdNew
