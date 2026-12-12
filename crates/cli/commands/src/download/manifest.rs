@@ -1,3 +1,4 @@
+use super::extract::static_file_relative_path;
 use blake3::Hasher;
 use eyre::{Result, WrapErr};
 use reqwest::Client;
@@ -583,9 +584,10 @@ impl ArchiveSet {
             let Some(distance) = distance else { return Some(Cow::Borrowed(archive)) };
             let first = tip.saturating_sub(distance.checked_sub(1)?);
             let keep = |output: &OutputFileChecksum| {
-                let path = Path::new(&output.path);
-                let path = path.strip_prefix(".").unwrap_or(path);
-                path.parent() != Some(Path::new("static_files")) ||
+                let Some(path) = static_file_relative_path(Path::new(&output.path)) else {
+                    return true
+                };
+                path.components().count() != 1 ||
                     transaction_jar(path)
                         .is_some_and(|(_, range)| range.start() <= tip && first <= range.end())
             };

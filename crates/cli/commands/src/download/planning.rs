@@ -984,10 +984,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn transaction_range_keeps_split_jar_companions() -> Result<()> {
-        let mut manifest = test_manifest_with_component_tip(44, 45);
+        let tip = 44;
+        let mut manifest = test_manifest_with_component_tip(tip, tip + 1);
         let txs = SnapshotComponentType::Transactions;
+        let source = snapshot_source(Some(0..=tip))?;
+        let archives = tempdir()?;
+        let chunked =
+            generate_manifest(source.path(), archives.path(), None, tip, 1, 10, None, false)?;
+        assert!(matches!(chunked.component(txs), Some(ComponentManifest::Chunked(_))));
+
         let archive = |name: &str, members: &[&str]| SingleArchive {
             file: name.to_owned(),
             size: 10,
@@ -1010,6 +1017,8 @@ mod tests {
                 archive("d", &["40_49"]),
                 // Publishers may declare outputs whose range cannot be inferred.
                 archive("e", &["0_9_extra"]),
+                archive("f", &["0_9", "0_9.conf", "0_9.off"]),
+                archive("g", &["10_19", "10_19.conf", "10_19.off"]),
             ],
         };
         manifest.components.insert(txs.key().to_owned(), ComponentManifest::Files(set.clone()));
@@ -1018,11 +1027,16 @@ mod tests {
             (1, vec!["b", "d"], 3),
             (5, vec!["b", "d"], 3),
             (6, vec!["b", "c", "d"], 7),
-            (u64::MAX, vec!["a", "b", "c", "d"], 10),
+            (u64::MAX, vec!["a", "b", "c", "d", "f", "g"], 16),
         ] {
             let selections = BTreeMap::from([(txs, ComponentSelection::Distance(distance))]);
             let plan = collect_planned_archives(&manifest, &selections)?;
-            plan.transaction_jars()?;
+            let chunked_plan = collect_planned_archives(&chunked, &selections)?;
+            assert_eq!(
+                plan.transaction_jars()?.into_iter().collect::<HashSet<_>>(),
+                chunked_plan.transaction_jars()?.into_iter().collect::<HashSet<_>>(),
+                "distance {distance}"
+            );
             assert_eq!(
                 plan.archives.iter().map(|a| a.archive.file_name.as_str()).collect::<Vec<_>>(),
                 expected
@@ -1053,7 +1067,7 @@ mod tests {
 
         manifest.block = 50;
         assert_eq!(manifest.chunks_for_distance(txs, Some(1)), 0);
-        assert_eq!(manifest.chunks_for_distance(txs, None), 5);
+        assert_eq!(manifest.chunks_for_distance(txs, None), 7);
         Ok(())
     }
 }
