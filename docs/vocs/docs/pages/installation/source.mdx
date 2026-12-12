@@ -106,11 +106,16 @@ Reth includes several profiles which can be selected via the Cargo flag `--profi
 
 **Rust compiler flags**
 
-You can also use `RUSTFLAGS="-C target-cpu=native"` to enable CPU-specific optimisations. In order to get
-the highest performance out of your build:
+You can also use `RUSTFLAGS="-C target-cpu=native"` to enable CPU-specific optimisations. On x86-64 Linux,
+include `-C target-feature=+pclmulqdq` when using `target-cpu=native` or the `x86-64-v3`/`v4` CPU levels so
+the RocksDB C++ build receives `-mpclmul` (this matches Reth's Docker and release binaries). `.cargo/config.toml`
+already adds `+pclmulqdq` for `x86_64-unknown-linux-gnu`; set it explicitly if you override `RUSTFLAGS` fully via
+the environment.
+
+In order to get the highest performance out of your build:
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --profile maxperf
+RUSTFLAGS="-C target-cpu=native -C target-feature=+pclmulqdq" cargo build --profile maxperf
 ```
 
 **Features**
@@ -125,7 +130,7 @@ Some additional optional features are available:
 You can build with maximum performance optimizations using:
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --profile maxperf
+RUSTFLAGS="-C target-cpu=native -C target-feature=+pclmulqdq" cargo build --profile maxperf
 ```
 
 ## Troubleshooting
@@ -150,6 +155,10 @@ binary](/installation/binaries).
 
 If compilation fails in either the `keccak-asm` or `sha3-asm` crates, it is likely that your current
 system configuration is not supported. See the [`keccak-asm` target table](https://github.com/DaniPopes/keccak-asm?tab=readme-ov-file#support) for supported targets.
+
+If compilation fails while building `librocksdb-sys` with `'__builtin_ia32_pclmulqdq128' needs isa option -mpclmul`,
+your `RUSTFLAGS` likely enable AVX2 (for example `-C target-cpu=x86-64-v3`) without `pclmulqdq`. Add
+`-C target-feature=+pclmulqdq` or rely on the default `CXXFLAGS_x86_64-unknown-linux-gnu` / rustflags from `.cargo/config.toml`.
 
 If compilation fails with `error: linking with cc failed: exit code: 1`, try running `cargo clean`.
 
