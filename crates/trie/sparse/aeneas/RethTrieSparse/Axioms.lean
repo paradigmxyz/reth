@@ -39,6 +39,15 @@ import RethTrieSparse.Spec.SweepFree
 import RethTrieSparse.Spec.SweepPack
 import RethTrieSparse.Spec.SweepRewrite
 import RethTrieSparse.Spec.Sweep
+import RethTrieSparse.Spec.CopyStore
+import RethTrieSparse.Spec.CopyMove
+import RethTrieSparse.Spec.CopyFrame
+import RethTrieSparse.Spec.CopyLayout
+import RethTrieSparse.Spec.CopyRows
+import RethTrieSparse.Spec.CopyStep
+import RethTrieSparse.Spec.CopyFinish
+import RethTrieSparse.Spec.CopyLoop
+import RethTrieSparse.Spec.Prune
 
 /-! # The trust base of every theorem
 
@@ -443,3 +452,35 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.sweep.sweep_blinded_sound' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
 #guard_msgs (whitespace := lax) in
 #print axioms sweep.sweep_blinded_sound
+
+/-- info: 'reth_trie_sparse.spec.pruning.move_node_spec' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.move_node_spec
+
+/-- info: 'reth_trie_sparse.spec.pruning.next_some' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.next_some
+
+/-- info: 'reth_trie_sparse.spec.pruning.prune_loop_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.prune_loop_spec
+
+/-- info: 'reth_trie_sparse.spec.pruning.finish_copy' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.finish_copy
+
+/-- info: 'reth_trie_sparse.spec.pruning.prune_spec' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.prune_spec
+
+/-- info: 'reth_trie_sparse.spec.pruning.prune_ready' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.prune_ready
+
+/-- info: 'reth_trie_sparse.spec.pruning.prune_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.prune_root
+
+/-- info: 'reth_trie_sparse.spec.pruning.prune_reveal_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, alloy_primitives.map.hasher.DefaultHasher, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt, nybbles.nibbles.Nibbles.Insts.CoreHashHash.hash, alloy_primitives.map.hasher.DefaultHashBuilder.Insts.CoreHashBuildHasherDefaultHasher.build_hasher, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.finish, alloy_primitives.map.hasher.DefaultHasher.Insts.CoreHashHasher.write] -/
+#guard_msgs (whitespace := lax) in
+#print axioms pruning.prune_reveal_root

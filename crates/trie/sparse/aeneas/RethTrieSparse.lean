@@ -50,3 +50,12 @@ import RethTrieSparse.Spec.SweepFree
 import RethTrieSparse.Spec.SweepPack
 import RethTrieSparse.Spec.SweepRewrite
 import RethTrieSparse.Spec.Sweep
+import RethTrieSparse.Spec.CopyStore
+import RethTrieSparse.Spec.CopyMove
+import RethTrieSparse.Spec.CopyFrame
+import RethTrieSparse.Spec.CopyLayout
+import RethTrieSparse.Spec.CopyRows
+import RethTrieSparse.Spec.CopyStep
+import RethTrieSparse.Spec.CopyFinish
+import RethTrieSparse.Spec.CopyLoop
+import RethTrieSparse.Spec.Prune

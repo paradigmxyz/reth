@@ -130,6 +130,22 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   accordingly, leaving revealed indices, masks and caches alone. With all referenced slots
   marked and all marks in bounds, `sweep_blinded_sound` preserves the completed image of every
   occupied node, handle ownership and the forest invariant.
+- `pruning.prune_spec` (`Spec/Copy*.lean`, `Spec/Prune.lean`): the full extracted
+  `ArenaSparseSubtrie::prune` returns unchanged for a zero cutoff or a root without a
+  physical branch. Otherwise it copies into a dense arena. Each branch slot is either
+  already hidden, replaced by its reference if its epoch is older than the cutoff, or
+  pointed at the copied child. A revealed extension is moved with its backing branch.
+  The proof tracks which positions still refer to the source during the copy. No
+  destination index is reused, no source slot is drained twice and the size subtraction
+  cannot wrap. This assumes a well-formed forest with a live root, correct local images,
+  non-shared handles, cached children in branch slots, room for the path, and capacity for
+  at most one new reference per occupied source slot.
+- `pruning.prune_ready`, `pruning.prune_root` and `pruning.prune_reveal_root`: the result
+  is ready for hashing. At the empty base path with 64-nibble keys and trie-update collection
+  off, hashing after pruning gives EthLib's root of the **original** entries. The same holds
+  if a proof slice is revealed before hashing, with all non-root ancestors supplied in prefix
+  order and enough room for the additional nodes and handles. No assumptions about the
+  intermediate arena or its returned root are needed.
 
 ### Leaf updates and deletions
 
@@ -257,11 +273,10 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
-- The subtrie copying loop in `prune` is extracted, not yet proved.
 - Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
   canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
 - `NodeArena::iter`: the shared iterator adapter is not translated.
-- The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, pruning).
+- The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, upper-arena pruning and compaction).
 - Callers outside the model are not checked against the preconditions here.
 
 ## Running
@@ -297,4 +312,5 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `Spec/ProofPath.lean` … `RevealLoop.lean` | prefix order and the reveal batch |
 | `Spec/Cut.lean`, `Marks.lean` | pruning a cached edge and marking live handles |
 | `Spec/Sweep*.lean` | bitmap scans, recycling, compaction and handle relocation |
+| `Spec/Copy*.lean`, `Prune.lean` | the copy frontier, epoch decisions and pruning to root |
 | `RethTrieSparse/Axioms.lean` | trust-base check |
