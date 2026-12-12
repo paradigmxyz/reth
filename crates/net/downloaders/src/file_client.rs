@@ -577,14 +577,16 @@ impl ChunkedFileReader {
         .await
     }
 
-    /// Opens the file to import from given path. Returns a new instance.
+    /// Creates a reader from an open file. If `is_gzip` is true, reads all gzip members.
     pub async fn from_file(
         file: File,
         chunk_byte_len: u64,
         is_gzip: bool,
     ) -> Result<Self, FileClientError> {
         let file_reader = if is_gzip {
-            FileReader::Gzip { decoder: GzipDecoder::new(BufReader::new(file)), eof: false }
+            let mut decoder = GzipDecoder::new(BufReader::new(file));
+            decoder.multiple_members(true);
+            FileReader::Gzip { decoder, eof: false }
         } else {
             let remaining_bytes = file.metadata().await?.len();
             FileReader::Plain { file, remaining_bytes }
@@ -700,7 +702,10 @@ pub struct DecodedFileChunk<T> {
 mod tests {
     use super::*;
     use crate::{
-        bodies::{bodies::BodiesDownloaderBuilder, test_utils::zip_blocks},
+        bodies::{
+            bodies::BodiesDownloaderBuilder,
+            test_utils::{create_raw_bodies, zip_blocks},
+        },
         headers::{reverse_headers::ReverseHeadersDownloaderBuilder, test_utils::child_header},
         test_utils::{generate_bodies, generate_bodies_file},
     };
@@ -1009,5 +1014,25 @@ mod tests {
 
         // the first header is not included in the response
         assert_eq!(headers[1..], downloaded_headers);
+    }
+
+    #[tokio::test]
+    async fn chunk_reader_reads_all_gzip_members() {
+        let (headers, mut bodies) = generate_bodies(1..=2);
+        let mut file = File::from_std(tempfile::tempfile().unwrap());
+        for block in create_raw_bodies(headers, &mut bodies) {
+            let mut encoder = GzipEncoder::new(&mut file);
+            encoder.write_all(&alloy_rlp::encode(block)).await.unwrap();
+            encoder.shutdown().await.unwrap();
+        }
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+
+        let mut reader =
+            ChunkedFileReader::from_file(file, DEFAULT_BYTE_LEN_CHUNK_CHAIN_FILE, true)
+                .await
+                .unwrap();
+        let client = reader.next_chunk::<Block>(NoopConsensus::arc(), None).await.unwrap().unwrap();
+        assert_eq!((client.min_block(), client.max_block()), (Some(1), Some(2)));
+        assert!(reader.next_chunk::<Block>(NoopConsensus::arc(), None).await.unwrap().is_none());
     }
 }
