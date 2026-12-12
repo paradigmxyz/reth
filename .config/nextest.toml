@@ -83,6 +83,7 @@ not (
     test(=tests::test_ping_advertises_tcp_port_per_family) or
     test(=tests::test_ping_at_capacity_announced_after_pong) or
     test(=tests::test_ping_establishes_bond_per_ip) or
+    test(=tests::test_ping_from_stored_endpoint_corrects_referred_tcp_port) or
     test(=tests::test_pong_from_unpinged_ip_does_not_establish_bond) or
     test(=tests::test_random_lookup) or
     test(=tests::test_reping_on_find_node_failures) or

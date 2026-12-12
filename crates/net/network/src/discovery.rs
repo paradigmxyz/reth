@@ -405,14 +405,20 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        _ =
-            self.discovered_nodes.get_or_insert(peer_id, || {
-                self.queued_events.push_back(DiscoveryEvent::NewNode(
-                    DiscoveredEvent::EventQueued { peer_id, addr, fork_id },
-                ));
-
-                addr
-            })
+        // Discovery protocols may use different UDP ports for the same dial address, so only a
+        // changed TCP endpoint is forwarded again.
+        if let Some(known) = self.discovered_nodes.get(&peer_id) &&
+            known.tcp().port() == tcp_addr.port() &&
+            known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
+        {
+            return
+        }
+        self.discovered_nodes.insert(peer_id, addr);
+        self.queued_events.push_back(DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+            peer_id,
+            addr,
+            fork_id,
+        }));
     }
 
     fn on_discv4_update(&mut self, update: DiscoveryUpdate) {
@@ -1134,5 +1140,36 @@ mod tests {
                 "primary discovery IP: {primary_ip}, TCP IP: {tcp_ip}, peer IP: {peer_ip}"
             );
         }
+    }
+
+    #[test]
+    fn discv4_update_forwards_changed_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let referred = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        let added = |record: NodeRecord| {
+            DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                peer_id: record.id,
+                addr: PeerAddr::new(record.tcp_addr(), Some(record.udp_addr())),
+                fork_id: None,
+            })
+        };
+
+        discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred)));
+
+        // Another UDP port for the same dial address is not forwarded again.
+        let other_udp = NodeRecord { udp_port: 30304, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(other_udp));
+        assert!(discovery.queued_events.is_empty());
+
+        let corrected = NodeRecord { tcp_port: 30303, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(corrected));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected)));
     }
 }
