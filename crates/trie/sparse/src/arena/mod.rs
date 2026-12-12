@@ -48,8 +48,8 @@ fn coverage_branch_masks(
 ) -> (u16, u16) {
     let mut revealed = TrieMask::default();
     let mut leaf = TrieMask::default();
-    for (nibble, child) in branch.child_iter() {
-        if let Some(child_idx) = child.revealed_index() {
+    for (dense_idx, nibble) in BranchChildIter::new(branch.state_mask) {
+        if let Some(child_idx) = branch.children[dense_idx].revealed_index() {
             revealed.set_bit(nibble);
             let mut node = &arena[child_idx];
             if matches!(node, ArenaSparseNode::TakenSubtrie) {
