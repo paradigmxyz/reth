@@ -143,24 +143,20 @@ where
             )
         }
 
-        let (mut evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
-        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
+        let at = block_id.unwrap_or_default();
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
 
         let tx_env = self.eth_api().evm_config().tx_env(tx);
         self.eth_api()
-            .spawn_trace_at_with_state(
-                evm_env,
-                tx_env,
-                config,
-                at,
-                move |inspector, res, mut db| {
-                    inspector
-                        .into_parity_builder()
-                        .into_trace_results_with_state(&res, &trace_types, &mut db)
-                        .map_err(Eth::Error::from_eth_err)
-                },
-            )
+            .spawn_with_state_and_env_at_block(at, move |this, mut db, mut evm_env| {
+                evm_env.version_mut().memory_limit = this.evm_memory_limit();
+                let (inspector, res) =
+                    this.inspect(&mut db, evm_env, &tx_env, this.tracing_inspector(config))?;
+                inspector
+                    .into_parity_builder()
+                    .into_trace_results_with_state(&res, &trace_types, &mut db)
+                    .map_err(Eth::Error::from_eth_err)
+            })
             .await
     }
 
@@ -176,12 +172,9 @@ where
     ) -> Result<Vec<TraceResults>, Eth::Error> {
         let mut budget = CallManyBudget::new(calls.len(), self.eth_api().call_gas_limit())?;
         let at = block_id.unwrap_or_default();
-        let (evm_env, at) = self.eth_api().evm_env_at(at).await?;
-
         // execute all transactions on top of each other and record the traces
         self.eth_api()
-            .spawn_with_state_at_block(at, move |eth_api, mut db| {
-                let mut evm_env = evm_env;
+            .spawn_with_state_and_env_at_block(at, move |eth_api, mut db, mut evm_env| {
                 // The calls share one trace byte budget, since they share one response.
                 let trace_budget = RequestTraceBudget::new(eth_api.trace_limits());
                 let mut results = Vec::with_capacity(calls.len());
@@ -945,7 +938,9 @@ mod tests {
         },
         BlockWriter, StageCheckpointWriter,
     };
-    use reth_rpc_eth_types::{cache::cache_new_blocks_task, GasCap};
+    use reth_rpc_eth_types::{
+        builder::config::PendingBlockKind, cache::cache_new_blocks_task, GasCap,
+    };
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
 
@@ -960,12 +955,14 @@ mod tests {
         );
         let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
         provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        // The mock provider cannot open a local pending block's state.
         let eth_api = EthApiBuilder::new(
             provider.clone(),
             testing_pool(),
             NoopNetwork::default(),
             EthEvmConfig::new(provider.chain_spec()),
         )
+        .pending_block_kind(PendingBlockKind::None)
         .build();
         let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
         let calls = vec![(TransactionRequest::default().to(target), HashSet::default())];
@@ -1120,6 +1117,48 @@ mod tests {
             .build();
             let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
             let result = api.trace_call(TraceCallRequest::new(call.clone()).with_vm_trace()).await;
+            match max_trace_bytes {
+                None => assert!(result.unwrap().vm_trace.unwrap().ops.len() > 100_000),
+                Some(_) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "fatal error: trace recorded byte limit exceeded"
+                ),
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_transaction_vm_trace_halts_past_byte_limit() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        // JUMPDEST PUSH1 0 JUMP: loops until out of gas, recording steps but no memory.
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b600056")),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let tx = TransactionSigned::new_unhashed(
+            TxLegacy { gas_limit: 1_000_000, to: TxKind::Call(target), ..Default::default() }
+                .into(),
+            Signature::test_signature(),
+        );
+        provider.add_account(tx.recover_signer().unwrap(), ExtendedAccount::new(0, U256::ZERO));
+        let raw = Bytes::from(tx.encoded_2718());
+
+        for max_trace_bytes in [None, Some(1 << 16)] {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_trace_bytes(max_trace_bytes)
+            .build();
+            let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
+            let result = api
+                .trace_raw_transaction(raw.clone(), HashSet::from_iter([TraceType::VmTrace]), None)
+                .await;
             match max_trace_bytes {
                 None => assert!(result.unwrap().vm_trace.unwrap().ops.len() > 100_000),
                 Some(_) => assert_eq!(
