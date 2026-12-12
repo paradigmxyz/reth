@@ -335,7 +335,7 @@ theorem diverged_kind {a : Arena} {P : List (Fin 16)} {e : Entry} (hout : SeekOu
       model.commonPrefix (P.drop e.path_len.val) k.nibbles < (P.drop e.path_len.val).length ∧
       model.commonPrefix (P.drop e.path_len.val) k.nibbles < k.nibbles.length := by
   obtain ⟨nod, hn, hcase⟩ := hout
-  rcases hcase with ⟨s, v, k, rfl, hk⟩ | ⟨k, ch, s, rfl, hk⟩ | ⟨hm, hle⟩
+  rcases hcase with ⟨s, v, k, rfl, hk⟩ | ⟨k, ch, s, rfl, hk⟩ | ⟨hm, hle, -⟩
   · have hlen := hleafD s v k hn
     obtain ⟨h1, h2, h3⟩ := commonPrefix_spec (P.drop e.path_len.val) k.nibbles
     obtain ⟨d, hd⟩ : ∃ d, model.commonPrefix (P.drop e.path_len.val) k.nibbles = d := ⟨_, rfl⟩

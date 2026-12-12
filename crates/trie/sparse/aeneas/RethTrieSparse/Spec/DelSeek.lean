@@ -34,7 +34,7 @@ theorem seek_miss_head {a : Arena} {e : Entry} {P : List (Fin 16)} {f t} {res : 
     obtain ⟨g, rfl⟩ := subtreeAt_pos ht
     simp [subtreeAt, hn] at ht; subst t; cases hc
   · obtain ⟨n, hn, hcase⟩ := hout
-    rcases hcase with ⟨s, v, k, rfl, hne⟩ | ⟨k, ch, s, rfl, hne⟩ | ⟨hkind, hgeq⟩
+    rcases hcase with ⟨s, v, k, rfl, hne⟩ | ⟨k, ch, s, rfl, hne⟩ | ⟨hkind, hgeq, -⟩
     · rw [subtreeAt_leaf hn ht] at hw
       simp only [ATrie.entries, List.mem_singleton, Prod.mk.injEq] at hw; exact hne hw.1.symm
     · cases ch with

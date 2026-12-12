@@ -38,3 +38,7 @@ import RethTrieSparse.Spec.SparseFrame
 import RethTrieSparse.Spec.Decode
 import RethTrieSparse.Spec.Hydrate
 import RethTrieSparse.Spec.Reveal
+import RethTrieSparse.Spec.ProofPath
+import RethTrieSparse.Spec.ProofOrder
+import RethTrieSparse.Spec.ProofPair
+import RethTrieSparse.Spec.RevealLoop

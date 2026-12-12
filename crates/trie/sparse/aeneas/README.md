@@ -86,7 +86,7 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   node reference. The proof shows that hiding nodes preserves the reference and does not increase
   the walk's height. It does not assume equality of the two roots or injectivity of Keccak.
 
-### Revealing a proof node
+### Revealing proofs
 
 - `Realizes.view` and `root_of_image` (`Spec/SparseView.lean`): assign each occupied slot its
   completed subtree. An edge must point to its child or store the child's reference; a cached
@@ -102,6 +102,15 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   existing cursor links and cache validity. The old branch handle is released only after rewriting
   the slot; extension hydration keeps the extension's cache and epoch. This assumes exclusive
   ownership of each live handle and room for two nodes and sixteen handles per proof.
+- `reveal_nodes_spec` (`Spec/ProofPath.lean`, `ProofOrder.lean`, `ProofPair.lean`,
+  `RevealLoop.lean`): the entire extracted `ArenaSparseSubtrie::reveal_nodes` batch succeeds,
+  leaves every input path visible, preserves prior edges, and keeps the subtrie ready to hash
+  when updates are not collected. Each proof must describe a node of the same canonical trie
+  at its stated path; every strict ancestor must be visible initially or supplied earlier.
+  This is an input condition, not an assumption about what `seek` or the decoder returns.
+  The proof covers skips, adjacent extension/branch pairs and cursor drain.
+- `reveal_nodes_root`: at the empty base path with 64-nibble keys, hashing the returned arena,
+  index and buffers gives EthLib's root of the same completed entries.
 
 ### Leaf updates and deletions
 
@@ -226,12 +235,12 @@ bit, a wrong epoch in either encoder, and `encode_leaf` without `rlp_buf.clear()
 - Collecting trie updates (`updates: Some(_)` in `encode_dirty_branches`).
 - Updating an upper arena with embedded subtries (including the separate
   `maybe_collapse_or_remove_branch` loop), as opposed to `ArenaSparseSubtrie::update_leaves`.
-- The full proof batch and pruning loops are extracted, not yet proved.
+- The pruning loops are extracted, not yet proved.
 - Applying leaf updates through a blinded child: `update_leaves_spec` requires a fully revealed
   canonical input. `root_spec_sparse` covers reading the root of a partially revealed trie.
 - `NodeArena::iter`, `iter_mut` and `sweep_blinded`:
   Aeneas cannot translate the iterator adapters (closures over nested borrows), so they are left out.
-- The rest of `ArenaParallelSparseTrie` (proof reveal, subtrie scheduling, pruning).
+- The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, pruning).
 - Callers outside the model are not checked against the preconditions here.
 
 ## Running
@@ -264,4 +273,5 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `RethTrieSparse/Spec/Root.lean` | `update_subtrie_hashes` and `root()` |
 | `Spec/Blind.lean`, `SparseView.lean`, `SparseFrame.lean` | hidden edges and completed images |
 | `Spec/Decode.lean`, `Hydrate.lean`, `Reveal.lean` | decoding and opening a proof node |
+| `Spec/ProofPath.lean` … `RevealLoop.lean` | prefix order and the reveal batch |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

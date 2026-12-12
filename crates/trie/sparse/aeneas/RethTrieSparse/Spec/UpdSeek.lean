@@ -270,7 +270,8 @@ def SeekOut (a : Arena) (P : List (Fin 16)) : arena.cursor.SeekResult → Entry 
   | .Diverged, e => ∃ nod, nodesView a e.index.val = some nod ∧
       ((∃ s v k, nod = .Leaf s v k ∧ k.nibbles ≠ P.drop e.path_len.val) ∨
        (∃ k c s, nod = .Extension k c s ∧ (P.drop e.path_len.val).take k.nibbles.length ≠ k.nibbles) ∨
-       ((nod matches .Branch _ | .Extension ..) ∧ P.length ≤ e.path_len.val + (shortKeyOf nod).length))
+       ((nod matches .Branch _ | .Extension ..) ∧ P.length ≤ e.path_len.val + (shortKeyOf nod).length ∧
+        (P.length = e.path_len.val + (shortKeyOf nod).length → branchIdxOf nod e.index ≠ none)))
   | .NoChild nib, e => ∃ (nod : Node) (j : arena.node_arena.Index) (B : BranchData) (x : Fin 16),
       nodesView a e.index.val = some nod ∧ branchIdxOf nod e.index = some j ∧
       nodesView a j.val = some (.Branch B) ∧
@@ -333,7 +334,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
   rw [hsk] at hLv
   by_cases h1 : fp.nibbles.length < e.path_len.val + (shortKeyOf nod).length
   · rw [if_pos (by rw [UScalar.lt_equiv, hFv, hLv]; exact h1), spec_ok]
-    refine ⟨rfl, e, hl, nod, hn, Or.inr (Or.inr ⟨?_, by omega⟩)⟩
+    refine ⟨rfl, e, hl, nod, hn, Or.inr (Or.inr ⟨?_, by omega, fun he => absurd he h1.ne⟩)⟩
     cases nod with
     | Branch b => rfl
     | Extension k c s => rfl
@@ -438,7 +439,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
     simp only [nybbles.nibbles.Nibbles.is_empty, h0, List.isEmpty_nil, bind_ok, ite_true]
     by_cases h2 : fp.nibbles.length = e.path_len.val
     · rw [if_pos (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
-      exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega⟩)⟩
+      exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
     · rw [if_neg (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
       exact step e.index b rfl hn (by simp [shortKeyOf]) (by simp [shortKeyOf] at h1 ⊢; omega)
   | Extension k ch s =>
@@ -464,7 +465,7 @@ theorem seek_body_spec (a : Arena) (hok : SeekOK a) (root : arena.node_arena.Ind
         simp only [index_spec a idx _ hB, branch_ref_branch, bind_ok]
         by_cases h2 : fp.nibbles.length = e.path_len.val + k.nibbles.length
         · rw [if_pos (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2), spec_ok]
-          exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega⟩)⟩
+          exact ⟨by first | rfl | trivial, e, hl, _, hn, Or.inr (Or.inr ⟨rfl, by simp [shortKeyOf]; omega, by simp [branchIdxOf]⟩)⟩
         · rw [if_neg (by rw [UScalar.eq_equiv, hFv, hLv]; simp [shortKeyOf]; exact h2)]
           exact step idx B rfl hB (by simpa [shortKeyOf] using hpre) (by simp [shortKeyOf] at h1 ⊢; omega)
       | Blinded r =>
