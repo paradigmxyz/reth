@@ -6,7 +6,7 @@ and proofs about it. Node encodings and the root are checked against
 [EthLib](https://github.com/ethereum/EthLib)'s Lean specification of RLP and the Merkle Patricia
 Trie (Yellow Paper appendices B–D).
 
-**Start with [`new_batch_roots`](RethTrieSparse/Spec/History.lean).** Starting at
+**From empty:** [`new_batch_roots`](RethTrieSparse/Spec/History.lean). Starting at
 `ArenaSparseSubtrie::new(false)`, alternate leaf-update batches and root reads. Every returned
 root matches EthLib's specification after the corresponding prefix of the updates. The next
 batch uses the actual arena, root index and buffers returned by the last read. Epochs may
@@ -15,13 +15,21 @@ differ, keys may repeat, and an empty batch reads the root again. The only assum
 slots per update. [`new_update_leaves_root`](RethTrieSparse/Spec/UpdNew.lean) is the
 one-batch result.
 
+**From a root proof:** [`from_proof_root`](RethTrieSparse/Spec/Lifecycle.lean). Start at
+`ArenaParallelSparseTrie::default()`, install a valid root, hash it, reveal a proof slice,
+prune, reveal a second slice, update leaves and read the root. The result matches EthLib
+after applying exactly the updates not deferred for missing proofs. Supply all non-root
+nodes in the second slice and [`from_proof_complete`](RethTrieSparse/Spec/Lifecycle.lean)
+gives the unfiltered result and an empty request queue. Neither result assumes a starting
+arena, correct caches, or any intermediate state.
+
 These are **release-mode, single-arena compositions**, not the public parallel dispatcher.
 They drive the extracted subtrie method directly, then call the upper trie's `root()` on the
 returned arena. In a debug build, a nonempty batch on an empty subtrie trips the Rust
 precondition that the dispatcher should not keep an empty embedded subtrie. Neither that
 debug-only check nor the leaf-counter debug assertions are part of the model.
 
-**For a sparse input**, start with [`update_leaves_sparse_root`](RethTrieSparse/Spec/UpdSparse.lean).
+**For an existing sparse arena**, start with [`update_leaves_sparse_root`](RethTrieSparse/Spec/UpdSparse.lean).
 It compares the result against the complete trie, skipping exactly the indices that the Rust
 implementation appends to its proof-request queue. For the whole sequence, see
 [`prune_reveal_update_root`](RethTrieSparse/Spec/Cycle.lean): prune, reveal a proof slice,
@@ -106,6 +114,26 @@ an explicit-stack walk (`ArenaCursor`, `encode_dirty_branches`).
   all cached references are correct, and hashed subtries are still `SubReady`.
   `RootEffect.single` preserves the stronger update invariant and arena size in the
   single-arena case, which is used by `new_batch_roots`.
+
+### Initialization
+
+- [`upper_default_spec`, `default_root`](RethTrieSparse/Spec/Initialize.lean): the public
+  constructor creates one live slot containing the empty root. Calling `root()` immediately
+  gives EthLib's empty root.
+- `set_root_spec`, `default_set_root`: the public `set_root(p, false)` accepts a valid root
+  proof at the empty path. This can be an empty root, a leaf or a node with hidden children
+  whose references match the supplied complete trie. For a canonical trie with 64-nibble
+  keys (or the empty trie), the next `root()` returns EthLib's root. `set_root_wrong_path`
+  separately proves the release assertion fails if the path is nonempty.
+- [`hash_installed`](RethTrieSparse/Spec/Lifecycle.lean) views the installed nonempty arena,
+  index and buffers as a single subtrie at the empty path (`asSingle`), hashes it, and proves
+  the cache and ownership conditions needed for the rest of the sequence.
+- For `from_proof_root`, the completion must be nonempty and canonical. Both proof slices
+  must describe it, each with non-root ancestors supplied first. Paths are already hashed,
+  64 nibbles long; values must fit the encoder (less than 2^30 bytes). For slice lengths
+  `a` and `b` and batch length `u`, the sufficient node and handle bounds are
+  `1 + 2*(a+b) + 3*u ≤ 2^31` and `17 + 18*a + 16*b ≤ 2^31`, respectively. Validity of the
+  proofs is a premise; the decoder is not an authenticator.
 
 ### Revealing proofs
 
@@ -295,7 +323,7 @@ For deletion, the proof assumes trie-update collection is disabled (`UpdateMode`
 is not needed for touch and upsert batches. No proof of sortedness or uniqueness is needed:
 later writes overwrite earlier writes to the same path.
 
-`RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
+`RethTrieSparse/Axioms.lean` fails the build if a guarded theorem uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.
 
 ## What is trusted
@@ -322,9 +350,11 @@ Lean's standard three and the opaque items it lists.
     `Option::map_or` calls the provided function for a present value.
   - Proof-node replacement uses an empty path and `EmptyRoot`. The error payload is erased
     to unit: only the success result occurs in the extracted subtrie reveal loop.
-  - The trie-update maps (`HashMap`, `HashSet`) carry no data and their iterators are empty:
-    collecting trie updates is not modelled. The constructor mentions the opaque default hash
-    builder only in the unselected collection branch of `new(false)`.
+  - `Option::get_or_insert_default` returns the existing or default value with `some` as
+    the write-back function. The trie-update maps (`HashMap`, `HashSet`) carry no data,
+    clearing them returns unit and their iterators are empty. Neither `new(false)` nor
+    `set_root(p, false)` selects the collection branch. The request queue is a vector;
+    its contents are modelled.
 - **rayon**: `hash_subtries_in_parallel` is left opaque (a definition with a hidden body, not an
   axiom), and `root_spec` takes as a hypothesis that it computes what the serial loop computes.
 - **EthLib's definitions** (`encode`, `unencoded`, `encodeInternalNode`, `nibbleListToCompact`,
@@ -340,6 +370,7 @@ Lean's standard three and the opaque items it lists.
   A deferred write has **not** been applied by this batch.
 - `NodeArena::iter`: the shared iterator adapter is not translated.
 - The rest of `ArenaParallelSparseTrie` (parallel proof dispatch, subtrie scheduling, upper-arena pruning and compaction).
+- The debug assertions about leaf counts, and the numerical accuracy of the counters.
 - Callers outside the model are not checked against the preconditions here.
 
 ## Running
@@ -376,4 +407,8 @@ external functions the model needs; when they change, update `FunsExternal.lean`
 | `Spec/Cut.lean`, `Marks.lean` | pruning a cached edge and marking live handles |
 | `Spec/Sweep*.lean` | bitmap scans, recycling, compaction and handle relocation |
 | `Spec/Copy*.lean`, `Prune.lean` | the copy frontier, epoch decisions and pruning to root |
+| `Spec/Upd*.lean`, `Del*.lean` | leaf edits, branch collapse, cache invalidation and requests |
+| `Spec/Remaining.lean`, `Cycle.lean` | compose pruning, proof batches, edits and hashing |
+| `Spec/Reread.lean`, `History.lean` | reuse the returned state across batches and root calls |
+| `Spec/Initialize.lean`, `Lifecycle.lean` | the public constructor and root proof through to the final root |
 | `RethTrieSparse/Axioms.lean` | trust-base check |

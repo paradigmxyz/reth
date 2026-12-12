@@ -5,7 +5,7 @@ public import EthLib.Cryptography.Hash.Keccak
 
 /-! # The abstract Merkle Patricia Trie
 
-The arena trie of `reth-trie-sparse` is related to this tree (`Spec/Walk.lean`), and this tree
+The arena trie of `reth-trie-sparse` is related to this tree (`Spec/WalkDefs.lean`), and this tree
 to EthLib's `patricialize` and `root` (`Spec/AbstractRoot.lean`).
 
 A branch holds its 16 child slots in order, with `empty` for an absent child. `blinded` is an

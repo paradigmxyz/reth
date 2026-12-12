@@ -81,6 +81,12 @@ def core.option.Option.unwrap_or_default {T : Type _} (defaultDefaultInst : core
   | some x => ok x
   | none => defaultDefaultInst.default
 
+@[rust_fun "core::option::{core::option::Option<@T>}::get_or_insert_default"]
+def core.option.Option.get_or_insert_default {T : Type _} (inst : core.default.Default T)
+    (o : Option T) : Result (T × (T → Option T)) := do
+  let v ← core.option.Option.unwrap_or_default inst o
+  ok (v, some)
+
 @[rust_fun "core::option::{core::option::Option<@T>}::filter"]
 def core.option.Option.filter {T : Type _} {P : Type _}
     (opsfunctionFnOncePTupleSharedTBoolInst : core.ops.function.FnOnce P T Bool) (o : Option T) (p : P) :
@@ -703,6 +709,16 @@ def core.option.Option.Insts.CoreCmpPartialEqOption.eq {T : Type _} (PartialEqIn
   | none, none => ok true
   | some x, some y => PartialEqInst.eq x y
   | _, _ => ok false
+
+/-- Like the default constructors, these model only the contents of the empty
+update maps. The root theorems require update collection to be off. -/
+@[rust_fun "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::clear"]
+def std.collections.hash.map.HashMap.clear {K V S A : Type _}
+    (_ : std.collections.hash.map.HashMap K V S A) : Result (std.collections.hash.map.HashMap K V S A) := ok ()
+
+@[rust_fun "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::clear"]
+def std.collections.hash.set.HashSet.clear {T S A : Type _}
+    (_ : std.collections.hash.set.HashSet T S A) : Result (std.collections.hash.set.HashSet T S A) := ok ()
 
 @[rust_fun "std::collections::hash::map::{core::default::Default<std::collections::hash::map::HashMap<@K, @V, @S, alloc::alloc::Global>>}::default"]
 def std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default (K : Type _) (V : Type _) {S : Type _}

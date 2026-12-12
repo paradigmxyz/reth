@@ -2677,7 +2677,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
 
     fn set_updates(&mut self, retain_updates: bool) {
         if retain_updates {
-            self.buffers.updates.get_or_insert_with(SparseTrieUpdates::default).clear();
+            self.buffers.updates.get_or_insert_default().clear();
         } else {
             self.buffers.updates = None;
         }

@@ -75,3 +75,5 @@ import RethTrieSparse.Spec.Remaining
 import RethTrieSparse.Spec.Cycle
 import RethTrieSparse.Spec.Reread
 import RethTrieSparse.Spec.History
+import RethTrieSparse.Spec.Initialize
+import RethTrieSparse.Spec.Lifecycle

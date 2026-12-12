@@ -224,6 +224,15 @@ axiom core.option.Option.map_or
   core.ops.function.FnOnce F T U) :
   Option T → U → F → Result U
 
+/-- [core::option::{core::option::Option<T>}::get_or_insert_default]:
+    Source: '/rustc/library/core/src/option.rs', lines 1780:4-1782:27
+    Name pattern: [core::option::{core::option::Option<@T>}::get_or_insert_default]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::get_or_insert_default"]
+axiom core.option.Option.get_or_insert_default
+  {T : Type _} (defaultDefaultInst : core.default.Default T) :
+  Option T → Result (T × (T → Option T))
+
 /-- [core::option::{core::option::Option<&'_0 T>}::copied]:
     Source: '/rustc/library/core/src/option.rs', lines 2135:4-2137:16
     Name pattern: [core::option::{core::option::Option<&'0 @T>}::copied]
@@ -309,6 +318,17 @@ axiom std.collections.hash.map.HashMap.drain
   std.collections.hash.map.HashMap K V S A → Result
     ((std.collections.hash.map.Drain K V A) ×
     (std.collections.hash.map.HashMap K V S A))
+
+/-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::clear]:
+    Source: '/rustc/library/std/src/collections/hash/map.rs', lines 866:4-866:27
+    Name pattern: [std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::clear]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::clear"]
+axiom std.collections.hash.map.HashMap.clear
+  {K : Type _} {V : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.map.HashMap K V S A → Result
+    (std.collections.hash.map.HashMap K V S A)
 
 /-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::insert]:
     Source: '/rustc/library/std/src/collections/hash/map.rs', lines 1332:4-1332:53
@@ -414,6 +434,17 @@ axiom std.collections.hash.set.HashSet.drain
   std.collections.hash.set.HashSet T S A → Result
     ((std.collections.hash.set.Drain T A) × (std.collections.hash.set.HashSet
     T S A))
+
+/-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::clear]:
+    Source: '/rustc/library/std/src/collections/hash/set.rs', lines 539:4-539:27
+    Name pattern: [std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::clear]
+    Visibility: public -/
+@[rust_fun
+  "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::clear"]
+axiom std.collections.hash.set.HashSet.clear
+  {T : Type _} {S : Type _} {A : Type _} :
+  std.collections.hash.set.HashSet T S A → Result
+    (std.collections.hash.set.HashSet T S A)
 
 /-- [std::collections::hash::set::{std::collections::hash::set::HashSet<T, S, A>}::insert]:
     Source: '/rustc/library/std/src/collections/hash/set.rs', lines 1034:4-1034:46

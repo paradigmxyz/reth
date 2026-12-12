@@ -6256,6 +6256,19 @@ def arena.ArenaSparseSubtrie.update_cached_rlp
   ok (arena.ArenaSparseSubtrie.mk na self.root self.path atb
     self.required_proofs self.num_leaves 0#u64)
 
+/-- [reth_trie_sparse::arena::{impl core::default::Default for reth_trie_sparse::arena::ArenaParallelismThresholds}::default]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 845:4-852:5
+    Visibility: public -/
+def arena.ArenaParallelismThresholds.Insts.CoreDefaultDefault.default
+  : Result arena.ArenaParallelismThresholds := do
+  ok
+    {
+      min_dirty_leaves := 64#u64,
+      min_revealed_nodes := 16#usize,
+      min_updates := 128#usize,
+      min_leaves_for_prune := 128#u64
+    }
+
 /-- [reth_trie_sparse::arena::{reth_trie_sparse::arena::ArenaParallelSparseTrie}::should_be_subtrie]:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 934:4-936:5 -/
 def arena.ArenaParallelSparseTrie.should_be_subtrie
@@ -7305,6 +7318,84 @@ def arena.ArenaParallelSparseTrie.remove_pruned_node
       let arena5 := branch_data_mut_back { parent_branch with children := sv }
       ok (node, arena5, cursor1)
     | arena.nodes.ArenaSparseNodeState.Dirty => fail panic
+
+/-- [reth_trie_sparse::arena::{impl core::default::Default for reth_trie_sparse::arena::ArenaParallelSparseTrie}::default]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2651:4-2661:5
+    Visibility: public -/
+def arena.ArenaParallelSparseTrie.Insts.CoreDefaultDefault.default
+  : Result arena.ArenaParallelSparseTrie := do
+  let upper_arena ← arena.node_arena.NodeArena.new
+  let (root, upper_arena1) ←
+    arena.node_arena.NodeArena.insert upper_arena
+      (arena.nodes.ArenaSparseNode.EmptyRoot
+      arena.nodes.ArenaSparseNodeState.Revealed)
+  let atb ← arena.ArenaTrieBuffers.Insts.CoreDefaultDefault.default
+  let apt ← arena.ArenaParallelismThresholds.Insts.CoreDefaultDefault.default
+  ok
+    {
+      upper_arena := upper_arena1,
+      root,
+      buffers := atb,
+      parallelism_thresholds := apt
+    }
+
+/-- [reth_trie_sparse::trie::{reth_trie_sparse::traits::SparseTrieUpdates}::clear]:
+    Source: 'crates/trie/sparse/src/trie.rs', lines 259:4-262:5
+    Visibility: public -/
+def trie.SparseTrieUpdates.clear
+  (self : traits.SparseTrieUpdates) : Result traits.SparseTrieUpdates := do
+  let hm ← std.collections.hash.map.HashMap.clear self.updated_nodes
+  let hs ← std.collections.hash.set.HashSet.clear self.removed_nodes
+  ok { updated_nodes := hm, removed_nodes := hs }
+
+/-- Trait implementation: [reth_trie_sparse::traits::{impl core::default::Default for reth_trie_sparse::traits::SparseTrieUpdates}]
+    Source: 'crates/trie/sparse/src/traits.rs', lines 267:23-267:30 -/
+@[reducible]
+def traits.SparseTrieUpdates.Insts.CoreDefaultDefault : core.default.Default
+  traits.SparseTrieUpdates := {
+  default := traits.SparseTrieUpdates.Insts.CoreDefaultDefault.default
+}
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::set_updates]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2678:4-2684:5
+    Visibility: public -/
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.set_updates
+  (self : arena.ArenaParallelSparseTrie) (retain_updates : Bool) :
+  Result arena.ArenaParallelSparseTrie
+  := do
+  if retain_updates
+  then
+    let (stu, get_or_insert_default_back) ←
+      core.option.Option.get_or_insert_default
+        traits.SparseTrieUpdates.Insts.CoreDefaultDefault self.buffers.updates
+    let stu1 ← trie.SparseTrieUpdates.clear stu
+    let o := get_or_insert_default_back stu1
+    ok { self with buffers := { self.buffers with updates := o } }
+  else ok { self with buffers := { self.buffers with updates := none } }
+
+/-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::set_root]:
+    Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2666:4-2676:5
+    Visibility: public -/
+def
+  arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.set_root
+  (self : arena.ArenaParallelSparseTrie)
+  (root : reth_trie_common.trie.ProofTrieNode) (retain_updates : Bool) :
+  Result ((core.result.Result Unit reth_execution_errors.trie.SparseTrieError)
+    × arena.ArenaParallelSparseTrie)
+  := do
+  let b ← nybbles.nibbles.Nibbles.is_empty root.path
+  massert b
+  let (asn, na) ←
+    arena.nodes.ArenaSparseNode.from_proof_node self.upper_arena root none
+  let (_, index_mut_back) ←
+    arena.node_arena.NodeArena.Insts.CoreOpsIndexIndexMutIndexArenaSparseNode.index_mut
+      na self.root
+  let na1 := index_mut_back asn
+  let self1 ←
+    arena.ArenaParallelSparseTrie.Insts.Reth_trie_sparseTraitsSparseTrie.set_updates
+      { self with upper_arena := na1 } retain_updates
+  ok (core.result.Result.Ok (), self1)
 
 /-- [reth_trie_sparse::arena::{impl reth_trie_sparse::traits::SparseTrie for reth_trie_sparse::arena::ArenaParallelSparseTrie}::update_subtrie_hashes]: loop body 0:
     Source: 'crates/trie/sparse/src/arena/mod.rs', lines 2875:12-2878:13

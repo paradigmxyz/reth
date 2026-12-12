@@ -12,6 +12,7 @@ trap 'cp "$out/Cargo.lock" "$root/Cargo.lock"; rm -rf "$out"' EXIT
 
 # The shared iterator uses adapters over nested borrows.
 m='crate::arena::node_arena::_'
+trie='{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}'
 
 cd "$here/.."
 # Charon's options aren't part of cargo's fingerprint: force it to re-run.
@@ -34,8 +35,14 @@ charon cargo --preset=aeneas --dest-file "$out/RethTrieSparse.llbc" \
   --start-from 'crate::arena::_::collapse_branch' \
   --start-from 'crate::arena::_::maybe_collapse_or_remove_branch' \
   --start-from 'crate::arena::cursor::_::seek' \
-  --start-from '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' \
-  --opaque '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::root' --include '{impl crate::traits::SparseTrie for crate::arena::ArenaParallelSparseTrie}::update_subtrie_hashes' \
+  --start-from '{impl core::default::Default for crate::arena::ArenaParallelSparseTrie}::default' \
+  --start-from "${trie}::set_root" \
+  --start-from "${trie}::root" \
+  --opaque "$trie" \
+  --include "${trie}::set_root" \
+  --include "${trie}::set_updates" \
+  --include "${trie}::root" \
+  --include "${trie}::update_subtrie_hashes" \
   --opaque 'crate::arena::_::hash_subtries_in_parallel' \
   --opaque '{impl core::fmt::Debug for _}' \
   --opaque '{impl core::clone::Clone for _}' \
