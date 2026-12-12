@@ -3,6 +3,7 @@ import RethTrieSparse.Spec.Root
 import RethTrieSparse.Spec.UpdLeaf
 import RethTrieSparse.Spec.UpdInv
 import RethTrieSparse.Spec.UpdNoChild
+import RethTrieSparse.Spec.UpdShape
 import RethTrieSparse.Spec.UpdSplit
 import RethTrieSparse.Spec.UpdDiverged
 
@@ -206,3 +207,19 @@ open reth_trie_sparse.spec
 /-- info: 'reth_trie_sparse.spec.upsert_diverged_root' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
 #guard_msgs (whitespace := lax) in
 #print axioms upsert_diverged_root
+
+/-- info: 'reth_trie_sparse.spec.a1_inv' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms a1_inv
+
+/-- info: 'reth_trie_sparse.spec.split_root_inv' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms split_root_inv
+
+/-- info: 'reth_trie_sparse.spec.split_parent_inv' depends on axioms: [propext, Classical.choice, Quot.sound, alloy_primitives.map.hasher.DefaultHashBuilder] -/
+#guard_msgs (whitespace := lax) in
+#print axioms split_parent_inv
+
+/-- info: 'reth_trie_sparse.spec.replace_inv' depends on axioms: [propext, Classical.choice, Quot.sound, Mut0T.Insts.CoreFmtDebug.fmt, alloy_primitives.map.hasher.DefaultHashBuilder, arena.nodes.ArenaSparseNode.Insts.CoreFmtDebug.fmt] -/
+#guard_msgs (whitespace := lax) in
+#print axioms replace_inv

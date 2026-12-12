@@ -1,4 +1,5 @@
 import RethTrieSparse.Spec.UpdNoChild
+import RethTrieSparse.Spec.UpdShape
 
 /-! # Leaf updates: splitting a leaf or an extension (`split_and_insert_leaf`) -/
 
@@ -388,7 +389,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     (hcap : a.nodes.val.length + 3 ≤ TAG)
     {f : Nat} {te : ATrie} (htr : subtreeAt f a e.index = some te) (hv : value.val ≠ [])
     (Pr : Bool × Arena × Cursor × arena.node_arena.Index → Prop)
-    (hk : ∀ a4 nb tn flag, Wf a4 → blindedView a4 = blindedView a → nb.val < TAG →
+    (hk : ∀ a4 nb tn flag, Wf a4 → SplitShape a a4 e.index nb → blindedView a4 = blindedView a → nb.val < TAG →
         (∀ w, nodesView a4 w ≠ nodesView a w → Reach a e.index.val w ∨ nodesView a w = none) →
         (∀ a'', BlindedLe a a'' → (∀ w, (Reach a e.index.val w ∨ nodesView a w = none) →
           nodesView a'' w = nodesView a4 w) → ∃ g, subtreeAt g a'' nb = some tn) →
@@ -416,7 +417,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     bind_ok, nybbles.nibbles.Nibbles.common_prefix_length, nybbles.nibbles.Nibbles.get_unchecked, hdv, hd2, hd1,
     _root_.dite_true, lift, slice_from_spec k _ (d + 1) hd1v (by omega), hback, core.mem.replace]
   simp only [hd, hdv, hd1v, hd2, _root_.dite_true, bind_ok, slice_from_spec k _ (d + 1) hd1v (by omega)]
-  refine spec_bind (Pₘ := fun p : Arena × Bool => Wf p.1 ∧ blindedView p.1 = blindedView a ∧
+  refine spec_bind (Pₘ := fun p : Arena × Bool => Wf p.1 ∧ A1Case a p.1 e.index.val ∧ blindedView p.1 = blindedView a ∧
       p.1.nodes.val.length = a.nodes.val.length ∧ (∀ w, nodesView p.1 w ≠ nodesView a w → Reach a e.index.val w) ∧
       (∃ m, nodesView p.1 e.index.val = some m) ∧ ∃ tOld,
       ((∃ v0, te = .leaf k.nibbles v0 ∧ tOld = .leaf (k.nibbles.drop (d + 1)) v0) ∨
@@ -453,7 +454,9 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         simp only [subtreeAt, h]
       have hm : ∃ m, nodesView (back1 (.Leaf .Dirty v0 ⟨List.drop (d + 1) k.nibbles, by simp; omega⟩)) e.index.val = some m :=
         ⟨_, by rw [hvA, Function.update_self]⟩
-      cases s <;> (simp only [bind_ok]; show spec (Std.bind _ _) _; rw [hb1, bind_ok]; show spec (ok _) _; rw [spec_ok]; exact ⟨hwfA, by rw [hblA, hblT], by rw [hlenA, hlenT], hch,
+      have hA1 : A1Case a (back1 (.Leaf .Dirty v0 ⟨List.drop (d + 1) k.nibbles, by simp; omega⟩)) e.index.val :=
+        Or.inl ⟨s, v0, k, .Dirty, v0, _, hn, hvA⟩
+      cases s <;> (simp only [bind_ok]; show spec (Std.bind _ _) _; rw [hb1, bind_ok]; show spec (ok _) _; rw [spec_ok]; exact ⟨hwfA, hA1, by rw [hblA, hblT], by rw [hlenA, hlenT], hch,
           hm, _, Or.inl ⟨_, htr', rfl⟩, hfr⟩)
     · obtain ⟨g, B, bt, rfl, hB, hbt, htr'⟩ := ext_tree hn htr
       have hchne : ch.val ≠ e.index.val := by intro h; rw [h, hn] at hB; cases hB
@@ -498,8 +501,15 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         rw [bind_ok]
         show spec (ok _) _
         rw [spec_ok]
-        refine ⟨hwf6, by rw [hbl6, hbl5, hbl4, hblT], by rw [hlen6, hlen5, hlen4, hlenT], ?_, ⟨_, hFe⟩, bt,
+        refine ⟨hwf6, ?_, by rw [hbl6, hbl5, hbl4, hblT], by rw [hlen6, hlen5, hlen4, hlenT], ?_, ⟨_, hFe⟩, bt,
           Or.inr ⟨bt, htr', by simp [abstract.wrap]⟩, ?_⟩
+        · refine Or.inr (Or.inr ⟨k, ch, s, B, hn, hB, funext fun w => ?_⟩)
+          by_cases h1 : w = e.index.val
+          · subst h1; rw [hFe, Function.update_self]
+          by_cases h2 : w = ch.val
+          · subst h2
+            simp only [hv6, hv5, hv4, Function.update_of_ne h1, Function.update_self]
+          · rw [Function.update_of_ne h1, Function.update_of_ne h2, hFrest w h1 h2]
         · intro w hw
           by_cases h1 : w = e.index.val
           · subst h1; exact Relation.ReflTransGen.refl
@@ -540,8 +550,15 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
         rw [bind_ok]
         show spec (ok _) _
         rw [spec_ok]
-        refine ⟨hwf6, by rw [hbl6, hbl5, hblT], by rw [hlen6, hlen5, hlenT], ?_, ⟨_, hFe⟩,
+        refine ⟨hwf6, ?_, by rw [hbl6, hbl5, hblT], by rw [hlen6, hlen5, hlenT], ?_, ⟨_, hFe⟩,
           .ext (List.drop (d + 1) k.nibbles) bt, Or.inr ⟨bt, htr', by simp [abstract.wrap, hemp]⟩, ?_⟩
+        · refine Or.inr (Or.inl ⟨k, ch, s, B, ⟨List.drop (d + 1) k.nibbles, by simp; omega⟩, .Dirty, hn, hB, hemp,
+            funext fun w => ?_⟩)
+          by_cases h2 : w = ch.val
+          · subst h2; rw [hFch, Function.update_self]
+          by_cases h1 : w = e.index.val
+          · subst h1; rw [hFe, Function.update_of_ne h2, Function.update_self]
+          · rw [Function.update_of_ne h2, Function.update_of_ne h1, hFrest w h1 h2]
         · intro w hw
           by_cases h1 : w = e.index.val
           · subst h1; exact Relation.ReflTransGen.refl
@@ -556,7 +573,7 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
           refine ⟨g + 1, ?_⟩
           simp only [subtreeAt, h1, h2, withState, branchTree_withState]
           rw [branchTree_frame (frameP hb g) hb (desc_agree hok htr hn hB _ a'' hFrest hag) hbt]; rfl
-  rintro ⟨a1, flag⟩ ⟨hwf1, hbl1, hlen1, hch1, ⟨m1, hm1⟩, tOld, hR, hfr1⟩
+  rintro ⟨a1, flag⟩ ⟨hwf1, hA1, hbl1, hlen1, hch1, ⟨m1, hm1⟩, tOld, hR, hfr1⟩
   change a1.nodes.val.length = a.nodes.val.length at hlen1
   have heT : e.index.val < TAG := by
     have := (List.getElem?_eq_some_iff.mp (nodesView_some.mp hn).1).1; omega
@@ -656,6 +673,12 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     · rw [slots_two hlh hmB rfl hclT hchT hl1 he1, htb]
       simp only [Option.map_some, abstract.twoBranch]
       rw [List.set_comm _ _ (by omega)]
+  have hNBc : ∀ hp, childrenOf (⟨.Dirty, ⟨Slice.from [cl, chh] hp⟩, sm, ⟨zeroMask, zeroMask⟩⟩ : BranchData) = [e.index, z1] ∨
+      childrenOf (⟨.Dirty, ⟨Slice.from [cl, chh] hp⟩, sm, ⟨zeroMask, zeroMask⟩⟩ : BranchData) = [z1, e.index] := by
+    intro hp; rcases hsel with ⟨rfl, rfl, -, -⟩ | ⟨rfl, rfl, -, -⟩
+    · exact Or.inl rfl
+    · exact Or.inr rfl
+  have hpop : popcount16 sm.bits.val = 2 := by rw [hsmv]; exact popcount16_two hlh
   have hsplit := split_tree hd hd1 hd2 hR (model.toBytes value.val)
   have hvs : (model.toBytes value.val).size ≠ 0 := by
     intro h; apply hv; simpa [ByteArray.size, model.toBytes] using h
@@ -665,7 +688,9 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     show spec (Std.bind _ _) _
     have htn : abstract.wrap (Q.nibbles.take d) tb = tb := by simp [abstract.wrap, hd0]
     rw [htn] at hsplit
-    apply spec_bind (hk a3 z2 tb flag hwf3 hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (fun hc => hsplit.2 hc hvs))
+    apply spec_bind (hk a3 z2 tb flag hwf3
+      ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
+        Or.inl ⟨rfl, by rw [hview3, hview2]⟩⟩ hbl3a hz2T (hchg a3 hchg3) ?_ hsplit.1 (fun hc => hsplit.2 hc hvs))
     · rintro ⟨c1, a5, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag
       obtain ⟨g, h1, h2⟩ := hB'' a'' hb (fun w _ hw => hag w hw)
@@ -700,7 +725,9 @@ theorem split_spec (a : Arena) (hwf : Wf a) (hok : SeekOK a) (c : Cursor) (root 
     have hne0 : Q.nibbles.take d ≠ [] := by intro h; simp [h] at hem
     have htn : abstract.wrap (Q.nibbles.take d) tb = .ext (Q.nibbles.take d) tb := by simp [abstract.wrap, hne0]
     rw [htn] at hsplit
-    apply spec_bind (hk a5 z3 (.ext (Q.nibbles.take d) tb) flag hwf5 (by rw [hbl5, hbl3a]) hz3T (hchg a5 hchg5) ?_ hsplit.1
+    apply spec_bind (hk a5 z3 (.ext (Q.nibbles.take d) tb) flag hwf5
+      ⟨a1, z1, z2, _, _, hA1, hz1free, hz2a1, hz21.symm, hz1T, hz2T, ⟨_, _, _, rfl⟩, hNBc _, hpop,
+        Or.inr ⟨_, _, hne0, hz3a1, hz31, hz32, by rw [hview5, hview3, hview2]⟩⟩ (by rw [hbl5, hbl3a]) hz3T (hchg a5 hchg5) ?_ hsplit.1
       (fun hc => hsplit.2 hc hvs))
     · rintro ⟨c1, a6, r1⟩ hx; show spec (ok _) _; rw [spec_ok]; exact hx
     · intro a'' hb hag

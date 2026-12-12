@@ -104,10 +104,15 @@ cases: empty trie, existing leaf, leaf or extension split into a two-child branc
   slot (or the root) at the new node; the arena stays well formed and the root denotes `t'` with
   `Upd t t' key value`, canonical if `t` was. It assumes leaves sit at full key depth and that the head
   is not an extension over a blinded child (`update_leaves` asks for a proof instead in that case).
+  If the root has no parent, the split also keeps `SeekOK`, `UniqParent` and `ChildNodup`, and the
+  returned root still has no parent.
+- `a1_inv`, `split_root_inv`, `split_parent_inv` (`Spec/UpdShape.lean`): the shape of the arena after
+  each step of a split (old node rewritten, fresh leaf and branch, optional extension above them, parent
+  slot repointed) keeps those three invariants; `replace_inv` puts them together for `replace_head_index`.
 
 Still open: removals and branch collapse,
-that `SeekOK`, `UniqParent` and `ChildNodup` hold again after a split, the cached references during
-the loop and the drain, and composing the steps into `update_leaves`.
+that the root has no parent after the other updates, the depth facts `upsert_diverged_root` assumes,
+the cached references during the loop and the drain, and composing the steps into `update_leaves`.
 
 `RethTrieSparse/Axioms.lean` fails the build if any of these theorems uses `sorry` or an axiom beyond
 Lean's standard three and the opaque items it lists.

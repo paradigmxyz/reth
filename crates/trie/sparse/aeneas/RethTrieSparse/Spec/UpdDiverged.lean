@@ -383,6 +383,88 @@ theorem head_denotes {a : Arena} {root : arena.node_arena.Index} {base : Nat} {P
     simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
     exact SChain.last_denotes l r hc (h0i ▸ ht)
 
+theorem replace_inv (a : Arena) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
+    (root : arena.node_arena.Index) (base : Nat) (c : Cursor)
+    (hinv : SInv a root base c.path.nibbles c.stack.val) (e : Entry) (hl : c.stack.val.getLast? = some e)
+    (hroot : ∀ p, ¬ ChildOf a p root.val) {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t)
+    (hcap : a.nodes.val.length + 3 ≤ TAG)
+    (a4 : Arena) (nb : arena.node_arena.Index) (hwf4 : Wf a4) (hsh : SplitShape a a4 e.index nb)
+    (hnbT : nb.val < TAG)
+    (hchg4 : ∀ w, nodesView a4 w ≠ nodesView a w → Reach a e.index.val w ∨ nodesView a w = none) :
+    spec (arena.cursor.ArenaCursor.replace_head_index c a4 root nb) (fun x =>
+      SeekOK x.2.1 ∧ UniqParent x.2.1 ∧ ChildNodup x.2.1 ∧ ∀ p, ¬ ChildOf x.2.1 p x.2.2.val) := by
+  obtain ⟨a1, z1, z2, lf, NB, hA1, hz1, hz2, hz12, hz1T, hz2T, hlf, hNB, hpop, h4⟩ := hsh
+  obtain ⟨hok1, hU1, hnd1, he1, hag1, hpar1⟩ := a1_inv hok hU hnd hA1
+  have hea : ∃ m, nodesView a e.index.val = some m := by
+    rcases hA1 with ⟨_, _, _, _, _, _, h, -⟩ | ⟨_, _, _, _, _, _, h, -⟩ | ⟨_, _, _, _, h, -⟩ <;> exact ⟨_, h⟩
+  have heT : e.index.val < TAG := by
+    obtain ⟨m, hm⟩ := hea
+    have := (List.getElem?_eq_some_iff.mp (nodesView_some.mp hm).1).1; omega
+  have hfree1 : ∀ w, (∀ p, ¬ ChildOf a p w) → ∀ p, ¬ ChildOf a1 p w := by
+    intro w hw p hp; obtain ⟨p', h'⟩ := hpar1 p w hp; exact hw p' h'
+  obtain ⟨e0, rest, h0, h0i, h0p⟩ := hinv.bottom
+  obtain ⟨es, hes⟩ : ∃ es, c.stack.val = es ++ [e] := List.getLast?_eq_some_iff.mp hl
+  rcases List.eq_nil_or_concat' es with rfl | ⟨l, p, rfl⟩
+  · simp only [List.nil_append] at hes
+    rw [hes] at h0; simp only [List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
+    have hp : e.path_len.val ≤ c.path.nibbles.length := h0p ▸ hinv.base_le
+    obtain ⟨c', hr, -, -⟩ := replace_head_root c a4 root nb e hes hp
+    rw [hr, spec_ok]
+    exact split_root_inv hok1 hU1 hnd1 he1 heT hz1 hz2 hz12 hz1T hz2T hlf hNB hpop h4
+      (hfree1 _ (by rw [h0i]; exact hroot))
+  · have hst : c.stack.val = l ++ [p, e] := by rw [hes]; simp
+    have hc := hinv.chain; rw [hst] at hc
+    obtain ⟨hlA, hcp⟩ := SChain.split2 l hc
+    rw [hst] at h0
+    obtain ⟨fp, tp, htp⟩ : ∃ fp tp, subtreeAt fp a p.index = some tp := by
+      cases l with
+      | nil =>
+        simp only [List.nil_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
+        exact ⟨f, t, h0i ▸ ht⟩
+      | cons r l' =>
+        simp only [List.cons_append, List.cons.injEq] at h0; obtain ⟨rfl, -⟩ := h0
+        exact SChain.last_denotes l' r hcp (h0i ▸ ht)
+    have hkp : ShapeKept a a4 p := shapeKept_of hok hlA .refl htp hchg4
+    have hl4 : SLink a4 c.path.nibbles p e := SLink.kept hlA hkp
+    obtain ⟨c', a', nod, j, B, x, sv, hr, -, -, hn4, hj4, hB4, hx4, htb4, hch4, hsv, hwf', hv', hbl'⟩ :=
+      replace_head_parent c a4 hwf4 root nb l p e hst hl4 hnbT
+    rw [hr, spec_ok]
+    obtain ⟨nodA, jA, BA, xA, hnA, hjA, hBA, hpreA, hxA, htbA, hchA, hltA, hplA⟩ := id hlA
+    obtain ⟨nod4, B4, hn4', he4, hB4', hcB4, hmB4⟩ := hkp nodA jA BA hnA hjA hBA
+    have hnn : nod = nod4 := by rw [hn4] at hn4'; exact Option.some.inj hn4'
+    subst hnn
+    have hjj : j = jA := by rw [erase_branchIdxOf he4, hjA] at hj4; exact (Option.some.inj hj4).symm
+    subst hjj
+    obtain ⟨gj, tj, htj⟩ := branchIdx_denotes htp hnA hjA hBA
+    have hje : ChildOf a j.val e.index.val := Or.inr ⟨BA, e.index, hBA, List.mem_of_getElem? hchA, hltA, rfl⟩
+    have hjr : ¬ Reach a e.index.val j.val := fun h => no_cycle hok _ htj (Relation.TransGen.head' hje h)
+    have hjA1 : nodesView a1 j.val = some (.Branch BA) := by
+      by_cases h : nodesView a1 j.val = nodesView a j.val
+      · rw [h, hBA]
+      · exfalso
+        rcases hag1 _ h with h' | h'
+        · rw [h'] at hjr; exact hjr .refl
+        · exact hjr (.single h')
+    obtain ⟨-, -, -, -, -, hkeep, -⟩ := split4_inv hok1 hnd1 he1 heT hz1 hz2 hz12 hz1T hz2T hlf hNB hpop h4
+    have hBB : B = BA := by
+      have h := hkeep _ _ hjA1; rw [hB4] at h; simpa using h
+    subst hBB
+    obtain ⟨g1, g2, g3, g4⟩ := split_parent_inv hok1 hU1 hnd1 he1 heT hz1 hz2 hz12 hz1T hz2T hlf hNB hpop h4 hnbT
+      (B'' := { B with children := sv }) hjA1 hch4 hsv rfl hv'
+    have hre : root.val ≠ e.index.val := by intro h; rw [← h] at hje; exact hroot _ hje
+    have hra : nodesView a1 root.val = nodesView a root.val := by
+      by_contra h
+      rcases hag1 _ h with h' | h'
+      · exact hre h'
+      · exact hroot _ h'
+    refine ⟨g1, g2, g3, g4 root.val ?_ hre (hfree1 _ hroot)⟩
+    rw [hra]; exact subtreeAt_ne_none ht
+
+theorem spec_and {α : Type} {m : Result α} {P Q : α → Prop} (h1 : spec m P) (h2 : spec m Q) :
+    spec m (fun x => P x ∧ Q x) := by
+  obtain ⟨v, rfl, hp⟩ := spec_to_ok h1
+  rw [spec_ok] at h2 ⊢; exact ⟨hp, h2⟩
+
 theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : UniqParent a) (hnd : ChildNodup a)
     (root : arena.node_arena.Index) (base : Nat) (c : Cursor) (fp : nybbles.nibbles.Nibbles)
     (hinv : SInv a root base fp.nibbles c.stack.val) (hpath : c.path = fp) (e : Entry)
@@ -393,11 +475,12 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
     (hinnerD : ∀ nod, nodesView a e.index.val = some nod → (nod matches .Branch _ | .Extension ..) →
       e.path_len.val + (shortKeyOf nod).length < fp.nibbles.length)
     (hguard : ∀ k r s, nodesView a e.index.val ≠ some (.Extension k (.Blinded r) s))
-    (hcap : a.nodes.val.length + 3 ≤ TAG)
+    (hcap : a.nodes.val.length + 3 ≤ TAG) (hroot : ∀ p, ¬ ChildOf a p root.val)
     {f : Nat} {t : ATrie} (ht : subtreeAt f a root = some t) (value : Slice U8) (hv : value.val ≠ []) :
     arena.ArenaParallelSparseTrie.upsert_leaf a c root fp value .Diverged ⦃ r =>
-      Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 r.2.2.2 = some t' ∧
-        Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ (Canonical t → Canonical t') ⦄ := by
+      (Wf r.2.1 ∧ ∃ g t', subtreeAt g r.2.1 r.2.2.2 = some t' ∧
+        Upd t t' (fp.nibbles.drop base) (model.toBytes value.val) ∧ (Canonical t → Canonical t')) ∧
+      SeekOK r.2.1 ∧ UniqParent r.2.1 ∧ ChildNodup r.2.1 ∧ ∀ p, ¬ ChildOf r.2.1 p r.2.2.2.val ⦄ := by
   subst hpath
   obtain ⟨nod, k, hn, hkind, hd1, hd2⟩ := diverged_kind hout hleafD hinnerD hguard
   obtain ⟨fe, te, hsubE⟩ := head_denotes hinv hl ht
@@ -414,15 +497,18 @@ theorem upsert_diverged_root (a : Arena) (hwf : Wf a) (hok : SeekOK a) (hU : Uni
   simp only [cursor_head_spec c e hl, core.option.Option.expect, Result.ofOption, bind_ok,
     arena.cursor.ArenaCursor.head_path_len, head_entry_spec c e hl, lift]
   rw [slice_from_spec c.path _ e.path_len.val (by rw [u8_cast_usize_val]) hple, bind_ok]
-  refine spec_bind (Pₘ := fun x : Bool × Arena × Cursor × arena.node_arena.Index => Wf x.2.1 ∧ ∃ g t',
+  refine spec_bind (Pₘ := fun x : Bool × Arena × Cursor × arena.node_arena.Index => (Wf x.2.1 ∧ ∃ g t',
       subtreeAt g x.2.1 x.2.2.2 = some t' ∧ Upd t t' (c.path.nibbles.drop base) (model.toBytes value.val) ∧
-        (Canonical t → Canonical t'))
+        (Canonical t → Canonical t')) ∧
+      SeekOK x.2.1 ∧ UniqParent x.2.1 ∧ ChildNodup x.2.1 ∧ ∀ p, ¬ ChildOf x.2.1 p x.2.2.2.val)
     (split_spec a hwf hok c root e hl _ value nod hn k hkind hd1 hd2 hcap hsubE hv _ ?_) ?_
-  · intro a4 nb tn flag hwf4 hbl4 hnbT hchg4 hsub hu hcan
-    exact replace_lift a hok hU hnd root base c hinv e hl hnoE ht hsubE a4 nb tn hwf4 hbl4 hnbT hchg4 hsub hu hcan
-  · rintro ⟨flag, a1, c1, r1⟩ ⟨hwf1, hpost⟩
+  · intro a4 nb tn flag hwf4 hsh hbl4 hnbT hchg4 hsub hu hcan
+    exact spec_and
+      (replace_lift a hok hU hnd root base c hinv e hl hnoE ht hsubE a4 nb tn hwf4 hbl4 hnbT hchg4 hsub hu hcan)
+      (replace_inv a hok hU hnd root base c hinv e hl hroot ht hcap a4 nb hwf4 hsh hnbT hchg4)
+  · rintro ⟨flag, a1, c1, r1⟩ hpost
     simp only [arena.cursor.ArenaCursor.depth, bind_ok]
     show spec (Std.bind (ite _ _ _) _) _
-    split <;> simp only [bind_ok, spec_ok] <;> exact ⟨hwf1, hpost⟩
+    split <;> simp only [bind_ok, spec_ok] <;> exact hpost
 
 end reth_trie_sparse.spec
