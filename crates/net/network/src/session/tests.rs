@@ -19,7 +19,8 @@ use reth_eth_wire::{
     handshake::EthHandshake,
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
-    Capability, EthNetworkPrimitives, StatusBuilder, UnauthedEthStream, MAX_PAYLOAD_SIZE,
+    Capability, EthNetworkPrimitives, P2PStream, StatusBuilder, UnauthedEthStream,
+    MAX_PAYLOAD_SIZE,
 };
 use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
 use reth_ethereum_forks::EthereumHardfork;
@@ -584,6 +585,23 @@ async fn pending_connection_between(
     (incoming, outgoing)
 }
 
+// Waits for the pending session of `manager` to be established and returns its connection.
+async fn established_conn(
+    manager: &mut SessionManager<EthNetworkPrimitives>,
+) -> P2PStream<ECIESStream<TcpStream>> {
+    let event = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        manager.pending_session_rx.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PendingSessionEvent::Established { conn, .. } = event else {
+        panic!("expected established")
+    };
+    conn.into_inner()
+}
+
 #[reth_concurrency::test]
 async fn canceled_completed_dial_sends_disconnect() {
     let (mut incoming, mut outgoing) = pending_connection_pair().await;
@@ -710,27 +728,8 @@ async fn frame_over_payload_limit_is_rejected_at_header() {
     let max_payload_size = 1024;
     let (mut incoming, mut outgoing) =
         pending_connection_between(session_manager_with(max_payload_size), session_manager()).await;
-    let event = reth_concurrency::_async::time::timeout(
-        Duration::from_secs(5),
-        outgoing.pending_session_rx.next(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let PendingSessionEvent::Established { conn, .. } = event else {
-        panic!("expected established")
-    };
-    let event = reth_concurrency::_async::time::timeout(
-        Duration::from_secs(5),
-        incoming.pending_session_rx.next(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let PendingSessionEvent::Established { conn: remote, .. } = event else {
-        panic!("expected established")
-    };
-    let (mut conn, mut remote) = (conn.into_inner(), remote.into_inner());
+    let mut conn = established_conn(&mut outgoing).await;
+    let mut remote = established_conn(&mut incoming).await;
 
     // Random bytes do not compress, so their frame exceeds the incoming limit.
     let mut message = vec![0u8; 2 * max_payload_size];
