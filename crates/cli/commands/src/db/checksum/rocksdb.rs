@@ -4,10 +4,13 @@ use super::{checksum_hasher, PROGRESS_LOG_INTERVAL};
 use crate::common::CliNodeTypes;
 use clap::ValueEnum;
 use reth_chainspec::EthereumHardforks;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_db::{tables, DatabaseEnv};
 use reth_db_api::table::Table;
 use reth_db_common::DbTool;
 use reth_node_builder::NodeTypesWithDBAdapter;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_primitives_traits::FastInstant as Instant;
 use reth_provider::RocksDBProviderFactory;
 use std::hash::Hasher;

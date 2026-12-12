@@ -2,14 +2,17 @@
 //!
 //! Stage debugging tool
 
-use crate::common::{AccessRights, CliNodeComponents, CliNodeTypes, Environment, EnvironmentArgs};
+use crate::common::{
+    retry, AccessRights, CliNodeComponents, CliNodeTypes, Environment, EnvironmentArgs,
+};
 use alloy_eips::BlockHashOrNumber;
-use backon::{ConstantBuilder, Retryable};
 use clap::Parser;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_runner::CliContext;
 use reth_cli_util::get_secret_key;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_config::config::{HashingConfig, SenderRecoveryConfig, TransactionLookupConfig};
 use reth_downloaders::{
     bodies::bodies::BodiesDownloaderBuilder,
@@ -28,6 +31,7 @@ use reth_node_metrics::{
     server::{MetricServer, MetricServerConfig},
     version::VersionInfo,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_primitives_traits::FastInstant as Instant;
 use reth_provider::{
     providers::BlockchainProvider, ChainSpecProvider, DBProvider, DatabaseProviderFactory,
@@ -188,13 +192,18 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                     let fetch_client = Arc::new(network.fetch_client().await?);
 
                     // Use `to` as the tip for the stage
-                    let tip = (|| {
-                        get_single_header(fetch_client.clone(), BlockHashOrNumber::Number(self.to))
-                    })
-                    .retry(ConstantBuilder::default().with_max_times(HEADER_FETCH_RETRIES))
-                    .notify(|err, _| {
-                        warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying...")
-                    })
+                    let tip = retry(
+                        HEADER_FETCH_RETRIES,
+                        || {
+                            get_single_header(
+                                fetch_client.clone(),
+                                BlockHashOrNumber::Number(self.to),
+                            )
+                        },
+                        |err| {
+                            warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying...")
+                        },
+                    )
                     .await?;
                     let (_, rx) = watch::channel(tip.hash());
                     (

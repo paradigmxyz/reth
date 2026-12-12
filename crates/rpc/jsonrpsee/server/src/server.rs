@@ -45,7 +45,7 @@ use crate::{
     utils::{
         accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
         PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_WRITE_TIMEOUT,
+        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
@@ -149,9 +149,13 @@ where
         let stop_handle = StopHandle::new(stop_rx);
 
         match self.server_cfg.tokio_runtime.take() {
-            Some(rt) => rt.spawn(self.start_inner(methods, stop_handle)),
-            None => tokio::spawn(self.start_inner(methods, stop_handle)),
-        };
+            Some(rt) => {
+                rt.spawn(self.start_inner(methods, stop_handle));
+            }
+            None => {
+                reth_concurrency::_async::spawn(self.start_inner(methods, stop_handle));
+            }
+        }
 
         ServerHandle::new(stop_tx)
     }
@@ -217,7 +221,7 @@ pub struct ServerConfig {
     /// Whether batch requests are supported by this server or not.
     pub(crate) batch_requests_config: BatchRequestConfig,
     /// Custom tokio runtime to run the server on.
-    pub(crate) tokio_runtime: Option<tokio::runtime::Handle>,
+    pub(crate) tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
     /// Enable HTTP.
     pub(crate) enable_http: bool,
     /// Enable WS.
@@ -232,6 +236,8 @@ pub struct ServerConfig {
     /// Timeout for writing a single message to a WebSocket connection and for a stalled HTTP
     /// response write.
     pub(crate) write_timeout: Duration,
+    /// Timeout for reading a request body after its head has arrived. `None` disables the timeout.
+    pub(crate) request_body_read_timeout: Option<Duration>,
     /// Interval at which WebSocket connections are pinged. A connection that completes neither a
     /// message nor a pong within twice this interval is closed.
     pub(crate) ping_interval: Duration,
@@ -308,6 +314,7 @@ impl Default for ServerConfigBuilder {
             id_provider: Arc::new(RandomIntegerIdProvider),
             first_request_timeout: Some(DEFAULT_FIRST_REQUEST_TIMEOUT),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            request_body_read_timeout: Some(DEFAULT_REQUEST_BODY_READ_TIMEOUT),
             ping_interval: DEFAULT_PING_INTERVAL,
         })
     }
@@ -353,10 +360,10 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Configure a custom [`tokio::runtime::Handle`] to run the server on.
+    /// Configure a custom [`reth_concurrency::_async::runtime::Handle`] to run the server on.
     ///
-    /// Default: [`tokio::spawn`]
-    pub fn custom_tokio_runtime(mut self, rt: tokio::runtime::Handle) -> Self {
+    /// Default: [`reth_concurrency::_async::spawn`]
+    pub fn custom_tokio_runtime(mut self, rt: reth_concurrency::_async::runtime::Handle) -> Self {
         self.0.tokio_runtime = Some(rt);
         self
     }
@@ -454,6 +461,19 @@ impl ServerConfigBuilder {
     /// Default is 10 seconds.
     pub fn set_write_timeout(mut self, write_timeout: Duration) -> Self {
         self.0.write_timeout = write_timeout;
+        self
+    }
+
+    /// Configure how long reading a request body may take after its head has arrived, before the
+    /// request is answered with `408 Request Timeout`. Bodies already collected by HTTP
+    /// middleware, such as a decompression layer, are not covered. `None` disables the timeout.
+    ///
+    /// Default is 30 seconds.
+    pub fn set_request_body_read_timeout(
+        mut self,
+        request_body_read_timeout: Option<Duration>,
+    ) -> Self {
+        self.0.request_body_read_timeout = request_body_read_timeout;
         self
     }
 
@@ -763,7 +783,7 @@ where
 
                     let rpc_service = self.rpc_middleware.service(rpc_service);
 
-                    tokio::spawn(
+                    reth_concurrency::_async::spawn(
                         async move {
                             let upgraded = match hyper::upgrade::on(request).await {
                                 Ok(u) => u,
@@ -822,6 +842,7 @@ where
             let max_response_size = this.server_cfg.max_response_body_size;
             let max_request_size = this.server_cfg.max_request_body_size;
             let batch_config = this.server_cfg.batch_requests_config;
+            let request_body_read_timeout = this.server_cfg.request_body_read_timeout;
 
             let rpc_service = this
                 .http_rpc_service
@@ -835,9 +856,14 @@ where
                 .clone();
 
             Box::pin(async move {
-                let rp =
-                    http::call_with_service(request, batch_config, max_request_size, &*rpc_service)
-                        .await;
+                let rp = http::call_with_service(
+                    request,
+                    batch_config,
+                    max_request_size,
+                    request_body_read_timeout,
+                    &*rpc_service,
+                )
+                .await;
                 // NOTE: The `conn guard` must be held until the response body is written (or
                 // dropped) to respect the `max_connections` limit, because hyper writes the body
                 // after this future completes.
@@ -934,7 +960,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
 
         tokio::pin!(stopped, conn);
 
-        let res = tokio::select! {
+        let res = reth_concurrency::_async::select! {
             res = &mut conn => res,
             _ = &mut stopped => {
                 // NOTE: the connection should continue to be polled until shutdown can finish.
@@ -951,7 +977,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         drop(drop_on_completion)
     };
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
-    tokio::spawn(serve.in_current_span());
+    reth_concurrency::_async::spawn(serve.in_current_span());
 }
 
 enum AcceptConnection<S> {
@@ -1207,10 +1233,14 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use futures_util::future;
+    use futures_util::{future, stream};
+    use http_body::{Body, Frame};
+    use http_body_util::StreamBody;
+    use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
+    use std::convert::Infallible;
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1240,6 +1270,37 @@ mod tests {
 
         let accepted = try_accept_conn(&listener, future::ready(())).await;
         assert!(matches!(accepted, AcceptConnection::Shutdown));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http2_body_read_timeout_ends_stream_with_headers() {
+        let (_stop_tx, stop_rx) = watch::channel(());
+        let mut service = TowerServiceNoHttp {
+            inner: Arc::new(ServiceData {
+                methods: Methods::new(),
+                stop_handle: StopHandle::new(stop_rx),
+                conn_id: 0,
+                conn_guard: ConnectionGuard::new(1),
+                server_cfg: ServerConfig::builder()
+                    .set_request_body_read_timeout(Some(Duration::from_secs(1)))
+                    .build(),
+                http_rpc_service: OnceLock::new(),
+            }),
+            rpc_middleware: RpcServiceBuilder::new(),
+        };
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .header(CONTENT_TYPE, "application/json")
+            .body(StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(2), service.call(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(response.body().is_end_stream());
     }
 
     #[test_case(&[CALL, CALL], usize::MAX; "calls")]

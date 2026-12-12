@@ -376,7 +376,7 @@ impl<F: Future<Output = eyre::Result<()>> + Unpin + Send> PollOnce for F {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn check_test_context_creation() {
         let _ = test_exex_context().await.unwrap();
     }

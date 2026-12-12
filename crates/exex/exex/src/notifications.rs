@@ -1128,6 +1128,12 @@ mod tests {
                     ))),
                     "{reconfiguration}"
                 );
+                // Discarding the new head before polling must also finish its check.
+                notifications.set_without_head();
+                assert_eq!(
+                    events_rx.try_recv()?,
+                    ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+                );
             }
             assert!(events_rx.try_recv().is_err(), "{reconfiguration}");
         }
@@ -1213,10 +1219,14 @@ mod tests {
         stream.notifications.revert_receipts = Some(events_tx);
         let yielded = stream.with_head(ExExHead { block: exex_head }).try_collect().await?;
 
-        // The head check announces itself first and is acknowledged among the receipts.
+        // The head check completes before the stream handles the queued notifications.
         assert_eq!(
             events_rx.try_recv()?,
             ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
         );
         let mut receipts = 0;
         while let Ok(event) = events_rx.try_recv() {
@@ -1226,7 +1236,7 @@ mod tests {
             );
             receipts += 1;
         }
-        Ok((yielded, receipts - 1))
+        Ok((yielded, receipts))
     }
 
     /// A queued reorg whose new chain ends at the ExEx head was already applied by the ExEx, so it

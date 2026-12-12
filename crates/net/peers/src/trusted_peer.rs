@@ -305,7 +305,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_resolve_dns_node_record() {
         // Set up tests
         let tests = vec![("localhost")];

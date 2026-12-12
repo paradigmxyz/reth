@@ -1313,7 +1313,7 @@ mod tests {
     use reth_storage_api::StateProvider;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, StorageSlot};
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_empty_storage_cached_state_provider() {
         let address = Address::random();
         let storage_key = StorageKey::random();
@@ -1334,7 +1334,7 @@ mod tests {
         assert_eq!(res.unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_uncached_storage_cached_state_provider() {
         let address = Address::random();
         let storage_key = StorageKey::random();
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(res.unwrap(), Some(storage_value));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_storage_populated() {
         let address = Address::random();
         let storage_key = StorageKey::random();
@@ -1371,7 +1371,7 @@ mod tests {
         assert_eq!(result.unwrap(), CachedStatus::Cached(storage_value));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_storage_empty() {
         let address = Address::random();
         let storage_key = StorageKey::random();
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(result.unwrap(), CachedStatus::Cached(U256::ZERO));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_saved_cache_is_available() {
         let execution_cache = ExecutionCache::new(1000);
         let cache = SavedCache::new(B256::ZERO, execution_cache);
@@ -1396,7 +1396,7 @@ mod tests {
         assert!(!cache.is_available(), "Cache should not be available with active handle");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_saved_cache_multiple_references() {
         let execution_cache = ExecutionCache::new(1000);
         let cache = SavedCache::new(B256::repeat_byte(2u8), execution_cache);
@@ -1417,7 +1417,7 @@ mod tests {
         assert!(cache.is_available());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_state_destroyed_account_with_code_clears_cache() {
         let caches = ExecutionCache::new(1000);
 
@@ -1466,7 +1466,7 @@ mod tests {
         assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_state_destroyed_account_without_code_removes_only_account() {
         let caches = ExecutionCache::new(1000);
 
@@ -1510,7 +1510,7 @@ mod tests {
         assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_state_recreated_account_updates_cached_storage() {
         let caches = ExecutionCache::new(1000);
         let addr = Address::random();
@@ -1555,7 +1555,7 @@ mod tests {
         assert_eq!(caches.0.storage_cache.get(&(other_addr, other_key)), Some(U256::from(42)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_state_destroyed_account_no_original_info_removes_only_account() {
         let caches = ExecutionCache::new(1000);
 
@@ -1590,7 +1590,7 @@ mod tests {
         assert!(caches.0.account_cache.get(&addr2).is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_insert_state_destroyed_uncached_account_keeps_size_zero() {
         let caches = ExecutionCache::new(1000);
         assert_eq!(caches.0.account_stats.size(), 0);
@@ -1617,7 +1617,7 @@ mod tests {
         assert!(caches.0.account_cache.get(&addr).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_code_cache_capacity_with_default_budget() {
         // Default cross-block cache is 4 GB; code gets 5.56% = ~228 MB.
         let total_cache_size = 4 * 1024 * 1024 * 1024; // 4 GB

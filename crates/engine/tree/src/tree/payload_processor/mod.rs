@@ -1,12 +1,15 @@
 //! Entrypoint for payload processing.
 
-use crate::tree::{
-    payload_processor::{
-        prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
-        reuse::{cfg_reuses_prewarm_results, PrewarmResults},
+use crate::{
+    tree::{
+        payload_processor::{
+            prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
+            reuse::{cfg_reuses_prewarm_results, PrewarmResults},
+        },
+        CacheCheckout, CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource,
+        ExecutionCache, ExecutionEnv, PayloadExecutionCache, SavedCache, TreeConfig,
     },
-    CacheCheckout, CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource,
-    ExecutionCache, ExecutionEnv, PayloadExecutionCache, SavedCache, TreeConfig,
+    FastInstant as Instant,
 };
 use alloy_eips::eip1898::BlockWithParent;
 use alloy_primitives::B256;
@@ -16,7 +19,6 @@ use reth_concurrency::sync::{
     channel,
     channel::{mpsc, Receiver, Sender},
     rayon::prelude::*,
-    time::FastInstant as Instant,
     OnceLock,
 };
 use reth_evm::{

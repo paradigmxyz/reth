@@ -6,6 +6,7 @@ use futures::{
     stream::{FuturesOrdered, Stream},
     StreamExt,
 };
+use reth_concurrency::_async::task::{JoinError, JoinHandle};
 use reth_evm::{
     execute::{BlockExecutionError, BlockExecutionOutput},
     ConfigureEvm,
@@ -21,7 +22,6 @@ use std::{
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tokio::task::{JoinError, JoinHandle};
 use tracing::debug;
 
 /// The default parallelism for active tasks in [`StreamBackfillJob`].
@@ -94,11 +94,11 @@ where
         let next = move || BackfillTaskOutput { result: job.next(), job };
         if retry {
             Either::Right(Box::pin(async move {
-                tokio::time::sleep(BACKFILL_RETRY_DELAY).await;
-                reth_tasks::runtime::spawn_blocking(next).await
+                reth_concurrency::_async::time::sleep(BACKFILL_RETRY_DELAY).await;
+                reth_concurrency::_async::task::spawn_blocking(next).await
             }))
         } else {
-            Either::Left(reth_tasks::runtime::spawn_blocking(next))
+            Either::Left(reth_concurrency::_async::task::spawn_blocking(next))
         }
     }
 
@@ -367,7 +367,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn backfill_retries_temporary_state_errors_in_order() -> eyre::Result<()> {
         let mut backfill = StreamBackfillJob::<(), (), u64> {
             evm_config: (),
@@ -398,7 +398,7 @@ mod tests {
 
         let mut stream = futures::stream::poll_fn(|cx| backfill.poll_next_task(cx, 1));
         assert!(futures::poll!(stream.next()).is_pending());
-        tokio::time::advance(BACKFILL_RETRY_DELAY).await;
+        reth_concurrency::_async::time::advance(BACKFILL_RETRY_DELAY).await;
         assert_eq!(stream.next().await.transpose()?, Some(1));
         assert_eq!(stream.next().await.transpose()?, Some(2));
 
@@ -407,7 +407,7 @@ mod tests {
             error.as_internal().and_then(|error| error.downcast_other::<ProviderError>()),
             Some(ProviderError::HeaderNotFound(block)) if *block == 3.into()
         ));
-        let retry_start = tokio::time::Instant::now();
+        let retry_start = reth_concurrency::_async::time::Instant::now();
         let error = stream.next().await.unwrap().unwrap_err();
         assert!(matches!(
             error.as_internal().and_then(|error| error.downcast_other::<ProviderError>()),

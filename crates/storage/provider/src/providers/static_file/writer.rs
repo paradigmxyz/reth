@@ -4,12 +4,15 @@ use super::{
 use crate::providers::static_file::metrics::StaticFileProviderOperation;
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{BlockHash, BlockNumber, TxNumber, U256};
-use parking_lot::{lock_api::RwLockWriteGuard, RawRwLock, RwLock};
 use reth_codecs::Compact;
+use reth_concurrency::sync::parking_lot::{lock_api::RwLockWriteGuard, RawRwLock, RwLock};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_db::models::{AccountBeforeTx, StorageBeforeTx};
 use reth_db_api::models::CompactU256;
 use reth_nippy_jar::{NippyJar, NippyJarError, NippyJarWriter, CONFIG_FILE_EXTENSION};
 use reth_node_types::NodePrimitives;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_primitives_traits::FastInstant as Instant;
 use reth_static_file_types::{
     ChangesetOffset, ChangesetOffsetReader, ChangesetOffsetWriter, SegmentHeader,
@@ -234,7 +237,7 @@ impl<N> std::ops::Deref for StaticFileProviderRWRefMut<'_, N> {
 /// Extends `StaticFileProvider` with writing capabilities
 pub struct StaticFileProviderRW<N> {
     /// Reference back to the provider. We need [Weak] here because [`StaticFileProviderRW`] is
-    /// stored in a [`reth_primitives_traits::dashmap::DashMap`] inside the parent
+    /// stored in a [`reth_concurrency::sync::dashmap::DashMap`] inside the parent
     /// [`StaticFileProvider`].which is an [Arc]. If we were to use an [Arc] here, we would
     /// create a reference cycle.
     reader: Weak<StaticFileProviderInner<N>>,

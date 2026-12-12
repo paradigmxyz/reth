@@ -159,7 +159,7 @@ mod tests {
         response.into_body().collect().await.unwrap().to_bytes().len()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_gzip_compression() {
         let mut service = setup_compression_service(TEST_DATA.repeat(REPEAT_COUNT));
         let request =
@@ -185,7 +185,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_no_compression_when_not_requested() {
         // Create a service with compression
         let mut service = setup_compression_service(TEST_DATA.repeat(REPEAT_COUNT));
@@ -207,7 +207,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_no_compression_for_small_responses() {
         let body = "a".repeat(MIN_COMPRESSION_SIZE as usize - 1);
         let mut service = setup_compression_service(body.clone());

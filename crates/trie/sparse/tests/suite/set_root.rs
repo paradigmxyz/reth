@@ -1,6 +1,6 @@
 use super::*;
 use reth_execution_errors::SparseTrieErrorKind;
-use reth_trie_sparse::SparseTrieUpdates;
+use reth_trie_sparse::{RevealableSparseTrie, SparseTrieUpdates};
 
 /// Branch root initializes correctly and produces correct hash.
 ///
@@ -29,9 +29,8 @@ pub(super) fn test_set_root_with_leaf_node<T: SparseTrie>(new_trie: fn() -> T) {
     let storage: BTreeMap<B256, U256> = BTreeMap::from([(B256::ZERO, U256::from(42))]);
 
     let harness = SuiteTestHarness::new(storage);
-    let mut root_nodes = harness.root_nodes();
     let mut trie = (new_trie)();
-    trie.set_root(&mut root_nodes, true).expect("set_root should succeed");
+    trie.set_root(harness.root_node(), true).expect("set_root should succeed");
     let root = trie.root(epoch(0));
     assert_eq!(root, harness.original_root());
 }
@@ -40,7 +39,7 @@ pub(super) fn test_set_root_with_leaf_node<T: SparseTrie>(new_trie: fn() -> T) {
 ///
 /// Two keys sharing a long common prefix produce an extension root node.
 /// After `set_root` + `reveal_nodes`, `root()` must match the reference hash.
-pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() -> T) {
+pub(super) fn test_set_root_with_extension_node<T: SparseTrie + Default>(new_trie: fn() -> T) {
     // Keys that share first byte 0xAB → extension root.
     let mut key_a = B256::ZERO;
     key_a.0[0] = 0xAB;
@@ -56,7 +55,10 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
     let TrieNode::Extension(extension) = &root.node else {
         panic!("fixture root must be an extension");
     };
-    let error = trie.set_root(&mut [root.clone()], true).unwrap_err();
+    let mut invalid_child = root.clone();
+    invalid_child.path = extension.key;
+    trie.set_root(root.clone(), true).unwrap();
+    let error = trie.reveal_nodes(&mut [root.clone(), invalid_child.clone()]).unwrap_err();
     match error.kind() {
         SparseTrieErrorKind::Reveal { path, node } => {
             assert_eq!(*path, Nibbles::default());
@@ -66,8 +68,43 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
     }
     assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
 
-    // Rejection must preserve the prior retention policy, not the requested opposite policy.
-    let storage = BTreeMap::from([
+    // Batch initialization must validate the extension even when its child is revealed later.
+    let mut invalid_leaf =
+        SuiteTestHarness::new(BTreeMap::from([(B256::ZERO, U256::ONE)])).root_node();
+    invalid_leaf.path = extension.key;
+    for child in [invalid_child.clone(), invalid_leaf] {
+        for reused in [false, true] {
+            let mut wrapped = if reused {
+                RevealableSparseTrie::Blind(Some(Box::new(new_trie())))
+            } else {
+                RevealableSparseTrie::<T>::blind()
+            };
+            let wrapped_error = wrapped
+                .reveal_v2_proof_nodes(&mut [root.clone(), child.clone()], true)
+                .unwrap_err();
+            assert_eq!(wrapped_error.to_string(), error.to_string());
+            assert!(wrapped.is_blind());
+            let replacement = SuiteTestHarness::new(BTreeMap::from([(B256::ZERO, U256::from(7))]));
+            wrapped.reveal_v2_proof_nodes(&mut [replacement.root_node()], false).unwrap();
+            assert_eq!(
+                wrapped.as_revealed_mut().unwrap().root(epoch(0)),
+                replacement.original_root()
+            );
+            let subsequent_error = wrapped
+                .reveal_v2_proof_nodes(&mut [root.clone(), child.clone()], true)
+                .unwrap_err();
+            assert_eq!(subsequent_error.to_string(), error.to_string());
+            assert!(!wrapped.is_blind());
+            assert_eq!(
+                wrapped.as_revealed_mut().unwrap().root(epoch(1)),
+                replacement.original_root()
+            );
+        }
+    }
+
+    // Rejecting a malformed child must preserve the root's retention policy.
+    let mut storage = harness.storage().clone();
+    storage.extend([
         (B256::right_padding_from(&[0x12, 0x31]), U256::ONE),
         (B256::right_padding_from(&[0x12, 0x32]), U256::from(2)),
         (B256::right_padding_from(&[0x12, 0x31, 0x10]), U256::from(3)),
@@ -75,14 +112,19 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
     let probe_harness = SuiteTestHarness::new(storage);
     for retain_updates in [false, true] {
         let mut probe = (new_trie)();
-        probe.set_updates(retain_updates);
-        let probe_error = probe.set_root(&mut [root.clone()], !retain_updates).unwrap_err();
+        probe.set_root(root.clone(), retain_updates).unwrap();
+        let probe_error =
+            probe.reveal_nodes(&mut [root.clone(), invalid_child.clone()]).unwrap_err();
         assert_eq!(probe_error.to_string(), error.to_string());
-        // No intervening successful set_root may reset the policy being checked.
+        // Reveal the valid original proof without resetting the retention policy.
+        let (mut original, _) = harness.proof_v2(
+            &mut harness.storage().keys().copied().map(ProofV2Target::new).collect::<Vec<_>>(),
+        );
+        probe.reveal_nodes(&mut original).unwrap();
         let mut updates = SuiteTestHarness::leaf_updates(probe_harness.storage());
         probe
             .update_leaves(&mut updates, |_, _| {
-                panic!("insertion into an empty trie needs no proof")
+                panic!("insertion into a fully revealed trie needs no proof")
             })
             .unwrap();
         assert!(updates.is_empty());
@@ -92,10 +134,24 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
         assert!(updates.removed_nodes.is_empty());
     }
 
-    // A rejected incomplete root must not prevent initialization with the full calculator pair.
-    let mut nodes = harness.root_nodes();
-    trie.set_root(&mut nodes, true).expect("complete root pair should succeed after rejection");
+    // A rejected malformed child must not prevent revealing the valid calculator pair.
+    let mut missing = key_a;
+    missing.0[31] = 0x02;
+    let (mut nodes, _) = harness.proof_v2(&mut [ProofV2Target::new(missing)]);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[1], root);
+    assert_eq!(nodes[0].path, extension.key);
+    assert_eq!(nodes[0].path.len(), 63);
+    let TrieNode::Branch(branch) = &nodes[0].node else {
+        panic!("fixture extension child must be a branch");
+    };
+    let leaf_hash =
+        branch.stack[0].as_hash().unwrap_or_else(|| keccak256(branch.stack[0].as_slice()));
     trie.reveal_nodes(&mut nodes).unwrap();
+    assert_eq!(
+        trie.find_leaf(&Nibbles::unpack(key_a), None),
+        Err(LeafLookupError::BlindedNode { path: Nibbles::unpack(key_a), hash: leaf_hash })
+    );
     assert_eq!(trie.root(epoch(0)), harness.original_root());
     assert_eq!(trie.root_epoch(), Some(TrieNodeEpoch::UNMODIFIED));
     assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
@@ -186,6 +242,6 @@ pub(super) fn test_set_root_does_not_retain_updates_when_not_requested<T: Sparse
 /// empty state, returning `EMPTY_ROOT_HASH` from `root()`.
 pub(super) fn test_set_root_with_empty_root<T: SparseTrie>(new_trie: fn() -> T) {
     let mut trie = (new_trie)();
-    trie.set_root(&mut [ProofTrieNode::empty()], true).expect("set_root should succeed");
+    trie.set_root(ProofTrieNode::empty(), true).expect("set_root should succeed");
     assert_eq!(trie.root(epoch(0)), EMPTY_ROOT_HASH);
 }
