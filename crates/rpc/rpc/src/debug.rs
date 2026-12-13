@@ -851,14 +851,7 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(hash.into())
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(hash.into()))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(hash.into(), mode, None).await
     }
 
     /// The `debug_executionWitness` method allows for re-execution of a block with the purpose of
@@ -870,14 +863,7 @@ where
         block_id: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(block_id)
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(block_id, mode, None).await
     }
 
     /// Generates an execution witness, using the given recovered block.
@@ -886,9 +872,41 @@ where
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         mode: ExecutionWitnessMode,
     ) -> Result<ExecutionWitness, Eth::Error> {
+        self.execution_witness_for_block(block, mode, None).await
+    }
+
+    /// Generates an execution witness for the block with the given id, see
+    /// [`Self::execution_witness_for_block`].
+    async fn execution_witness(
+        &self,
+        block_id: BlockId,
+        mode: Option<ExecutionWitnessMode>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
+        let block = self
+            .eth_api()
+            .recovered_block(block_id)
+            .await?
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
+
+        self.execution_witness_for_block(block, mode.unwrap_or_default(), permit).await
+    }
+
+    /// Generates an execution witness, using the given recovered block.
+    ///
+    /// The block executes without cancellation checks, so a supplied permit stays with the worker
+    /// if the waiting request is dropped.
+    async fn execution_witness_for_block(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        mode: ExecutionWitnessMode,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
         let block_number = block.header().number();
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
+
                 let output = eth_api
                     .evm_config()
                     .executor(&mut db)
@@ -1543,8 +1561,8 @@ where
         block: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness(self, block, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(block, mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_executionWitnessByBlockHash`
@@ -1553,8 +1571,8 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness_by_block_hash(self, hash, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(hash.into(), mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_accountAt`
@@ -2014,6 +2032,7 @@ mod tests {
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiServer,
     };
+    use reth_rpc_eth_types::EthStateCache;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
@@ -2628,5 +2647,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, expected);
+    }
+
+    /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the
+    /// block, so dropping the request does not free the permit while that task still runs.
+    #[reth_concurrency::test]
+    #[expect(clippy::await_holding_lock, reason = "the held lock stalls the execution")]
+    async fn execution_witness_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let key = generate_key(&mut generators::rng());
+        let transaction = sign_tx_with_key_pair(
+            key,
+            Transaction::Legacy(TxLegacy {
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                ..Default::default()
+            }),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        let block = Block {
+            header,
+            body: BlockBody { transactions: vec![transaction], ..Default::default() },
+        };
+        provider.add_block(block_hash, block.clone());
+        // The cache reads from its own provider, so the execution's parent state is the request's
+        // only clone of `provider`.
+        let cache_provider = MockEthProvider::default();
+        cache_provider.add_block(block_hash, block);
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .eth_cache(EthStateCache::spawn_with(cache_provider, Default::default(), Runtime::test()))
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let debug_api =
+            DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
+
+        // Holding the accounts stalls the execution on the transaction's sender.
+        let accounts = provider.accounts.lock();
+        let mut request =
+            Box::pin(DebugApiServer::debug_execution_witness(&debug_api, block_hash.into(), None));
+        // The execution clones the provider for its parent state once its task has started. Other
+        // clones held by the API's background tasks are only dropped, so the lowest count seen is
+        // the baseline.
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            let mut providers = Arc::strong_count(&provider.accounts);
+            loop {
+                assert!(futures::poll!(&mut request).is_pending());
+                let count = Arc::strong_count(&provider.accounts);
+                if count > providers {
+                    break
+                }
+                providers = providers.min(count);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(futures::FutureExt::now_or_never(guard.clone().acquire_owned()).is_none());
+
+        drop(accounts);
+        // Completes once the execution has exited and released its permit.
+        drop(guard.acquire_owned().await.unwrap());
     }
 }
