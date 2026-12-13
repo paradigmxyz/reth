@@ -11,7 +11,7 @@ use crate::{
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
-use alloy_eips::{BlockNumberOrTag, Decodable2718};
+use alloy_eips::{BlockNumberOrTag, Decodable2718, Encodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
     Address, BlockHash, BlockNumber, Bytes, TxHash,
@@ -634,7 +634,8 @@ where
 
 /// Loads transactions from a file, decodes them from the JSON or RLP format, and
 /// inserts them into the transaction pool on node boot up.
-/// The file is removed after the transactions have been successfully processed.
+/// The file is removed after the transactions have been processed. If the validator gave no verdict
+/// on some transactions, the file keeps only those.
 async fn load_and_reinsert_transactions<P>(
     pool: P,
     file_path: &Path,
@@ -683,28 +684,33 @@ where
     // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
     saved.sort_by_key(|(_, tx)| (tx.signer(), tx.nonce()));
     let mut num_txs = 0;
-    let mut num_unvalidated = 0;
+    let mut unvalidated = Vec::new();
     let mut saved = saved.into_iter().peekable();
     while saved.peek().is_some() {
-        let batch = saved
+        let (backups, batch): (Vec<_>, Vec<_>) = saved
             .by_ref()
             .take(BACKUP_RESTORE_BATCH_SIZE)
-            .filter_map(|(origin, tx)| Some((origin, blobs.restore(tx)?)))
-            .collect::<Vec<_>>();
-        for res in pool.add_transactions_with_origins(batch).await {
+            .filter_map(|(origin, tx)| {
+                let backup = TxBackup { rlp: tx.encoded_2718().into(), origin };
+                Some((backup, (origin, blobs.restore(tx)?)))
+            })
+            .unzip();
+        let results = pool.add_transactions_with_origins(batch).await;
+        for (backup, res) in backups.into_iter().zip(results) {
             match res {
                 Ok(_) => num_txs += 1,
                 // The validator gave no verdict, e.g. because it is unreachable.
-                Err(PoolError { kind: PoolErrorKind::Other(_), .. }) => num_unvalidated += 1,
+                Err(PoolError { kind: PoolErrorKind::Other(_), .. }) => unvalidated.push(backup),
                 Err(_) => {}
             }
         }
     }
     info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
-    // Keep the backup if a transaction was not validated, so that it is not lost. The next backup
-    // replaces it.
-    if num_unvalidated > 0 {
-        warn!(target: "txpool", txs_file =?file_path, num_unvalidated, "Keeping the backup, as some transactions were not validated");
+    // Keep the transactions that were not validated, so that they are not lost. Only those, as the
+    // others are in the pool now and the next backup saves them if they are still there.
+    if !unvalidated.is_empty() {
+        warn!(target: "txpool", txs_file =?file_path, num_unvalidated = unvalidated.len(), "Keeping the transactions that were not validated");
+        reth_fs_util::write(file_path, serde_json::to_vec(&unvalidated)?)?;
         return Ok(())
     }
     reth_fs_util::remove_file(file_path)?;
@@ -1223,6 +1229,9 @@ mod tests {
         assert!(txpool.is_empty());
 
         let data = fs::read(transactions_path).unwrap();
-        assert_eq!(serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap().len(), 1);
+        let kept = serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].rlp, tx_bytes[..]);
+        assert_eq!(kept[0].origin, TransactionOrigin::Local);
     }
 }
