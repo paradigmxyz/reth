@@ -93,9 +93,12 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     /// head, that the `ExEx`'s notification stream has not acknowledged with
     /// [`ExExEvent::RevertReceived`] yet.
     ///
-    /// While it's not zero, [`ExExEvent::FinishedHeight`] events are stale: the `ExEx` sent them
+    /// While it's not zero, [`ExExEvent::FinishedHeight`] events are held: the `ExEx` sent them
     /// before receiving a revert, so they may name a reverted block.
     unacknowledged_reverts: usize,
+    // The latest height held while `unacknowledged_reverts` isn't zero. Applied once the head is
+    // checked without a revert, dropped once a revert is taken.
+    held_height: Option<BlockNumHash>,
 }
 
 impl<N: NodePrimitives> ExExHandle<N> {
@@ -126,6 +129,7 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 finished_height: None,
                 // The stream may still revert the head the `ExEx` restarts from.
                 unacknowledged_reverts: 1,
+                held_height: None,
             },
             event_tx,
             notifications,
@@ -200,6 +204,18 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 Poll::Ready(Ok(()))
             }
             Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+
+    // Drops the held height once the `ExEx` takes a revert, as it may name a reverted block, and
+    // applies it once nothing is left to acknowledge.
+    fn release_held_height(&mut self, kind: RevertReceiptKind) {
+        if kind == RevertReceiptKind::Received {
+            self.held_height = None;
+        } else if self.unacknowledged_reverts == 0 &&
+            let Some(height) = self.held_height.take()
+        {
+            self.finished_height = Some(height);
         }
     }
 }
@@ -516,16 +532,18 @@ where
                             exex_id = %exex.id,
                             ?height,
                             unacknowledged_reverts = exex.unacknowledged_reverts,
-                            "Ignoring finished height sent before the ExEx received a revert"
+                            "Holding finished height sent before the ExEx received a revert"
                         );
+                        exex.held_height = Some(height);
                     }
                     ExExEvent::RevertReceived(RevertReceipt(
                         RevertReceiptKind::HeadCheckStarted,
                     )) => exex.unacknowledged_reverts += 1,
-                    ExExEvent::RevertReceived(_) => {
+                    ExExEvent::RevertReceived(RevertReceipt(kind)) => {
                         // Each receipt completes one revert or head check for this ExEx.
                         debug_assert!(exex.unacknowledged_reverts > 0, "unexpected revert receipt");
                         exex.unacknowledged_reverts = exex.unacknowledged_reverts.saturating_sub(1);
+                        exex.release_held_height(kind);
                     }
                 }
             }
@@ -998,12 +1016,12 @@ mod tests {
         // Check initial block height
         assert!(exex_handle.finished_height.is_none());
 
-        // Update the block height via an event, once the stream finds no head to check.
+        // Update the block height via an event, held until the stream finds no head to check.
         let block = BlockNumHash::new(42, B256::random());
-        event_tx
-            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
-            .unwrap();
         event_tx.send(ExExEvent::FinishedHeight(block)).unwrap();
+        event_tx
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked)))
+            .unwrap();
 
         // Create a mock ExExManager and add the exex_handle to it
         let exex_manager = ExExManager::new(
@@ -1064,15 +1082,15 @@ mod tests {
         let block2 = BlockNumHash::new(10, B256::random());
 
         // Send events to update the block heights of the two handles, with the second being lower
-        // The streams find no head to check.
-        event_tx1
-            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
-            .unwrap();
-        event_tx2
-            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
-            .unwrap();
+        // The heights are held until the streams find no head to check.
         event_tx1.send(ExExEvent::FinishedHeight(block1)).unwrap();
         event_tx2.send(ExExEvent::FinishedHeight(block2)).unwrap();
+        event_tx1
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked)))
+            .unwrap();
+        event_tx2
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked)))
+            .unwrap();
 
         let exex_manager = ExExManager::new(
             provider_factory,
@@ -1131,15 +1149,15 @@ mod tests {
         let block2 = BlockNumHash::new(100, B256::random());
 
         // Send events to update the block heights of the two handles, with the second being higher.
-        // The streams find no head to check.
-        event_tx1
-            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
-            .unwrap();
-        event_tx2
-            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
-            .unwrap();
+        // The heights are held until the streams find no head to check.
         event_tx1.send(ExExEvent::FinishedHeight(block1)).unwrap();
         event_tx2.send(ExExEvent::FinishedHeight(block2)).unwrap();
+        event_tx1
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked)))
+            .unwrap();
+        event_tx2
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked)))
+            .unwrap();
 
         let exex_manager = ExExManager::new(
             provider_factory,
@@ -1626,27 +1644,27 @@ mod tests {
         // canonical commit, before the ExEx sets its head.
         events_tx.send(ExExEvent::FinishedHeight(checkpoint))?;
         manager_handle.send(ExExNotificationSource::Pipeline, canonical_commit.clone())?;
-        let _ =
-            exex_manager.as_mut().poll(&mut Context::from_waker(futures::task::noop_waker_ref()));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let _ = exex_manager.as_mut().poll(&mut cx);
         notifications.set_with_head(ExExHead { block: checkpoint });
 
-        let mut finished_height = manager_handle.finished_height();
-        spawn(exex_manager);
-
+        // The stream rebuilds the revert of A1..A2 from the WAL, then delivers the canonical
+        // commit. Taking the revert drops the held checkpoint.
         let received = timeout(Duration::from_secs(10), async {
             let revert = notifications.try_next().await?;
             let commit = notifications.try_next().await?;
             eyre::Ok([revert, commit])
         })
         .await??;
-        let canonical_tip = canonical_commit.committed_chain().unwrap().tip().num_hash();
-        assert_eq!(received, [Some(fork_commit.into_inverted()), Some(canonical_commit)]);
-        assert_eq!(*finished_height.borrow(), FinishedExExHeight::NotReady);
+        assert_eq!(received, [Some(fork_commit.into_inverted()), Some(canonical_commit.clone())]);
+        let _ = exex_manager.as_mut().poll(&mut cx);
+        assert_eq!(exex_manager.exex_handles[0].finished_height, None);
 
-        // Once the stream has checked the head, fresh progress must reach the pruner.
+        // Once the stream has checked the head, fresh progress is applied.
+        let canonical_tip = canonical_commit.committed_chain().unwrap().tip().num_hash();
         events_tx.send(ExExEvent::FinishedHeight(canonical_tip))?;
-        timeout(Duration::from_secs(10), finished_height.changed()).await??;
-        assert_eq!(*finished_height.borrow(), FinishedExExHeight::Height(canonical_tip.number));
+        let _ = exex_manager.as_mut().poll(&mut cx);
+        assert_eq!(exex_manager.exex_handles[0].finished_height, Some(canonical_tip));
         Ok(())
     }
 

@@ -614,7 +614,7 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
     // Ends the head check counted from the start once the stream is polled without a head.
     fn release_start(&mut self) {
         if std::mem::take(&mut self.unchecked_start) {
-            self.send_receipt(RevertReceiptKind::Received);
+            self.send_receipt(RevertReceiptKind::HeadChecked);
         }
     }
 
@@ -641,11 +641,14 @@ where
         // 1. Check once whether we need to retrieve a notification gap from the WAL.
         if this.pending_check_canonical {
             if let Some(canonical_notification) = this.check_canonical()? {
+                // The revert is taken, and the moved head is checked again on the next poll.
+                this.notifications.send_receipt(RevertReceiptKind::Received);
+                this.notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
                 return Poll::Ready(Some(Ok(canonical_notification)))
             }
 
             // ExEx head is on the canonical chain, we no longer need to check it
-            this.notifications.send_receipt(RevertReceiptKind::Received);
+            this.notifications.send_receipt(RevertReceiptKind::HeadChecked);
             this.pending_check_canonical = false;
         }
 
@@ -1071,7 +1074,7 @@ mod tests {
         );
         assert_eq!(
             events_rx.try_recv()?,
-            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
         );
         assert!(events_rx.try_recv().is_err());
         // The revert is acknowledged once it is yielded from the buffer.
@@ -1125,7 +1128,7 @@ mod tests {
             ));
             assert_eq!(
                 events_rx.try_recv()?,
-                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
             );
             assert!(events_rx.try_recv().is_err());
 
@@ -1246,7 +1249,7 @@ mod tests {
         );
         assert_eq!(
             events_rx.try_recv()?,
-            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
         );
         let mut receipts = 0;
         while let Ok(event) = events_rx.try_recv() {
