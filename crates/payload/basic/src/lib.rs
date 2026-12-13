@@ -1077,15 +1077,15 @@ mod tests {
     use super::*;
     use alloy_consensus::Header;
     use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+    use futures_util::poll;
+    use reth_concurrency::_async::time::{sleep_until, Instant};
     use reth_ethereum_engine_primitives::EthBuiltPayload;
     use reth_provider::test_utils::MockEthProvider;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Counts build attempts and never produces a payload.
-    #[derive(Clone, Debug, Default)]
-    struct CountingBuilder(Arc<AtomicUsize>);
+    #[derive(Clone, Debug)]
+    struct AbortingBuilder;
 
-    impl PayloadBuilder for CountingBuilder {
+    impl PayloadBuilder for AbortingBuilder {
         type Attributes = EthPayloadAttributes;
         type BuiltPayload = EthBuiltPayload;
 
@@ -1093,7 +1093,6 @@ mod tests {
             &self,
             args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
         ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
             Ok(BuildOutcome::Aborted { fees: U256::ZERO, cached_reads: args.cached_reads })
         }
 
@@ -1105,19 +1104,19 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(start_paused = true)]
     async fn second_build_waits_one_interval() {
         let client = MockEthProvider::default();
         let parent = Header::default();
         let parent_hash = parent.hash_slow();
         client.add_header(parent_hash, parent);
-        let builder = CountingBuilder::default();
-        let config = BasicPayloadJobGeneratorConfig::default().interval(Duration::from_secs(3600));
+        let interval = Duration::from_secs(1);
+        let config = BasicPayloadJobGeneratorConfig::default().interval(interval);
         let generator = BasicPayloadJobGenerator::with_builder(
             client,
             Runtime::test(),
             config,
-            builder.clone(),
+            AbortingBuilder,
         );
 
         let input = BuildNewPayload {
@@ -1125,13 +1124,25 @@ mod tests {
             parent_hash,
             resources: Default::default(),
         };
+        let first_tick = Instant::now() + interval;
         let mut job = generator.new_payload_job(input, PayloadId::new([0; 8])).unwrap();
 
-        // The first build ends well within the timeout; the next one must wait for the interval.
-        assert!(reth_concurrency::_async::time::timeout(Duration::from_millis(200), &mut job)
-            .await
-            .is_err());
-        assert_eq!(builder.0.load(Ordering::SeqCst), 1);
-        assert!(job.pending_block.is_none());
+        // Yield until the worker sends the first result without advancing the timer.
+        let first_build = job.pending_block.as_ref().unwrap();
+        let wait_until = std::time::Instant::now() + Duration::from_secs(5);
+        while first_build.payload.is_empty() {
+            assert!(std::time::Instant::now() < wait_until, "first build did not finish");
+            tokio::task::yield_now().await;
+        }
+        assert!(poll!(&mut job).is_pending());
+        assert!(job.pending_block.is_none(), "rebuilt as soon as the first build finished");
+
+        sleep_until(first_tick - Duration::from_millis(1)).await;
+        assert!(poll!(&mut job).is_pending());
+        assert!(job.pending_block.is_none(), "rebuilt before the first tick");
+
+        sleep_until(first_tick).await;
+        assert!(poll!(&mut job).is_pending());
+        assert!(job.pending_block.is_some(), "did not start a rebuild at the first tick");
     }
 }
