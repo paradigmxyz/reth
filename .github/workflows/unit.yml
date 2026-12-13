@@ -76,8 +76,6 @@ jobs:
             --exclude ef-tests --lib --bins --no-tests=warn
       - name: Run standalone EthStats tests
         run: cargo nextest run --no-fail-fast --locked -p reth-node-ethstats
-      - name: Run wide RLPx frame tests
-        run: cargo nextest run --no-fail-fast --locked -p reth-ecies --features wide-rlpx-frames
 
   fuzz:
     name: tests with ${{ matrix.mode }}

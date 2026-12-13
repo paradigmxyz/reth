@@ -109,8 +109,6 @@
 //!
 //! - `serde` (default): Enable serde support for configuration types.
 //! - `test-utils`: Various utilities helpful for writing tests
-//! - `wide-rlpx-frames`: Enables `wide-rlpx-frames` of `reth-ecies`, a non-standard `RLPx` frame
-//!   header that standard devp2p peers cannot decode.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
@@ -150,6 +148,7 @@ mod state;
 mod swarm;
 mod trusted_peers_resolver;
 
+pub use reth_ecies::algorithm::FrameSizeWidth;
 pub use reth_eth_wire::{DisconnectReason, HelloMessageWithProtocols};
 pub use reth_eth_wire_types::{primitives, EthNetworkPrimitives, NetworkPrimitives};
 pub use reth_network_api::{

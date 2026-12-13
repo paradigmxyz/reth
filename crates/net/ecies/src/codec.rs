@@ -1,6 +1,9 @@
 //! This contains the main codec for `RLPx` ECIES messages
 
-use crate::{algorithm::ECIES, ECIESError, ECIESErrorImpl, EgressECIESValue, IngressECIESValue};
+use crate::{
+    algorithm::{FrameSizeWidth, ECIES},
+    ECIESError, ECIESErrorImpl, EgressECIESValue, IngressECIESValue,
+};
 use alloy_primitives::{bytes::BytesMut, B512 as PeerId};
 use secp256k1::SecretKey;
 use std::{fmt::Debug, io};
@@ -10,17 +13,8 @@ use tracing::{instrument, trace};
 /// The max size that the initial handshake packet can be. Currently 2KiB.
 const MAX_INITIAL_HANDSHAKE_SIZE: usize = 2048;
 
-/// The size of the `frame-size` field of an `RLPx` frame header, in bytes. The `wide-rlpx-frames`
-/// feature uses 4 instead of 3, which standard devp2p peers cannot decode.
-pub(crate) const FRAME_SIZE_BYTES: usize = if cfg!(feature = "wide-rlpx-frames") { 4 } else { 3 };
-
-/// The largest frame body the `frame-size` field of an `RLPx` frame header can describe.
-pub(crate) const MAX_FRAME_SIZE: usize = (1 << (8 * FRAME_SIZE_BYTES)) - 1;
-
-// On a 32-bit target, a frame body of up to `u32::MAX` bytes overflows `usize` once it is padded
-// and followed by its MAC.
-#[cfg(all(feature = "wide-rlpx-frames", not(target_pointer_width = "64")))]
-compile_error!("the `wide-rlpx-frames` feature requires a 64-bit target");
+/// The largest frame body the standard 24-bit size field of an `RLPx` frame header can describe.
+pub(crate) const MAX_FRAME_SIZE: usize = FrameSizeWidth::Standard.max_frame_size();
 
 /// Tokio codec for ECIES
 #[derive(Debug)]
@@ -74,14 +68,21 @@ impl ECIESCodec {
         })
     }
 
-    /// Sets the maximum frame body size, clamped to [`MAX_FRAME_SIZE`], the most a frame header
-    /// can describe.
+    /// Sets the maximum frame body size, clamped to the most a frame header of the current
+    /// [`FrameSizeWidth`] can describe.
     ///
     /// The limit applies to every frame sent and to every frame received after the first, which
     /// is capped at [`MAX_INITIAL_HANDSHAKE_SIZE`] instead.
     pub(crate) const fn set_max_frame_size(&mut self, max_frame_size: usize) {
-        self.max_frame_size =
-            if max_frame_size < MAX_FRAME_SIZE { max_frame_size } else { MAX_FRAME_SIZE };
+        let limit = self.ecies.frame_size_width().max_frame_size();
+        self.max_frame_size = if max_frame_size < limit { max_frame_size } else { limit };
+    }
+
+    /// Sets the width of the `frame-size` field in frame headers, and lowers the maximum frame body
+    /// size to what the field can describe.
+    pub(crate) const fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.ecies.set_frame_size_width(width);
+        self.set_max_frame_size(self.max_frame_size);
     }
 }
 
@@ -220,5 +221,23 @@ impl Encoder<EgressECIESValue> for ECIESCodec {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_size_width_clamps_max_frame_size() {
+        let mut codec = ECIESCodec::new_server(SecretKey::new(&mut rand::rng())).unwrap();
+        codec.set_frame_size_width(FrameSizeWidth::Wide);
+        assert_eq!(codec.max_frame_size, MAX_FRAME_SIZE);
+
+        codec.set_max_frame_size(usize::MAX);
+        assert_eq!(codec.max_frame_size, FrameSizeWidth::Wide.max_frame_size());
+
+        codec.set_frame_size_width(FrameSizeWidth::Standard);
+        assert_eq!(codec.max_frame_size, MAX_FRAME_SIZE);
     }
 }
