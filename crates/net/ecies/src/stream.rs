@@ -166,7 +166,9 @@ impl<Io> ECIESStream<Io> {
     /// Sets the width of the `frame-size` field in `RLPx` frame headers, which defaults to
     /// [`FrameSizeWidth::Standard`].
     ///
-    /// Both peers must use the same width, and set it before sending or receiving any frame.
+    /// Both peers must use the same width, and set it before sending or receiving any frame. The
+    /// maximum frame body size still defaults to `16 MiB - 1`: raise it with
+    /// [`Self::set_max_frame_size`], in either order.
     pub fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
         self.stream.codec_mut().set_frame_size_width(width);
     }

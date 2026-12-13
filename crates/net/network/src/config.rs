@@ -676,6 +676,20 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
     /// [`p2p_max_payload_size`](Self::p2p_max_payload_size) fit even when they do not compress.
     /// Every peer must use the same width: a node with wide frames only talks to nodes configured
     /// the same way, not to standard devp2p peers.
+    ///
+    /// Messages over 16 MiB also need the payload and eth message limits raised:
+    ///
+    /// ```
+    /// use reth_network::{FrameSizeWidth, NetworkConfigBuilder};
+    ///
+    /// fn wide_frames(builder: NetworkConfigBuilder) -> NetworkConfigBuilder {
+    ///     const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+    ///     builder
+    ///         .rlpx_frame_size_width(FrameSizeWidth::Wide)
+    ///         .p2p_max_payload_size(MAX_MESSAGE_SIZE)
+    ///         .eth_max_message_size(MAX_MESSAGE_SIZE)
+    /// }
+    /// ```
     pub const fn rlpx_frame_size_width(mut self, width: FrameSizeWidth) -> Self {
         self.rlpx_frame_size_width = width;
         self
