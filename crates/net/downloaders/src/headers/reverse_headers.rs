@@ -853,6 +853,11 @@ where
     fn set_batch_size(&mut self, batch_size: usize) {
         self.stream_batch_size = batch_size;
     }
+
+    // Headers already returned count too, since the download has moved past them.
+    fn sync_progress(&self) -> Option<BlockNumber> {
+        self.lowest_validated_header().map(|header| header.number())
+    }
 }
 
 impl<H> Stream for ReverseHeadersDownloader<H>
@@ -1341,14 +1346,19 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
     use assert_matches::assert_matches;
+    use reth_concurrency::_async::time::timeout;
     use reth_consensus::test_utils::TestConsensus;
     use reth_network_p2p::{
         download::DownloadClient, error::PeerRequestResult, test_utils::TestHeadersClient,
     };
     use reth_network_peers::WithPeerId;
-    use std::sync::{
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-        Mutex,
+    use std::{
+        future::poll_fn,
+        sync::{
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+            Mutex,
+        },
+        time::Duration,
     };
 
     #[derive(Clone, Debug)]
@@ -1444,6 +1454,50 @@ mod tests {
             }
 
             let response = vec![Header { number: start, ..Default::default() }];
+            futures::future::Either::Right(futures::future::ready(Ok(WithPeerId::new(
+                PeerId::default(),
+                response,
+            ))))
+        }
+    }
+
+    // Serves the top of a chain, highest header first, and never answers a request below it.
+    #[derive(Clone, Debug)]
+    struct ChainTopClient {
+        headers: Vec<SealedHeader>,
+    }
+
+    impl DownloadClient for ChainTopClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {}
+
+        fn num_connected_peers(&self) -> usize {
+            1
+        }
+    }
+
+    impl HeadersClient for ChainTopClient {
+        type Header = Header;
+        type Output = futures::future::Either<
+            futures::future::Pending<PeerRequestResult<Vec<Header>>>,
+            futures::future::Ready<PeerRequestResult<Vec<Header>>>,
+        >;
+
+        fn get_headers_with_priority(
+            &self,
+            request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            let Some(start) = self.headers.iter().position(|header| match request.start {
+                BlockHashOrNumber::Hash(hash) => header.hash() == hash,
+                BlockHashOrNumber::Number(number) => header.number == number,
+            }) else {
+                return futures::future::Either::Left(futures::future::pending())
+            };
+            let response = self.headers[start..]
+                .iter()
+                .take(request.limit as usize)
+                .map(|header| header.header().clone())
+                .collect();
             futures::future::Either::Right(futures::future::ready(Ok(WithPeerId::new(
                 PeerId::default(),
                 response,
@@ -1725,6 +1779,8 @@ mod tests {
         let headers = headers.unwrap();
         assert_eq!(headers, vec![p0]);
         assert_eq!(headers.capacity(), headers.len());
+        // Headers already returned still count as progress.
+        assert_eq!(downloader.sync_progress(), Some(headers[0].number));
 
         let headers = downloader.next().await.unwrap();
         let headers = headers.unwrap();
@@ -1737,6 +1793,39 @@ mod tests {
         assert_eq!(headers.capacity(), headers.len());
 
         assert!(downloader.next().await.is_none());
+    }
+
+    // Progress falls below the target as headers are validated, before any batch is returned, so
+    // a slow download is not taken for a stuck one.
+    #[reth_concurrency::test]
+    async fn reports_progress_before_the_first_batch() {
+        let p3 = SealedHeader::default();
+        let p2 = child_header(&p3);
+        let p1 = child_header(&p2);
+        let p0 = child_header(&p1);
+
+        // Without `p2` the download cannot reach the local head and return a batch.
+        let client = ChainTopClient { headers: vec![p0.clone(), p1.clone()] };
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .stream_batch_size(10)
+            .build(client, Arc::new(TestConsensus::default()));
+        downloader.update_local_head(p3);
+        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        assert_eq!(downloader.sync_progress(), None);
+
+        let progressed = timeout(
+            Duration::from_secs(10),
+            poll_fn(|cx| {
+                assert!(downloader.poll_next_unpin(cx).is_pending(), "no batch before the head");
+                if downloader.sync_progress() == Some(p1.number) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await;
+        assert!(progressed.is_ok(), "progress reaches the validated header below the target");
     }
 
     #[reth_concurrency::test]
