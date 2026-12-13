@@ -1086,9 +1086,8 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
         };
         let original_hash = target.sync_target().unwrap();
         let original_block = harness.tree.state.buffer.block(&original_hash).unwrap();
-        let new_block = harness
-            .block_builder
-            .generate_random_block(original_block.number(), original_block.parent_hash());
+        let new_block =
+            harness.block_builder.generate_random_block(original_block.number() + 1, original_hash);
         let new_hash = new_block.hash();
         assert_ne!(original_hash, new_hash);
         harness.tree.state.buffer.insert_block(new_block.into());
