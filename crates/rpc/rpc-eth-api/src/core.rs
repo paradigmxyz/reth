@@ -6,7 +6,7 @@ use crate::{
     },
     simulate::parse_simulate_payload,
     BoundedCallMany, BoundedProofTargets, BoundedRewardPercentiles, BoundedStorageKeys,
-    BoundedStorageRequests, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedStorageRequests, PrefixedB256, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -97,7 +97,7 @@ pub trait EthApi<
 
     /// Returns information about a block by hash.
     #[method(name = "getBlockByHash")]
-    async fn block_by_hash(&self, hash: B256, full: bool) -> RpcResult<Option<B>>;
+    async fn block_by_hash(&self, hash: PrefixedB256, full: bool) -> RpcResult<Option<B>>;
 
     /// Returns information about a block by number.
     #[method(name = "getBlockByNumber")]
@@ -105,7 +105,7 @@ pub trait EthApi<
 
     /// Returns the number of transactions in a block from a block matching the given block hash.
     #[method(name = "getBlockTransactionCountByHash")]
-    async fn block_transaction_count_by_hash(&self, hash: B256) -> RpcResult<Option<U256>>;
+    async fn block_transaction_count_by_hash(&self, hash: PrefixedB256) -> RpcResult<Option<U256>>;
 
     /// Returns the number of transactions in a block matching the given block number.
     #[method(name = "getBlockTransactionCountByNumber")]
@@ -116,7 +116,7 @@ pub trait EthApi<
 
     /// Returns the number of uncles in a block from a block matching the given block hash.
     #[method(name = "getUncleCountByBlockHash")]
-    async fn block_uncles_count_by_hash(&self, hash: B256) -> RpcResult<Option<U256>>;
+    async fn block_uncles_count_by_hash(&self, hash: PrefixedB256) -> RpcResult<Option<U256>>;
 
     /// Returns the number of uncles in a block with given block number.
     #[method(name = "getUncleCountByBlockNumber")]
@@ -131,8 +131,11 @@ pub trait EthApi<
 
     /// Returns an uncle block of the given block and index.
     #[method(name = "getUncleByBlockHashAndIndex")]
-    async fn uncle_by_block_hash_and_index(&self, hash: B256, index: Index)
-        -> RpcResult<Option<B>>;
+    async fn uncle_by_block_hash_and_index(
+        &self,
+        hash: PrefixedB256,
+        index: Index,
+    ) -> RpcResult<Option<B>>;
 
     /// Returns an uncle block of the given block and index.
     #[method(name = "getUncleByBlockNumberAndIndex")]
@@ -146,17 +149,17 @@ pub trait EthApi<
     ///
     /// If this is an EIP-4844 transaction that is in the pool, it will include the sidecar.
     #[method(name = "getRawTransactionByHash")]
-    async fn raw_transaction_by_hash(&self, hash: B256) -> RpcResult<Option<Bytes>>;
+    async fn raw_transaction_by_hash(&self, hash: PrefixedB256) -> RpcResult<Option<Bytes>>;
 
     /// Returns the information about a transaction requested by transaction hash.
     #[method(name = "getTransactionByHash")]
-    async fn transaction_by_hash(&self, hash: B256) -> RpcResult<Option<T>>;
+    async fn transaction_by_hash(&self, hash: PrefixedB256) -> RpcResult<Option<T>>;
 
     /// Returns information about a raw transaction by block hash and transaction index position.
     #[method(name = "getRawTransactionByBlockHashAndIndex")]
     async fn raw_transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<Bytes>>;
 
@@ -164,7 +167,7 @@ pub trait EthApi<
     #[method(name = "getTransactionByBlockHashAndIndex")]
     async fn transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<T>>;
 
@@ -202,7 +205,7 @@ pub trait EthApi<
 
     /// Returns the receipt of a transaction by transaction hash.
     #[method(name = "getTransactionReceipt")]
-    async fn transaction_receipt(&self, hash: B256) -> RpcResult<Option<R>>;
+    async fn transaction_receipt(&self, hash: PrefixedB256) -> RpcResult<Option<R>>;
 
     /// Returns the balance of the account of given address.
     #[method(name = "getBalance")]
@@ -243,7 +246,7 @@ pub trait EthApi<
 
     /// Returns the block's header at given hash.
     #[method(name = "getHeaderByHash")]
-    async fn header_by_hash(&self, hash: B256) -> RpcResult<Option<H>>;
+    async fn header_by_hash(&self, hash: PrefixedB256) -> RpcResult<Option<H>>;
 
     /// `eth_simulateV1` executes an arbitrary number of transactions on top of the requested state.
     /// The transactions are packed into individual blocks. Overrides can be provided.
@@ -445,7 +448,7 @@ pub trait EthApi<
     #[method(name = "getBlockAccessListByBlockHash")]
     async fn block_access_list_by_block_hash(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
     ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a block by number.
@@ -523,7 +526,7 @@ where
     /// Handler for: `eth_getBlockByHash`
     async fn block_by_hash(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         full: bool,
     ) -> RpcResult<Option<RpcBlock<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, ?full, "Serving eth_getBlockByHash");
@@ -541,7 +544,10 @@ where
     }
 
     /// Handler for: `eth_getBlockTransactionCountByHash`
-    async fn block_transaction_count_by_hash(&self, hash: B256) -> RpcResult<Option<U256>> {
+    async fn block_transaction_count_by_hash(
+        &self,
+        PrefixedB256(hash): PrefixedB256,
+    ) -> RpcResult<Option<U256>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getBlockTransactionCountByHash");
         Ok(EthBlocks::block_transaction_count(self, hash.into()).await?.map(U256::from))
     }
@@ -556,10 +562,13 @@ where
     }
 
     /// Handler for: `eth_getUncleCountByBlockHash`
-    async fn block_uncles_count_by_hash(&self, hash: B256) -> RpcResult<Option<U256>> {
+    async fn block_uncles_count_by_hash(
+        &self,
+        PrefixedB256(hash): PrefixedB256,
+    ) -> RpcResult<Option<U256>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getUncleCountByBlockHash");
 
-        if let Some(block) = self.block_by_hash(hash, false).await? {
+        if let Some(block) = self.block_by_hash(hash.into(), false).await? {
             Ok(Some(U256::from(block.uncles.len())))
         } else {
             Ok(None)
@@ -592,7 +601,7 @@ where
     /// Handler for: `eth_getUncleByBlockHashAndIndex`
     async fn uncle_by_block_hash_and_index(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<RpcBlock<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, ?index, "Serving eth_getUncleByBlockHashAndIndex");
@@ -610,7 +619,10 @@ where
     }
 
     /// Handler for: `eth_getRawTransactionByHash`
-    async fn raw_transaction_by_hash(&self, hash: B256) -> RpcResult<Option<Bytes>> {
+    async fn raw_transaction_by_hash(
+        &self,
+        PrefixedB256(hash): PrefixedB256,
+    ) -> RpcResult<Option<Bytes>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getRawTransactionByHash");
         Ok(EthTransactions::raw_transaction_by_hash(self, hash).await?)
     }
@@ -618,7 +630,7 @@ where
     /// Handler for: `eth_getTransactionByHash`
     async fn transaction_by_hash(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
     ) -> RpcResult<Option<RpcTransaction<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getTransactionByHash");
         Ok(EthTransactions::transaction_by_hash(self, hash)
@@ -631,7 +643,7 @@ where
     /// Handler for: `eth_getRawTransactionByBlockHashAndIndex`
     async fn raw_transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<Bytes>> {
         trace!(target: "rpc::eth", ?hash, ?index, "Serving eth_getRawTransactionByBlockHashAndIndex");
@@ -642,7 +654,7 @@ where
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
     async fn transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<RpcTransaction<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, ?index, "Serving eth_getTransactionByBlockHashAndIndex");
@@ -696,7 +708,7 @@ where
     /// Handler for: `eth_getTransactionReceipt`
     async fn transaction_receipt(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
     ) -> RpcResult<Option<RpcReceipt<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getTransactionReceipt");
         Ok(EthTransactions::transaction_receipt(self, hash).await?)
@@ -755,7 +767,10 @@ where
     }
 
     /// Handler for: `eth_getHeaderByHash`
-    async fn header_by_hash(&self, hash: B256) -> RpcResult<Option<RpcHeader<T::NetworkTypes>>> {
+    async fn header_by_hash(
+        &self,
+        PrefixedB256(hash): PrefixedB256,
+    ) -> RpcResult<Option<RpcHeader<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?hash, "Serving eth_getHeaderByHash");
         Ok(EthBlocks::rpc_block_header(self, hash.into()).await?)
     }
@@ -1000,7 +1015,7 @@ where
     /// Handler for: `eth_getBlockAccessListByBlockHash`
     async fn block_access_list_by_block_hash(
         &self,
-        block_hash: B256,
+        PrefixedB256(block_hash): PrefixedB256,
     ) -> RpcResult<Option<BlockAccessList>> {
         trace!(target: "rpc::eth", ?block_hash, "Serving eth_getBlockAccessListByBlockHash");
 

@@ -49,7 +49,7 @@ where
         let tx = self
             .inner
             .debug_api()
-            .raw_transaction(hash)
+            .raw_transaction(hash.into())
             .await?
             .ok_or_else(|| eyre::eyre!("transaction {hash} not found"))?;
         Ok(T::decode_2718_exact(&tx)?)

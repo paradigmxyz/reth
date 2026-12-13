@@ -41,7 +41,8 @@ use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{EthTransactions, InspectedTx, TraceExt},
-    AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
+    AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, PrefixedB256, RpcConvert,
+    RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, utils::CallManyBudget, EthApiError, StateCacheDb,
@@ -1266,7 +1267,7 @@ where
     /// If this is a pooled EIP-4844 transaction, the blob sidecar is included.
     ///
     /// Returns the bytes of the transaction for the given hash.
-    async fn raw_transaction(&self, hash: B256) -> RpcResult<Option<Bytes>> {
+    async fn raw_transaction(&self, PrefixedB256(hash): PrefixedB256) -> RpcResult<Option<Bytes>> {
         self.eth_api().raw_transaction_by_hash(hash).await.map_err(Into::into)
     }
 
@@ -1483,7 +1484,7 @@ where
     /// Handler for `debug_traceBlockByHash`
     async fn debug_trace_block_by_hash(
         &self,
-        block: B256,
+        PrefixedB256(block): PrefixedB256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<ResponseStream> {
         self.debug_trace_block_stream(block.into(), opts.unwrap_or_default())
@@ -1505,7 +1506,7 @@ where
     /// Handler for `debug_traceTransaction`
     async fn debug_trace_transaction(
         &self,
-        tx_hash: B256,
+        PrefixedB256(tx_hash): PrefixedB256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<DebugTrace> {
         let _permit = self.acquire_trace_permit().await;
@@ -1550,7 +1551,7 @@ where
     /// Handler for `debug_executionWitnessByBlockHash`
     async fn debug_execution_witness_by_block_hash(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
         let _permit = self.acquire_trace_permit().await;
@@ -1605,7 +1606,7 @@ where
 
     async fn debug_code_by_hash(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         block_id: Option<BlockId>,
     ) -> RpcResult<Option<Bytes>> {
         Self::debug_code_by_hash(self, hash, block_id).await.map_err(Into::into)
@@ -1693,7 +1694,7 @@ where
 
     async fn debug_intermediate_roots(
         &self,
-        block_hash: B256,
+        PrefixedB256(block_hash): PrefixedB256,
         _opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<B256>> {
         let _permit = self.acquire_trace_permit().await;
@@ -1765,7 +1766,7 @@ where
 
     async fn debug_trace_bad_block(
         &self,
-        block_hash: B256,
+        PrefixedB256(block_hash): PrefixedB256,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
         let _permit = self.acquire_trace_permit().await;
@@ -2017,6 +2018,54 @@ mod tests {
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
+
+    #[reth_concurrency::test]
+    async fn debug_hash_params_require_hex_prefix() {
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            NoopProvider::default(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .build();
+        let module = DebugApi::new(
+            eth_api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        )
+        .into_rpc();
+        let digits = "1000000000000000000000000000000000000000000000000000000000000001";
+        for method in [
+            "debug_getRawTransaction",
+            "debug_traceBlockByHash",
+            "debug_traceTransaction",
+            "debug_executionWitnessByBlockHash",
+            "debug_codeByHash",
+            "debug_intermediateRoots",
+            "debug_traceBadBlock",
+        ] {
+            for (hash, valid) in [(format!("0x{digits}"), true), (digits.to_string(), false)] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": [hash],
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if valid {
+                    assert_ne!(response["error"]["code"], -32602, "{method}: {response}");
+                } else {
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": -32602,
+                            "message": "hex string without 0x prefix at line 1 column 66",
+                        }),
+                        "{method}"
+                    );
+                }
+            }
+        }
+    }
 
     #[reth_concurrency::test]
     async fn trace_call_out_of_range_block_error() {
@@ -2319,11 +2368,13 @@ mod tests {
 
         let expected =
             "child gas_limit 18446744073709551615 exceeds the max allowed increase (30000000/1024)";
-        let err = DebugApiServer::debug_trace_bad_block(&debug_api, hash, None).await.unwrap_err();
+        let err =
+            DebugApiServer::debug_trace_bad_block(&debug_api, hash.into(), None).await.unwrap_err();
         assert_eq!(err.code(), -32602);
         assert_eq!(err.message(), expected);
-        let err =
-            DebugApiServer::debug_intermediate_roots(&debug_api, hash, None).await.unwrap_err();
+        let err = DebugApiServer::debug_intermediate_roots(&debug_api, hash.into(), None)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), -32602);
         assert_eq!(err.message(), expected);
     }

@@ -21,7 +21,7 @@ use alloy_rpc_types_eth::{
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, RpcModule};
 use reth_engine_primitives::EngineTypes;
-use reth_rpc_eth_api::{BoundedProofTargets, BoundedStorageKeys};
+use reth_rpc_eth_api::{BoundedProofTargets, BoundedStorageKeys, PrefixedB256};
 use serde::{Deserialize, Serialize};
 
 /// Helper trait for the engine api server.
@@ -453,7 +453,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
 
     /// Returns information about a block by hash.
     #[method(name = "getBlockByHash")]
-    async fn block_by_hash(&self, hash: B256, full: bool) -> RpcResult<Option<B>>;
+    async fn block_by_hash(&self, hash: PrefixedB256, full: bool) -> RpcResult<Option<B>>;
 
     /// Returns information about a block by number.
     #[method(name = "getBlockByNumber")]
@@ -467,7 +467,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     #[method(name = "getRawTransactionByBlockHashAndIndex")]
     async fn raw_transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         index: Index,
     ) -> RpcResult<Option<Bytes>>;
 
@@ -485,7 +485,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
 
     /// Returns the receipt of a transaction by transaction hash.
     #[method(name = "getTransactionReceipt")]
-    async fn transaction_receipt(&self, hash: B256) -> RpcResult<Option<R>>;
+    async fn transaction_receipt(&self, hash: PrefixedB256) -> RpcResult<Option<R>>;
 
     /// Returns logs matching given filter object.
     #[method(name = "getLogs")]
@@ -513,7 +513,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     #[method(name = "getBlockAccessListByBlockHash")]
     async fn block_access_list_by_block_hash(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
     ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a block by number.

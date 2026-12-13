@@ -1,5 +1,5 @@
 use alloy_eips::BlockId;
-use alloy_primitives::{map::HashSet, Bytes, B256};
+use alloy_primitives::{map::HashSet, Bytes};
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides};
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
@@ -7,7 +7,7 @@ use alloy_rpc_types_trace::{
     parity::*,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_rpc_eth_api::BoundedCallMany;
+use reth_rpc_eth_api::{BoundedCallMany, PrefixedB256};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 /// Ethereum trace API
@@ -62,7 +62,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "replayTransaction")]
     async fn replay_transaction(
         &self,
-        transaction: B256,
+        transaction: PrefixedB256,
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<TraceResultsWithTransactionHash>>;
 
@@ -88,7 +88,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "get")]
     async fn trace_get(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         indices: Vec<TraceAddressIndex>,
     ) -> RpcResult<Option<LocalizedTransactionTrace>>;
 
@@ -96,7 +96,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "transaction")]
     async fn trace_transaction(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>>;
 
     /// Returns all opcodes with their count and combined gas usage for the given transaction in no
@@ -104,7 +104,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "transactionOpcodeGas")]
     async fn trace_transaction_opcode_gas(
         &self,
-        tx_hash: B256,
+        tx_hash: PrefixedB256,
     ) -> RpcResult<Option<TransactionOpcodeGas>>;
 
     /// Returns the opcodes of all transactions in the given block.

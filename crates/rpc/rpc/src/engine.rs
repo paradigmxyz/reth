@@ -10,8 +10,8 @@ use reth_rpc_convert::RpcTxReq;
 /// Re-export for convenience
 pub use reth_rpc_engine_api::EngineApi;
 use reth_rpc_eth_api::{
-    BoundedProofTargets, BoundedStorageKeys, EngineEthFilter, FullEthApiTypes, QueryLimits,
-    RpcBlock, RpcHeader, RpcLog, RpcReceipt, RpcTransaction,
+    BoundedProofTargets, BoundedStorageKeys, EngineEthFilter, FullEthApiTypes, PrefixedB256,
+    QueryLimits, RpcBlock, RpcHeader, RpcLog, RpcReceipt, RpcTransaction,
 };
 use tracing::Instrument;
 
@@ -97,7 +97,7 @@ where
     /// Handler for: `eth_getBlockByHash`
     async fn block_by_hash(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         full: bool,
     ) -> Result<Option<RpcBlock<Eth::NetworkTypes>>> {
         self.eth.block_by_hash(hash, full).instrument(engine_span!()).await
@@ -122,7 +122,7 @@ where
     /// Handler for: `eth_getRawTransactionByBlockHashAndIndex`
     async fn raw_transaction_by_block_hash_and_index(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         index: Index,
     ) -> Result<Option<Bytes>> {
         self.eth
@@ -150,7 +150,7 @@ where
 
     async fn transaction_receipt(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
     ) -> Result<Option<RpcReceipt<Eth::NetworkTypes>>> {
         self.eth.transaction_receipt(hash).instrument(engine_span!()).await
     }
@@ -180,7 +180,10 @@ where
     }
 
     /// Handler for `eth_getBlockAccessListByBlockHash`
-    async fn block_access_list_by_block_hash(&self, hash: B256) -> Result<Option<BlockAccessList>> {
+    async fn block_access_list_by_block_hash(
+        &self,
+        hash: PrefixedB256,
+    ) -> Result<Option<BlockAccessList>> {
         self.eth.block_access_list_by_block_hash(hash).instrument(engine_span!()).await
     }
 

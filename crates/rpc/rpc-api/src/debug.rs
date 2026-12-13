@@ -10,7 +10,7 @@ use alloy_rpc_types_trace::{
 };
 use evm2_inspectors::tracing::DebugTrace;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, ResponseStream};
-use reth_rpc_eth_api::BoundedCallMany;
+use reth_rpc_eth_api::{BoundedCallMany, PrefixedB256};
 use reth_trie_common::{updates::TrieUpdates, ExecutionWitnessMode, HashedPostState};
 
 /// Debug rpc interface.
@@ -32,7 +32,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     ///
     /// If this is a pooled EIP-4844 transaction, the blob sidecar is included.
     #[method(name = "getRawTransaction")]
-    async fn raw_transaction(&self, hash: B256) -> RpcResult<Option<Bytes>>;
+    async fn raw_transaction(&self, hash: PrefixedB256) -> RpcResult<Option<Bytes>>;
 
     /// Returns an array of EIP-2718 binary-encoded transactions for the given [`BlockId`].
     #[method(name = "getRawTransactions")]
@@ -89,7 +89,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "traceBlockByHash", streaming)]
     async fn debug_trace_block_by_hash(
         &self,
-        block: B256,
+        block: PrefixedB256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<ResponseStream>;
 
@@ -114,7 +114,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "traceTransaction")]
     async fn debug_trace_transaction(
         &self,
-        tx_hash: B256,
+        tx_hash: PrefixedB256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<DebugTrace>;
 
@@ -182,7 +182,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "executionWitnessByBlockHash")]
     async fn debug_execution_witness_by_block_hash(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness>;
 
@@ -240,7 +240,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "codeByHash")]
     async fn debug_code_by_hash(
         &self,
-        hash: B256,
+        hash: PrefixedB256,
         block_id: Option<BlockId>,
     ) -> RpcResult<Option<Bytes>>;
 
@@ -307,7 +307,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "intermediateRoots")]
     async fn debug_intermediate_roots(
         &self,
-        block_hash: B256,
+        block_hash: PrefixedB256,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<B256>>;
 
@@ -387,7 +387,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "traceBadBlock")]
     async fn debug_trace_bad_block(
         &self,
-        block_hash: B256,
+        block_hash: PrefixedB256,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>>;
 }
