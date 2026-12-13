@@ -21,7 +21,7 @@ use reth_eth_wire::{
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
     Capability, EthNetworkPrimitives, P2PMessage, P2PStream, StatusBuilder, UnauthedEthStream,
-    MAX_PAYLOAD_SIZE,
+    MAX_PAYLOAD_SIZE, MAX_RESERVED_MESSAGE_ID,
 };
 use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
 use reth_ethereum_forks::EthereumHardfork;
@@ -765,16 +765,31 @@ async fn frame_over_payload_limit_is_rejected_at_header() {
     );
 }
 
-/// Sessions whose `RLPx` frame headers both use the wide frame size field connect.
+/// Sessions that both use the wide frame size field carry a frame over 16 MiB.
 #[reth_concurrency::test]
-async fn wide_frame_size_establishes_session() {
+async fn wide_frame_size_carries_frame_over_16_mib() {
+    let max_payload_size = 2 * MAX_PAYLOAD_SIZE;
     let (mut incoming, mut outgoing) = pending_connection_between(
-        session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide),
-        session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide),
+        session_manager_with(max_payload_size, FrameSizeWidth::Wide),
+        session_manager_with(max_payload_size, FrameSizeWidth::Wide),
     )
     .await;
-    established_conn(&mut outgoing).await;
-    established_conn(&mut incoming).await;
+    let mut conn = established_conn(&mut outgoing).await;
+    let mut remote = established_conn(&mut incoming).await;
+    conn.set_eth_max_message_size(max_payload_size);
+    remote.set_eth_max_message_size(max_payload_size);
+
+    // Random bytes do not compress, so the frame exceeds what a standard header describes.
+    let mut message = vec![0u8; MAX_PAYLOAD_SIZE + 1];
+    message[0] = MAX_RESERVED_MESSAGE_ID + 1;
+    rand::rng().fill(&mut message[1..]);
+    let message = Bytes::from(message);
+    let (sent, received) = futures::join!(
+        conn.send(message.clone()),
+        reth_concurrency::_async::time::timeout(Duration::from_secs(30), remote.next()),
+    );
+    sent.unwrap();
+    assert_eq!(received.unwrap().unwrap().unwrap(), message);
 }
 
 /// A rejected inbound connection receives its disconnect reason in frames of the configured
@@ -828,7 +843,7 @@ async fn wide_frame_size_raises_frame_limit() {
     let max_size = max_frame_size_for_payload(MAX_PAYLOAD_SIZE);
     let oversized = Bytes::from(vec![0; max_size + 1]);
     for mut stream in [incoming.unwrap(), outgoing.unwrap()] {
-        let error = stream.send(oversized.clone()).await.unwrap_err();
+        let error = stream.feed(oversized.clone()).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             ECIESErrorImpl::FrameTooLarge { size: max_size + 1, max_size }.to_string()

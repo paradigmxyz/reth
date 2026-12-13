@@ -763,19 +763,16 @@ impl ECIES {
 pub enum FrameSizeWidth {
     /// The 3-byte field of devp2p, which describes frame bodies up to `16 MiB - 1`.
     #[default]
-    Standard,
+    Standard = 3,
     /// A 4-byte field, which describes frame bodies up to `4 GiB - 32`. Standard devp2p peers
     /// cannot parse these frames.
-    Wide,
+    Wide = 4,
 }
 
 impl FrameSizeWidth {
     /// Returns the width of the field in bytes.
     const fn byte_len(self) -> usize {
-        match self {
-            Self::Standard => 3,
-            Self::Wide => 4,
-        }
+        self as usize
     }
 
     /// Returns the largest frame body the field can describe.
