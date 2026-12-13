@@ -134,6 +134,7 @@ where
     pub(crate) fn with_revert_receipts(mut self, events: UnboundedSender<ExExEvent>) -> Self {
         if let ExExNotificationsInner::WithoutHead(notifications) = &mut self.inner {
             notifications.notifications.revert_receipts = Some(events);
+            notifications.notifications.unchecked_start = true;
         }
         self
     }
@@ -298,7 +299,11 @@ where
             node_head,
             provider,
             evm_config,
-            notifications: ManagerNotifications { receiver: notifications, revert_receipts: None },
+            notifications: ManagerNotifications {
+                receiver: notifications,
+                revert_receipts: None,
+                unchecked_start: false,
+            },
             wal_handle,
         }
     }
@@ -324,6 +329,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let notifications = &mut self.get_mut().notifications;
+        notifications.release_start();
         let notification = ready!(notifications.poll_recv(cx));
         if let Some(notification) = &notification {
             notifications.acknowledge(notification);
@@ -381,11 +387,11 @@ where
         node_head: BlockNumHash,
         provider: P,
         evm_config: E,
-        notifications: ManagerNotifications<E::Primitives>,
+        mut notifications: ManagerNotifications<E::Primitives>,
         wal_handle: WalHandle<E::Primitives>,
         exex_head: ExExHead,
     ) -> Self {
-        notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
+        notifications.start_head_check();
         Self {
             initial_local_head: node_head,
             provider,
@@ -578,6 +584,9 @@ struct ManagerNotifications<N: NodePrimitives> {
     receiver: Receiver<ExExNotification<N>>,
     /// The `ExEx`'s event channel to the manager, if the manager tracks revert receipts.
     revert_receipts: Option<UnboundedSender<ExExEvent>>,
+    // Whether the manager still ignores finished heights until the stream learns if the `ExEx`
+    // has a head to check, as it does from the start.
+    unchecked_start: bool,
 }
 
 impl<N: NodePrimitives> ManagerNotifications<N> {
@@ -591,6 +600,20 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
     /// `ExEx`, skips it or drops it, so that the receipt precedes the `ExEx`'s next events.
     fn acknowledge(&self, notification: &ExExNotification<N>) {
         if notification.reverted_chain().is_some() {
+            self.send_receipt(RevertReceiptKind::Received);
+        }
+    }
+
+    // Starts a head check, reusing the one the manager counts from the start if still open.
+    fn start_head_check(&mut self) {
+        if !std::mem::take(&mut self.unchecked_start) {
+            self.send_receipt(RevertReceiptKind::HeadCheckStarted);
+        }
+    }
+
+    // Ends the head check counted from the start once the stream is polled without a head.
+    fn release_start(&mut self) {
+        if std::mem::take(&mut self.unchecked_start) {
             self.send_receipt(RevertReceiptKind::Received);
         }
     }
@@ -1094,15 +1117,12 @@ mod tests {
             let head = ExExHead { block: a1.num_hash() };
             notifications.set_with_head(head);
 
-            // The backfill of A2 comes first, and the revert is buffered meanwhile.
+            // The backfill of A2 comes first, and the revert is buffered meanwhile. The first head
+            // check is the one the manager counts from the start.
             assert!(matches!(
                 notifications.next().await.transpose()?,
                 Some(ExExNotification::ChainCommitted { .. })
             ));
-            assert_eq!(
-                events_rx.try_recv()?,
-                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
-            );
             assert_eq!(
                 events_rx.try_recv()?,
                 ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))

@@ -124,7 +124,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 receiver: event_rx,
                 next_notification_id: 0,
                 finished_height: None,
-                unacknowledged_reverts: 0,
+                // The stream may still revert the head the `ExEx` restarts from.
+                unacknowledged_reverts: 1,
             },
             event_tx,
             notifications,
@@ -997,8 +998,11 @@ mod tests {
         // Check initial block height
         assert!(exex_handle.finished_height.is_none());
 
-        // Update the block height via an event
+        // Update the block height via an event, once the stream finds no head to check.
         let block = BlockNumHash::new(42, B256::random());
+        event_tx
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
+            .unwrap();
         event_tx.send(ExExEvent::FinishedHeight(block)).unwrap();
 
         // Create a mock ExExManager and add the exex_handle to it
@@ -1060,6 +1064,13 @@ mod tests {
         let block2 = BlockNumHash::new(10, B256::random());
 
         // Send events to update the block heights of the two handles, with the second being lower
+        // The streams find no head to check.
+        event_tx1
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
+            .unwrap();
+        event_tx2
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
+            .unwrap();
         event_tx1.send(ExExEvent::FinishedHeight(block1)).unwrap();
         event_tx2.send(ExExEvent::FinishedHeight(block2)).unwrap();
 
@@ -1120,6 +1131,13 @@ mod tests {
         let block2 = BlockNumHash::new(100, B256::random());
 
         // Send events to update the block heights of the two handles, with the second being higher.
+        // The streams find no head to check.
+        event_tx1
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
+            .unwrap();
+        event_tx2
+            .send(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received)))
+            .unwrap();
         event_tx1.send(ExExEvent::FinishedHeight(block1)).unwrap();
         event_tx2.send(ExExEvent::FinishedHeight(block2)).unwrap();
 
@@ -1542,7 +1560,8 @@ mod tests {
     }
 
     /// After a restart from a checkpoint on a dropped fork, a `FinishedHeight` the ExEx reports
-    /// before taking the revert rebuilt from the WAL must not skip the canonical commit.
+    /// before taking the revert rebuilt from the WAL must not skip the canonical commit, even if
+    /// the manager handles it before the ExEx sets its head.
     #[reth_concurrency::test]
     async fn restart_stale_finished_height_does_not_skip_canonical_commit() -> eyre::Result<()> {
         let mut rng = generators::rng();
@@ -1577,9 +1596,13 @@ mod tests {
             EthEvmConfig::mainnet(),
             wal.handle(),
         );
-        notifications.set_with_head(ExExHead { block: checkpoint });
-        let exex_manager =
-            ExExManager::new(provider, vec![exex_handle], 10, wal, empty_finalized_header_stream());
+        let mut exex_manager = Box::pin(ExExManager::new(
+            provider,
+            vec![exex_handle],
+            10,
+            wal,
+            empty_finalized_header_stream(),
+        ));
         let manager_handle = exex_manager.handle();
 
         // The canonical chain B1..B2 reaches the tip of the dropped checkpoint.
@@ -1599,11 +1622,16 @@ mod tests {
             )),
         };
 
-        let mut finished_height = manager_handle.finished_height();
-        spawn(exex_manager);
-        // The restored ExEx reports its checkpoint before reading notifications.
+        // The restored ExEx reports its checkpoint, and the manager handles it along with the
+        // canonical commit, before the ExEx sets its head.
         events_tx.send(ExExEvent::FinishedHeight(checkpoint))?;
         manager_handle.send(ExExNotificationSource::Pipeline, canonical_commit.clone())?;
+        let _ =
+            exex_manager.as_mut().poll(&mut Context::from_waker(futures::task::noop_waker_ref()));
+        notifications.set_with_head(ExExHead { block: checkpoint });
+
+        let mut finished_height = manager_handle.finished_height();
+        spawn(exex_manager);
 
         let received = timeout(Duration::from_secs(10), async {
             let revert = notifications.try_next().await?;

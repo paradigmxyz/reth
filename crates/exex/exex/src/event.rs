@@ -14,9 +14,9 @@ pub enum ExExEvent {
     /// notification stream yielded every notification that reverts blocks the manager has sent,
     /// because it may name a block that one of them reverted. This also applies to events sent
     /// preemptively, to every event sent while a revert waits in the stream until a backfill
-    /// finishes, and to events sent after setting a head before the stream checks it against the
-    /// canonical chain, which can revert a head on a dropped fork. The `ExEx` should report again
-    /// after processing the revert.
+    /// finishes, and to events sent before the stream checks the `ExEx` head against the canonical
+    /// chain, which can revert a head on a dropped fork. The `ExEx` should report again after it
+    /// polls the stream past the revert.
     ///
     /// The `ExEx` must not report a block that a notification it has already taken from the stream
     /// reverts, for example when it reads notifications ahead of processing them: the manager
