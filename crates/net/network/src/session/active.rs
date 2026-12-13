@@ -1388,7 +1388,7 @@ mod tests {
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
-    use reth_ecies::{algorithm::FrameSizeWidth, stream::ECIESStream};
+    use reth_ecies::{stream::ECIESStream, FrameSizeWidth};
     use reth_eth_wire::{
         handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
         EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,

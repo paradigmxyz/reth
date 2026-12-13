@@ -764,7 +764,7 @@ pub enum FrameSizeWidth {
     /// The 3-byte field of devp2p, which describes frame bodies up to `16 MiB - 1`.
     #[default]
     Standard,
-    /// A 4-byte field, which describes frame bodies up to `4 GiB - 1`. Standard devp2p peers
+    /// A 4-byte field, which describes frame bodies up to `4 GiB - 32`. Standard devp2p peers
     /// cannot parse these frames.
     Wide,
 }
@@ -782,7 +782,9 @@ impl FrameSizeWidth {
     pub(crate) const fn max_frame_size(self) -> usize {
         match self {
             Self::Standard => (1 << 24) - 1,
-            Self::Wide => u32::MAX as usize,
+            // Leaves room for the padding and MAC, so that the length of the encrypted body does
+            // not overflow on 32-bit targets.
+            Self::Wide => u32::MAX as usize - 31,
         }
     }
 }

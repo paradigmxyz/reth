@@ -24,7 +24,7 @@ use futures::{
     io, stream, FutureExt, StreamExt,
 };
 use reth_concurrency::_async::time;
-use reth_ecies::{algorithm::FrameSizeWidth, stream::ECIESStream, ECIESError};
+use reth_ecies::{stream::ECIESStream, ECIESError, FrameSizeWidth};
 use reth_eth_wire::{
     errors::EthStreamError, handshake::EthRlpxHandshake, max_frame_size_for_payload,
     multiplex::RlpxProtocolMultiplexer, BlockRangeUpdate, Capabilities, DisconnectReason,

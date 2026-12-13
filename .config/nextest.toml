@@ -247,7 +247,9 @@ not (
     test(=session::tests::incoming_hello_with_spoofed_identity_is_rejected) or
     test(=session::tests::matching_identity_establishes_session) or
     test(=session::tests::outgoing_hello_with_spoofed_identity_is_rejected) or
+    test(=session::tests::rejected_inbound_disconnect_uses_frame_size_width) or
     test(=session::tests::silent_rejected_inbound_releases_disconnect_slot) or
+    test(=session::tests::wide_frame_size_establishes_session) or
     test(=transactions::blob::fetcher::tests::refetch_deadline_wakes_idle_transaction_manager) or
     test(=transactions::test_harness::tests::broadcasts_cannot_starve_announced_transactions) or
     test(=transactions::test_harness::tests::broadcasts_leave_import_bytes_for_fetched_transactions) or

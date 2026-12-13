@@ -9,17 +9,18 @@ use alloy_primitives::{
     bytes::{Bytes, BytesMut},
     B256,
 };
+use alloy_rlp::Decodable;
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use rand::Rng;
 use reth_chainspec::MAINNET;
 use reth_ecies::ECIESErrorImpl;
 use reth_eth_wire::{
     capability::SharedCapabilities,
-    errors::{P2PHandshakeError, P2PStreamError},
+    errors::P2PStreamError,
     handshake::EthHandshake,
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
-    Capability, EthNetworkPrimitives, P2PStream, StatusBuilder, UnauthedEthStream,
+    Capability, EthNetworkPrimitives, P2PMessage, P2PStream, StatusBuilder, UnauthedEthStream,
     MAX_PAYLOAD_SIZE,
 };
 use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
@@ -781,36 +782,27 @@ async fn wide_frame_size_establishes_session() {
 #[reth_concurrency::test]
 async fn rejected_inbound_disconnect_uses_frame_size_width() {
     let incoming = session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide);
-    let mut outgoing = session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    outgoing.dial_outbound(listener.local_addr().unwrap(), incoming.hello_message.id);
-    let (stream, _) =
-        reth_concurrency::_async::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client_key, _) = new_peer();
+    let (client, accepted) = futures::join!(
+        TcpStream::connect(addr),
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), listener.accept()),
+    );
+    let (stream, _) = accepted.unwrap().unwrap();
     incoming.try_disconnect_incoming_connection(stream, DisconnectReason::TooManyPeers);
 
-    let event = reth_concurrency::_async::time::timeout(
-        Duration::from_secs(5),
-        outgoing.pending_session_rx.next(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        matches!(
-            event,
-            PendingSessionEvent::Disconnected {
-                error: Some(PendingSessionHandshakeError::Eth(EthStreamError::P2PStreamError(
-                    P2PStreamError::HandshakeError(P2PHandshakeError::Disconnected(
-                        DisconnectReason::TooManyPeers
-                    ))
-                ))),
-                ..
-            }
-        ),
-        "{event:?}"
+    let mut client =
+        ECIESStream::connect(client.unwrap(), client_key, incoming.hello_message.id).await.unwrap();
+    client.set_frame_size_width(FrameSizeWidth::Wide);
+    let frame = reth_concurrency::_async::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        P2PMessage::decode(&mut &frame[..]).unwrap(),
+        P2PMessage::Disconnect(DisconnectReason::TooManyPeers)
     );
 }
 
@@ -834,8 +826,9 @@ async fn wide_frame_size_raises_frame_limit() {
     );
 
     let max_size = max_frame_size_for_payload(MAX_PAYLOAD_SIZE);
+    let oversized = Bytes::from(vec![0; max_size + 1]);
     for mut stream in [incoming.unwrap(), outgoing.unwrap()] {
-        let error = stream.send(Bytes::from(vec![0; max_size + 1])).await.unwrap_err();
+        let error = stream.send(oversized.clone()).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             ECIESErrorImpl::FrameTooLarge { size: max_size + 1, max_size }.to_string()
