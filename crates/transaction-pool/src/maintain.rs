@@ -2,7 +2,7 @@
 
 use crate::{
     blobstore::{disk::StoredSidecar, BlobStore, BlobStoreCanonTracker, BlobStoreUpdates},
-    error::PoolError,
+    error::{PoolError, PoolErrorKind},
     metrics::MaintainPoolMetrics,
     traits::{
         AllPoolTransactions, CanonicalStateUpdate, EthPoolTransaction, TransactionPool,
@@ -683,6 +683,7 @@ where
     // Blob sidecars are read per batch, so restoring holds at most one batch of them in memory.
     saved.sort_by_key(|(_, tx)| (tx.signer(), tx.nonce()));
     let mut num_txs = 0;
+    let mut num_unvalidated = 0;
     let mut saved = saved.into_iter().peekable();
     while saved.peek().is_some() {
         let batch = saved
@@ -690,10 +691,22 @@ where
             .take(BACKUP_RESTORE_BATCH_SIZE)
             .filter_map(|(origin, tx)| Some((origin, blobs.restore(tx)?)))
             .collect::<Vec<_>>();
-        let inserted = pool.add_transactions_with_origins(batch).await;
-        num_txs += inserted.iter().filter(|res| res.is_ok()).count();
+        for res in pool.add_transactions_with_origins(batch).await {
+            match res {
+                Ok(_) => num_txs += 1,
+                // The validator gave no verdict, e.g. because it is unreachable.
+                Err(PoolError { kind: PoolErrorKind::Other(_), .. }) => num_unvalidated += 1,
+                Err(_) => {}
+            }
+        }
     }
     info!(target: "txpool", txs_file =?file_path, num_txs, "Successfully reinserted transactions from file");
+    // Keep the backup if a transaction was not validated, so that it is not lost. The next backup
+    // replaces it.
+    if num_unvalidated > 0 {
+        warn!(target: "txpool", txs_file =?file_path, num_unvalidated, "Keeping the backup, as some transactions were not validated");
+        return Ok(())
+    }
     reth_fs_util::remove_file(file_path)?;
     blobs.remove()?;
     Ok(())
@@ -862,6 +875,7 @@ mod tests {
         test_utils::{blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
+        TransactionValidationTaskExecutor,
     };
     use alloy_consensus::{Header, SignableTransaction};
     use alloy_eips::{
@@ -1179,5 +1193,36 @@ mod tests {
         let mut tracker = FinalizedBlockTracker::new(None);
         assert_eq!(tracker.update(None), None);
         assert_eq!(tracker.last_finalized_block, None);
+    }
+
+    /// A transaction that is not validated because the validation service is unreachable, as after
+    /// a shutdown signal, stays in the backup.
+    #[reth_concurrency::test]
+    async fn unvalidated_transaction_stays_in_backup() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let transactions_path = temp_dir.path().join(FILENAME).with_extension(EXTENSION);
+        let tx_bytes = hex!(
+            "02f87201830655c2808505ef61f08482565f94388c818ca8b9251b393131c08a736a67ccb192978801049e39c4b5b1f580c001a01764ace353514e8abdfb92446de356b260e3c1225b73fc4c8876a6258d12a129a04f02294aa61ca7676061cd99f29275491218b4754b46a0248e5e42bc5091f507"
+        );
+        let backup = vec![TxBackup { rlp: tx_bytes.into(), origin: TransactionOrigin::Local }];
+        fs::write(&transactions_path, serde_json::to_vec(&backup).unwrap()).unwrap();
+
+        let provider = MockEthProvider::default().with_genesis_block();
+        let sender = address!("1f9090aaE28b8a3dCeaDf281B0F12828e676c326");
+        provider.add_account(sender, ExtendedAccount::new(42, U256::MAX));
+        let blob_store = InMemoryBlobStore::default();
+        let validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
+            .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
+            .build::<EthPooledTransaction, _>(blob_store.clone());
+        let (validator, task) = TransactionValidationTaskExecutor::new(validator);
+        let txpool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+
+        drop(task);
+        load_and_reinsert_transactions(txpool.clone(), &transactions_path).await.unwrap();
+        assert!(txpool.is_empty());
+
+        let data = fs::read(transactions_path).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap().len(), 1);
     }
 }
