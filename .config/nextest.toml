@@ -551,11 +551,7 @@ not (
     test(=providers::database::tests::insert_block_with_prune_modes) or
     test(=providers::database::tests::legacy_and_verified_bodies_checkpoints_after_reopen) or
     test(=providers::database::tests::take_block_transaction_range_recover_senders) or
-    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_checkpoint_zero_with_rocksdb_data_prunes_all) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_mdbx_behind_checkpoint_needs_unwind) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_rocksdb_ahead_of_checkpoint_prunes_excess) or
-    test(=providers::rocksdb::invariants::tests::test_prune_transaction_hash_numbers_by_range)
+    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files)
   )) or
   (binary_id(=reth-prune) and (
     test(=segments::tests::test_prune_input_get_next_tx_checkpoint_without_tx_number) or
