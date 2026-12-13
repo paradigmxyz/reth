@@ -68,21 +68,22 @@ impl ECIESCodec {
         })
     }
 
-    /// Sets the maximum frame body size, clamped to the most a frame header of the current
-    /// [`FrameSizeWidth`] can describe.
+    /// Sets the maximum frame body size.
     ///
     /// The limit applies to every frame sent and to every frame received after the first, which
     /// is capped at [`MAX_INITIAL_HANDSHAKE_SIZE`] instead.
     pub(crate) const fn set_max_frame_size(&mut self, max_frame_size: usize) {
-        let limit = self.ecies.frame_size_width().max_frame_size();
-        self.max_frame_size = if max_frame_size < limit { max_frame_size } else { limit };
+        self.max_frame_size = max_frame_size;
     }
 
-    /// Sets the width of the `frame-size` field in frame headers, and lowers the maximum frame body
-    /// size to what the field can describe.
+    /// Sets the width of the `frame-size` field in frame headers.
     pub(crate) const fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
         self.ecies.set_frame_size_width(width);
-        self.set_max_frame_size(self.max_frame_size);
+    }
+
+    // The maximum frame body size, capped at what the current frame header width can describe.
+    fn max_frame_size(&self) -> usize {
+        self.max_frame_size.min(self.ecies.frame_size_width().max_frame_size())
     }
 }
 
@@ -161,7 +162,7 @@ impl Decoder for ECIESCodec {
                     let body_size =
                         self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
 
-                    let max_size = self.max_frame_size;
+                    let max_size = self.max_frame_size();
                     if body_size > max_size {
                         trace!(?body_size, max=?max_size, "Body exceeds max frame size");
                         return Err(
@@ -206,7 +207,7 @@ impl Encoder<EgressECIESValue> for ECIESCodec {
                 self.ecies.write_ack(buf);
             }
             EgressECIESValue::Message(data) => {
-                let max_size = self.max_frame_size;
+                let max_size = self.max_frame_size();
                 if data.len() > max_size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -229,15 +230,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_size_width_clamps_max_frame_size() {
+    fn frame_size_width_caps_max_frame_size() {
         let mut codec = ECIESCodec::new_server(SecretKey::new(&mut rand::rng())).unwrap();
-        codec.set_frame_size_width(FrameSizeWidth::Wide);
-        assert_eq!(codec.max_frame_size, MAX_FRAME_SIZE);
-
         codec.set_max_frame_size(usize::MAX);
-        assert_eq!(codec.max_frame_size, FrameSizeWidth::Wide.max_frame_size());
+        assert_eq!(codec.max_frame_size(), MAX_FRAME_SIZE);
 
-        codec.set_frame_size_width(FrameSizeWidth::Standard);
-        assert_eq!(codec.max_frame_size, MAX_FRAME_SIZE);
+        codec.set_frame_size_width(FrameSizeWidth::Wide);
+        assert_eq!(codec.max_frame_size(), FrameSizeWidth::Wide.max_frame_size());
     }
 }

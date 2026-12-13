@@ -1260,7 +1260,6 @@ async fn get_ecies_stream<Io: AsyncRead + AsyncWrite + Unpin>(
             ECIESStream::connect(stream, secret_key, remote_peer_id).await?
         }
     };
-    // The width caps the frame size limit, so it has to be set first.
     stream.set_frame_size_width(rlpx_frame_size_width);
     stream.set_max_frame_size(max_frame_size_for_payload(p2p_max_payload_size));
     Ok(stream)
