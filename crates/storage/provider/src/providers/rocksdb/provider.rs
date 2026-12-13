@@ -229,7 +229,7 @@ impl RocksDBBuilder {
         let table_options = Self::default_table_options(cache);
 
         let mut options = Options::default();
-        #[cfg(all(feature = "fuzz", dst, rocksdb_execution))]
+        #[cfg(all(feature = "fuzz", dst))]
         super::execution::configure(&mut options);
         options.set_block_based_table_factory(&table_options);
         options.create_if_missing(true);
@@ -3253,10 +3253,10 @@ mod tests {
     };
     use tempfile::TempDir;
 
-    #[cfg(all(feature = "fuzz", dst, rocksdb_execution))]
+    #[cfg(all(feature = "fuzz", dst))]
     use reth_concurrency::sync::thread;
 
-    #[cfg(all(feature = "fuzz", dst, rocksdb_execution))]
+    #[cfg(all(feature = "fuzz", dst))]
     #[reth_concurrency::test]
     fn rocksdb_dst_provider_shutdown() {
         let dir = TempDir::new().unwrap();

@@ -1,14 +1,12 @@
 //! [`RocksDBProvider`] implementation.
 //!
-//! Run `scripts/rocksdb-dst.sh` to build and test against the pinned execution-enabled
-//! `RocksDB`. This requires Linux, access to the fork, `CMake`, and the LZ4 and Zstd development
-//! headers. Ordinary Cargo builds continue to use the bundled library.
-//!
-//! Inside a simulated runtime the custom environment schedules database work and waits
-//! on the runtime clock. Open and drop all handles inside one execution. The filesystem
-//! and file durability remain native.
+//! All builds use the same pinned `RocksDB` library. With the `fuzz` feature
+//! and `--cfg dst`, databases opened inside `reth_concurrency::Runtime::run`
+//! use the runtime's executor and clock. Open and drop all handles in the
+//! same execution. Outside simulation the environment is native; filesystem
+//! I/O and durability are always native.
 
-#[cfg(all(feature = "fuzz", dst, rocksdb_execution))]
+#[cfg(all(feature = "fuzz", dst))]
 mod execution;
 mod invariants;
 mod metrics;

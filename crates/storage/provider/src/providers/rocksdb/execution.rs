@@ -1,4 +1,4 @@
-//! Execution callbacks for the optional `RocksDB` environment. Handles are owned
+//! Execution callbacks for the simulated `RocksDB` environment. Handles are owned
 //! by C++ and must all be destroyed inside the Runtime that created the DB.
 
 use reth_concurrency::sync::{
@@ -6,62 +6,40 @@ use reth_concurrency::sync::{
     time::{Duration, UNIX_EPOCH},
     Condvar, Mutex, MutexGuard,
 };
-use rocksdb::{Env, Options};
+use rocksdb::{Env, Execution, Options};
 use std::{ffi::c_void, sync::Arc};
 
 type Handle = *mut c_void;
 type Job = unsafe extern "C" fn(Handle);
-
-// Matches rocksdb/execution.h. The table is immutable and shared, never the handles.
-#[repr(C)]
-struct Execution {
-    spawn: unsafe extern "C" fn(Job, Handle) -> Handle,
-    join: unsafe extern "C" fn(Handle),
-    detach: unsafe extern "C" fn(Handle),
-    thread_id: extern "C" fn() -> u64,
-    now_micros: extern "C" fn() -> u64,
-    sleep_micros: extern "C" fn(i32),
-    new_mutex: extern "C" fn() -> Handle,
-    delete_mutex: unsafe extern "C" fn(Handle),
-    lock: unsafe extern "C" fn(Handle),
-    unlock: unsafe extern "C" fn(Handle),
-    new_cond: extern "C" fn() -> Handle,
-    delete_cond: unsafe extern "C" fn(Handle),
-    wait: unsafe extern "C" fn(Handle, Handle, u64) -> i32,
-    signal: unsafe extern "C" fn(Handle, i32),
-}
-
-unsafe extern "C" {
-    fn rocksdb_create_execution_env(callbacks: *const Execution) -> Handle;
-}
 
 pub(super) fn configure(options: &mut Options) {
     if thread::current_simulated_id().is_none() {
         return;
     }
     static CALLBACKS: Execution = Execution {
-        spawn,
-        join,
-        detach,
-        thread_id,
-        now_micros,
-        sleep_micros,
-        new_mutex,
-        delete_mutex,
-        lock,
-        unlock,
-        new_cond,
-        delete_cond,
-        wait,
-        signal,
+        spawn: Some(spawn),
+        join: Some(join),
+        detach: Some(detach),
+        thread_id: Some(thread_id),
+        now_micros: Some(now_micros),
+        sleep_micros: Some(sleep_micros),
+        new_mutex: Some(new_mutex),
+        delete_mutex: Some(delete_mutex),
+        lock: Some(lock),
+        unlock: Some(unlock),
+        new_cond: Some(new_cond),
+        delete_cond: Some(delete_cond),
+        wait: Some(wait),
+        signal: Some(signal),
     };
-    // SAFETY: the factory returns a new owned rocksdb_env_t. Options retains it
-    // through DB close, and the callbacks live for the whole process.
-    let env = unsafe { Env::from_raw(rocksdb_create_execution_env(&raw const CALLBACKS).cast()) };
+    // SAFETY: all callbacks are present for the lifetime of the process. The
+    // runtime drains detached tasks, and Options retains the Env through DB close.
+    let env = unsafe { Env::with_execution(&CALLBACKS) };
     options.set_env(&env);
 }
 
-unsafe extern "C" fn spawn(job: Job, arg: Handle) -> Handle {
+unsafe extern "C" fn spawn(job: Option<Job>, arg: Handle) -> Handle {
+    let Some(job) = job else { std::process::abort() };
     let address = arg.expose_provenance();
     let handle = thread::spawn(move || {
         #[cfg(test)]
