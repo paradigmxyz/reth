@@ -9,9 +9,9 @@ use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, EitherWriter, MetadataProvider,
+    MetadataWriter, PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader,
+    StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -331,6 +331,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
 
+            // Publish only after Execution has committed its checkpoint and staged rows together.
+            if last_stage.is_none() && stage_id == StageId::Execution {
+                self.provider_factory.recover_staged_import()?;
+            }
+
             previous_stage = Some(
                 self.provider_factory
                     .provider()?
@@ -364,7 +369,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// CAUTION: This method locks the static file producer Mutex, hence can block the thread if the
     /// lock is occupied.
     pub fn move_to_static_files(&self) -> RethResult<()> {
-        if self.provider_factory.cached_storage_settings().is_v2() {
+        if self.provider_factory.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(self.provider_factory.provider()?.tx_ref())?
+                .is_some()
+        {
             return Ok(())
         }
 
@@ -394,6 +402,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.provider_factory.recover_staged_import()?;
         self.resume_unwind()?;
         self.unwind_stages(PipelineUnwind {
             target: to,

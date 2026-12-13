@@ -195,6 +195,11 @@ where
                         .get_stage_checkpoint(StageId::MerkleExecute)?
                         .unwrap_or_default()
                         .block_number;
+                    if executed.saturating_add(1) < tip.number {
+                        let provider = provider_factory.provider_rw()?;
+                        provider.begin_staged_import(executed + 1)?;
+                        provider.commit()?;
+                    }
                     // Merkle checks the last root in its range. Start at the executed tip if it
                     // still needs verification, then advance one block per pass through Merkle.
                     for block in executed.max(verified.saturating_add(1))..tip.number {
@@ -210,6 +215,7 @@ where
             reth_concurrency::_async::select! {
                 res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
+                    provider_factory.recover_staged_import()?;
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },

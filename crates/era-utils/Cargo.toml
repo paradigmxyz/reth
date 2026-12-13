@@ -59,6 +59,7 @@ workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-era-downloader/fuzz",
     "reth-etl/fuzz",
     "reth-provider/fuzz",

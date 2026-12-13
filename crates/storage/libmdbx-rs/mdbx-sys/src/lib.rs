@@ -9,4 +9,28 @@
 #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, clippy::all)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// Keep the dependency feature-unified even when this build uses MDBX's native translation unit.
+#[cfg(not(dst))]
+use reth_concurrency as _;
+
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+// Called only by the DST translation unit, including dependency-only feature activation.
+#[cfg(dst)]
+#[unsafe(no_mangle)]
+extern "C-unwind" fn reth_mdbx_thread_id(native: usize) -> usize {
+    reth_concurrency::sync::thread::current_simulated_id().unwrap_or(native)
+}
+
+// A positive delay allows another simulated task or a virtual deadline to make progress.
+// Returning false keeps contention outside an execution on the native blocking path.
+#[cfg(dst)]
+#[unsafe(no_mangle)]
+extern "C-unwind" fn reth_mdbx_wait_for_mutex() -> bool {
+    if reth_concurrency::sync::thread::current_simulated_id().is_some() {
+        reth_concurrency::sync::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    } else {
+        false
+    }
+}

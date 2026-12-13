@@ -152,9 +152,8 @@ impl<Io> ECIESStream<Io> {
         self.stream.set_backpressure_boundary(boundary);
     }
 
-    /// Sets the maximum frame body size in bytes, which defaults to and is capped at the most an
-    /// `RLPx` frame header can describe: `16 MiB - 1`, or `4 GiB - 1` with the `wide-rlpx-frames`
-    /// feature.
+    /// Sets the maximum frame body size in bytes, which defaults to and is capped at `16 MiB - 1`,
+    /// the most an `RLPx` frame header can describe.
     ///
     /// The limit applies to every frame sent and to every frame received after the first, which
     /// is capped at 2 KiB instead. An incoming frame over the limit fails at its header, so it

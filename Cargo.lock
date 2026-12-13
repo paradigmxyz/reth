@@ -1086,9 +1086,6 @@ name = "archery"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
-dependencies = [
- "triomphe",
-]
 
 [[package]]
 name = "ark-bls12-381"
@@ -1614,16 +1611,6 @@ dependencies = [
  "dunce",
  "fs_extra",
  "pkg-config",
-]
-
-[[package]]
-name = "backon"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
-dependencies = [
- "fastrand",
- "tokio",
 ]
 
 [[package]]
@@ -2509,17 +2496,6 @@ checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "comfy-table"
-version = "7.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958c5d6ecf1f214b4c2bbbbf6ab9523a864bd136dcf71a7e8904799acfe1ad47"
-dependencies = [
- "crossterm",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
@@ -7878,6 +7854,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reth-chainspec",
+ "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
  "reth-concurrency",
@@ -7991,6 +7968,7 @@ dependencies = [
  "alloy-signer-local",
  "derive_more",
  "evm2",
+ "imbl",
  "metrics",
  "pin-project",
  "rand 0.9.5",
@@ -8003,7 +7981,6 @@ dependencies = [
  "reth-testing-utils",
  "reth-trie",
  "reth-trie-sparse",
- "rpds",
  "serde",
  "tokio",
  "tokio-stream",
@@ -8052,10 +8029,8 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "arbitrary",
- "backon",
  "blake3",
  "clap",
- "comfy-table",
  "crossterm",
  "eyre",
  "fdlimit",
@@ -8099,6 +8074,7 @@ dependencies = [
  "reth-node-api",
  "reth-node-builder",
  "reth-node-core",
+ "reth-node-ethereum",
  "reth-node-events",
  "reth-node-metrics",
  "reth-primitives-traits",
@@ -8197,9 +8173,11 @@ name = "reth-concurrency"
 version = "2.12.1"
 dependencies = [
  "crossbeam-channel",
+ "dashmap",
  "either",
  "futures",
  "futures-util",
+ "indexmap 2.14.2",
  "once_cell",
  "parking_lot",
  "rand 0.9.5",
@@ -8303,9 +8281,9 @@ dependencies = [
  "eyre",
  "libc",
  "metrics",
- "page_size",
  "parking_lot",
  "proptest",
+ "reth-concurrency",
  "reth-db-api",
  "reth-fs-util",
  "reth-libmdbx",
@@ -8340,6 +8318,7 @@ dependencies = [
  "proptest-arbitrary-interop",
  "rand 0.9.5",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-models",
  "reth-ethereum-primitives",
  "reth-primitives-traits",
@@ -8464,7 +8443,6 @@ dependencies = [
  "alloy-chains",
  "alloy-primitives",
  "alloy-rlp",
- "dashmap",
  "data-encoding",
  "enr",
  "hashlink",
@@ -8685,7 +8663,6 @@ dependencies = [
  "alloy-rpc-types-debug",
  "alloy-rpc-types-engine",
  "assert_matches",
- "dashmap",
  "derive-where",
  "derive_more",
  "evm2",
@@ -9362,9 +9339,8 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "crossbeam-queue",
- "dashmap",
  "derive_more",
- "parking_lot",
+ "reth-concurrency",
  "reth-mdbx-sys",
  "smallvec",
  "tempfile",
@@ -9386,6 +9362,7 @@ version = "2.12.1"
 dependencies = [
  "bindgen",
  "cc",
+ "reth-concurrency",
 ]
 
 [[package]]
@@ -10601,7 +10578,6 @@ dependencies = [
  "futures-util",
  "itertools 0.14.0",
  "num-traits",
- "page_size",
  "paste",
  "rand 0.9.5",
  "reqwest",
@@ -10822,7 +10798,6 @@ dependencies = [
  "alloy-provider",
  "alloy-rpc-types",
  "alloy-rpc-types-eth",
- "dashmap",
  "reth-chain-state",
  "reth-chainspec",
  "reth-concurrency",
@@ -10846,7 +10821,6 @@ name = "reth-tasks"
 version = "2.12.1"
 dependencies = [
  "crossbeam-utils",
- "dashmap",
  "futures-util",
  "libc",
  "metrics",
@@ -11227,17 +11201,6 @@ checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
 dependencies = [
  "libc",
  "librocksdb-sys",
-]
-
-[[package]]
-name = "rpds"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
-dependencies = [
- "archery",
- "serde",
- "smallvec",
 ]
 
 [[package]]
