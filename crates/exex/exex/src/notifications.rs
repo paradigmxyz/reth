@@ -641,9 +641,10 @@ where
         // 1. Check once whether we need to retrieve a notification gap from the WAL.
         if this.pending_check_canonical {
             if let Some(canonical_notification) = this.check_canonical()? {
-                // The revert is taken, and the moved head is checked again on the next poll.
-                this.notifications.send_receipt(RevertReceiptKind::Received);
+                // The moved head is checked again on the next poll, and the revert is taken. The
+                // new check starts first so the count never reaches zero between the receipts.
                 this.notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
+                this.notifications.send_receipt(RevertReceiptKind::Received);
                 return Poll::Ready(Some(Ok(canonical_notification)))
             }
 
@@ -1591,14 +1592,16 @@ mod tests {
 
         notifications_tx.send(new_notification.clone()).await?;
 
-        let mut notifications = ExExNotificationsWithoutHead::new(
+        let mut stream = ExExNotificationsWithoutHead::new(
             node_head,
             provider,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
-        )
-        .with_head(exex_head);
+        );
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        stream.notifications.revert_receipts = Some(events_tx);
+        let mut notifications = stream.with_head(exex_head);
 
         // First notification is the revert of the ExEx head block to get back to the canonical
         // chain
@@ -1606,6 +1609,16 @@ mod tests {
             notifications.next().await.transpose()?,
             Some(exex_head_notification.into_inverted())
         );
+        // The check of the moved head starts before the revert is acknowledged, so the count
+        // never reaches zero in between.
+        for kind in [
+            RevertReceiptKind::HeadCheckStarted,
+            RevertReceiptKind::HeadCheckStarted,
+            RevertReceiptKind::Received,
+        ] {
+            assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(kind)));
+        }
+        assert!(events_rx.try_recv().is_err());
         // Second notification is the backfilled block from the canonical chain to get back to the
         // canonical tip
         assert_eq!(notifications.next().await.transpose()?, Some(node_head_notification));
