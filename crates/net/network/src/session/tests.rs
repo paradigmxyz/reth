@@ -9,6 +9,7 @@ use alloy_primitives::{
     bytes::{Bytes, BytesMut},
     B256,
 };
+use alloy_rlp::Decodable;
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use rand::Rng;
 use reth_chainspec::MAINNET;
@@ -19,8 +20,8 @@ use reth_eth_wire::{
     handshake::EthHandshake,
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
-    Capability, EthNetworkPrimitives, P2PStream, StatusBuilder, UnauthedEthStream,
-    MAX_PAYLOAD_SIZE,
+    Capability, EthNetworkPrimitives, P2PMessage, P2PStream, StatusBuilder, UnauthedEthStream,
+    MAX_PAYLOAD_SIZE, MAX_RESERVED_MESSAGE_ID,
 };
 use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
 use reth_ethereum_forks::EthereumHardfork;
@@ -58,6 +59,17 @@ impl ProtocolSpy {
     fn saw_any_peer(&self) -> bool {
         let seen = self.seen.lock().unwrap();
         !seen.connected.is_empty() || !seen.unsupported.is_empty()
+    }
+}
+
+// The default message limits and frame format of a session.
+impl Default for SessionMessageConfig {
+    fn default() -> Self {
+        Self {
+            eth_max_message_size: MAX_MESSAGE_SIZE,
+            p2p_max_payload_size: MAX_PAYLOAD_SIZE,
+            rlpx_frame_size_width: FrameSizeWidth::Standard,
+        }
     }
 }
 
@@ -168,8 +180,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
+            SessionMessageConfig::default(),
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -226,8 +237,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
     reth_concurrency::_async::spawn(async move {
         start_pending_outbound_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
+            SessionMessageConfig::default(),
             disconnect_rx,
             events_tx,
             SessionId(0),
@@ -268,8 +278,10 @@ async fn matching_identity_establishes_session() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            ETH_MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
+            SessionMessageConfig {
+                eth_max_message_size: ETH_MAX_MESSAGE_SIZE,
+                ..Default::default()
+            },
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -363,8 +375,7 @@ async fn extra_protocol_waits_for_status_handshake() {
             let (incoming, remote_addr) = listener.accept().await.unwrap();
             start_pending_incoming_session::<EthNetworkPrimitives>(
                 Arc::new(EthHandshake::default()),
-                MAX_MESSAGE_SIZE,
-                MAX_PAYLOAD_SIZE,
+                SessionMessageConfig::default(),
                 disconnect_rx,
                 SessionId(0),
                 incoming,
@@ -440,11 +451,14 @@ async fn extra_protocol_waits_for_status_handshake() {
 }
 
 fn session_manager() -> SessionManager<EthNetworkPrimitives> {
-    session_manager_with(MAX_PAYLOAD_SIZE)
+    session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Standard)
 }
 
-/// A session manager with the given `p2p` payload limit.
-fn session_manager_with(p2p_max_payload_size: usize) -> SessionManager<EthNetworkPrimitives> {
+/// A session manager with the given `p2p` payload limit and `RLPx` frame size width.
+fn session_manager_with(
+    p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
+) -> SessionManager<EthNetworkPrimitives> {
     let (key, id) = new_peer();
     SessionManager::new(
         key,
@@ -457,6 +471,7 @@ fn session_manager_with(p2p_max_payload_size: usize) -> SessionManager<EthNetwor
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
         p2p_max_payload_size,
+        rlpx_frame_size_width,
         false,
     )
 }
@@ -541,8 +556,7 @@ async fn cancellation_interrupts_stalled_ecies() {
     let (events, mut rx) = mpsc::channel(1);
     let mut auth = Box::pin(authenticate::<EthNetworkPrimitives>(
         Arc::new(EthHandshake::default()),
-        MAX_MESSAGE_SIZE,
-        MAX_PAYLOAD_SIZE,
+        SessionMessageConfig::default(),
         disconnect_rx,
         events,
         stream,
@@ -726,8 +740,11 @@ async fn silent_rejected_inbound_releases_disconnect_slot() {
 #[reth_concurrency::test]
 async fn frame_over_payload_limit_is_rejected_at_header() {
     let max_payload_size = 1024;
-    let (mut incoming, mut outgoing) =
-        pending_connection_between(session_manager_with(max_payload_size), session_manager()).await;
+    let (mut incoming, mut outgoing) = pending_connection_between(
+        session_manager_with(max_payload_size, FrameSizeWidth::Standard),
+        session_manager(),
+    )
+    .await;
     let mut conn = established_conn(&mut outgoing).await;
     let mut remote = established_conn(&mut incoming).await;
 
@@ -750,4 +767,85 @@ async fn frame_over_payload_limit_is_rejected_at_header() {
         ),
         "{error:?}"
     );
+}
+
+/// Sessions that both use the wide frame size field carry a frame over 16 MiB.
+#[reth_concurrency::test]
+async fn wide_frame_size_carries_frame_over_16_mib() {
+    let max_payload_size = 2 * MAX_PAYLOAD_SIZE;
+    let (mut incoming, mut outgoing) = pending_connection_between(
+        session_manager_with(max_payload_size, FrameSizeWidth::Wide),
+        session_manager_with(max_payload_size, FrameSizeWidth::Wide),
+    )
+    .await;
+    let mut conn = established_conn(&mut outgoing).await;
+    let mut remote = established_conn(&mut incoming).await;
+    conn.set_eth_max_message_size(max_payload_size);
+    remote.set_eth_max_message_size(max_payload_size);
+
+    // Random bytes do not compress, so the frame exceeds what a standard header describes.
+    let mut message = vec![0u8; MAX_PAYLOAD_SIZE + 1];
+    message[0] = MAX_RESERVED_MESSAGE_ID + 1;
+    rand::rng().fill(&mut message[1..]);
+    let message = Bytes::from(message);
+    let (sent, received) = futures::join!(
+        conn.send(message.clone()),
+        reth_concurrency::_async::time::timeout(Duration::from_secs(30), remote.next()),
+    );
+    sent.unwrap();
+    assert_eq!(received.unwrap().unwrap().unwrap(), message);
+}
+
+/// A rejected inbound connection receives its disconnect reason in frames of the configured
+/// width.
+#[reth_concurrency::test]
+async fn rejected_inbound_disconnect_uses_frame_size_width() {
+    let incoming = session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client_key, _) = new_peer();
+    let (client, accepted) = futures::join!(
+        TcpStream::connect(addr),
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), listener.accept()),
+    );
+    let (stream, _) = accepted.unwrap().unwrap();
+    incoming.try_disconnect_incoming_connection(stream, DisconnectReason::TooManyPeers);
+
+    let mut client =
+        ECIESStream::connect(client.unwrap(), client_key, incoming.hello_message.id).await.unwrap();
+    client.set_frame_size_width(FrameSizeWidth::Wide);
+    let frame = reth_concurrency::_async::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        P2PMessage::decode(&mut &frame[..]).unwrap(),
+        P2PMessage::Disconnect(DisconnectReason::TooManyPeers)
+    );
+}
+
+/// The frame limit of wide frame size fields is the worst-case size of a `p2p` payload, which the
+/// standard field cannot describe.
+#[reth_concurrency::test]
+async fn wide_frame_size_raises_frame_limit() {
+    let (incoming, outgoing) = tokio::io::duplex(1024);
+    let (incoming_key, incoming_id) = new_peer();
+    let (outgoing_key, _) = new_peer();
+    let config =
+        SessionMessageConfig { rlpx_frame_size_width: FrameSizeWidth::Wide, ..Default::default() };
+    let (incoming, outgoing) = futures::join!(
+        get_ecies_stream(incoming, incoming_key, Direction::Incoming, config),
+        get_ecies_stream(outgoing, outgoing_key, Direction::Outgoing(incoming_id), config),
+    );
+
+    let max_size = max_frame_size_for_payload(MAX_PAYLOAD_SIZE);
+    let oversized = Bytes::from(vec![0; max_size + 1]);
+    for mut stream in [incoming.unwrap(), outgoing.unwrap()] {
+        let error = stream.feed(oversized.clone()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            ECIESErrorImpl::FrameTooLarge { size: max_size + 1, max_size }.to_string()
+        );
+    }
 }
