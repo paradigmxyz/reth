@@ -2446,28 +2446,34 @@ fn test_on_backfill_sync_finished_full_unwind() {
         .get_executed_blocks(1..5)
         .map(|block| block.recovered_block().clone())
         .collect();
-    let mut test_harness =
-        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
-    test_harness.persist_blocks(blocks.clone());
-    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
-    test_harness.provider.enable_database_provider();
-    for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
-        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
-    }
+    // Only a known bad block is cached as invalid; a detached head unwinds without one.
+    let bad_block = BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash());
+    for bad_block in [Some(Box::new(bad_block)), None] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
+        }
+        let cached = bad_block.is_some();
 
-    test_harness
-        .tree
-        .on_backfill_sync_finished(ControlFlow::Unwind {
-            target: 2,
-            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
-        })
-        .unwrap();
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind { target: 2, bad_block })
+            .unwrap();
 
-    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
-    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
-    assert!(test_harness.tree.backfill_sync_state.is_idle());
-    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
-        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
+        assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
+        assert_eq!(
+            test_harness.tree.state.invalid_headers.get(&blocks[2].hash()).is_some(),
+            cached
+        );
+        assert!(test_harness.tree.backfill_sync_state.is_idle());
+        while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+            assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        }
     }
 }
 
@@ -2506,7 +2512,10 @@ fn test_on_backfill_sync_finished_partial_unwind() {
             .tree
             .on_backfill_sync_finished(ControlFlow::Unwind {
                 target: 2,
-                bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+                bad_block: Some(Box::new(BlockWithParent::new(
+                    blocks[1].hash(),
+                    blocks[2].num_hash(),
+                ))),
             })
             .unwrap();
 
@@ -2573,7 +2582,7 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         .tree
         .on_backfill_sync_finished(ControlFlow::Unwind {
             target: 10,
-            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+            bad_block: Some(Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash()))),
         })
         .unwrap_err();
     assert_matches!(
