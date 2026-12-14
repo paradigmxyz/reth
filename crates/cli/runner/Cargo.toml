@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-tasks.workspace = true
 
@@ -19,3 +20,10 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 # misc
 tracing.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[features]
+fuzz = ["reth-concurrency/fuzz", "reth-tasks/fuzz"]

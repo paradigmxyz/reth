@@ -10,7 +10,8 @@
 
 type PeerId = alloy_primitives::B512;
 
-use std::{collections::HashMap, net::IpAddr, str::FromStr, time::Instant};
+use reth_concurrency::sync::time::Instant;
+use std::{collections::HashMap, net::IpAddr, str::FromStr};
 
 /// Determines whether or not the IP is globally routable.
 /// Should be replaced with [`IpAddr::is_global`](std::net::IpAddr::is_global) once it is stable.
@@ -182,7 +183,8 @@ fn extend_ban(current: &mut Option<Instant>, until: Option<Instant>) {
 mod tests {
     use super::*;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn can_ban_unban_peer() {
         let peer = PeerId::repeat_byte(1);
         let mut banlist = BanList::default();
@@ -192,7 +194,8 @@ mod tests {
         assert!(!banlist.is_banned_peer(&peer));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn can_ban_unban_ip() {
         let ip = IpAddr::from([1, 1, 1, 1]);
         let mut banlist = BanList::default();
@@ -202,7 +205,8 @@ mod tests {
         assert!(!banlist.is_banned_ip(&ip));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn cannot_ban_non_global() {
         let mut ip = IpAddr::from([0, 0, 0, 0]);
         let mut banlist = BanList::default();
@@ -226,7 +230,8 @@ mod tests {
         assert!(!banlist.is_banned_ip(&ip));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bans_only_extend_until_explicitly_removed() {
         let now = Instant::now();
         let later = now + std::time::Duration::from_secs(60);
@@ -334,7 +339,8 @@ impl Default for IpFilter {
 mod ip_filter_tests {
     use super::*;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_allow_all_filter() {
         let filter = IpFilter::allow_all();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -343,7 +349,8 @@ mod ip_filter_tests {
         assert!(!filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_single_network_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -353,7 +360,8 @@ mod ip_filter_tests {
         assert!(filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_multiple_networks_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16,10.0.0.0/8").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -363,7 +371,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&IpAddr::from([8, 8, 8, 8])));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_ipv6_filter() {
         let filter = IpFilter::from_cidr_string("2001:db8::/32").unwrap();
         let ipv6_in_range: IpAddr = "2001:db8::1".parse().unwrap();
@@ -373,7 +382,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&ipv6_out_range));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mixed_ipv4_ipv6_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16,2001:db8::/32").unwrap();
 
@@ -386,21 +396,24 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&ipv6_out_range));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_empty_string() {
         let filter = IpFilter::from_cidr_string("").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
         assert!(!filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_invalid_cidr() {
         assert!(IpFilter::from_cidr_string("invalid").is_err());
         assert!(IpFilter::from_cidr_string("192.168.0.0/33").is_err());
         assert!(IpFilter::from_cidr_string("192.168.0.0,10.0.0.0").is_err());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_whitespace_handling() {
         let filter = IpFilter::from_cidr_string(" 192.168.0.0/16 , 10.0.0.0/8 ").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -408,7 +421,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&IpAddr::from([172, 16, 0, 1])));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_single_ip_as_cidr() {
         let filter = IpFilter::from_cidr_string("192.168.1.100/32").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 100])));

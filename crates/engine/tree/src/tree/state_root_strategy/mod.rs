@@ -56,15 +56,23 @@
 mod sparse_trie;
 
 use self::sparse_trie::{SparseTrieCacheTask, SparseTrieTaskMetrics};
-use crate::tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig};
+use crate::{
+    tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig},
+    FastInstant as Instant,
+};
 use alloy_primitives::B256;
-use crossbeam_channel::Receiver as CrossbeamReceiver;
 use reth_chain_state::{ExecutedBlock, PreservedSparseTrie, SparseTrieWithStorageRoots};
+use reth_concurrency::sync::{
+    channel::{
+        self,
+        mpsc::{self, RecvTimeoutError},
+        Receiver,
+    },
+    thread,
+};
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{
-    AlloyBlockHeader, FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedHeader,
-};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
     DatabaseProviderROFactory, HashedPostStateProvider, ProviderError, PruneCheckpointReader,
@@ -87,14 +95,7 @@ pub use reth_trie_parallel::{
 use reth_trie_sparse::{
     ArenaParallelSparseTrie, RevealableSparseTrie, SparseStateTrie, TrieNodeEpoch,
 };
-use std::{
-    fmt,
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{fmt, sync::Arc, time::Duration};
 use tracing::{debug, debug_span, instrument, warn, Span};
 
 /// Handle to a [`HashedPostState`] computed on a background thread.
@@ -554,7 +555,7 @@ impl DefaultStateRootStrategy {
             config,
             pending_sparse_trie_prune_blocks,
         } = options;
-        let (updates_tx, from_multi_proof) = crossbeam_channel::unbounded();
+        let (updates_tx, from_multi_proof) = channel::unbounded();
         let (cancel_guard, cancel_rx) = StateRootTaskCancelGuard::channel();
 
         let worker_counts = ProofWorkerCounts::new(
@@ -619,8 +620,8 @@ impl DefaultStateRootStrategy {
         multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
         state_root_tx: mpsc::Sender<Result<StateRootComputeOutcome, StateRootTaskError>>,
         hashed_state_tx: mpsc::Sender<Arc<HashedPostState>>,
-        from_multi_proof: CrossbeamReceiver<StateRootMessage>,
-        cancel_rx: CrossbeamReceiver<()>,
+        from_multi_proof: Receiver<StateRootMessage>,
+        cancel_rx: Receiver<()>,
         options: SparseTrieTaskOptions<N>,
     ) where
         N: NodePrimitives,
@@ -965,7 +966,6 @@ where
                 state_provider_factory,
                 executor: executor.clone(),
                 timeout: config.state_root_task_timeout(),
-                compare_trie_updates: config.always_compare_trie_updates(),
                 metrics: BlockValidationMetrics::default(),
             }),
             hashed_state_rx,
@@ -1079,7 +1079,6 @@ struct SparseTrieStateRootJob<N: NodePrimitives, P> {
     state_provider_factory: OverlayStateProviderFactory<P, N>,
     executor: reth_tasks::Runtime,
     timeout: Option<Duration>,
-    compare_trie_updates: bool,
     metrics: BlockValidationMetrics,
 }
 
@@ -1141,7 +1140,7 @@ where
         output: &BlockExecutionOutput<N::Receipt>,
         outcome: StateRootComputeOutcome,
     ) -> ProviderResult<StateRootJobOutcome> {
-        let outcome = self.sparse_outcome(output, outcome);
+        let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
         if outcome.state_root == block.header().state_root() {
             publish_sparse_trie(
                 &self.pending_trie_rx,
@@ -1158,25 +1157,6 @@ where
             "State root task returned incorrect state root, recomputing serially"
         );
         self.compute_serial(output)
-    }
-
-    fn sparse_outcome(
-        &self,
-        output: &BlockExecutionOutput<N::Receipt>,
-        outcome: StateRootComputeOutcome,
-    ) -> StateRootJobOutcome {
-        let StateRootComputeOutcome { state_root, trie_updates, hashed_state: _hashed_state } =
-            outcome;
-
-        if self.compare_trie_updates {
-            compare_trie_updates_with_serial(
-                self.state_provider_factory.clone(),
-                output,
-                trie_updates.as_ref().clone(),
-            );
-        }
-
-        StateRootJobOutcome::new(state_root, trie_updates)
     }
 }
 
@@ -1218,22 +1198,22 @@ where
             Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, &output, outcome),
             Ok(Err(err)) => {
                 debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
-                self.serial_fallback(output.clone())?
+                self.serial_fallback(output)?
             }
             Err(RecvTimeoutError::Timeout) => {
                 warn!(target: "engine::tree::state_root_strategy", ?timeout, "State root task timed out, racing serial fallback");
                 self.metrics.state_root_task_timeout_total.increment(1);
-                self.serial_fallback(output.clone())?
+                self.serial_fallback(output)?
             }
             Err(RecvTimeoutError::Disconnected) => {
                 debug!(target: "engine::tree::state_root_strategy", "State root task dropped, falling back to serial root");
-                self.serial_fallback(output.clone())?
+                self.serial_fallback(output)?
             }
         };
 
         loop {
             if let Ok(Ok(outcome)) = task_rx.try_recv() {
-                let outcome = self.sparse_outcome(&output, outcome);
+                let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
                 if outcome.state_root == block.header().state_root() {
                     publish_sparse_trie(
                         &self.pending_trie_rx,
@@ -1267,74 +1247,9 @@ where
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
-}
-
-fn compare_trie_updates_with_serial<N, P>(
-    state_provider_factory: OverlayStateProviderFactory<P, N>,
-    output: &BlockExecutionOutput<N::Receipt>,
-    task_trie_updates: TrieUpdates,
-) -> bool
-where
-    N: NodePrimitives,
-    P: DatabaseProviderFactory,
-    P::Provider: BlockNumReader
-        + PruneCheckpointReader
-        + StageCheckpointReader
-        + ChangeSetReader
-        + StorageChangeSetReader
-        + StorageSettingsCache
-        + 'static,
-{
-    debug!(target: "engine::tree::state_root_strategy", "Comparing trie updates with serial computation");
-
-    match state_provider_factory.database_provider_ro().and_then(|provider| {
-        let hashed_state = provider.hashed_post_state(&output.state)?;
-        provider.state_root_with_updates(hashed_state)
-    }) {
-        Ok((serial_root, serial_trie_updates)) => {
-            debug!(
-                target: "engine::tree::state_root_strategy",
-                ?serial_root,
-                "Serial state root computation finished for comparison"
-            );
-
-            match state_provider_factory.database_provider_ro() {
-                Ok(provider) => match super::trie_updates::compare_trie_updates(
-                    &provider,
-                    task_trie_updates,
-                    serial_trie_updates,
-                ) {
-                    Ok(has_diff) => return has_diff,
-                    Err(err) => {
-                        warn!(
-                            target: "engine::tree::state_root_strategy",
-                            %err,
-                            "Error comparing trie updates"
-                        );
-                        return true;
-                    }
-                },
-                Err(err) => {
-                    warn!(
-                        target: "engine::tree::state_root_strategy",
-                        %err,
-                        "Failed to get database provider for trie update comparison"
-                    );
-                }
-            }
-        }
-        Err(err) => {
-            warn!(
-                target: "engine::tree::state_root_strategy",
-                %err,
-                "Failed to compute serial state root for comparison"
-            );
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1346,6 +1261,7 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::test_utils::TestBlockBuilder;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::{channel, thread};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::EthPrimitives;
     use reth_evm::OnStateHook;
@@ -1410,7 +1326,7 @@ mod tests {
         assert_eq!(DefaultStateRootStrategy::proof_worker_count(1, Some(0), None, None), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn finish_publishes_only_accepted_sparse_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1452,7 +1368,7 @@ mod tests {
                     overlay_manager: overlay_manager.clone(),
                     handle: StateRootHandle::new(
                         B256::ZERO,
-                        crossbeam_channel::unbounded().0,
+                        channel::unbounded().0,
                         StateRootTaskCancelGuard::channel().0,
                         result_rx,
                         mpsc::channel().1,
@@ -1463,7 +1379,6 @@ mod tests {
                     ),
                     executor: runtime.clone(),
                     timeout,
-                    compare_trie_updates: false,
                     metrics: Default::default(),
                 };
                 assert!(overlay_manager.take_sparse_trie().is_none());
@@ -1490,7 +1405,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn failed_parent_trie_closes_handoff_without_publishing() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1526,12 +1441,12 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publication_does_not_wait_for_worker() {
         let (pending_trie_tx, pending_trie_rx) = mpsc::channel();
         let overlay_manager = OverlayManager::<EthPrimitives>::default();
         let (done_tx, done_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = thread::spawn(move || {
             publish_sparse_trie(&pending_trie_rx, &overlay_manager, B256::ZERO, B256::ZERO);
             assert!(overlay_manager.take_sparse_trie().is_none());
             done_tx.send(()).unwrap();
@@ -1542,7 +1457,7 @@ mod tests {
         result.expect("publication should not wait for the root task");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dropped_root_receiver_still_completes_pending_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1688,7 +1603,7 @@ mod tests {
         updates
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn payload_builder_trie_matches_serial_root_and_can_be_reused() {
         reth_tracing::init_test_tracing();
 
@@ -1748,7 +1663,6 @@ mod tests {
             10,
             config.invalid_header_hit_eviction_threshold(),
             alloy_eips::BlockNumHash::new(0, genesis_hash),
-            crate::engine::EngineApiKind::Ethereum,
             overlay_manager.clone(),
         );
         let mut root_from_regular = state_root(accumulated_state.clone());

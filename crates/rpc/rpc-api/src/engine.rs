@@ -6,6 +6,7 @@
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7685::RequestsOrHash,
+    eip7928::BlockAccessList,
     BlockId, BlockNumberOrTag,
 };
 use alloy_json_rpc::RpcObject;
@@ -18,10 +19,10 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     state::StateOverride, BlockOverrides, EIP1186AccountProofResponse, Filter, Index, SyncStatus,
 };
-use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, RpcModule};
 use reth_engine_primitives::EngineTypes;
-use serde_json::Value;
+use reth_rpc_eth_api::{BoundedProofTargets, BoundedStorageKeys};
+use serde::{Deserialize, Serialize};
 
 /// Helper trait for the engine api server.
 ///
@@ -40,8 +41,7 @@ pub trait IntoEngineApiRpcModule {
 // trait methods. Instead, we have to add the bounds manually. This would be disastrous if we had
 // more than one associated type used in the trait methods.
 
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
+#[rpc(server, namespace = "engine")]
 pub trait EngineApi<Engine: EngineTypes> {
     /// See also <https://github.com/ethereum/execution-apis/blob/6709c2a795b707202e93c4f2867fa0bf2640a84f/src/engine/paris.md#engine_newpayloadv1>
     /// Caution: This should not accept the `withdrawals` field
@@ -86,6 +86,40 @@ pub trait EngineApi<Engine: EngineTypes> {
         parent_beacon_block_root: B256,
         execution_requests: RequestsOrHash,
     ) -> RpcResult<PayloadStatus>;
+
+    /// Validates a V4 payload and returns an RLP witness when it is freshly executed.
+    /// Already-known payloads and non-VALID statuses may omit the witness.
+    /// The default leaves this extension unsupported for existing server implementations.
+    #[method(name = "newPayloadWithWitnessV4")]
+    async fn new_payload_with_witness_v4(
+        &self,
+        payload: ExecutionPayloadV3,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        execution_requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
+        Err(jsonrpsee::types::ErrorObjectOwned::from(
+            jsonrpsee::types::error::ErrorCode::MethodNotFound,
+        ))
+    }
+
+    /// Validates a V5 payload and returns an RLP witness when it is freshly executed.
+    /// Already-known payloads and non-VALID statuses may omit the witness.
+    /// The default leaves this extension unsupported for existing server implementations.
+    #[method(name = "newPayloadWithWitnessV5")]
+    async fn new_payload_with_witness_v5(
+        &self,
+        payload: ExecutionPayloadV4,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        execution_requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
+        Err(jsonrpsee::types::ErrorObjectOwned::from(
+            jsonrpsee::types::error::ErrorCode::MethodNotFound,
+        ))
+    }
 
     /// Post Bogota payload handler stub.
     ///
@@ -389,8 +423,7 @@ pub trait EngineApi<Engine: EngineTypes> {
 /// This also includes additional eth functions required by optimism.
 ///
 /// Specifically for the engine auth server: <https://github.com/ethereum/execution-apis/blob/main/src/engine/common.md#underlying-protocol>
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObject> {
     /// Returns an object with data about the sync status or false.
     #[method(name = "syncing")]
@@ -464,7 +497,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -472,26 +505,41 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 
     /// Returns the EIP-7928 block access list for a block by hash.
     #[method(name = "getBlockAccessListByBlockHash")]
-    async fn block_access_list_by_block_hash(&self, hash: B256) -> RpcResult<Option<Value>>;
+    async fn block_access_list_by_block_hash(
+        &self,
+        hash: B256,
+    ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a block by number.
     #[method(name = "getBlockAccessListByBlockNumber")]
     async fn block_access_list_by_block_number(
         &self,
         number: BlockNumberOrTag,
-    ) -> RpcResult<Option<Value>>;
+    ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a block by block id.
     #[method(name = "getBlockAccessList")]
-    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<Value>>;
+    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list bytes for a block by number.
     #[method(name = "getBlockAccessListRaw")]
     async fn block_access_list_raw(&self, block: BlockId) -> RpcResult<Option<Bytes>>;
+}
+
+/// Payload status with the optional Geth-compatible hex-encoded RLP execution witness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayloadStatusWithRlpWitness {
+    /// Ordinary Engine API payload status fields.
+    #[serde(flatten)]
+    pub payload_status: PayloadStatus,
+    /// RLP `[headers, codes, state, keys]`, available for freshly executed valid payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Bytes>,
 }

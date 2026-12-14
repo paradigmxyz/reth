@@ -5,7 +5,7 @@ use crate::{
 use alloc::boxed::Box;
 use alloy_primitives::{map::B256Map, B256};
 use reth_execution_errors::{SparseTrieErrorKind, SparseTrieResult};
-use reth_trie_common::{BranchNodeMasks, ProofTrieNodeV2, ProofV2TargetParent, TrieNodeV2};
+use reth_trie_common::{ProofTrieNode, ProofV2TargetParent};
 
 /// A sparse trie that is either in a "blind" state (no nodes are revealed, root node hash is
 /// unknown) or in a "revealed" state (root node has been revealed and the trie can be updated).
@@ -49,11 +49,10 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
         Self::Revealed(Box::default())
     }
 
-    /// Reveals the root node, converting a blind trie into a revealed one.
+    /// Reveals the root from a V2 calculator batch, converting a blind trie into a revealed one.
     ///
-    /// If the trie is blinded, its root node is replaced with `root`.
-    ///
-    /// The `masks` are used to determine how the node's children are stored.
+    /// `nodes` must contain the root. An extension's branch child may be revealed later.
+    /// The batch is preserved so [`Self::reveal_v2_proof_nodes`] can validate root-child pairs.
     /// The retention flag controls whether trie updates should be tracked.
     ///
     /// # Returns
@@ -61,11 +60,10 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     /// A mutable reference to the underlying [`RevealableSparseTrie`](SparseTrieTrait).
     pub fn reveal_root(
         &mut self,
-        root: TrieNodeV2,
-        masks: Option<BranchNodeMasks>,
+        nodes: &mut [ProofTrieNode],
         retain_updates: bool,
     ) -> SparseTrieResult<&mut T> {
-        // if `Blind`, we initialize the revealed trie with the given root node, using a
+        // If `Blind`, initialize the revealed trie from the root batch, using a
         // pre-allocated trie if available.
         if self.is_blind() {
             let mut revealed_trie = if let Self::Blind(Some(cleared_trie)) = core::mem::take(self) {
@@ -74,7 +72,12 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
                 Box::default()
             };
 
-            revealed_trie.set_root(root, masks, retain_updates)?;
+            let root = nodes
+                .iter()
+                .find(|node| node.path.is_empty())
+                .expect("calculator root batch must contain the root at the empty path");
+            // Keep the root in the batch for extension-child validation during revelation.
+            revealed_trie.set_root(root.clone(), retain_updates)?;
             *self = Self::Revealed(revealed_trie);
         }
 
@@ -85,17 +88,24 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     ///
     /// If `nodes` contains a node at the empty path it is used to reveal the root (transitioning
     /// the trie from blind to revealed). Otherwise the trie must already be revealed.
+    /// A failed initial revelation leaves the trie blind and reusable for another root.
     pub fn reveal_v2_proof_nodes(
         &mut self,
-        nodes: &mut [ProofTrieNodeV2],
+        nodes: &mut [ProofTrieNode],
         retain_updates: bool,
     ) -> SparseTrieResult<()> {
-        let trie = if let Some(root_node) = nodes.iter().find(|n| n.path.is_empty()) {
-            self.reveal_root(root_node.node.clone(), root_node.masks, retain_updates)?
+        let initializing = self.is_blind();
+        let trie = if initializing && nodes.iter().any(|node| node.path.is_empty()) {
+            self.reveal_root(nodes, retain_updates)?
         } else {
             self.as_revealed_mut().ok_or(SparseTrieErrorKind::Blind)?
         };
-        trie.reveal_nodes(nodes)?;
+        if let Err(error) = trie.reveal_nodes(nodes) {
+            if initializing {
+                self.clear();
+            }
+            return Err(error);
+        }
 
         Ok(())
     }
@@ -232,6 +242,8 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
             Self::Blind(_) => {
                 // Nothing is revealed - emit proof targets for all keys without a known parent.
                 for key in updates.keys() {
+                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    crate::arena::observe_blind_root_proof_target();
                     proof_required_fn(*key, ProofV2TargetParent::NONE);
                 }
                 // All updates remain in the map for retry after proofs are fetched

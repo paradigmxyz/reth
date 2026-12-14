@@ -305,7 +305,10 @@ where
     /// Sets the tokio runtime for the RPC servers.
     ///
     /// Caution: This runtime must not be created from within asynchronous context.
-    pub fn with_tokio_runtime(self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Self { inner } = self;
         Self { inner: inner.with_tokio_runtime(tokio_runtime) }
     }
@@ -535,7 +538,12 @@ pub fn build_evm_config<C: EthereumHardforks>(
     dump_dir: Option<std::path::PathBuf>,
 ) -> eyre::Result<(EthEvmConfig<C, RethEvmFactory>, Option<Arc<JitMetrics>>)> {
     if !jit.enabled {
-        let factory = RethEvmFactory::disabled();
+        // Keep the configured mode and tuning so `reth_jit enable` starts the backend with them.
+        // Blocking mode would start the backend immediately, so it only applies with `--jit`.
+        let config = RuntimeConfig { blocking: false, ..jit_runtime_config(jit) };
+        #[cfg(not(unix))]
+        let config = RuntimeConfig { jit_mode: JitMode::InProcess, ..config };
+        let factory = RethEvmFactory::new(JitBackend::new(config)?);
         return Ok((EthEvmConfig::new_with_evm_factory(chain_spec, factory), None));
     }
 
@@ -616,8 +624,8 @@ where
             ctx.task_executor().spawn_with_graceful_shutdown_signal(|shutdown| async move {
                 let mut shutdown = std::pin::pin!(shutdown);
                 loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    reth_concurrency::_async::select! {
+                        _ = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)) => {
                             jit_metrics.record(&metrics_backend.stats());
                         }
                         _ = &mut shutdown => break,

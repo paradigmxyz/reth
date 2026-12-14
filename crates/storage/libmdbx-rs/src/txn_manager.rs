@@ -3,10 +3,11 @@ use crate::{
     error::{mdbx_result, Result},
     CommitLatency,
 };
-use std::{
-    fmt, ptr,
-    sync::mpsc::{sync_channel, Receiver, SyncSender},
+use reth_concurrency::sync::{
+    mpsc::{sync_channel, Receiver, SyncSender},
+    thread,
 };
+use std::{fmt, ptr};
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct TxnPtr(pub(crate) *mut ffi::MDBX_txn);
@@ -35,12 +36,12 @@ impl fmt::Debug for TxnManagerMessage {
 /// - Opening, aborting, and committing transactions using [`TxnManager::send_message`] with the
 ///   corresponding [`TxnManagerMessage`]
 /// - Aborting long-lived read transactions (if the `read-tx-timeouts` feature is enabled and
-///   `TxnManager::with_max_read_transaction_duration` is called)
+///   `TxnManager::new_with_max_read_transaction_duration` is called)
 #[derive(Debug)]
 pub(crate) struct TxnManager {
     sender: SyncSender<TxnManagerMessage>,
     #[cfg(feature = "read-tx-timeouts")]
-    read_transactions: Option<std::sync::Arc<read_transactions::ReadTransactions>>,
+    read_transactions: Option<read_transactions::ReadTransactionMonitor>,
 }
 
 impl TxnManager {
@@ -57,7 +58,7 @@ impl TxnManager {
         txn_manager
     }
 
-    /// Spawns a new [`std::thread`] that listens to incoming [`TxnManagerMessage`] messages,
+    /// Spawns a new thread that listens to incoming [`TxnManagerMessage`] messages,
     /// executes an FFI function, and returns the result on the provided channel.
     ///
     /// - [`TxnManagerMessage::Begin`] opens a new transaction with [`ffi::mdbx_txn_begin_ex`]
@@ -111,7 +112,7 @@ impl TxnManager {
                 }
             }
         };
-        std::thread::Builder::new().name("mdbx-rs-txn-mgr".to_string()).spawn(task).unwrap();
+        thread::Builder::new().name("mdbx-rs-txn-mgr".to_string()).spawn(task).unwrap();
     }
 
     pub(crate) fn send_message(&self, message: TxnManagerMessage) {
@@ -120,17 +121,23 @@ impl TxnManager {
 }
 
 #[cfg(feature = "read-tx-timeouts")]
+#[allow(
+    clippy::disallowed_types,
+    reason = "The timeout monitor stays native until its runtime migration."
+)]
 mod read_transactions {
     use crate::{
         environment::EnvPtr, error::mdbx_result, transaction::TransactionPtr,
         txn_manager::TxnManager,
     };
-    use dashmap::{DashMap, DashSet};
-    use std::{
-        backtrace::Backtrace,
-        sync::{mpsc::sync_channel, Arc},
-        time::{Duration, Instant},
+    use reth_concurrency::sync::{
+        dashmap::{DashMap, DashSet},
+        mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError},
+        thread::{self, JoinHandle},
+        time::Instant,
+        IS_SIMULATED,
     };
+    use std::{backtrace::Backtrace, ops::Deref, sync::Arc, time::Duration};
     use tracing::{error, trace, warn};
 
     const READ_TRANSACTIONS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -142,16 +149,16 @@ mod read_transactions {
             env: EnvPtr,
             duration: Duration,
         ) -> Self {
-            let read_transactions = Arc::new(ReadTransactions::new(duration));
-            read_transactions.clone().start_monitor();
+            let read_transactions = ReadTransactions::start_monitor(duration);
 
-            let (tx, rx) = sync_channel(0);
-
-            let txn_manager = Self { sender: tx, read_transactions: Some(read_transactions) };
-
-            txn_manager.start_message_listener(env, rx);
-
+            let mut txn_manager = Self::new(env);
+            txn_manager.read_transactions = Some(read_transactions);
             txn_manager
+        }
+
+        /// Stops and joins the read transaction monitor before the environment is closed.
+        pub(crate) fn stop_read_transaction_monitor(&mut self) {
+            drop(self.read_transactions.take());
         }
 
         /// Adds a new transaction to the list of active read transactions.
@@ -180,7 +187,37 @@ mod read_transactions {
         }
     }
 
-    #[derive(Debug, Default)]
+    /// Owns the monitor thread and joins it when the environment is closed.
+    #[derive(Debug)]
+    pub(super) struct ReadTransactionMonitor {
+        transactions: Arc<ReadTransactions>,
+        shutdown: Option<SyncSender<MonitorMessage>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Deref for ReadTransactionMonitor {
+        type Target = ReadTransactions;
+
+        fn deref(&self) -> &Self::Target {
+            &self.transactions
+        }
+    }
+
+    impl Drop for ReadTransactionMonitor {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                // An explicit message also wakes a monitor that still owns its change sender.
+                let _ = shutdown.send(MonitorMessage::Shutdown);
+            }
+            if let Some(handle) = self.handle.take() &&
+                handle.join().is_err()
+            {
+                error!(target: "libmdbx", "Read transaction monitor panicked during shutdown");
+            }
+        }
+    }
+
+    #[derive(Debug)]
     pub(super) struct ReadTransactions {
         /// Maximum duration that a read transaction can be open until the
         /// [`ReadTransactions::start_monitor`] aborts it.
@@ -196,13 +233,17 @@ mod read_transactions {
         /// List of timed out transactions that were not aborted by the user yet, hence have a
         /// dangling read transaction pointer.
         timed_out_not_aborted: DashSet<usize>,
+        /// Coalesces registry changes so a new reader cannot miss the monitor's idle wait.
+        changed: SyncSender<MonitorMessage>,
+    }
+
+    #[derive(Debug)]
+    enum MonitorMessage {
+        Changed,
+        Shutdown,
     }
 
     impl ReadTransactions {
-        pub(super) fn new(max_duration: Duration) -> Self {
-            Self { max_duration, ..Default::default() }
-        }
-
         /// Adds a new transaction to the list of active read transactions.
         pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
             let _ = self.active.insert(
@@ -210,16 +251,38 @@ mod read_transactions {
                 (
                     tx,
                     Instant::now(),
-                    cfg!(all(debug_assertions, not(feature = "fuzz")))
+                    (cfg!(all(debug_assertions, not(feature = "fuzz"))) && !IS_SIMULATED)
                         .then(|| Arc::new(Backtrace::force_capture())),
                 ),
             );
+            self.notify_changed();
         }
 
         /// Removes a transaction from the list of active read transactions.
         pub(super) fn remove_active(&self, ptr: *mut ffi::MDBX_txn) -> bool {
             self.timed_out_not_aborted.remove(&(ptr as usize));
-            self.active.remove(&(ptr as usize)).is_some()
+            let removed = self.active.remove(&(ptr as usize)).is_some();
+            if removed {
+                self.notify_changed();
+            }
+            removed
+        }
+
+        fn notify_changed(&self) {
+            match self.changed.try_send(MonitorMessage::Changed) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => {
+                    error!(target: "libmdbx", "Read transaction monitor stopped before registry update");
+                }
+            }
+        }
+
+        /// Returns `true` if `tx` is still the active read transaction registered for `ptr`.
+        ///
+        /// Pointers can be reused by new read transactions, so the transaction identity is
+        /// compared as well.
+        fn is_active(&self, ptr: usize, tx: &TransactionPtr) -> bool {
+            self.active.get(&ptr).is_some_and(|entry| entry.value().0.is_same(tx))
         }
 
         /// Returns the number of timed out transactions that were not aborted by the user yet.
@@ -227,56 +290,36 @@ mod read_transactions {
             self.timed_out_not_aborted.len()
         }
 
-        /// Spawns a new [`std::thread`] that monitors the list of active read transactions and
+        /// Spawns a thread that monitors the list of active read transactions and
         /// timeouts those that are open for longer than `ReadTransactions.max_duration`.
-        pub(super) fn start_monitor(self: Arc<Self>) {
+        /// Uses the simulated thread and clock under `fuzz` plus `--cfg dst`.
+        pub(super) fn start_monitor(max_duration: Duration) -> ReadTransactionMonitor {
+            let (shutdown, receiver) = sync_channel(1);
+            let transactions = Arc::new(Self {
+                max_duration,
+                active: DashMap::new(),
+                timed_out_not_aborted: DashSet::new(),
+                changed: shutdown.clone(),
+            });
+            let monitored = transactions.clone();
             let task = move || {
-                let mut timed_out_active = Vec::new();
+                let mut expired = Vec::new();
 
                 loop {
                     let now = Instant::now();
                     let mut max_active_transaction_duration = None;
 
-                    // Iterate through active read transactions and time out those that's open for
-                    // longer than `self.max_duration`.
-                    for entry in &self.active {
+                    // Collect active read transactions that have reached their deadline.
+                    //
+                    // The transaction locks must not be taken while iterating: commit and drop
+                    // hold the transaction lock and then remove the entry from `active`, which
+                    // needs the write lock of the shard that the iterator is holding.
+                    for entry in &monitored.active {
                         let (tx, start, backtrace) = entry.value();
                         let duration = now - *start;
 
-                        if duration > self.max_duration {
-                            let result = tx.txn_execute_fail_on_timeout(|txn_ptr| {
-                                // Time out the transaction.
-                                //
-                                // We use `mdbx_txn_reset` instead of `mdbx_txn_abort` here to
-                                // prevent MDBX from reusing the pointer of the aborted
-                                // transaction for new read-only transactions. This is
-                                // important because we store the pointer in the `active` list
-                                // and assume that it is unique.
-                                //
-                                // See https://libmdbx.dqdkfa.ru/group__c__transactions.html#gae9f34737fe60b0ba538d5a09b6a25c8d for more info.
-                                let result = mdbx_result(unsafe { ffi::mdbx_txn_reset(txn_ptr) });
-                                if result.is_ok() {
-                                    tx.set_timed_out();
-                                }
-                                (txn_ptr, duration, result)
-                            });
-
-                            match result {
-                                Ok((txn_ptr, duration, error)) => {
-                                    // Add the transaction to `timed_out_active`. We can't remove it
-                                    // instantly from the list of active transactions, because we
-                                    // iterate through it.
-                                    timed_out_active.push((
-                                        txn_ptr,
-                                        duration,
-                                        backtrace.clone(),
-                                        error,
-                                    ));
-                                }
-                                Err(err) => {
-                                    error!(target: "libmdbx", %err, ?backtrace, "Failed to abort the long-lived read transaction")
-                                }
-                            }
+                        if duration >= monitored.max_duration {
+                            expired.push((*entry.key(), tx.clone(), duration, backtrace.clone()));
                         } else {
                             max_active_transaction_duration = Some(
                                 duration.max(max_active_transaction_duration.unwrap_or_default()),
@@ -284,35 +327,69 @@ mod read_transactions {
                         }
                     }
 
-                    // Walk through timed out transactions, and delete them from the list of active
-                    // transactions.
-                    for (ptr, open_duration, backtrace, err) in timed_out_active.iter().cloned() {
-                        // Try deleting the transaction from the list of active transactions.
-                        let was_in_active = self.remove_active(ptr);
-                        if let Err(err) = err {
-                            if was_in_active {
-                                // If the transaction was in the list of active transactions,
-                                // then user didn't abort it and we failed to do so.
-                                error!(target: "libmdbx", %err, ?open_duration, ?backtrace, "Failed to time out the long-lived read transaction");
+                    // Time out the collected transactions.
+                    for (ptr, tx, open_duration, backtrace) in &expired {
+                        let ptr = *ptr;
+                        let result = tx.txn_execute_fail_on_timeout(|txn_ptr| {
+                            // The transaction could have been committed or dropped after it was
+                            // collected, and its pointer could even have been reused by a new
+                            // read transaction from the pool. We hold the transaction lock, so
+                            // it can't be finished from now on. If the entry is still ours, the
+                            // transaction is live.
+                            if !monitored.is_active(ptr, tx) {
+                                return None
                             }
-                        } else {
-                            // Happy path, the transaction has been timed out by us with no errors.
-                            warn!(target: "libmdbx", ?open_duration, ?backtrace, "Long-lived read transaction has been timed out");
-                            // Add transaction to the list of timed out transactions that were not
-                            // aborted by the user yet.
-                            self.timed_out_not_aborted.insert(ptr as usize);
+
+                            // Time out the transaction.
+                            //
+                            // We use `mdbx_txn_reset` instead of `mdbx_txn_abort` here to
+                            // prevent MDBX from reusing the pointer of the aborted
+                            // transaction for new read-only transactions. This is
+                            // important because we store the pointer in the `active` list
+                            // and assume that it is unique.
+                            //
+                            // See https://libmdbx.dqdkfa.ru/group__c__transactions.html#gae9f34737fe60b0ba538d5a09b6a25c8d for more info.
+                            let result = mdbx_result(unsafe { ffi::mdbx_txn_reset(txn_ptr) });
+                            if result.is_ok() {
+                                tx.set_timed_out();
+                            }
+
+                            // Delete the transaction from the list of active transactions while
+                            // still holding the transaction lock, so that it can't be dropped
+                            // in between.
+                            let was_in_active = monitored.remove_active(txn_ptr);
+                            match result {
+                                Ok(_) => {
+                                    // Happy path, the transaction has been timed out by us with
+                                    // no errors. Add it to the list of timed out transactions
+                                    // that were not aborted by the user yet.
+                                    monitored.timed_out_not_aborted.insert(txn_ptr as usize);
+                                    warn!(target: "libmdbx", ?open_duration, ?backtrace, "Long-lived read transaction has been timed out");
+                                }
+                                Err(err) if was_in_active => {
+                                    // If the transaction was in the list of active transactions,
+                                    // then user didn't abort it and we failed to do so.
+                                    error!(target: "libmdbx", %err, ?open_duration, ?backtrace, "Failed to time out the long-lived read transaction");
+                                }
+                                Err(_) => {}
+                            }
+                            Some(())
+                        });
+
+                        if let Err(err) = result {
+                            error!(target: "libmdbx", %err, ?backtrace, "Failed to abort the long-lived read transaction")
                         }
                     }
 
-                    // Clear the list of timed out transactions, but not de-allocate the reserved
-                    // capacity to save on further pushes.
-                    timed_out_active.clear();
+                    // Clear the list, but not de-allocate the reserved capacity to save on
+                    // further pushes.
+                    expired.clear();
 
-                    if !self.active.is_empty() {
+                    if !monitored.active.is_empty() {
                         trace!(
                             target: "libmdbx",
                             elapsed = ?now.elapsed(),
-                            active = ?self.active.iter().map(|entry| {
+                            active = ?monitored.active.iter().map(|entry| {
                                 let (tx, start, _) = entry.value();
                                 (tx.clone(), start.elapsed())
                             }).collect::<Vec<_>>(),
@@ -320,35 +397,44 @@ mod read_transactions {
                         );
                     }
 
-                    // Sleep not more than `READ_TRANSACTIONS_CHECK_INTERVAL`, but at least until
-                    // the closest deadline of an active read transaction
-                    let sleep_duration = READ_TRANSACTIONS_CHECK_INTERVAL.min(
-                        self.max_duration - max_active_transaction_duration.unwrap_or_default(),
-                    );
-                    trace!(target: "libmdbx", ?sleep_duration, elapsed = ?now.elapsed(), "Putting transaction monitor to sleep");
-                    std::thread::sleep(sleep_duration);
+                    // No reader deadline means no timer: idle monitors must not keep virtual
+                    // time advancing. A queued registry notification closes the scan/wait race.
+                    let message = if let Some(duration) = max_active_transaction_duration {
+                        let sleep_duration = monitored
+                            .max_duration
+                            .saturating_sub(duration)
+                            .min(READ_TRANSACTIONS_CHECK_INTERVAL);
+                        receiver.recv_timeout(sleep_duration)
+                    } else {
+                        receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    };
+                    match message {
+                        Ok(MonitorMessage::Changed) | Err(RecvTimeoutError::Timeout) => {}
+                        Ok(MonitorMessage::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             };
-            std::thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name("mdbx-rs-read-tx-timeouts".to_string())
                 .spawn(task)
                 .unwrap();
+
+            ReadTransactionMonitor { transactions, shutdown: Some(shutdown), handle: Some(handle) }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use crate::{
-            txn_manager::read_transactions::READ_TRANSACTIONS_CHECK_INTERVAL, Environment, Error,
-            MaxReadTransactionDuration,
-        };
-        use std::{
-            thread::sleep,
+        use super::*;
+        use crate::{Environment, Error, MaxReadTransactionDuration};
+        use reth_concurrency::sync::{
+            mpsc,
+            thread::{self, sleep},
             time::{Duration, Instant},
         };
         use tempfile::tempdir;
 
-        #[test]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_set() {
             const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -367,13 +453,21 @@ mod read_transactions {
                 assert!(read_transactions.active.contains_key(&tx_ptr));
                 assert_eq!(
                     read_transactions.active.get(&tx_ptr).unwrap().2.is_some(),
-                    cfg!(all(debug_assertions, not(feature = "fuzz"))),
+                    cfg!(all(debug_assertions, not(feature = "fuzz"))) && !IS_SIMULATED,
                 );
 
+                let snapshot = read_transactions.active.get(&tx_ptr).unwrap().0.clone();
+                assert!(read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
                 drop(tx);
 
-                assert!(!read_transactions.active.contains_key(&tx_ptr));
+                assert!(!read_transactions.is_active(tx_ptr, &snapshot));
+
+                // A collected entry must not match a later transaction reusing its pooled handle.
+                let tx = env.begin_ro_txn().unwrap();
+                assert_eq!(tx.txn() as usize, tx_ptr);
+                assert!(!read_transactions.is_active(tx_ptr, &snapshot));
+                tx.open_db(None).unwrap();
             }
 
             // Create a read-only transaction, successfully use it, close it by committing.
@@ -430,7 +524,63 @@ mod read_transactions {
             }
         }
 
-        #[test]
+        /// Commits and drops read transactions around their timeout while the monitor is timing
+        /// them out. The monitor must not hold a lock on the active transactions while waiting
+        /// for a transaction lock, otherwise it deadlocks with commit and drop.
+        #[reth_concurrency::test]
+        fn txn_manager_read_transactions_timeout_commit_drop_race() {
+            const MAX_DURATION: Duration = Duration::from_millis(10);
+            const THREADS: usize = 16;
+            const RUN_FOR: Duration = Duration::from_secs(2);
+
+            let dir = tempdir().unwrap();
+            let env = Environment::builder()
+                .set_max_read_transaction_duration(MaxReadTransactionDuration::Set(MAX_DURATION))
+                .open(dir.path())
+                .unwrap();
+
+            let (done_tx, done_rx) = mpsc::channel();
+            for thread_id in 0..THREADS {
+                let env = env.clone();
+                let done_tx = done_tx.clone();
+                thread::spawn(move || {
+                    let deadline = Instant::now() + RUN_FOR;
+                    let mut i = thread_id;
+                    while Instant::now() < deadline {
+                        let tx = env.begin_ro_txn().unwrap();
+                        // Finish the transaction right around the moment it expires.
+                        sleep(
+                            MAX_DURATION - Duration::from_millis(3) +
+                                Duration::from_millis(i as u64 % 6),
+                        );
+                        // The transaction might have been timed out already.
+                        if i % 2 == 0 {
+                            if let Err(err) = tx.commit() {
+                                assert_eq!(err, Error::ReadTransactionTimeout);
+                            }
+                        } else {
+                            drop(tx);
+                        }
+                        i += 1;
+                    }
+                    done_tx.send(()).unwrap();
+                });
+            }
+            drop(done_tx);
+
+            for _ in 0..THREADS {
+                done_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("read transaction timeout monitor deadlocked");
+            }
+
+            // Every transaction was finished, so nothing must be left behind.
+            let read_transactions = env.txn_manager().read_transactions.as_ref().unwrap();
+            assert!(read_transactions.active.is_empty());
+            assert!(read_transactions.timed_out_not_aborted.is_empty());
+        }
+
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_unbounded() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -442,6 +592,47 @@ mod read_transactions {
 
             let tx = env.begin_ro_txn().unwrap();
             assert!(tx.commit().is_ok())
+        }
+
+        #[reth_concurrency::test]
+        fn read_transaction_monitor_stops_on_last_environment_drop() {
+            let dir = tempdir().unwrap();
+            let env = Environment::builder()
+                .set_max_read_transaction_duration(MaxReadTransactionDuration::Set(
+                    Duration::from_secs(60),
+                ))
+                .open(dir.path())
+                .unwrap();
+            let transactions =
+                Arc::downgrade(&env.txn_manager().read_transactions.as_ref().unwrap().transactions);
+            let clone = env.clone();
+            drop(env);
+            assert!(transactions.upgrade().is_some());
+
+            drop(clone);
+            assert!(transactions.upgrade().is_none(), "monitor retained transaction state");
+        }
+
+        #[reth_concurrency::test]
+        fn read_transaction_monitor_idle_zero_duration_stops() {
+            let monitor = ReadTransactions::start_monitor(Duration::ZERO);
+            let transactions = monitor.transactions.clone();
+            thread::sleep(Duration::from_millis(1));
+            drop(monitor);
+            assert_eq!(Arc::strong_count(&transactions), 1);
+        }
+
+        #[reth_concurrency::test]
+        fn read_transaction_monitor_shutdown_wakes_waiter() {
+            let monitor = ReadTransactions::start_monitor(Duration::from_secs(60));
+            // Retaining the state proves shutdown does not depend on its reference count.
+            let transactions = monitor.transactions.clone();
+            // Let the monitor enter its idle wait before sending shutdown.
+            thread::sleep(Duration::from_millis(1));
+            let started = Instant::now();
+            drop(monitor);
+            assert!(started.elapsed() < READ_TRANSACTIONS_CHECK_INTERVAL);
+            assert_eq!(Arc::strong_count(&transactions), 1);
         }
     }
 }

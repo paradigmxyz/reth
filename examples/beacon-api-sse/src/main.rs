@@ -73,13 +73,14 @@ impl BeaconEventsConfig {
                     Ok(resp) => resp,
                     Err(err) => {
                         warn!(?err, "Beacon SSE endpoint returned error status, retrying in 5s");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5))
+                            .await;
                         continue;
                     }
                 },
                 Err(err) => {
                     warn!(?err, "Failed to connect to beacon SSE endpoint, retrying in 5s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)).await;
                     continue;
                 }
             };
@@ -117,7 +118,7 @@ impl BeaconEventsConfig {
             }
 
             warn!("SSE stream ended, reconnecting in 5s");
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     }
 }

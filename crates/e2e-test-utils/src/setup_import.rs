@@ -20,6 +20,7 @@ use reth_provider::{
     DatabaseProviderFactory, ProviderFactory, StageCheckpointReader, StorageSettings,
 };
 use reth_stages_types::StageId;
+use reth_storage_overlay::OverlayManager;
 use reth_tasks::Runtime;
 use std::{path::Path, sync::Arc};
 use tempfile::TempDir;
@@ -186,6 +187,7 @@ async fn import_chain(
             chain_spec.clone(),
             StaticFileProvider::read_write(datadir.join("static_files"))?,
             RocksDBProvider::builder(datadir.join("rocksdb")).with_default_tables().build()?,
+            OverlayManager::default(),
             runtime.clone(),
         )?;
 
@@ -244,7 +246,7 @@ async fn import_chain(
     // The header and body downloader tasks spawned on the runtime hold provider factory clones
     // and only exit once they are polled after the pipeline was dropped, so yield long enough for
     // them to release the database.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
 
     Ok(result)
 }
@@ -300,12 +302,13 @@ mod tests {
                 .with_default_tables()
                 .build()
                 .unwrap(),
+            OverlayManager::default(),
             runtime,
         )
         .expect("failed to create provider factory")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_import_blocks_and_reopen() {
         // Tests the block import without a node, and that the imported chain and stage
         // checkpoints persist when reopening the database.
@@ -341,7 +344,7 @@ mod tests {
         assert_eq!(headers_checkpoint.map(|checkpoint| checkpoint.block_number), Some(10));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_import_with_node_integration() {
         // Tests the full integration with node setup, forkchoice updates, and syncing.
         reth_tracing::init_test_tracing();

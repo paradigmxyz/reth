@@ -2,8 +2,11 @@ use super::BalExecutionError;
 use alloy_consensus::Transaction;
 use alloy_eip7928::BlockAccessIndex;
 use alloy_primitives::{Address, B256, U256};
-use crossbeam_channel::{Receiver, Sender};
-use evm2::{bytecode::Bytecode, evm::AccountInfo};
+use evm2::{bytecode::Bytecode, evm::AccountInfo, AnyError};
+use reth_concurrency::sync::{
+    channel::{select_biased, Receiver, Sender},
+    rayon::Scope,
+};
 use reth_evm::{
     BlockExecutionError, BlockExecutor, BlockExecutorFactory, BlockExecutorFor,
     BlockValidationError, ConfigureEvm, Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor,
@@ -22,7 +25,7 @@ pub(super) enum BalWorkerError {
         tx_index: usize,
         /// The underlying recovery or conversion error.
         #[source]
-        source: Box<dyn core::error::Error + Send + Sync + 'static>,
+        source: AnyError,
     },
     /// EVM transaction execution failed.
     #[error("BAL worker EVM execution failed for transaction {tx_index}: {source}")]
@@ -64,7 +67,7 @@ type WorkerResultSender<'a, Cfg> =
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
-    scope: &rayon::Scope<'scope>,
+    scope: &Scope<'scope>,
     tx_rx: Receiver<(usize, Result<Tx, Err>)>,
     abort_rx: Receiver<()>,
     result_tx: WorkerResultSender<'scope, Evm>,
@@ -93,7 +96,7 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
                 executor.set_block_access_list(Arc::clone(&received_bal));
 
                 loop {
-                    let (tx_index, tx) = crossbeam_channel::select_biased! {
+                    let (tx_index, tx) = select_biased! {
                         recv(abort_rx) -> _ => break 'worker,
                         recv(tx_rx) -> msg => match msg {
                             Ok(ix_tx) => ix_tx,
@@ -103,8 +106,10 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
                     let tx = match tx {
                         Ok(tx) => tx,
                         Err(source) => {
-                            let error =
-                                BalWorkerError::Transaction { tx_index, source: Box::new(source) };
+                            let error = BalWorkerError::Transaction {
+                                tx_index,
+                                source: AnyError::new(source),
+                            };
                             if result_tx.send(Err(error)).is_err() {
                                 break 'worker;
                             }

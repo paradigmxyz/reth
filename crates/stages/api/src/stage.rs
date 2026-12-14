@@ -151,7 +151,13 @@ impl ExecInput {
             let end_block_body = provider
                 .block_body_indices(end_block_number)?
                 .ok_or(ProviderError::BlockBodyIndicesNotFound(end_block_number))?;
-            (end_block_number, false, end_block_body.next_tx_num())
+            let next_tx_num = end_block_body.next_tx_num();
+            if next_tx_num == target_block_body.next_tx_num() {
+                // No transactions are left for another range, so this one runs to the target.
+                (target_block, true, next_tx_num)
+            } else {
+                (end_block_number, false, next_tx_num)
+            }
         };
 
         let tx_range = first_tx_num..next_tx_num;
@@ -185,16 +191,10 @@ impl UnwindInput {
         &self,
         threshold: u64,
     ) -> (RangeInclusive<BlockNumber>, BlockNumber, bool) {
-        // +1 is to skip the block we're unwinding to
-        let mut start = self.unwind_to + 1;
-        let end = self.checkpoint;
-
-        start = max(start, end.block_number.saturating_sub(threshold));
-
-        let unwind_to = start - 1;
-
-        let is_final_range = unwind_to == self.unwind_to;
-        (start..=end.block_number, unwind_to, is_final_range)
+        let end = self.checkpoint.block_number;
+        // Even a zero threshold must make progress. The retained block is outside the batch.
+        let unwind_to = max(self.unwind_to, end.saturating_sub(threshold.max(1)));
+        (unwind_to + 1..=end, unwind_to, unwind_to == self.unwind_to)
     }
 }
 
@@ -346,11 +346,13 @@ mod tests {
         StaticFileProviderBuilder, StaticFileProviderFactory, StaticFileSegment,
     };
     use reth_stages_types::StageCheckpoint;
+    use reth_storage_overlay::OverlayManager;
     use reth_testing_utils::generators::{self, random_signed_tx};
 
     use crate::ExecInput;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_exec_input_next_block_range_with_transaction_threshold() {
         let mut rng = generators::rng();
         let provider_factory = ProviderFactory::<MockNodeTypesWithDB>::new(
@@ -361,6 +363,7 @@ mod tests {
                 .build()
                 .unwrap(),
             RocksDBProvider::builder(create_test_rocksdb_dir().0.keep()).build().unwrap(),
+            OverlayManager::default(),
             reth_tasks::Runtime::test(),
         )
         .unwrap();
@@ -493,6 +496,35 @@ mod tests {
                 .unwrap();
             assert_eq!(range_output.tx_range, 3..4);
             assert_eq!(range_output.block_range, 3..=3);
+            assert!(range_output.is_final_range);
+        }
+
+        // With a threshold-limited range that already holds the last transaction
+        {
+            let exec_input =
+                ExecInput { target: Some(5), checkpoint: Some(StageCheckpoint::new(3)) };
+
+            let provider_rw = provider_factory.provider_rw().unwrap();
+            let tx = provider_rw.tx_ref();
+            tx.put::<tables::BlockBodyIndices>(
+                4,
+                StoredBlockBodyIndices { first_tx_num: 4, tx_count: 2 },
+            )
+            .unwrap();
+            tx.put::<tables::BlockBodyIndices>(
+                5,
+                StoredBlockBodyIndices { first_tx_num: 6, tx_count: 0 },
+            )
+            .unwrap();
+            tx.put::<tables::TransactionBlocks>(5, 4).unwrap();
+            provider_rw.commit().unwrap();
+
+            let range_output = exec_input
+                .next_block_range_with_transaction_threshold(&provider_factory, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(range_output.tx_range, 4..6);
+            assert_eq!(range_output.block_range, 4..=5);
             assert!(range_output.is_final_range);
         }
     }

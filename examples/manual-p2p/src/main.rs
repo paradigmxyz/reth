@@ -26,7 +26,7 @@ use reth_ethereum::{
     },
 };
 use reth_network_peers::{mainnet_nodes, pk2id, NodeRecord};
-use secp256k1::{SecretKey, SECP256K1};
+use secp256k1::SecretKey;
 use std::sync::LazyLock;
 use tokio::net::TcpStream;
 
@@ -35,7 +35,7 @@ type AuthedEthStream = EthStream<P2PStream<ECIESStream<TcpStream>>, EthNetworkPr
 
 pub static MAINNET_BOOT_NODES: LazyLock<Vec<NodeRecord>> = LazyLock::new(mainnet_nodes);
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     // Setup configs related to this 'node' by creating a new random
     let our_key = rng_secret_key();
@@ -50,7 +50,7 @@ async fn main() -> eyre::Result<()> {
     let mut discv4_stream = discv4.update_stream().await?;
 
     while let Some(update) = discv4_stream.next().await {
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             if let DiscoveryUpdate::Added(peer) = update {
                 // Boot nodes hard at work, lets not disturb them
                 if MAINNET_BOOT_NODES.contains(&peer) {
@@ -94,7 +94,7 @@ async fn handshake_p2p(
     let outgoing = TcpStream::connect((peer.address, peer.tcp_port)).await?;
     let ecies_stream = ECIESStream::connect(outgoing, key, peer.id).await?;
 
-    let our_peer_id = pk2id(&key.public_key(SECP256K1));
+    let our_peer_id = pk2id(&key.public_key());
     let our_hello = HelloMessage::builder(our_peer_id).build();
 
     Ok(UnauthedP2PStream::new(ecies_stream).handshake(our_hello).await?)

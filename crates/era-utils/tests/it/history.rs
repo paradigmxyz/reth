@@ -1,7 +1,16 @@
 use crate::{ClientWithFakeIndex, FileMeta, ITHACA_ERA_INDEX_URL};
 use reqwest::{Client, Url};
 use reth_db_common::init::init_genesis;
-use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
+use reth_era::{
+    e2s::types::{Entry, Header},
+    era1::types::execution::MAX_BLOCKS_PER_ERA1,
+    ere::types::{
+        execution::{
+            COMPRESSED_BODY, COMPRESSED_HEADER, COMPRESSED_SLIM_RECEIPTS, TOTAL_DIFFICULTY,
+        },
+        group::{DynamicBlockIndex, DYNAMIC_BLOCK_INDEX},
+    },
+};
 use reth_era_downloader::{EraClient, EraStream, EraStreamConfig};
 use reth_era_utils::{export, import, Era1, Ere, ExportConfig};
 use reth_etl::Collector;
@@ -13,7 +22,7 @@ use reth_provider::{
 };
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr};
 use tempfile::tempdir;
 
 const EXPORT_FIRST_BLOCK: u64 = 0;
@@ -21,7 +30,7 @@ const EXPORT_BLOCKS_PER_FILE: u64 = 250;
 const EXPORT_TOTAL_BLOCKS: u64 = 900;
 const EXPORT_LAST_BLOCK: u64 = EXPORT_FIRST_BLOCK + EXPORT_TOTAL_BLOCKS - 1;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_history_imports_from_fresh_state_successfully() {
     // URL where the ERA1 files are hosted
     let url = Url::from_str(ITHACA_ERA_INDEX_URL).unwrap();
@@ -55,7 +64,7 @@ async fn test_history_imports_from_fresh_state_successfully() {
 ///
 /// Mainnet's first transaction is in block 46147, so every block in the first era1 file is
 /// transaction-less: this exercises the writer plumbing, not receipt decoding.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_history_import_with_receipts() {
     let url = Url::from_str(ITHACA_ERA_INDEX_URL).unwrap();
     let expected_height = 8191;
@@ -125,7 +134,7 @@ async fn test_history_import_with_receipts() {
 /// - Downloads the first era1 file from ithaca's url and import the file data, into the database
 /// - Exports blocks from database back to era1 format
 /// - Ensure exported files have correct structure and naming
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_roundtrip_export_after_import() {
     // URL where the ERA1 files are hosted
     let url = Url::from_str(ITHACA_ERA_INDEX_URL).unwrap();
@@ -240,7 +249,7 @@ async fn test_roundtrip_export_after_import() {
 
 /// Roundtrip for `.ere` files: import era1 data into a database, export it back out as `.ere`,
 /// then reimport those `.ere` files into a fresh database and verify the blocks survive intact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ere_roundtrip_export_after_import() {
     // Populate a database by importing one mainnet era1 file (blocks 0..=8191).
     let url = Url::from_str(ITHACA_ERA_INDEX_URL).unwrap();
@@ -343,17 +352,6 @@ async fn test_ere_roundtrip_export_after_import() {
 /// Offsets are `i64`, relative to the index record, laid out per block as
 /// `[header, body, receipts, difficulty]` (the `noproofs` profile, so no proof component).
 fn assert_ere_index_offsets_resolve(path: &std::path::Path) {
-    use reth_era::{
-        e2s::types::{Entry, Header},
-        ere::types::{
-            execution::{
-                COMPRESSED_BODY, COMPRESSED_HEADER, COMPRESSED_SLIM_RECEIPTS, TOTAL_DIFFICULTY,
-            },
-            group::{DynamicBlockIndex, DYNAMIC_BLOCK_INDEX},
-        },
-    };
-    use std::collections::HashMap;
-
     let bytes = fs::read(path).unwrap();
 
     // Walk the TLV stream, recording each record's start position and type.

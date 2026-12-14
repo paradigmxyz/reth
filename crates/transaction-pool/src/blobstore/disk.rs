@@ -1,18 +1,35 @@
 //! A simple diskstore for blobs
 
-use crate::blobstore::{
-    BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize, PooledBlobSidecar,
+use crate::{
+    blobstore::{
+        cells::{merge_cells, missing_hashes},
+        without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
+        BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+    },
+    traits::EthPoolTransaction,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell},
+    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
+    eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
     eip7840::BlobParams,
     merge::EPOCH_SLOTS,
 };
-use alloy_primitives::{map::B256Set, TxHash, B256};
-use parking_lot::{Mutex, RwLock};
-use schnellru::{ByLength, LruMap};
-use std::{fmt, fs, io, path::PathBuf, sync::Arc};
+use alloy_primitives::{
+    map::{B256Map, B256Set, FbBuildHasher},
+    TxHash, B256,
+};
+use alloy_rlp::{Decodable, Encodable, Header};
+use reth_concurrency::sync::parking_lot::{Mutex, RwLock};
+use reth_lru::LruMap;
+use reth_primitives_traits::Recovered;
+use smallvec::SmallVec;
+use std::{
+    fmt, fs,
+    io::{self, Read, Seek, SeekFrom},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tracing::{debug, trace};
 
 /// How many [`BlobTransactionSidecarVariant`] to cache in memory.
@@ -24,6 +41,10 @@ pub const DEFAULT_MAX_CACHED_BLOBS: u32 = 100;
 /// This should be ~4MB
 const VERSIONED_HASH_TO_TX_HASH_CACHE_SIZE: u64 =
     BlobParams::bpo2().max_blobs_per_tx * BlobParams::bpo2().max_blob_count * EPOCH_SLOTS * 16;
+
+// Prefixes cell sidecar files. Full sidecar files start with a wrapper version or a list header,
+// never a string header.
+const CELL_SIDECAR_TAG: u8 = alloy_rlp::EMPTY_STRING_CODE;
 
 /// A blob store that stores blob data on disk.
 ///
@@ -53,12 +74,12 @@ impl DiskFileBlobStore {
     }
 
     #[cfg(test)]
-    fn is_cached(&self, tx: &B256) -> bool {
+    pub(crate) fn is_cached(&self, tx: &B256) -> bool {
         self.inner.blob_cache.lock().get(tx).is_some()
     }
 
     #[cfg(test)]
-    fn clear_cache(&self) {
+    pub(crate) fn clear_cache(&self) {
         self.inner.blob_cache.lock().clear()
     }
 
@@ -79,7 +100,7 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
         // first scan all cached full sidecars
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -112,7 +133,8 @@ impl DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -123,8 +145,10 @@ impl DiskFileBlobStore {
         // if we have missing blobs, try to read them from disk and try again
         if !missing_tx_hashes.is_empty() {
             let blobs_from_disk = self.inner.read_many_decoded(missing_tx_hashes);
-            for (_, blob_sidecar) in blobs_from_disk {
-                if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
+            for (_, stored) in blobs_from_disk {
+                if let StoredSidecar::Full(blob_sidecar) = stored &&
+                    let Some(blob_sidecar) = blob_sidecar.as_eip7594()
+                {
                     for (hash_idx, match_result) in
                         blob_sidecar.match_versioned_hashes(versioned_hashes)
                     {
@@ -132,6 +156,24 @@ impl DiskFileBlobStore {
                             result[hash_idx] = Some(match_result);
                         }
                     }
+                }
+            }
+        }
+
+        let mut missing = missing_hashes(versioned_hashes, &result);
+        let cell_txs = self.inner.cell_txs_matching(&missing, true);
+        for (tx, stored) in self.inner.read_many_decoded(cell_txs) {
+            // Sidecars sharing a blob are rebuilt only while it is missing.
+            if let StoredSidecar::Cells(cells) = stored &&
+                cells.versioned_hashes().any(|hash| missing.contains(&hash)) &&
+                let Some(blob_sidecar) = self.inner.rebuilt.get_or_rebuild(tx, &cells) &&
+                let Some(blob_sidecar) = blob_sidecar.as_eip7594()
+            {
+                for (hash_idx, match_result) in
+                    blob_sidecar.match_versioned_hashes(versioned_hashes)
+                {
+                    missing.remove(&versioned_hashes[hash_idx]);
+                    result[hash_idx].get_or_insert(match_result);
                 }
             }
         }
@@ -148,14 +190,7 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
 
-        let cached_blob_sidecars = self
-            .inner
-            .blob_cache
-            .lock()
-            .iter()
-            .map(|(_, blob_sidecar)| Arc::clone(blob_sidecar))
-            .collect::<Vec<_>>();
-        for blob_sidecar in cached_blob_sidecars {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in blob_sidecar
                     .match_versioned_hashes_cells(versioned_hashes, cell_mask)
@@ -182,7 +217,8 @@ impl DiskFileBlobStore {
                 result.iter().enumerate().filter(|(_, cells_and_proofs)| cells_and_proofs.is_none())
             {
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -192,8 +228,10 @@ impl DiskFileBlobStore {
 
         if !missing_tx_hashes.is_empty() {
             let blobs_from_disk = self.inner.read_many_decoded(missing_tx_hashes);
-            for (_, blob_sidecar) in blobs_from_disk {
-                if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
+            for (_, stored) in blobs_from_disk {
+                if let StoredSidecar::Full(blob_sidecar) = stored &&
+                    let Some(blob_sidecar) = blob_sidecar.as_eip7594()
+                {
                     for (hash_idx, match_result) in blob_sidecar
                         .match_versioned_hashes_cells(versioned_hashes, cell_mask)
                         .map_err(|err| BlobStoreError::Other(Box::new(err)))?
@@ -202,6 +240,18 @@ impl DiskFileBlobStore {
                             result[hash_idx] = Some(match_result);
                         }
                     }
+                }
+            }
+        }
+
+        let missing = missing_hashes(versioned_hashes, &result);
+        let cell_txs = self.inner.cell_txs_matching(&missing, false);
+        for (_, stored) in self.inner.read_many_decoded(cell_txs) {
+            if let StoredSidecar::Cells(cells) = stored {
+                for (hash_idx, match_result) in
+                    cells.match_versioned_hashes_cells(versioned_hashes, cell_mask)
+                {
+                    merge_cells(&mut result[hash_idx], match_result);
                 }
             }
         }
@@ -223,6 +273,14 @@ impl BlobStore for DiskFileBlobStore {
         self.inner.insert_many(txs)
     }
 
+    fn insert_cells(
+        &self,
+        tx: B256,
+        data: BlobTransactionCellSidecar,
+    ) -> Result<(), BlobStoreError> {
+        self.inner.insert_cells(tx, data)
+    }
+
     fn delete(&self, tx: B256) -> Result<(), BlobStoreError> {
         if self.inner.contains(tx)? {
             self.inner.txs_to_delete.write().insert(tx);
@@ -240,21 +298,32 @@ impl BlobStore for DiskFileBlobStore {
     }
 
     fn cleanup(&self) -> BlobStoreCleanupStat {
-        let txs_to_delete = std::mem::take(&mut *self.inner.txs_to_delete.write());
+        let txs_to_delete = self.inner.txs_to_delete.read().iter().copied().collect::<Vec<_>>();
         let mut stat = BlobStoreCleanupStat::default();
         let mut subsize = 0;
+        let mut removed = 0;
+        let mut deleted = B256Set::default();
         debug!(target:"txpool::blob", num_blobs=%txs_to_delete.len(), "Removing blobs from disk");
         for tx in txs_to_delete {
+            // An insert can cancel deletion after the snapshot. Check and unlink under the same
+            // lock used to replace the file.
+            let _lock = self.inner.file_lock.write();
+            if !self.inner.txs_to_delete.write().remove(&tx) {
+                continue
+            }
             let path = self.inner.blob_disk_file(tx);
             let filesize = fs::metadata(&path).map_or(0, |meta| meta.len());
             match fs::remove_file(&path) {
                 Ok(_) => {
                     stat.delete_succeed += 1;
                     subsize += filesize;
+                    removed += 1;
+                    deleted.insert(tx);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Already deleted by a concurrent cleanup task
+                    // Already deleted, and uncounted, by an earlier or concurrent cleanup
                     stat.delete_succeed += 1;
+                    deleted.insert(tx);
                 }
                 Err(e) => {
                     stat.delete_failed += 1;
@@ -262,14 +331,61 @@ impl BlobStore for DiskFileBlobStore {
                     debug!(target:"txpool::blob", %err);
                 }
             };
+            self.inner.cell_sidecars.write().remove(&tx);
+            self.inner.rebuilt.remove(&tx);
+            self.inner.computed.remove(&tx);
+        }
+        if !deleted.is_empty() {
+            self.inner.unindex_deleted(deleted);
         }
         self.inner.size_tracker.sub_size(subsize as usize);
-        self.inner.size_tracker.sub_len(stat.delete_succeed);
+        self.inner.size_tracker.sub_len(removed);
         stat
     }
 
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
         self.inner.get_one(tx)
+    }
+
+    fn get_cell_sidecar(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        if !self.inner.cell_sidecars.read().contains_key(&tx) {
+            return Ok(None)
+        }
+        Ok(match self.inner.read_one(tx)? {
+            Some(StoredSidecar::Cells(cells)) => Some(cells),
+            _ => None,
+        })
+    }
+
+    fn get_without_blobs(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        // The blob cache can outlive a deleted sidecar, so cells stored since are read from disk.
+        // Checked before the file lock, which other sidecars don't wait on.
+        if self.inner.cell_sidecars.read().contains_key(&tx) {
+            // `None` if the cells were replaced since the check: the whole file is read below.
+            if let Some(sidecar) = self.inner.read_cells_without_blobs(tx)? {
+                return Ok(Some(sidecar))
+            }
+        } else {
+            // Cloned out, so the proofs aren't copied under the lock.
+            let cached = self.inner.blob_cache.lock().get(&tx).cloned();
+            if let Some(sidecar) = cached {
+                return Ok(sidecar.as_eip7594().map(without_blobs))
+            }
+        }
+        Ok(self.inner.read_one(tx)?.and_then(|stored| match stored {
+            StoredSidecar::Cells(cells) => Some(cells.without_blobs()),
+            // Caches full sidecars like `get`, so repeated requests don't hit the disk.
+            full => self
+                .inner
+                .full_sidecar(tx, full)
+                .and_then(|sidecar| sidecar.as_eip7594().map(without_blobs)),
+        }))
     }
 
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
@@ -304,7 +420,7 @@ impl BlobStore for DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
 
         // first scan all cached full sidecars
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip4844() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -331,7 +447,8 @@ impl BlobStore for DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hash) = versioned_to_txhashes.get(&versioned_hash).copied() &&
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
                     seen_missing_tx_hashes.insert(tx_hash)
                 {
                     missing_tx_hashes.push(tx_hash);
@@ -342,8 +459,10 @@ impl BlobStore for DiskFileBlobStore {
         // if we have missing blobs, try to read them from disk and try again
         if !missing_tx_hashes.is_empty() {
             let blobs_from_disk = self.inner.read_many_decoded(missing_tx_hashes);
-            for (_, blob_sidecar) in blobs_from_disk {
-                if let Some(blob_sidecar) = blob_sidecar.as_eip4844() {
+            for (_, stored) in blobs_from_disk {
+                if let StoredSidecar::Full(blob_sidecar) = stored &&
+                    let Some(blob_sidecar) = blob_sidecar.as_eip4844()
+                {
                     for (hash_idx, match_result) in
                         blob_sidecar.match_versioned_hashes(versioned_hashes)
                     {
@@ -389,7 +508,7 @@ impl BlobStore for DiskFileBlobStore {
 
     fn has_versioned_hashes(&self, versioned_hashes: &[B256]) -> Result<Vec<bool>, BlobStoreError> {
         let mut result = vec![false; versioned_hashes.len()];
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -408,17 +527,30 @@ impl BlobStore for DiskFileBlobStore {
             let mut versioned_to_txhashes = self.inner.versioned_hashes_to_txhash.lock();
             for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                 if !result[idx] &&
-                    let Some(tx_hash) = versioned_to_txhashes.get(requested_hash).copied()
+                    let Some(tx_hash) = versioned_to_txhashes
+                        .get(requested_hash)
+                        .and_then(|txs| txs.last())
+                        .copied()
                 {
                     missing_tx_hashes.push((idx, tx_hash));
                 }
             }
         }
 
+        // Held for both checks, so a promotion from cells to full in between is not missed.
+        let cell_sidecars = self.inner.cell_sidecars.read();
         for (idx, tx_hash) in missing_tx_hashes {
-            if self.inner.contains(tx_hash)? {
+            // The index can point to a transaction now stored as cells, which only count below.
+            if !cell_sidecars.contains_key(&tx_hash) && self.inner.contains(tx_hash)? {
                 result[idx] = true;
             }
+        }
+
+        // Only blobs that can be rebuilt from their cells count as available.
+        for (available, requested_hash) in result.iter_mut().zip(versioned_hashes) {
+            *available |= cell_sidecars
+                .values()
+                .any(|cells| cells.recoverable && cells.versioned_hashes.contains(requested_hash));
         }
 
         Ok(result)
@@ -429,6 +561,18 @@ impl BlobStore for DiskFileBlobStore {
         tx: B256,
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        if self.inner.cell_sidecars.read().contains_key(&tx) {
+            return Ok(match self.inner.read_one(tx)? {
+                Some(StoredSidecar::Cells(cells)) => cells.matching_cells(cell_mask),
+                _ => None,
+            })
+        }
+
+        // Skips reading a sidecar whose cells the budget can't compute.
+        if !self.inner.computed.can_compute(&tx, cell_mask) {
+            return Ok(None)
+        }
+
         let Some(sidecar) = self.get(tx)? else {
             return Ok(None);
         };
@@ -437,10 +581,7 @@ impl BlobStore for DiskFileBlobStore {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {
@@ -454,15 +595,23 @@ impl BlobStore for DiskFileBlobStore {
 
 struct DiskFileBlobStoreInner {
     blob_dir: PathBuf,
-    blob_cache: Mutex<LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, ByLength>>,
+    blob_cache: Mutex<LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, FbBuildHasher<32>>>,
     size_tracker: BlobStoreSize,
+    // Acquire before `txs_to_delete` when changing a file and its deletion status together.
     file_lock: RwLock<()>,
     txs_to_delete: RwLock<B256Set>,
-    /// Tracks of known versioned hashes and a transaction they exist in
+    /// Tracks known versioned hashes and the transactions they exist in.
     ///
-    /// Note: It is possible that one blob can appear in multiple transactions but this only tracks
-    /// the most recent one.
-    versioned_hashes_to_txhash: Mutex<LruMap<B256, B256>>,
+    /// Entries are added once the sidecar file is written and dropped by `cleanup`, both under
+    /// `file_lock`. Every listed transaction has a file, so lookups read only the newest.
+    versioned_hashes_to_txhash: Mutex<LruMap<B256, SmallVec<[TxHash; 1]>, FbBuildHasher<32>>>,
+    // Transactions stored as cell sidecars. They are not in `versioned_hashes_to_txhash`, which
+    // only points to full sidecars.
+    cell_sidecars: RwLock<B256Map<CellSidecarFile>>,
+    // Sidecars rebuilt from cell sidecars.
+    rebuilt: RebuiltSidecars,
+    // Cells computed from full sidecars.
+    computed: ComputedCells,
 }
 
 impl DiskFileBlobStoreInner {
@@ -470,13 +619,17 @@ impl DiskFileBlobStoreInner {
     fn new(blob_dir: PathBuf, max_length: u32) -> Self {
         Self {
             blob_dir,
-            blob_cache: Mutex::new(LruMap::new(ByLength::new(max_length))),
+            blob_cache: Mutex::new(LruMap::with_hasher(max_length, Default::default())),
             size_tracker: Default::default(),
             file_lock: Default::default(),
             txs_to_delete: Default::default(),
-            versioned_hashes_to_txhash: Mutex::new(LruMap::new(ByLength::new(
+            versioned_hashes_to_txhash: Mutex::new(LruMap::with_hasher(
                 VERSIONED_HASH_TO_TX_HASH_CACHE_SIZE as u32,
-            ))),
+                Default::default(),
+            )),
+            cell_sidecars: Default::default(),
+            rebuilt: Default::default(),
+            computed: Default::default(),
         }
     }
 
@@ -508,17 +661,10 @@ impl DiskFileBlobStoreInner {
         let mut buf = Vec::with_capacity(data.rlp_encoded_fields_length());
         data.rlp_encode_fields(&mut buf);
 
-        {
-            // cache the versioned hashes to tx hash
-            let mut map = self.versioned_hashes_to_txhash.lock();
-            data.versioned_hashes().for_each(|hash| {
-                map.insert(hash, tx);
-            });
-        }
+        let data = Arc::new(data);
+        self.blob_cache.lock().insert(tx, Arc::clone(&data));
 
-        self.blob_cache.lock().insert(tx, Arc::new(data));
-
-        let size = self.write_one_encoded(tx, &buf)?;
+        let size = self.write_one_encoded(tx, &buf, &data)?;
 
         self.size_tracker.add_size(size);
         self.size_tracker.inc_len(1);
@@ -531,29 +677,19 @@ impl DiskFileBlobStoreInner {
         txs: Vec<(B256, BlobTransactionSidecarVariant)>,
     ) -> Result<(), BlobStoreError> {
         let raw = txs
-            .iter()
+            .into_iter()
             .map(|(tx, data)| {
                 let mut buf = Vec::with_capacity(data.rlp_encoded_fields_length());
                 data.rlp_encode_fields(&mut buf);
-                (self.blob_disk_file(*tx), buf)
+                (tx, self.blob_disk_file(tx), buf, Arc::new(data))
             })
             .collect::<Vec<_>>();
 
         {
-            // cache versioned hashes to tx hash
-            let mut map = self.versioned_hashes_to_txhash.lock();
-            for (tx, data) in &txs {
-                data.versioned_hashes().for_each(|hash| {
-                    map.insert(hash, *tx);
-                });
-            }
-        }
-
-        {
             // cache blobs
             let mut cache = self.blob_cache.lock();
-            for (tx, data) in txs {
-                cache.insert(tx, Arc::new(data));
+            for (tx, _, _, data) in &raw {
+                cache.insert(*tx, Arc::clone(data));
             }
         }
 
@@ -561,21 +697,133 @@ impl DiskFileBlobStoreInner {
         let mut num = 0;
         {
             let _lock = self.file_lock.write();
-            for (path, data) in raw {
-                if path.exists() {
+            for (tx, path, data, sidecar) in raw {
+                let replaced = match self.replace_cells(tx, &path, &data) {
+                    Ok(replaced) => replaced,
+                    Err(err) => {
+                        debug!(target:"txpool::blob", %err, ?path, "Failed to replace cell file");
+                        continue
+                    }
+                };
+                if replaced {
+                    add += data.len();
+                    num += 1;
+                } else if path.exists() {
                     debug!(target:"txpool::blob", ?path, "Blob already exists");
                 } else if let Err(err) = fs::write(&path, &data) {
                     debug!(target:"txpool::blob", %err, ?path, "Failed to write blob file");
+                    continue
                 } else {
                     add += data.len();
                     num += 1;
                 }
+                // The sidecar belongs to a live transaction again once the insert succeeds.
+                self.txs_to_delete.write().remove(&tx);
+                self.index_versioned_hashes(tx, &sidecar);
             }
         }
         self.size_tracker.add_size(add);
         self.size_tracker.inc_len(num);
 
         Ok(())
+    }
+
+    // Lists `tx` under its versioned hashes once its file is written. Called with `file_lock`
+    // held for writing, so `unindex_deleted` cannot drop it after a new insert.
+    fn index_versioned_hashes(&self, tx: TxHash, sidecar: &BlobTransactionSidecarVariant) {
+        let mut map = self.versioned_hashes_to_txhash.lock();
+        for hash in sidecar.versioned_hashes() {
+            if let Some(txs) = map.get_or_insert(hash, SmallVec::new) &&
+                !txs.contains(&tx)
+            {
+                txs.push(tx);
+            }
+        }
+    }
+
+    // Drops the transactions `cleanup` deleted from the index, keeping those inserted again since,
+    // and frees the lists they leave empty.
+    fn unindex_deleted(&self, mut deleted: B256Set) {
+        let _lock = self.file_lock.write();
+        deleted.retain(|tx| !self.blob_disk_file(*tx).is_file());
+        self.versioned_hashes_to_txhash.lock().retain(|_, txs| {
+            txs.retain(|tx| !deleted.contains(tx));
+            txs.shrink_to_fit();
+            !txs.is_empty()
+        });
+    }
+
+    // Replaces the cell file of `tx` at `path` with its full sidecar, returning `false` if there
+    // is none. The cell file is kept if this fails. Called with `file_lock` held for writing.
+    fn replace_cells(&self, tx: B256, path: &Path, data: &[u8]) -> io::Result<bool> {
+        if !self.cell_sidecars.read().contains_key(&tx) {
+            return Ok(false)
+        }
+        let size = fs::metadata(path).map_or(0, |meta| meta.len());
+        write_sidecar_atomically(path, data)?;
+        self.cell_sidecars.write().remove(&tx);
+        self.rebuilt.remove(&tx);
+        self.size_tracker.sub_size(size as usize);
+        self.size_tracker.sub_len(1);
+        Ok(true)
+    }
+
+    // Stores a sample, replacing an older sample and keeping any full sidecar.
+    fn insert_cells(
+        &self,
+        tx: B256,
+        data: BlobTransactionCellSidecar,
+    ) -> Result<(), BlobStoreError> {
+        let path = self.blob_disk_file(tx);
+        let buf = encode_cells(&data);
+        // `encode_cells` writes the commitments and proofs right before the cells, which end it.
+        let end = buf.len() - alloy_rlp::list_length::<_, Cell>(data.cells());
+        let start = end -
+            alloy_rlp::list_length::<_, Bytes48>(data.commitments()) -
+            alloy_rlp::list_length::<_, Bytes48>(data.proofs());
+        let file = CellSidecarFile {
+            recoverable: data.is_recoverable(),
+            versioned_hashes: data.versioned_hashes().collect(),
+            without_blobs: start..end,
+        };
+
+        let _lock = self.file_lock.write();
+        // A cached full sidecar can outlive its file. The index and file decide what to replace.
+        let replacing = self.cell_sidecars.read().contains_key(&tx);
+        if replacing || !path.exists() {
+            let old_size =
+                if replacing { fs::metadata(&path).map_or(0, |meta| meta.len()) } else { 0 };
+            write_sidecar_atomically(&path, &buf)
+                .map_err(|err| DiskFileBlobStoreError::WriteFile(tx, path, err))?;
+            self.cell_sidecars.write().insert(tx, file);
+            if replacing {
+                self.rebuilt.remove(&tx);
+                self.size_tracker.sub_size(old_size as usize);
+            } else {
+                self.size_tracker.inc_len(1);
+            }
+            self.size_tracker.add_size(buf.len());
+        }
+        // The sidecar belongs to a live transaction again once the insert succeeds.
+        self.txs_to_delete.write().remove(&tx);
+        Ok(())
+    }
+
+    // Returns the transactions stored as cells with a blob in `hashes`, only those whose blobs
+    // can be rebuilt if `recoverable`.
+    fn cell_txs_matching(&self, hashes: &B256Set, recoverable: bool) -> Vec<TxHash> {
+        if hashes.is_empty() {
+            return Vec::new()
+        }
+        self.cell_sidecars
+            .read()
+            .iter()
+            .filter(|(_, cells)| {
+                (cells.recoverable || !recoverable) &&
+                    cells.versioned_hashes.iter().any(|hash| hashes.contains(hash))
+            })
+            .map(|(tx, _)| *tx)
+            .collect()
     }
 
     /// Returns true if the blob for the given transaction hash is in the blob cache or on disk.
@@ -612,14 +860,28 @@ impl DiskFileBlobStoreInner {
         if let Some(blob) = self.blob_cache.lock().get(&tx) {
             return Ok(Some(blob.clone()))
         }
-
-        if let Some(blob) = self.read_one(tx)? {
-            let blob_arc = Arc::new(blob);
-            self.blob_cache.lock().insert(tx, blob_arc.clone());
-            return Ok(Some(blob_arc))
+        // A sample can't rebuild its blobs, so the payload builder's lookups skip its file.
+        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.recoverable) {
+            return Ok(None)
         }
 
-        Ok(None)
+        Ok(self.read_one(tx)?.and_then(|stored| self.full_sidecar(tx, stored)))
+    }
+
+    // Returns a full sidecar read from disk, caching it, or rebuilds one from cells.
+    fn full_sidecar(
+        &self,
+        tx: B256,
+        stored: StoredSidecar,
+    ) -> Option<Arc<BlobTransactionSidecarVariant>> {
+        match stored {
+            StoredSidecar::Full(blob) => {
+                let blob_arc = Arc::new(blob);
+                self.blob_cache.lock().insert(tx, blob_arc.clone());
+                Some(blob_arc)
+            }
+            StoredSidecar::Cells(cells) => self.rebuilt.get_or_rebuild(tx, &cells),
+        }
     }
 
     /// Returns the path to the blob file for the given transaction hash.
@@ -630,7 +892,7 @@ impl DiskFileBlobStoreInner {
 
     /// Retrieves the blob data for the given transaction hash.
     #[inline]
-    fn read_one(&self, tx: B256) -> Result<Option<BlobTransactionSidecarVariant>, BlobStoreError> {
+    fn read_one(&self, tx: B256) -> Result<Option<StoredSidecar>, BlobStoreError> {
         let path = self.blob_disk_file(tx);
         let data = {
             let _lock = self.file_lock.read();
@@ -644,22 +906,53 @@ impl DiskFileBlobStoreInner {
                 }
             }
         };
-        BlobTransactionSidecarVariant::rlp_decode_fields(&mut data.as_slice())
-            .map(Some)
-            .map_err(BlobStoreError::DecodeError)
+        StoredSidecar::decode(&data).map(Some).map_err(BlobStoreError::DecodeError)
+    }
+
+    // Reads only the commitments and proofs of a cell file, skipping its cells, or returns `None`
+    // if `tx` isn't stored as cells.
+    fn read_cells_without_blobs(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        let path = self.blob_disk_file(tx);
+        let data = {
+            // Taken before the index, which changes with the file under the write lock.
+            let _lock = self.file_lock.read();
+            let Some(range) =
+                self.cell_sidecars.read().get(&tx).map(|cells| cells.without_blobs.clone())
+            else {
+                return Ok(None)
+            };
+            let mut data = vec![0; range.len()];
+            let read = match fs::File::open(&path) {
+                Ok(mut file) => file
+                    .seek(SeekFrom::Start(range.start as u64))
+                    .and_then(|_| file.read_exact(&mut data)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => Err(e),
+            };
+            read.map_err(|e| {
+                BlobStoreError::Other(Box::new(DiskFileBlobStoreError::ReadFile(tx, path, e)))
+            })?;
+            data
+        };
+        let mut buf = data.as_slice();
+        let commitments = Decodable::decode(&mut buf)?;
+        let proofs = Decodable::decode(&mut buf)?;
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::ListLengthMismatch { expected: 0, got: buf.len() }.into())
+        }
+        Ok(Some(BlobTransactionSidecarEip7594::new(Vec::new(), commitments, proofs)))
     }
 
     /// Returns decoded blobs read from disk.
     ///
     /// Only returns sidecars that were found and successfully decoded.
-    fn read_many_decoded(&self, txs: Vec<TxHash>) -> Vec<(TxHash, BlobTransactionSidecarVariant)> {
+    fn read_many_decoded(&self, txs: Vec<TxHash>) -> Vec<(TxHash, StoredSidecar)> {
         self.read_many_raw(txs)
             .into_iter()
-            .filter_map(|(tx, data)| {
-                BlobTransactionSidecarVariant::rlp_decode_fields(&mut data.as_slice())
-                    .map(|sidecar| (tx, sidecar))
-                    .ok()
-            })
+            .filter_map(|(tx, data)| StoredSidecar::decode(&data).map(|sidecar| (tx, sidecar)).ok())
             .collect()
     }
 
@@ -684,19 +977,31 @@ impl DiskFileBlobStoreInner {
         res
     }
 
-    /// Writes the blob data for the given transaction hash to the disk.
+    /// Writes the blob data for the given transaction hash to the disk, replacing its cell file.
     #[inline]
-    fn write_one_encoded(&self, tx: B256, data: &[u8]) -> Result<usize, DiskFileBlobStoreError> {
+    fn write_one_encoded(
+        &self,
+        tx: B256,
+        data: &[u8],
+        sidecar: &BlobTransactionSidecarVariant,
+    ) -> Result<usize, DiskFileBlobStoreError> {
         trace!(target:"txpool::blob", "[{:?}] writing blob file", tx);
         let mut add = 0;
         let path = self.blob_disk_file(tx);
         {
             let _lock = self.file_lock.write();
-            if !path.exists() {
+            if self
+                .replace_cells(tx, &path, data)
+                .map_err(|e| DiskFileBlobStoreError::WriteFile(tx, path.clone(), e))?
+            {
+                add = data.len();
+            } else if !path.exists() {
                 fs::write(&path, data)
                     .map_err(|e| DiskFileBlobStoreError::WriteFile(tx, path, e))?;
                 add = data.len();
             }
+            self.txs_to_delete.write().remove(&tx);
+            self.index_versioned_hashes(tx, sidecar);
         }
         Ok(add)
     }
@@ -729,18 +1034,32 @@ impl DiskFileBlobStoreInner {
         if from_disk.is_empty() {
             return Ok(res)
         }
+        let mut from_cells = Vec::new();
         let from_disk = from_disk
             .into_iter()
-            .map(|(tx, data)| {
-                let data = Arc::new(data);
-                res.push((tx, data.clone()));
-                (tx, data)
+            .filter_map(|(tx, stored)| match stored {
+                StoredSidecar::Full(data) => {
+                    let data = Arc::new(data);
+                    res.push((tx, data.clone()));
+                    Some((tx, data))
+                }
+                StoredSidecar::Cells(cells) => {
+                    from_cells.push((tx, cells));
+                    None
+                }
             })
             .collect::<Vec<_>>();
 
-        let mut cache = self.blob_cache.lock();
-        for (tx, data) in from_disk {
-            cache.insert(tx, data);
+        {
+            let mut cache = self.blob_cache.lock();
+            for (tx, data) in from_disk {
+                cache.insert(tx, data);
+            }
+        }
+        for (tx, cells) in from_cells {
+            if let Some(data) = self.rebuilt.get_or_rebuild(tx, &cells) {
+                res.push((tx, data));
+            }
         }
 
         Ok(res)
@@ -757,6 +1076,14 @@ impl DiskFileBlobStoreInner {
         txs.into_iter()
             .map(|tx| self.get_one(tx)?.ok_or(BlobStoreError::MissingSidecar(tx)))
             .collect()
+    }
+
+    /// Returns the cached sidecars, so a lookup can scan them without holding the cache lock.
+    ///
+    /// Matching versioned hashes hashes every commitment and copies matched blobs, which must not
+    /// block blob imports and pooled transaction serving.
+    fn cached_sidecars(&self) -> Vec<Arc<BlobTransactionSidecarVariant>> {
+        self.blob_cache.lock().iter().map(|(_, sidecar)| Arc::clone(sidecar)).collect()
     }
 }
 
@@ -830,22 +1157,140 @@ pub enum OpenDiskFileBlobStore {
     ReIndex,
 }
 
+// What the disk store keeps in memory about a cell sidecar file.
+#[derive(Debug)]
+struct CellSidecarFile {
+    // Whether the blobs can be rebuilt from the kept cells.
+    recoverable: bool,
+    versioned_hashes: Vec<B256>,
+    // Bytes of the file holding the encoded commitments and proofs.
+    without_blobs: Range<usize>,
+}
+
+// A sidecar decoded from its blob file.
+pub(crate) enum StoredSidecar {
+    Full(BlobTransactionSidecarVariant),
+    Cells(BlobTransactionCellSidecar),
+}
+
+impl StoredSidecar {
+    pub(crate) fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
+        match data.split_first() {
+            Some((&CELL_SIDECAR_TAG, mut cells)) => decode_cells(&mut cells).map(Self::Cells),
+            _ => BlobTransactionSidecarVariant::rlp_decode_fields(&mut &data[..]).map(Self::Full),
+        }
+    }
+
+    // Encodes the sidecar as its blob file, the inverse of `decode`.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Full(sidecar) => {
+                let mut buf = Vec::with_capacity(sidecar.rlp_encoded_fields_length());
+                sidecar.rlp_encode_fields(&mut buf);
+                buf
+            }
+            Self::Cells(cells) => encode_cells(cells),
+        }
+    }
+
+    // Returns the sidecar the blob store holds for `hash`, or its sampled cells.
+    pub(crate) fn load(
+        blob_store: &dyn BlobStore,
+        hash: TxHash,
+    ) -> Result<Option<Self>, BlobStoreError> {
+        if let Some(sidecar) = blob_store.get(hash)? {
+            return Ok(Some(Self::Full(Arc::unwrap_or_clone(sidecar))))
+        }
+        Ok(blob_store.get_cell_sidecar(hash)?.map(Self::Cells))
+    }
+
+    // Reattaches the sidecar to its blob transaction, keeping a sample's cells and mask.
+    pub(crate) fn into_pool_transaction<T: EthPoolTransaction>(
+        self,
+        tx: Recovered<T::Consensus>,
+    ) -> Option<T> {
+        match self {
+            Self::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
+            Self::Cells(cells) => {
+                let sample = PooledBlobSidecar::from_cells(cells);
+                let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
+                tx.set_blob_sidecar(sample).then_some(tx)
+            }
+        }
+    }
+}
+
+// Stages a sidecar beside its destination so a failed replacement leaves the old file in place.
+fn write_sidecar_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+// Encodes the blob file of `cells`: the tag, then `rlp([mask, commitments, proofs, cells])`
+// with the mask as a `u128`.
+pub(super) fn encode_cells(cells: &BlobTransactionCellSidecar) -> Vec<u8> {
+    let header = Header {
+        list: true,
+        payload_length: cells.mask().bits().length() +
+            alloy_rlp::list_length::<_, Bytes48>(cells.commitments()) +
+            alloy_rlp::list_length::<_, Bytes48>(cells.proofs()) +
+            alloy_rlp::list_length::<_, Cell>(cells.cells()),
+    };
+    let mut buf = Vec::with_capacity(1 + header.length_with_payload());
+    buf.push(CELL_SIDECAR_TAG);
+    header.encode(&mut buf);
+    cells.mask().bits().encode(&mut buf);
+    alloy_rlp::encode_list::<_, Bytes48>(cells.commitments(), &mut buf);
+    alloy_rlp::encode_list::<_, Bytes48>(cells.proofs(), &mut buf);
+    alloy_rlp::encode_list::<_, Cell>(cells.cells(), &mut buf);
+    buf
+}
+
+// Decodes the `rlp([mask, commitments, proofs, cells])` written by [`encode_cells`] after the tag.
+fn decode_cells(buf: &mut &[u8]) -> alloy_rlp::Result<BlobTransactionCellSidecar> {
+    let mut fields = Header::decode_bytes(buf, true)?;
+    let mask = BlobCellMask::from_bits(Decodable::decode(&mut fields)?);
+    let sidecar = BlobTransactionCellSidecar::new(
+        Decodable::decode(&mut fields)?,
+        Decodable::decode(&mut fields)?,
+        Decodable::decode(&mut fields)?,
+        mask,
+    )
+    .ok_or(alloy_rlp::Error::Custom("cell sidecar counts do not match"))?;
+    if !fields.is_empty() {
+        return Err(alloy_rlp::Error::ListLengthMismatch { expected: 0, got: fields.len() })
+    }
+    Ok(sidecar)
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_consensus::BlobTransactionSidecar;
     use alloy_eips::{
-        eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
+        eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2},
         eip7594::{
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
 
     use super::*;
+    use crate::blobstore::cells::tests::{fixture, subset};
+    use alloy_primitives::{b256, hex, keccak256};
+    use reth_concurrency::sync::time::Instant;
     use std::sync::atomic::Ordering;
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        (store, dir)
+    }
+
+    // A store that caches no full sidecars, so reads go to disk.
+    fn tmp_uncached_store() -> (DiskFileBlobStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DiskFileBlobStoreConfig::default().with_max_cached_entries(0);
+        let store = DiskFileBlobStore::open(dir.path(), config).unwrap();
         (store, dir)
     }
 
@@ -884,7 +1329,18 @@ mod tests {
         (BlobTransactionSidecarVariant::Eip7594(sidecar), versioned_hash, expected)
     }
 
-    #[test]
+    // One cell of the blob in `eip7594_single_blob_sidecar`, with its placeholder proofs.
+    fn single_cell_sidecar() -> BlobTransactionCellSidecar {
+        BlobTransactionCellSidecar::new(
+            vec![Bytes48::default()],
+            vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+            vec![Cell::default()],
+            BlobCellMask::from_bits(1),
+        )
+        .unwrap()
+    }
+
+    #[reth_concurrency::test]
     fn disk_insert_all_get_all() {
         let (store, _dir) = tmp_store();
 
@@ -922,7 +1378,95 @@ mod tests {
         assert_eq!(store.inner.size_tracker.num_blobs.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn disk_readmitted_sample_replaces_queued_cells() {
+        let (store, _dir) = tmp_store();
+        let hash = TxHash::random();
+        let old_mask = BlobCellMask::from_bits(1);
+        let new_mask = BlobCellMask::from_bits(2 | 4);
+        let sample = subset(new_mask);
+        let expected = sample.matching_cells(new_mask).unwrap();
+        let expected_size = encode_cells(&sample).len();
+
+        store.insert_cells(hash, subset(old_mask)).unwrap();
+        store.delete(hash).unwrap();
+        store.insert_cells(hash, sample).unwrap();
+
+        assert_eq!(store.get_cells(hash, old_mask).unwrap(), None);
+        assert_eq!(store.cleanup().delete_succeed, 0);
+        assert_eq!(store.get_cells(hash, new_mask).unwrap(), Some(expected));
+        assert_eq!(store.blobs_len(), 1);
+        assert_eq!(store.data_size_hint(), Some(expected_size));
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_skips_sample_files() {
+        let (store, _dir) = tmp_store();
+        let tx = TxHash::random();
+        store.insert_cells(tx, subset(BlobCellMask::from_bits(1))).unwrap();
+        // A read would fail to decode the file.
+        fs::write(store.inner.blob_disk_file(tx), b"garbage").unwrap();
+
+        assert_eq!(store.get(tx).unwrap(), None);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_readmitted_sample_preserves_queued_full_sidecar() {
+        let (store, _dir) = tmp_uncached_store();
+        let (full, _, _) = eip7594_single_blob_sidecar();
+        let tx = TxHash::random();
+        store.insert(tx, full.clone().into()).unwrap();
+        store.delete(tx).unwrap();
+        store.insert_cells(tx, single_cell_sidecar()).unwrap();
+
+        assert_eq!(store.cleanup().delete_succeed, 0);
+        assert_eq!(store.get(tx).unwrap().as_deref(), Some(&full));
+        assert_eq!(store.blobs_len(), 1);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_readmitted_full_sidecar_replaces_queued_sample() {
+        let (store, _dir) = tmp_uncached_store();
+        let (full, _, _) = eip7594_single_blob_sidecar();
+        let (tx, other) = (TxHash::random(), TxHash::random());
+        for tx in [tx, other] {
+            store.insert_cells(tx, single_cell_sidecar()).unwrap();
+            store.delete(tx).unwrap();
+        }
+        store.insert(tx, full.clone().into()).unwrap();
+        store.insert_all(vec![(other, full.clone().into())]).unwrap();
+
+        assert_eq!(store.cleanup().delete_succeed, 0);
+        for tx in [tx, other] {
+            assert_eq!(store.get(tx).unwrap().as_deref(), Some(&full));
+        }
+        assert_eq!(store.blobs_len(), 2);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_queued_deletions_count_until_cleanup() {
+        let (store, _dir) = tmp_store();
+        assert_eq!(store.blobs_len(), 0);
+
+        let blobs = rng_blobs(2);
+        let hashes = blobs.iter().map(|(tx, _)| *tx).collect::<Vec<_>>();
+        store.insert_all(wrapped_blobs(blobs)).unwrap();
+
+        // queued deletions keep the blobs counted, so the store isn't reported empty before
+        // cleanup ran
+        store.delete_all(vec![hashes[0]]).unwrap();
+        assert_eq!(store.blobs_len(), 2);
+
+        store.cleanup();
+        assert_eq!(store.blobs_len(), 1);
+
+        // the removed blob is still cached, so it can be queued again
+        store.delete(hashes[0]).unwrap();
+        store.cleanup();
+        assert_eq!(store.blobs_len(), 1);
+    }
+
+    #[reth_concurrency::test]
     fn disk_insert_and_retrieve() {
         let (store, _dir) = tmp_store();
 
@@ -934,7 +1478,7 @@ mod tests {
         assert_eq!(retrieved_blob, blob);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_delete_blob() {
         let (store, _dir) = tmp_store();
 
@@ -957,7 +1501,43 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn disk_cleanup_drops_computed_cells() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let tx = B256::random();
+        store.insert(tx, sidecar.into()).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        store.get_cells(tx, BlobCellMask::from_bits(1 << 100)).unwrap().unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_cells_past_the_budget_skips_the_read() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let (tx, cached) = (B256::random(), B256::random());
+        store.insert(tx, sidecar.clone().into()).unwrap();
+        store.insert(cached, sidecar.into()).unwrap();
+        let parity = BlobCellMask::from_bits(1 << 100);
+        let cells = store.get_cells(cached, parity).unwrap();
+        assert!(cells.is_some());
+        store.clear_cache();
+
+        assert!(store.inner.computed.cache.lock().spend(Instant::now(), 10_000));
+        assert_eq!(store.get_cells(tx, parity).unwrap(), None);
+        assert!(!store.is_cached(&tx));
+        // Cached cells and data columns cost no computation, so they're still read.
+        assert_eq!(store.get_cells(cached, parity).unwrap(), cells);
+        assert!(store.get_cells(tx, BlobCellMask::DATA_COLUMNS).unwrap().is_some());
+        assert!(store.is_cached(&tx));
+    }
+
+    #[reth_concurrency::test]
     fn disk_insert_all_and_delete_all() {
         let (store, _dir) = tmp_store();
 
@@ -985,7 +1565,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_all_blobs() {
         let (store, _dir) = tmp_store();
 
@@ -1002,7 +1582,7 @@ mod tests {
         store.cleanup();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_exact_blobs_success() {
         let (store, _dir) = tmp_store();
 
@@ -1016,7 +1596,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_exact_blobs_failure() {
         let (store, _dir) = tmp_store();
 
@@ -1030,7 +1610,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_data_size_hint() {
         let (store, _dir) = tmp_store();
         assert_eq!(store.data_size_hint(), Some(0));
@@ -1040,7 +1620,7 @@ mod tests {
         assert!(store.data_size_hint().unwrap() > 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_cleanup_stat() {
         let (store, _dir) = tmp_store();
 
@@ -1054,7 +1634,7 @@ mod tests {
         assert_eq!(stat.delete_failed, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_blobs_v3_returns_partial_results() {
         let (store, _dir) = tmp_store();
 
@@ -1071,7 +1651,7 @@ mod tests {
         assert_eq!(v3, vec![Some(expected), None]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_has_blobs_returns_ordered_availability() {
         let (store, _dir) = tmp_store();
 
@@ -1082,7 +1662,7 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&request).unwrap(), vec![false, true, true]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_blobs_v4_returns_requested_cells() {
         let (store, _dir) = tmp_store();
 
@@ -1103,7 +1683,7 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_blobs_v3_can_fallback_to_disk() {
         let (store, _dir) = tmp_store();
 
@@ -1115,7 +1695,7 @@ mod tests {
         assert_eq!(v3, vec![Some(expected)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_has_blobs_can_fallback_to_disk() {
         let (store, _dir) = tmp_store();
 
@@ -1126,7 +1706,7 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_has_blobs_ignores_stale_index_entries() {
         let (store, _dir) = tmp_store();
 
@@ -1141,7 +1721,21 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![false]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn disk_get_without_blobs_can_fallback_to_disk() {
+        let (store, _dir) = tmp_store();
+
+        let tx_hash = TxHash::random();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let expected = sidecar.as_eip7594().map(without_blobs);
+        store.insert(tx_hash, sidecar.into()).unwrap();
+        store.clear_cache();
+
+        assert_eq!(store.get_without_blobs(tx_hash).unwrap(), expected);
+        assert!(store.is_cached(&tx_hash));
+    }
+
+    #[reth_concurrency::test]
     fn disk_get_blobs_v4_can_fallback_to_disk() {
         let (store, _dir) = tmp_store();
 
@@ -1157,7 +1751,7 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default())]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_get_cells_can_fallback_to_disk() {
         let (store, _dir) = tmp_store();
 
@@ -1182,7 +1776,7 @@ mod tests {
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disk_double_cleanup_no_failure() {
         let (store, _dir) = tmp_store();
 
@@ -1206,5 +1800,262 @@ mod tests {
         let stat2 = store.cleanup();
         assert_eq!(stat2.delete_succeed, 5);
         assert_eq!(stat2.delete_failed, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cell_files_are_tagged_and_cleaned_up() {
+        let (store, _dir) = tmp_store();
+        let tx = TxHash::random();
+        let cells = single_cell_sidecar();
+        store.insert_cells(tx, cells.clone()).unwrap();
+        let file = fs::read(store.inner.blob_disk_file(tx)).unwrap();
+        assert_eq!(file, encode_cells(&cells));
+
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.inner.cell_sidecars.read().is_empty());
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_blobs_v3_does_not_cache_disk_reads() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+        let tx = TxHash::random();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.clear_cache();
+
+        assert_eq!(
+            store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+            vec![Some(expected)]
+        );
+        assert!(!store.is_cached(&tx));
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cells_keep_the_index_on_a_full_blob() {
+        let (store, _dir) = tmp_uncached_store();
+        let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+        store.insert(TxHash::random(), sidecar.into()).unwrap();
+        // Another transaction keeps one cell of the same blob.
+        store.insert_cells(TxHash::random(), single_cell_sidecar()).unwrap();
+
+        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+        assert_eq!(
+            store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+            vec![Some(expected)]
+        );
+    }
+
+    #[reth_concurrency::test]
+    fn disk_failed_cell_write_is_not_recorded() {
+        let (store, dir) = tmp_store();
+        fs::remove_dir_all(dir.path()).unwrap();
+        let tx = TxHash::random();
+
+        let Err(BlobStoreError::Other(err)) = store.insert_cells(tx, single_cell_sidecar()) else {
+            panic!("expected a write error")
+        };
+        assert!(matches!(
+            err.downcast_ref::<DiskFileBlobStoreError>(),
+            Some(DiskFileBlobStoreError::WriteFile(failed, _, _)) if *failed == tx
+        ));
+        assert!(store.inner.cell_sidecars.read().is_empty());
+        assert_eq!(store.blobs_len(), 0);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_failed_replacement_keeps_the_cell_file() {
+        let (store, _dir) = tmp_uncached_store();
+        let (sidecar, versioned_hash, _) = eip7594_single_blob_sidecar();
+        let tx = TxHash::random();
+        let cells = single_cell_sidecar();
+        store.insert_cells(tx, cells.clone()).unwrap();
+        let cell_mask = BlobCellMask::from_bits(1);
+
+        // A directory at the staging path fails the write, even when run as root.
+        fs::create_dir(store.inner.blob_disk_file(tx).with_extension("tmp")).unwrap();
+        let result = store.insert(tx, sidecar.into());
+
+        let Err(BlobStoreError::Other(err)) = result else { panic!("expected a write error") };
+        assert!(matches!(
+            err.downcast_ref::<DiskFileBlobStoreError>(),
+            Some(DiskFileBlobStoreError::WriteFile(failed, _, _)) if *failed == tx
+        ));
+        assert_eq!(store.get_cells(tx, cell_mask).unwrap(), cells.matching_cells(cell_mask));
+        // The full sidecar was indexed, but the cells cannot rebuild its blob.
+        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![false]);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cells_are_stored_over_a_deleted_cached_sidecar() {
+        let (store, _dir) = tmp_store();
+        // A legacy sidecar, which has no body to serve without blobs.
+        let (tx, sidecar) = rng_blobs(1).pop().unwrap();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.is_cached(&tx));
+
+        let cells = single_cell_sidecar();
+        store.insert_cells(tx, cells.clone()).unwrap();
+        // The stale cache entry doesn't hide the cells.
+        assert_eq!(store.get_without_blobs(tx).unwrap(), Some(cells.without_blobs()));
+        // The cells outlive the eviction of the deleted sidecar.
+        store.clear_cache();
+        let cell_mask = BlobCellMask::from_bits(1);
+        assert_eq!(store.get_cells(tx, cell_mask).unwrap(), cells.matching_cells(cell_mask));
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_without_blobs_skips_cells() {
+        let (store, _dir) = tmp_store();
+        let tx = TxHash::random();
+        // A deleted full sidecar stays cached after cleanup.
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.is_cached(&tx));
+        // The top columns, so the mask is encoded in full.
+        let cells = subset(BlobCellMask::from_bits(0b11 << 126));
+        store.insert_cells(tx, cells.clone()).unwrap();
+        // Matches the commitments and proofs of the whole decoded file.
+        let Ok(Some(StoredSidecar::Cells(stored))) = store.inner.read_one(tx) else { panic!() };
+        let expected = Some(stored.without_blobs());
+        assert_eq!(expected, Some(cells.without_blobs()));
+        assert_eq!(store.get_without_blobs(tx).unwrap(), expected);
+
+        // Without its cells the file can't be decoded, but serving it without blobs still works.
+        let path = store.inner.blob_disk_file(tx);
+        let range = store.inner.cell_sidecars.read()[&tx].without_blobs.clone();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(range.end as u64).unwrap();
+        assert!(matches!(
+            store.inner.read_one(tx),
+            Err(BlobStoreError::DecodeError(alloy_rlp::Error::InputTooShort))
+        ));
+        assert_eq!(store.get_without_blobs(tx).unwrap(), expected);
+
+        // A misplaced range fails to decode instead of serving other bytes.
+        store.inner.cell_sidecars.write().get_mut(&tx).unwrap().without_blobs =
+            range.start - 1..range.end;
+        assert!(matches!(
+            store.get_without_blobs(tx),
+            Err(BlobStoreError::DecodeError(alloy_rlp::Error::UnexpectedString))
+        ));
+
+        // A missing file is no sidecar, as for whole-file reads, even with a stale cache entry.
+        fs::remove_file(&path).unwrap();
+        assert!(store.inner.cell_sidecars.read().contains_key(&tx));
+        assert_eq!(store.get_without_blobs(tx).unwrap(), None);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_has_blobs_ignores_index_entries_of_cell_files() {
+        let (store, _dir) = tmp_uncached_store();
+        let (sidecar, versioned_hash, _) = eip7594_single_blob_sidecar();
+        let tx = TxHash::random();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.delete(tx).unwrap();
+        store.cleanup();
+        // The index still points to `tx`, which comes back with one cell.
+        store.insert_cells(tx, single_cell_sidecar()).unwrap();
+
+        assert_eq!(store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(), vec![None]);
+        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![false]);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_blobs_v3_rebuilds_a_shared_blob_once() {
+        let (store, _dir) = tmp_store();
+        let (_, all) = fixture();
+        let hash = all.versioned_hashes().next().unwrap();
+        let half = subset(BlobCellMask::from_bits(u128::MAX / 3));
+        store.insert_cells(B256::random(), half.clone()).unwrap();
+        store.insert_cells(B256::random(), half).unwrap();
+
+        assert!(store.get_by_versioned_hashes_v3(&[hash]).unwrap()[0].is_some());
+        assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
+    }
+
+    #[test]
+    fn cell_sidecar_encoding_round_trips_and_is_pinned() {
+        let kept = subset(BlobCellMask::from_bits(0b1011));
+        let file = encode_cells(&kept);
+        assert!(
+            matches!(StoredSidecar::decode(&file), Ok(StoredSidecar::Cells(cells)) if cells == kept)
+        );
+        // Blob files already on disk use this format, so changing it must be deliberate.
+        let encoded = &file[1..];
+        assert_eq!(encoded.len(), 24960);
+        // `list(24957 bytes) || mask 0b1011 || list(2 commitments)`, then the proofs and cells.
+        assert_eq!(encoded[..6], hex!("f9617d0bf862"));
+        assert_eq!(
+            keccak256(encoded),
+            b256!("0x742b1fe64f3373584a06565e19373be52a44f3790489650a35ba3b6b2f96a992")
+        );
+
+        // Encodes the fields of `kept` with `cells` in place of its cells, followed by `trailing`.
+        let file_with = |cells: &[Cell], trailing: &[u8]| {
+            let mut fields = Vec::new();
+            kept.mask().bits().encode(&mut fields);
+            alloy_rlp::encode_list::<_, Bytes48>(kept.commitments(), &mut fields);
+            alloy_rlp::encode_list::<_, Bytes48>(kept.proofs(), &mut fields);
+            alloy_rlp::encode_list::<_, Cell>(cells, &mut fields);
+            fields.extend_from_slice(trailing);
+            let mut file = vec![CELL_SIDECAR_TAG];
+            Header { list: true, payload_length: fields.len() }.encode(&mut file);
+            file.extend(fields);
+            file
+        };
+        assert_eq!(file_with(kept.cells(), &[]), file);
+        assert_eq!(
+            StoredSidecar::decode(&file_with(kept.cells(), &[alloy_rlp::EMPTY_STRING_CODE])).err(),
+            Some(alloy_rlp::Error::ListLengthMismatch { expected: 0, got: 1 })
+        );
+        assert_eq!(
+            StoredSidecar::decode(&file_with(&kept.cells()[1..], &[])).err(),
+            Some(alloy_rlp::Error::Custom("cell sidecar counts do not match"))
+        );
+    }
+
+    #[reth_concurrency::test]
+    fn disk_deleted_duplicate_keeps_shared_blob() {
+        for batched in [false, true] {
+            let (store, _dir) = tmp_uncached_store();
+            let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+            let (surviving, deleted) = (TxHash::random(), TxHash::random());
+            let txs = vec![(surviving, sidecar.clone()), (deleted, sidecar)];
+            if batched {
+                store.insert_all(wrapped_blobs(txs)).unwrap();
+            } else {
+                for (tx, sidecar) in txs {
+                    store.insert(tx, sidecar.into()).unwrap();
+                }
+            }
+
+            // Deleting the newest transaction with the blob must not hide the surviving one.
+            store.delete(deleted).unwrap();
+            store.cleanup();
+            assert_eq!(
+                store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+                vec![Some(expected)]
+            );
+            assert_eq!(
+                store
+                    .get_by_versioned_hashes_v4(&[versioned_hash], BlobCellMask::from_bits(1))
+                    .unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![Some(Cell::default())],
+                    proofs: vec![Some(Bytes48::default())],
+                })]
+            );
+            assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+
+            // `cleanup` drops the deleted transaction but keeps one whose file exists again.
+            store.inner.unindex_deleted(B256Set::from_iter([surviving]));
+            let indexed =
+                store.inner.versioned_hashes_to_txhash.lock().get(&versioned_hash).cloned();
+            assert_eq!(indexed.unwrap().as_slice(), [surviving]);
+        }
     }
 }

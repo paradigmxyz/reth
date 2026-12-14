@@ -18,6 +18,10 @@ use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
 use tracing::info;
 
 fn main() {
+    reth_concurrency::Runtime::new().run(run);
+}
+
+fn run() {
     // Ethereum does not use account extensions, so refuse to run a binary that was built with
     // them, for example through feature unification.
     if let Err(err) = reth_primitives_traits::ensure_no_account_extensions() {
@@ -38,6 +42,9 @@ fn main() {
     }
 
     reth_cli_util::sigsegv_handler::install();
+
+    reth_node_core::version::try_init_version_metadata(reth_node_core::reth_version_metadata!())
+        .expect("version metadata is set once, before anything reads it");
 
     // Enable backtraces unless a RUST_BACKTRACE value has already been explicitly provided.
     if std::env::var_os("RUST_BACKTRACE").is_none() {

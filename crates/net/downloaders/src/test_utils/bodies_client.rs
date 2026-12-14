@@ -1,4 +1,5 @@
 use alloy_primitives::{map::B256Map, B256};
+use reth_concurrency::sync::atomic::{AtomicU64, Ordering};
 use reth_ethereum_primitives::BlockBody;
 use reth_network_p2p::{
     bodies::client::{BodiesClient, BodiesFut},
@@ -6,15 +7,7 @@ use reth_network_p2p::{
     priority::Priority,
 };
 use reth_network_peers::PeerId;
-use std::{
-    fmt::Debug,
-    ops::RangeInclusive,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{fmt::Debug, ops::RangeInclusive, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 /// A [`BodiesClient`] for testing.
@@ -25,6 +18,7 @@ pub struct TestBodiesClient {
     max_batch_size: Option<usize>,
     times_requested: AtomicU64,
     empty_response_mod: Option<u64>,
+    bad_messages: AtomicU64,
 }
 
 impl TestBodiesClient {
@@ -54,22 +48,25 @@ impl TestBodiesClient {
         self.times_requested.load(Ordering::Relaxed)
     }
 
+    /// Returns how often the client was reported for a bad message.
+    pub(crate) fn bad_messages(&self) -> u64 {
+        self.bad_messages.load(Ordering::Relaxed)
+    }
+
     /// Returns whether or not the client should respond with an empty response.
     ///
     /// This will only return true if `empty_response_mod` is `Some`, and `times_requested %
     /// empty_response_mod == 0`.
     pub(crate) fn should_respond_empty(&self) -> bool {
-        if let Some(empty_response_mod) = self.empty_response_mod {
+        self.empty_response_mod.is_some_and(|empty_response_mod| {
             self.times_requested.load(Ordering::Relaxed).is_multiple_of(empty_response_mod)
-        } else {
-            false
-        }
+        })
     }
 }
 
 impl DownloadClient for TestBodiesClient {
     fn report_bad_message(&self, _peer_id: PeerId) {
-        // noop
+        self.bad_messages.fetch_add(1, Ordering::Relaxed);
     }
 
     fn num_connected_peers(&self) -> usize {
@@ -100,7 +97,10 @@ impl BodiesClient for TestBodiesClient {
             }
 
             if should_delay {
-                tokio::time::sleep(Duration::from_millis((hashes[0][0] % 100) as u64)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(
+                    (hashes[0][0] % 100) as u64,
+                ))
+                .await;
             }
 
             let bodies = &mut *bodies.lock().await;

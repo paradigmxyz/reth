@@ -3,6 +3,7 @@
 use clap::Parser;
 use futures::FutureExt;
 use reth_cli_util::{get_secret_key, load_secret_key::rng_secret_key};
+use reth_concurrency::_async::select;
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
 use reth_discv5::{
     discv5::{self, Event, ListenConfig},
@@ -18,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio::{net::UdpSocket, select};
+use tokio::net::UdpSocket;
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
@@ -111,7 +112,7 @@ impl Command {
             log_discv5_enr(&discv5);
 
             // A dedicated task forwards discv4 frames to their ingress and logs discv5 sessions.
-            let forwarder = tokio::spawn(
+            let forwarder = reth_concurrency::_async::spawn(
                 async move {
                     while let Some(event) = updates.recv().await {
                         match event {
@@ -267,7 +268,10 @@ impl Command {
                 AnyNode::Enr(enr) => {
                     let record = self.enr_endpoint(enr, nat)?;
                     seeds.enr_records.push(record);
-                    seeds.enrs.push(EnrCombinedKeyWrapper::from(enr.clone()).0);
+                    let EnrCombinedKeyWrapper(enr) = enr.clone().try_into().map_err(|err| {
+                        eyre::eyre!("--bootnodes entry has an invalid ENR ({err}): {node}")
+                    })?;
+                    seeds.enrs.push(enr);
                     record
                 }
                 node => eyre::bail!(
@@ -542,7 +546,7 @@ mod tests {
         ]);
         let nat = command.resolved_nat().unwrap();
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
-        let sk = SecretKey::from_byte_array(&[1u8; 32]).unwrap();
+        let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
         let (enr, _, _, _) = build_local_enr(&sk, &config);
 
@@ -564,7 +568,7 @@ mod tests {
         ]);
         let nat = command.resolved_nat().unwrap();
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
-        let sk = SecretKey::from_byte_array(&[1u8; 32]).unwrap();
+        let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
         let (enr, _, _, _) = build_local_enr(&sk, &config);
 
@@ -586,7 +590,7 @@ mod tests {
         ]);
         let nat = command.resolved_nat().unwrap();
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
-        let sk = SecretKey::from_byte_array(&[1u8; 32]).unwrap();
+        let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
         let (enr, _, _, _) = build_local_enr(&sk, &config);
 
@@ -613,7 +617,7 @@ mod tests {
         assert_eq!(nat.advertised_ips, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_socket_binds_both_families_on_one_port() {
         // A v4 and a v6 socket must bind the SAME port (V6ONLY prevents the clash). The probes
         // skip single-stack hosts; past them, a regressed V6ONLY must fail loudly.
@@ -900,7 +904,7 @@ mod tests {
 
         let canonical =
             Enr::builder().ip6("2001:db8::9".parse().unwrap()).udp6(30303).build(&sk).unwrap();
-        let canonical = EnrCombinedKeyWrapper::from(canonical).0;
+        let canonical = EnrCombinedKeyWrapper::try_from(canonical).unwrap().0;
         assert!(discv5_contactable(&canonical, false, true));
     }
 
@@ -926,7 +930,7 @@ mod tests {
         ]);
         let nat = command.resolved_nat().unwrap();
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
-        let sk = SecretKey::from_byte_array(&[1u8; 32]).unwrap();
+        let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
         let (enr, _, _, _) = build_local_enr(&sk, &config);
 

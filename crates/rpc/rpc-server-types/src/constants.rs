@@ -1,3 +1,4 @@
+use reth_concurrency::sync::thread;
 use std::{cmp::max, time::Duration};
 
 /// The default port for the http server
@@ -11,6 +12,12 @@ pub const DEFAULT_AUTH_PORT: u16 = 8551;
 
 /// The default maximum block range allowed to filter
 pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 100_000;
+
+/// The default maximum number of filters that can be installed at the same time.
+pub const DEFAULT_MAX_ACTIVE_FILTERS: usize = 10_000;
+
+/// The default maximum number of addresses or alternatives in one log-filter topic position.
+pub const DEFAULT_MAX_LOG_FILTER_VALUES: usize = 1_000;
 
 /// The default maximum of logs in a single response.
 pub const DEFAULT_MAX_LOGS_PER_RESPONSE: usize = 20_000;
@@ -39,7 +46,7 @@ pub fn default_max_tracing_requests() -> usize {
     // We reserve 2 cores for the rest of the system
     const RESERVED: usize = 2;
 
-    std::thread::available_parallelism()
+    thread::available_parallelism()
         .map_or(25, |cpus| max(cpus.get().saturating_sub(RESERVED), RESERVED))
 }
 
@@ -55,8 +62,24 @@ pub const DEFAULT_ENGINE_API_IPC_ENDPOINT: &str = "/tmp/reth_engine_api.ipc";
 /// The default limit for blocks count in `eth_simulateV1`.
 pub const DEFAULT_MAX_SIMULATE_BLOCKS: u64 = 256;
 
+/// The default maximum number of calls in a single `eth_callMany`, `trace_callMany` or
+/// `debug_traceCallMany` request.
+pub const DEFAULT_MAX_CALL_MANY_CALLS: usize = 1024;
+
+/// The default timeout of an `eth_callMany`, `trace_callMany` or `debug_traceCallMany` request,
+/// matching geth's `eth_call` timeout. It starts with the request's first call, and no call
+/// starts after it expires.
+pub const DEFAULT_CALL_MANY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The default maximum number of total storage slots for `eth_getStorageValues`.
 pub const DEFAULT_MAX_STORAGE_VALUES_SLOTS: usize = 1024;
+
+/// The default maximum number of storage slots (and, for multi-proofs, targets) accepted by a
+/// single `eth_getProof` or multi-proof request.
+///
+/// Bounds the work a request holds a proof permit for, since proof node selection scales with
+/// the number of requested slots.
+pub const DEFAULT_MAX_PROOF_SLOTS: usize = 1024;
 
 /// The default eth historical proof window.
 pub const DEFAULT_ETH_PROOF_WINDOW: u64 = 0;
@@ -71,6 +94,13 @@ pub const MAX_ETH_PROOF_WINDOW: u64 = 28 * 24 * 60 * 60 / 2;
 /// Default timeout for send raw transaction sync in seconds.
 pub const RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS: Duration = Duration::from_secs(30);
 
+/// Maximum nesting depth of a `mev_simBundle` bundle, counting the top-level bundle as 1.
+pub const MAX_SIM_BUNDLE_DEPTH: usize = 5;
+
+/// Maximum number of items in a `mev_simBundle` bundle. RPC decoding counts the items of all
+/// nested bodies together, and the handler checks each body on its own.
+pub const MAX_SIM_BUNDLE_ITEMS: usize = 50;
+
 /// GPO specific constants
 pub mod gas_oracle {
     use alloy_primitives::U256;
@@ -81,7 +111,8 @@ pub mod gas_oracle {
     /// The default maximum number of blocks to use for the gas price oracle.
     pub const MAX_HEADER_HISTORY: u64 = 1024;
 
-    /// The default maximum number of allowed reward percentiles
+    /// The default maximum number of allowed reward percentiles, and the fixed cap
+    /// `eth_feeHistory` applies while decoding them.
     pub const MAX_REWARD_PERCENTILE_COUNT: u64 = 100;
 
     /// Number of recent blocks to check for gas price
@@ -133,9 +164,6 @@ pub mod cache {
 
     /// Default cache size for the receipts cache: 500 blocks' receipts.
     pub const DEFAULT_RECEIPT_CACHE_MAX_LEN: u32 = 500;
-
-    /// Legacy default for the no-op RPC header cache option.
-    pub const DEFAULT_HEADER_CACHE_MAX_LEN: u32 = 1000;
 
     /// Default cache size for the EVM BAL cache: 1000 block access lists.
     pub const DEFAULT_BAL_CACHE_MAX_LEN: u32 = 1000;

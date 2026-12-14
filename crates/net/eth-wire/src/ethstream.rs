@@ -7,23 +7,26 @@
 use crate::{
     errors::{EthHandshakeError, EthStreamError},
     handshake::EthereumEthHandshake,
-    message::{EthBroadcastMessage, MAX_MESSAGE_SIZE, TX_MEMORY_BUDGET_MULTIPLIER},
+    message::{EthBroadcastMessage, MessageError, MAX_MESSAGE_SIZE, TX_MEMORY_BUDGET_MULTIPLIER},
     p2pstream::HANDSHAKE_TIMEOUT,
     CanDisconnect, DisconnectReason, EthMessage, EthNetworkPrimitives, EthVersion, ProtocolMessage,
     UnifiedStatus,
 };
 use alloy_primitives::bytes::{Bytes, BytesMut};
+use alloy_rlp::{Decodable, Header};
 use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
 use reth_ethereum_forks::ForkFilter;
+use reth_primitives_traits::BlockBody;
 use std::{
+    collections::BTreeMap,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::timeout;
 use tokio_stream::Stream;
 use tracing::{debug, trace};
 
@@ -100,6 +103,10 @@ where
     }
 }
 
+/// Multiplier on the max message size that bounds the decoded transactions or receipts of a
+/// response, leaving room for full-size responses of the smallest valid transactions.
+const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
+
 /// Contains eth protocol specific logic for processing messages
 #[derive(Debug)]
 pub struct EthStreamInner<N> {
@@ -110,6 +117,13 @@ pub struct EthStreamInner<N> {
     /// When true, `NewBlock` (0x07) and `NewBlockHashes` (0x01) messages are rejected before RLP
     /// decoding to avoid any memory impact for non-PoW networks.
     reject_block_announcements: bool,
+    /// Responses the remote owes for requests encoded by [`Self::encode_message`], keyed by
+    /// request id.
+    ///
+    /// [`Self::decode_message`] only decodes a response that answers one of these requests, and
+    /// removes the entry when it does. The map is therefore bounded by the requests the owner
+    /// keeps in flight.
+    pending_responses: BTreeMap<u64, PendingResponse>,
     _pd: std::marker::PhantomData<N>,
 }
 
@@ -128,6 +142,7 @@ where
             version,
             max_message_size,
             reject_block_announcements: false,
+            pending_responses: BTreeMap::new(),
             _pd: std::marker::PhantomData,
         }
     }
@@ -138,6 +153,12 @@ where
         self.version
     }
 
+    /// Returns the maximum allowed size of an incoming message.
+    #[inline]
+    pub const fn max_message_size(&self) -> usize {
+        self.max_message_size
+    }
+
     /// Sets whether to reject block announcement messages (`NewBlock`, `NewBlockHashes`) before
     /// RLP decoding.
     pub const fn set_reject_block_announcements(&mut self, reject: bool) {
@@ -145,7 +166,12 @@ where
     }
 
     /// Decodes incoming bytes into an [`EthMessage`].
-    pub fn decode_message(&self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
+    ///
+    /// A response is only decoded if it answers a request sent through [`Self::encode_message`]
+    /// and carries at most as many items as that request asked for, see
+    /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
+    /// [`EthStreamError::ResponseExceedsMemoryBudget`].
+    pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
         }
@@ -156,6 +182,8 @@ where
         {
             return Err(EthStreamError::UnsupportedMessage { message_id: id });
         }
+
+        self.take_pending_response(&bytes)?;
 
         let msg = match ProtocolMessage::decode_message_with_tx_memory_budget(
             self.version,
@@ -188,12 +216,80 @@ where
     /// Encodes an [`EthMessage`] to bytes.
     ///
     /// Validates that Status messages are not sent after handshake, enforcing protocol rules.
-    pub fn encode_message(&self, item: EthMessage<N>) -> Result<Bytes, EthStreamError> {
+    /// Requests are recorded so that [`Self::decode_message`] accepts their responses.
+    pub fn encode_message(&mut self, item: EthMessage<N>) -> Result<Bytes, EthStreamError> {
         if matches!(item, EthMessage::Status(_)) {
             return Err(EthStreamError::EthHandshakeError(EthHandshakeError::StatusNotInHandshake));
         }
 
+        if let Some((request_id, response)) = PendingResponse::for_request(&item) {
+            self.pending_responses.insert(request_id, response);
+        }
+
         Ok(Bytes::from(alloy_rlp::encode(ProtocolMessage::from(item))))
+    }
+
+    /// Consumes the pending request an encoded response answers, without decoding the response's
+    /// items.
+    ///
+    /// Decoding allocates per item, and an item can be a single RLP byte, so a few hundred KiB of
+    /// compressed frame can decode into hundreds of MiB. Responses nobody asked for, and responses
+    /// with more items than requested or allowed by the memory budget, are rejected before any of
+    /// that happens. Messages that are not responses pass through.
+    fn take_pending_response(&mut self, bytes: &[u8]) -> Result<(), EthStreamError> {
+        let mut buf = bytes;
+        let message_id = EthMessageID::decode(&mut buf).map_err(MessageError::from)?;
+        if !matches!(
+            message_id,
+            EthMessageID::BlockHeaders |
+                EthMessageID::BlockBodies |
+                EthMessageID::PooledTransactions |
+                EthMessageID::NodeData |
+                EthMessageID::Receipts |
+                EthMessageID::BlockAccessLists |
+                EthMessageID::Cells
+        ) {
+            return Ok(())
+        }
+
+        // Every response is a list that starts with the request id.
+        let mut payload = Header::decode_bytes(&mut buf, true).map_err(MessageError::from)?;
+        let request_id = u64::decode(&mut payload).map_err(MessageError::from)?;
+
+        let Some(pending) = self
+            .pending_responses
+            .remove(&request_id)
+            .filter(|pending| pending.message_id == message_id)
+        else {
+            return Err(EthStreamError::UnsolicitedResponse { message_id, request_id })
+        };
+
+        // eth/70 receipts carry the `lastBlockIncomplete` flag before the receipt lists.
+        if message_id == EthMessageID::Receipts && self.version >= EthVersion::Eth70 {
+            bool::decode(&mut payload).map_err(MessageError::from)?;
+        }
+
+        if response_exceeds_items(message_id, payload, pending.max_items)
+            .map_err(MessageError::from)?
+        {
+            return Err(EthStreamError::ResponseExceedsRequest {
+                message_id,
+                request_id,
+                max_items: pending.max_items,
+            })
+        }
+
+        if nested_items_exceed_budget::<N>(
+            message_id,
+            payload,
+            self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
+        )
+        .map_err(MessageError::from)?
+        {
+            return Err(EthStreamError::ResponseExceedsMemoryBudget { message_id, request_id })
+        }
+
+        Ok(())
     }
 }
 
@@ -273,6 +369,9 @@ where
     }
 
     /// Sends a raw capability message directly over the stream
+    ///
+    /// Raw messages are not recorded as requests, so the response to an `eth` request sent this
+    /// way is rejected as unsolicited. Send requests as [`EthMessage`]s instead.
     pub fn start_send_raw(&mut self, msg: RawCapabilityMessage) -> Result<(), EthStreamError> {
         self.inner.start_send_unpin(msg.encoded())?;
         Ok(())
@@ -323,9 +422,9 @@ where
             return Err(EthStreamError::EthHandshakeError(EthHandshakeError::StatusNotInHandshake))
         }
 
-        self.project()
-            .inner
-            .start_send(Bytes::from(alloy_rlp::encode(ProtocolMessage::from(item))))?;
+        let this = self.project();
+        let bytes = this.eth.encode_message(item)?;
+        this.inner.start_send(bytes)?;
 
         Ok(())
     }
@@ -353,32 +452,150 @@ where
     }
 }
 
+/// The response the remote owes for a request sent on an [`EthStreamInner`].
+#[derive(Clone, Copy, Debug)]
+struct PendingResponse {
+    /// Message id the response must carry.
+    message_id: EthMessageID,
+    /// Number of items the request asked for, which the response must not exceed.
+    max_items: usize,
+}
+
+impl PendingResponse {
+    /// Returns the request id and the response owed for `msg`, or `None` if it is not a request.
+    fn for_request<N: NetworkPrimitives>(msg: &EthMessage<N>) -> Option<(u64, Self)> {
+        let (request_id, message_id, max_items) = match msg {
+            EthMessage::GetBlockHeaders(req) => (
+                req.request_id,
+                EthMessageID::BlockHeaders,
+                usize::try_from(req.message.limit).unwrap_or(usize::MAX),
+            ),
+            EthMessage::GetBlockBodies(req) => {
+                (req.request_id, EthMessageID::BlockBodies, req.message.0.len())
+            }
+            EthMessage::GetPooledTransactions(req) => {
+                (req.request_id, EthMessageID::PooledTransactions, req.message.0.len())
+            }
+            EthMessage::GetNodeData(req) => {
+                (req.request_id, EthMessageID::NodeData, req.message.0.len())
+            }
+            EthMessage::GetReceipts(req) => {
+                (req.request_id, EthMessageID::Receipts, req.message.0.len())
+            }
+            EthMessage::GetReceipts70(req) => {
+                (req.request_id, EthMessageID::Receipts, req.message.block_hashes.len())
+            }
+            EthMessage::GetBlockAccessLists(req) => {
+                (req.request_id, EthMessageID::BlockAccessLists, req.message.0.len())
+            }
+            EthMessage::GetCells(req) => {
+                (req.request_id, EthMessageID::Cells, req.message.hashes.len())
+            }
+            _ => return None,
+        };
+        Some((request_id, Self { message_id, max_items }))
+    }
+}
+
+/// Returns whether the response payload following the request id holds more than `max_items`
+/// items.
+fn response_exceeds_items(
+    message_id: EthMessageID,
+    mut payload: &[u8],
+    max_items: usize,
+) -> alloy_rlp::Result<bool> {
+    // eth/72 places the hash and cell lists directly after the request id.
+    if message_id == EthMessageID::Cells {
+        return Ok(list_exceeds_items(&mut payload, max_items)? ||
+            list_exceeds_items(&mut payload, max_items)?)
+    }
+    list_exceeds_items(&mut payload, max_items)
+}
+
+/// Returns whether the transactions of a `BlockBodies` response, or the receipts of a `Receipts`
+/// response, would take more than `memory_budget` bytes of inline size once decoded.
+fn nested_items_exceed_budget<N: NetworkPrimitives>(
+    message_id: EthMessageID,
+    mut payload: &[u8],
+    memory_budget: usize,
+) -> alloy_rlp::Result<bool> {
+    let item_size = match message_id {
+        EthMessageID::BlockBodies => size_of::<<N::BlockBody as BlockBody>::Transaction>(),
+        EthMessageID::Receipts => size_of::<N::Receipt>(),
+        _ => return Ok(false),
+    };
+    let mut remaining = memory_budget / item_size;
+    let mut entries = Header::decode_bytes(&mut payload, true)?;
+    while !entries.is_empty() {
+        let mut items = Header::decode_bytes(&mut entries, true)?;
+        if message_id == EthMessageID::BlockBodies {
+            items = Header::decode_bytes(&mut items, true)?;
+        }
+        while !items.is_empty() {
+            if remaining == 0 {
+                return Ok(true)
+            }
+            let header = Header::decode(&mut items)?;
+            // `Header::decode` checked that the payload is in bounds.
+            items = &items[header.payload_length..];
+            remaining -= 1;
+        }
+    }
+    Ok(false)
+}
+
+/// Decodes the header of the RLP list at the front of `buf` and returns whether the list holds
+/// more than `max_items` items, without decoding them.
+///
+/// Advances `buf` past the list.
+pub(crate) fn list_exceeds_items(buf: &mut &[u8], max_items: usize) -> alloy_rlp::Result<bool> {
+    let mut items = Header::decode_bytes(buf, true)?;
+    let mut count = 0;
+    while !items.is_empty() {
+        if count == max_items {
+            return Ok(true)
+        }
+        let header = Header::decode(&mut items)?;
+        // `Header::decode` checked that the payload is in bounds.
+        items = &items[header.payload_length..];
+        count += 1;
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::UnauthedEthStream;
+    use super::{EthStreamInner, UnauthedEthStream, RESPONSE_MEMORY_BUDGET_MULTIPLIER};
     use crate::{
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
         ethstream::RawCapabilityMessage,
         hello::DEFAULT_TCP_PORT,
+        message::RequestPair,
         p2pstream::UnauthedP2PStream,
-        EthMessage, EthStream, EthVersion, HelloMessageWithProtocols, PassthroughCodec,
-        ProtocolVersion, Status, StatusMessage,
+        BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
+        EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
+        HelloMessageWithProtocols, NetworkPrimitives, PassthroughCodec, ProtocolMessage,
+        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage,
     };
     use alloy_chains::NamedChain;
-    use alloy_primitives::{bytes::Bytes, B256, U256};
+    use alloy_consensus::BlockBody;
+    use alloy_primitives::{
+        bytes::{Bytes, BytesMut},
+        B128, B256, U256,
+    };
     use alloy_rlp::Decodable;
     use futures::{SinkExt, StreamExt};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
     use reth_ethereum_forks::{ForkFilter, Head};
     use reth_network_peers::pk2id;
-    use secp256k1::{SecretKey, SECP256K1};
+    use secp256k1::SecretKey;
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::codec::Decoder;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_handshake() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -399,7 +616,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -428,7 +645,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pass_handshake_on_low_td_bitlen() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -449,7 +666,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -478,7 +695,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fail_handshake_on_high_td_bitlen() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -499,7 +716,7 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -536,7 +753,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_cleartext() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
@@ -549,7 +766,7 @@ mod tests {
         );
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -570,11 +787,11 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_ecies() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
-        let server_key = SecretKey::new(&mut rand_08::thread_rng());
+        let server_key = SecretKey::new(&mut rand::rng());
         let test_msg = EthMessage::<EthNetworkPrimitives>::NewBlockHashes(
             vec![
                 BlockHashNumber { hash: B256::random(), number: 5 },
@@ -584,7 +801,7 @@ mod tests {
         );
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
@@ -596,9 +813,9 @@ mod tests {
         });
 
         // create the server pubkey
-        let server_id = pk2id(&server_key.public_key(SECP256K1));
+        let server_id = pk2id(&server_key.public_key());
 
-        let client_key = SecretKey::new(&mut rand_08::thread_rng());
+        let client_key = SecretKey::new(&mut rand::rng());
 
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
         let outgoing = ECIESStream::connect(outgoing, client_key, server_id).await.unwrap();
@@ -610,13 +827,13 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn ethstream_over_p2p() {
         // create a p2p stream and server, then confirm that the two are authed
         // create tcpstream
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
-        let server_key = SecretKey::new(&mut rand_08::thread_rng());
+        let server_key = SecretKey::new(&mut rand::rng());
         let test_msg = EthMessage::<EthNetworkPrimitives>::NewBlockHashes(
             vec![
                 BlockHashNumber { hash: B256::random(), number: 5 },
@@ -642,7 +859,7 @@ mod tests {
         let status_copy = unified_status;
         let fork_filter_clone = fork_filter.clone();
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
@@ -652,7 +869,7 @@ mod tests {
                 client_version: "bitcoind/1.0.0".to_string(),
                 protocols: vec![EthVersion::Eth67.into()],
                 port: DEFAULT_TCP_PORT,
-                id: pk2id(&server_key.public_key(SECP256K1)),
+                id: pk2id(&server_key.public_key()),
             };
 
             let unauthed_stream = UnauthedP2PStream::new(stream);
@@ -668,9 +885,9 @@ mod tests {
         });
 
         // create the server pubkey
-        let server_id = pk2id(&server_key.public_key(SECP256K1));
+        let server_id = pk2id(&server_key.public_key());
 
-        let client_key = SecretKey::new(&mut rand_08::thread_rng());
+        let client_key = SecretKey::new(&mut rand::rng());
 
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
         let sink = ECIESStream::connect(outgoing, client_key, server_id).await.unwrap();
@@ -680,7 +897,7 @@ mod tests {
             client_version: "bitcoind/1.0.0".to_string(),
             protocols: vec![EthVersion::Eth67.into()],
             port: DEFAULT_TCP_PORT,
-            id: pk2id(&client_key.public_key(SECP256K1)),
+            id: pk2id(&client_key.public_key()),
         };
 
         let unauthed_stream = UnauthedP2PStream::new(sink);
@@ -697,7 +914,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn handshake_should_timeout() {
         let genesis = B256::random();
         let fork_filter = ForkFilter::new(Head::default(), genesis, 0, Vec::new());
@@ -718,9 +935,9 @@ mod tests {
 
         let status_clone = unified_status;
         let fork_filter_clone = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             // Delay accepting the connection for longer than the client's timeout period
-            tokio::time::sleep(Duration::from_secs(11)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(11)).await;
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
@@ -751,7 +968,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read_raw_capability() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
@@ -759,7 +976,7 @@ mod tests {
         let test_msg = RawCapabilityMessage { id: 0x1234, payload: Bytes::from(vec![1, 2, 3, 4]) };
 
         let test_msg_clone = test_msg.clone();
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
             let mut stream = EthStream::<_, EthNetworkPrimitives>::new(EthVersion::Eth67, stream);
@@ -786,12 +1003,12 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn status_message_after_handshake_triggers_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
             let mut stream = EthStream::<_, EthNetworkPrimitives>::new(EthVersion::Eth67, stream);
@@ -828,5 +1045,274 @@ mod tests {
         client_stream.send(test_msg).await.unwrap();
 
         handle.await.unwrap();
+    }
+
+    /// Encodes `msg` with its message id, as [`EthStreamInner::decode_message`] receives it.
+    fn encode(msg: EthMessage<EthNetworkPrimitives>) -> BytesMut {
+        alloy_rlp::encode(ProtocolMessage::from(msg)).as_slice().into()
+    }
+
+    fn get_block_access_lists(request_id: u64, hashes: usize) -> EthMessage<EthNetworkPrimitives> {
+        EthMessage::GetBlockAccessLists(RequestPair {
+            request_id,
+            message: GetBlockAccessLists(vec![B256::ZERO; hashes]),
+        })
+    }
+
+    fn block_access_lists(request_id: u64, entries: usize) -> EthMessage<EthNetworkPrimitives> {
+        EthMessage::BlockAccessLists(RequestPair {
+            request_id,
+            message: BlockAccessLists(vec![None; entries]),
+        })
+    }
+
+    #[test]
+    fn unsolicited_response_is_rejected() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+
+        let err = eth.decode_message(encode(block_access_lists(7, 1))).unwrap_err();
+        assert!(matches!(
+            err,
+            EthStreamError::UnsolicitedResponse {
+                message_id: EthMessageID::BlockAccessLists,
+                request_id: 7
+            }
+        ));
+        assert!(err.is_protocol_breach());
+    }
+
+    #[test]
+    fn response_to_sent_request_is_decoded_once() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+        eth.encode_message(get_block_access_lists(7, 2)).unwrap();
+
+        let response = block_access_lists(7, 2);
+        assert_eq!(eth.decode_message(encode(response.clone())).unwrap(), response);
+        assert!(matches!(
+            eth.decode_message(encode(response)).unwrap_err(),
+            EthStreamError::UnsolicitedResponse {
+                message_id: EthMessageID::BlockAccessLists,
+                request_id: 7
+            }
+        ));
+    }
+
+    #[test]
+    fn response_with_more_items_than_requested_is_rejected() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+        eth.encode_message(get_block_access_lists(7, 2)).unwrap();
+
+        let err = eth.decode_message(encode(block_access_lists(7, 3))).unwrap_err();
+        assert!(matches!(
+            err,
+            EthStreamError::ResponseExceedsRequest {
+                message_id: EthMessageID::BlockAccessLists,
+                request_id: 7,
+                max_items: 2
+            }
+        ));
+        assert!(err.is_protocol_breach());
+    }
+
+    #[test]
+    fn response_of_other_type_is_rejected() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+        eth.encode_message(EthMessage::GetBlockBodies(RequestPair {
+            request_id: 7,
+            message: GetBlockBodies(vec![B256::ZERO]),
+        }))
+        .unwrap();
+
+        let response = EthMessage::BlockHeaders(RequestPair {
+            request_id: 7,
+            message: BlockHeaders(Vec::new()),
+        });
+        assert!(matches!(
+            eth.decode_message(encode(response)).unwrap_err(),
+            EthStreamError::UnsolicitedResponse {
+                message_id: EthMessageID::BlockHeaders,
+                request_id: 7
+            }
+        ));
+
+        // The request was consumed, so its proper response is now unsolicited as well.
+        let response = EthMessage::BlockBodies(RequestPair {
+            request_id: 7,
+            message: BlockBodies(Vec::new()),
+        });
+        assert!(matches!(
+            eth.decode_message(encode(response)).unwrap_err(),
+            EthStreamError::UnsolicitedResponse { message_id: EthMessageID::BlockBodies, .. }
+        ));
+    }
+
+    #[test]
+    fn receipts70_response_items_are_receipt_lists() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth70);
+        let request = |request_id| {
+            EthMessage::GetReceipts70(RequestPair {
+                request_id,
+                message: GetReceipts70 {
+                    first_block_receipt_index: 0,
+                    block_hashes: vec![B256::ZERO],
+                },
+            })
+        };
+        let response = |request_id, lists| {
+            EthMessage::Receipts70(RequestPair {
+                request_id,
+                message: Receipts70 {
+                    last_block_incomplete: true,
+                    receipts: vec![Vec::new(); lists],
+                },
+            })
+        };
+
+        eth.encode_message(request(1)).unwrap();
+        assert_eq!(eth.decode_message(encode(response(1, 1))).unwrap(), response(1, 1));
+
+        eth.encode_message(request(2)).unwrap();
+        assert!(matches!(
+            eth.decode_message(encode(response(2, 2))).unwrap_err(),
+            EthStreamError::ResponseExceedsRequest {
+                message_id: EthMessageID::Receipts,
+                request_id: 2,
+                max_items: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn response_exceeding_memory_budget_is_rejected() {
+        const MAX_MESSAGE_SIZE: usize = 10_000;
+        let budget = MAX_MESSAGE_SIZE * RESPONSE_MEMORY_BUDGET_MULTIPLIER;
+
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let max_txs = budget / size_of_val(&tx);
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth69,
+            MAX_MESSAGE_SIZE,
+        );
+        let mut bodies = |request_id, first, second| {
+            eth.encode_message(EthMessage::GetBlockBodies(RequestPair {
+                request_id,
+                message: GetBlockBodies(vec![B256::ZERO; 2]),
+            }))
+            .unwrap();
+            let body = |txs| BlockBody {
+                transactions: vec![tx.clone(); txs],
+                ommers: Vec::new(),
+                withdrawals: None,
+            };
+            let response = EthMessage::BlockBodies(RequestPair {
+                request_id,
+                message: BlockBodies(vec![body(first), body(second)]),
+            });
+            eth.decode_message(encode(response))
+        };
+        // The budget spans all bodies of a response.
+        assert!(bodies(1, max_txs / 2, max_txs - max_txs / 2).is_ok());
+        let err = bodies(2, max_txs / 2 + 1, max_txs - max_txs / 2).unwrap_err();
+        assert!(matches!(
+            err,
+            EthStreamError::ResponseExceedsMemoryBudget {
+                message_id: EthMessageID::BlockBodies,
+                request_id: 2
+            }
+        ));
+        assert!(err.is_protocol_breach());
+
+        let receipt = <EthNetworkPrimitives as NetworkPrimitives>::Receipt::default();
+        let max_receipts = budget / size_of_val(&receipt);
+        for version in [EthVersion::Eth69, EthVersion::Eth70] {
+            let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+                version,
+                MAX_MESSAGE_SIZE,
+            );
+            let mut receipts = |request_id, receipts: usize| {
+                let block_hashes = vec![B256::ZERO];
+                let receipts = vec![vec![receipt.clone(); receipts]];
+                let (request, response) = if version >= EthVersion::Eth70 {
+                    (
+                        EthMessage::GetReceipts70(RequestPair {
+                            request_id,
+                            message: GetReceipts70 { first_block_receipt_index: 0, block_hashes },
+                        }),
+                        EthMessage::Receipts70(RequestPair {
+                            request_id,
+                            message: Receipts70 { last_block_incomplete: false, receipts },
+                        }),
+                    )
+                } else {
+                    (
+                        EthMessage::GetReceipts(RequestPair {
+                            request_id,
+                            message: GetReceipts(block_hashes),
+                        }),
+                        EthMessage::Receipts69(RequestPair {
+                            request_id,
+                            message: Receipts69(receipts),
+                        }),
+                    )
+                };
+                eth.encode_message(request).unwrap();
+                eth.decode_message(encode(response))
+            };
+            assert!(receipts(1, max_receipts).is_ok());
+            assert!(matches!(
+                receipts(2, max_receipts + 1).unwrap_err(),
+                EthStreamError::ResponseExceedsMemoryBudget {
+                    message_id: EthMessageID::Receipts,
+                    request_id: 2
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn cells_response_bounds_hashes_and_cells() {
+        for version in [EthVersion::Eth72, EthVersion::Eth73] {
+            let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(version);
+            let request = |request_id| {
+                EthMessage::GetCells(RequestPair {
+                    request_id,
+                    message: GetCells { hashes: vec![B256::ZERO], cell_mask: B128::ZERO.into() },
+                })
+            };
+            let response = |request_id, hashes, cells| {
+                EthMessage::Cells(RequestPair {
+                    request_id,
+                    message: Cells {
+                        hashes: vec![B256::ZERO; hashes],
+                        cells: vec![Vec::new(); cells],
+                        cell_mask: B128::ZERO.into(),
+                    },
+                })
+            };
+
+            let mut peer = EthStreamInner::<EthNetworkPrimitives>::new(version);
+            // Decode and answer through both ends so version-specific framing is exercised.
+            let wire = eth.encode_message(request(1)).unwrap();
+            assert_eq!(peer.decode_message(wire.into()).unwrap(), request(1));
+            let wire = peer.encode_message(response(1, 1, 1)).unwrap();
+            assert_eq!(eth.decode_message(wire.into()).unwrap(), response(1, 1, 1));
+
+            for (request_id, hashes, cells) in [(2, 2, 1), (3, 1, 2)] {
+                eth.encode_message(request(request_id)).unwrap();
+                let wire = peer.encode_message(response(request_id, hashes, cells)).unwrap();
+                assert!(matches!(
+                    eth.decode_message(wire.into()).unwrap_err(),
+                    EthStreamError::ResponseExceedsRequest {
+                        message_id: EthMessageID::Cells,
+                        max_items: 1,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 }

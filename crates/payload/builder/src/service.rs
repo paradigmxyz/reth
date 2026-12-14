@@ -12,10 +12,14 @@ use alloy_primitives::{BlockTimestamp, B256};
 use alloy_rpc_types::engine::PayloadId;
 use futures_util::{future::FutureExt, Stream, StreamExt};
 use reth_chain_state::CanonStateNotification;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder_primitives::{Events, PayloadBuilderError, PayloadEvents};
 use reth_payload_primitives::{BuiltPayload, PayloadAttributes, PayloadKind, PayloadTypes};
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::NodePrimitives;
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 use std::{
     future::Future,
@@ -128,7 +132,9 @@ impl<T: PayloadTypes> PayloadBuilderHandle<T> {
         input: BuildNewPayload<T::PayloadAttributes>,
     ) -> Receiver<Result<PayloadId, PayloadBuilderError>> {
         let (tx, rx) = oneshot::channel();
-        let span = debug_span!(parent: Span::current(), "payload_job");
+        // Fall back to the caller's span so workers stay attached to the originating Engine API
+        // request when DEBUG spans are filtered out.
+        let span = debug_span!(parent: Span::current(), "payload_job").or_current();
         let _ =
             self.to_service.send(PayloadServiceCommand::BuildNewPayload(input.into(), span, tx));
         rx
@@ -331,7 +337,10 @@ where
         let Some(job) = self.payload_jobs.iter().position(|entry| entry.id == id) else {
             return (None, None)
         };
-        let (fut, keep_alive) = self.payload_jobs[job].job.resolve_kind(kind);
+        // Resolving may spawn empty or fallback build workers that inherit the current span, so
+        // enter the job's span instead of the service task's.
+        let span = self.payload_jobs[job].span.clone();
+        let (fut, keep_alive) = span.in_scope(|| self.payload_jobs[job].job.resolve_kind(kind));
         let payload_timestamp = self.payload_jobs[job].job.payload_timestamp();
 
         let mut resolved_job =
@@ -682,33 +691,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn payload_builder_lease_is_held_until_resolve_finishes() {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let (service, handle) = test_payload_service::<EthEngineTypes>();
-            let service = tokio::spawn(service);
-            let dropped = Arc::new(AtomicBool::new(false));
-            let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
-            let input = BuildNewPayload {
-                attributes: EthPayloadAttributes {
-                    timestamp: 1,
-                    prev_randao: B256::ZERO,
-                    suggested_fee_recipient: Address::ZERO,
-                    withdrawals: None,
-                    parent_beacon_block_root: None,
-                    slot_number: None,
-                    ..Default::default()
-                },
-                parent_hash: B256::ZERO,
-                resources: PayloadBuilderResources::default().with_lease(lease),
-            };
+    #[reth_concurrency::test]
+    async fn payload_builder_lease_is_held_until_resolve_finishes() {
+        let (service, handle) = test_payload_service::<EthEngineTypes>();
+        let service = reth_concurrency::_async::spawn(service);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
+        let input = BuildNewPayload {
+            attributes: EthPayloadAttributes {
+                timestamp: 1,
+                prev_randao: B256::ZERO,
+                suggested_fee_recipient: Address::ZERO,
+                withdrawals: None,
+                parent_beacon_block_root: None,
+                slot_number: None,
+                ..Default::default()
+            },
+            parent_hash: B256::ZERO,
+            resources: PayloadBuilderResources::default().with_lease(lease),
+        };
 
-            let id = handle.send_new_payload(input).await.unwrap().unwrap();
-            assert!(!dropped.load(Ordering::Acquire));
+        let id = handle.send_new_payload(input).await.unwrap().unwrap();
+        assert!(!dropped.load(Ordering::Acquire));
 
-            handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
-            assert!(dropped.load(Ordering::Acquire));
-            service.abort();
-        });
+        handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        service.abort();
     }
 }

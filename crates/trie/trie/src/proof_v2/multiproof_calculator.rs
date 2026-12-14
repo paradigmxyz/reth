@@ -5,11 +5,12 @@ use crate::{
     hashed_cursor::{HashedCursorFactory, HashedStorageCursor},
     prefix_set::{PrefixSet, TriePrefixSets},
     trie_cursor::{TrieCursorFactory, TrieStorageCursor},
-    DecodedMultiProofV2, MultiProofTargetsV2,
+    AccountProof, DecodedMultiProofV2, MultiProofTargetsV2, ProofTrieNode, ProofV2Target,
+    StorageMultiProof, EMPTY_ROOT_HASH,
 };
-use alloy_primitives::{map::B256Map, B256, U256};
+use alloy_primitives::{keccak256, map::B256Map, Address, B256, U256};
 use alloy_rlp::Encodable;
-use parking_lot::Mutex;
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_execution_errors::StateProofError;
 use reth_primitives_traits::Account;
 use std::{fmt, marker::PhantomPinned, pin::Pin, sync::Arc};
@@ -62,13 +63,40 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
 
     /// Generates account and storage proofs for `targets`.
     ///
-    /// An explicit storage address with no slot targets requests its root node. Empty targets
-    /// return an empty proof.
+    /// An explicit storage address with no slot targets requests only its root. Nodes are returned
+    /// children before parents. Empty targets return an empty proof.
     pub fn multiproof(
         &mut self,
         targets: MultiProofTargetsV2,
     ) -> Result<DecodedMultiProofV2, StateProofError> {
-        if targets.is_empty() {
+        self.multiproof_with_account_root(targets, false)
+    }
+
+    /// Generates account proofs, returning just the root node when `targets` is empty.
+    ///
+    /// Unlike [`Self::multiproof`], an empty request includes the root, including the RLP empty
+    /// node for an empty trie. Descendant nodes are returned before their parents.
+    pub fn account_multiproof(
+        &mut self,
+        targets: Vec<ProofV2Target>,
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
+        Ok(self
+            .multiproof_with_account_root(
+                MultiProofTargetsV2 {
+                    account_targets: targets,
+                    storage_targets: Default::default(),
+                },
+                true,
+            )?
+            .account_proofs)
+    }
+
+    fn multiproof_with_account_root(
+        &mut self,
+        targets: MultiProofTargetsV2,
+        include_account_root: bool,
+    ) -> Result<DecodedMultiProofV2, StateProofError> {
+        if targets.is_empty() && !include_account_root {
             return Ok(DecodedMultiProofV2::default())
         }
         let MultiProofTargetsV2 { mut account_targets, storage_targets } = targets;
@@ -96,7 +124,7 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
         };
 
         // Calculate account proofs, reusing known storage roots or computing missing roots inline.
-        if !account_targets.is_empty() {
+        if include_account_root || !account_targets.is_empty() {
             let account_calculator = match &mut self.account_calculator {
                 Some(account_calculator) => account_calculator,
                 slot @ None => {
@@ -115,7 +143,11 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
                 storage_calculator: storage_calculator.clone(),
                 known_storage_roots: self.known_storage_roots.clone(),
             };
-            proof.account_proofs = account_calculator.proof(&mut encoder, &mut account_targets)?;
+            proof.account_proofs = if account_targets.is_empty() {
+                vec![account_calculator.root_node(&mut encoder)?]
+            } else {
+                account_calculator.proof(&mut encoder, &mut account_targets)?
+            };
         }
 
         // Calculate storage proofs, or root nodes for accounts without slot targets.
@@ -130,6 +162,69 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
                 };
                 proof.storage_proofs.insert(hashed_address, nodes);
             }
+        }
+        Ok(proof)
+    }
+
+    /// Generates an account proof and the requested unhashed storage slot proofs.
+    pub fn account_proof(
+        &mut self,
+        address: Address,
+        slots: &[B256],
+    ) -> Result<AccountProof, StateProofError> {
+        let hashed_address = keccak256(address);
+        let targets = MultiProofTargetsV2 {
+            account_targets: vec![ProofV2Target::new(hashed_address)],
+            storage_targets: if slots.is_empty() {
+                B256Map::default()
+            } else {
+                B256Map::from_iter([(
+                    hashed_address,
+                    slots.iter().map(|slot| ProofV2Target::new(keccak256(slot))).collect(),
+                )])
+            },
+        };
+        Ok(self.multiproof(targets)?.account_proof(address, slots)?)
+    }
+
+    /// Generates an encoded storage multiproof for hashed slot targets, including its root.
+    /// An empty target list requests only the storage root.
+    pub fn storage_multiproof(
+        &mut self,
+        hashed_address: B256,
+        targets: impl IntoIterator<Item = B256>,
+    ) -> Result<StorageMultiProof, StateProofError> {
+        let mut proof = self.multiproof(MultiProofTargetsV2 {
+            account_targets: Vec::new(),
+            storage_targets: B256Map::from_iter([(
+                hashed_address,
+                targets.into_iter().map(ProofV2Target::new).collect(),
+            )]),
+        })?;
+        let nodes = proof.storage_proofs.remove(&hashed_address).unwrap_or_default();
+        let mut proof = StorageMultiProof {
+            root: EMPTY_ROOT_HASH,
+            subtree: Default::default(),
+            branch_node_masks: Default::default(),
+        };
+        let mut root = None;
+        for node in nodes {
+            let encoded = alloy_rlp::encode(&node.node);
+            if node.path.is_empty() {
+                root = Some(keccak256(&encoded));
+            }
+            if let Some(masks) = node.masks {
+                proof.branch_node_masks.insert(node.path, masks);
+            }
+            proof.subtree.insert(node.path, encoded.into());
+        }
+        proof.root = root.ok_or_else(|| {
+            StateProofError::TrieInconsistency(
+                "storage multiproof returned no root node".to_string(),
+            )
+        })?;
+        if proof.root == EMPTY_ROOT_HASH {
+            return Ok(StorageMultiProof::empty())
         }
         Ok(proof)
     }
@@ -276,5 +371,87 @@ impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> DeferredValue
         };
         account.into_trie_account(root).encode(buf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::TrieTestHarness;
+    use reth_trie_common::TrieNode;
+    use reth_trie_sparse::{RevealableSparseTrie, SparseTrie, TrieNodeEpoch};
+    use std::collections::BTreeMap;
+
+    #[reth_concurrency::test]
+    fn empty_storage_targets_retain_only_extension_root() {
+        let harness = TrieTestHarness::new(BTreeMap::from([
+            (B256::right_padding_from(&[0x34, 0x30]), U256::ONE),
+            (B256::right_padding_from(&[0x34, 0x31]), U256::from(2)),
+        ]));
+        let hashed_address = harness.hashed_address();
+        let mut calculator = MultiProofCalculator::new(
+            harness.trie_cursor_factory(),
+            harness.hashed_cursor_factory(),
+            TriePrefixSets::default(),
+            Arc::default(),
+        );
+        // Repeated root-only requests must not reveal an untargeted extension child.
+        for _ in 0..2 {
+            let mut proof = calculator
+                .multiproof(MultiProofTargetsV2 {
+                    storage_targets: std::iter::once((hashed_address, Vec::new())).collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let nodes = proof.storage_proofs.get_mut(&hashed_address).unwrap();
+            assert_eq!(nodes, &vec![harness.root_node()]);
+            assert_eq!(nodes.len(), 1);
+            assert!(nodes[0].path.is_empty());
+            assert!(matches!(nodes[0].node, TrieNode::Extension(_)));
+
+            let mut trie = <RevealableSparseTrie>::default();
+            trie.reveal_v2_proof_nodes(nodes, true).unwrap();
+            assert_eq!(
+                trie.as_revealed_mut().unwrap().root(TrieNodeEpoch::UNMODIFIED),
+                harness.original_root()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_storage_targets_non_extension_roots() {
+        for storage in [
+            BTreeMap::new(),
+            BTreeMap::from([(B256::ZERO, U256::ONE)]),
+            BTreeMap::from([
+                (B256::ZERO, U256::ONE),
+                (B256::right_padding_from(&[0x10]), U256::from(2)),
+            ]),
+        ] {
+            let harness = TrieTestHarness::new(storage);
+            let hashed_address = harness.hashed_address();
+            let mut calculator = MultiProofCalculator::new(
+                harness.trie_cursor_factory(),
+                harness.hashed_cursor_factory(),
+                TriePrefixSets::default(),
+                Arc::default(),
+            );
+            let mut proof = calculator
+                .multiproof(MultiProofTargetsV2 {
+                    storage_targets: std::iter::once((hashed_address, Vec::new())).collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let nodes = proof.storage_proofs.get_mut(&hashed_address).unwrap();
+            assert_eq!(nodes, &vec![harness.root_node()]);
+            assert_eq!(nodes.len(), 1);
+
+            let mut trie = <RevealableSparseTrie>::default();
+            trie.reveal_v2_proof_nodes(nodes, true).unwrap();
+            assert_eq!(
+                trie.as_revealed_mut().unwrap().root(TrieNodeEpoch::UNMODIFIED),
+                harness.original_root()
+            );
+        }
     }
 }

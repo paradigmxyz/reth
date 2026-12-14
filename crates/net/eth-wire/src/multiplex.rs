@@ -6,6 +6,10 @@
 //! Most of other subprotocols are "dependent satellite" protocols of "eth" and not a fully standalone protocol, for example "snap", See also [snap protocol](https://github.com/ethereum/devp2p/blob/298d7a77c3bf833641579ecbbb5b13f0311eeeea/caps/snap.md?plain=1#L71)
 //! Hence it is expected that the primary protocol is "eth" and the additional protocols are
 //! "dependent satellite" protocols.
+//!
+//! `snap/2` itself never runs here. Only [`EthSnapStream`](crate::EthSnapStream) serves it, on
+//! connections that share exactly `eth` and `snap/2`, so the network rejects built-in `snap/2`
+//! together with custom subprotocols. See <https://github.com/paradigmxyz/reth/pull/25752>.
 
 use std::{
     collections::VecDeque,
@@ -187,7 +191,7 @@ impl<St> RlpxProtocolMultiplexer<St> {
         // this polls the connection and the primary stream concurrently until the handshake is
         // complete
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 biased;
                 res = &mut f => {
                     let (st, extra) = res?;
@@ -353,6 +357,23 @@ impl<St> MultiplexInner<St> {
         limits: ProtocolIngressLimits,
     ) -> (InboundSender, InboundReceiver) {
         inbound_channel(capability, limits, Arc::clone(&self.inbound_budget))
+    }
+
+    /// Hands buffered messages to the connection without flushing it.
+    ///
+    /// Returns `Ready` once the buffer is empty and the connection can accept another message.
+    fn poll_send_buffered(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), P2PStreamError>>
+    where
+        St: Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        loop {
+            if let Err(err) = ready!(self.conn.poll_ready_unpin(cx)) {
+                self.conn.start_disconnect(DisconnectReason::DisconnectRequested)?;
+                return Poll::Ready(Err(err))
+            }
+            let Some(msg) = self.out_buffer.pop_front() else { return Poll::Ready(Ok(())) };
+            self.conn.start_send_unpin(msg)?;
+        }
     }
 }
 
@@ -779,6 +800,25 @@ impl<St, Primary> RlpxSatelliteStream<St, Primary> {
 
         Ok(ProducerPoll::Pending)
     }
+
+    /// Moves messages the primary protocol already accepted into the connection.
+    ///
+    /// [`ProtocolProxy`] accepts outgoing messages into an unbounded channel, so the sink must not
+    /// report readiness before that channel is drained. Otherwise a caller that sends while the
+    /// sink is ready queues messages without limit when the remote reads slowly.
+    fn poll_drain_primary(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), P2PStreamError>>
+    where
+        St: Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        loop {
+            ready!(self.inner.poll_send_buffered(cx))?;
+            // Both errors, empty and disconnected, mean no accepted message is left.
+            let Ok(msg) = self.primary.from_primary.as_mut().try_recv() else {
+                return Poll::Ready(Ok(()))
+            };
+            self.inner.out_buffer.push_back(msg);
+        }
+    }
 }
 
 impl<St, Primary, PrimaryErr> Stream for RlpxSatelliteStream<St, Primary>
@@ -799,32 +839,11 @@ where
                 return Poll::Ready(Some(msg))
             }
 
-            let mut conn_ready = true;
-            loop {
-                match this.inner.conn.poll_ready_unpin(cx) {
-                    Poll::Ready(Ok(())) => {
-                        if let Some(msg) = this.inner.out_buffer.pop_front() {
-                            if let Err(err) = this.inner.conn.start_send_unpin(msg) {
-                                return Poll::Ready(Some(Err(err.into())))
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                    Poll::Ready(Err(err)) => {
-                        if let Err(disconnect_err) =
-                            this.inner.conn.start_disconnect(DisconnectReason::DisconnectRequested)
-                        {
-                            return Poll::Ready(Some(Err(disconnect_err.into())))
-                        }
-                        return Poll::Ready(Some(Err(err.into())))
-                    }
-                    Poll::Pending => {
-                        conn_ready = false;
-                        break
-                    }
-                }
-            }
+            let mut conn_ready = match this.inner.poll_send_buffered(cx) {
+                Poll::Ready(Ok(())) => true,
+                Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
+                Poll::Pending => false,
+            };
             // The connection only buffers frames on `start_send`; `poll_flush` performs the
             // actual writes and flushes the transport once for the batch handed to it above.
             // This also resumes a flush that returned pending on an earlier pass; a no-op if
@@ -913,7 +932,7 @@ where
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        if let Err(err) = ready!(this.inner.conn.poll_ready_unpin(cx)) {
+        if let Err(err) = ready!(this.poll_drain_primary(cx)) {
             return Poll::Ready(Err(err.into()))
         }
         if let Err(err) = ready!(this.primary.st.poll_ready_unpin(cx)) {
@@ -927,7 +946,11 @@ where
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().inner.conn.poll_flush_unpin(cx).map_err(Into::into)
+        let this = self.get_mut();
+        if let Err(err) = ready!(this.poll_drain_primary(cx)) {
+            return Poll::Ready(Err(err.into()))
+        }
+        this.inner.conn.poll_flush_unpin(cx).map_err(Into::into)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -972,7 +995,7 @@ impl ProtocolStream {
 
     /// Sends the message to the satellite stream.
     fn send_raw(&self, msg: BytesMut) -> Result<(), P2PStreamError> {
-        let msg = self.unmask_id(msg).map_err(P2PStreamError::from)?;
+        let msg = self.unmask_id(msg)?;
         self.to_satellite.try_send(msg)
     }
 }
@@ -993,7 +1016,7 @@ impl fmt::Debug for ProtocolStream {
     }
 }
 
-/// Helper to poll multiple protocol streams in a `tokio::select`! branch
+/// Helper to poll multiple protocol streams in a `reth_concurrency::_async::select`! branch
 struct ProtocolsPoller<'a> {
     protocols: &'a mut VecDeque<ProtocolStream>,
 }
@@ -1126,6 +1149,7 @@ mod tests {
         UnauthedEthStream, UnauthedP2PStream,
     };
     use futures::{stream, task::noop_waker_ref};
+    use reth_concurrency::_async::time;
     use reth_eth_wire_types::EthNetworkPrimitives;
     use std::{sync::atomic::AtomicBool, task::Poll};
     use tokio::{net::TcpListener, sync::oneshot};
@@ -1323,7 +1347,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_channel_enforces_and_releases_protocol_limits() {
         let capability = shared_test_capability("test", 0x10);
         let limits =
@@ -1341,7 +1365,7 @@ mod tests {
         sender.try_send(BytesMut::zeroed(1)).unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_channels_share_connection_byte_budget() {
         let aggregate = Arc::new(InboundBudget::new(6));
         let limits = ProtocolIngressLimits::new(16)
@@ -1362,7 +1386,7 @@ mod tests {
         second.try_send(BytesMut::zeroed(4)).unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stalled_satellite_fails_when_its_inbound_queue_is_full() {
         let (mut mux, eth, test) = test_multiplexer(2);
         let limits =
@@ -1386,7 +1410,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_is_polled_between_inbound_frames() {
         let (mut mux, eth, _) = test_multiplexer(2 * MAX_INBOUND_MESSAGES_PER_POLL);
         let limits =
@@ -1406,7 +1430,7 @@ mod tests {
         assert_eq!(stream.inner.conn.inner().frames.len(), MAX_INBOUND_MESSAGES_PER_POLL);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn outbound_backpressure_preserves_inbound_fairness() {
         let (hello, _) = test_hello();
         let shared_capabilities =
@@ -1454,7 +1478,7 @@ mod tests {
         assert_eq!(stream.inner.conn.inner().frames.len(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_is_polled_between_frames_during_primary_handshake() {
         let (mut mux, eth, _) = test_multiplexer(2);
         let limits =
@@ -1475,7 +1499,7 @@ mod tests {
         assert!(stream.is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_mux_stops_polling_protocols_when_out_buffer_is_full() {
         let (hello, _) = test_hello();
         let shared_capabilities =
@@ -1509,7 +1533,7 @@ mod tests {
         assert!(st.inner.out_buffer.messages.len() < MESSAGE_COUNT);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_mux_round_robins_ready_protocols_when_out_buffer_fills() {
         let (mut hello, _) = eth_hello();
         let cap_a = Capability::new_static("aaa", 1);
@@ -1553,7 +1577,7 @@ mod tests {
         assert!(message_ids.contains(&cap_b_offset));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn eth_satellite() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1561,7 +1585,7 @@ mod tests {
         let (status, fork_filter) = eth_handshake();
         let other_status = status;
         let other_fork_filter = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (server_hello, _) = eth_hello();
@@ -1573,7 +1597,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            time::sleep(std::time::Duration::from_millis(100)).await;
         });
 
         let conn = connect_passthrough(local_addr, eth_hello().0).await;
@@ -1591,7 +1615,7 @@ mod tests {
     }
 
     /// A test that install a satellite stream eth+test protocol and sends messages between them.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn eth_test_protocol_satellite() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1599,7 +1623,7 @@ mod tests {
         let (status, fork_filter) = eth_handshake();
         let other_status = status;
         let other_fork_filter = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (server_hello, _) = test_hello();
@@ -1680,7 +1704,7 @@ mod tests {
         .unwrap();
 
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 _ = &mut rx => {
                     break
                 }
@@ -1688,5 +1712,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn satellite_sink_drains_accepted_primary_messages() {
+        let (mux, eth, _) = test_multiplexer(0);
+        let mut stream = mux
+            .into_satellite_stream(eth.capability().as_ref(), |proxy| UnauthProxy { inner: proxy })
+            .unwrap();
+        stream.inner.conn.inner().writable.store(false, Ordering::Relaxed);
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        // Mirrors the session, which hands over queued messages while the sink reports readiness.
+        let mut sent = 0;
+        while sent < 64 &&
+            matches!(
+                Sink::<Bytes>::poll_ready(Pin::new(&mut stream), &mut cx),
+                Poll::Ready(Ok(()))
+            )
+        {
+            Pin::new(&mut stream).start_send(Bytes::from_static(&[0, 0])).unwrap();
+            sent += 1;
+        }
+        // A stalled transport only admits the two messages the lower p2p sink buffers.
+        assert_eq!(sent, 2);
+        assert!(stream.primary.from_primary.as_ref().is_empty());
+        assert!(stream.inner.out_buffer.is_empty());
+
+        stream.inner.conn.inner().writable.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            Sink::<Bytes>::poll_ready(Pin::new(&mut stream), &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        Pin::new(&mut stream).start_send(Bytes::from_static(&[0, 0])).unwrap();
+        assert!(matches!(
+            Sink::<Bytes>::poll_flush(Pin::new(&mut stream), &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(stream.primary.from_primary.as_ref().is_empty());
     }
 }

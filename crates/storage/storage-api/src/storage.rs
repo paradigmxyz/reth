@@ -1,7 +1,4 @@
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec::Vec};
 use alloy_primitives::{Address, BlockNumber, B256};
 use core::ops::RangeInclusive;
 use reth_primitives_traits::StorageEntry;
@@ -15,12 +12,6 @@ pub trait StorageReader: Send {
         &self,
         addresses_with_keys: impl IntoIterator<Item = (Address, impl IntoIterator<Item = B256>)>,
     ) -> ProviderResult<Vec<(Address, Vec<StorageEntry>)>>;
-
-    /// Iterate over storage changesets and return all storage slots that were changed.
-    fn changed_storages_with_range(
-        &self,
-        range: RangeInclusive<BlockNumber>,
-    ) -> ProviderResult<BTreeMap<Address, BTreeSet<B256>>>;
 
     /// Iterate over storage changesets and return all storage slots that were changed alongside
     /// each specific set of blocks.
@@ -58,6 +49,21 @@ pub trait StorageChangeSetReader: Send {
         range: impl core::ops::RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(reth_db_api::models::BlockNumberAddress, StorageEntry)>>;
 
+    /// Calls `f` for every storage changeset in a range of blocks, in block order.
+    ///
+    /// This reads the same rows as [`Self::storage_changesets_range`], but implementations can
+    /// stream them instead of collecting them. The default implementation collects the range.
+    fn for_each_storage_changeset(
+        &self,
+        range: impl core::ops::RangeBounds<BlockNumber>,
+        mut f: impl FnMut(reth_db_api::models::BlockNumberAddress, StorageEntry),
+    ) -> ProviderResult<()> {
+        for (block_address, entry) in self.storage_changesets_range(range)? {
+            f(block_address, entry);
+        }
+        Ok(())
+    }
+
     /// Get storage changesets for a block as static-file rows.
     ///
     /// Default implementation uses `storage_changeset` and maps to `StorageBeforeTx`.
@@ -75,5 +81,13 @@ pub trait StorageChangeSetReader: Send {
                 })
                 .collect()
         })
+    }
+
+    /// Returns the first block of the lowest stored storage changeset file, if it is above
+    /// genesis.
+    ///
+    /// See [`crate::ChangeSetReader::lowest_account_changeset_block`].
+    fn lowest_storage_changeset_block(&self) -> ProviderResult<Option<BlockNumber>> {
+        Ok(None)
     }
 }

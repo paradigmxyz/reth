@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-storage-api = { workspace = true, features = ["std"] }
 reth-network-api.workspace = true
@@ -19,6 +20,7 @@ reth-prune-types.workspace = true
 reth-static-file-types.workspace = true
 reth-primitives-traits.workspace = true
 reth-engine-primitives.workspace = true
+reth-cli-util.workspace = true
 
 # ethereum
 alloy-primitives.workspace = true
@@ -36,5 +38,9 @@ tracing.workspace = true
 
 # misc
 pin-project.workspace = true
-humantime.workspace = true
 derive_more.workspace = true
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-stages/fuzz",
+]

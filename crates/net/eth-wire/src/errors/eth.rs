@@ -5,7 +5,7 @@ use crate::{
 };
 use alloy_chains::Chain;
 use alloy_primitives::B256;
-use reth_eth_wire_types::{snap::SnapProtocolError, EthVersion};
+use reth_eth_wire_types::{snap::SnapProtocolError, EthMessageID, EthVersion};
 use reth_ethereum_forks::ValidationError;
 use reth_primitives_traits::{GotExpected, GotExpectedBoxed};
 use std::io;
@@ -52,6 +52,40 @@ pub enum EthStreamError {
         /// The identifier of the unknown Ethereum message.
         message_id: u8,
     },
+    /// Received a response that answers no request sent on this stream.
+    ///
+    /// The response is rejected before its items are decoded.
+    #[error("received unsolicited {message_id:?} response with request id {request_id}")]
+    UnsolicitedResponse {
+        /// The message id of the response.
+        message_id: EthMessageID,
+        /// The request id the response carried.
+        request_id: u64,
+    },
+    /// Received a response with more items than its request asked for.
+    ///
+    /// The response is rejected before its items are decoded.
+    #[error(
+        "{message_id:?} response with request id {request_id} exceeds the {max_items} requested items"
+    )]
+    ResponseExceedsRequest {
+        /// The message id of the response.
+        message_id: EthMessageID,
+        /// The request id the response carried.
+        request_id: u64,
+        /// The number of items the request asked for.
+        max_items: usize,
+    },
+    /// Received a response whose nested items exceed the decode memory budget.
+    #[error(
+        "{message_id:?} response with request id {request_id} exceeds the decode memory budget"
+    )]
+    ResponseExceedsMemoryBudget {
+        /// The message id of the response.
+        message_id: EthMessageID,
+        /// The request id the response carried.
+        request_id: u64,
+    },
 }
 
 // === impl EthStreamError ===
@@ -70,7 +104,14 @@ impl EthStreamError {
     ///
     /// These are errors caused by the remote peer sending invalid or malformed data
     /// that warrant disconnecting with [`DisconnectReason::ProtocolBreach`].
-    pub const fn is_protocol_breach(&self) -> bool {
+    pub fn is_protocol_breach(&self) -> bool {
+        // Only the eth limit is set by the protocol, other subprotocol limits are local policy.
+        if let Self::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+            capability, ..
+        }) = self
+        {
+            return capability.is_eth()
+        }
         matches!(
             self,
             Self::InvalidMessage(_) |
@@ -78,6 +119,9 @@ impl EthStreamError {
                 Self::MessageTooBig(_) |
                 Self::TransactionHashesInvalidLenOfFields { .. } |
                 Self::UnsupportedMessage { .. } |
+                Self::UnsolicitedResponse { .. } |
+                Self::ResponseExceedsRequest { .. } |
+                Self::ResponseExceedsMemoryBudget { .. } |
                 Self::P2PStreamError(
                     P2PStreamError::Rlp(_) |
                         P2PStreamError::Snap(_) |

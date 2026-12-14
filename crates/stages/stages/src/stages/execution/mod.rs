@@ -4,6 +4,7 @@ use alloy_eip7928::bal::Bal;
 use alloy_primitives::BlockNumber;
 use num_traits::Zero;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_concurrency::sync::time::Instant;
 use reth_config::config::ExecutionConfig;
 use reth_consensus::FullConsensus;
 use reth_db::{static_file::HeaderMask, tables};
@@ -32,7 +33,7 @@ use std::{
     ops::RangeInclusive,
     sync::Arc,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::*;
 
@@ -198,7 +199,9 @@ where
     {
         // On old nodes, if there's any receipts pruning configured, receipts are written directly
         // to database and inconsistencies are expected.
-        if EitherWriter::receipts_destination(provider).is_database() {
+        if EitherWriter::receipts_destination(provider).is_database() ||
+            EitherWriter::staged_import_start(provider.tx_ref())?.is_some()
+        {
             return Ok(())
         }
 
@@ -575,7 +578,8 @@ where
         // Unwind account and storage changesets, as well as receipts.
         //
         // This also updates `PlainStorageState` and `PlainAccountState`.
-        let bundle_state_with_receipts = provider.take_state_above(unwind_to)?;
+        let bundle_state_with_receipts =
+            provider.take_state_above(unwind_to, input.checkpoint.block_number)?;
 
         // Prepare the input for post unwind commit hook, where an `ExExNotification` will be sent.
         if self.exex_manager_handle.has_exexs() {
@@ -823,7 +827,8 @@ mod tests {
         )
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn destroyed_storage_is_materialized_without_reverts() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -866,7 +871,8 @@ mod tests {
         assert!(state.bundle.reverts.is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn execution_checkpoint_matches() {
         let factory = create_test_provider_factory();
 
@@ -1006,7 +1012,7 @@ mod tests {
         }) if total == block.gas_used);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn sanity_execution_of_block() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -1147,7 +1153,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     async fn sanity_execute_unwind() {
         let factory = create_test_provider_factory();
@@ -1314,7 +1320,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     async fn test_selfdestruct() {
         let test_db = TestStageDB::default();

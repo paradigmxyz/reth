@@ -46,9 +46,9 @@ impl HelloMessageWithProtocols {
     /// ```
     /// use reth_eth_wire::HelloMessageWithProtocols;
     /// use reth_network_peers::pk2id;
-    /// use secp256k1::{SecretKey, SECP256K1};
-    /// let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-    /// let id = pk2id(&secret_key.public_key(SECP256K1));
+    /// use secp256k1::SecretKey;
+    /// let secret_key = SecretKey::new(&mut rand::rng());
+    /// let id = pk2id(&secret_key.public_key());
     /// let status = HelloMessageWithProtocols::builder(id).build();
     /// ```
     pub const fn builder(id: PeerId) -> HelloMessageBuilder {
@@ -109,6 +109,22 @@ impl HelloMessageWithProtocols {
         }
         self
     }
+
+    /// Replaces every advertised `eth` capability with the given versions.
+    ///
+    /// The versions are placed first, in the given order. Other capabilities, such as `snap`, are
+    /// kept. Use this to pin the `eth` versions instead of advertising
+    /// [`EthVersion::ALL_VERSIONS`].
+    pub fn set_eth_versions(&mut self, versions: impl IntoIterator<Item = EthVersion>) {
+        self.protocols.retain(|p| p.cap.name != "eth");
+        self.protocols.splice(0..0, versions.into_iter().map(Protocol::eth));
+    }
+
+    /// Builder variant of [`Self::set_eth_versions`].
+    pub fn with_eth_versions(mut self, versions: impl IntoIterator<Item = EthVersion>) -> Self {
+        self.set_eth_versions(versions);
+        self
+    }
 }
 
 /// Raw rlpx protocol message used in the `p2p` handshake, containing information about the
@@ -156,9 +172,9 @@ impl HelloMessage {
     /// ```
     /// use reth_eth_wire::HelloMessage;
     /// use reth_network_peers::pk2id;
-    /// use secp256k1::{SecretKey, SECP256K1};
-    /// let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-    /// let id = pk2id(&secret_key.public_key(SECP256K1));
+    /// use secp256k1::SecretKey;
+    /// let secret_key = SecretKey::new(&mut rand::rng());
+    /// let id = pk2id(&secret_key.public_key());
     /// let status = HelloMessage::builder(id).build();
     /// ```
     pub const fn builder(id: PeerId) -> HelloMessageBuilder {
@@ -243,17 +259,17 @@ impl HelloMessageBuilder {
 #[cfg(test)]
 mod tests {
     use crate::{
-        p2pstream::P2PMessage, Capability, EthVersion, HelloMessage, HelloMessageWithProtocols,
-        ProtocolVersion,
+        p2pstream::P2PMessage, protocol::Protocol, Capability, EthVersion, HelloMessage,
+        HelloMessageWithProtocols, ProtocolVersion,
     };
     use alloy_rlp::{Decodable, Encodable, Header, EMPTY_STRING_CODE};
     use reth_network_peers::pk2id;
-    use secp256k1::{SecretKey, SECP256K1};
+    use secp256k1::SecretKey;
 
     #[test]
     fn test_hello_encoding_round_trip() {
-        let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-        let id = pk2id(&secret_key.public_key(SECP256K1));
+        let secret_key = SecretKey::new(&mut rand::rng());
+        let id = pk2id(&secret_key.public_key());
         let hello = P2PMessage::Hello(HelloMessage {
             protocol_version: ProtocolVersion::V5,
             client_version: "reth/0.1.0".to_string(),
@@ -272,8 +288,8 @@ mod tests {
 
     #[test]
     fn hello_encoding_length() {
-        let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-        let id = pk2id(&secret_key.public_key(SECP256K1));
+        let secret_key = SecretKey::new(&mut rand::rng());
+        let id = pk2id(&secret_key.public_key());
         let hello = P2PMessage::Hello(HelloMessage {
             protocol_version: ProtocolVersion::V5,
             client_version: "reth/0.1.0".to_string(),
@@ -292,8 +308,8 @@ mod tests {
     #[test]
     fn test_default_protocols_still_include_eth69() {
         // ensure that older eth/69 remains advertised for compatibility
-        let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-        let id = pk2id(&secret_key.public_key(SECP256K1));
+        let secret_key = SecretKey::new(&mut rand::rng());
+        let id = pk2id(&secret_key.public_key());
         let hello = HelloMessageWithProtocols::builder(id).build();
 
         let has_eth69 = hello
@@ -306,8 +322,8 @@ mod tests {
     #[test]
     fn hello_message_id_prefix() {
         // ensure that the hello message id is prefixed
-        let secret_key = SecretKey::new(&mut rand_08::thread_rng());
-        let id = pk2id(&secret_key.public_key(SECP256K1));
+        let secret_key = SecretKey::new(&mut rand::rng());
+        let id = pk2id(&secret_key.public_key());
         let hello = P2PMessage::Hello(HelloMessage {
             protocol_version: ProtocolVersion::V5,
             client_version: "reth/0.1.0".to_string(),
@@ -326,13 +342,13 @@ mod tests {
     #[test]
     fn hello_decode_ignores_extra_fields() {
         // EIP-8: additional list elements must be ignored
-        let secret_key = SecretKey::new(&mut rand_08::thread_rng());
+        let secret_key = SecretKey::new(&mut rand::rng());
         let hello = HelloMessage {
             protocol_version: ProtocolVersion::V5,
             client_version: "reth/0.1.0".to_string(),
             capabilities: vec![Capability::new_static("eth", EthVersion::Eth68 as usize)],
             port: 30303,
-            id: pk2id(&secret_key.public_key(SECP256K1)),
+            id: pk2id(&secret_key.public_key()),
         };
 
         let mut payload = Vec::new();
@@ -352,5 +368,17 @@ mod tests {
         let mut buf = encoded.as_slice();
         assert_eq!(HelloMessage::decode(&mut buf).unwrap(), hello);
         assert_eq!(buf, [0xff]);
+    }
+
+    #[test]
+    fn set_eth_versions_keeps_other_capabilities() {
+        let id = pk2id(&SecretKey::new(&mut rand::rng()).public_key());
+        let mut hello = HelloMessageWithProtocols::builder(id).build().with_snap(true);
+        // An `eth` version reth doesn't know is replaced too.
+        hello.protocols.push(Protocol::new(Capability::new_static("eth", 99), 17));
+        hello.set_eth_versions([EthVersion::Eth70, EthVersion::Eth69]);
+
+        let caps: Vec<_> = hello.protocols.iter().map(|p| p.cap.clone()).collect();
+        assert_eq!(caps, [Capability::eth_70(), Capability::eth_69(), Capability::snap_2()]);
     }
 }

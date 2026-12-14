@@ -8,11 +8,17 @@ use either::Either;
 use reth_execution_errors::{SparseStateTrieResult, SparseTrieErrorKind};
 use reth_trie_common::{
     updates::{StorageTrieUpdates, TrieUpdates},
-    DecodedMultiProof, MultiProof, Nibbles, ProofTrieNodeV2,
+    Nibbles, ProofTrieNode,
+};
+use tracing::instrument;
+
+#[cfg(feature = "std")]
+use reth_concurrency::sync::rayon::{
+    self,
+    iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
 };
 #[cfg(feature = "std")]
 use tracing::debug;
-use tracing::instrument;
 
 /// Holds data that should be dropped after any locks are released.
 ///
@@ -21,7 +27,7 @@ use tracing::instrument;
 #[derive(Debug, Default)]
 pub struct DeferredDrops {
     /// Each nodes reveal operation creates a new buffer, uses it, and pushes it here.
-    pub proof_nodes_bufs: Vec<Vec<ProofTrieNodeV2>>,
+    pub proof_nodes_bufs: Vec<Vec<ProofTrieNode>>,
 }
 
 #[derive(Debug)]
@@ -212,26 +218,6 @@ where
         self.storage.get_or_create_trie_mut(address)
     }
 
-    /// Reveal unknown trie paths from multiproof.
-    /// NOTE: This method does not extensively validate the proof.
-    pub fn reveal_multiproof(&mut self, multiproof: MultiProof) -> SparseStateTrieResult<()> {
-        // first decode the multiproof
-        let decoded_multiproof = multiproof.try_into()?;
-
-        // then reveal the decoded multiproof
-        self.reveal_decoded_multiproof(decoded_multiproof)
-    }
-
-    /// Reveal unknown trie paths from decoded multiproof.
-    /// NOTE: This method does not extensively validate the proof.
-    #[instrument(level = "debug", target = "trie::sparse", skip_all)]
-    pub fn reveal_decoded_multiproof(
-        &mut self,
-        multiproof: DecodedMultiProof,
-    ) -> SparseStateTrieResult<()> {
-        self.reveal_decoded_multiproof_v2(multiproof.into())
-    }
-
     /// Reveals a V2 decoded multiproof.
     ///
     /// V2 multiproofs use a simpler format where proof nodes are stored as vectors rather than
@@ -283,13 +269,9 @@ where
 
         #[cfg(feature = "std")]
         let results: Vec<_> = {
-            use rayon::iter::ParallelIterator;
-            use reth_primitives_traits::ParallelBridgeBuffered;
-
             let parent_span = tracing::Span::current();
             targets
-                .into_iter()
-                .par_bridge_buffered()
+                .into_par_iter()
                 .map(|(hashed_address, target, mut nodes)| {
                     let _span = tracing::trace_span!(
                         target: "trie::sparse",
@@ -330,10 +312,10 @@ where
     /// caller that owns some of the storage tries itself can reveal the two halves separately.
     pub fn reveal_account_proof_nodes(
         &mut self,
-        mut nodes: Vec<ProofTrieNodeV2>,
+        mut nodes: Vec<ProofTrieNode>,
     ) -> SparseStateTrieResult<()> {
         if nodes.is_empty() {
-            return Ok(())
+            return Ok(());
         }
 
         #[cfg(feature = "metrics")]
@@ -539,8 +521,6 @@ struct StorageTries<S = ArenaParallelSparseTrie> {
 impl<S: SparseTrieTrait> StorageTries<S> {
     /// Prunes storage tries by epoch, returning fully old tries to the reuse pool.
     fn prune(&mut self, prune_before: TrieNodeEpoch, parent_span: &tracing::Span) -> usize {
-        use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
-
         let addresses_to_evict: Vec<B256> = self
             .tries
             .par_iter_mut()
@@ -612,15 +592,17 @@ mod tests {
         map::{HashMap, HashSet},
         U256,
     };
+    use alloy_rlp::Decodable;
     use arbitrary::Arbitrary;
     use rand::{rngs::StdRng, Rng, SeedableRng};
+    use reth_concurrency::sync::Runtime;
     use reth_execution_errors::{SparseStateTrieErrorKind, SparseTrieErrorKind};
     use reth_primitives_traits::Account;
-    use reth_trie::{updates::StorageTrieUpdates, HashBuilder, MultiProof, EMPTY_ROOT_HASH};
+    use reth_trie::{updates::StorageTrieUpdates, HashBuilder, EMPTY_ROOT_HASH};
     use reth_trie_common::{
         proof::{ProofNodes, ProofRetainer},
-        BranchNodeMasks, BranchNodeMasksMap, BranchNodeV2, LeafNode, RlpNode, StorageMultiProof,
-        TrieAccount, TrieMask, TrieNodeV2,
+        BranchNode, BranchNodeMasks, BranchNodeMasksMap, DecodedMultiProofV2, LeafNode, RlpNode,
+        TrieAccount, TrieMask, TrieNode,
     };
 
     const fn epoch(value: u64) -> TrieNodeEpoch {
@@ -641,7 +623,7 @@ mod tests {
         assert!(updates.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reveal_account_path_twice() {
         let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default();
 
@@ -651,35 +633,32 @@ mod tests {
 
         let leaf_value = alloy_rlp::encode(TrieAccount::default());
         // Leaf key is 63 nibbles (suffix after 1-nibble node path)
-        let leaf_1 = alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(
-            leaf_key([], 63),
-            leaf_value.clone(),
-        )));
-        let leaf_2 = alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(
-            leaf_key([], 63),
-            leaf_value.clone(),
-        )));
+        let leaf_1 =
+            alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
+        let leaf_2 =
+            alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
 
-        let multiproof = MultiProof {
-            account_subtree: ProofNodes::from_iter([
-                (
-                    Nibbles::default(),
-                    alloy_rlp::encode(TrieNodeV2::Branch(BranchNodeV2 {
-                        key: Nibbles::default(),
-                        stack: vec![RlpNode::from_rlp(&leaf_1), RlpNode::from_rlp(&leaf_2)],
-                        state_mask: TrieMask::new(0b11),
-                        branch_rlp_node: None,
-                    }))
-                    .into(),
-                ),
-                (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
-                (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
-            ]),
-            ..Default::default()
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: decode_proof_nodes(
+                ProofNodes::from_iter([
+                    (
+                        Nibbles::default(),
+                        alloy_rlp::encode(TrieNode::Branch(BranchNode {
+                            stack: vec![RlpNode::from_rlp(&leaf_1), RlpNode::from_rlp(&leaf_2)],
+                            state_mask: TrieMask::new(0b11),
+                        }))
+                        .into(),
+                    ),
+                    (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
+                    (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
+                ]),
+                Default::default(),
+            ),
+            storage_proofs: Default::default(),
         };
 
         // Reveal multiproof and check that the state trie contains the leaf node and value
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
         assert!(matches!(
             sparse.state_trie_ref().unwrap().find_leaf(&full_path_0, None),
             Ok(LeafLookup::Exists)
@@ -699,7 +678,7 @@ mod tests {
         assert!(sparse.state_trie_ref().unwrap().get_leaf_value(&full_path_0).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reveal_storage_path_twice() {
         let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default();
 
@@ -707,42 +686,35 @@ mod tests {
         let full_path_0 = leaf_key([0x0], 64);
 
         let leaf_value = alloy_rlp::encode(TrieAccount::default());
-        let leaf_1 = alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(
-            leaf_key([], 63),
-            leaf_value.clone(),
-        )));
-        let leaf_2 = alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(
-            leaf_key([], 63),
-            leaf_value.clone(),
-        )));
+        let leaf_1 =
+            alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
+        let leaf_2 =
+            alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
 
-        let multiproof = MultiProof {
-            storages: HashMap::from_iter([(
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: Default::default(),
+            storage_proofs: HashMap::from_iter([(
                 B256::ZERO,
-                StorageMultiProof {
-                    root: B256::ZERO,
-                    subtree: ProofNodes::from_iter([
+                decode_proof_nodes(
+                    ProofNodes::from_iter([
                         (
                             Nibbles::default(),
-                            alloy_rlp::encode(TrieNodeV2::Branch(BranchNodeV2 {
-                                key: Nibbles::default(),
+                            alloy_rlp::encode(TrieNode::Branch(BranchNode {
                                 stack: vec![RlpNode::from_rlp(&leaf_1), RlpNode::from_rlp(&leaf_2)],
                                 state_mask: TrieMask::new(0b11),
-                                branch_rlp_node: None,
                             }))
                             .into(),
                         ),
                         (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
                         (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
                     ]),
-                    branch_node_masks: Default::default(),
-                },
+                    Default::default(),
+                ),
             )]),
-            ..Default::default()
         };
 
         // Reveal multiproof and check that the storage trie contains the leaf node and value
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
         assert!(matches!(
             sparse.storage_trie_ref(&B256::ZERO).unwrap().find_leaf(&full_path_0, None),
             Ok(LeafLookup::Exists)
@@ -772,7 +744,7 @@ mod tests {
             .is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_uses_epochs_for_account_and_storage_tries() {
         let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default();
 
@@ -787,22 +759,17 @@ mod tests {
         let storage_path = leaf_key([0x0], 64);
 
         let leaf_value = alloy_rlp::encode(TrieAccount::default());
-        let leaf_0 = alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(
-            leaf_key([], 63),
-            leaf_value.clone(),
-        )));
-        let leaf_1 =
-            alloy_rlp::encode(TrieNodeV2::Leaf(LeafNode::new(leaf_key([], 63), leaf_value)));
+        let leaf_0 =
+            alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
+        let leaf_1 = alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value)));
 
         let subtree = || {
             ProofNodes::from_iter([
                 (
                     Nibbles::default(),
-                    alloy_rlp::encode(TrieNodeV2::Branch(BranchNodeV2 {
-                        key: Nibbles::default(),
+                    alloy_rlp::encode(TrieNode::Branch(BranchNode {
                         stack: vec![RlpNode::from_rlp(&leaf_0), RlpNode::from_rlp(&leaf_1)],
                         state_mask: TrieMask::new(0b11),
-                        branch_rlp_node: None,
                     }))
                     .into(),
                 ),
@@ -811,38 +778,16 @@ mod tests {
             ])
         };
 
-        let multiproof = MultiProof {
-            account_subtree: subtree(),
-            storages: HashMap::from_iter([
-                (
-                    account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
-                (
-                    old_account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
-                (
-                    prewarmed_account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: decode_proof_nodes(subtree(), Default::default()),
+            storage_proofs: HashMap::from_iter([
+                (account, decode_proof_nodes(subtree(), Default::default())),
+                (old_account, decode_proof_nodes(subtree(), Default::default())),
+                (prewarmed_account, decode_proof_nodes(subtree(), Default::default())),
             ]),
-            ..Default::default()
         };
 
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
 
         sparse.storage_root(&account, epoch(0)).unwrap();
         sparse.storage_root(&old_account, epoch(0)).unwrap();
@@ -897,7 +842,7 @@ mod tests {
         assert_eq!(sparse.root(epoch(11)).unwrap(), root_before);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reveal_v2_proof_nodes() {
         let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default();
 
@@ -905,22 +850,20 @@ mod tests {
         let full_path_0 = leaf_key([0x0], 64);
 
         let leaf_value = alloy_rlp::encode(TrieAccount::default());
-        let leaf_1_node = TrieNodeV2::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone()));
-        let leaf_2_node = TrieNodeV2::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone()));
+        let leaf_1_node = TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone()));
+        let leaf_2_node = TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone()));
 
-        let branch_node = TrieNodeV2::Branch(BranchNodeV2 {
-            key: Nibbles::default(),
+        let branch_node = TrieNode::Branch(BranchNode {
             stack: vec![
                 RlpNode::from_rlp(&alloy_rlp::encode(&leaf_1_node)),
                 RlpNode::from_rlp(&alloy_rlp::encode(&leaf_2_node)),
             ],
             state_mask: TrieMask::new(0b11),
-            branch_rlp_node: None,
         });
 
         // Create V2 proof nodes with masks already included
         let v2_proof_nodes = vec![
-            ProofTrieNodeV2 {
+            ProofTrieNode {
                 path: Nibbles::default(),
                 node: branch_node,
                 masks: Some(BranchNodeMasks {
@@ -928,8 +871,8 @@ mod tests {
                     tree_mask: TrieMask::default(),
                 }),
             },
-            ProofTrieNodeV2 { path: Nibbles::from_nibbles([0x0]), node: leaf_1_node, masks: None },
-            ProofTrieNodeV2 { path: Nibbles::from_nibbles([0x1]), node: leaf_2_node, masks: None },
+            ProofTrieNode { path: Nibbles::from_nibbles([0x0]), node: leaf_1_node, masks: None },
+            ProofTrieNode { path: Nibbles::from_nibbles([0x1]), node: leaf_2_node, masks: None },
         ];
 
         // Reveal V2 proof nodes
@@ -955,7 +898,7 @@ mod tests {
         assert!(sparse.state_trie_ref().unwrap().get_leaf_value(&full_path_0).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reveal_storage_v2_proof_nodes() {
         let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default();
 
@@ -963,23 +906,21 @@ mod tests {
         let full_path_0 = leaf_key([0x0], 64);
 
         let storage_value: Vec<u8> = alloy_rlp::encode_fixed_size(&U256::from(42)).to_vec();
-        let leaf_1_node = TrieNodeV2::Leaf(LeafNode::new(leaf_key([], 63), storage_value.clone()));
-        let leaf_2_node = TrieNodeV2::Leaf(LeafNode::new(leaf_key([], 63), storage_value.clone()));
+        let leaf_1_node = TrieNode::Leaf(LeafNode::new(leaf_key([], 63), storage_value.clone()));
+        let leaf_2_node = TrieNode::Leaf(LeafNode::new(leaf_key([], 63), storage_value.clone()));
 
-        let branch_node = TrieNodeV2::Branch(BranchNodeV2 {
-            key: Nibbles::default(),
+        let branch_node = TrieNode::Branch(BranchNode {
             stack: vec![
                 RlpNode::from_rlp(&alloy_rlp::encode(&leaf_1_node)),
                 RlpNode::from_rlp(&alloy_rlp::encode(&leaf_2_node)),
             ],
             state_mask: TrieMask::new(0b11),
-            branch_rlp_node: None,
         });
 
         let v2_proof_nodes = vec![
-            ProofTrieNodeV2 { path: Nibbles::default(), node: branch_node, masks: None },
-            ProofTrieNodeV2 { path: Nibbles::from_nibbles([0x0]), node: leaf_1_node, masks: None },
-            ProofTrieNodeV2 { path: Nibbles::from_nibbles([0x1]), node: leaf_2_node, masks: None },
+            ProofTrieNode { path: Nibbles::default(), node: branch_node, masks: None },
+            ProofTrieNode { path: Nibbles::from_nibbles([0x0]), node: leaf_1_node, masks: None },
+            ProofTrieNode { path: Nibbles::from_nibbles([0x1]), node: leaf_2_node, masks: None },
         ];
 
         // Reveal V2 storage proof nodes for account
@@ -1044,120 +985,138 @@ mod tests {
         let slot_3 = b256!("0x2000000000000000000000000000000000000000000000000000000000000000");
         let value_3 = U256::from(rng.random::<u64>());
 
-        let mut storage_hash_builder = HashBuilder::default()
-            .with_proof_retainer(ProofRetainer::from_iter([slot_path_1, slot_path_2]));
-        storage_hash_builder.add_leaf(slot_path_1, &alloy_rlp::encode_fixed_size(&value_1));
-        storage_hash_builder.add_leaf(slot_path_2, &alloy_rlp::encode_fixed_size(&value_2));
-
-        let storage_root = storage_hash_builder.root();
-        let storage_proof_nodes = storage_hash_builder.take_proof_nodes();
-        let storage_branch_node_masks = BranchNodeMasksMap::from_iter([
-            (
-                Nibbles::default(),
-                BranchNodeMasks { hash_mask: TrieMask::new(0b010), tree_mask: TrieMask::default() },
-            ),
-            (
-                Nibbles::from_nibbles([0x1]),
-                BranchNodeMasks { hash_mask: TrieMask::new(0b11), tree_mask: TrieMask::default() },
-            ),
-        ]);
-
-        let address_1 = b256!("0x1000000000000000000000000000000000000000000000000000000000000000");
-        let address_path_1 = Nibbles::unpack(address_1);
         let account_1 = Account::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap();
-        let mut trie_account_1 = account_1.clone().into_trie_account(storage_root);
-        let address_2 = b256!("0x1100000000000000000000000000000000000000000000000000000000000000");
-        let address_path_2 = Nibbles::unpack(address_2);
         let account_2 = Account::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap();
-        let trie_account_2 = account_2.into_trie_account(EMPTY_ROOT_HASH);
 
-        let mut hash_builder = HashBuilder::default()
-            .with_proof_retainer(ProofRetainer::from_iter([address_path_1, address_path_2]));
-        hash_builder.add_leaf(address_path_1, &alloy_rlp::encode(trie_account_1.clone()));
-        hash_builder.add_leaf(address_path_2, &alloy_rlp::encode(trie_account_2));
+        Runtime::new().run(move || {
+            let mut storage_hash_builder = HashBuilder::default()
+                .with_proof_retainer(ProofRetainer::from_iter([slot_path_1, slot_path_2]));
+            storage_hash_builder.add_leaf(slot_path_1, &alloy_rlp::encode_fixed_size(&value_1));
+            storage_hash_builder.add_leaf(slot_path_2, &alloy_rlp::encode_fixed_size(&value_2));
 
-        let root = hash_builder.root();
-        let proof_nodes = hash_builder.take_proof_nodes();
-        let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default().with_updates(true);
-        sparse
-            .reveal_decoded_multiproof(
-                MultiProof {
-                    account_subtree: proof_nodes,
-                    branch_node_masks: BranchNodeMasksMap::from_iter([(
-                        Nibbles::from_nibbles([0x1]),
-                        BranchNodeMasks {
-                            hash_mask: TrieMask::new(0b00),
-                            tree_mask: TrieMask::default(),
-                        },
-                    )]),
-                    storages: HashMap::from_iter([
+            let storage_root = storage_hash_builder.root();
+            let storage_proof_nodes = storage_hash_builder.take_proof_nodes();
+            let storage_branch_node_masks = BranchNodeMasksMap::from_iter([
+                (
+                    Nibbles::default(),
+                    BranchNodeMasks {
+                        hash_mask: TrieMask::new(0b010),
+                        tree_mask: TrieMask::default(),
+                    },
+                ),
+                (
+                    Nibbles::from_nibbles([0x1]),
+                    BranchNodeMasks {
+                        hash_mask: TrieMask::new(0b11),
+                        tree_mask: TrieMask::default(),
+                    },
+                ),
+            ]);
+
+            let address_1 =
+                b256!("0x1000000000000000000000000000000000000000000000000000000000000000");
+            let address_path_1 = Nibbles::unpack(address_1);
+            let mut trie_account_1 = account_1.clone().into_trie_account(storage_root);
+            let address_2 =
+                b256!("0x1100000000000000000000000000000000000000000000000000000000000000");
+            let address_path_2 = Nibbles::unpack(address_2);
+            let trie_account_2 = account_2.into_trie_account(EMPTY_ROOT_HASH);
+
+            let mut hash_builder = HashBuilder::default()
+                .with_proof_retainer(ProofRetainer::from_iter([address_path_1, address_path_2]));
+            hash_builder.add_leaf(address_path_1, &alloy_rlp::encode(trie_account_1.clone()));
+            hash_builder.add_leaf(address_path_2, &alloy_rlp::encode(trie_account_2));
+
+            let root = hash_builder.root();
+            let proof_nodes = hash_builder.take_proof_nodes();
+            let mut sparse =
+                SparseStateTrie::<ArenaParallelSparseTrie>::default().with_updates(true);
+            sparse
+                .reveal_decoded_multiproof_v2(DecodedMultiProofV2 {
+                    account_proofs: decode_proof_nodes(
+                        proof_nodes,
+                        BranchNodeMasksMap::from_iter([(
+                            Nibbles::from_nibbles([0x1]),
+                            BranchNodeMasks {
+                                hash_mask: TrieMask::new(0b00),
+                                tree_mask: TrieMask::default(),
+                            },
+                        )]),
+                    ),
+                    storage_proofs: HashMap::from_iter([
                         (
                             address_1,
-                            StorageMultiProof {
-                                root,
-                                subtree: storage_proof_nodes.clone(),
-                                branch_node_masks: storage_branch_node_masks.clone(),
-                            },
+                            decode_proof_nodes(
+                                storage_proof_nodes.clone(),
+                                storage_branch_node_masks.clone(),
+                            ),
                         ),
                         (
                             address_2,
-                            StorageMultiProof {
-                                root,
-                                subtree: storage_proof_nodes,
-                                branch_node_masks: storage_branch_node_masks,
-                            },
+                            decode_proof_nodes(storage_proof_nodes, storage_branch_node_masks),
                         ),
                     ]),
+                })
+                .unwrap();
+
+            assert_eq!(sparse.root(epoch(0)).unwrap(), root);
+
+            let address_3 =
+                b256!("0x2000000000000000000000000000000000000000000000000000000000000000");
+            let account_3 = Account { nonce: account_1.nonce + 1, ..account_1 };
+            let trie_account_3 = account_3.into_trie_account(EMPTY_ROOT_HASH);
+
+            apply_account_update(
+                &mut sparse,
+                address_3,
+                LeafUpdate::Changed(alloy_rlp::encode(trie_account_3)),
+            );
+
+            let mut updates =
+                B256Map::from_iter([(slot_3, LeafUpdate::Changed(alloy_rlp::encode(value_3)))]);
+            sparse
+                .storage_trie_mut(&address_1)
+                .unwrap()
+                .update_leaves(&mut updates, |_, _| {})
+                .unwrap();
+            assert!(updates.is_empty());
+            trie_account_1.storage_root = sparse.storage_root(&address_1, epoch(0)).unwrap();
+            apply_account_update(
+                &mut sparse,
+                address_1,
+                LeafUpdate::Changed(alloy_rlp::encode(trie_account_1)),
+            );
+
+            sparse.root(epoch(0)).unwrap();
+
+            let sparse_updates = sparse.take_trie_updates().unwrap();
+            // TODO(alexey): assert against real state root calculation updates
+            similar_asserts::assert_eq!(
+                sparse_updates,
+                TrieUpdates {
+                    account_nodes: HashMap::default(),
+                    storage_tries: HashMap::from_iter([(
+                        b256!("0x1000000000000000000000000000000000000000000000000000000000000000"),
+                        StorageTrieUpdates {
+                            storage_nodes: HashMap::default(),
+                            removed_nodes: HashSet::from_iter([Nibbles::from_nibbles([0x1])])
+                        }
+                    )]),
+                    removed_nodes: HashSet::default()
                 }
-                .try_into()
-                .unwrap(),
-            )
-            .unwrap();
+            );
+        });
+    }
 
-        assert_eq!(sparse.root(epoch(0)).unwrap(), root);
-
-        let address_3 = b256!("0x2000000000000000000000000000000000000000000000000000000000000000");
-        let account_3 = Account { nonce: account_1.nonce + 1, ..account_1 };
-        let trie_account_3 = account_3.into_trie_account(EMPTY_ROOT_HASH);
-
-        apply_account_update(
-            &mut sparse,
-            address_3,
-            LeafUpdate::Changed(alloy_rlp::encode(trie_account_3)),
-        );
-
-        let mut updates =
-            B256Map::from_iter([(slot_3, LeafUpdate::Changed(alloy_rlp::encode(value_3)))]);
-        sparse
-            .storage_trie_mut(&address_1)
-            .unwrap()
-            .update_leaves(&mut updates, |_, _| {})
-            .unwrap();
-        assert!(updates.is_empty());
-        trie_account_1.storage_root = sparse.storage_root(&address_1, epoch(0)).unwrap();
-        apply_account_update(
-            &mut sparse,
-            address_1,
-            LeafUpdate::Changed(alloy_rlp::encode(trie_account_1)),
-        );
-
-        sparse.root(epoch(0)).unwrap();
-
-        let sparse_updates = sparse.take_trie_updates().unwrap();
-        // TODO(alexey): assert against real state root calculation updates
-        pretty_assertions::assert_eq!(
-            sparse_updates,
-            TrieUpdates {
-                account_nodes: HashMap::default(),
-                storage_tries: HashMap::from_iter([(
-                    b256!("0x1000000000000000000000000000000000000000000000000000000000000000"),
-                    StorageTrieUpdates {
-                        storage_nodes: HashMap::default(),
-                        removed_nodes: HashSet::from_iter([Nibbles::from_nibbles([0x1])])
-                    }
-                )]),
-                removed_nodes: HashSet::default()
-            }
-        );
+    fn decode_proof_nodes(nodes: ProofNodes, masks: BranchNodeMasksMap) -> Vec<ProofTrieNode> {
+        nodes
+            .into_inner()
+            .into_iter()
+            .map(|(path, bytes)| ProofTrieNode {
+                path,
+                node: TrieNode::decode(&mut &bytes[..]).unwrap(),
+                masks: masks.get(&path).copied(),
+            })
+            .collect()
     }
 }
