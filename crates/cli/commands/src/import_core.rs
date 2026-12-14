@@ -236,7 +236,7 @@ where
                     let bad = bad_block.map(|block| block.block.number);
                     warn!(
                         target: "reth::import",
-                        bad_block = ?bad,
+                        bad_block = bad,
                         last_valid_block = target,
                         "Invalid block encountered during import; stopping at last valid block"
                     );
