@@ -3,7 +3,6 @@
 use super::task::TaskDownloader;
 use crate::metrics::HeaderDownloaderMetrics;
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::{stream::Stream, FutureExt};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -14,7 +13,7 @@ use reth_network_p2p::{
     error::{DownloadError, DownloadResult, PeerRequestResult},
     headers::{
         client::{HeadersClient, HeadersRequest},
-        downloader::{validate_header_download, HeaderDownloader, SyncTarget},
+        downloader::{validate_header_download, HeaderDownloader},
         error::{HeadersDownloaderError, HeadersDownloaderResult},
     },
     priority::Priority,
@@ -339,7 +338,6 @@ where
         &mut self,
         response: HeadersRequestOutcome<H::Header>,
     ) -> Result<(), ReverseHeadersDownloaderError<H::Header>> {
-        let sync_target = self.existing_sync_target();
         let HeadersRequestOutcome { request, outcome } = response;
         match outcome {
             Ok(res) => {
@@ -363,16 +361,7 @@ where
                 let header = headers.swap_remove(0);
                 let target = SealedHeader::seal_slow(header);
 
-                if target.hash() != sync_target {
-                    return Err(HeadersResponseError {
-                        request,
-                        peer_id: Some(peer_id),
-                        error: DownloadError::InvalidTip(
-                            GotExpected { got: target.hash(), expected: sync_target }.into(),
-                        ),
-                    }
-                    .into())
-                }
+                self.validate_sync_target(&target, request.clone(), peer_id)?;
 
                 trace!(target: "downloaders::headers", head=?self.local_block_number(), hash=?target.hash(), number=%target.number(), "Received sync target");
 
@@ -582,8 +571,8 @@ where
     }
 
     /// Returns the request for the `sync_target` header.
-    const fn get_sync_target_request(&self, start: BlockHashOrNumber) -> HeadersRequest {
-        HeadersRequest::falling(start, 1)
+    fn get_sync_target_request(&self, tip: B256) -> HeadersRequest {
+        HeadersRequest::falling(tip.into(), 1)
     }
 
     /// Starts a request future
@@ -711,39 +700,35 @@ where
         self.local_head = Some(head);
     }
 
-    /// If the given target is different from the current target, we need to update the sync target
-    fn update_sync_target(&mut self, target: SyncTarget) {
+    /// If the given tip is different from the current target, we need to update the sync target
+    fn update_sync_target(&mut self, tip: B256) {
         let current_tip = self.sync_target;
         trace!(
             target: "downloaders::headers",
-            sync_target=?target,
+            sync_target=?tip,
             current_tip=?current_tip,
             "Updating sync target"
         );
-        match target {
-            SyncTarget::Tip(tip) => {
-                if Some(tip) != current_tip {
-                    trace!(target: "downloaders::headers", current=?current_tip, new=?tip, "Update sync target");
-                    self.sync_target = Some(tip);
-
-                    // if the new sync target is the next queued request we don't need to re-start
-                    // the target update
-                    if self.queued_validated_headers.first().is_some_and(|h| h.hash() == tip) {
-                        return
-                    }
-
-                    trace!(target: "downloaders::headers", new=?target, "Request new sync target");
-                    self.metrics.out_of_order_requests.increment(1);
-                    // Pending work for the old target may belong to another chain, and buffered
-                    // responses would block requests for the new range, so start over. The sync
-                    // target response sets the new request trackers.
-                    self.clear();
-                    self.sync_target_request = Some(
-                        self.request_fut(self.get_sync_target_request(tip.into()), Priority::High),
-                    );
-                }
-            }
+        if Some(tip) == current_tip {
+            return
         }
+        trace!(target: "downloaders::headers", current=?current_tip, new=?tip, "Update sync target");
+        self.sync_target = Some(tip);
+
+        // if the new sync target is the next queued request we don't need to re-start the target
+        // update
+        if self.queued_validated_headers.first().is_some_and(|h| h.hash() == tip) {
+            return
+        }
+
+        trace!(target: "downloaders::headers", new=?tip, "Request new sync target");
+        self.metrics.out_of_order_requests.increment(1);
+        // Pending work for the old target may belong to another chain, and buffered responses
+        // would block requests for the new range, so start over. The sync target response sets the
+        // new request trackers.
+        self.clear();
+        self.sync_target_request =
+            Some(self.request_fut(self.get_sync_target_request(tip), Priority::High));
     }
 
     fn set_batch_size(&mut self, batch_size: usize) {
@@ -1152,6 +1137,7 @@ mod tests {
     use super::*;
     use crate::headers::test_utils::child_header;
     use alloy_consensus::Header;
+    use alloy_eips::BlockHashOrNumber;
     use assert_matches::assert_matches;
     use reth_concurrency::_async::time::timeout;
     use reth_consensus::test_utils::TestConsensus;
@@ -1327,11 +1313,11 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(genesis);
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.sync_target_request.take();
 
-        let target = SyncTarget::Tip(B256::random());
+        let target = B256::random();
         downloader.update_sync_target(target);
         assert!(downloader.sync_target_request.is_some());
     }
@@ -1346,7 +1332,7 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(header.clone());
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.queued_validated_headers.push(header.clone());
         let mut next = header.as_ref().clone();
@@ -1395,7 +1381,7 @@ mod tests {
             .request_limit(batch_size)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(genesis);
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.next_request_block_number = start;
 
@@ -1446,7 +1432,7 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(consensus));
         downloader.update_local_head(head.clone());
-        downloader.update_sync_target(SyncTarget::Tip(target.hash()));
+        downloader.update_sync_target(target.hash());
 
         let error = downloader.next().await.unwrap().unwrap_err();
 
@@ -1473,7 +1459,7 @@ mod tests {
             .request_limit(3)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1505,7 +1491,7 @@ mod tests {
             .request_limit(1)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1551,7 +1537,7 @@ mod tests {
             .stream_batch_size(10)
             .build(client, Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3);
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
         assert_eq!(downloader.sync_progress(), None);
 
         let progressed = timeout(
@@ -1583,7 +1569,7 @@ mod tests {
             .request_limit(3)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1630,7 +1616,7 @@ mod tests {
             .max_concurrent_requests(1)
             .build(client.clone(), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3);
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p0]);
         assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p1]);
@@ -1755,7 +1741,7 @@ mod tests {
             });
         }
 
-        downloader.update_sync_target(SyncTarget::Tip(chain[10].hash()));
+        downloader.update_sync_target(chain[10].hash());
         client.extend(chain[1..].iter().rev().map(|header| header.as_ref().clone())).await;
 
         let headers = downloader.next().await.unwrap().unwrap();
