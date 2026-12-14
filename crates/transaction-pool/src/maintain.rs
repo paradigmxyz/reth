@@ -1261,7 +1261,7 @@ mod tests {
             .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
             .build::<EthPooledTransaction, _>(blob_store.clone());
         let (validator, task) = TransactionValidationTaskExecutor::new(validator);
-        let task = tokio::spawn(task.run());
+        let task = reth_concurrency::_async::spawn(task.run());
         let txpool =
             Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
         txpool.add_transaction(TransactionOrigin::Local, pooled.clone()).await.unwrap();
