@@ -17,10 +17,10 @@ use crate::{
     EthNetworkPrimitives, EthVersion, GetCells, NetworkPrimitives, NewPooledTransactionHashes72,
     RawCapabilityMessage, Receipts69, Receipts70, SharedTransactions,
 };
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use alloy_primitives::{
     bytes::{Buf, BufMut},
-    Bytes,
+    Bytes, B256,
 };
 use alloy_rlp::{Decodable, Encodable, Header};
 use core::fmt::Debug;
@@ -50,6 +50,14 @@ pub enum MessageError {
     /// Thrown when rlp decoding a message failed.
     #[error("RLP error: {0}")]
     RlpError(#[from] alloy_rlp::Error),
+    /// A framed body response contains an undecodable transaction.
+    #[error("invalid transaction encoding in block bodies response {request_id}")]
+    InvalidBlockTransactions {
+        /// Request being answered.
+        request_id: u64,
+        /// Transaction roots requiring authentication against the requested headers.
+        transaction_roots: Vec<B256>,
+    },
     /// Other message error with custom message
     #[error("{0}")]
     Other(String),
@@ -147,7 +155,26 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
             EthMessageID::GetBlockHeaders => EthMessage::GetBlockHeaders(RequestPair::decode(buf)?),
             EthMessageID::BlockHeaders => EthMessage::BlockHeaders(RequestPair::decode(buf)?),
             EthMessageID::GetBlockBodies => EthMessage::GetBlockBodies(RequestPair::decode(buf)?),
-            EthMessageID::BlockBodies => EthMessage::BlockBodies(RequestPair::decode(buf)?),
+            EthMessageID::BlockBodies => {
+                let raw = *buf;
+                match RequestPair::decode(buf) {
+                    Ok(bodies) => EthMessage::BlockBodies(bodies),
+                    Err(error) => {
+                        if let Ok((request_id, transaction_roots)) =
+                            super::blocks::invalid_transaction_roots::<
+                                <N::BlockBody as reth_primitives_traits::BlockBody>::Transaction,
+                            >(raw) &&
+                            !transaction_roots.is_empty()
+                        {
+                            return Err(MessageError::InvalidBlockTransactions {
+                                request_id,
+                                transaction_roots,
+                            })
+                        }
+                        return Err(error.into())
+                    }
+                }
+            }
             EthMessageID::GetPooledTransactions => {
                 EthMessage::GetPooledTransactions(RequestPair::decode(buf)?)
             }

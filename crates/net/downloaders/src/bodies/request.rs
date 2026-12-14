@@ -5,7 +5,7 @@ use futures::{Future, FutureExt};
 use reth_consensus::Consensus;
 use reth_network_p2p::{
     bodies::{client::BodiesClient, response::BlockResponse},
-    error::{DownloadError, DownloadResult},
+    error::{DownloadError, DownloadResult, RequestError},
     priority::Priority,
 };
 use reth_network_peers::{PeerId, WithPeerId};
@@ -36,7 +36,8 @@ use std::{
 /// All errors regarding the response cause the peer to get penalized, meaning that adversaries
 /// that try to give us bodies that do not match the requested order are going to be penalized
 /// and eventually disconnected. An empty response is the exception: it is how a peer says it
-/// doesn't have the requested bodies.
+/// doesn't have the requested bodies. A transaction root proving a requested body undecodable
+/// ends the request without penalizing the serving peer.
 pub(crate) struct BodiesRequestFuture<B: Block, C: BodiesClient<Body = B::Body>> {
     client: Arc<C>,
     consensus: Arc<dyn Consensus<B>>,
@@ -239,6 +240,29 @@ where
                             this.on_error(error, Some(peer_id));
                         }
                     }
+                    Err(RequestError::InvalidBlockTransactions { response }) => {
+                        // Only a commitment from a requested, non-empty body proves the chain
+                        // invalid.
+                        let invalid = this
+                            .pending_headers
+                            .iter()
+                            .find(|header| {
+                                !header.is_empty() &&
+                                    response.data().contains(&header.transactions_root())
+                            })
+                            .map(|header| header.block_with_parent());
+                        let peer_id = response.peer_id();
+                        let error = RequestError::InvalidBlockTransactions { response };
+                        if let Some(block) = invalid {
+                            let error = DownloadError::InvalidBlockTransactions {
+                                block: Box::new(block),
+                                error,
+                            };
+                            this.metrics.increment_errors(&error);
+                            return Poll::Ready(Err(error))
+                        }
+                        this.on_error(error.into(), Some(peer_id));
+                    }
                     Err(error) => {
                         if error.is_channel_closed() {
                             return Poll::Ready(Err(error.into()))
@@ -340,5 +364,58 @@ mod tests {
         );
         assert_eq!(client.times_requested(), 3);
         assert_eq!(client.bad_messages(), 0);
+    }
+
+    #[reth_concurrency::test]
+    async fn invalid_transactions_require_requested_commitment() {
+        let mut rng = generators::rng();
+        let empty = random_header_range(&mut rng, 0..1, B256::ZERO).pop().unwrap();
+        let blocks = generators::random_block_range(
+            &mut rng,
+            1..=2,
+            generators::BlockRangeParams {
+                parent: Some(empty.hash()),
+                tx_count: 1..2,
+                ..Default::default()
+            },
+        );
+        let mut headers = vec![empty.clone()];
+        headers.extend(blocks.iter().map(SealedBlock::clone_sealed_header));
+        for (root, matching) in [
+            (B256::repeat_byte(0xff), false),
+            // Empty bodies are not requested from the peer.
+            (empty.transactions_root(), false),
+            (blocks[1].header().transactions_root(), true),
+        ] {
+            let error = RequestError::InvalidBlockTransactions {
+                response: Box::new(WithPeerId::new(PeerId::default(), vec![root])),
+            };
+            let client = Arc::new(
+                TestBodiesClient::default()
+                    .with_bodies(blocks.iter().map(|b| (b.hash(), b.body().clone())).collect()),
+            );
+            let mut fut = BodiesRequestFuture::<Block, _>::new(
+                client.clone(),
+                Arc::new(TestConsensus::default()),
+                BodyDownloaderMetrics::default(),
+            )
+            .with_headers(headers.clone());
+            fut.fut = Some(Box::pin(futures::future::ready(Err(error.clone()))));
+
+            if matching {
+                assert!(
+                    matches!(fut.await, Err(DownloadError::InvalidBlockTransactions { block, error: actual })
+                        if *block == blocks[1].block_with_parent() && actual == error)
+                );
+                assert_eq!(client.times_requested(), 1);
+                assert_eq!(client.bad_messages(), 0);
+            } else {
+                let mut expected = vec![BlockResponse::Empty(empty.clone())];
+                expected.extend(blocks.iter().cloned().map(BlockResponse::Full));
+                assert_eq!(fut.await.unwrap(), expected);
+                assert_eq!(client.times_requested(), 2);
+                assert_eq!(client.bad_messages(), 1);
+            }
+        }
     }
 }

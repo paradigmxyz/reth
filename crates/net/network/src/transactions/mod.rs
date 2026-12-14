@@ -709,7 +709,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
                 return
             }
             RequestError::BadResponse => return self.report_peer_bad_transactions(peer_id),
-            RequestError::InvalidRequest => return,
+            RequestError::InvalidRequest | RequestError::InvalidBlockTransactions { .. } => return,
         };
         self.report_peer(peer_id, kind);
     }

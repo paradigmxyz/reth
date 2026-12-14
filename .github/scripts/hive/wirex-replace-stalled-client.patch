@@ -1,0 +1,67 @@
+--- a/packages/testing/src/execution_testing/devp2p/peer.py
++++ b/packages/testing/src/execution_testing/devp2p/peer.py
+@@ -171,6 +171,7 @@
+         self._dead = threading.Event()
+         self._thread: Optional[threading.Thread] = None
+         self.statistics = PeerStatistics()
++        self.uncovered_sync_timeout = False
+         self.body_hashes_ever_served: Set[Hash] = set()
+         """
+         Every body hash served over the peer's lifetime.
+--- a/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/simulators/simulator_logic/test_via_wirex.py
++++ b/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/simulators/simulator_logic/test_via_wirex.py
+@@ -136,6 +136,8 @@
+     def report(self, outcome: str, prefix: str) -> None:
+         """Log how long the client took, overall and after coverage."""
+         self.check()
++        if outcome == "missing" and self.covered_at is None:
++            self.mock_peer.uncovered_sync_timeout = True
+         now = time.monotonic()
+         after_coverage = (
+             "never covered"
+--- a/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/simulators/wirex/client_policy.py
++++ b/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/simulators/wirex/client_policy.py
+@@ -258,6 +258,8 @@
+     `engine_only_ancestors`), for a reorg deeper than `MAX_REORG_DEPTH`,
+     and when the client's head cannot be looked up.
+     """
++    if peer is not None and peer.uncovered_sync_timeout:
++        return "The previous sync timed out before the peer served the required ancestry"
+     try:
+         head = client_head(running)
+     except Exception as error:
+--- a/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/tests/test_wirex_sync_contract.py
++++ b/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/tests/test_wirex_sync_contract.py
+@@ -414,2 +414,3 @@
+     peer = SimpleNamespace(
++        uncovered_sync_timeout=False,
+         served_chain_holding=lambda block_hash: (
+--- a/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/tests/test_wirex_sync_loop.py
++++ b/packages/testing/src/execution_testing/cli/pytest_commands/plugins/consume/tests/test_wirex_sync_loop.py
+@@ -306,2 +306,3 @@
+     alive: bool = True
++    uncovered_sync_timeout: bool = False
+     redials: int = 0
+@@ -478,2 +479,3 @@
+         """A client holding every block it needs fails once the grace ends."""
++        peer = FakePeer(CHAIN)
+         with pytest.raises(LoggedError, match="of being served every block"):
+@@ -483,4 +485,6 @@
+                 expects_rejection=expects_rejection,
++                peer=peer,
+                 verdict_grace=VERDICT_GRACE,
+             )
++        assert not peer.uncovered_sync_timeout
+         assert VERDICT_GRACE <= clock.now < VERDICT_GRACE + 1
+@@ -491,2 +495,3 @@
+         """The grace starts only once every needed block has been served."""
++        peer = FakePeer(CHAIN, unserved_bodies={1, 2})
+         with pytest.raises(LoggedError, match=f"within {SYNC_TIMEOUT}s"):
+@@ -496,5 +501,6 @@
+                 expects_rejection=expects_rejection,
+-                peer=FakePeer(CHAIN, unserved_bodies={1, 2}),
++                peer=peer,
+                 verdict_grace=VERDICT_GRACE,
+             )
++        assert peer.uncovered_sync_timeout
+         assert SYNC_TIMEOUT <= clock.now < SYNC_TIMEOUT + 1

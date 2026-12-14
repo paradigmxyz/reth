@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use super::headers::client::HeadersRequest;
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockHashOrNumber;
+use alloy_eips::{eip1898::BlockWithParent, BlockHashOrNumber};
 use alloy_primitives::{BlockNumber, B256};
 use derive_more::{Display, Error};
 use reth_consensus::ConsensusError;
@@ -66,6 +66,7 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
                 RequestError::ConnectionDropped |
                 RequestError::UnsupportedCapability |
                 RequestError::InvalidRequest |
+                RequestError::InvalidBlockTransactions { .. } |
                 RequestError::BadResponse => None,
                 RequestError::Timeout => Some(ReputationChangeKind::Timeout),
             }
@@ -100,6 +101,13 @@ pub enum RequestError {
     /// Indicates a bad response was received.
     #[display("received bad response")]
     BadResponse,
+    /// Transaction roots of bodies containing undecodable transactions. The caller must
+    /// authenticate these roots against the requested headers before rejecting any block.
+    #[display("invalid transaction encoding in block bodies response")]
+    InvalidBlockTransactions {
+        /// Commitments to the rejected transaction lists and the peer that supplied them.
+        response: Box<WithPeerId<Vec<B256>>>,
+    },
     /// The locally supplied request is invalid and was rejected before sending.
     /// This error must not affect peer reputation and is not retryable without fixing the request.
     #[display("invalid local request")]
@@ -173,6 +181,15 @@ pub enum DownloadError {
         number: u64,
         /// The details of validation failure
         error: Box<ConsensusError>,
+    },
+    /// A requested header commits to an undecodable transaction.
+    #[display("invalid transactions in block {block:?}: {error}")]
+    InvalidBlockTransactions {
+        /// Invalid block and its parent, used to unwind the rejected branch.
+        block: Box<BlockWithParent>,
+        /// The authenticated transaction decoding failure.
+        #[error(source)]
+        error: RequestError,
     },
     /// Received more bodies than requested.
     #[display("received more bodies than requested: {_0}")]

@@ -11,7 +11,9 @@ use futures::{Stream, StreamExt};
 use reth_concurrency::sync::channel::Sender;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
+use reth_network_p2p::full_block::{
+    InvalidBlockTransactions, SealedBlockWithAccessList, StartNumberMismatch,
+};
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadTypes};
 use reth_primitives_traits::{Block, NodePrimitives};
 use std::{
@@ -125,6 +127,9 @@ where
                     }
                     DownloadOutcome::StartNumberMismatch(mismatch) => {
                         self.handler.on_event(FromEngine::StartNumberMismatch(mismatch))
+                    }
+                    DownloadOutcome::InvalidTransactions(invalid) => {
+                        self.handler.on_event(FromEngine::InvalidTransactions(invalid))
                     }
                     DownloadOutcome::NewDownloadStarted { .. } => {}
                 }
@@ -319,6 +324,8 @@ pub enum FromEngine<Req, B: Block> {
     DownloadedBlocks(Vec<SealedBlockWithAccessList<B>>),
     /// A range download ended because its start header is not at the requested block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
+    /// A downloaded header commits to an undecodable transaction.
+    InvalidTransactions(InvalidBlockTransactions<B::Header>),
 }
 
 impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
@@ -331,6 +338,9 @@ impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
             }
             Self::StartNumberMismatch(mismatch) => {
                 write!(f, "StartNumberMismatch({:?})", mismatch.header.num_hash())
+            }
+            Self::InvalidTransactions(invalid) => {
+                write!(f, "InvalidTransactions({:?})", invalid.header.num_hash())
             }
         }
     }

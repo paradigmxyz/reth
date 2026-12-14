@@ -8,9 +8,9 @@ use futures::FutureExt;
 use reth_consensus::Consensus;
 use reth_network_p2p::{
     full_block::{
-        FetchFullBlockFuture, FetchFullBlockRangeFuture, FetchFullBlockRangeWithBalFuture,
-        FetchFullBlockWithBalFuture, FullBlockClient, SealedBlockWithAccessList,
-        StartNumberMismatch,
+        BlockDownloadError, FetchFullBlockFuture, FetchFullBlockRangeFuture,
+        FetchFullBlockRangeWithBalFuture, FetchFullBlockWithBalFuture, FullBlockClient,
+        InvalidBlockTransactions, SealedBlockWithAccessList, StartNumberMismatch,
     },
     BlockAccessListsClient, BlockClient,
 };
@@ -24,9 +24,12 @@ use std::{
 };
 use tracing::trace;
 
-// Blocks of a finished range download, or the header that proved its start number wrong.
+// Blocks of a finished range download, or proof that the requested branch is invalid.
 type BlockRangeResult<B> =
-    Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
+    Result<Vec<SealedBlockWithAccessList<B>>, BlockDownloadError<<B as Block>::Header>>;
+
+type BlockResult<B> =
+    Result<SealedBlockWithAccessList<B>, BlockDownloadError<<B as Block>::Header>>;
 
 /// A trait that can download blocks on demand.
 pub trait BlockDownloader: Send + Sync {
@@ -56,6 +59,8 @@ pub enum DownloadOutcome<B: Block> {
     Blocks(Vec<SealedBlockWithAccessList<B>>),
     /// A range download ended because its start header is not at the requested block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
+    /// A downloaded header commits to an undecodable transaction.
+    InvalidTransactions(InvalidBlockTransactions<B::Header>),
     /// New download started.
     NewDownloadStarted {
         /// How many blocks are pending in this download.
@@ -225,6 +230,17 @@ where
         self.pending_events.push_back(pending_event);
     }
 
+    fn on_download_error(&mut self, error: BlockDownloadError<B::Header>) {
+        self.push_pending_event(match error {
+            BlockDownloadError::StartNumberMismatch(mismatch) => {
+                DownloadOutcome::StartNumberMismatch(mismatch)
+            }
+            BlockDownloadError::InvalidTransactions(invalid) => {
+                DownloadOutcome::InvalidTransactions(invalid)
+            }
+        });
+    }
+
     /// Removes a pending event from the FIFO queue.
     fn pop_pending_event(&mut self) -> Option<DownloadOutcome<B>> {
         self.pending_events.pop_front()
@@ -255,9 +271,14 @@ where
         // advance all full block requests
         for idx in (0..self.inflight_full_block_requests.len()).rev() {
             let mut request = self.inflight_full_block_requests.swap_remove(idx);
-            if let Poll::Ready(block) = request.poll(cx) {
-                trace!(target: "engine::download", block=?block.num_hash(), "Received single full block, buffering");
-                self.set_buffered_blocks.push(Reverse(block.into()));
+            if let Poll::Ready(result) = request.poll(cx) {
+                match result {
+                    Ok(block) => {
+                        trace!(target: "engine::download", block=?block.num_hash(), "Received single full block, buffering");
+                        self.set_buffered_blocks.push(Reverse(block.into()));
+                    }
+                    Err(error) => self.on_download_error(error),
+                }
             } else {
                 // still pending
                 self.inflight_full_block_requests.push(request);
@@ -274,9 +295,7 @@ where
                         self.set_buffered_blocks
                             .extend(blocks.into_iter().map(OrderedDownloadedBlock).map(Reverse));
                     }
-                    Err(mismatch) => {
-                        self.push_pending_event(DownloadOutcome::StartNumberMismatch(mismatch))
-                    }
+                    Err(error) => self.on_download_error(error),
                 }
             } else {
                 // still pending
@@ -363,9 +382,9 @@ where
     }
 
     /// Advances the download.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<SealedBlockWithAccessList<Client::Block>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<BlockResult<Client::Block>> {
         match self {
-            Self::Block(req) => req.poll_unpin(cx).map(SealedBlockWith::from_block),
+            Self::Block(req) => req.poll_unpin(cx).map_ok(SealedBlockWith::from_block),
             Self::WithAccessList(req) => req.poll_unpin(cx),
         }
     }

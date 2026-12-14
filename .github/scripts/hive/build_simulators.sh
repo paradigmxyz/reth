@@ -32,6 +32,12 @@ echo "Building images"
     --sim.timelimit 1s || true &
 wait
 
+# Apply the client-reuse fix to the pinned WireX image before exporting it.
+docker build -t hive/simulators/ethereum/eels/consume-wirex:latest -f - ../.github/scripts/hive <<'EOF'
+FROM hive/simulators/ethereum/eels/consume-wirex:latest
+RUN --mount=type=bind,source=wirex-replace-stalled-client.patch,target=/tmp/wirex.patch cd /execution-specs && git apply /tmp/wirex.patch
+EOF
+
 # Run docker save in parallel, wait and exit on error
 echo "Saving images"
 saving_pids=( )
