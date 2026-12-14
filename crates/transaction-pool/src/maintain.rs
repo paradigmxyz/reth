@@ -723,7 +723,7 @@ where
 // Saves the local transactions, and every blob transaction with its sidecar or sampled cells in
 // a folder beside the file, since the blob store is cleared on startup. The `kept` transactions,
 // which the validator gave no verdict on at startup, are saved too, with their saved sidecars.
-fn save_local_txs_backup<P>(pool: P, file_path: &Path, kept: Vec<TxBackup>)
+fn save_local_txs_backup<P>(pool: P, file_path: &Path, mut kept: Vec<TxBackup>)
 where
     P: TransactionPool<Transaction: PoolTransaction<Consensus: Encodable>>,
 {
@@ -735,9 +735,16 @@ where
         .chain(&queued)
         .filter(|tx| tx.is_eip4844() || tx.origin == TransactionOrigin::Local)
         .collect::<Vec<_>>();
-    let pooled = saved.iter().map(|tx| *tx.hash()).collect::<B256Set>();
-    let kept = kept.into_iter().filter(|tx| !pooled.contains(&tx.hash())).collect::<Vec<_>>();
-    if let Err(err) = blobs.retain(&kept.iter().map(TxBackup::hash).collect()) {
+    // Kept transactions are rare, so the pool is only matched against them, and their saved
+    // sidecars spared, when there are any.
+    let removed = if kept.is_empty() {
+        blobs.remove()
+    } else {
+        let pooled = saved.iter().map(|tx| *tx.hash()).collect::<B256Set>();
+        kept.retain(|tx| !pooled.contains(&tx.hash()));
+        blobs.retain(&kept.iter().map(TxBackup::hash).collect())
+    };
+    if let Err(err) = removed {
         warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
     }
     let transactions = saved
