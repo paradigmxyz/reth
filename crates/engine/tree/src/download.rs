@@ -28,6 +28,9 @@ use tracing::trace;
 type BlockRangeResult<B> =
     Result<Vec<SealedBlockWithAccessList<B>>, BlockDownloadError<<B as Block>::Header>>;
 
+type BlockResult<B> =
+    Result<SealedBlockWithAccessList<B>, BlockDownloadError<<B as Block>::Header>>;
+
 /// A trait that can download blocks on demand.
 pub trait BlockDownloader: Send + Sync {
     /// Type of the block being downloaded.
@@ -379,11 +382,7 @@ where
     }
 
     /// Advances the download.
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<SealedBlockWithAccessList<Client::Block>, BlockDownloadError<Client::Header>>>
-    {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<BlockResult<Client::Block>> {
         match self {
             Self::Block(req) => req.poll_unpin(cx).map_ok(SealedBlockWith::from_block),
             Self::WithAccessList(req) => req.poll_unpin(cx),
