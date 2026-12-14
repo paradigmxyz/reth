@@ -5,12 +5,13 @@ use crate::{
     error::{DownloadError, DownloadResult, PeerRequestResult, RequestError},
     headers::{
         client::{HeadersClient, HeadersRequest},
-        downloader::{HeaderDownloader, SyncTarget},
+        downloader::HeaderDownloader,
         error::HeadersDownloaderResult,
     },
     priority::Priority,
 };
 use alloy_consensus::Header;
+use alloy_primitives::B256;
 use futures::{Future, FutureExt, Stream, StreamExt};
 use reth_concurrency::sync::atomic::{AtomicU64, Ordering};
 use reth_eth_wire_types::HeadersDirection;
@@ -56,7 +57,7 @@ impl HeaderDownloader for TestHeaderDownloader {
 
     fn update_local_head(&mut self, _head: SealedHeader) {}
 
-    fn update_sync_target(&mut self, _target: SyncTarget) {}
+    fn update_sync_target(&mut self, _tip: B256) {}
 
     fn set_batch_size(&mut self, limit: usize) {
         self.batch_size = limit;
