@@ -885,6 +885,9 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
     /// This will not delete the file that contains the block itself, because files can only be
     /// removed entirely.
     ///
+    /// The index is rebuilt once after the last deletion, also when a deletion fails. Until then
+    /// it still lists the deleted files.
+    ///
     /// # Safety
     ///
     /// This method will never delete the highest static file for the segment, even if the
@@ -902,34 +905,20 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
             return Ok(Vec::new());
         }
 
-        let highest_block = self.get_highest_static_file_block(segment);
-        let mut deleted_headers = Vec::new();
-
-        loop {
-            let Some(block_height) = self.get_lowest_range_end(segment) else {
-                return Ok(deleted_headers);
-            };
-
-            // Stop if we've reached the target block or the highest static file
-            if block_height >= block || Some(block_height) == highest_block {
-                return Ok(deleted_headers);
-            }
-
-            debug!(
-                target: "providers::static_file",
-                ?segment,
-                ?block_height,
-                "Deleting static file below block"
-            );
-
-            // now we need to wipe the static file, this will take care of updating the index and
-            // advance the lowest tracked block height for the segment.
-            let header = self.delete_jar(segment, block_height).inspect_err(|err| {
-                warn!( target: "providers::static_file", ?segment, %block_height, ?err, "Failed to delete static file below block")
-            })?;
-
-            deleted_headers.push(header);
+        // Checked on the index first, so that a call that deletes nothing reads no jar and keeps
+        // the index.
+        if self.get_lowest_range_end(segment).is_none_or(|block_height| block_height >= block) {
+            return Ok(Vec::new());
         }
+
+        let mut file_ranges = self.file_ranges(segment);
+        // Never delete the highest static file.
+        file_ranges.pop();
+
+        self.delete_jars(segment, file_ranges, |header| {
+            // Stop at the first file whose last block is the target block or a higher one.
+            header.block_range().is_none_or(|block_range| block_range.end() >= block)
+        })
     }
 
     /// Given a segment and block, it deletes the jar and all files from the respective block range.
@@ -945,32 +934,8 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         block: BlockNumber,
     ) -> ProviderResult<SegmentHeader> {
         let fixed_block_range = self.find_fixed_range(segment, block);
-        let key = (fixed_block_range.end(), segment);
-        let file = self.path.join(segment.filename(&fixed_block_range));
-        let jar = if let Some((_, jar)) = self.map.remove(&key) {
-            jar.jar
-        } else {
-            debug!(
-                target: "providers::static_file",
-                ?file,
-                ?fixed_block_range,
-                ?block,
-                "Loading static file jar for deletion"
-            );
-            NippyJar::<SegmentHeader>::load(&file).map_err(ProviderError::other)?
-        };
-
-        let header = jar.user_header().clone();
-
-        // Delete the sidecar file for changeset segments before deleting the main jar
-        if segment.is_change_based() {
-            let csoff_path = file.with_extension("csoff");
-            if csoff_path.exists() {
-                std::fs::remove_file(&csoff_path).map_err(ProviderError::other)?;
-            }
-        }
-
-        jar.delete().map_err(ProviderError::other)?;
+        let jar = self.take_jar(segment, &fixed_block_range)?;
+        let header = delete_jar_files(segment, jar)?;
 
         // SAFETY: this is currently necessary to ensure that certain indexes like
         // `static_files_min_block` have the correct values after pruning.
@@ -985,28 +950,105 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
     ///
     /// This is used for `PruneMode::Full` where all data should be removed.
     ///
+    /// The index is rebuilt once after the last deletion, also when a deletion fails. Until then
+    /// it still lists the deleted files.
+    ///
     /// Returns a list of `SegmentHeader`s from the deleted jars.
     pub fn delete_segment(&self, segment: StaticFileSegment) -> ProviderResult<Vec<SegmentHeader>> {
-        let mut deleted_headers = Vec::new();
-
         self.writers.remove(segment);
 
-        while let Some(block_height) = self.get_highest_static_file_block(segment) {
-            debug!(
-                target: "providers::static_file",
-                ?segment,
-                ?block_height,
-                "Deleting static file jar"
-            );
+        let mut file_ranges = self.file_ranges(segment);
+        // Highest first.
+        file_ranges.reverse();
 
-            let header = self.delete_jar(segment, block_height).inspect_err(|err| {
-                warn!(target: "providers::static_file", ?segment, %block_height, ?err, "Failed to delete static file jar")
-            })?;
+        self.delete_jars(segment, file_ranges, |_| false)
+    }
 
-            deleted_headers.push(header);
+    /// Returns the ranges of the static files of `segment` in the index, lowest first.
+    fn file_ranges(&self, segment: StaticFileSegment) -> Vec<SegmentRangeInclusive> {
+        self.indexes
+            .read()
+            .get(segment)
+            .map(|index| index.expected_block_ranges_by_max_block.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Deletes the jars of `segment` with `file_ranges`, in the given order, and stops before the
+    /// first jar whose header `stop_before` returns `true` for.
+    ///
+    /// Rebuilds the index once after the last deletion, also when a deletion fails, so that it
+    /// never lists deleted files afterwards.
+    ///
+    /// Returns the headers of the deleted jars.
+    fn delete_jars(
+        &self,
+        segment: StaticFileSegment,
+        file_ranges: Vec<SegmentRangeInclusive>,
+        stop_before: impl Fn(&SegmentHeader) -> bool,
+    ) -> ProviderResult<Vec<SegmentHeader>> {
+        if file_ranges.is_empty() {
+            return Ok(Vec::new());
         }
 
-        Ok(deleted_headers)
+        let mut deleted_headers = Vec::new();
+        let mut result = Ok(());
+        for file_range in file_ranges {
+            let deleted = self.take_jar(segment, &file_range).and_then(|jar| {
+                if stop_before(jar.user_header()) {
+                    return Ok(None);
+                }
+
+                debug!(
+                    target: "providers::static_file",
+                    ?segment,
+                    ?file_range,
+                    "Deleting static file jar"
+                );
+                delete_jar_files(segment, jar).map(Some)
+            });
+
+            match deleted {
+                Ok(Some(header)) => deleted_headers.push(header),
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(
+                        target: "providers::static_file",
+                        ?segment,
+                        ?file_range,
+                        ?err,
+                        "Failed to delete static file jar"
+                    );
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+
+        // Also after a failed deletion, so that the index never lists a deleted file.
+        self.initialize_index()?;
+
+        result.map(|()| deleted_headers)
+    }
+
+    /// Removes the jar with the given file range from the cache and returns it, or loads it from
+    /// disk if it is not cached.
+    fn take_jar(
+        &self,
+        segment: StaticFileSegment,
+        fixed_block_range: &SegmentRangeInclusive,
+    ) -> ProviderResult<NippyJar<SegmentHeader>> {
+        if let Some((_, jar)) = self.map.remove(&(fixed_block_range.end(), segment)) {
+            return Ok(jar.jar);
+        }
+
+        let file = self.path.join(segment.filename(fixed_block_range));
+        debug!(
+            target: "providers::static_file",
+            ?file,
+            ?fixed_block_range,
+            "Loading static file jar for deletion"
+        );
+        NippyJar::<SegmentHeader>::load(&file).map_err(ProviderError::other)
     }
 
     /// Given a segment and block range it returns a cached
@@ -1190,7 +1232,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                 //    this update, it would incorrectly return 0 (stale)
                 if let Some(current_block_range) = jar.user_header().block_range() {
                     if let Some(min_block_range) = index.min_block_range.as_mut() {
-                        // delete_jar WILL ALWAYS re-initialize all indexes, so we are always
+                        // Deleting jars WILL ALWAYS re-initialize all indexes, so we are always
                         // sure that current_min is always the lowest.
                         if current_block_range.start() == min_block_range.start() {
                             *min_block_range = current_block_range;
@@ -3291,6 +3333,26 @@ where
     Ok((*tx.tx_hash(), tx_id))
 }
 
+/// Deletes the files of a jar of `segment` and returns its header. Does not update the index.
+fn delete_jar_files(
+    segment: StaticFileSegment,
+    jar: NippyJar<SegmentHeader>,
+) -> ProviderResult<SegmentHeader> {
+    let header = jar.user_header().clone();
+
+    // Delete the sidecar file for changeset segments before deleting the main jar
+    if segment.is_change_based() {
+        let csoff_path = jar.changeset_offsets_path();
+        if csoff_path.exists() {
+            std::fs::remove_file(&csoff_path).map_err(ProviderError::other)?;
+        }
+    }
+
+    jar.delete().map_err(ProviderError::other)?;
+
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use reth_concurrency::sync::{
@@ -3298,7 +3360,11 @@ mod tests {
         mpsc, thread,
         time::{Duration, Instant},
     };
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ops::RangeInclusive,
+        path::Path,
+    };
 
     use alloy_consensus::Header;
     use alloy_primitives::B256;
@@ -3309,8 +3375,15 @@ mod tests {
     use super::StaticFileWriter;
     use crate::{providers::StaticFileProvider, BlockHashReader, StaticFileProviderBuilder};
     use alloy_consensus::{SignableTransaction, TxLegacy};
-    use alloy_primitives::Signature;
+    use alloy_primitives::{Address, BlockNumber, Signature};
+    use assert_matches::assert_matches;
     use reth_db::{tables, transaction::DbTxMut};
+    use reth_db_api::models::AccountBeforeTx;
+    use reth_fs_util::FsPathError;
+    use reth_nippy_jar::{
+        NippyJarError, CHANGESET_OFFSETS_FILE_EXTENSION, CONFIG_FILE_EXTENSION,
+        OFFSETS_FILE_EXTENSION,
+    };
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
@@ -3625,5 +3698,284 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Number of full two-block jars that the many-jar tests write below a partly filled highest
+    /// jar.
+    const FULL_JARS: u64 = 10;
+
+    /// One call deletes many jars and leaves the same index a rebuild from disk gives.
+    #[reth_concurrency::test]
+    fn delete_segment_below_block_deletes_many_jars() -> eyre::Result<()> {
+        // The highest jar holds only this block.
+        let last_block = 2 * FULL_JARS;
+        // First block of the lowest jar that the first deletion keeps.
+        let kept = FULL_JARS / 2 * 2;
+        for segment in [StaticFileSegment::Transactions, StaticFileSegment::AccountChangeSets] {
+            let (static_dir, _) = create_test_static_files_dir();
+            let static_files: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(2)
+                    .build()?;
+            write_blocks(&static_files, segment, 0..=last_block)?;
+            let earliest =
+                |block| if segment == StaticFileSegment::Transactions { block } else { 0 };
+
+            // Deletes the jars that end below block `kept + 1`, and keeps the one that holds it.
+            let deleted = static_files.delete_segment_below_block(segment, kept + 1)?;
+            let deleted_ranges = (0..kept).step_by(2).map(two_blocks).collect::<Vec<_>>();
+            assert_eq!(
+                deleted.iter().map(|header| header.block_range()).collect::<Vec<_>>(),
+                deleted_ranges.iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                deleted.iter().map(|header| header.tx_range()).collect::<Vec<_>>(),
+                deleted_ranges
+                    .iter()
+                    .map(|range| segment.is_tx_based().then_some(*range))
+                    .collect::<Vec<_>>()
+            );
+            let left = (kept..=last_block).step_by(2).map(two_blocks).collect::<Vec<_>>();
+            assert_eq!(
+                segment_files(static_dir.path(), segment)?,
+                jar_files(segment, left.iter().copied())
+            );
+            assert_eq!(
+                static_files.expected_block_index(segment),
+                Some(left.iter().map(|range| (range.end(), *range)).collect())
+            );
+            assert_eq!(static_files.get_lowest_range_end(segment), Some(kept + 1));
+            assert_eq!(static_files.get_lowest_range_start(segment), Some(kept));
+            assert_eq!(static_files.get_highest_static_file_block(segment), Some(last_block));
+            assert_eq!(static_files.earliest_history_height(), earliest(kept));
+            assert_index_matches_disk(&static_files, static_dir.path(), segment)?;
+
+            // Keeps the highest jar, although it is only partly filled.
+            let deleted = static_files.delete_segment_below_block(segment, BlockNumber::MAX)?;
+            assert_eq!(
+                deleted.iter().map(|header| header.block_range()).collect::<Vec<_>>(),
+                (kept..last_block)
+                    .step_by(2)
+                    .map(|start| Some(two_blocks(start)))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                segment_files(static_dir.path(), segment)?,
+                jar_files(segment, [two_blocks(last_block)])
+            );
+            assert_eq!(
+                static_files.get_lowest_range(segment),
+                Some(SegmentRangeInclusive::new(last_block, last_block))
+            );
+            assert_eq!(static_files.earliest_history_height(), earliest(last_block));
+            assert_index_matches_disk(&static_files, static_dir.path(), segment)?;
+
+            // A call that deletes nothing keeps the jar cache, so it did not rebuild the index.
+            static_files.get_segment_provider_for_block(segment, last_block, None)?;
+            assert_eq!(
+                static_files.delete_segment_below_block(segment, BlockNumber::MAX)?,
+                Vec::new()
+            );
+            assert!(static_files.map.contains_key(&(last_block + 1, segment)));
+        }
+        Ok(())
+    }
+
+    /// A lower jar can end before its file range does, for example a partly synced file below a
+    /// restored suffix. It is deleted once the target block is past its last block.
+    #[reth_concurrency::test]
+    fn delete_segment_below_block_deletes_partly_filled_lower_jar() -> eyre::Result<()> {
+        let (static_dir, _) = create_test_static_files_dir();
+        let segment = StaticFileSegment::Headers;
+        let open = || {
+            StaticFileProviderBuilder::read_write(&static_dir)
+                .with_blocks_per_file(10)
+                .build::<EthPrimitives>()
+        };
+        write_blocks(&open()?, segment, 0..=4)?;
+        write_blocks(&open()?, segment, 20..=24)?;
+
+        let static_files = open()?;
+        assert_eq!(static_files.get_lowest_range(segment), Some(SegmentRangeInclusive::new(0, 4)));
+
+        let deleted = static_files.delete_segment_below_block(segment, 7)?;
+        assert_eq!(
+            deleted.iter().map(|header| header.block_range()).collect::<Vec<_>>(),
+            vec![Some(SegmentRangeInclusive::new(0, 4))]
+        );
+        assert_eq!(
+            segment_files(static_dir.path(), segment)?,
+            jar_files(segment, [SegmentRangeInclusive::new(20, 29)])
+        );
+        assert_eq!(
+            static_files.get_lowest_range(segment),
+            Some(SegmentRangeInclusive::new(20, 24))
+        );
+        assert_index_matches_disk(&static_files, static_dir.path(), segment)?;
+        Ok(())
+    }
+
+    /// Deletes every jar, highest first, and drops the segment from the index.
+    #[reth_concurrency::test]
+    fn delete_segment_deletes_many_jars() -> eyre::Result<()> {
+        // The highest jar holds only this block.
+        let last_block = 2 * FULL_JARS;
+        for segment in [StaticFileSegment::Transactions, StaticFileSegment::AccountChangeSets] {
+            let (static_dir, _) = create_test_static_files_dir();
+            let static_files: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(2)
+                    .build()?;
+            write_blocks(&static_files, segment, 0..=last_block)?;
+
+            let deleted = static_files.delete_segment(segment)?;
+            let expected = std::iter::once(SegmentRangeInclusive::new(last_block, last_block))
+                .chain((0..FULL_JARS).rev().map(|jar| two_blocks(jar * 2)))
+                .map(Some)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                deleted.iter().map(|header| header.block_range()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(segment_files(static_dir.path(), segment)?, BTreeSet::new());
+            assert_eq!(static_files.expected_block_index(segment), None);
+            assert_eq!(static_files.get_lowest_range(segment), None);
+            assert_eq!(static_files.get_highest_static_file_block(segment), None);
+            assert_index_matches_disk(&static_files, static_dir.path(), segment)?;
+
+            assert_eq!(static_files.delete_segment(segment)?, Vec::new());
+        }
+        Ok(())
+    }
+
+    /// When a deletion fails partway, the error comes back and the index lists exactly the jars
+    /// that are still on disk.
+    #[reth_concurrency::test]
+    fn failed_batch_delete_rebuilds_index() -> eyre::Result<()> {
+        let segment = StaticFileSegment::Transactions;
+        for delete_all in [false, true] {
+            let (static_dir, _) = create_test_static_files_dir();
+            let static_files: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(2)
+                    .build()?;
+            // 50 jars.
+            write_blocks(&static_files, segment, 0..=99)?;
+
+            // `remove_file` fails on a directory. `NippyJar::delete` removes the data file first,
+            // so jar 40-41 is left half deleted.
+            let broken = static_dir
+                .path()
+                .join(segment.filename(&two_blocks(40)))
+                .with_extension(OFFSETS_FILE_EXTENSION);
+            std::fs::remove_file(&broken)?;
+            std::fs::create_dir(&broken)?;
+
+            let result = if delete_all {
+                static_files.delete_segment(segment)
+            } else {
+                static_files.delete_segment_below_block(segment, BlockNumber::MAX)
+            };
+            let err = result.unwrap_err();
+            assert_matches!(
+                err.downcast_other_ref::<NippyJarError>(),
+                Some(NippyJarError::FileSystem(FsPathError::RemoveFile { path, .. })) if *path == broken
+            );
+
+            // Without its data file, jar 40-41 is no longer a static file.
+            let left = if delete_all { 0..40 } else { 42..100 };
+            let left = left.step_by(2).map(two_blocks).collect::<Vec<_>>();
+            assert_eq!(
+                static_files.expected_block_index(segment),
+                Some(left.iter().map(|range| (range.end(), *range)).collect())
+            );
+            assert_index_matches_disk(&static_files, static_dir.path(), segment)?;
+        }
+        Ok(())
+    }
+
+    /// Writes blocks to a fresh or the latest file of `segment`, one entry per block.
+    fn write_blocks(
+        static_files: &StaticFileProvider<EthPrimitives>,
+        segment: StaticFileSegment,
+        blocks: RangeInclusive<BlockNumber>,
+    ) -> eyre::Result<()> {
+        let tx = TxLegacy::default().into_signed(Signature::test_signature()).into();
+        let mut writer = static_files.get_writer(*blocks.start(), segment)?;
+        for block in blocks {
+            match segment {
+                StaticFileSegment::Headers => writer
+                    .append_header(&Header { number: block, ..Default::default() }, &B256::ZERO)?,
+                StaticFileSegment::Transactions => {
+                    writer.increment_block(block)?;
+                    writer.append_transaction(block, &tx)?;
+                }
+                StaticFileSegment::AccountChangeSets => writer.append_account_changeset(
+                    vec![AccountBeforeTx { address: Address::with_last_byte(1), info: None }],
+                    block,
+                )?,
+                _ => eyre::bail!("unsupported segment {segment}"),
+            }
+        }
+        writer.commit()?;
+        Ok(())
+    }
+
+    /// Returns the names of all files of `segment` in `dir`.
+    fn segment_files(dir: &Path, segment: StaticFileSegment) -> eyre::Result<BTreeSet<String>> {
+        let prefix = format!("static_file_{}_", segment.as_str());
+        let mut names = BTreeSet::new();
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) {
+                names.insert(name);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Returns the names of the files that jars of `segment` with `file_ranges` have on disk.
+    fn jar_files(
+        segment: StaticFileSegment,
+        file_ranges: impl IntoIterator<Item = SegmentRangeInclusive>,
+    ) -> BTreeSet<String> {
+        let mut extensions = vec![CONFIG_FILE_EXTENSION, OFFSETS_FILE_EXTENSION];
+        if segment.is_change_based() {
+            extensions.push(CHANGESET_OFFSETS_FILE_EXTENSION);
+        }
+        file_ranges
+            .into_iter()
+            .flat_map(|file_range| {
+                let name = segment.filename(&file_range);
+                std::iter::once(name.clone())
+                    .chain(extensions.iter().map(move |extension| format!("{name}.{extension}")))
+            })
+            .collect()
+    }
+
+    /// Asserts that the index of `static_files` matches one freshly built from disk.
+    fn assert_index_matches_disk(
+        static_files: &StaticFileProvider<EthPrimitives>,
+        static_dir: &Path,
+        segment: StaticFileSegment,
+    ) -> eyre::Result<()> {
+        let fresh = StaticFileProvider::<EthPrimitives>::read_only(static_dir)?;
+        assert_eq!(static_files.expected_block_index(segment), fresh.expected_block_index(segment));
+        assert_eq!(static_files.get_lowest_range(segment), fresh.get_lowest_range(segment));
+        assert_eq!(
+            static_files.get_highest_static_file_block(segment),
+            fresh.get_highest_static_file_block(segment)
+        );
+        assert_eq!(
+            static_files.get_highest_static_file_tx(segment),
+            fresh.get_highest_static_file_tx(segment)
+        );
+        assert_eq!(static_files.earliest_history_height(), fresh.earliest_history_height());
+        Ok(())
+    }
+
+    /// Returns the file range of two blocks starting at `start`.
+    const fn two_blocks(start: BlockNumber) -> SegmentRangeInclusive {
+        SegmentRangeInclusive::new(start, start + 1)
     }
 }
