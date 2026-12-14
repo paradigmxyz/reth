@@ -967,9 +967,9 @@ mod tests {
 
                     let mut body_cursor =
                         provider.tx_ref().cursor_read::<tables::BlockBodyIndices>()?;
-                    body_cursor.seek_exact(start_block)?;
 
-                    while let Some((_, body)) = body_cursor.next()? {
+                    for entry in body_cursor.walk_range(start_block..=end_block)? {
+                        let (_, body) = entry?;
                         for tx_id in body.tx_num_range() {
                             let transaction: TransactionSigned = provider
                                 .transaction_by_id_unhashed(tx_id)?
