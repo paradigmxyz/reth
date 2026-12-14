@@ -622,17 +622,22 @@ where
         for idx in (0..this.exex_handles.len()).rev() {
             let mut exex = this.exex_handles.swap_remove(idx);
 
-            // It is a logic error for this to ever underflow since the manager manages the
+            // Send until the channel is full, so that the pending send registers the waker for the
+            // rest of the buffer.
+            //
+            // It is a logic error for the index to ever underflow since the manager manages the
             // notification IDs
-            let notification_index = exex
-                .next_notification_id
-                .checked_sub(this.min_id)
-                .expect("exex expected notification ID outside the manager's range");
-            if let Some(notification) = this.buffer.get(notification_index) &&
-                let Poll::Ready(Err(err)) = exex.send(cx, notification)
-            {
-                // The channel was closed, which is irrecoverable for the manager
-                return Poll::Ready(Err(err.into()))
+            while let Some(notification) = this.buffer.get(
+                exex.next_notification_id
+                    .checked_sub(this.min_id)
+                    .expect("exex expected notification ID outside the manager's range"),
+            ) {
+                match exex.send(cx, notification) {
+                    Poll::Ready(Ok(())) => {}
+                    // The channel was closed, which is irrecoverable for the manager
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
+                    Poll::Pending => break,
+                }
             }
             min_id = min_id.min(exex.next_notification_id);
             this.exex_handles.push(exex);
@@ -2377,6 +2382,39 @@ mod tests {
             notifications.try_poll_next_unpin(&mut cx)?,
             Poll::Ready(Some(expected[3].clone()))
         );
+        Ok(())
+    }
+
+    /// The manager delivers every buffered notification while the buffer has room and the `ExEx`
+    /// sends no event, so only the reads of the `ExEx` wake it.
+    #[reth_concurrency::test]
+    async fn test_delivers_buffered_notifications_to_silent_exex() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let provider = MockEthProvider::<EthPrimitives>::default();
+        let (exex, _events, mut notifications) = ExExHandle::new(
+            "exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let manager =
+            ExExManager::new(provider, vec![exex], 16, wal, empty_finalized_header_stream());
+        let canonical = manager.handle();
+        let updates = canonical_notifications(3);
+        for update in &updates {
+            canonical.send(ExExNotificationSource::BlockchainTree, update.clone().into())?;
+        }
+
+        reth_concurrency::_async::spawn(manager);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
+            for update in updates {
+                assert_eq!(notifications.try_next().await?, Some(ExExNotification::from(update)));
+            }
+            eyre::Ok(())
+        })
+        .await??;
         Ok(())
     }
 }
