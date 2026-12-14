@@ -700,28 +700,13 @@ mod tests {
     async fn execute_prune_distance_fast_forward_within_existing_senders_segment() {
         // Senders tip C, distance D, target T. All in the default 500k-block jar.
         let (senders_tip, distance, target) = (50, 20, 100);
-        let mut rng = generators::rng();
         let runner = SenderRecoveryTestRunner::default();
         runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
-
-        let blocks = random_block_range(
-            &mut rng,
-            0..=target,
-            BlockRangeParams { parent: Some(B256::ZERO), tx_count: 1..2, ..Default::default() },
-        );
-        runner.db.insert_blocks(blocks.iter(), StorageKind::Static).expect("insert blocks");
-
-        let run = |prune_mode, input| {
-            let provider = runner.db.factory.database_provider_rw().unwrap();
-            let output = SenderRecoveryStage { commit_threshold: u64::MAX, prune_mode }
-                .execute(&provider, input)
-                .unwrap();
-            provider.commit().unwrap();
-            output
-        };
+        insert_blocks_with_txs(&runner.db, target, |number| number > 0);
 
         // Fill the senders jar up to C.
-        run(
+        execute_and_commit(
+            &runner.db,
             None,
             ExecInput { target: Some(senders_tip), checkpoint: Some(StageCheckpoint::new(0)) },
         );
@@ -732,17 +717,131 @@ mod tests {
             target: Some(target),
             checkpoint: Some(StageCheckpoint::new(senders_tip - 1)),
         };
-        let output = run(Some(PruneMode::Distance(distance)), input);
+        let output = execute_and_commit(&runner.db, Some(PruneMode::Distance(distance)), input);
         assert_matches!(
             output,
             ExecOutput { checkpoint, done: true } if checkpoint.block_number == target
         );
+        // The rows of C + 1..=T - D are still in the jar, so they must not be marked pruned.
+        assert_prune_checkpoint_block(&runner.db, None);
         // Every tx after C has its sender, including C + 1..=T - D.
         runner.validate_execution(input, Some(output)).expect("senders recovered");
+    }
 
-        // The rows of C + 1..=T - D are still in the jar, so they must not be marked pruned.
-        let provider = runner.db.factory.provider().unwrap();
-        assert_eq!(provider.get_prune_checkpoint(PruneSegment::SenderRecovery).unwrap(), None);
+    /// A distance prune skips to its target when the tip jar has no tx rows, even if older jars
+    /// do, because an empty jar accepts any first tx number.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_skips_when_tip_jar_is_empty() {
+        // Jars of 50 blocks. Jar 0 has rows up to block 40, jar 1 ends empty at C = 55.
+        let (senders_tip, distance, target) = (55, 20, 90);
+        let runner = SenderRecoveryTestRunner {
+            db: TestStageDB::with_blocks_per_file(50),
+            ..Default::default()
+        };
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+        insert_blocks_with_txs(&runner.db, target, |number| {
+            (1..=40).contains(&number) || number > senders_tip
+        });
+
+        execute_and_commit(
+            &runner.db,
+            None,
+            ExecInput { target: Some(senders_tip), checkpoint: Some(StageCheckpoint::new(0)) },
+        );
+
+        // T - D = 70 is in the empty jar 1, so the stage skips 56..=70 and marks them pruned.
+        let output = execute_and_commit(
+            &runner.db,
+            Some(PruneMode::Distance(distance)),
+            ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(senders_tip)) },
+        );
+        assert_matches!(
+            output,
+            ExecOutput { checkpoint, done: true } if checkpoint.block_number == target
+        );
+        assert_prune_checkpoint_block(&runner.db, Some(target - distance));
+        let input = ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(70)) };
+        runner.validate_execution(input, Some(output)).expect("senders recovered");
+    }
+
+    /// A distance prune whose target is the last block of the tip's jar skips to it, because the
+    /// next block opens a new jar.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_skips_to_jar_boundary() {
+        // Jars of 50 blocks. C = 30 in jar 0, T - D = 49 is the last block of jar 0.
+        let (senders_tip, distance, target) = (30, 20, 69);
+        let runner = SenderRecoveryTestRunner {
+            db: TestStageDB::with_blocks_per_file(50),
+            ..Default::default()
+        };
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+        insert_blocks_with_txs(&runner.db, target, |number| number > 0);
+
+        execute_and_commit(
+            &runner.db,
+            None,
+            ExecInput { target: Some(senders_tip), checkpoint: Some(StageCheckpoint::new(0)) },
+        );
+
+        let output = execute_and_commit(
+            &runner.db,
+            Some(PruneMode::Distance(distance)),
+            ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(senders_tip)) },
+        );
+        assert_matches!(
+            output,
+            ExecOutput { checkpoint, done: true } if checkpoint.block_number == target
+        );
+        assert_prune_checkpoint_block(&runner.db, Some(target - distance));
+        let input = ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(49)) };
+        runner.validate_execution(input, Some(output)).expect("senders recovered");
+    }
+
+    /// Inserts blocks `0..=tip` with one tx in each block for which `has_tx` returns true.
+    fn insert_blocks_with_txs(
+        db: &TestStageDB,
+        tip: BlockNumber,
+        has_tx: impl Fn(BlockNumber) -> bool,
+    ) {
+        let mut rng = generators::rng();
+        let blocks = (0..=tip)
+            .map(|number| {
+                random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(B256::ZERO),
+                        tx_count: Some(u8::from(has_tx(number))),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        db.insert_blocks(blocks.iter(), StorageKind::Static).expect("insert blocks");
+    }
+
+    /// Runs the stage once and commits.
+    fn execute_and_commit(
+        db: &TestStageDB,
+        prune_mode: Option<PruneMode>,
+        input: ExecInput,
+    ) -> ExecOutput {
+        let provider = db.factory.database_provider_rw().unwrap();
+        let output = SenderRecoveryStage { commit_threshold: u64::MAX, prune_mode }
+            .execute(&provider, input)
+            .unwrap();
+        provider.commit().unwrap();
+        output
+    }
+
+    fn assert_prune_checkpoint_block(db: &TestStageDB, block: Option<BlockNumber>) {
+        let checkpoint = db
+            .factory
+            .provider()
+            .unwrap()
+            .get_prune_checkpoint(PruneSegment::SenderRecovery)
+            .unwrap();
+        assert_eq!(checkpoint.and_then(|checkpoint| checkpoint.block_number), block);
     }
 
     /// Execute the stage twice with input range that exceeds the commit threshold
