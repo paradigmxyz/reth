@@ -3,7 +3,7 @@ use crate::{
     block_access_lists::client::{BalRequirement, BlockAccessListsClient},
     bodies::client::{BodiesClient, SingleBodyRequest},
     download::DownloadClient,
-    error::PeerRequestResult,
+    error::{PeerRequestResult, RequestError},
     headers::client::{HeadersClient, SingleHeaderRequest},
     priority::Priority,
     BlockClient,
@@ -70,6 +70,8 @@ where
     ///
     /// Caution: This does no validation of body (transactions) response but guarantees that the
     /// [`SealedHeader`] matches the requested hash.
+    /// Returns [`BlockDownloadError::InvalidTransactions`] when that header commits to an
+    /// undecodable transaction; unrelated malformed responses are retried.
     pub fn get_full_block(&self, hash: B256) -> FetchFullBlockFuture<Client> {
         FetchFullBlockFuture::new(self.client.clone(), self.consensus.clone(), hash)
     }
@@ -85,6 +87,8 @@ where
     ///
     /// The returned future yields bodies in falling order, i.e. with descending block numbers. It
     /// fails with [`StartNumberMismatch`] if the header at `start.hash` is not at `start.number`.
+    /// Undecodable transactions are fatal only when their transaction root matches a requested
+    /// header; unrelated malformed responses are retried.
     pub fn get_full_block_range(
         &self,
         start: BlockNumHash,
@@ -205,6 +209,7 @@ where
     request: FullBlockRequest<Client>,
     header: Option<SealedHeader<Client::Header>>,
     body: Option<BodyResponse<Client::Body>>,
+    invalid_transaction_roots: Option<Box<WithPeerId<Vec<B256>>>>,
 }
 
 impl<Client> FetchFullBlockFuture<Client>
@@ -222,6 +227,7 @@ where
             client,
             header: None,
             body: None,
+            invalid_transaction_roots: None,
         }
     }
 
@@ -278,7 +284,7 @@ impl<Client> Future for FetchFullBlockFuture<Client>
 where
     Client: BlockClient<Header: BlockHeader + Sealable> + 'static,
 {
-    type Output = SealedBlock<Client::Block>;
+    type Output = Result<SealedBlock<Client::Block>, BlockDownloadError<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -313,26 +319,37 @@ where
                         this.request.header = Some(this.client.get_header(this.hash.into()));
                     }
                 }
-                ResponseResult::Body(res) => {
-                    match res {
-                        Ok(maybe_body) => {
-                            if let Some(body) = maybe_body.transpose() {
-                                this.on_block_response(body);
-                            }
-                        }
-                        Err(err) => {
-                            debug!(target: "downloaders", %err, ?this.hash, "Body download failed");
+                ResponseResult::Body(res) => match res {
+                    Ok(maybe_body) => {
+                        if let Some(body) = maybe_body.transpose() {
+                            this.on_block_response(body);
                         }
                     }
-                    if this.body.is_none() {
-                        // received bad response
-                        this.request.body = Some(this.client.get_block_body(this.hash));
+                    Err(RequestError::InvalidBlockTransactions { response }) => {
+                        this.invalid_transaction_roots = Some(response);
                     }
-                }
+                    Err(err) => {
+                        debug!(target: "downloaders", %err, ?this.hash, "Body download failed");
+                    }
+                },
             }
 
+            if let Some(header) = &this.header &&
+                let Some(roots) = this.invalid_transaction_roots.take()
+            {
+                if roots.data().contains(&header.transactions_root()) {
+                    return Poll::Ready(Err(BlockDownloadError::InvalidTransactions(header.clone())))
+                }
+                this.client.report_bad_message(roots.peer_id());
+            }
             if let Some(res) = this.take_block() {
-                return Poll::Ready(res)
+                return Poll::Ready(Ok(res))
+            }
+            if this.body.is_none() &&
+                this.request.body.is_none() &&
+                this.invalid_transaction_roots.is_none()
+            {
+                this.request.body = Some(this.client.get_block_body(this.hash));
             }
 
             // ensure we still have enough budget for another iteration
@@ -451,7 +468,8 @@ impl<Client> Future for FetchFullBlockWithBalFuture<Client>
 where
     Client: BlockClient<Header: BlockHeader + Sealable> + BlockAccessListsClient + 'static,
 {
-    type Output = SealedBlockWithAccessList<Client::Block>;
+    type Output =
+        Result<SealedBlockWithAccessList<Client::Block>, BlockDownloadError<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -459,13 +477,13 @@ where
         if this.block_result.is_none() &&
             let Poll::Ready(block) = this.block.poll_unpin(cx)
         {
-            this.block_result = Some(block);
+            this.block_result = Some(block?);
         }
 
         ready!(this.poll_bal_request(cx));
 
         if let Some(res) = this.take_block_and_access_lists() {
-            return Poll::Ready(res)
+            return Poll::Ready(Ok(res))
         }
 
         Poll::Pending
@@ -600,7 +618,7 @@ where
         + 'static,
 {
     type Output =
-        Result<Vec<SealedBlockWithAccessList<Client::Block>>, StartNumberMismatch<Client::Header>>;
+        Result<Vec<SealedBlockWithAccessList<Client::Block>>, BlockDownloadError<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -934,7 +952,7 @@ impl<Client> Future for FetchFullBlockRangeFuture<Client>
 where
     Client: BlockClient<Header: Debug + BlockHeader + Sealable + Clone + Hash + Eq> + 'static,
 {
-    type Output = Result<Vec<SealedBlock<Client::Block>>, StartNumberMismatch<Client::Header>>;
+    type Output = Result<Vec<SealedBlock<Client::Block>>, BlockDownloadError<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -953,7 +971,8 @@ where
                 RangeResponseResult::Header(res) => {
                     match res {
                         Ok(headers) => {
-                            this.on_headers_response(headers)?;
+                            this.on_headers_response(headers)
+                                .map_err(BlockDownloadError::StartNumberMismatch)?;
                         }
                         Err(err) => {
                             debug!(target: "downloaders", %err, ?this.start_hash, "Header range download failed");
@@ -995,6 +1014,16 @@ where
                                 this.request.bodies = Some(this.client.get_block_bodies(req_hashes))
                             }
                         }
+                        Err(RequestError::InvalidBlockTransactions { response }) => {
+                            if let Some(header) = this.pending_headers.iter().find(|header| {
+                                response.data().contains(&header.transactions_root())
+                            }) {
+                                return Poll::Ready(Err(BlockDownloadError::InvalidTransactions(
+                                    header.clone(),
+                                )))
+                            }
+                            this.client.report_bad_message(response.peer_id());
+                        }
                         Err(err) => {
                             debug!(target: "downloaders", %err, ?this.start_hash, "Body range download failed");
                         }
@@ -1025,6 +1054,15 @@ where
             }
         }
     }
+}
+
+/// A download proved that the requested branch is invalid.
+#[derive(Debug)]
+pub enum BlockDownloadError<H> {
+    /// The requested start hash commits to a header at a different number.
+    StartNumberMismatch(StartNumberMismatch<H>),
+    /// The header commits to an undecodable transaction.
+    InvalidTransactions(SealedHeader<H>),
 }
 
 /// The header at the start hash of a block range download is not at the requested block number.
@@ -1328,7 +1366,7 @@ mod tests {
         client.insert(header.clone(), body.clone());
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block(header.hash()).await;
+        let received = client.get_full_block(header.hash()).await.unwrap();
         assert_eq!(received, SealedBlock::from_sealed_parts(header, body));
     }
 
@@ -1356,7 +1394,7 @@ mod tests {
         let request_count = Arc::clone(&client.access_list_requests);
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block_with_access_lists(header.hash()).await;
+        let received = client.get_full_block_with_access_lists(header.hash()).await.unwrap();
         let expected_raw_bal = RawBal::from(bal);
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
@@ -1380,7 +1418,8 @@ mod tests {
                 header.hash(),
                 BalRequirement::Mandatory,
             )
-            .await;
+            .await
+            .unwrap();
 
         let expected_raw_bal = RawBal::from(bal);
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
@@ -1404,7 +1443,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("access list request should complete");
+                .expect("access list request should complete")
+                .unwrap();
 
         let expected_raw_bal = RawBal::from(bal);
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
@@ -1427,7 +1467,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("block request should complete without access lists");
+                .expect("block request should complete without access lists")
+                .unwrap();
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
         assert!(received.data().is_none());
@@ -1448,7 +1489,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("block request should complete without access lists");
+                .expect("block request should complete without access lists")
+                .unwrap();
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
         assert!(received.data().is_none());
@@ -1470,7 +1512,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("block request should complete without access lists");
+                .expect("block request should complete without access lists")
+                .unwrap();
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
         assert!(received.data().is_none());
@@ -1494,7 +1537,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("block request should complete without access lists");
+                .expect("block request should complete without access lists")
+                .unwrap();
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
         assert!(received.data().is_none());
@@ -1519,7 +1563,8 @@ mod tests {
         let received =
             timeout(Duration::from_secs(1), client.get_full_block_with_access_lists(header.hash()))
                 .await
-                .expect("block request should complete without access lists");
+                .expect("block request should complete without access lists")
+                .unwrap();
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
         assert!(received.data().is_none());
@@ -1743,11 +1788,17 @@ mod tests {
         inner: TestFullBlockClient,
         fail_on: usize,
         body_requests: Arc<AtomicUsize>,
+        error: RequestError,
     }
 
     impl FailingBodiesClient {
         fn new(inner: TestFullBlockClient, fail_on: usize) -> Self {
-            Self { inner, fail_on, body_requests: Arc::new(AtomicUsize::new(0)) }
+            Self {
+                inner,
+                fail_on,
+                body_requests: Arc::new(AtomicUsize::new(0)),
+                error: RequestError::Timeout,
+            }
         }
     }
 
@@ -1786,7 +1837,7 @@ mod tests {
         ) -> Self::Output {
             let attempt = self.body_requests.fetch_add(1, Ordering::SeqCst);
             if attempt == self.fail_on {
-                return futures::future::ready(Err(RequestError::Timeout))
+                return futures::future::ready(Err(self.error.clone()))
             }
 
             self.inner.get_block_bodies_with_priority_and_range_hint(hashes, priority, range_hint)
@@ -1795,6 +1846,41 @@ mod tests {
 
     impl BlockClient for FailingBodiesClient {
         type Block = reth_ethereum_primitives::Block;
+    }
+
+    #[reth_concurrency::test]
+    async fn invalid_transactions_require_matching_header_commitment() {
+        for matching in [false, true] {
+            for range in [false, true] {
+                let inner = TestFullBlockClient::default();
+                let (header, _) = insert_headers_into_client(&inner, 0..3);
+                let mut client = FailingBodiesClient::new(inner, 0);
+                client.error = RequestError::InvalidBlockTransactions {
+                    response: Box::new(WithPeerId::new(
+                        PeerId::random(),
+                        vec![if matching {
+                            header.transactions_root
+                        } else {
+                            B256::repeat_byte(0xff)
+                        }],
+                    )),
+                };
+                let client = FullBlockClient::test_client(client);
+                let result = if range {
+                    client.get_full_block_range(header.num_hash(), 3).await.map(|_| ())
+                } else {
+                    client.get_full_block(header.hash()).await.map(|_| ())
+                };
+                if matching {
+                    assert!(
+                        matches!(result, Err(BlockDownloadError::InvalidTransactions(invalid)) if invalid == header)
+                    );
+                } else {
+                    result.unwrap();
+                    assert_eq!(client.client.inner.bad_messages(), 1);
+                }
+            }
+        }
     }
 
     /// Serves at most one header per request and panics after `max_header_requests` requests.
@@ -2297,6 +2383,9 @@ mod tests {
             .unwrap()
             .unwrap_err();
 
+        let BlockDownloadError::StartNumberMismatch(mismatch) = mismatch else {
+            panic!("expected number mismatch")
+        };
         assert_eq!(mismatch.header, header);
         // the range ends on the first reply instead of requesting the impossible remainder.
         assert_eq!(header_requests.load(Ordering::SeqCst), 1);

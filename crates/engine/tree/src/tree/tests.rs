@@ -3311,12 +3311,12 @@ mod forkchoice_updated_tests {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
 
-        // Mark a block as invalid
-        let invalid_block_hash = B256::random();
-        test_harness.tree.state.invalid_headers.insert(BlockWithParent {
-            block: NumHash::new(1, invalid_block_hash),
-            parent: B256::ZERO,
-        });
+        let invalid = test_harness.block_builder.generate_random_block(1, B256::ZERO);
+        let invalid_block_hash = invalid.hash();
+        test_harness
+            .tree
+            .on_engine_message(FromEngine::InvalidTransactions(invalid.sealed_header().clone()))
+            .unwrap();
 
         // Test FCU that points to a descendant of the invalid block
         // This is a bit tricky to test directly, but we can verify the check_invalid_ancestor

@@ -66,6 +66,7 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
                 RequestError::ConnectionDropped |
                 RequestError::UnsupportedCapability |
                 RequestError::InvalidRequest |
+                RequestError::InvalidBlockTransactions { .. } |
                 RequestError::BadResponse => None,
                 RequestError::Timeout => Some(ReputationChangeKind::Timeout),
             }
@@ -100,6 +101,13 @@ pub enum RequestError {
     /// Indicates a bad response was received.
     #[display("received bad response")]
     BadResponse,
+    /// Transaction roots of bodies containing undecodable transactions. The caller must
+    /// authenticate these roots against the requested headers before rejecting any block.
+    #[display("invalid transaction encoding in block bodies response")]
+    InvalidBlockTransactions {
+        /// Commitments to the rejected transaction lists and the peer that supplied them.
+        response: Box<WithPeerId<Vec<B256>>>,
+    },
     /// The locally supplied request is invalid and was rejected before sending.
     /// This error must not affect peer reputation and is not retryable without fixing the request.
     #[display("invalid local request")]

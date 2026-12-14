@@ -24,7 +24,7 @@ use crate::{
     },
 };
 use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
-use alloy_primitives::Sealable;
+use alloy_primitives::{Sealable, B256};
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
 use reth_concurrency::_async::time::Interval;
@@ -41,7 +41,7 @@ use reth_eth_wire_types::{
 use reth_metrics::common::mpsc::MeteredPollSender;
 use reth_network_api::{PeerRequest, RequestMessage};
 use reth_network_p2p::{error::RequestError, snap::client::SnapResponse};
-use reth_network_peers::PeerId;
+use reth_network_peers::{PeerId, WithPeerId};
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
 use reth_primitives_traits::Block;
 use rustc_hash::FxHashMap;
@@ -811,6 +811,29 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         // terminate the task
         Some(Poll::Ready(()))
     }
+
+    /// Delivers rejected transaction commitments to the caller without dropping its sync peer.
+    fn on_invalid_block_transactions(
+        &mut self,
+        request_id: u64,
+        transaction_roots: Vec<B256>,
+    ) -> bool {
+        let Some(request) = self.inflight_requests.remove(&request_id) else { return false };
+        match request.request {
+            RequestState::Waiting(PeerRequest::GetBlockBodies { response, .. }) => {
+                let _ = response.send(Err(RequestError::InvalidBlockTransactions {
+                    response: Box::new(WithPeerId::new(self.remote_peer_id, transaction_roots)),
+                }));
+            }
+            RequestState::TimedOut => {}
+            RequestState::Waiting(request) => {
+                request.send_bad_response();
+                return false
+            }
+        }
+        self.update_request_timeout(request.timestamp, Instant::now());
+        true
+    }
 }
 
 impl<N: NetworkPrimitives> Future for ActiveSession<N> {
@@ -1007,6 +1030,20 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                                         // failed to send due to lack of capacity
                                         this.pending_message_to_session = Some(msg);
                                     }
+                                }
+                            }
+                            Err(EthStreamError::InvalidMessage(
+                                MessageError::InvalidBlockTransactions {
+                                    request_id,
+                                    transaction_roots,
+                                },
+                            )) => {
+                                if this.on_invalid_block_transactions(request_id, transaction_roots)
+                                {
+                                    progress = true;
+                                } else {
+                                    this.on_bad_message();
+                                    return this.try_disconnect(DisconnectReason::ProtocolBreach, cx)
                                 }
                             }
                             Err(err) => {
@@ -2099,6 +2136,17 @@ mod tests {
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
+
+        let (id, rx) = dispatch_block_bodies_request(&mut session);
+        let roots = vec![B256::random()];
+        assert!(session.on_invalid_block_transactions(id, roots.clone()));
+        assert_eq!(
+            rx.await.unwrap(),
+            Err(RequestError::InvalidBlockTransactions {
+                response: Box::new(WithPeerId::new(session.remote_peer_id, roots))
+            })
+        );
+        assert!(!session.on_invalid_block_transactions(id, Vec::new()));
 
         let (id, rx) = dispatch_block_bodies_request(&mut session);
 

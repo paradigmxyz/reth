@@ -3,9 +3,12 @@
 
 use crate::HeadersDirection;
 use alloc::vec::Vec;
-use alloy_eips::BlockHashOrNumber;
+use alloy_eips::{BlockHashOrNumber, Decodable2718};
 use alloy_primitives::B256;
-use alloy_rlp::{RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper};
+use alloy_rlp::{
+    Decodable, Header, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper,
+};
+use alloy_trie::{HashBuilder, Nibbles};
 use derive_more::{Deref, IntoIterator};
 use reth_codecs_derive::{add_arbitrary_tests, generate_tests};
 
@@ -112,6 +115,55 @@ pub struct BlockBodies<B = reth_ethereum_primitives::BlockBody>(
     pub Vec<B>,
 );
 
+/// Extracts commitments to transaction lists containing an undecodable transaction.
+/// These roots must be checked against a requested header before rejecting that block.
+pub(crate) fn invalid_transaction_roots<T: Decodable2718>(
+    mut buf: &[u8],
+) -> alloy_rlp::Result<(u64, Vec<B256>)> {
+    let mut pair = Header::decode_bytes(&mut buf, true)?;
+    let request_id = u64::decode(&mut pair)?;
+    let mut bodies = Header::decode_bytes(&mut pair, true)?;
+    if !buf.is_empty() || !pair.is_empty() {
+        return Err(alloy_rlp::Error::UnexpectedLength)
+    }
+    let mut roots = Vec::new();
+    while !bodies.is_empty() {
+        let mut body = Header::decode_bytes(&mut bodies, true)?;
+        let mut transactions = Header::decode_bytes(&mut body, true)?;
+        if transactions.is_empty() {
+            continue
+        }
+        let first = take_raw_transaction(&mut transactions)?;
+        let mut trie = HashBuilder::default();
+        let mut index = 1usize;
+        let mut invalid = T::decode_2718_exact(first).is_err();
+        // RLP trie keys sort as 1..127, 0, 128..; retain only the first borrowed value.
+        while !transactions.is_empty() {
+            if index == 128 {
+                trie.add_leaf(Nibbles::unpack([0x80]), first);
+            }
+            let tx = take_raw_transaction(&mut transactions)?;
+            invalid = invalid || T::decode_2718_exact(tx).is_err();
+            trie.add_leaf(Nibbles::unpack(alloy_rlp::encode_fixed_size(&index)), tx);
+            index += 1;
+        }
+        if index <= 128 {
+            trie.add_leaf(Nibbles::unpack([0x80]), first);
+        }
+        if invalid {
+            roots.push(trie.root());
+        }
+    }
+    Ok((request_id, roots))
+}
+
+fn take_raw_transaction<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
+    let raw = *buf;
+    let legacy = raw.first().is_some_and(|byte| *byte >= 0xc0);
+    let payload = Header::decode_bytes(buf, legacy)?;
+    Ok(if legacy { &raw[..raw.len() - buf.len()] } else { payload })
+}
+
 generate_tests!(#[rlp, 16] BlockBodies<reth_ethereum_primitives::BlockBody>, EthBlockBodiesTests);
 
 impl<B> From<Vec<B>> for BlockBodies<B> {
@@ -123,8 +175,9 @@ impl<B> From<Vec<B>> for BlockBodies<B> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        message::RequestPair, BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders,
-        HeadersDirection,
+        message::{MessageError, ProtocolMessage, RequestPair},
+        BlockBodies, BlockHeaders, EthNetworkPrimitives, EthVersion, GetBlockBodies,
+        GetBlockHeaders, HeadersDirection,
     };
     use alloy_consensus::{Header, TxLegacy};
     use alloy_eips::BlockHashOrNumber;
@@ -132,6 +185,71 @@ mod tests {
     use alloy_rlp::{Decodable, Encodable};
     use reth_ethereum_primitives::{BlockBody, Transaction, TransactionSigned};
     use std::str::FromStr;
+
+    #[test]
+    fn malformed_transaction_roots_preserve_wire_bytes() {
+        fn list(items: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: items.iter().map(|item| item.len()).sum(),
+            }
+            .encode(&mut out);
+            for item in items {
+                out.extend_from_slice(item);
+            }
+            out
+        }
+        for count in [1usize, 2, 127, 128, 129, 256] {
+            // Include both legacy list and typed-string encodings around the trie index boundary.
+            let transactions: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        list(&[&alloy_rlp::encode(i)])
+                    } else {
+                        alloy_rlp::encode(&[0x06, i as u8][..])
+                    }
+                })
+                .collect();
+            let network = list(&transactions.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            let body = list(&[&network, &[0xc0]]);
+            let bodies = list(&[&body]);
+            let response = list(&[&alloy_rlp::encode(42u64), &bodies]);
+            let expected: Vec<&[u8]> = transactions
+                .iter()
+                .enumerate()
+                .map(|(i, tx)| if i % 2 == 0 { &tx[..] } else { &tx[1..] })
+                .collect();
+            let (id, roots) =
+                super::invalid_transaction_roots::<TransactionSigned>(&response).unwrap();
+            assert_eq!(id, 42);
+            assert_eq!(roots, vec![alloy_consensus::proofs::ordered_trie_root_encoded(&expected)]);
+            let mut message = vec![0x06];
+            message.extend_from_slice(&response);
+            assert!(matches!(ProtocolMessage::<EthNetworkPrimitives>::decode_message(
+                EthVersion::Eth71, &mut &message[..]),
+                Err(MessageError::InvalidBlockTransactions { request_id: 42, transaction_roots }) if transaction_roots == roots));
+        }
+        // Broken outer framing cannot authenticate a transaction list.
+        assert_eq!(
+            super::invalid_transaction_roots::<TransactionSigned>(&[0xc1, 0x01]),
+            Err(alloy_rlp::Error::InputTooShort)
+        );
+        let response = alloy_rlp::encode(RequestPair {
+            request_id: 42,
+            message: BlockBodies(vec![BlockBody {
+                transactions: vec![TransactionSigned::new_unhashed(
+                    Transaction::Legacy(TxLegacy::default()),
+                    Signature::new(U256::from(1), U256::from(1), false),
+                )],
+                ..Default::default()
+            }]),
+        });
+        assert!(super::invalid_transaction_roots::<TransactionSigned>(&response)
+            .unwrap()
+            .1
+            .is_empty());
+    }
 
     #[test]
     fn decode_hash() {

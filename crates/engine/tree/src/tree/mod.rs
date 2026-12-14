@@ -919,6 +919,9 @@ where
             FromEngine::StartNumberMismatch(mismatch) => {
                 self.on_start_number_mismatch(mismatch.header)
             }
+            FromEngine::InvalidTransactions(header) => {
+                self.state.invalid_headers.insert(header.block_with_parent());
+            }
         }
         Ok(ops::ControlFlow::Continue(()))
     }
