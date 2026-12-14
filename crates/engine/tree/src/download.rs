@@ -10,11 +10,11 @@ use reth_network_p2p::{
     full_block::{
         BlockDownloadError, FetchFullBlockFuture, FetchFullBlockRangeFuture,
         FetchFullBlockRangeWithBalFuture, FetchFullBlockWithBalFuture, FullBlockClient,
-        SealedBlockWithAccessList, StartNumberMismatch,
+        InvalidBlockTransactions, SealedBlockWithAccessList, StartNumberMismatch,
     },
     BlockAccessListsClient, BlockClient,
 };
-use reth_primitives_traits::{Block, SealedBlockWith, SealedHeader};
+use reth_primitives_traits::{Block, SealedBlockWith};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{binary_heap::PeekMut, BinaryHeap, VecDeque},
@@ -60,7 +60,7 @@ pub enum DownloadOutcome<B: Block> {
     /// A range download ended because its start header is not at the requested block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
     /// A downloaded header commits to an undecodable transaction.
-    InvalidTransactions(SealedHeader<B::Header>),
+    InvalidTransactions(InvalidBlockTransactions<B::Header>),
     /// New download started.
     NewDownloadStarted {
         /// How many blocks are pending in this download.
@@ -235,8 +235,8 @@ where
             BlockDownloadError::StartNumberMismatch(mismatch) => {
                 DownloadOutcome::StartNumberMismatch(mismatch)
             }
-            BlockDownloadError::InvalidTransactions(header) => {
-                DownloadOutcome::InvalidTransactions(header)
+            BlockDownloadError::InvalidTransactions(invalid) => {
+                DownloadOutcome::InvalidTransactions(invalid)
             }
         });
     }

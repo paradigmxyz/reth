@@ -338,7 +338,9 @@ where
                 let Some(roots) = this.invalid_transaction_roots.take()
             {
                 if roots.data().contains(&header.transactions_root()) {
-                    return Poll::Ready(Err(BlockDownloadError::InvalidTransactions(header.clone())))
+                    return Poll::Ready(Err(BlockDownloadError::InvalidTransactions(
+                        InvalidBlockTransactions { header: header.clone(), head: this.hash },
+                    )))
                 }
                 this.client.report_bad_message(roots.peer_id());
             }
@@ -1015,11 +1017,14 @@ where
                             }
                         }
                         Err(RequestError::InvalidBlockTransactions { response }) => {
-                            if let Some(header) = this.pending_headers.iter().find(|header| {
+                            if let Some(header) = this.pending_headers.iter().rev().find(|header| {
                                 response.data().contains(&header.transactions_root())
                             }) {
                                 return Poll::Ready(Err(BlockDownloadError::InvalidTransactions(
-                                    header.clone(),
+                                    InvalidBlockTransactions {
+                                        header: header.clone(),
+                                        head: this.start_hash,
+                                    },
                                 )))
                             }
                             this.client.report_bad_message(response.peer_id());
@@ -1062,7 +1067,16 @@ pub enum BlockDownloadError<H> {
     /// The requested start hash commits to a header at a different number.
     StartNumberMismatch(StartNumberMismatch<H>),
     /// The header commits to an undecodable transaction.
-    InvalidTransactions(SealedHeader<H>),
+    InvalidTransactions(InvalidBlockTransactions<H>),
+}
+
+/// An authenticated invalid transaction commitment and a requested block that descends from it.
+#[derive(Debug)]
+pub struct InvalidBlockTransactions<H> {
+    /// Header whose transaction root commits to an undecodable transaction.
+    pub header: SealedHeader<H>,
+    /// Requested block, connected to `header` by the downloaded header chain.
+    pub head: B256,
 }
 
 /// The header at the start hash of a block range download is not at the requested block number.
@@ -1872,9 +1886,8 @@ mod tests {
                     client.get_full_block(header.hash()).await.map(|_| ())
                 };
                 if matching {
-                    assert!(
-                        matches!(result, Err(BlockDownloadError::InvalidTransactions(invalid)) if invalid == header)
-                    );
+                    assert!(matches!(result, Err(BlockDownloadError::InvalidTransactions(invalid))
+                            if invalid.head == header.hash() && invalid.header.number == if range { 1 } else { 3 }));
                 } else {
                     result.unwrap();
                     assert_eq!(client.client.inner.bad_messages(), 1);
