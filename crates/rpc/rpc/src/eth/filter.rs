@@ -2,7 +2,7 @@
 
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Sealable, TxHash};
+use alloy_primitives::{Sealable, TxHash, B256};
 use alloy_rpc_types_eth::{
     error::EthRpcErrorCode, Filter, FilterBlockOption, FilterChanges, FilterId,
     PendingTransactionFilterKind,
@@ -38,7 +38,7 @@ use reth_storage_api::{
 use reth_tasks::Runtime;
 use reth_transaction_pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     iter::{Peekable, StepBy},
     ops::RangeInclusive,
@@ -128,6 +128,10 @@ const MAX_LOG_JSON_SIZE: usize = 436;
 /// Allowance in bytes for the JSON-RPC envelope around the logs of a response, enough for request
 /// ids of up to 90 bytes.
 const MAX_RESPONSE_ENVELOPE_SIZE: usize = 128;
+
+/// Maximum number of canonical block hashes a block or log filter records to find the blocks a
+/// reorg replaced, about 10 KB per filter.
+const MAX_CANONICAL_HASHES: usize = 256;
 
 /// `Eth` filter RPC implementation.
 ///
@@ -280,26 +284,40 @@ where
         FilterChanges<RpcTransaction<Eth::NetworkTypes>, RpcLog<Eth::NetworkTypes>>,
         EthFilterError,
     > {
-        let best_number = self.provider().chain_info()?.best_number;
+        let mut best_number = self.provider().chain_info()?.best_number;
 
         // start_block is the first block the filter has not delivered changes for yet
-        let (start_block, kind) = {
+        let (mut start_block, kind, newest_hash, mut rewinds) = {
             let mut filters = self.inner.active_filters.inner.lock().await;
             let filter =
                 filters.get_mut(&id).ok_or_else(|| EthFilterError::FilterNotFound(id.clone()))?;
             filter.last_poll_timestamp = Instant::now();
 
-            // Pending transactions arrive between blocks, so only block and log filters can skip a
-            // poll without a new block.
-            if filter.block > best_number &&
-                matches!(filter.kind, FilterKind::Block | FilterKind::Log(_))
-            {
-                // no new blocks since the last poll
-                return Ok(FilterChanges::Empty)
-            }
-
-            (filter.block, filter.kind.clone())
+            (
+                filter.block,
+                filter.kind.clone(),
+                filter.canonical_hashes.last_key_value().map(|(&number, &hash)| (number, hash)),
+                filter.rewinds,
+            )
         };
+        if let Some(newest_hash) = newest_hash {
+            let (head, rewound) =
+                self.record_canonical_hashes(&id, newest_hash, best_number).await?;
+            // The hashes were read after `best_number`, so the poll ends at the newest block they
+            // found canonical. A reorg that shortened the chain in between cannot make the poll
+            // move the cursor past the blocks it rewound to.
+            best_number = head;
+            if let Some(rewound) = rewound {
+                (start_block, rewinds) = rewound;
+            }
+        }
+
+        // Pending transactions arrive between blocks, so only block and log filters can skip a
+        // poll without a new block.
+        if start_block > best_number && matches!(kind, FilterKind::Block | FilterKind::Log(_)) {
+            // no new blocks since the last poll
+            return Ok(FilterChanges::Empty)
+        }
 
         match kind {
             FilterKind::PendingTransaction(filter) => Ok(match filter.drain().await {
@@ -318,7 +336,7 @@ where
                     self.provider().canonical_hashes_range(start_block, end_block).map_err(
                         |_| EthApiError::HeaderRangeNotFound(start_block.into(), end_block.into()),
                     )?;
-                self.advance_filter_cursor(&id, end_block).await;
+                self.advance_filter_cursor(&id, rewinds, end_block).await;
                 Ok(FilterChanges::Hashes(block_hashes))
             }
             FilterKind::Log(filter) => {
@@ -360,7 +378,7 @@ where
                         // logs of the block that replaced it. Once delivered, no later poll has
                         // anything to return, since the block never changes.
                         let logs = self.inner.clone().logs_for_filter(*filter, limits).await?;
-                        self.advance_filter_cursor(&id, u64::MAX).await;
+                        self.advance_filter_cursor(&id, rewinds, u64::MAX).await;
                         return Ok(FilterChanges::Logs(logs))
                     }
                 };
@@ -403,12 +421,12 @@ where
                         // Pruned receipts do not come back, so a retry would fail the same way on
                         // every later poll. The error reports the gap and the next poll continues
                         // after this poll's range.
-                        self.advance_filter_cursor(&id, to_block_number + 1).await;
+                        self.advance_filter_cursor(&id, rewinds, to_block_number + 1).await;
                         return Err(err)
                     }
                     Err(err) => return Err(err),
                 };
-                self.advance_filter_cursor(&id, delivered_to + 1).await;
+                self.advance_filter_cursor(&id, rewinds, delivered_to + 1).await;
                 Ok(FilterChanges::Logs(logs))
             }
         }
@@ -419,17 +437,103 @@ where
     ///
     /// This runs after the changes were fetched so that a failed poll is retried by the next one.
     /// A poll therefore delivers its range at least once: two polls of the same filter that run
-    /// concurrently both cover the range neither of them has acknowledged yet.
+    /// concurrently both cover the range neither of them has acknowledged yet. A poll that started
+    /// before the filter was rewound after a reorg leaves the cursor where the rewind put it, since
+    /// its changes may be of the blocks the reorg replaced.
     ///
     /// There are two exceptions. A single block whose logs alone exceed the response size limit is
     /// returned whole, as `eth_getLogs` does for one block, so the cursor moves past it although
     /// the transport may reject the response. A poll that fails because receipts in its range were
     /// pruned moves the cursor past that range, since every retry would fail the same way.
-    async fn advance_filter_cursor(&self, id: &FilterId, next: u64) {
+    async fn advance_filter_cursor(&self, id: &FilterId, rewinds: u64, next: u64) {
         let mut filters = self.inner.active_filters.inner.lock().await;
-        if let Some(filter) = filters.get_mut(id) {
+        if let Some(filter) = filters.get_mut(id) &&
+            filter.rewinds == rewinds
+        {
             filter.block = filter.block.max(next);
         }
+    }
+
+    /// Records the canonical hashes of the blocks after `newest_hash`, the newest block the filter
+    /// with the given id recorded, up to `best_number`.
+    ///
+    /// Returns the newest block it recorded, which is below `best_number` if the chain shortened
+    /// since it was read. If a reorg replaced recorded blocks, this also moves the filter's cursor
+    /// back to the first replaced block and returns the new cursor and rewind count, so the poll
+    /// delivers the blocks that replaced them.
+    async fn record_canonical_hashes(
+        &self,
+        id: &FilterId,
+        (mut number, mut hash): (u64, B256),
+        best_number: u64,
+    ) -> Result<(u64, Option<(u64, u64)>), EthFilterError> {
+        let mut fork = None;
+        // Each iteration continues from a lower block, so the loop ends.
+        let hashes = loop {
+            // One read returns the newest recorded block and the blocks after it, so the hashes it
+            // records continue the recorded chain.
+            let hashes = self.provider().canonical_hashes_range(number, best_number + 1)?;
+            if hashes.first() == Some(&hash) {
+                break hashes
+            }
+
+            // A reorg replaced the blocks after the newest recorded block that is still canonical.
+            // If it replaced every recorded block, the filter cannot tell how deep it went, so it
+            // continues from the block before the oldest one.
+            let recorded = {
+                let filters = self.inner.active_filters.inner.lock().await;
+                filters.get(id).map(|filter| filter.canonical_hashes.clone()).unwrap_or_default()
+            };
+            let mut parent = None;
+            for (&recorded_number, &recorded_hash) in recorded.range(..number).rev() {
+                if self.provider().block_hash(recorded_number)? == Some(recorded_hash) {
+                    parent = Some((recorded_number, recorded_hash));
+                    break
+                }
+            }
+            let mut first_replaced = match parent {
+                Some((parent, _)) => parent + 1,
+                None => {
+                    recorded.first_key_value().map_or(number, |(&oldest, _)| oldest.min(number))
+                }
+            };
+            if parent.is_none() &&
+                let Some(number) = first_replaced.checked_sub(1)
+            {
+                // If the reorg also shortened the chain below that block, it continues from the
+                // head.
+                let number = number.min(best_number);
+                first_replaced = number + 1;
+                parent = self.provider().block_hash(number)?.map(|hash| (number, hash));
+            }
+            debug!(target: "rpc::eth::filter", ?id, first_replaced, "rewinding filter after a reorg");
+            fork = Some(fork.map_or(first_replaced, |fork| first_replaced.min(fork)));
+            let Some(parent) = parent else {
+                // No canonical block to continue from, as when the reorg replaced the genesis block
+                // or shortened the chain again, so the history restarts at the current head.
+                let info = self.provider().chain_info()?;
+                fork = fork.map(|fork| fork.min(info.best_number + 1));
+                number = info.best_number;
+                break vec![info.best_hash]
+            };
+            (number, hash) = parent;
+        };
+
+        // Every exit of the loop above returns at least one hash.
+        let head = number + hashes.len() as u64 - 1;
+        let mut filters = self.inner.active_filters.inner.lock().await;
+        let Some(filter) = filters.get_mut(id) else { return Ok((head, None)) };
+        if let Some(fork) = fork {
+            filter.block = filter.block.min(fork);
+            filter.rewinds += 1;
+            filter.canonical_hashes.retain(|&number, _| number < fork);
+        }
+        let skip = hashes.len().saturating_sub(MAX_CANONICAL_HASHES);
+        filter.canonical_hashes.extend((number..).zip(hashes).skip(skip));
+        while filter.canonical_hashes.len() > MAX_CANONICAL_HASHES {
+            filter.canonical_hashes.pop_first();
+        }
+        Ok((head, fork.map(|_| (filter.block, filter.rewinds))))
     }
 
     /// Returns an array of all logs matching filter with given id.
@@ -787,7 +891,7 @@ where
         &self,
         kind: impl FnOnce() -> FilterKind<RpcTransaction<Eth::NetworkTypes>>,
     ) -> RpcResult<FilterId> {
-        let last_poll_block_number = self.provider().best_block_number().to_rpc_result()?;
+        let info = self.provider().chain_info().to_rpc_result()?;
         let subscription_id = self.id_provider.next_id();
 
         let id = match subscription_id {
@@ -800,12 +904,24 @@ where
         {
             return Err(EthFilterError::TooManyFilters(max).into())
         }
+        let kind = kind();
+        // A filter that follows the chain records the head it was installed at, so that its first
+        // poll can tell whether a reorg replaced it.
+        let canonical_hashes = match &kind {
+            FilterKind::Block => BTreeMap::from([(info.best_number, info.best_hash)]),
+            FilterKind::Log(filter) if filter.get_block_hash().is_none() => {
+                BTreeMap::from([(info.best_number, info.best_hash)])
+            }
+            _ => BTreeMap::new(),
+        };
         filters.insert(
             id.clone(),
             ActiveFilter {
-                block: last_poll_block_number,
+                block: info.best_number,
                 last_poll_timestamp: Instant::now(),
-                kind: kind(),
+                kind,
+                canonical_hashes,
+                rewinds: 0,
             },
         );
         Ok(id)
@@ -1184,6 +1300,11 @@ struct ActiveFilter<T> {
     last_poll_timestamp: Instant,
     /// What kind of filter it is.
     kind: FilterKind<T>,
+    /// Canonical hashes of the most recent blocks a block or log filter covered, by number, up to
+    /// [`MAX_CANONICAL_HASHES`]. Empty for filters that do not follow the chain.
+    canonical_hashes: BTreeMap<u64, B256>,
+    /// How many times a reorg moved the cursor back, so that a poll that started before can tell.
+    rewinds: u64,
 }
 
 /// A receiver of the shared feed of pending transaction hashes.
@@ -1915,7 +2036,7 @@ mod tests {
     use futures::stream;
     use jsonrpsee::{types::Id, MethodResponse, ResponsePayload};
     use rand::Rng;
-    use reth_chainspec::{ChainSpec, ChainSpecProvider};
+    use reth_chainspec::{ChainInfo, ChainSpec, ChainSpecProvider};
     use reth_db_api::models::StoredBlockBodyIndices;
     use reth_ethereum_primitives::{Block, BlockBody, Receipt, TransactionSigned, TxType};
     use reth_evm_ethereum::EthEvmConfig;
@@ -2028,6 +2149,8 @@ mod tests {
                 number,
                 parent_hash,
                 logs_bloom: Bloom::from([1u8; 256]),
+                // A block that replaces another at the same height gets a different hash.
+                mix_hash: B256::random(),
                 ..Default::default()
             };
             let hash = header.hash_slow();
@@ -2043,6 +2166,23 @@ mod tests {
             );
             parent_hash = hash;
         }
+    }
+
+    /// Replaces the blocks from `blocks.start()` on with new ones at `blocks`, as a reorg does.
+    fn reorg_blocks(provider: &MockEthProvider, blocks: RangeInclusive<u64>) {
+        remove_blocks_from(provider, *blocks.start());
+        add_blocks_with_log(provider, blocks);
+    }
+
+    /// Removes the blocks from `start` on, as a reorg to a shorter chain does.
+    fn remove_blocks_from(provider: &MockEthProvider, start: u64) {
+        provider.headers.lock().retain(|_, header| header.number < start);
+        provider.blocks.lock().retain(|_, block| block.number < start);
+    }
+
+    /// Returns the canonical hashes of `blocks`.
+    fn canonical_hashes(provider: &MockEthProvider, blocks: RangeInclusive<u64>) -> Vec<B256> {
+        provider.canonical_hashes_range(*blocks.start(), *blocks.end() + 1).unwrap()
     }
 
     /// Polls the filter and returns the block numbers of the delivered logs.
@@ -4062,6 +4202,207 @@ mod tests {
         .await
         .expect("filter did not receive the transaction");
         assert_eq!(hashes, [hash]);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_filter_returns_reorged_blocks() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=1);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_block_filter().await.unwrap();
+        add_blocks_with_log(&provider, 2..=3);
+        eth_filter.filter_changes(id.clone()).await.unwrap();
+
+        // The replacements of blocks the filter delivered are delivered too.
+        reorg_blocks(&provider, 2..=4);
+        assert_eq!(
+            eth_filter.filter_changes(id.clone()).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 2..=4))
+        );
+
+        // Also without a new block, when the reorg keeps the height.
+        reorg_blocks(&provider, 4..=4);
+        assert_eq!(
+            eth_filter.filter_changes(id.clone()).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 4..=4))
+        );
+        assert_eq!(eth_filter.filter_changes(id).await.unwrap(), FilterChanges::Empty);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_filter_reorg_deeper_than_recorded_hashes() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_block_filter().await.unwrap();
+        let head = MAX_CANONICAL_HASHES as u64 + 10;
+        add_blocks_with_log(&provider, 1..=head);
+        eth_filter.filter_changes(id.clone()).await.unwrap();
+
+        // The filter recorded blocks 11 to 266, so it goes back to the oldest of them.
+        reorg_blocks(&provider, 1..=head);
+        assert_eq!(
+            eth_filter.filter_changes(id.clone()).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 11..=head))
+        );
+
+        // It recorded the blocks it delivered, so it notices the next reorg.
+        reorg_blocks(&provider, head..=head);
+        assert_eq!(
+            eth_filter.filter_changes(id).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, head..=head))
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_filter_reorg_below_recorded_hashes_keeps_following() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_block_filter().await.unwrap();
+        add_blocks_with_log(&provider, 1..=MAX_CANONICAL_HASHES as u64 + 10);
+        eth_filter.filter_changes(id.clone()).await.unwrap();
+
+        // The new chain ends below every block the filter recorded.
+        reorg_blocks(&provider, 1..=5);
+        assert_eq!(eth_filter.filter_changes(id.clone()).await.unwrap(), FilterChanges::Empty);
+
+        add_blocks_with_log(&provider, 6..=7);
+        assert_eq!(
+            eth_filter.filter_changes(id.clone()).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 6..=7))
+        );
+        reorg_blocks(&provider, 7..=7);
+        assert_eq!(
+            eth_filter.filter_changes(id).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 7..=7))
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_filter_reorg_of_every_block_keeps_following() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_block_filter().await.unwrap();
+        add_blocks_with_log(&provider, 1..=2);
+        eth_filter.filter_changes(id.clone()).await.unwrap();
+
+        // No block the filter recorded is left, not even the genesis block.
+        reorg_blocks(&provider, 0..=3);
+        assert_eq!(
+            eth_filter.filter_changes(id.clone()).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 0..=3))
+        );
+        reorg_blocks(&provider, 3..=3);
+        assert_eq!(
+            eth_filter.filter_changes(id).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 3..=3))
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_block_filter_reorg_after_the_head_was_read() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_block_filter().await.unwrap();
+        add_blocks_with_log(&provider, 1..=3);
+        eth_filter.filter_changes(id.clone()).await.unwrap();
+
+        // The poll reads the old head, then a reorg removes it before the poll reads the hashes.
+        let old_head =
+            ChainInfo { best_hash: canonical_hashes(&provider, 3..=3)[0], best_number: 3 };
+        remove_blocks_from(&provider, 3);
+        provider.set_next_chain_info(old_head);
+        assert_eq!(eth_filter.filter_changes(id.clone()).await.unwrap(), FilterChanges::Empty);
+
+        // The block that replaces the removed head is delivered.
+        reorg_blocks(&provider, 3..=3);
+        assert_eq!(
+            eth_filter.filter_changes(id).await.unwrap(),
+            FilterChanges::Hashes(canonical_hashes(&provider, 3..=3))
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_log_filter_returns_logs_of_reorged_blocks() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=1);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        add_blocks_with_log(&provider, 2..=3);
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1, 2, 3]);
+
+        reorg_blocks(&provider, 2..=4);
+        let FilterChanges::Logs(logs) = eth_filter.filter_changes(id).await.unwrap() else {
+            panic!("expected logs")
+        };
+        assert_eq!(
+            logs.iter().map(|log| log.block_hash.unwrap()).collect::<Vec<_>>(),
+            canonical_hashes(&provider, 2..=4)
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_log_filter_rewind_survives_an_earlier_poll() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=1);
+        let eth_api = build_test_eth_api(provider.clone());
+        let guard = eth_api.blocking_io_task_guard().clone();
+        let capacity = guard.available_permits();
+        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+        assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
+
+        // A poll of block 2 waits for its fetch while a reorg replaces block 2. A second poll
+        // rewinds the filter and is dropped before its fetch completes.
+        add_blocks_with_log(&provider, 2..=2);
+        let permits = guard.clone().acquire_many_owned(capacity as u32).await.unwrap();
+        let earlier = eth_filter.filter_changes(id.clone());
+        tokio::pin!(earlier);
+        assert!(futures::poll!(&mut earlier).is_pending());
+        reorg_blocks(&provider, 2..=3);
+        {
+            let rewinding = eth_filter.filter_changes(id.clone());
+            tokio::pin!(rewinding);
+            assert!(futures::poll!(&mut rewinding).is_pending());
+        }
+        drop(permits);
+        earlier.await.unwrap();
+
+        // The earlier poll does not undo the rewind, so the next poll returns the replacements.
+        let FilterChanges::Logs(logs) = eth_filter.filter_changes(id).await.unwrap() else {
+            panic!("expected logs")
+        };
+        assert_eq!(
+            logs.iter().map(|log| log.block_hash.unwrap()).collect::<Vec<_>>(),
+            canonical_hashes(&provider, 2..=3)
+        );
     }
 
     #[reth_concurrency::test]
