@@ -96,8 +96,8 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     /// While it's not zero, [`ExExEvent::FinishedHeight`] events are held: the `ExEx` sent them
     /// before receiving a revert, so they may name a reverted block.
     unacknowledged_reverts: usize,
-    // The latest height held while `unacknowledged_reverts` isn't zero. Applied once the head is
-    // checked without a revert, dropped once a revert is taken.
+    /// The latest height held while `unacknowledged_reverts` isn't zero. Applied once the head is
+    /// checked without a revert, dropped once a revert is taken.
     held_height: Option<BlockNumHash>,
 }
 
@@ -207,8 +207,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
         }
     }
 
-    // Drops the held height once the `ExEx` takes a revert, as it may name a reverted block, and
-    // applies it once nothing is left to acknowledge.
+    /// Drops the held height once the `ExEx` takes a revert, as it may name a reverted block, and
+    /// applies it once nothing is left to acknowledge.
     fn release_held_height(&mut self, kind: RevertReceiptKind) {
         if kind == RevertReceiptKind::Received {
             self.held_height = None;

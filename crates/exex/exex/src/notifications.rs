@@ -584,8 +584,8 @@ struct ManagerNotifications<N: NodePrimitives> {
     receiver: Receiver<ExExNotification<N>>,
     /// The `ExEx`'s event channel to the manager, if the manager tracks revert receipts.
     revert_receipts: Option<UnboundedSender<ExExEvent>>,
-    // Whether the manager still ignores finished heights until the stream learns if the `ExEx`
-    // has a head to check, as it does from the start.
+    /// Whether the manager still ignores finished heights until the stream learns if the `ExEx`
+    /// has a head to check, as it does from the start.
     unchecked_start: bool,
 }
 
@@ -604,21 +604,21 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
         }
     }
 
-    // Starts a head check, reusing the one the manager counts from the start if still open.
+    /// Starts a head check, reusing the one the manager counts from the start if still open.
     fn start_head_check(&mut self) {
         if !std::mem::take(&mut self.unchecked_start) {
             self.send_receipt(RevertReceiptKind::HeadCheckStarted);
         }
     }
 
-    // Ends the head check counted from the start once the stream is polled without a head.
+    /// Ends the head check counted from the start once the stream is polled without a head.
     fn release_start(&mut self) {
         if std::mem::take(&mut self.unchecked_start) {
             self.send_receipt(RevertReceiptKind::HeadChecked);
         }
     }
 
-    // Sends a receipt if the manager tracks them.
+    /// Sends a receipt if the manager tracks them.
     fn send_receipt(&self, kind: RevertReceiptKind) {
         if let Some(events) = &self.revert_receipts &&
             events.send(ExExEvent::RevertReceived(RevertReceipt(kind))).is_err()

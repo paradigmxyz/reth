@@ -10,11 +10,8 @@ pub enum ExExEvent {
     ///
     /// On reorgs, it's possible for the height to go down.
     ///
-    /// The manager holds this event while the `ExEx`'s notification stream hasn't yielded every
-    /// notification that reverts blocks the manager has sent, or hasn't checked the `ExEx` head
-    /// against the canonical chain, which can revert a head on a dropped fork. It drops the held
-    /// event once the stream yields a revert, since it may name a reverted block, and applies it
-    /// once nothing is left to acknowledge. The `ExEx` should report again after a revert.
+    /// Held while the stream has unacknowledged reverts or an unchecked head: dropped if a revert
+    /// is taken, applied otherwise. The `ExEx` should report again after a revert.
     ///
     /// The `ExEx` must not report a block that a notification it has already taken from the stream
     /// reverts, for example when it reads notifications ahead of processing them: the manager
@@ -39,10 +36,10 @@ pub struct RevertReceipt(pub(crate) RevertReceiptKind);
 /// What a [`RevertReceipt`] tells the manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevertReceiptKind {
-    // The stream will check the `ExEx` head, which can yield reverts the manager didn't send.
+    /// The stream will check the `ExEx` head, which can yield reverts the manager didn't send.
     HeadCheckStarted,
-    // The stream yielded, skipped or dropped a revert, or dropped an unfinished head check.
+    /// The stream yielded, skipped or dropped a revert, or dropped an unfinished head check.
     Received,
-    // The stream finished checking the head without reverting it, or has no head to check.
+    /// The stream finished checking the head without reverting it, or has no head to check.
     HeadChecked,
 }
