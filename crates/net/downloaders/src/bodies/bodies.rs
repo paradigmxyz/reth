@@ -180,11 +180,6 @@ where
     ///
     /// Used when a download fails or the stage unwinds.
     fn clear(&mut self) {
-        // An empty range means the downloader is new or has already been reset.
-        if self.download_range.is_empty() {
-            return
-        }
-
         self.download_range = RangeInclusive::new(1, 0);
         self.latest_queued_block_number.take();
         // The request queue also resets the shared download gauges.
