@@ -41,7 +41,9 @@ use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes, EthPayloadTypes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_evm_ethereum::MockEvmConfig;
-use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
+use reth_network_p2p::full_block::{
+    InvalidBlockTransactions, SealedBlockWithAccessList, StartNumberMismatch,
+};
 use reth_payload_builder::PayloadServiceCommand;
 use reth_payload_primitives::{NewPayloadError, PayloadTypes};
 use reth_primitives_traits::{Block as _, RecoveredBlock, SealedBlock, SealedHeader};
@@ -3311,12 +3313,19 @@ mod forkchoice_updated_tests {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
 
-        // Mark a block as invalid
-        let invalid_block_hash = B256::random();
-        test_harness.tree.state.invalid_headers.insert(BlockWithParent {
-            block: NumHash::new(1, invalid_block_hash),
-            parent: B256::ZERO,
-        });
+        let invalid = test_harness.block_builder.generate_random_block(1, B256::ZERO);
+        let invalid_block_hash = invalid.hash();
+        let head = B256::random();
+        assert_matches!(
+            test_harness
+                .tree
+                .on_engine_message(FromEngine::InvalidTransactions(InvalidBlockTransactions {
+                    header: invalid.sealed_header().clone(),
+                    head,
+                }))
+                .unwrap(),
+            std::ops::ControlFlow::Continue(())
+        );
 
         // Test FCU that points to a descendant of the invalid block
         // This is a bit tricky to test directly, but we can verify the check_invalid_ancestor
@@ -3328,6 +3337,7 @@ mod forkchoice_updated_tests {
             .expect("Should detect invalid ancestor");
         assert!(status.is_invalid());
         assert_eq!(status.latest_valid_hash, None);
+        assert_eq!(test_harness.tree.check_invalid_ancestor(head).unwrap(), Some(status));
     }
 
     /// Test `OpStack` specific behavior with canonical head

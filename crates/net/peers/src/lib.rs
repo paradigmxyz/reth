@@ -229,7 +229,7 @@ impl core::fmt::Display for AnyNode {
 }
 
 /// Generic wrapper with peer id
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithPeerId<T>(PeerId, pub T);
 
 impl<T> From<(PeerId, T)> for WithPeerId<T> {

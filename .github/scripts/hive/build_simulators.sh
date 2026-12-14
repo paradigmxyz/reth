@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-eels_tag="hegota-devnet-v0.1.0"
-enginex_tag="${eels_tag}@sha256:c70d6c29ba8b67dda995d8af2b7215844cab85bada031e9890cbf96d3df99cab"
-wirex_tag="${eels_tag}@sha256:38a3224fd46e46eb253c69478646f0bd2ab2f173724b614bca75a3e155aa7f3b"
+eels_tag="hegota-devnet-0"
+enginex_tag="${eels_tag}@sha256:f163ca04dfef48a7e8eb17ea17868b373351dfebdaee3ab5913411e9b8a938fb"
+wirex_tag="${eels_tag}@sha256:c24a182e6dee73dc813844f134a1a81f86af366f979280398ca0568081469bb7"
 stable_tag="v21.0.3"
 reorg_tag="${stable_tag}@sha256:3bad340f1f8d24809beb93b8ba06a89ca854b604d7af136ed3fec9939a0af010"
 
