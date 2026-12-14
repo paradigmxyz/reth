@@ -1429,6 +1429,38 @@ impl Default for PersistentArenaParallelSparseTrie {
 }
 
 impl PersistentArenaParallelSparseTrie {
+    /// Collects live lower subtries without walking ordinary nodes beyond the split depth.
+    fn subtrie_indices(&self, dirty_only: bool) -> SmallVec<[NodeIndex; 16]> {
+        let mut subtries = SmallVec::new();
+        let mut pending = SmallVec::<[_; 16]>::new();
+        pending.push((self.root, 0));
+        while let Some((idx, depth)) = pending.pop() {
+            let node = &self.upper_arena[idx];
+            if let ArenaSparseNode::Subtrie(subtrie) = node {
+                if !dirty_only || subtrie.num_dirty_leaves > 0 {
+                    subtries.push(idx);
+                }
+                continue;
+            }
+            if dirty_only && node.is_cached() {
+                continue;
+            }
+            let child_depth = depth + node.extension_key().map_or(0, Nibbles::len) + 1;
+            if child_depth <= UPPER_TRIE_MAX_DEPTH &&
+                let Some(branch) = branch_idx(&self.upper_arena, idx)
+            {
+                pending.extend(
+                    self.upper_arena[branch]
+                        .branch_ref()
+                        .children
+                        .iter()
+                        .filter_map(|child| child.revealed_index().map(|idx| (idx, child_depth))),
+                );
+            }
+        }
+        subtries
+    }
+
     /// Caches a subtrie root if needed and merges its buffered trie updates.
     fn update_upper_subtrie(&mut self, head_idx: NodeIndex, new_epoch: TrieNodeEpoch) {
         let ArenaSparseNode::Subtrie(subtrie) = &mut self.upper_arena[head_idx] else {
@@ -1446,7 +1478,8 @@ impl PersistentArenaParallelSparseTrie {
 
     /// Counts current backing and lower arenas still pinned by overwritten upper base slots.
     fn retained_slot_count(&self) -> usize {
-        self.upper_arena.retained_slot_count() + self.upper_arena.retained_subtrie_slot_count()
+        self.upper_arena.retained_slot_count() +
+            self.upper_arena.retained_subtrie_slot_count(&self.subtrie_indices(false))
     }
 
     /// Bounds the old backing retained by a rolling snapshot lineage after large prunes.
@@ -1515,6 +1548,42 @@ mod tests {
 
     const fn epoch(value: u64) -> TrieNodeEpoch {
         TrieNodeEpoch::new(value)
+    }
+
+    #[test]
+    fn hashing_and_snapshot_walks_handle_compressed_split_boundary() {
+        for (divergence, second_byte, subtrie_count) in [(0, 1, 2), (2, 16, 0)] {
+            let first = B256::ZERO;
+            let mut second = first;
+            second[divergence] = second_byte;
+            let mut third = first;
+            third[31] = 1;
+            let mut persistent = PersistentArenaParallelSparseTrie::default();
+            let mut live = crate::ArenaParallelSparseTrie::default();
+
+            let mut initial = B256Map::from_iter([
+                (first, LeafUpdate::Changed(vec![1])),
+                (second, LeafUpdate::Changed(vec![2])),
+            ]);
+            persistent.update_leaves(&mut initial.clone(), |_, _| panic!("blinded")).unwrap();
+            live.update_leaves(&mut initial, |_, _| panic!("blinded")).unwrap();
+            let previous = persistent.root(epoch(1));
+            assert_eq!(previous, live.root(epoch(1)));
+            assert_eq!(persistent.subtrie_indices(false).len(), subtrie_count);
+
+            let mut child = persistent.snapshot();
+            let mut insert = B256Map::from_iter([(third, LeafUpdate::Changed(vec![3]))]);
+            child.update_leaves(&mut insert.clone(), |_, _| panic!("blinded")).unwrap();
+            live.update_leaves(&mut insert, |_, _| panic!("blinded")).unwrap();
+            let mut reference = HashBuilder::default();
+            for (key, value) in [(first, [1]), (third, [3]), (second, [2])] {
+                reference.add_leaf(Nibbles::unpack(key), &value);
+            }
+            let expected = reference.root();
+            assert_eq!(child.root(epoch(2)), expected);
+            assert_eq!(live.root(epoch(2)), expected);
+            assert_eq!(persistent.root(epoch(2)), previous);
+        }
     }
 
     #[test]
@@ -2266,7 +2335,7 @@ mod tests {
         assert_eq!(core::ptr::from_ref(&subtrie.arena[subtrie.root]), leaf);
 
         // A same-slot write needs reclamation even when it does not create vacancies.
-        let peer = subtrie.arena.snapshot();
+        let peer = subtrie.arena.snapshot(&[]);
         subtrie.arena[subtrie.root] = peer[subtrie.root].clone();
         drop(peer);
         assert!(!subtrie.arena.has_vacant_slots());
@@ -2631,7 +2700,7 @@ mod tests {
                 state_mask: TrieMask::from_nibble(1) | TrieMask::from_nibble(2),
                 branch_masks: BranchNodeMasks::default(),
             });
-            let peer = shared.then(|| subtrie.arena.snapshot());
+            let peer = shared.then(|| subtrie.arena.snapshot(&[]));
             assert_eq!(subtrie.prune(epoch(5)), 1);
             assert_eq!(subtrie.arena.len(), 2);
             let branch = subtrie.arena[subtrie.root].branch_ref();

@@ -5,7 +5,7 @@ mod slots;
 
 use super::{trie::prune_candidate, ArenaSparseNode};
 use crate::TrieNodeEpoch;
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
     ops::{Index, IndexMut},
@@ -30,6 +30,8 @@ const WORD_BITS: usize = u64::BITS as usize;
 #[derive(Debug, Clone, Default)]
 pub(super) struct NodeArena {
     nodes: Slots<ArenaSparseNode>,
+    /// Lower subtrie slots in the immutable base of a layered node table.
+    base_subtries: Option<Arc<[NodeIndex]>>,
     free: FreeList<NodeIndex>,
     blinded: Slots<Option<RlpNode>>,
     blinded_free: FreeList<BlindedIndex>,
@@ -44,6 +46,7 @@ impl NodeArena {
     pub(super) const fn new() -> Self {
         Self {
             nodes: Slots::new(),
+            base_subtries: None,
             free: FreeList::new(),
             blinded: Slots::new(),
             blinded_free: FreeList::new(),
@@ -382,17 +385,22 @@ impl NodeArena {
         }
     }
 
-    /// Shares unchanged slot values in this arena and any contained lower arenas.
-    pub(super) fn snapshot(&mut self) -> Self {
+    /// Shares unchanged slot values in this arena and the given live lower subtries.
+    pub(super) fn snapshot(&mut self, subtries: &[NodeIndex]) -> Self {
         // Prepare subtries before sharing their enclosing slots. Later copying one of those
         // slots then shares the lower arena instead of cloning all of its nodes.
-        self.for_each_mut_if(
-            |node| matches!(node, ArenaSparseNode::Subtrie(subtrie) if !subtrie.arena.is_snapshot_ready()),
-            |_, node| {
-                let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
+        for &idx in subtries {
+            if matches!(&self[idx], ArenaSparseNode::Subtrie(subtrie) if !subtrie.arena.is_snapshot_ready())
+            {
+                let ArenaSparseNode::Subtrie(subtrie) = &mut self[idx] else { unreachable!() };
                 subtrie.arena.prepare_snapshot();
-            },
-        );
+            }
+        }
+        // Preparing a lower arena can have materialized its parent slot table. Record the
+        // current indices only when the next prepare will freeze a new base.
+        if !self.nodes.is_layered() {
+            self.base_subtries = (!subtries.is_empty()).then(|| Arc::from(subtries));
+        }
         self.prepare_snapshot();
         self.clone()
     }
@@ -446,6 +454,7 @@ impl NodeArena {
     ) -> Self {
         Self {
             nodes: self.nodes.deep_clone(clone_node),
+            base_subtries: None,
             free: self.free.deep_clone(),
             blinded: self.blinded.deep_clone(Clone::clone),
             blinded_free: self.blinded_free.deep_clone(),
@@ -473,31 +482,33 @@ impl NodeArena {
 
     /// Counts current lower arenas and distinct lower backing pinned by overridden base slots.
     /// Shared lower tables count once, even after their enclosing upper slot was copied.
-    pub(super) fn retained_subtrie_slot_count(&self) -> usize {
-        let current = self
+    pub(super) fn retained_subtrie_slot_count(&self, subtries: &[NodeIndex]) -> usize {
+        let current = subtries
             .iter()
-            .filter_map(|(_, node)| match node {
-                ArenaSparseNode::Subtrie(subtrie) => Some(subtrie.arena.retained_slot_count()),
-                _ => None,
+            .map(|&index| {
+                let ArenaSparseNode::Subtrie(subtrie) = &self[index] else { unreachable!() };
+                subtrie.arena.retained_slot_count()
             })
             .sum::<usize>();
-        let pinned = self
-            .nodes
-            .base()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let ArenaSparseNode::Subtrie(base) = node else { return None };
-                Some(match self.get(NodeIndex::from_slot(index)) {
-                    Some(ArenaSparseNode::Subtrie(current)) => {
-                        base.arena.nodes.retained_slots_outside(&current.arena.nodes) +
-                            base.arena.blinded.retained_slots_outside(&current.arena.blinded)
+        let pinned = match self.nodes.base() {
+            Some(base) => self
+                .base_subtries
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|&index| {
+                    let ArenaSparseNode::Subtrie(base) = &base[index.get()] else { unreachable!() };
+                    match self.get(index) {
+                        Some(ArenaSparseNode::Subtrie(current)) => {
+                            base.arena.nodes.retained_slots_outside(&current.arena.nodes) +
+                                base.arena.blinded.retained_slots_outside(&current.arena.blinded)
+                        }
+                        _ => base.arena.retained_slot_count(),
                     }
-                    _ => base.arena.retained_slot_count(),
                 })
-            })
-            .sum::<usize>();
+                .sum::<usize>(),
+            None => 0,
+        };
         current + pinned
     }
 
@@ -813,7 +824,7 @@ mod tests {
 
         let copy = arena.deep_clone(Clone::clone);
         assert_eq!(copy.len(), 0);
-        let mut snapshot = arena.snapshot();
+        let mut snapshot = arena.snapshot(&[]);
         assert_eq!(snapshot.len(), 0);
         assert_eq!(snapshot.insert(ArenaSparseNode::TakenSubtrie), removed);
         assert_ne!(snapshot.insert(ArenaSparseNode::TakenSubtrie), drained);
@@ -1110,7 +1121,7 @@ mod tests {
         arena.discard_blinded(first_child);
         arena.discard_blinded(second_child);
 
-        let mut fork = arena.snapshot();
+        let mut fork = arena.snapshot(&[]);
         assert_eq!(fork.insert(node.clone()), second);
         assert_eq!(fork.insert_blinded(rlp.clone()), second_child);
         fork.discard(third);
@@ -1201,7 +1212,7 @@ mod tests {
         assert_eq!(arena.blinded_free.len(), 1);
         assert!(!arena.has_vacant_slots());
 
-        let mut snapshot = arena.snapshot();
+        let mut snapshot = arena.snapshot(&[]);
         assert!(!snapshot.has_vacant_slots());
         snapshot.discard_blinded(children[6]);
         assert!(snapshot.has_vacant_slots());
@@ -1239,7 +1250,7 @@ mod tests {
         }));
         source.discard(dead);
         source.discard_blinded(vacant);
-        let peer = source.snapshot();
+        let peer = source.snapshot(&[]);
         let (copy, copied_root) =
             source.clone_compact(root, Clone::clone, TrieNodeEpoch::UNMODIFIED);
         assert_eq!(copied_root, NodeIndex::new(0));
@@ -1266,16 +1277,16 @@ mod tests {
     fn retained_subtries_include_overridden_and_removed_base_slots() {
         let mut arena = NodeArena::new();
         let index = arena.insert(ArenaSparseNode::Subtrie(ArenaSparseSubtrie::new(false)));
-        assert_eq!(arena.retained_subtrie_slot_count(), 1);
-        let peer = arena.snapshot();
-        assert_eq!(arena.retained_subtrie_slot_count(), 1);
+        assert_eq!(arena.retained_subtrie_slot_count(&[index]), 1);
+        let peer = arena.snapshot(&[index]);
+        assert_eq!(arena.retained_subtrie_slot_count(&[index]), 1);
         arena[index] = ArenaSparseNode::Subtrie(ArenaSparseSubtrie::new(false));
-        assert_eq!(arena.retained_subtrie_slot_count(), 2);
+        assert_eq!(arena.retained_subtrie_slot_count(&[index]), 2);
         arena.discard(index);
-        assert_eq!(arena.retained_subtrie_slot_count(), 1);
+        assert_eq!(arena.retained_subtrie_slot_count(&[]), 1);
         drop(peer);
         arena.reclaim_snapshot_overrides();
-        assert_eq!(arena.retained_subtrie_slot_count(), 0);
+        assert_eq!(arena.retained_subtrie_slot_count(&[]), 0);
     }
 
     #[test]
@@ -1284,7 +1295,7 @@ mod tests {
             let lower = super::super::subtrie::ArenaSparseSubtrie::new(false);
             let mut upper = NodeArena::new();
             let root = upper.insert(ArenaSparseNode::Subtrie(lower));
-            let peer = snapshot.then(|| upper.snapshot());
+            let peer = snapshot.then(|| upper.snapshot(&[root]));
             let ArenaSparseNode::Subtrie(lower) = &upper[root] else { unreachable!() };
             let pointer = core::ptr::from_ref(&lower.arena[lower.root]);
             let (mut detached, root) = upper.detach_compact(root);
