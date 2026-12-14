@@ -140,8 +140,8 @@ where
             if skip_to > input.checkpoint().block_number {
                 input.checkpoint = Some(StageCheckpoint::new(skip_to));
 
-                // A clamped skip leaves rows in the jar, so a checkpoint would make the pruner
-                // skip them.
+                // A clamped skip leaves these rows in the jar, so they must not be marked as
+                // pruned.
                 if skip_to == target_prunable_block &&
                     provider.get_prune_checkpoint(PruneSegment::SenderRecovery)?.is_none()
                 {
@@ -726,9 +726,12 @@ mod tests {
             ExecInput { target: Some(senders_tip), checkpoint: Some(StageCheckpoint::new(0)) },
         );
 
-        // T - D = 80 is inside the jar ending at C, so recovery must resume at C + 1.
-        let input =
-            ExecInput { target: Some(target), checkpoint: Some(StageCheckpoint::new(senders_tip)) };
+        // T - D = 80 is inside the jar ending at C, so the skip stops at C. A checkpoint below C
+        // makes the stage take the clamped skip, which must not save a prune checkpoint.
+        let input = ExecInput {
+            target: Some(target),
+            checkpoint: Some(StageCheckpoint::new(senders_tip - 1)),
+        };
         let output = run(Some(PruneMode::Distance(distance)), input);
         assert_matches!(
             output,
