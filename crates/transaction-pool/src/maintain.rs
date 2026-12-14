@@ -13,6 +13,7 @@ use crate::{
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718, Encodable2718};
 use alloy_primitives::{
+    keccak256,
     map::{AddressSet, B256Set, HashSet},
     Address, BlockHash, BlockNumber, Bytes, TxHash,
 };
@@ -635,23 +636,24 @@ where
 /// Loads transactions from a file, decodes them from the JSON or RLP format, and
 /// inserts them into the transaction pool on node boot up.
 /// The file is removed after the transactions have been processed. If the validator gave no verdict
-/// on some transactions, the file keeps only those.
+/// on some transactions, the file keeps only those, and they are returned so that the next backup
+/// keeps them too.
 async fn load_and_reinsert_transactions<P>(
     pool: P,
     file_path: &Path,
-) -> Result<(), TransactionsBackupError>
+) -> Result<Vec<TxBackup>, TransactionsBackupError>
 where
     P: TransactionPool<Transaction: EthPoolTransaction<Consensus: SignedTransaction>>,
 {
     if !file_path.exists() {
-        return Ok(())
+        return Ok(Vec::new())
     }
 
     debug!(target: "txpool", txs_file =?file_path, "Check local persistent storage for saved transactions");
     let data = reth_fs_util::read(file_path)?;
 
     if data.is_empty() {
-        return Ok(())
+        return Ok(Vec::new())
     }
 
     let blobs = BlobsBackup::new(file_path);
@@ -711,33 +713,37 @@ where
     if !unvalidated.is_empty() {
         warn!(target: "txpool", txs_file =?file_path, num_unvalidated = unvalidated.len(), "Keeping the transactions that were not validated");
         reth_fs_util::write(file_path, serde_json::to_vec(&unvalidated)?)?;
-        return Ok(())
+        return Ok(unvalidated)
     }
     reth_fs_util::remove_file(file_path)?;
     blobs.remove()?;
-    Ok(())
+    Ok(Vec::new())
 }
 
 // Saves the local transactions, and every blob transaction with its sidecar or sampled cells in
-// a folder beside the file, since the blob store is cleared on startup.
-fn save_local_txs_backup<P>(pool: P, file_path: &Path)
+// a folder beside the file, since the blob store is cleared on startup. The `kept` transactions,
+// which the validator gave no verdict on at startup, are saved too, with their saved sidecars.
+fn save_local_txs_backup<P>(pool: P, file_path: &Path, kept: Vec<TxBackup>)
 where
     P: TransactionPool<Transaction: PoolTransaction<Consensus: Encodable>>,
 {
     let blob_store = pool.blob_store();
     let blobs = BlobsBackup::new(file_path);
-    if let Err(err) = blobs.remove() {
-        warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
-    }
     let AllPoolTransactions { pending, queued } = pool.all_transactions();
     let saved = pending
         .iter()
         .chain(&queued)
         .filter(|tx| tx.is_eip4844() || tx.origin == TransactionOrigin::Local)
         .collect::<Vec<_>>();
+    let pooled = saved.iter().map(|tx| *tx.hash()).collect::<B256Set>();
+    let kept = kept.into_iter().filter(|tx| !pooled.contains(&tx.hash())).collect::<Vec<_>>();
+    if let Err(err) = blobs.retain(&kept.iter().map(TxBackup::hash).collect()) {
+        warn!(target: "txpool", %err, "Failed to remove stale blob sidecars");
+    }
     let transactions = saved
         .iter()
         .map(|tx| TxBackup { rlp: tx.encoded_2718_consensus(), origin: tx.origin })
+        .chain(kept)
         .collect::<Vec<_>>();
     if transactions.is_empty() {
         trace!(target: "txpool", "no transactions to save");
@@ -817,6 +823,21 @@ impl BlobsBackup {
         }
         Ok(())
     }
+
+    // Removes the saved sidecars, except those of the transactions in `keep`.
+    fn retain(&self, keep: &B256Set) -> Result<(), FsPathError> {
+        if keep.is_empty() || !self.0.exists() {
+            return self.remove()
+        }
+        for entry in reth_fs_util::read_dir(&self.0)? {
+            let path = entry.map_err(|err| FsPathError::read_dir(err, &self.0))?.path();
+            let hash = path.file_name().and_then(|name| name.to_str()?.parse::<TxHash>().ok());
+            if !hash.is_some_and(|hash| keep.contains(&hash)) {
+                reth_fs_util::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A transaction backup that is saved as json to a file for
@@ -827,6 +848,13 @@ pub struct TxBackup {
     pub rlp: Bytes,
     /// The origin of the transaction
     pub origin: TransactionOrigin,
+}
+
+impl TxBackup {
+    // Returns the hash of the transaction, which is the hash of its EIP-2718 encoding.
+    fn hash(&self) -> TxHash {
+        keccak256(&self.rlp)
+    }
 }
 
 /// Errors possible during txs backup load and decode
@@ -860,14 +888,15 @@ pub async fn backup_local_transactions_task<P>(
         return
     };
 
-    if let Err(err) = load_and_reinsert_transactions(pool.clone(), &transactions_path).await {
-        error!(target: "txpool", "{}", err)
-    }
+    let kept = load_and_reinsert_transactions(pool.clone(), &transactions_path)
+        .await
+        .inspect_err(|err| error!(target: "txpool", "{}", err))
+        .unwrap_or_default();
 
     let graceful_guard = shutdown.await;
 
     // write transactions to disk
-    save_local_txs_backup(pool, &transactions_path);
+    save_local_txs_backup(pool, &transactions_path, kept);
 
     drop(graceful_guard)
 }
@@ -1007,7 +1036,7 @@ mod tests {
             pool.add_transaction(origin, tx).await.unwrap();
         }
         let path = dir.path().join(FILENAME).with_extension(EXTENSION);
-        save_local_txs_backup(pool, &path);
+        save_local_txs_backup(pool, &path, Vec::new());
         // The restore must not depend on the saved order, which is grouped by subpool.
         let mut backup =
             serde_json::from_slice::<Vec<TxBackup>>(&fs::read(&path).unwrap()).unwrap();
@@ -1202,15 +1231,26 @@ mod tests {
     }
 
     /// A transaction that is not validated because the validation service is unreachable, as after
-    /// a shutdown signal, stays in the backup.
-    #[reth_concurrency::test]
+    /// a shutdown signal, stays in the backup with its sidecar, beside the transactions in the
+    /// pool.
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn unvalidated_transaction_stays_in_backup() {
         let temp_dir = tempfile::tempdir().unwrap();
         let transactions_path = temp_dir.path().join(FILENAME).with_extension(EXTENSION);
         let tx_bytes = hex!(
             "02f87201830655c2808505ef61f08482565f94388c818ca8b9251b393131c08a736a67ccb192978801049e39c4b5b1f580c001a01764ace353514e8abdfb92446de356b260e3c1225b73fc4c8876a6258d12a129a04f02294aa61ca7676061cd99f29275491218b4754b46a0248e5e42bc5091f507"
         );
-        let backup = vec![TxBackup { rlp: tx_bytes.into(), origin: TransactionOrigin::Local }];
+        let tx = PooledTransactionVariant::decode_2718(&mut &tx_bytes[..]).unwrap();
+        let pooled = EthPooledTransaction::from_pooled(tx.try_into_recovered().unwrap());
+        let (blob_tx, cells) = signed_blob_tx(1, 0);
+        let blob_hash = *blob_tx.tx_hash();
+        let blobs = BlobsBackup::new(&transactions_path);
+        fs::create_dir_all(&blobs.0).unwrap();
+        fs::write(blobs.path(blob_hash), StoredSidecar::Cells(cells).encode()).unwrap();
+        let backup = vec![TxBackup {
+            rlp: blob_tx.encoded_2718().into(),
+            origin: TransactionOrigin::External,
+        }];
         fs::write(&transactions_path, serde_json::to_vec(&backup).unwrap()).unwrap();
 
         let provider = MockEthProvider::default().with_genesis_block();
@@ -1221,17 +1261,27 @@ mod tests {
             .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
             .build::<EthPooledTransaction, _>(blob_store.clone());
         let (validator, task) = TransactionValidationTaskExecutor::new(validator);
+        let task = tokio::spawn(task.run());
         let txpool =
             Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+        txpool.add_transaction(TransactionOrigin::Local, pooled.clone()).await.unwrap();
+        task.abort();
+        let _ = task.await;
 
-        drop(task);
-        load_and_reinsert_transactions(txpool.clone(), &transactions_path).await.unwrap();
-        assert!(txpool.is_empty());
+        let rt = Runtime::test();
+        let config = LocalTransactionBackupConfig::with_local_txs_backup(transactions_path.clone());
+        rt.spawn_critical_with_graceful_shutdown_signal("test task", |shutdown| {
+            backup_local_transactions_task(shutdown, txpool.clone(), config)
+        });
+        rt.graceful_shutdown();
 
         let data = fs::read(transactions_path).unwrap();
-        let kept = serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].rlp, tx_bytes[..]);
-        assert_eq!(kept[0].origin, TransactionOrigin::Local);
+        let saved = serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap();
+        assert_eq!(
+            saved.iter().map(TxBackup::hash).collect::<Vec<_>>(),
+            [*pooled.hash(), blob_hash]
+        );
+        assert_eq!(saved[1].origin, TransactionOrigin::External);
+        assert!(blobs.path(blob_hash).exists());
     }
 }
