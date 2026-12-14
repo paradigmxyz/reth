@@ -104,7 +104,8 @@ where
 }
 
 /// Multiplier on the max message size that bounds the decoded transactions or receipts of a
-/// response, leaving room for full-size responses of the smallest valid transactions.
+/// response or a `NewBlock` announcement, leaving room for full-size messages of the smallest
+/// valid transactions.
 const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
 
 /// Contains eth protocol specific logic for processing messages
@@ -184,6 +185,15 @@ where
         }
 
         self.take_pending_response(&bytes)?;
+
+        if bytes.first() == Some(&EthMessageID::NewBlock.to_u8()) &&
+            new_block_transactions_exceed_budget::<N>(
+                &bytes[1..],
+                self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
+            )
+        {
+            return Err(EthStreamError::NewBlockExceedsMemoryBudget)
+        }
 
         let msg = match ProtocolMessage::decode_message_with_tx_memory_budget(
             self.version,
@@ -544,6 +554,27 @@ fn nested_items_exceed_budget<N: NetworkPrimitives>(
     Ok(false)
 }
 
+/// Returns whether the transactions of a `NewBlock` announcement would take more than
+/// `memory_budget` bytes of inline size once decoded.
+///
+/// Expects the `[block, ...]` layout with `block = [header, transactions, ...]`. A payload with
+/// another layout is left to the payload decoder.
+fn new_block_transactions_exceed_budget<N: NetworkPrimitives>(
+    mut payload: &[u8],
+    memory_budget: usize,
+) -> bool {
+    let mut exceeds = || {
+        let mut fields = Header::decode_bytes(&mut payload, true)?;
+        let mut block = Header::decode_bytes(&mut fields, true)?;
+        let header = Header::decode(&mut block)?;
+        // `Header::decode` checked that the payload is in bounds.
+        block = &block[header.payload_length..];
+        let max_txs = memory_budget / size_of::<<N::BlockBody as BlockBody>::Transaction>();
+        list_exceeds_items(&mut block, max_txs)
+    };
+    exceeds().unwrap_or(false)
+}
+
 /// Decodes the header of the RLP list at the front of `buf` and returns whether the list holds
 /// more than `max_items` items, without decoding them.
 ///
@@ -575,11 +606,11 @@ mod tests {
         p2pstream::UnauthedP2PStream,
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
-        HelloMessageWithProtocols, NetworkPrimitives, PassthroughCodec, ProtocolMessage,
+        HelloMessageWithProtocols, NetworkPrimitives, NewBlock, PassthroughCodec, ProtocolMessage,
         ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage,
     };
     use alloy_chains::NamedChain;
-    use alloy_consensus::BlockBody;
+    use alloy_consensus::{Block, BlockBody};
     use alloy_primitives::{
         bytes::{Bytes, BytesMut},
         B128, B256, U256,
@@ -1271,6 +1302,41 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn new_block_exceeding_memory_budget_is_rejected() {
+        const MAX_MESSAGE_SIZE: usize = 10_000;
+        let budget = MAX_MESSAGE_SIZE * RESPONSE_MEMORY_BUDGET_MULTIPLIER;
+
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let max_txs = budget / size_of_val(&tx);
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth69,
+            MAX_MESSAGE_SIZE,
+        );
+        let mut new_block = |txs| {
+            let block = Block {
+                header: Default::default(),
+                body: BlockBody {
+                    transactions: vec![tx.clone(); txs],
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+            eth.decode_message(encode(EthMessage::NewBlock(Box::new(NewBlock {
+                block,
+                td: Default::default(),
+            }))))
+        };
+        assert!(new_block(max_txs).is_ok());
+        let err = new_block(max_txs + 1).unwrap_err();
+        assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
+        assert!(err.is_protocol_breach());
     }
 
     #[test]
