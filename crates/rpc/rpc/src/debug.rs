@@ -2032,7 +2032,6 @@ mod tests {
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiServer,
     };
-    use reth_rpc_eth_types::EthStateCache;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
@@ -2652,7 +2651,6 @@ mod tests {
     /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the
     /// block, so dropping the request does not free the permit while that task still runs.
     #[reth_concurrency::test]
-    #[expect(clippy::await_holding_lock, reason = "the held lock stalls the execution")]
     async fn execution_witness_permit_stays_with_blocking_task() {
         let provider = MockEthProvider::default();
         let key = generate_key(&mut generators::rng());
@@ -2670,40 +2668,27 @@ mod tests {
             header,
             body: BlockBody { transactions: vec![transaction], ..Default::default() },
         };
-        provider.add_block(block_hash, block.clone());
-        // The cache reads from its own provider, so the execution's parent state is the request's
-        // only clone of `provider`.
-        let cache_provider = MockEthProvider::default();
-        cache_provider.add_block(block_hash, block);
+        provider.add_block(block_hash, block);
         let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
             provider.clone(),
             testing_pool(),
             NoopNetwork::default(),
             EthEvmConfig::new(provider.chain_spec()),
         )
-        .eth_cache(EthStateCache::spawn_with(cache_provider, Default::default(), Runtime::test()))
         .build();
         let guard = BlockingTaskGuard::new(1);
         let debug_api =
             DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
 
-        // Holding the accounts stalls the execution on the transaction's sender.
-        let accounts = provider.accounts.lock();
+        // The blocking task resolves the parent state itself, so the paused lookup shows that it
+        // started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
         let mut request =
             Box::pin(DebugApiServer::debug_execution_witness(&debug_api, block_hash.into(), None));
-        // The execution clones the provider for its parent state once its task has started. Other
-        // clones held by the API's background tasks are only dropped, so the lowest count seen is
-        // the baseline.
         reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
-            let mut providers = Arc::strong_count(&provider.accounts);
-            loop {
-                assert!(futures::poll!(&mut request).is_pending());
-                let count = Arc::strong_count(&provider.accounts);
-                if count > providers {
-                    break
-                }
-                providers = providers.min(count);
-                tokio::task::yield_now().await;
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
             }
         })
         .await
@@ -2711,8 +2696,12 @@ mod tests {
         drop(request);
         assert!(futures::FutureExt::now_or_never(guard.clone().acquire_owned()).is_none());
 
-        drop(accounts);
+        resume.send(()).unwrap();
         // Completes once the execution has exited and released its permit.
-        drop(guard.acquire_owned().await.unwrap());
+        let permit =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), guard.acquire_owned())
+                .await
+                .unwrap();
+        drop(permit.unwrap());
     }
 }
