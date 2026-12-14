@@ -134,16 +134,6 @@ where
         self.local_head.as_ref().expect("is initialized").number()
     }
 
-    /// Returns the existing sync target.
-    ///
-    /// # Panics
-    ///
-    /// If the sync target has never been set.
-    #[inline]
-    const fn existing_sync_target(&self) -> B256 {
-        self.sync_target.expect("is initialized")
-    }
-
     /// Max requests to handle at the same time
     ///
     /// This depends on the number of active peers but will always be
@@ -216,7 +206,7 @@ where
         request: HeadersRequest,
         peer_id: PeerId,
     ) -> Result<(), Box<HeadersResponseError>> {
-        let hash = self.existing_sync_target();
+        let hash = self.sync_target.expect("is initialized");
         if header.hash() != hash {
             return Err(Box::new(HeadersResponseError {
                 request,
@@ -570,11 +560,6 @@ where
         }
     }
 
-    /// Returns the request for the `sync_target` header.
-    fn get_sync_target_request(&self, tip: B256) -> HeadersRequest {
-        HeadersRequest::falling(tip.into(), 1)
-    }
-
     /// Starts a request future
     fn submit_request(&self, request: HeadersRequest, priority: Priority) {
         trace!(target: "downloaders::headers", ?request, "Submitting headers request");
@@ -728,7 +713,7 @@ where
         // new request trackers.
         self.clear();
         self.sync_target_request =
-            Some(self.request_fut(self.get_sync_target_request(tip), Priority::High));
+            Some(self.request_fut(HeadersRequest::falling(tip.into(), 1), Priority::High));
     }
 
     fn set_batch_size(&mut self, batch_size: usize) {

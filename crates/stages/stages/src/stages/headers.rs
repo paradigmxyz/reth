@@ -302,9 +302,8 @@ where
 
         // Lookup the head and tip of the sync range
         let local_head = self.provider.local_tip_header(current_checkpoint.block_number)?;
-        let target = self.sync_target();
-        let gap = HeaderSyncGap { local_head, target };
-        let tip = gap.target;
+        let tip = self.sync_target();
+        let gap = HeaderSyncGap { local_head, target: tip };
 
         // Nothing to sync
         if gap.is_closed() {
