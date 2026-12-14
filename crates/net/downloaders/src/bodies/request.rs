@@ -243,16 +243,25 @@ where
                     Err(RequestError::InvalidBlockTransactions { response }) => {
                         // Only a commitment from a requested, non-empty body proves the chain
                         // invalid.
-                        let invalid = this.pending_headers.iter().any(|header| {
-                            !header.is_empty() &&
-                                response.data().contains(&header.transactions_root())
-                        });
+                        let invalid = this
+                            .pending_headers
+                            .iter()
+                            .find(|header| {
+                                !header.is_empty() &&
+                                    response.data().contains(&header.transactions_root())
+                            })
+                            .map(|header| header.block_with_parent());
                         let peer_id = response.peer_id();
-                        let error = RequestError::InvalidBlockTransactions { response }.into();
-                        if invalid {
+                        let error = RequestError::InvalidBlockTransactions { response };
+                        if let Some(block) = invalid {
+                            let error = DownloadError::InvalidBlockTransactions {
+                                block: Box::new(block),
+                                error,
+                            };
+                            this.metrics.increment_errors(&error);
                             return Poll::Ready(Err(error))
                         }
-                        this.on_error(error, Some(peer_id));
+                        this.on_error(error.into(), Some(peer_id));
                     }
                     Err(error) => {
                         if error.is_channel_closed() {
@@ -395,7 +404,8 @@ mod tests {
 
             if matching {
                 assert!(
-                    matches!(fut.await, Err(DownloadError::RequestError(actual)) if actual == error)
+                    matches!(fut.await, Err(DownloadError::InvalidBlockTransactions { block, error: actual })
+                        if *block == blocks[1].block_with_parent() && actual == error)
                 );
                 assert_eq!(client.times_requested(), 1);
                 assert_eq!(client.bad_messages(), 0);

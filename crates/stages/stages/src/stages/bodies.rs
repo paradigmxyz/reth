@@ -1,11 +1,15 @@
 use super::missing_static_data_error;
 use futures_util::TryStreamExt;
+use reth_consensus::ConsensusError;
 use reth_db_api::{
     cursor::DbCursorRO,
     tables,
     transaction::{DbTx, DbTxMut},
 };
-use reth_network_p2p::bodies::{downloader::BodyDownloader, response::BlockResponse};
+use reth_network_p2p::{
+    bodies::{downloader::BodyDownloader, response::BlockResponse},
+    error::DownloadError,
+};
 use reth_provider::{
     providers::StaticFileWriter, BlockReader, BlockWriter, DBProvider, StaticFileProviderFactory,
     StatsReader,
@@ -188,6 +192,9 @@ where
                 self.buffer = Some(downloaded);
                 Ok(())
             }
+            Some(Err(DownloadError::InvalidBlockTransactions { block, error })) => {
+                Err(StageError::Block { block, error: ConsensusError::other(error).into() })
+            }
             Some(Err(err)) => Err(err.into()),
             None => Err(StageError::ChannelClosed),
         };
@@ -271,11 +278,43 @@ mod tests {
     use alloy_primitives::Signature;
     use assert_matches::assert_matches;
     use reth_ethereum_primitives::{BlockBody, Transaction, TransactionSigned};
-    use reth_provider::{DatabaseProviderFactory, StaticFileProviderFactory};
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_network_p2p::error::RequestError;
+    use reth_network_peers::{PeerId, WithPeerId};
+    use reth_provider::{
+        test_utils::MockNodeTypesWithDB, DatabaseProviderFactory, ProviderFactory,
+        StaticFileProviderFactory,
+    };
+    use reth_stages_api::{BlockErrorKind, StageUnitCheckpoint};
     use test_utils::*;
 
     stage_test_suite_ext!(BodyTestRunner, body);
+
+    #[reth_concurrency::test]
+    async fn malformed_transactions_reject_block_without_fatal_error() {
+        let mut runner = BodyTestRunner::default();
+        let input = ExecInput { target: Some(1), checkpoint: Some(StageCheckpoint::new(0)) };
+        let blocks = runner.seed_execution(input).unwrap();
+        let block = blocks[1].block_with_parent();
+        let request_error = RequestError::InvalidBlockTransactions {
+            response: Box::new(WithPeerId::new(
+                PeerId::default(),
+                vec![blocks[1].header().transactions_root],
+            )),
+        };
+        let mut stage = runner.stage();
+        stage.downloader.error = Some(DownloadError::InvalidBlockTransactions {
+            block: Box::new(block),
+            error: request_error.clone(),
+        });
+        let error = futures_util::future::poll_fn(|cx| {
+            Stage::<<ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW>::poll_execute_ready(
+                &mut stage, cx, input,
+            )
+        }).await.unwrap_err();
+        assert!(!error.is_fatal());
+        assert_matches!(error, StageError::Block { block: actual, error: BlockErrorKind::Validation(ConsensusError::Other(source)) }
+            if *actual == block && source.downcast_ref::<RequestError>() == Some(&request_error));
+    }
 
     /// Checks that the stage downloads at most `batch_size` blocks.
     #[reth_concurrency::test]
@@ -587,7 +626,7 @@ mod tests {
                 downloader::{BodyDownloader, BodyDownloaderResult},
                 response::BlockResponse,
             },
-            error::DownloadResult,
+            error::{DownloadError, DownloadResult},
         };
         use reth_primitives_traits::{SealedBlock, SealedHeader};
         use reth_provider::{
@@ -840,6 +879,7 @@ mod tests {
             responses: B256Map<BlockBody>,
             headers: VecDeque<SealedHeader>,
             batch_size: u64,
+            pub(super) error: Option<DownloadError>,
         }
 
         impl TestBodyDownloader {
@@ -848,7 +888,13 @@ mod tests {
                 responses: B256Map<BlockBody>,
                 batch_size: u64,
             ) -> Self {
-                Self { provider_factory, responses, headers: VecDeque::default(), batch_size }
+                Self {
+                    provider_factory,
+                    responses,
+                    headers: VecDeque::default(),
+                    batch_size,
+                    error: None,
+                }
             }
         }
 
@@ -879,6 +925,10 @@ mod tests {
             type Item = BodyDownloaderResult<Block>;
             fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
                 let this = self.get_mut();
+
+                if let Some(error) = this.error.take() {
+                    return Poll::Ready(Some(Err(error)))
+                }
 
                 if this.headers.is_empty() {
                     return Poll::Ready(None)

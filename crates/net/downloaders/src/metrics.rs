@@ -56,7 +56,8 @@ impl BodyDownloaderMetrics {
     pub fn increment_errors(&self, error: &DownloadError) {
         match error {
             DownloadError::Timeout => self.timeout_errors.increment(1),
-            DownloadError::BodyValidation { .. } => self.validation_errors.increment(1),
+            DownloadError::BodyValidation { .. } |
+            DownloadError::InvalidBlockTransactions { .. } => self.validation_errors.increment(1),
             _error => self.unexpected_errors.increment(1),
         }
     }
