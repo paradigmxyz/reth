@@ -61,7 +61,7 @@ impl SenderRecoveryStage {
         &self,
         provider: &Provider,
         target_prunable_block: BlockNumber,
-    ) -> BlockNumber
+    ) -> Result<BlockNumber, StageError>
     where
         Provider: StaticFileProviderFactory + StorageSettingsCache,
     {
@@ -69,20 +69,24 @@ impl SenderRecoveryStage {
         if self.prune_mode.is_some_and(|mode| mode.is_full()) ||
             !EitherWriterDestination::senders(provider).is_static_file()
         {
-            return target_prunable_block
+            return Ok(target_prunable_block)
         }
 
         let segment = StaticFileSegment::TransactionSenders;
         let static_files = provider.static_file_provider();
         if let Some(tip) = static_files.get_highest_static_file_block(segment) &&
-            static_files.get_highest_static_file_tx(segment).is_some() &&
-            static_files.find_fixed_range(segment, tip) ==
-                static_files.find_fixed_range(segment, target_prunable_block + 1)
+            target_prunable_block > tip &&
+            static_files.find_fixed_range(segment, tip).contains(target_prunable_block + 1) &&
+            static_files
+                .get_segment_provider_for_block(segment, tip, None)?
+                .user_header()
+                .tx_range()
+                .is_some()
         {
-            tip.min(target_prunable_block)
-        } else {
-            target_prunable_block
+            return Ok(tip)
         }
+
+        Ok(target_prunable_block)
     }
 }
 
@@ -132,7 +136,7 @@ where
             .flatten() &&
             target_prunable_block > input.checkpoint().block_number
         {
-            let skip_to = self.fast_forward_target(provider, target_prunable_block);
+            let skip_to = self.fast_forward_target(provider, target_prunable_block)?;
             if skip_to > input.checkpoint().block_number {
                 input.checkpoint = Some(StageCheckpoint::new(skip_to));
 
