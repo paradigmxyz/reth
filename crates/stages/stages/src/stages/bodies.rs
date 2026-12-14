@@ -281,6 +281,7 @@ mod tests {
     };
     use reth_stages_api::{StageExt, StageUnitCheckpoint};
     use reth_tasks::Runtime;
+    use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
     use std::time::Duration;
     use test_utils::*;
 
@@ -620,6 +621,29 @@ mod tests {
         runner.validate_db_blocks(unwind.unwind_to, input.target()).unwrap();
     }
 
+    #[reth_concurrency::test]
+    async fn reset_discards_pending_headers_and_replays_bodies() {
+        let db = TestStageDB::default();
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            0..=1,
+            BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
+        db.insert_headers(blocks.iter().map(|block| block.sealed_header())).unwrap();
+        let mut downloader = TestBodyDownloader::new(
+            db.factory.clone(),
+            blocks.iter().map(body_by_hash).collect(),
+            1,
+        );
+
+        downloader.set_download_range(0..=1).unwrap();
+        let first = downloader.try_next().await.unwrap().unwrap();
+        downloader.reset();
+        downloader.set_download_range(0..=0).unwrap();
+        assert_eq!(downloader.try_next().await.unwrap().unwrap(), first);
+        assert_eq!(downloader.try_next().await.unwrap(), None);
+    }
+
     mod test_utils {
         use crate::{
             stages::bodies::BodyStage,
@@ -929,6 +953,10 @@ mod tests {
 
                 Ok(())
             }
+
+            fn reset(&mut self) {
+                self.headers.clear();
+            }
         }
 
         impl Stream for TestBodyDownloader {
@@ -946,8 +974,11 @@ mod tests {
                     if header.is_empty() {
                         response.push(BlockResponse::Empty(header))
                     } else {
-                        let body =
-                            this.responses.remove(&header.hash()).expect("requested unknown body");
+                        let body = this
+                            .responses
+                            .get(&header.hash())
+                            .expect("requested unknown body")
+                            .clone();
                         response.push(BlockResponse::Full(SealedBlock::from_sealed_parts(
                             header, body,
                         )));
