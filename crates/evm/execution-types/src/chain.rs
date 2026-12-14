@@ -163,7 +163,7 @@ impl<N: NodePrimitives> Chain<N> {
     }
 
     /// Returns the post-execution state of the entire chain.
-    pub fn bundle_state(&self) -> &BundleState {
+    pub const fn bundle_state(&self) -> &BundleState {
         self.execution_outcome.state()
     }
 
