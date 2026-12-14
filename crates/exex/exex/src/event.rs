@@ -10,8 +10,9 @@ pub enum ExExEvent {
     ///
     /// On reorgs, it's possible for the height to go down.
     ///
-    /// A non-canonical height is held while the stream has unacknowledged reverts or an unchecked
-    /// head: dropped if a revert is taken, applied otherwise. Report again after a revert.
+    /// The manager holds the latest report until the stream checks its head or is first polled
+    /// without a head. A revert invalidates reports sent before the stream takes it, even if the
+    /// block is canonical again. Report progress again after processing the revert.
     ///
     /// The `ExEx` must not report a block that a notification it has already taken from the stream
     /// reverts, for example when it reads notifications ahead of processing them: the manager
