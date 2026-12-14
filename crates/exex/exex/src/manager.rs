@@ -96,9 +96,9 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     /// While it's not zero, [`ExExEvent::FinishedHeight`] events are held: the `ExEx` sent them
     /// before receiving a revert, so they may name a reverted block.
     unacknowledged_reverts: usize,
-    /// The latest height held while `unacknowledged_reverts` isn't zero, or the applied height
-    /// while the head is checked. Applied once the head is checked without a revert, dropped once
-    /// a revert is taken.
+    /// The latest non-canonical height held while `unacknowledged_reverts` isn't zero, or the
+    /// applied one while the head is checked. Applied once the head is checked without a revert,
+    /// dropped once a revert is taken.
     held_height: Option<BlockNumHash>,
 }
 
@@ -524,8 +524,14 @@ where
                     exex.metrics.events_sent_total.increment(1);
                 }
                 match event {
-                    ExExEvent::FinishedHeight(height) if exex.unacknowledged_reverts == 0 => {
-                        exex.finished_height = Some(height)
+                    // A revert or head check only reverts blocks off the canonical chain, so a
+                    // canonical height is applied and replaces the held one.
+                    ExExEvent::FinishedHeight(height)
+                        if exex.unacknowledged_reverts == 0 ||
+                            this.provider.is_known(height.hash)? =>
+                    {
+                        exex.finished_height = Some(height);
+                        exex.held_height = None;
                     }
                     ExExEvent::FinishedHeight(height) => {
                         debug!(
@@ -540,10 +546,15 @@ where
                     ExExEvent::RevertReceived(RevertReceipt(
                         RevertReceiptKind::HeadCheckStarted,
                     )) => {
-                        // The check may revert the applied height too, so hold it meanwhile.
                         exex.unacknowledged_reverts += 1;
-                        let applied = exex.finished_height.take();
-                        exex.held_height = exex.held_height.or(applied);
+                        // The check may revert an applied height off the canonical chain, so
+                        // hold it meanwhile.
+                        if let Some(applied) = exex.finished_height &&
+                            !this.provider.is_known(applied.hash)?
+                        {
+                            exex.finished_height = None;
+                            exex.held_height = exex.held_height.or(Some(applied));
+                        }
                     }
                     ExExEvent::RevertReceived(RevertReceipt(kind)) => {
                         // Each receipt completes one revert or head check for this ExEx.
@@ -1696,6 +1707,72 @@ mod tests {
             let _ = exex_manager.as_mut().poll(&mut cx);
             assert_eq!(exex_manager.exex_handles[0].finished_height, Some(canonical_tip));
         }
+        Ok(())
+    }
+
+    /// A headless ExEx can report a canonical height before its first poll to skip the commits it
+    /// has already processed.
+    #[reth_concurrency::test]
+    async fn preemptive_canonical_height_skips_commit_before_first_poll() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let provider_factory = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider_factory)?;
+
+        // The ExEx has processed the canonical blocks 1..2.
+        let processed = random_block_range(
+            &mut rng,
+            1..=2,
+            BlockRangeParams { parent: Some(genesis_hash), tx_count: 0..1, ..Default::default() },
+        )
+        .into_iter()
+        .map(|block| block.try_recover().map_err(Into::into))
+        .collect::<eyre::Result<Vec<_>>>()?;
+        let provider_rw = provider_factory.database_provider_rw()?;
+        for block in &processed {
+            provider_rw.insert_block(block)?;
+        }
+        provider_rw.commit()?;
+        let checkpoint = processed[1].num_hash();
+        let next = random_block(
+            &mut rng,
+            3,
+            BlockParams { parent: Some(checkpoint.hash), tx_count: Some(0), ..Default::default() },
+        )
+        .try_recover()?;
+
+        let provider = BlockchainProvider::new(provider_factory)?;
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut exex_manager = Box::pin(ExExManager::new(
+            provider,
+            vec![exex_handle],
+            10,
+            wal,
+            empty_finalized_header_stream(),
+        ));
+        let manager_handle = exex_manager.handle();
+
+        let chain = |blocks| ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(blocks, Default::default(), Default::default())),
+        };
+        let next_commit = chain(vec![next]);
+        events_tx.send(ExExEvent::FinishedHeight(checkpoint))?;
+        manager_handle.send(ExExNotificationSource::Pipeline, chain(processed))?;
+        manager_handle.send(ExExNotificationSource::Pipeline, next_commit.clone())?;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let _ = exex_manager.as_mut().poll(&mut cx);
+        let _ = exex_manager.as_mut().poll(&mut cx);
+
+        // The commit of the processed blocks is skipped before the stream is first polled.
+        assert_eq!(exex_manager.exex_handles[0].finished_height, Some(checkpoint));
+        assert_eq!(notifications.try_next().now_or_never().transpose()?, Some(Some(next_commit)));
         Ok(())
     }
 
