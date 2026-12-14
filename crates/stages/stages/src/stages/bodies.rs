@@ -236,6 +236,7 @@ where
 
         ensure_consistency(provider, input.checkpoint.block_number, Some(input.unwind_to))?;
         provider.remove_bodies_above(input.unwind_to)?;
+        self.downloader.reset();
 
         Ok(UnwindOutput {
             checkpoint: StageCheckpoint::new(input.unwind_to)
@@ -270,9 +271,17 @@ mod tests {
     use alloy_consensus::TxLegacy;
     use alloy_primitives::Signature;
     use assert_matches::assert_matches;
-    use reth_ethereum_primitives::{BlockBody, Transaction, TransactionSigned};
-    use reth_provider::{DatabaseProviderFactory, StaticFileProviderFactory};
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_concurrency::_async::time::timeout;
+    use reth_consensus::noop::NoopConsensus;
+    use reth_downloaders::{bodies::bodies::BodiesDownloaderBuilder, file_client::FileClient};
+    use reth_ethereum_primitives::{Block, BlockBody, Transaction, TransactionSigned};
+    use reth_provider::{
+        test_utils::MockNodeTypesWithDB, DatabaseProviderFactory, ProviderFactory,
+        StaticFileProviderFactory,
+    };
+    use reth_stages_api::{StageExt, StageUnitCheckpoint};
+    use reth_tasks::Runtime;
+    use std::time::Duration;
     use test_utils::*;
 
     stage_test_suite_ext!(BodyTestRunner, body);
@@ -562,6 +571,53 @@ mod tests {
             );
             provider.append_block_bodies(vec![(CHECKPOINT + 1, Some(&body))]).unwrap();
         }
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn redownload_bodies_after_unwind_to_same_target() {
+        type TestProviderRW =
+            <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
+
+        let mut runner = BodyTestRunner::default();
+        let input = ExecInput { target: Some(5), ..Default::default() };
+        let blocks = runner.seed_execution(input).unwrap();
+        let factory = &runner.db().factory;
+        let runtime = Runtime::test();
+        let downloader = BodiesDownloaderBuilder::default()
+            .build::<Block, _, _>(
+                FileClient::from_blocks(blocks),
+                NoopConsensus::arc(),
+                factory.clone(),
+            )
+            .into_task_with(&runtime);
+        let mut stage = BodyStage::new(downloader);
+
+        let sync = async |stage: &mut BodyStage<_>, input: ExecInput| {
+            timeout(
+                Duration::from_secs(5),
+                StageExt::<TestProviderRW>::execute_ready(stage, input),
+            )
+            .await
+            .expect("timed out waiting for bodies")
+            .unwrap();
+            let provider = factory.provider_rw().unwrap();
+            let output = stage.execute(&*provider, input).unwrap();
+            provider.commit().unwrap();
+            assert!(output.done);
+            assert_eq!(output.checkpoint.block_number, input.target());
+            output.checkpoint
+        };
+
+        let checkpoint = sync(&mut stage, input).await;
+        let unwind = UnwindInput { checkpoint, unwind_to: 2, bad_block: None };
+        let provider = factory.provider_rw().unwrap();
+        let unwound = stage.unwind(&*provider, unwind).unwrap();
+        provider.commit().unwrap();
+        assert_eq!(unwound.checkpoint.block_number, unwind.unwind_to);
+        runner.validate_unwind(unwind).unwrap();
+
+        sync(&mut stage, ExecInput { checkpoint: Some(unwound.checkpoint), ..input }).await;
+        runner.validate_db_blocks(unwind.unwind_to, input.target()).unwrap();
     }
 
     mod test_utils {

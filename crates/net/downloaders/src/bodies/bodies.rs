@@ -178,7 +178,7 @@ where
 
     /// Clear all download related data.
     ///
-    /// Should be invoked upon encountering fatal error.
+    /// Used when a download fails or the stage unwinds.
     fn clear(&mut self) {
         self.download_range = RangeInclusive::new(1, 0);
         self.latest_queued_block_number.take();
@@ -347,6 +347,10 @@ where
         self.clear();
         self.download_range = range;
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.clear();
     }
 }
 
