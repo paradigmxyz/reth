@@ -52,10 +52,6 @@ use std::{
 };
 use tracing::{debug, trace, warn};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-// TODO: Inlined diagram due to a bug in aquamarine library, should become an include when it's
-// fixed. See https://github.com/mersinvald/aquamarine/issues/50
-// include_mmd!("docs/mermaid/txpool.mmd")
 /// A pool that manages transactions.
 ///
 /// This pool maintains the state of all transactions and stores them accordingly.
@@ -76,10 +72,10 @@ use tracing::{debug, trace, warn};
 ///   discard([discard])
 ///   production([Block Production])
 ///   new([New Block])
-///   A[Incoming Tx] --> B[Validation] -->|ins
+///   A[Incoming Tx] --> B[Validation] -->|insert| pool
 ///   pool --> |if ready + blobfee too low| B4
 ///   pool --> |if ready| B1
-///   pool --> |if ready + basfee too low| B2
+///   pool --> |if ready + basefee too low| B2
 ///   pool --> |nonce gap or lack of funds| B3
 ///   pool --> |update| pool
 ///   B1 --> |best| production
@@ -222,6 +218,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     pub(crate) fn frame_transactions_for_update(
         &mut self,
         dependencies: &FrameDependencies,
+        state: Option<&evm2::block::BundleState>,
         timestamp: u64,
         context: Option<FrameValidationContext>,
         full_revalidation: bool,
@@ -234,8 +231,11 @@ impl<T: TransactionOrdering> TxPool<T> {
         if full_revalidation || previous.is_none_or(|old| old.version != context.version) {
             return self.frame_transaction_hashes();
         }
-        let mut affected =
-            self.all_transactions.frame_reservations.affected(dependencies, timestamp);
+        let mut affected = self.all_transactions.frame_reservations.affected_with_state(
+            dependencies,
+            timestamp,
+            state,
+        );
         if previous
             .is_some_and(|old| old.base_fee != context.base_fee || old.blob_fee != context.blob_fee)
         {
@@ -779,7 +779,12 @@ impl<T: TransactionOrdering> TxPool<T> {
             self.process_updates(updates.drain(..), &mut outcome);
             self.all_transactions.sender_info.extend(changed_senders);
         } else {
-            self.all_transactions.sender_info.extend(changed_senders);
+            // Only track senders that still have transactions: mined transactions were already
+            // pruned, and nothing else removes info of a sender without transactions.
+            let tx_counter = &self.all_transactions.tx_counter;
+            self.all_transactions.sender_info.extend(
+                changed_senders.into_iter().filter(|(sender, _)| tx_counter.contains_key(sender)),
+            );
             #[expect(clippy::iter_with_drain, reason = "retain the scratch buffer allocation")]
             self.process_updates(updates.drain(..), &mut outcome);
         }
@@ -2888,19 +2893,25 @@ mod tests {
     fn frame_head_update_selects_dependencies_and_expiry() {
         let (mut pool, hashes, context) = frame_selection_pool();
         assert!(pool
-            .frame_transactions_for_update(&FrameDependencies::default(), 15, Some(context), false)
+            .frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                15,
+                Some(context),
+                false
+            )
             .is_empty());
         let changes =
             FrameDependencies { accounts: vec![Address::repeat_byte(0xaa)], ..Default::default() };
         let selected = pool
-            .frame_transactions_for_update(&changes, 16, Some(context), false)
+            .frame_transactions_for_update(&changes, None, 16, Some(context), false)
             .into_iter()
             .collect::<B256Set>();
         assert_eq!(selected, B256Set::from_iter([hashes[0], hashes[1]]));
         let removed_payer =
             FrameDependencies { accounts: vec![Address::repeat_byte(3)], ..Default::default() };
         assert_eq!(
-            pool.frame_transactions_for_update(&removed_payer, 0, Some(context), false),
+            pool.frame_transactions_for_update(&removed_payer, None, 0, Some(context), false),
             vec![hashes[2]]
         );
     }
@@ -2912,6 +2923,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2922,6 +2934,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2955,6 +2968,7 @@ mod tests {
         assert_eq!(
             pool.frame_transactions_for_update(
                 &FrameDependencies::default(),
+                None,
                 0,
                 Some(context),
                 false
@@ -2975,6 +2989,7 @@ mod tests {
             assert_eq!(
                 pool.frame_transactions_for_update(
                     &FrameDependencies::default(),
+                    None,
                     0,
                     (mode != 2).then_some(context),
                     mode == 3
@@ -5118,6 +5133,32 @@ mod tests {
         pool.add_transaction(stale, U256::from(1_000), 0, None).unwrap();
         assert_eq!(pool.pending_pool.len(), 1);
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_update_drops_info_of_senders_without_transactions() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let block_info = pool.block_info();
+
+        let tx = MockTransaction::eip1559();
+        let validated = f.validated(tx.clone());
+        let sender = validated.sender_id();
+        pool.add_transaction(validated, U256::from(1_000), 0, None).unwrap();
+
+        // The block mines the sender's only transaction and changes its account.
+        let changed = FxHashMap::from_iter([(
+            sender,
+            SenderInfo { state_nonce: 1, balance: U256::from(1_000) },
+        )]);
+        pool.on_canonical_state_change(
+            block_info,
+            vec![*tx.get_hash()],
+            changed,
+            PoolUpdateKind::Commit,
+        );
+        assert!(pool.is_empty());
+        assert!(pool.all_transactions.sender_info.is_empty());
     }
 
     #[reth_concurrency::test]

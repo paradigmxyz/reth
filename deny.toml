@@ -83,6 +83,18 @@ name = "rustls-webpki"
 expression = "LicenseRef-rustls-webpki"
 license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 
+[[licenses.clarify]]
+name = "lean_sphincs"
+version = "0.1.0"
+expression = "Apache-2.0"
+license-files = [{ path = "../../LICENSE-APACHE", hash = 0x1e68a187 }]
+
+[[licenses.clarify]]
+name = "keccak256"
+version = "0.1.0"
+expression = "Apache-2.0"
+license-files = [{ path = "../../LICENSE-APACHE", hash = 0x1e68a187 }]
+
 # This section is considered when running `cargo deny check sources`.
 # More documentation about the 'sources' section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html

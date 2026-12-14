@@ -19,6 +19,7 @@ use pin_project::pin_project;
 use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
 use reth_ethereum_forks::ForkFilter;
+use reth_primitives_traits::BlockBody;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -102,6 +103,10 @@ where
     }
 }
 
+/// Multiplier on the max message size that bounds the decoded transactions or receipts of a
+/// response, leaving room for full-size responses of the smallest valid transactions.
+const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
+
 /// Contains eth protocol specific logic for processing messages
 #[derive(Debug)]
 pub struct EthStreamInner<N> {
@@ -164,7 +169,8 @@ where
     ///
     /// A response is only decoded if it answers a request sent through [`Self::encode_message`]
     /// and carries at most as many items as that request asked for, see
-    /// [`EthStreamError::UnsolicitedResponse`] and [`EthStreamError::ResponseExceedsRequest`].
+    /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
+    /// [`EthStreamError::ResponseExceedsMemoryBudget`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
@@ -228,8 +234,8 @@ where
     ///
     /// Decoding allocates per item, and an item can be a single RLP byte, so a few hundred KiB of
     /// compressed frame can decode into hundreds of MiB. Responses nobody asked for, and responses
-    /// with more items than requested, are rejected before any of that happens. Messages that are
-    /// not responses pass through.
+    /// with more items than requested or allowed by the memory budget, are rejected before any of
+    /// that happens. Messages that are not responses pass through.
     fn take_pending_response(&mut self, bytes: &[u8]) -> Result<(), EthStreamError> {
         let mut buf = bytes;
         let message_id = EthMessageID::decode(&mut buf).map_err(MessageError::from)?;
@@ -258,7 +264,12 @@ where
             return Err(EthStreamError::UnsolicitedResponse { message_id, request_id })
         };
 
-        if response_exceeds_items(self.version, message_id, payload, pending.max_items)
+        // eth/70 receipts carry the `lastBlockIncomplete` flag before the receipt lists.
+        if message_id == EthMessageID::Receipts && self.version >= EthVersion::Eth70 {
+            bool::decode(&mut payload).map_err(MessageError::from)?;
+        }
+
+        if response_exceeds_items(message_id, payload, pending.max_items)
             .map_err(MessageError::from)?
         {
             return Err(EthStreamError::ResponseExceedsRequest {
@@ -266,6 +277,16 @@ where
                 request_id,
                 max_items: pending.max_items,
             })
+        }
+
+        if nested_items_exceed_budget::<N>(
+            message_id,
+            payload,
+            self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
+        )
+        .map_err(MessageError::from)?
+        {
+            return Err(EthStreamError::ResponseExceedsMemoryBudget { message_id, request_id })
         }
 
         Ok(())
@@ -479,24 +500,48 @@ impl PendingResponse {
 /// Returns whether the response payload following the request id holds more than `max_items`
 /// items.
 fn response_exceeds_items(
-    version: EthVersion,
     message_id: EthMessageID,
     mut payload: &[u8],
     max_items: usize,
 ) -> alloy_rlp::Result<bool> {
-    match message_id {
-        // eth/70 receipts carry the `lastBlockIncomplete` flag before the receipt lists.
-        EthMessageID::Receipts if version >= EthVersion::Eth70 => {
-            bool::decode(&mut payload)?;
-        }
-        // eth/72 places the hash and cell lists directly after the request id.
-        EthMessageID::Cells => {
-            return Ok(list_exceeds_items(&mut payload, max_items)? ||
-                list_exceeds_items(&mut payload, max_items)?)
-        }
-        _ => {}
+    // eth/72 places the hash and cell lists directly after the request id.
+    if message_id == EthMessageID::Cells {
+        return Ok(list_exceeds_items(&mut payload, max_items)? ||
+            list_exceeds_items(&mut payload, max_items)?)
     }
     list_exceeds_items(&mut payload, max_items)
+}
+
+/// Returns whether the transactions of a `BlockBodies` response, or the receipts of a `Receipts`
+/// response, would take more than `memory_budget` bytes of inline size once decoded.
+fn nested_items_exceed_budget<N: NetworkPrimitives>(
+    message_id: EthMessageID,
+    mut payload: &[u8],
+    memory_budget: usize,
+) -> alloy_rlp::Result<bool> {
+    let item_size = match message_id {
+        EthMessageID::BlockBodies => size_of::<<N::BlockBody as BlockBody>::Transaction>(),
+        EthMessageID::Receipts => size_of::<N::Receipt>(),
+        _ => return Ok(false),
+    };
+    let mut remaining = memory_budget / item_size;
+    let mut entries = Header::decode_bytes(&mut payload, true)?;
+    while !entries.is_empty() {
+        let mut items = Header::decode_bytes(&mut entries, true)?;
+        if message_id == EthMessageID::BlockBodies {
+            items = Header::decode_bytes(&mut items, true)?;
+        }
+        while !items.is_empty() {
+            if remaining == 0 {
+                return Ok(true)
+            }
+            let header = Header::decode(&mut items)?;
+            // `Header::decode` checked that the payload is in bounds.
+            items = &items[header.payload_length..];
+            remaining -= 1;
+        }
+    }
+    Ok(false)
 }
 
 /// Decodes the header of the RLP list at the front of `buf` and returns whether the list holds
@@ -520,7 +565,7 @@ pub(crate) fn list_exceeds_items(buf: &mut &[u8], max_items: usize) -> alloy_rlp
 
 #[cfg(test)]
 mod tests {
-    use super::{EthStreamInner, UnauthedEthStream};
+    use super::{EthStreamInner, UnauthedEthStream, RESPONSE_MEMORY_BUDGET_MULTIPLIER};
     use crate::{
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
@@ -529,11 +574,12 @@ mod tests {
         message::RequestPair,
         p2pstream::UnauthedP2PStream,
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
-        EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts70,
-        HelloMessageWithProtocols, PassthroughCodec, ProtocolMessage, ProtocolVersion, Receipts70,
-        Status, StatusMessage,
+        EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
+        HelloMessageWithProtocols, NetworkPrimitives, PassthroughCodec, ProtocolMessage,
+        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage,
     };
     use alloy_chains::NamedChain;
+    use alloy_consensus::BlockBody;
     use alloy_primitives::{
         bytes::{Bytes, BytesMut},
         B128, B256, U256,
@@ -1134,6 +1180,97 @@ mod tests {
                 max_items: 1
             }
         ));
+    }
+
+    #[test]
+    fn response_exceeding_memory_budget_is_rejected() {
+        const MAX_MESSAGE_SIZE: usize = 10_000;
+        let budget = MAX_MESSAGE_SIZE * RESPONSE_MEMORY_BUDGET_MULTIPLIER;
+
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let max_txs = budget / size_of_val(&tx);
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth69,
+            MAX_MESSAGE_SIZE,
+        );
+        let mut bodies = |request_id, first, second| {
+            eth.encode_message(EthMessage::GetBlockBodies(RequestPair {
+                request_id,
+                message: GetBlockBodies(vec![B256::ZERO; 2]),
+            }))
+            .unwrap();
+            let body = |txs| BlockBody {
+                transactions: vec![tx.clone(); txs],
+                ommers: Vec::new(),
+                withdrawals: None,
+            };
+            let response = EthMessage::BlockBodies(RequestPair {
+                request_id,
+                message: BlockBodies(vec![body(first), body(second)]),
+            });
+            eth.decode_message(encode(response))
+        };
+        // The budget spans all bodies of a response.
+        assert!(bodies(1, max_txs / 2, max_txs - max_txs / 2).is_ok());
+        let err = bodies(2, max_txs / 2 + 1, max_txs - max_txs / 2).unwrap_err();
+        assert!(matches!(
+            err,
+            EthStreamError::ResponseExceedsMemoryBudget {
+                message_id: EthMessageID::BlockBodies,
+                request_id: 2
+            }
+        ));
+        assert!(err.is_protocol_breach());
+
+        let receipt = <EthNetworkPrimitives as NetworkPrimitives>::Receipt::default();
+        let max_receipts = budget / size_of_val(&receipt);
+        for version in [EthVersion::Eth69, EthVersion::Eth70] {
+            let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+                version,
+                MAX_MESSAGE_SIZE,
+            );
+            let mut receipts = |request_id, receipts: usize| {
+                let block_hashes = vec![B256::ZERO];
+                let receipts = vec![vec![receipt.clone(); receipts]];
+                let (request, response) = if version >= EthVersion::Eth70 {
+                    (
+                        EthMessage::GetReceipts70(RequestPair {
+                            request_id,
+                            message: GetReceipts70 { first_block_receipt_index: 0, block_hashes },
+                        }),
+                        EthMessage::Receipts70(RequestPair {
+                            request_id,
+                            message: Receipts70 { last_block_incomplete: false, receipts },
+                        }),
+                    )
+                } else {
+                    (
+                        EthMessage::GetReceipts(RequestPair {
+                            request_id,
+                            message: GetReceipts(block_hashes),
+                        }),
+                        EthMessage::Receipts69(RequestPair {
+                            request_id,
+                            message: Receipts69(receipts),
+                        }),
+                    )
+                };
+                eth.encode_message(request).unwrap();
+                eth.decode_message(encode(response))
+            };
+            assert!(receipts(1, max_receipts).is_ok());
+            assert!(matches!(
+                receipts(2, max_receipts + 1).unwrap_err(),
+                EthStreamError::ResponseExceedsMemoryBudget {
+                    message_id: EthMessageID::Receipts,
+                    request_id: 2
+                }
+            ));
+        }
     }
 
     #[test]

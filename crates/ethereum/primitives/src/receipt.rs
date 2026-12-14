@@ -359,8 +359,22 @@ impl reth_codecs::Compact for Receipt {
     }
 
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        let (receipt, buf) = <ReceiptEnvelope as reth_codecs::Compact>::from_compact(buf, len);
-        (receipt.into(), buf)
+        // The compact codec reserves 0xff as the frame receipt discriminator.
+        const FRAME_RECEIPT_MARKER: u8 = u8::MAX;
+        if buf.first() == Some(&FRAME_RECEIPT_MARKER) {
+            let (frame, rest) = FrameReceiptEnvelope::from_compact(buf, len);
+            return (Self::from_inner(ReceiptData::Frame(frame)), rest)
+        }
+        let (receipt, rest) = StandardReceipt::from_compact(buf, len);
+        (
+            Self::standard(
+                receipt.tx_type,
+                receipt.success,
+                receipt.cumulative_gas_used,
+                receipt.logs,
+            ),
+            rest,
+        )
     }
 }
 

@@ -32,7 +32,7 @@ alloy-primitives.workspace = true
 # misc
 eyre.workspace = true
 thiserror.workspace = true
-boyer-moore-magiclen.workspace = true
+memchr.workspace = true
 
 # io
 serde.workspace = true
@@ -53,6 +53,7 @@ workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-concurrency/fuzz",
     "reth-db/fuzz",
     "reth-etl/fuzz",

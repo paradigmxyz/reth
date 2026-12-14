@@ -38,43 +38,46 @@ pub enum CorsDomainError {
     },
 }
 
-/// Creates a [`CorsLayer`] from the given domains
-pub(crate) fn create_cors_layer(http_cors_domains: &str) -> Result<CorsLayer, CorsDomainError> {
-    let cors = match parse_origins(http_cors_domains)? {
-        None => CorsLayer::new()
-            .allow_methods([Method::GET, Method::POST])
-            .allow_origin(Any)
-            .allow_headers(Any),
-        Some(origins) => {
-            let origin = AllowOrigin::list(origins);
-            CorsLayer::new()
-                .allow_methods([Method::GET, Method::POST])
-                .allow_origin(origin)
-                .allow_headers(Any)
-        }
-    };
-    Ok(cors)
-}
-
-/// Origin policy for `WebSocket` upgrades.
-#[derive(Clone, Debug)]
-pub(crate) enum WsOriginValidator {
-    Local,
+/// Configured origin policy for HTTP CORS and `WebSocket` upgrades.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OriginPolicy {
+    /// No HTTP CORS layer and only local origins for upgrades.
+    Default,
     Any,
+    /// Sorted and deduplicated so equality compares the allowed origins.
     List(Vec<HeaderValue>),
 }
 
-impl WsOriginValidator {
+impl OriginPolicy {
     pub(crate) fn new(domains: Option<&str>) -> Result<Self, CorsDomainError> {
-        let Some(domains) = domains else { return Ok(Self::Local) };
-        Ok(match parse_origins(domains)? {
-            Some(origins) => Self::List(origins),
-            None => Self::Any,
-        })
+        let Some(domains) = domains else { return Ok(Self::Default) };
+        let origins = parse_list(domains, |domain| {
+            domain
+                .parse()
+                .map_err(|_| CorsDomainError::InvalidHeader { domain: domain.to_string() })
+        })?;
+        let Some(mut origins) = origins else { return Ok(Self::Any) };
+        origins.sort_unstable();
+        origins.dedup();
+        Ok(Self::List(origins))
+    }
+
+    pub(crate) fn into_cors_layer(self) -> Option<CorsLayer> {
+        let origin = match self {
+            Self::Default => return None,
+            Self::Any => AllowOrigin::any(),
+            Self::List(origins) => AllowOrigin::list(origins),
+        };
+        Some(
+            CorsLayer::new()
+                .allow_methods([Method::GET, Method::POST])
+                .allow_origin(origin)
+                .allow_headers(Any),
+        )
     }
 }
 
-impl<B> ValidateRequest<B> for WsOriginValidator {
+impl<B> ValidateRequest<B> for OriginPolicy {
     type ResponseBody = HttpBody;
 
     fn validate(&mut self, request: &mut Request<B>) -> Result<(), Response<HttpBody>> {
@@ -84,7 +87,7 @@ impl<B> ValidateRequest<B> for WsOriginValidator {
             let Some(origin) = origins.next() else { return Ok(()) };
             let allowed = match self {
                 Self::Any => return Ok(()),
-                Self::Local => is_local_origin(origin),
+                Self::Default => is_local_origin(origin),
                 Self::List(allowed) => allowed.contains(origin),
             };
             if !allowed || origins.next().is_some() {
@@ -154,7 +157,7 @@ impl<B> ValidateRequest<B> for HostValidator {
     type ResponseBody = HttpBody;
 
     fn validate(&mut self, request: &mut Request<B>) -> Result<(), Response<HttpBody>> {
-        // `WsOriginValidator` owns the policy for upgrades, which are always `GET`.
+        // `OriginPolicy` owns the policy for upgrades, which are always `GET`.
         if request.method() == Method::GET && ws::is_upgrade_request(request) {
             return Ok(())
         }
@@ -201,12 +204,6 @@ fn is_port(port: &str) -> bool {
     !port.starts_with('+') && port.parse::<u16>().is_ok()
 }
 
-fn parse_origins(domains: &str) -> Result<Option<Vec<HeaderValue>>, CorsDomainError> {
-    parse_list(domains, |domain| {
-        domain.parse().map_err(|_| CorsDomainError::InvalidHeader { domain: domain.to_string() })
-    })
-}
-
 /// Parses a comma-separated list. Returns `None` when `input` is `*`, which allows anything.
 fn parse_list<T>(
     input: &str,
@@ -228,9 +225,11 @@ mod tests {
 
     #[test]
     fn test_wildcard_with_spaces_rejected() {
-        // Wildcard with leading space should still be rejected
-        let result = create_cors_layer("http://example.com, *");
-        assert!(matches!(result, Err(CorsDomainError::WildCardNotAllowed { .. })));
+        let domains = "http://example.com, *";
+        let result = OriginPolicy::new(Some(domains));
+        assert!(
+            matches!(result, Err(CorsDomainError::WildCardNotAllowed { input }) if input == domains)
+        );
     }
 
     #[test]
@@ -282,7 +281,7 @@ mod tests {
             assert_eq!(local.validate(&mut request).is_ok(), allowed, "{uri}, host={host:?}");
         }
 
-        // Upgrades are left to `WsOriginValidator`.
+        // Upgrades are left to `OriginPolicy`.
         for (method, allowed) in [(Method::GET, true), (Method::OPTIONS, false)] {
             let mut request = Request::builder()
                 .method(&method)

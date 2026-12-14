@@ -44,8 +44,10 @@ use reth_storage_api::{
 };
 use reth_storage_overlay::OverlayManager;
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -362,15 +364,17 @@ async fn run_pipeline_forward_and_unwind(
         // Convert bundle state to hashed post state and compute state root
         let hashed_state =
             HashedPostState::from_bundle_state::<KeccakKeyHasher>(output.state.state());
-        type TestStateRoot<'a, TX, A> = StateRoot<
-            reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-            reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
-        >;
+        let sorted = hashed_state.clone().into_sorted();
         let (state_root, _trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-            TestStateRoot::<_, A>::overlay_root_with_updates(
-                provider.tx_ref(),
-                &hashed_state.clone().into_sorted(),
+            StateRoot::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                    &sorted,
+                ),
             )
+            .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+            .root_with_updates()
         })?;
 
         // Create receipts for receipt root calculation (one per transaction)

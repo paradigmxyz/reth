@@ -53,6 +53,7 @@ assert_matches.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-tokio-util/fuzz",
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",

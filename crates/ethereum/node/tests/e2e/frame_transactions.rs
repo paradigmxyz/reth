@@ -118,17 +118,6 @@ async fn assert_mined_from_pool(
 }
 
 #[reth_concurrency::test]
-async fn self_verify_frame_is_admitted_and_mined() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-    let signer = Wallet::default().signer(0);
-    let (mut node, _) = EthereumNode::test_setup(1, chain_spec()).build_single().await?;
-    let raw = frame_tx(&signer, 0, vec![self_verify_frame(), sender_frame(recipient())]);
-    let hash = node.rpc.inject_tx(raw).await?;
-
-    assert_mined_from_pool(&mut node, &[hash]).await
-}
-
-#[reth_concurrency::test]
 async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);

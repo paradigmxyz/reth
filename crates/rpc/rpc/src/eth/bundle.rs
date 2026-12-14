@@ -140,6 +140,8 @@ where
             (evm_env, parent.hash().into(), parent)
         };
 
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
+
         if let Some(coinbase) = coinbase {
             evm_env.block_env_mut().beneficiary = coinbase;
         }

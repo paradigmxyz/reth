@@ -194,7 +194,7 @@ mod tests {
     use futures::StreamExt;
     use reth_eth_wire::NewPooledTransactionHashes68;
     use reth_network_p2p::error::RequestError;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{InMemorySize, SignedTransaction};
     use reth_transaction_pool::{
         test_utils::{MockTransaction, TransactionGenerator},
         PoolTransaction, TransactionPool,
@@ -528,7 +528,7 @@ mod tests {
         info.pending_pool_imports_bytes.store(
             info.max_pending_pool_imports_bytes -
                 SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE -
-                txs[0].encode_2718_len(),
+                txs[0].size(),
             Ordering::Relaxed,
         );
 

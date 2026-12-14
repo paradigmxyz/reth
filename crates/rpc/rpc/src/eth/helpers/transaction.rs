@@ -138,6 +138,7 @@ mod tests {
     use alloy_rpc_types_eth::{
         request::TransactionRequest, state::EvmOverrides, BlockOverrides, FrameRequest,
     };
+    use evm2::{interpreter::GasTracker, precompiles::frame_verifiers};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
@@ -149,14 +150,19 @@ mod tests {
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{
-        helpers::{EthCall, SpawnBlocking},
+        helpers::{
+            config::{EthConfigApiServer, EthConfigHandler},
+            EthCall, SpawnBlocking,
+        },
         node::RpcNodeCoreAdapter,
         RpcTxReq,
     };
     use reth_rpc_eth_types::GasCap;
     use reth_transaction_pool::{
-        test_utils::{testing_pool, TestPool, TransactionGenerator},
-        PoolPooledTx, TransactionOrigin, TransactionPool,
+        blobstore::InMemoryBlobStore,
+        test_utils::{testing_pool, OkValidator, TestPool, TransactionGenerator},
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolPooledTx, TransactionOrigin,
+        TransactionPool,
     };
 
     /// A sidecar with one zero blob. Its commitment and proof are the point at infinity, so it is
@@ -769,6 +775,67 @@ mod tests {
         assert_eq!(frame_tx.frames[0].limits, limits);
         assert_eq!(frame_tx.frames.len(), 1);
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
+
+        let mut partial: TransactionRequest = frame_tx.clone().into();
+        partial.max_fee = None;
+        let priority = U256::ONE << 180;
+        partial.set_frame_priority_fee(priority);
+        let filled = eth_api.fill_transaction(partial).await.unwrap();
+        let tx = filled.tx.frame_transaction().unwrap();
+        assert_eq!(tx.fees.max_priority_fee_per_gas, priority);
+        assert_eq!(
+            tx.fees.max_fee,
+            U256::from(tx.calculate_gas_limit()) * (U256::from(2_000_000_000u64) + priority)
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn send_frame_transaction_fills_and_signs_inline_proofs() {
+        let signers = DevSigner::random_signers(1);
+        let sender = signers[0].accounts()[0];
+        let base = mock_frame_eth_api(AddressMap::from_iter([(
+            sender,
+            ExtendedAccount::new(0, U256::MAX),
+        )]));
+        let pool = Pool::new(
+            OkValidator::<EthPooledTransaction>::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let api = EthApi::builder(
+            base.provider().clone(),
+            pool,
+            NoopNetwork::default(),
+            base.evm_config().clone(),
+        )
+        .build();
+        api.signers().write().extend(signers);
+        let request = TransactionRequest {
+            from: Some(sender),
+            frames: Some(vec![
+                proof_frame(sender, &[]).into(),
+                FrameRequest { mode: FrameMode::Verify, flags: 3, ..Default::default() },
+            ]),
+            ..Default::default()
+        };
+        let filled = api.fill_transaction(request.clone()).await.unwrap();
+        let signed = api
+            .sign_transaction(filled.tx.frame_transaction().unwrap().clone().into())
+            .await
+            .unwrap();
+        let hash = api.send_transaction_request(request).await.unwrap();
+        let pooled =
+            api.pool().get(&hash).unwrap().transaction.clone().into_consensus().into_inner();
+        assert_eq!(pooled.encoded_2718().as_slice(), signed.as_ref());
+        let tx = pooled.frame_transaction().unwrap();
+        let mut input = tx.frames[0].data.to_vec();
+        input[32..64].copy_from_slice(tx.signature_hash().as_slice());
+        let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
+        frame_verifiers::secp256k1(&input, &mut gas).unwrap();
+        assert!(tx.frames[1].limits.execution > 0);
+        assert_eq!(tx.nonce, 0);
+        assert_eq!(tx.chain_id, 1);
     }
 
     #[reth_concurrency::test]
@@ -1319,6 +1386,63 @@ mod tests {
             let err = sign(&eth_api, request).await.unwrap_err();
             assert!(matches!(err, EthApiError::InvalidParams(message)
                 if message == format!("chainId does not match node's (have=1, want={chain_id})")));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn sign_frame_transaction_rejects_noncanonical_outer_fields() {
+        let api = mock_frame_eth_api(AddressMap::default());
+        let signers = DevSigner::random_signers(1);
+        let sender = signers[0].accounts()[0];
+        api.signers().write().extend(signers);
+        let request = TransactionRequest {
+            from: Some(sender),
+            nonce: Some(0),
+            max_fee: Some(U256::from(100_000)),
+            max_priority_fee_per_gas: Some(0),
+            frames: Some(vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 1000, state: 0 },
+                ..Default::default()
+            }
+            .into()]),
+            ..Default::default()
+        };
+        api.sign_transaction(request.clone()).await.unwrap();
+        let mut with_input = request.clone();
+        with_input.input = Bytes::from_static(&[1]).into();
+        for request in [request.clone().to(sender), request.value(U256::ONE), with_input] {
+            let error = api.sign_transaction(request).await.unwrap_err();
+            assert!(matches!(error, EthApiError::InvalidParams(message)
+                if message == "EIP-8141 transaction request contains non-canonical outer fields"));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn eth_config_reports_pq_registration_predeploys_from_bogota() {
+        let api = mock_eth_api_builder(
+            AddressMap::default(),
+            ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(10).build(),
+        )
+        .build();
+        let handler = EthConfigHandler::new(api.provider().clone(), api.evm_config().clone());
+        let config = serde_json::to_value(EthConfigApiServer::config(&handler).unwrap()).unwrap();
+        assert_eq!(config["next"]["activationTime"], 10);
+        for (name, address) in [
+            (
+                "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x0000a087e18201adfab5f03b33cb571f7e158344",
+            ),
+            (
+                "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+            ),
+        ] {
+            assert!(config["current"]["systemContracts"].get(name).is_none());
+            for fork in ["next", "last"] {
+                assert_eq!(config[fork]["systemContracts"][name], address);
+            }
         }
     }
 }

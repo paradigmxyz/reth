@@ -16,7 +16,6 @@ reth-concurrency = { workspace = true, features = ["std", "async"] }
 
 # async
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
-tracing-futures.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 
 # metrics
@@ -24,7 +23,6 @@ reth-metrics.workspace = true
 metrics.workspace = true
 
 # misc
-dashmap.workspace = true
 shuttle = { workspace = true, optional = true }
 thread-priority.workspace = true
 tracing.workspace = true

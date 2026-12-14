@@ -126,7 +126,10 @@ pub fn frame_proof_padding_gas(
     let bytes = frames
         .iter()
         .try_fold(0u64, |sum, frame| {
-            sum.checked_add(u64::try_from(frame.missing_protocol_proof_bytes()).ok()?)
+            let missing = u64::try_from(frame.missing_protocol_proof_bytes()).ok()?;
+            // Completing a claim can grow both the data-string and frame-list RLP prefixes.
+            let padded = if missing == 0 { 0 } else { missing.checked_add(2)? };
+            sum.checked_add(padded)
         })
         .ok_or_else(overflow)?;
     if bytes == 0 {
@@ -149,31 +152,31 @@ pub fn frame_proof_padding_gas(
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        Frame, FrameMode, LEANSPHINCS_VERIFIER, P256_VERIFIER, SECP256K1_VERIFIER,
+        Frame, FrameMode, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH,
+        LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
     };
     use alloy_primitives::Bytes;
     use evm2::{ethereum::eip8141::FrameGas, SpecId};
 
     #[test]
     fn frame_proof_padding_covers_native_gas_for_completed_witnesses() {
-        for custom in [false, true] {
+        for (custom, execution_gas) in [(false, 0), (false, 30000), (true, 0)] {
             let mut version = Version::new(SpecId::BOGOTA);
             if custom {
                 version.gas_params.set(GasId::TxTokenNonZeroByteMultiplier, 1);
                 version.gas_params.set(GasId::TxFloorZeroByteMultiplier, 4);
             }
-            let mut frames: Vec<FrameRequest> =
-                [SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER]
-                    .into_iter()
-                    .map(|target| FrameRequest {
-                        mode: FrameMode::Proof,
-                        target: target.into(),
-                        execution_gas: Some(20000),
-                        state_gas: Some(0),
-                        data: Bytes::from(vec![1; 64]),
-                        ..Default::default()
-                    })
-                    .collect();
+            let mut frames: Vec<FrameRequest> = [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER]
+                .into_iter()
+                .map(|target| FrameRequest {
+                    mode: FrameMode::Proof,
+                    target: target.into(),
+                    execution_gas: Some(execution_gas),
+                    state_gas: Some(0),
+                    data: Bytes::from(vec![1; 64]),
+                    ..Default::default()
+                })
+                .collect();
             let mut tx = alloy_consensus::TxEip8141 {
                 frames: frames
                     .iter()
@@ -185,7 +188,10 @@ mod tests {
             };
             let unsigned = FrameGas::calculate(&tx, &version).unwrap();
             let padding = frame_proof_padding_gas(&frames, &version).unwrap();
-            for (frame, length) in frames.iter_mut().zip([65, 128, 7740]) {
+            for (frame, length) in frames.iter_mut().zip([
+                SECP256K1_SIGNATURE_LENGTH,
+                LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH,
+            ]) {
                 frame.data = Bytes::from(vec![1; 64 + length]);
             }
             tx.frames =

@@ -168,6 +168,7 @@ impl Command {
                     let changesets = provider.storage_changeset(key.block_number())?;
                     let serializable: Vec<_> = changesets
                         .into_iter()
+                        .filter(|(addr, _)| addr.address() == key.address())
                         .map(|(addr, entry)| {
                             let se: reth_primitives_traits::StorageEntry = entry;
                             (addr, se)

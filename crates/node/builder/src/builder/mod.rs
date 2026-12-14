@@ -53,8 +53,6 @@ pub use states::*;
 pub type RethFullAdapter<DB, Types> =
     FullNodeTypesAdapter<Types, DB, BlockchainProvider<NodeTypesWithDBAdapter<Types, DB>>>;
 
-#[expect(clippy::doc_markdown)]
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// Declaratively construct a node.
 ///
 /// [`NodeBuilder`] provides a [builder-like interface][builder] for composing
@@ -127,7 +125,31 @@ pub type RethFullAdapter<DB, Types> =
 ///
 /// The following diagram shows the flow of the node builder from CLI to a launched node.
 ///
-/// include_mmd!("docs/mermaid/builder.mmd")
+/// ```mermaid
+/// graph TD;
+///     CLI::parse-->NodeCommand
+///     NodeCommand--execute-->NodeBuilder
+///     subgraph "Builder"
+///         NodeBuilder--"with_types"-->NodeBuilderT
+///         NodeBuilderT("NodeBuilder(Types)")--"with_components"-->NodeBuilderC
+///         NodeBuilderC("NodeBuilder(Types, Components)")--"extend_rpc_modules"-->NodeBuilderC
+///         NodeBuilderC--"on_rpc_started"-->NodeBuilderC
+///     end
+///     NodeBuilderC--"launch"-->launch
+///     subgraph launch
+///         database("database init")-->tree("blockchain provider init")
+///         tree--BuilderContext-->components{"build_components"}
+///         subgraph components
+///             ComponentsBuilder--"first creates"-->Pool
+///             Pool--"then creates"-->PayloadService
+///             Pool--"then creates"-->Network
+///         end
+///         components--"launch rpc"-->RpcContext
+///         RpcContext--invokes-->extend_rpc_modules
+///         RpcContext--invokes-->on_rpc_started
+///     end
+///     launch--"FullNode"-->NodeHandle
+/// ```
 ///
 /// ## Internals
 ///
@@ -151,6 +173,8 @@ pub type RethFullAdapter<DB, Types> =
 /// configured by the builder itself during launch. This might change in the future.
 ///
 /// [builder]: https://doc.rust-lang.org/1.0.0/style/ownership/builders.html
+///
+/// [`NodeHandle`]: crate::NodeHandle
 pub struct NodeBuilder<DB, ChainSpec> {
     /// All settings for how the node should be configured.
     config: NodeConfig<ChainSpec>,

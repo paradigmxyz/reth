@@ -22,6 +22,8 @@ pub use shuttle_sync::sync::{
 #[cfg(feature = "std")]
 pub mod channel;
 #[cfg(feature = "std")]
+pub mod dashmap;
+#[cfg(feature = "std")]
 pub mod iter;
 #[cfg(feature = "std")]
 pub mod pool;

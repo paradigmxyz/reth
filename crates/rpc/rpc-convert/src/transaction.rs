@@ -21,7 +21,7 @@ use reth_primitives_traits::{
     TransactionMeta, TxTy,
 };
 use reth_rpc_traits::{FromConsensusHeader, FromConsensusTx, TryIntoSimTx, TxInfoMapper};
-use std::{convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData};
+use std::{borrow::Cow, convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData};
 
 /// Input for [`RpcConvert::convert_receipts`].
 #[derive(Debug, Clone)]
@@ -556,12 +556,12 @@ fn transaction_request_to_evm2(
 }
 
 fn frame_request_to_evm2(
-    request: TransactionRequest,
+    mut request: TransactionRequest,
     evm_env: &impl EvmEnv,
 ) -> Result<RecoveredTxEnvelope, EthTxEnvError> {
-    ensure_frame_request_fields(&request)?;
+    normalize_frame_request(&mut request)?;
     let sender = request.from.unwrap_or_default();
-    let full_fees = request.eip8141_fees;
+    let priority_fee = request.frame_priority_fee().unwrap_or_default();
     let frames = request.frames.unwrap_or_default();
     if frames.is_empty() || frames.len() > alloy_eips::eip8141::MAX_FRAMES {
         return Err(EthTxEnvError::Eip8141InvalidFields("expected between 1 and 64 frames"));
@@ -577,19 +577,23 @@ fn frame_request_to_evm2(
             .collect::<Result<_, _>>()
             .map_err(EthTxEnvError::Eip8141InvalidFields)?,
         fees: TransactionFees {
-            max_fee: request
-                .max_fee
-                .or_else(|| full_fees.map(|fees| fees.max_fee))
-                .unwrap_or(U256::MAX),
-            max_priority_fee_per_gas: request
-                .max_priority_fee_per_gas
-                .map(U256::from)
-                .or_else(|| full_fees.map(|fees| fees.max_priority_fee_per_gas))
-                .unwrap_or_default(),
+            max_fee: request.max_fee.unwrap_or(U256::MAX),
+            max_priority_fee_per_gas: priority_fee,
         },
         blob_versioned_hashes: request.blob_versioned_hashes.unwrap_or_default(),
     };
     Ok(Recovered::new_unchecked(TxEnvelope::Eip8141(tx), sender))
+}
+
+/// Validates frame fields and resolves sidecar commitments before fee accounting or execution.
+pub fn normalize_frame_request(request: &mut TransactionRequest) -> Result<(), EthTxEnvError> {
+    ensure_frame_request_fields(request)?;
+    if let Cow::Owned(hashes) =
+        request.frame_blob_hashes().map_err(EthTxEnvError::Eip8141InvalidFields)?
+    {
+        request.blob_versioned_hashes = Some(hashes);
+    }
+    Ok(())
 }
 
 /// Rejects outer RPC fields that would be discarded when building a canonical frame envelope.

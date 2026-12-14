@@ -182,7 +182,6 @@ pub mod types {
     pub use reth_network_types::*;
 }
 
-use aquamarine as _;
 use rand::seq::SliceRandom;
 use reth_network_peers::PeerId;
 

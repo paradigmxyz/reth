@@ -66,6 +66,12 @@ pub enum NetworkError {
     /// The configured hello message cannot be used for sessions.
     #[error("invalid local hello message")]
     InvalidHello(#[from] P2PHandshakeError),
+    /// Built-in `snap/2` is enabled together with other `RLPx` subprotocols.
+    ///
+    /// `snap/2` is only served on connections that share nothing but `eth` and `snap/2`, so a
+    /// session that also shares another subprotocol would negotiate `snap/2` without serving it.
+    #[error("built-in snap/2 cannot be combined with other RLPx subprotocols")]
+    SnapWithSubprotocols,
 }
 
 impl NetworkError {

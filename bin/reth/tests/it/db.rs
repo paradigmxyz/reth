@@ -11,6 +11,7 @@ use reth_db::{
 };
 use reth_primitives_traits::StorageEntry;
 use serde_json::{json, Value};
+use std::io::Write;
 
 fn db_get_mdbx(datadir: &str, table: &str, key: &str, args: &[&str]) -> String {
     let mut cmd = vec!["db", "--chain", "dev", "--datadir", datadir, "get", "mdbx", table, key];
@@ -189,4 +190,104 @@ fn db_list_trie_rows_across_storage_layouts() {
         assert!(!legacy.is_empty(), "{table}");
         assert_eq!(packed, legacy, "{table}");
     }
+}
+
+#[test]
+fn db_get_static_file_storage_changesets_by_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let first = Address::ZERO;
+    let second = Address::with_last_byte(2);
+    let genesis = json!({
+        "config": { "chainId": DEV.chain.id() },
+        "alloc": {
+            (first.to_string()): { "balance": "0x0", "storage": { "0x00": "0x01", "0x01": "0x02", "0x02": "0x03" } },
+            (second.to_string()): { "balance": "0x0", "storage": { "0x00": "0x04" } }
+        }
+    })
+    .to_string();
+    let run = |cmd, args: &[&str]| {
+        reth_ok(&[&[cmd, "--chain", &genesis, "--datadir", datadir], args].concat())
+    };
+    run("init", &["--storage.v2=true"]);
+
+    let get = |address| {
+        let key = json!([0, address]).to_string();
+        let rows = run("db", &["get", "static-file", "storage-change-sets", &key]);
+        serde_json::from_str::<Value>(&rows).unwrap()
+    };
+    let row = |address, slot| {
+        json!([[0, address], StorageEntry::new(B256::with_last_byte(slot), U256::ZERO)])
+    };
+    assert_eq!(get(first), json!([row(first, 0), row(first, 1), row(first, 2)]));
+    assert_eq!(get(second), json!([row(second, 0)]));
+    assert_eq!(get(Address::with_last_byte(3)), json!([]));
+}
+
+#[test]
+fn db_checkpoints_and_settings_before_static_file_repair() {
+    for storage_v2 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        let run = |cmd, args: &[&str]| {
+            reth_ok(&[&[cmd, "--chain", "dev", "--datadir", datadir], args].concat())
+        };
+        run(
+            "init",
+            &[&format!("--storage.v2={storage_v2}"), "--static-files.blocks-per-file.headers=100"],
+        );
+        run(
+            "db",
+            &[
+                "prune-checkpoints",
+                "set",
+                "--segment",
+                "receipts",
+                "--block-number",
+                "0",
+                "--mode",
+                "full",
+            ],
+        );
+
+        // Model an interrupted append: the header data extends beyond the last committed offset.
+        let path = dir.path().join("static_files/static_file_headers_0_99");
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0]).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            run("db", &["stage-checkpoints", "get", "--stage", "execution"]).trim_end(),
+            "Execution: Some(StageCheckpoint { block_number: 0, stage_checkpoint: None })"
+        );
+        assert_eq!(
+            run("db", &["prune-checkpoints", "get", "--segment", "receipts"]),
+            "  Segment:      Receipts\n  Block Number: 0\n  Tx Number:    -\n  Prune Mode:   Full\n"
+        );
+        assert_eq!(
+            run("db", &["settings", "get"]),
+            format!("Current storage settings:\nStorageSettings {{\n    storage_v2: {storage_v2},\n}}\n")
+        );
+        assert_eq!(fs::metadata(path).unwrap().len(), len);
+    }
+}
+
+#[test]
+fn db_list_empty_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    reth_ok(&["init", "--chain", "dev", "--datadir", datadir, "--storage.v2=false"]);
+    let args = ["db", "--chain", "dev", "--datadir", datadir, "list", "HeaderNumbers", "--skip"];
+    let list = |skip, mode| reth_ok(&[args.as_slice(), &[skip, mode]].concat());
+    assert_eq!(list("0", "--count"), "1 entries found.\n");
+    for skip in ["1", "2"] {
+        assert_eq!(list(skip, "--json"), "[]\n");
+        assert_eq!(list(skip, "--count"), "0 entries found.\n");
+    }
+
+    let invalid =
+        Command::new(RETH).args(args).args(["1", "--json", "--search", "0xzz"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&invalid.stderr).lines().find(|line| line.starts_with("Error:")),
+        Some("Error: Invalid hex content after 0x prefix in --search (expected valid hex like 0xdeadbeef).")
+    );
 }

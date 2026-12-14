@@ -420,7 +420,7 @@ mod tests {
     use reth_db::{models::StoredBlockBodyIndices, test_utils::create_test_rw_db, Database};
     use reth_prune_types::UnwindTargetPrunedError;
 
-    #[test]
+    #[reth_concurrency::test]
     fn write_prune_checkpoints_sets_all_segments() -> eyre::Result<()> {
         let db = create_test_rw_db();
         let tx = db.tx_mut()?;
@@ -644,7 +644,7 @@ mod tests {
         assert!(desc.iter().any(|d| d == "receipts={ distance = 64 }"));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn history_checkpoints_do_not_advertise_undownloaded_changesets() -> eyre::Result<()> {
         let tip = 21_000_000;
         let manifest = SnapshotManifest { block: tip, ..empty_manifest() };
@@ -700,7 +700,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn history_checkpoints_preserve_source_pruning_boundary() -> eyre::Result<()> {
         let snapshot_block = 21_000_000;
         let manifest = SnapshotManifest { block: snapshot_block, ..empty_manifest() };
@@ -737,7 +737,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn snapshot_without_metadata_table_uses_v1() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let db = reth_db::create_db(dir.path(), mdbx::DatabaseArguments::test())?;
@@ -745,7 +745,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rejects_unsupported_snapshot_layouts() -> eyre::Result<()> {
         let db = create_test_rw_db();
         let tx = db.tx_mut()?;
@@ -769,7 +769,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn bodies_checkpoint_preserves_transaction_progress() -> eyre::Result<()> {
         let db = create_test_rw_db();
         let manifest = SnapshotManifest { block: 24, ..empty_manifest() };

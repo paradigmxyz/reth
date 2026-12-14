@@ -14,7 +14,13 @@ pub type EthRpcConverter<ChainSpec> =
 mod tests {
     use super::*;
     use alloy_consensus::{Transaction, TxEip8141, TxType};
-    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, TransactionFees};
+    use alloy_eips::{
+        eip4844::{Blob, Bytes48},
+        eip7594::{
+            BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
+        },
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
+    };
     use alloy_primitives::{Address, B256, U256};
     use alloy_rpc_types_eth::TransactionRequest;
     use evm2::evm::EmptyDB;
@@ -212,6 +218,24 @@ mod tests {
         let tx = converter.tx_env(request, &EthEvmEnv::default()).unwrap();
         assert_eq!(tx.frame_transaction(), Some(&expected));
         assert_eq!(tx.signer(), expected.sender);
+
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::default()],
+            vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+        );
+        let mut request: TransactionRequest = expected.into();
+        request.blob_versioned_hashes = None;
+        request.sidecar = Some(BlobTransactionSidecarVariant::Eip7594(sidecar));
+        let built = request.clone().build_8141_with_sidecar().unwrap();
+        let tx = converter.tx_env(request.clone(), &EthEvmEnv::default()).unwrap();
+        assert_eq!(tx.frame_transaction(), Some(built.tx()));
+        assert_eq!(tx.frame_transaction().unwrap().blob_versioned_hashes.len(), 1);
+        request.blob_versioned_hashes = Some(vec![B256::ZERO]);
+        assert_eq!(
+            converter.tx_env(request, &EthEvmEnv::default()).unwrap_err().to_string(),
+            "blob hashes do not match sidecar commitments"
+        );
     }
 
     #[test]

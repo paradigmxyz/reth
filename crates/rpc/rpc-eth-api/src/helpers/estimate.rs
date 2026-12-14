@@ -45,7 +45,8 @@ pub trait EstimateCall: Call {
     ///  - `disable_eip3607` is set to `true`
     ///  - `disable_base_fee` is set to `true`
     ///  - `disable_fee_charge` is set to `true`
-    ///  - `nonce` is set to `None`
+    ///  - `memory_limit` is set to [`Call::evm_memory_limit`]
+    ///  - `nonce` is set to `None` for non-frame transactions
     fn estimate_gas_with<S>(
         &self,
         evm_env: EvmEnvFor<Self::Evm>,
@@ -83,14 +84,16 @@ pub trait EstimateCall: Call {
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
 
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
+
         let is_frame = request.as_ref().minimal_tx_type().is_eip8141();
         evm_env.version_mut().features.set(EvmFeatures::FRAME_PROOF_PLACEHOLDERS, is_frame);
         if is_frame {
             request.as_mut().gas = None;
 
-            if request.as_ref().eip8141_fees.is_none() {
-                request.as_mut().max_fee.get_or_insert(U256::MAX);
-                request.as_mut().max_priority_fee_per_gas.get_or_insert(0);
+            request.as_mut().max_fee.get_or_insert(U256::MAX);
+            if request.as_ref().frame_priority_fee().is_none() {
+                request.as_mut().set_frame_priority_fee(U256::ZERO);
             }
         } else {
             request.as_mut().take_nonce();
@@ -339,6 +342,8 @@ pub trait EstimateCall: Call {
         Self: LoadPendingBlock,
     {
         async move {
+            reth_rpc_convert::normalize_frame_request(request.as_mut())
+                .map_err(Self::Error::from_eth_err)?;
             let invalid = |message: &str| {
                 Self::Error::from_eth_err(EthApiError::InvalidParams(message.into()))
             };
@@ -385,11 +390,7 @@ pub trait EstimateCall: Call {
             let mut combined_cap =
                 if self.call_gas_limit() == 0 { u64::MAX } else { self.call_gas_limit() };
             // Initial probes must fit the signed fee budget before gas limits can be refined.
-            if let Some(budget) = request
-                .as_ref()
-                .max_fee
-                .or_else(|| request.as_ref().eip8141_fees.map(|fees| fees.max_fee))
-            {
+            if let Some(budget) = request.as_ref().max_fee {
                 let block_overrides = overrides.block.as_ref();
                 let base_fee = block_overrides
                     .and_then(|block| block.base_fee)
