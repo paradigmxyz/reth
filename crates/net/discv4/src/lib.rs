@@ -1272,9 +1272,7 @@ impl Discv4Service {
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
                 }
-                if entry.value_mut().update_tcp_port(&record) && entry.value().has_endpoint_proof {
-                    corrected_record = Some(entry.value().record);
-                }
+                corrected_record = entry.value_mut().update_tcp_port(&record);
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
             kbucket::Entry::Pending(mut entry, _) => {
@@ -1285,9 +1283,7 @@ impl Discv4Service {
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
                 }
-                if entry.value_mut().update_tcp_port(&record) && entry.value().has_endpoint_proof {
-                    corrected_record = Some(entry.value().record);
-                }
+                corrected_record = entry.value_mut().update_tcp_port(&record);
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
             kbucket::Entry::Absent(entry) => {
@@ -2800,19 +2796,16 @@ impl NodeEntry {
     }
 
     // Applies the TCP port a node announced in a ping from its stored endpoint, replacing one
-    // learned from a referral. Returns whether the port changed.
-    fn update_tcp_port(&mut self, record: &NodeRecord) -> bool {
-        if !self.matches_udp_endpoint(record) || self.record.tcp_port == record.tcp_port {
-            return false
+    // learned from a referral. Returns the corrected record if it changed and is proven.
+    fn update_tcp_port(&mut self, ping: &NodeRecord) -> Option<NodeRecord> {
+        // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+        let is_stored_endpoint = self.record.udp_port == ping.udp_port &&
+            self.record.address.to_canonical() == ping.address.to_canonical();
+        if !is_stored_endpoint || self.record.tcp_port == ping.tcp_port {
+            return None
         }
-        self.record.tcp_port = record.tcp_port;
-        true
-    }
-
-    // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
-    fn matches_udp_endpoint(&self, record: &NodeRecord) -> bool {
-        self.record.udp_port == record.udp_port &&
-            self.record.address.to_canonical() == record.address.to_canonical()
+        self.record.tcp_port = ping.tcp_port;
+        self.has_endpoint_proof.then_some(self.record)
     }
 }
 
