@@ -184,7 +184,8 @@ impl LaunchContext {
     }
 
     /// Save prune config to the toml file if node is a full node or has custom pruning CLI
-    /// arguments. Also migrates deprecated prune config values to new defaults.
+    /// arguments. Also migrates deprecated prune config values to new defaults, and returns an
+    /// error if the resulting prune config is invalid.
     fn save_pruning_config<ChainSpec>(
         reth_config: &mut reth_config::Config,
         config: &NodeConfig<ChainSpec>,
@@ -203,6 +204,8 @@ impl LaunchContext {
         } else if !reth_config.prune.is_default() {
             info!(target: "reth::cli", "Pruning configuration is present in the config file, but no CLI arguments are provided. Using config from file.");
         }
+
+        reth_config.prune.validate()?;
 
         if should_save {
             info!(target: "reth::cli", "Saving prune config to toml file");
@@ -1609,6 +1612,37 @@ mod tests {
             let loaded_config = Config::from_path(config_path).unwrap();
 
             assert_eq!(reth_config, loaded_config);
+        })
+    }
+
+    #[test]
+    fn test_save_prune_config_checks_minimum_distance() {
+        with_tempdir("prune-minimum-distance-test", |config_path| {
+            let save = |pruning| {
+                let mut reth_config = Config::from_path(config_path).unwrap();
+                let node_config = NodeConfig { pruning, ..NodeConfig::test() };
+                LaunchContext::save_pruning_config(&mut reth_config, &node_config, config_path)
+                    .map(|()| reth_config)
+            };
+            let default_config = Config::from_path(config_path).unwrap();
+
+            let pruning = PruningArgs { account_history_distance: Some(64), ..Default::default() };
+            assert_eq!(
+                save(pruning).unwrap_err().to_string(),
+                "AccountHistory prune distance 64 is below the minimum pruning distance 10064"
+            );
+            assert_eq!(Config::from_path(config_path).unwrap(), default_config);
+
+            let pruning = PruningArgs {
+                account_history_distance: Some(64),
+                minimum_distance: Some(64),
+                ..Default::default()
+            };
+            let saved_config = save(pruning).unwrap();
+            assert_eq!(saved_config.prune.minimum_pruning_distance, 64);
+
+            // Restart without pruning arguments.
+            assert_eq!(save(PruningArgs::default()).unwrap(), saved_config);
         })
     }
 
