@@ -11,7 +11,7 @@ use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlaySta
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Map, BlockNumber, B256};
 // Shared with native database unwind and engine persistence; those callers are not simulated.
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use reth_lru::LruMap;
 use reth_metrics::{
     metrics::{Counter, Gauge},
@@ -32,6 +32,12 @@ use std::{
     sync::Arc,
 };
 use tracing::{debug, warn};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use parking_lot::Mutex;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
 
 #[cfg(test)]
 use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
