@@ -1378,38 +1378,42 @@ impl Discv4Service {
             return
         }
 
-        if let Some(idx) = self.queued_pings.iter().position(|(queued, _)| {
-            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
-        }) {
-            let (queued, queued_reason) = &self.queued_pings[idx];
-            // Prefer the proven port when two bond pings compete for the same peer and IP.
-            if matches!(reason, PingReason::EstablishBond) &&
-                matches!(queued_reason, PingReason::EstablishBond) &&
-                queued.udp_port != node.udp_port &&
-                self.is_proven_endpoint(&node)
-            {
-                self.queued_pings.remove(idx);
-            } else {
-                return
-            }
-        }
-
-        if self.pending_pings.contains_key(&node.id) ||
-            self.pending_find_nodes.contains_key(&node.id)
+        // Only a ping to the proven port replaces a queued ping to the same peer and IP, so a
+        // lookup to a port advertised in `Neighbours` can't hold back a renewal.
+        let queued = self.queued_ping_index(&node);
+        if let Some(idx) = queued &&
+            (self.queued_pings[idx].0.udp_port == node.udp_port ||
+                !self.is_proven_endpoint(&node))
         {
-            if matches!(reason, PingReason::EstablishBond) &&
-                self.queued_pings.len() < MAX_QUEUED_PINGS
-            {
-                self.queued_pings.push_back((node, reason));
-            }
             return
         }
 
-        if self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
+        // While a request to the node is in flight, only a bond ping may wait in the queue.
+        let is_busy = self.has_pending_request(&node.id);
+        if is_busy && !matches!(reason, PingReason::EstablishBond) {
+            return
+        }
+
+        if let Some(idx) = queued {
+            self.queued_pings.remove(idx);
+        }
+        if !is_busy && self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
         }
+    }
+
+    // Returns the index of the queued ping to the same peer and IP as `node`.
+    fn queued_ping_index(&self, node: &NodeRecord) -> Option<usize> {
+        self.queued_pings.iter().position(|(queued, _)| {
+            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
+        })
+    }
+
+    // Whether a ping or `FindNode` request to the node is in flight.
+    fn has_pending_request(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) || self.pending_find_nodes.contains_key(id)
     }
 
     // Returns how many pings may be in flight before a ping to `node` has to wait. Pings to an
@@ -3432,6 +3436,43 @@ mod tests {
 
         service.try_ping(renewal, PingReason::RePing);
         assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+    }
+
+    #[reth_concurrency::test]
+    async fn proven_renewal_supersedes_queued_wrong_port_lookup() {
+        let (_, mut service) = create_discv4().await;
+        let renewal = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, renewal);
+        for _ in 0..MAX_NODES_PING - RESERVED_PINGS / 2 {
+            insert_initial_ping(&mut service, rng_record(&mut rand::rng()));
+        }
+
+        // A `Neighbours` record advertises another port for the proven peer.
+        let lookup = renewal.with_udp_port(30304);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.try_ping(lookup, PingReason::Lookup(lookup, ctx));
+        assert_eq!(service.queued_pings.len(), 1);
+
+        service.try_ping(renewal, PingReason::RePing);
+        assert_eq!(service.pending_pings[&renewal.id].node, renewal);
+        assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+        assert!(service.queued_pings.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn dropped_renewal_keeps_queued_bond_ping() {
+        let (_, mut service) = create_discv4().await;
+        let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        queue_wrong_port_bond(&mut service, proven, MAX_NODES_PING);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.pending_find_nodes.insert(proven.id, FindNodeRequest::new(ctx, proven.address));
+
+        // A `FindNode` is in flight, so the renewal is dropped and the bond ping stays queued.
+        service.try_ping(proven, PingReason::RePing);
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+        assert!(service.queued_pings.iter().any(|(node, reason)| {
+            *node == proven.with_udp_port(30304) && matches!(reason, PingReason::EstablishBond)
+        }));
     }
 
     #[reth_concurrency::test]
