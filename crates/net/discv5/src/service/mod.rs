@@ -143,8 +143,9 @@ pub struct Service {
     challenges: LruMap<PeerKey, Challenge>,
     /// Our requests in flight.
     requests: HashMap<RequestId, Request>,
-    /// Request of the last packet sent for it, to match WHOAREYOU challenges.
-    nonces: HashMap<MessageNonce, RequestId>,
+    /// Request of the last packet sent for it, by destination socket and nonce, to match WHOAREYOU
+    /// challenges. The socket is part of the key because nonces of different sessions can collide.
+    nonces: HashMap<(SocketAddr, MessageNonce), RequestId>,
     /// Handshakes we initiated with a random packet, and the requests waiting for them.
     handshakes: HashMap<PeerKey, Handshake>,
     /// Request deadlines in order. Entries of answered or resent requests are stale.
@@ -474,12 +475,12 @@ impl Service {
         enr_seq: u64,
         challenge: &ChallengeData,
     ) {
-        let Some(&id) = self.nonces.get(nonce) else {
+        let Some(&id) = self.nonces.get(&(src, *nonce)) else {
             trace!(target: "net::discv5", %src, "ignoring WHOAREYOU for unknown packet");
             return
         };
         let Some(request) = self.requests.get_mut(&id) else { return };
-        if request.contact.socket != src || request.challenged {
+        if request.challenged {
             trace!(target: "net::discv5", %src, "ignoring unexpected WHOAREYOU");
             return
         }
@@ -1202,7 +1203,7 @@ impl Service {
     fn take_request(&mut self, now: Instant, id: RequestId, requeue: bool) -> Option<Request> {
         let request = self.requests.remove(&id)?;
         if let Some(nonce) = &request.nonce {
-            self.nonces.remove(nonce);
+            self.nonces.remove(&(request.contact.socket, *nonce));
         }
         let key = request.contact.key();
         if self.handshakes.get(&key).is_some_and(|handshake| handshake.request == id) &&
@@ -1761,14 +1762,14 @@ impl Request {
     /// Records the nonce of a packet sent for request `id`, forgetting the previous one.
     fn track_nonce(
         &mut self,
-        nonces: &mut HashMap<MessageNonce, RequestId>,
+        nonces: &mut HashMap<(SocketAddr, MessageNonce), RequestId>,
         id: RequestId,
         nonce: MessageNonce,
     ) {
         if let Some(previous) = self.nonce.replace(nonce) {
-            nonces.remove(&previous);
+            nonces.remove(&(self.contact.socket, previous));
         }
-        nonces.insert(nonce, id);
+        nonces.insert((self.contact.socket, nonce), id);
     }
 }
 

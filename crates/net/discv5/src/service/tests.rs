@@ -788,6 +788,34 @@ fn unexpected_whoareyou_is_ignored() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn whoareyou_is_matched_by_socket_and_nonce() {
+    let mut net = Net::new(3);
+    let (a, b, c) = (net.nodes[0].addr, net.nodes[1].addr, net.nodes[2].addr);
+    net.unreachable.extend([b, c]);
+    let mut first = net.ping(0, 1);
+    let _second = net.ping(0, 2);
+    let mut random = net.log[0].bytes.clone();
+    net.unreachable.clear();
+    // The packet to node 2 happens to carry the nonce of the packet to node 1.
+    let service = &mut net.nodes[0].service;
+    let nonce = service
+        .requests
+        .values()
+        .find(|request| request.contact.socket == b)
+        .unwrap()
+        .nonce
+        .unwrap();
+    let (&id, request) =
+        service.requests.iter_mut().find(|(_, request)| request.contact.socket == c).unwrap();
+    request.track_nonce(&mut service.nonces, id, nonce);
+    // Node 1 challenges its packet, which node 0 still answers.
+    net.deliver(a, b, &mut random);
+    net.run();
+    assert_eq!(first.try_recv().unwrap().unwrap().recipient, a);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn timeout_fails_without_resending_and_keeps_session() {
     let mut net = Net::new(2);
     net.connect(0, 1);
