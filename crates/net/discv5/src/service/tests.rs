@@ -1069,6 +1069,37 @@ fn higher_enr_seq_triggers_refresh() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn record_refresh_is_requested_once_per_node() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let key = net.nodes[0].key;
+    net.nodes[0].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    // Node 0 announces its newer record with every PING but receives nothing.
+    net.unreachable.insert(net.nodes[0].addr);
+    let refreshes =
+        |net: &Net| net.labels(1, 0).iter().filter(|label| **label == "FINDNODE").count();
+    for _ in 0..3 {
+        drop(net.ping(0, 1));
+    }
+    assert_eq!(refreshes(&net), 1);
+
+    // The request that timed out makes room for the next one.
+    net.advance(REQUEST_TIMEOUT);
+    assert!(net.nodes[1].service.refreshing.is_empty());
+    drop(net.ping(0, 1));
+    assert_eq!(refreshes(&net), 2);
+
+    // So does the answered one.
+    net.unreachable.clear();
+    net.advance(REQUEST_TIMEOUT);
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(refreshes(&net), 3);
+    assert_eq!(net.nodes[1].table_record(net.nodes[0].id()), Some(net.nodes[0].enr()));
+    assert!(net.nodes[1].service.refreshing.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn request_id_is_echoed_byte_for_byte() {
     let mut net = Net::new(2);
     net.connect(0, 1);

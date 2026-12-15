@@ -149,6 +149,9 @@ pub struct Service {
     handshakes: HashMap<PeerKey, Handshake>,
     /// Request deadlines in order. Entries of answered or resent requests are stale.
     request_timeouts: VecDeque<(Instant, RequestId)>,
+    /// Nodes whose newer record is being requested. Each has at most one such request in flight,
+    /// however many of its sessions and messages announce the record.
+    refreshing: HashSet<NodeId>,
     /// Running queries.
     queries: HashMap<QueryId, Query>,
     /// Query deadlines in order. Entries of finished queries are stale.
@@ -212,6 +215,7 @@ impl Service {
             nonces: HashMap::new(),
             handshakes: HashMap::new(),
             request_timeouts: VecDeque::new(),
+            refreshing: HashSet::new(),
             queries: HashMap::new(),
             query_timeouts: VecDeque::new(),
             next_query_id: 0,
@@ -745,6 +749,7 @@ impl Service {
                 }
             }
             FindNodePurpose::Refresh => {
+                self.refreshing.remove(&contact.node_id);
                 if let Some(enr) = records.into_iter().find(|r| r.node_id() == contact.node_id) {
                     self.update_peer_enr(now, key, enr);
                 }
@@ -1001,9 +1006,13 @@ impl Service {
         }
     }
 
-    /// Requests the record of a node with a newer one than ours.
+    /// Requests the record of a node with a newer one than ours, unless that request is in flight
+    /// already.
     fn refresh_enr(&mut self, now: Instant, key: PeerKey) {
         let Some(enr) = self.sessions.peek(&key).and_then(|peer| peer.enr.clone()) else { return };
+        if !self.refreshing.insert(key.0) {
+            return
+        }
         let contact =
             Contact { node_id: key.0, public_key: enr.public_key(), socket: key.1, enr: Some(enr) };
         let kind = RequestKind::find_node(
@@ -1234,7 +1243,9 @@ impl Service {
                         self.advance_query(now, query_id);
                     }
                 }
-                FindNodePurpose::Refresh => {}
+                FindNodePurpose::Refresh => {
+                    self.refreshing.remove(&node_id);
+                }
                 FindNodePurpose::RequestEnr(callback) => respond(Some(callback), Err(error)),
             },
         }
