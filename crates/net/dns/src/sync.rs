@@ -413,11 +413,31 @@ mod tests {
         // a new ENR root starts a new walk of that subtree
         let mut new_root = base_root();
         new_root.enr_root = "NEW_ENR_ROOT".to_string();
-        tree.update_root(new_root);
+        tree.update_root(new_root.clone());
         assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "NEW_ENR_ROOT");
         tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
         assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
         assert!(tree.poll(now, timeout).is_none());
+
+        // a new link root starts a new walk of the link subtree only
+        new_root.link_root = "NEW_LINK_ROOT".to_string();
+        tree.update_root(new_root.clone());
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "NEW_LINK_ROOT");
+        tree.extend_children(ResolveKind::Link, ["a"].map(String::from));
+        tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "a");
+        assert!(tree.poll(now, timeout).is_none());
+
+        // new link and ENR roots start new walks of both subtrees
+        new_root.enr_root = "OTHER_ENR_ROOT".to_string();
+        new_root.link_root = "OTHER_LINK_ROOT".to_string();
+        tree.update_root(new_root);
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "OTHER_LINK_ROOT");
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "OTHER_ENR_ROOT");
+        tree.extend_children(ResolveKind::Link, ["a"].map(String::from));
+        tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "a");
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
 
         // a recheck forgets the handed out labels even when the root comes back unchanged
         let due = Instant::now() + timeout * 2;
