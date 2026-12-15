@@ -186,6 +186,15 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         overlay_builder.into_provider_ref(&self.storage_provider)
     }
 
+    /// Returns `overlay_builder` with the trie reverts it needs over this view pinned, see
+    /// [`OverlayBuilder::with_retained_trie_reverts`].
+    pub(crate) fn with_retained_trie_reverts(
+        &self,
+        overlay_builder: &OverlayBuilder<N::Primitives>,
+    ) -> ProviderResult<Option<OverlayBuilder<N::Primitives>>> {
+        overlay_builder.with_retained_trie_reverts(&self.storage_provider)
+    }
+
     // Helper function to convert range bounds
     fn convert_range_bounds<T>(
         &self,

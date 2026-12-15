@@ -2013,10 +2013,11 @@ mod tests {
         assert_eq!(rebuilt, cold);
 
         // A builder pins the retained reverts, so its overlay computes none once they're evicted.
+        let snapshotted = manager.in_memory_state().snapshot_during(|| factory.provider().unwrap());
         let builder = manager
             .overlay_builder(blocks[0].recovered_block().hash())
             .with_bounded_trie_revert_caching()
-            .with_retained_trie_reverts(&after)
+            .with_retained_trie_reverts(&snapshotted)
             .unwrap()
             .expect("retained reverts must be pinned");
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
@@ -2025,7 +2026,7 @@ mod tests {
         assert!(manager
             .overlay_builder(blocks[0].recovered_block().hash())
             .with_bounded_trie_revert_caching()
-            .with_retained_trie_reverts(&after)
+            .with_retained_trie_reverts(&snapshotted)
             .unwrap()
             .is_none());
     }

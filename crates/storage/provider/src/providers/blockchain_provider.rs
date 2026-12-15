@@ -262,9 +262,7 @@ impl<N: ProviderNodeTypes> StateRangeProviderFactory for BlockchainProvider<N> {
         };
         // The reverts are pinned from the snapshot the view reads, so neither persistence nor a
         // later rebuild evicting them can make its reads compute them.
-        let Some(overlay_builder) =
-            overlay_builder.with_retained_trie_reverts(provider.database_provider())?
-        else {
+        let Some(overlay_builder) = provider.with_retained_trie_reverts(&overlay_builder)? else {
             return Ok(RebuiltStateRange::RebuildRequired)
         };
         Ok(RebuiltStateRange::View(Box::new(HistoricalStateRangeView {
