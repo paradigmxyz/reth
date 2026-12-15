@@ -789,6 +789,8 @@ struct StateRangeRequests {
     /// The front one is being rebuilt once it holds the blocking task rebuilding it, which returns
     /// whether it succeeded.
     rebuilds: VecDeque<(B256, Vec<IncomingStateRangeRequest>, Option<JoinHandle<bool>>)>,
+    /// Wakes the handler when the request that waited longest on a rebuild times out.
+    rebuild_timeout: Option<Pin<Box<Sleep>>>,
 }
 
 impl StateRangeRequests {
@@ -1006,6 +1008,7 @@ impl StateRangeRequests {
         // after the queue timeout fires so that it is armed for the next request.
         loop {
             self.remove_stale(metrics);
+            self.remove_stale_rebuilds(metrics);
             let mut waiting = Vec::new();
             self.tasks.retain_mut(|(_, task)| match Pin::new(task).poll(cx) {
                 Poll::Pending => true,
@@ -1042,7 +1045,11 @@ impl StateRangeRequests {
             for incoming in released {
                 self.enqueue(incoming, metrics);
             }
-            if !spawned && !requeued && !self.poll_queue_timeout(cx) {
+            if !spawned &&
+                !requeued &&
+                !self.poll_queue_timeout(cx) &&
+                !self.poll_rebuild_timeout(cx)
+            {
                 break
             }
         }
@@ -1050,15 +1057,34 @@ impl StateRangeRequests {
 
     /// Arms the timeout of the oldest queued request, returning whether it already fired.
     fn poll_queue_timeout(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(oldest) = self.queue.front() else {
-            self.queue_timeout = None;
-            return false
-        };
-        let deadline = oldest.queued + STATE_RANGE_REQUEST_QUEUE_TIMEOUT;
-        let timeout = self.queue_timeout.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
-        timeout.as_mut().reset(deadline);
-        timeout.as_mut().poll(cx).is_ready()
+        let queued = self.queue.front().map(|oldest| oldest.queued);
+        poll_deadline(&mut self.queue_timeout, queued, STATE_RANGE_REQUEST_QUEUE_TIMEOUT, cx)
     }
+
+    /// Arms the timeout of the request that waited longest on a rebuild, returning whether it
+    /// already fired. Waiters time out while their rebuild still runs.
+    fn poll_rebuild_timeout(&mut self, cx: &mut Context<'_>) -> bool {
+        let waiting = self.rebuilds.iter().flat_map(|(_, waiting, _)| waiting);
+        let received = waiting.map(|incoming| incoming.received).min();
+        poll_deadline(&mut self.rebuild_timeout, received, STATE_RANGE_REBUILD_TIMEOUT, cx)
+    }
+}
+
+// Arms `timer` for `timeout` after `start`, clearing it without one, and returns whether it fired.
+fn poll_deadline(
+    timer: &mut Option<Pin<Box<Sleep>>>,
+    start: Option<Instant>,
+    timeout: Duration,
+    cx: &mut Context<'_>,
+) -> bool {
+    let Some(start) = start else {
+        *timer = None;
+        return false
+    };
+    let deadline = start + timeout;
+    let timer = timer.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
+    timer.as_mut().reset(deadline);
+    timer.as_mut().poll(cx).is_ready()
 }
 
 /// A `snap/2` range request waiting for, or holding, a serving slot.
@@ -2001,6 +2027,22 @@ mod tests {
             received: Instant::now(),
             queued: Instant::now() + Duration::from_millis(50) - STATE_RANGE_REQUEST_QUEUE_TIMEOUT,
         });
+        // A request waits on a rebuild that never finishes, and times out after the queued one.
+        let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
+            unreachable!("fixture is an account range request")
+        };
+        let (response, mut outwaited) = oneshot::channel();
+        handler.state_range_requests.rebuilds.push_back((
+            B256::repeat_byte(0xa1),
+            vec![IncomingStateRangeRequest {
+                peer_id: PeerId::repeat_byte(0x82),
+                request: StateRangeRequest::Account(request),
+                response,
+                received: Instant::now() + Duration::from_millis(300) - STATE_RANGE_REBUILD_TIMEOUT,
+                queued: Instant::now(),
+            }],
+            Some(reth_concurrency::_async::spawn(futures::future::pending())),
+        ));
 
         // Only the queue is polled, so nothing but its timeout can wake this task before the wait
         // below gives up.
@@ -2016,9 +2058,20 @@ mod tests {
         )
         .await
         .expect("queued state range request must be answered when it times out");
+        let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
+        let outwaited = reth_concurrency::_async::time::timeout(
+            wait,
+            std::future::poll_fn(|cx| {
+                state_range_requests.poll(cx, client, metrics);
+                Pin::new(&mut outwaited).poll(cx)
+            }),
+        )
+        .await
+        .expect("request waiting on a rebuild must be answered when it times out");
 
-        assert!(started.elapsed() < wait, "queue timeout must wake the poller");
+        assert!(started.elapsed() < wait, "queue and rebuild timeouts must wake the poller");
         assert_eq!(answer.unwrap(), Ok(empty_account_range()));
+        assert_eq!(outwaited.unwrap(), Ok(empty_account_range()));
         assert!(handler.state_range_requests.queue.is_empty());
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
