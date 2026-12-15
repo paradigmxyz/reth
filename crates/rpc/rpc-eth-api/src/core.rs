@@ -767,11 +767,13 @@ where
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<T::NetworkTypes>>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_simulateV1");
-        // Decoding allocates a request per simulated call, so it runs under the same permit as
-        // the simulation.
-        let _permit = self.tracing_task_guard().clone().acquire_owned().await;
-        let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
-        let payload = parse_simulate_payload(payload, max_blocks)?;
+        // Decoding allocates a request per simulated call, so it runs under a permit too. It is
+        // released before the simulation, which takes its own permit into the blocking task.
+        let payload = {
+            let _permit = self.tracing_task_guard().clone().acquire_owned().await;
+            let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
+            parse_simulate_payload(payload, max_blocks)?
+        };
         Ok(EthCall::simulate_v1(self, payload, block_number).await?)
     }
 

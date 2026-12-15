@@ -92,6 +92,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into())
             }
 
+            // Both permits move into the blocking task, so a dropped request does not release
+            // them while the simulation still runs.
+            let tracing_permit =
+                self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
             let permit = self
                 .acquire_owned_blocking_io()
                 .await
@@ -109,6 +113,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
             self.spawn_with_state_at_block(state_at, move |this, db| {
                 let _permit = permit;
+                let _tracing_permit = tracing_permit;
                 let state_provider = db.db.into_inner().into_inner().0;
                 let mut db = CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
                     (&state_provider).into_evm_state_provider(),
