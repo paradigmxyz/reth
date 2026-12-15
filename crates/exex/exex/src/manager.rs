@@ -144,13 +144,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
     ) -> Poll<Result<(), PollSendError<ExExNotification<N>>>> {
         // Reverts always go through, even below the finished height.
         if let ExExNotification::ChainCommitted { new } = notification {
-            // A preemptive report may cover this commit. The stream's receipt wakes the
-            // manager to retry once it knows whether the report survived the head check.
+            // A held report isn't confirmed yet, so only the applied height skips commits.
             let tip = new.tip().number();
-            if self.held_height.is_some_and(|height| height.number >= tip) {
-                return Poll::Pending
-            }
-
             if let Some(finished_height) = self.finished_height &&
                 finished_height.number >= tip
             {
@@ -1695,37 +1690,43 @@ mod tests {
         Ok(())
     }
 
-    /// A headless ExEx can report its checkpoint before the node catches up. Its first
-    /// notification must start after that checkpoint in either order.
+    // A headless ExEx can report its checkpoint before first polling its stream. The report is
+    // held until that poll, and commits it covers are still delivered meanwhile.
     #[reth_concurrency::test]
-    async fn headless_stream_skips_previously_reported_commits() -> eyre::Result<()> {
-        for already_known in [true, false] {
-            let temp_dir = tempfile::tempdir()?;
-            let (mut manager, events, mut notifications) =
-                single_exex_manager(Wal::new(temp_dir.path())?);
-            let handle = manager.handle();
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            let updates = canonical_notifications(2);
-            let checkpoint = updates[0].tip();
-            if already_known {
-                manager.provider.add_header(checkpoint.hash(), checkpoint.clone_header());
-            }
-            events.send(ExExEvent::FinishedHeight(checkpoint.num_hash()))?;
-            assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
-
-            if !already_known {
-                manager.provider.add_header(checkpoint.hash(), checkpoint.clone_header());
-            }
-            for update in &updates {
-                handle.send(ExExNotificationSource::Pipeline, update.clone().into())?;
-            }
-            assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
-
-            // Polling the stream must wake the manager even without any further notifications.
-            spawn(manager);
-            let first = timeout(Duration::from_secs(10), notifications.try_next()).await??;
-            assert_eq!(first, Some(updates[1].clone().into()));
+    async fn headless_report_applies_after_first_poll() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, mut notifications) =
+            single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let updates = canonical_notifications(2);
+        let checkpoint = updates[0].tip().num_hash();
+        events.send(ExExEvent::FinishedHeight(checkpoint))?;
+        for update in &updates {
+            manager.handle().send(ExExNotificationSource::Pipeline, update.clone().into())?;
         }
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(updates[0].clone().into()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.exex_handles[0].finished_height, Some(checkpoint));
+        Ok(())
+    }
+
+    // An ExEx that drops its stream before polling it must surface the closed channel, even
+    // while its report is held.
+    #[reth_concurrency::test]
+    async fn closed_stream_with_held_report_errors() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, notifications) = single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let update = canonical_notifications(1).remove(0);
+        events.send(ExExEvent::FinishedHeight(update.tip().num_hash()))?;
+        manager.handle().send(ExExNotificationSource::Pipeline, update.into())?;
+        drop(notifications);
+        assert!(matches!(Pin::new(&mut manager).poll(&mut cx), Poll::Ready(Err(_))));
         Ok(())
     }
 
