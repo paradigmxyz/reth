@@ -757,6 +757,36 @@ fn lost_session_is_reestablished() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn requests_on_a_lost_session_are_sent_again() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    // Node 1 restarts with the same key and record: it lost the session.
+    let key = net.nodes[1].key;
+    let enr = net.nodes[1].enr();
+    net.nodes[1] = TestNode::with_enr(key, enr, b, false);
+    // Two requests go out on the old session before node 1's challenge arrives.
+    net.unreachable.insert(a);
+    let start = net.log.len();
+    let mut first = net.ping(0, 1);
+    let mut second = net.ping(0, 1);
+    let mut challenge = net.log[start..]
+        .iter()
+        .find(|sent| sent.description.label == "WHOAREYOU")
+        .unwrap()
+        .bytes
+        .clone();
+    net.unreachable.clear();
+    net.deliver(b, a, &mut challenge);
+    net.run();
+    assert_eq!(first.try_recv().unwrap().unwrap().recipient, a);
+    assert_eq!(second.try_recv().unwrap().unwrap().recipient, a);
+    assert!(net.nodes[0].service.requests.is_empty());
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn whoareyou_is_answered_once() {
     let mut net = Net::new(2);
     net.unreachable.insert(net.nodes[1].addr);

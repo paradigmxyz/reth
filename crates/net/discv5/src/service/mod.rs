@@ -39,6 +39,7 @@ use secp256k1::{PublicKey, SecretKey};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    iter,
     net::{IpAddr, SocketAddr},
     ops::Range,
     sync::{
@@ -528,14 +529,26 @@ impl Service {
         trace!(target: "net::discv5", node_id = %key.0, %src, "sent handshake");
         let peer = Peer::new(session, mask, enr, ConnectionDirection::Outgoing, now);
         self.insert_session(key, peer);
-        if let Some(handshake) = self.handshakes.remove(&key) {
-            // The challenge may name an older packet than the one that started the handshake,
-            // e.g. a resent pending challenge. That request is still waiting then.
-            if handshake.request != id {
-                self.send_request(now, handshake.request);
-            }
-            for queued in handshake.queued {
-                self.send_request(now, queued);
+        // The node cannot read what was sent on a session it lost, so every other request to it
+        // goes out again on the new one: those waiting for this handshake first, in order. The
+        // challenge may name an older packet than the one that started the handshake, e.g. a
+        // resent pending challenge, and that starter is still waiting then.
+        let waiting = self
+            .handshakes
+            .remove(&key)
+            .map(|handshake| {
+                iter::once(handshake.request).chain(handshake.queued).collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let sent = self
+            .requests
+            .iter()
+            .filter(|(other, request)| request.contact.key() == key && !waiting.contains(other))
+            .map(|(other, _)| *other)
+            .collect::<Vec<_>>();
+        for other in waiting.into_iter().chain(sent) {
+            if other != id {
+                self.send_request(now, other);
             }
         }
     }
