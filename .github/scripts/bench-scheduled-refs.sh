@@ -36,6 +36,22 @@ REPO="${GITHUB_REPOSITORY:-paradigmxyz/reth}"
 
 echo "Mode: $MODE, Force: $FORCE"
 
+# Retries a command on transient GitHub failures (such as a 403 or 5xx from
+# git fetch or the API), waiting 10s, then 20s, between three attempts.
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      echo "::warning::Attempt $attempt failed: $*; retrying in $((attempt * 10))s" >&2
+      sleep $((attempt * 10))
+    fi
+  done
+  return 1
+}
+
 # ==========================================================================
 # Hourly mode: compare origin/main HEAD vs HEAD~1
 # ==========================================================================
@@ -43,7 +59,7 @@ if [ "$MODE" = "hourly" ]; then
 
   # --- Step 1: Resolve feature ref from git ---
   echo "::group::Resolving hourly refs from git"
-  git fetch origin main --depth=2 --quiet
+  retry git fetch origin main --depth=2 --quiet
   FEATURE_REF=$(git rev-parse origin/main)
   echo "Feature (HEAD): $FEATURE_REF"
   echo "::endgroup::"
@@ -51,7 +67,7 @@ if [ "$MODE" = "hourly" ]; then
   # --- Step 2: Check for in-progress sibling runs ---
   echo "::group::Checking for in-progress sibling runs"
   CURRENT_RUN_ID="${GITHUB_RUN_ID:-0}"
-  IN_PROGRESS=$(gh run list \
+  IN_PROGRESS=$(retry gh run list \
     -R "$REPO" \
     --workflow=bench-scheduled.yml \
     --status=in_progress \
@@ -72,7 +88,7 @@ if [ "$MODE" = "hourly" ]; then
 
   # --- Step 3: Read last successful feature ref from Actions artifacts ---
   echo "::group::Reading persisted state"
-  LAST_FEATURE_REF=$(bash "$(dirname "$0")/bench-state.sh" "$REPO" hourly)
+  LAST_FEATURE_REF=$(retry bash "$(dirname "$0")/bench-state.sh" "$REPO" hourly)
   echo "Previous feature ref: ${LAST_FEATURE_REF:-none}"
   echo "::endgroup::"
 
@@ -124,7 +140,7 @@ if [ "$MODE" = "release" ]; then
   # --- Step 1: Resolve feature ref from latest nightly Docker build ---
   echo "::group::Querying latest nightly docker build"
   # Filter client-side: the API's event/status filters can return stale runs.
-  RUNS_JSON=$(gh run list \
+  RUNS_JSON=$(retry gh run list \
     -R "$REPO" \
     --workflow=docker.yml \
     --limit 200 \
@@ -172,7 +188,7 @@ if [ "$MODE" = "release" ]; then
 
   # --- Step 3: Read last successful feature ref from Actions artifacts ---
   echo "::group::Reading persisted state"
-  LAST_FEATURE_REF=$(bash "$(dirname "$0")/bench-state.sh" "$REPO" release)
+  LAST_FEATURE_REF=$(retry bash "$(dirname "$0")/bench-state.sh" "$REPO" release)
   echo "Previous feature ref: ${LAST_FEATURE_REF:-none}"
   echo "::endgroup::"
 
@@ -217,7 +233,7 @@ fi
 echo "::group::Querying latest nightly docker build"
 
 # Filter client-side: the API's event/status filters can return stale runs.
-RUNS_JSON=$(gh run list \
+RUNS_JSON=$(retry gh run list \
   -R "$REPO" \
   --workflow=docker.yml \
   --limit 200 \
@@ -262,7 +278,7 @@ echo "::endgroup::"
 
 # --- Step 3: Read last successful feature ref from Actions artifacts ---
 echo "::group::Reading persisted state"
-LAST_FEATURE_REF=$(bash "$(dirname "$0")/bench-state.sh" "$REPO" nightly)
+LAST_FEATURE_REF=$(retry bash "$(dirname "$0")/bench-state.sh" "$REPO" nightly)
   echo "Previous feature ref: ${LAST_FEATURE_REF:-none}"
 echo "::endgroup::"
 
