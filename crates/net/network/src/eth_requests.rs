@@ -888,15 +888,16 @@ impl StateRangeRequests {
     }
 
     /// Drops waiting requests whose peer has gone, and the queued roots left without any, except
-    /// the front one, which is being rebuilt.
+    /// the one being rebuilt.
     fn remove_abandoned_rebuilds(&mut self) {
         for (_, waiting) in &mut self.rebuilds {
             waiting.retain(|incoming| !incoming.response.is_closed());
         }
+        let rebuilding = self.rebuild.is_some();
         let mut index = 0;
         self.rebuilds.retain(|(_, waiting)| {
             index += 1;
-            index == 1 || !waiting.is_empty()
+            (rebuilding && index == 1) || !waiting.is_empty()
         });
     }
 
@@ -935,6 +936,7 @@ impl StateRangeRequests {
                     }
                 }
             }
+            self.remove_abandoned_rebuilds();
             let Some(&(root_hash, _)) = self.rebuilds.front() else { return };
             let client = client.clone();
             let span = Span::current();
@@ -2264,6 +2266,7 @@ mod tests {
         assert!(refused.iter_mut().all(|rx| rx.try_recv() == Ok(Ok(empty_account_range()))));
 
         // Roots whose peers have gone make room, except the front one, which is being rebuilt.
+        requests.rebuild = Some(reth_concurrency::_async::spawn(futures::future::pending()));
         waiting.drain(..2);
         waiting.truncate(1);
         let mut admitted = wait(&mut requests, 0xfe, 0xfe);
@@ -2275,7 +2278,8 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn released_rebuild_waiters_queue_behind_older_requests() {
+    async fn finished_rebuild_queues_waiters_and_skips_abandoned_roots() {
+        let provider = MockEthProvider::default();
         let mut requests = StateRangeRequests::default();
         let metrics = EthRequestHandlerMetrics::default();
         let incoming = |peer: u8| {
@@ -2296,22 +2300,40 @@ mod tests {
         requests.queue.push_back(queued);
         let (released, _released) = incoming(2);
         requests.rebuilds.push_back((B256::ZERO, vec![released]));
+        // The next root's waiters have all gone, so only the one after it is rebuilt.
+        let (abandoned, live) = (B256::repeat_byte(0xa1), B256::repeat_byte(0xa2));
+        let (abandoning, gone) = incoming(3);
+        drop(gone);
+        let (waiting, _waiting) = incoming(4);
+        for (root, incoming) in [(abandoned, abandoning), (live, waiting)] {
+            provider.set_snap_state_unbuilt(root);
+            requests.rebuilds.push_back((root, vec![incoming]));
+        }
         let rebuild = reth_concurrency::_async::spawn(async { true });
         while !rebuild.is_finished() {
             tokio::task::yield_now().await;
         }
         requests.rebuild = Some(rebuild);
 
-        std::future::poll_fn(|cx| {
-            requests.poll_rebuild(cx, &MockEthProvider::default(), &metrics);
-            Poll::Ready(())
-        })
-        .await;
+        reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                requests.poll_rebuild(cx, &provider, &metrics);
+                if requests.rebuild.is_none() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("rebuilds must finish");
         assert!(requests.tasks.is_empty());
         assert_eq!(
             requests.queue.iter().map(|queued| queued.peer_id).collect::<Vec<_>>(),
-            [PeerId::repeat_byte(1), PeerId::repeat_byte(2)]
+            [1, 2, 4].map(PeerId::repeat_byte)
         );
+        assert_eq!(provider.snap_state_rebuilds(), [live]);
     }
 
     #[reth_concurrency::test]
