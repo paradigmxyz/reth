@@ -451,9 +451,9 @@ fn record_at(key: &SecretKey, socket: SocketAddr) -> Enr<SecretKey> {
     builder.build(key).unwrap()
 }
 
-/// Puts [`MAX_LIVENESS_PINGS`] liveness pings to sockets nobody listens on in flight on `node`.
-fn fill_liveness_pings(net: &mut Net, node: usize) {
-    for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
+/// Puts [`MAX_PROOF_PINGS`] capped proof pings to sockets nobody listens on in flight on `node`.
+fn fill_proof_pings(net: &mut Net, node: usize) {
+    for port in 40000..40000 + MAX_PROOF_PINGS as u16 {
         let enr = record_at(
             &SecretKey::new(&mut rand::rng()),
             SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -462,7 +462,7 @@ fn fill_liveness_pings(net: &mut Net, node: usize) {
         net.nodes[node].service.start_request(
             net.now,
             contact,
-            RequestKind::Ping { callback: None, liveness: true },
+            RequestKind::Ping { callback: None, capped: true },
         );
     }
     net.run();
@@ -470,7 +470,7 @@ fn fill_liveness_pings(net: &mut Net, node: usize) {
 
 /// Returns a net of two dual-stack nodes, node 1's id and its IPv4 and IPv6 sockets. Node 0 holds a
 /// session with node 1 on IPv4 whose record prefers IPv6, but node 1 is not a member of its table,
-/// and node 0 has [`MAX_LIVENESS_PINGS`] liveness pings in flight.
+/// and node 0 has [`MAX_PROOF_PINGS`] proof pings in flight.
 fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr, SocketAddr) {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
@@ -492,7 +492,7 @@ fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr,
     net.advance(REQUEST_TIMEOUT);
     net.unreachable.remove(&v6);
 
-    fill_liveness_pings(&mut net, 0);
+    fill_proof_pings(&mut net, 0);
     (net, id, v4, v6)
 }
 
@@ -1331,9 +1331,9 @@ fn incoming_node_is_pinged_despite_a_request_to_its_old_socket() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn liveness_pings_are_capped() {
+fn proof_pings_are_capped() {
     let mut net = Net::new(3);
-    fill_liveness_pings(&mut net, 0);
+    fill_proof_pings(&mut net, 0);
 
     // The pings in flight use up the cap, so the node that contacts us is not pinged.
     let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
@@ -1373,13 +1373,13 @@ fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
+fn dual_stack_node_is_proven_despite_a_full_proof_ping_cap() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
     let v6 = net.nodes[1].addr6.unwrap();
     // Node 1 holds node 0 already, so it does not ping node 0 back.
     net.nodes[1].insert_connected(net.nodes[0].enr());
-    fill_liveness_pings(&mut net, 0);
+    fill_proof_pings(&mut net, 0);
     let (callback, mut record) = oneshot::channel();
     let command = Command::RequestEnr {
         node_id: id,
@@ -1398,17 +1398,17 @@ fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn dual_stack_proof_ping_after_a_liveness_ping_is_capped() {
+fn dual_stack_proof_ping_after_a_proof_ping_is_capped() {
     let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node_and_full_cap();
     assert_eq!(net.nodes[0].table_status(id), None);
 
-    // The liveness ping is answered from the other socket with the cap used up.
+    // The proof ping is answered from the other socket with the cap used up.
     let contact =
         Contact::from_enr(net.nodes[0].service.ip_mode, record_at(&net.nodes[1].key, v4)).unwrap();
     net.nodes[0].service.start_request(
         net.now,
         contact,
-        RequestKind::Ping { callback: None, liveness: true },
+        RequestKind::Ping { callback: None, capped: true },
     );
     net.run();
     assert_eq!(net.nodes[0].table_status(id), None);

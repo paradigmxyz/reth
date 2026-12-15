@@ -2,7 +2,7 @@
 //!
 //! `ping_pong` measures a request round trip over an established session, i.e. the per-packet
 //! cost of the service on top of the codec. `handshake` measures a PING to a node without a
-//! session: random packet, WHOAREYOU, handshake, PONG and the responder's liveness PING.
+//! session: random packet, WHOAREYOU, handshake, PONG and the responder's proof PING.
 
 #![allow(missing_docs)]
 

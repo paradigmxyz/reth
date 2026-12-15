@@ -76,11 +76,11 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of liveness pings in flight: pings that let a node that is not a connected
+/// Maximum number of capped proof pings in flight. A proof ping lets a node that is not a connected
 /// member prove its endpoint, after it contacted us or answered from its other socket. Nodes
-/// beyond it are not pinged, so that a flood of handshakes leaves the request slots to lookups and
-/// table pings.
-pub(crate) const MAX_LIVENESS_PINGS: usize = 64;
+/// beyond the cap are not pinged, so that a flood of handshakes leaves the request slots to
+/// lookups and table pings.
+pub(crate) const MAX_PROOF_PINGS: usize = 64;
 
 /// Maximum number of requests waiting for the handshake with one node.
 pub(crate) const MAX_QUEUED_REQUESTS: usize = 16;
@@ -320,11 +320,7 @@ impl Service {
         match command {
             Command::Ping { enr, callback } => match Contact::from_enr(self.ip_mode, enr) {
                 Some(contact) => {
-                    self.start_request(
-                        now,
-                        contact,
-                        RequestKind::Ping { callback, liveness: false },
-                    );
+                    self.start_request(now, contact, RequestKind::Ping { callback, capped: false });
                 }
                 None => respond(callback, Err(RequestError::NotContactable)),
             },
@@ -791,7 +787,7 @@ impl Service {
         };
         let key = contact.key();
         // Only the record the application asked for is not asked for again.
-        let liveness = !matches!(purpose, FindNodePurpose::RequestEnr(_));
+        let capped = !matches!(purpose, FindNodePurpose::RequestEnr(_));
         match purpose {
             FindNodePurpose::Query(query_id) => {
                 if let Some(query) = self.queries.get_mut(&query_id) {
@@ -815,7 +811,7 @@ impl Service {
                 }
             }
         }
-        self.on_proven(now, key, liveness);
+        self.on_proven(now, key, capped);
     }
 
     /// Answers FINDNODE with up to [`QUERY_RESULTS`] records in at most [`MAX_NODES_PACKETS`]
@@ -898,7 +894,7 @@ impl Service {
     fn on_established(&mut self, now: Instant, key: PeerKey) {
         let Some(peer) = self.sessions.peek(&key) else { return };
         let direction = peer.direction;
-        let liveness = (direction == ConnectionDirection::Incoming)
+        let unproven = (direction == ConnectionDirection::Incoming)
             .then(|| peer.enr.clone())
             .flatten()
             .filter(|enr| self.ip_mode.advertises(enr, key.1));
@@ -908,7 +904,7 @@ impl Service {
             votes.on_incoming_session(key.1.is_ipv4());
         }
         self.announce(key);
-        if let Some(enr) = liveness &&
+        if let Some(enr) = unproven &&
             !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
@@ -937,9 +933,9 @@ impl Service {
     /// Inserts or marks connected a node that answered our request, if its record advertises
     /// the socket it answered from and requests go to that socket. A node that answered from
     /// another socket its record advertises is pinged on the socket requests go to instead.
-    /// Nothing to do for a node that is a connected member already. `liveness` is whether that
-    /// ping is a liveness ping: always, unless the application asked for the node's record.
-    fn on_proven(&mut self, now: Instant, key: PeerKey, liveness: bool) {
+    /// Nothing to do for a node that is a connected member already. `capped` is whether that ping
+    /// is capped: always, unless the application asked for the node's record.
+    fn on_proven(&mut self, now: Instant, key: PeerKey, capped: bool) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
@@ -951,7 +947,7 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_proof_ping(now, contact, liveness);
+                self.start_proof_ping(now, contact, capped);
             }
             return
         }
@@ -1016,7 +1012,7 @@ impl Service {
     fn on_vote(&mut self, now: Instant, key: PeerKey, recipient: SocketAddr) {
         let Some(peer) = self.votes.as_ref().and_then(|_| self.sessions.peek(&key)) else { return };
         // Only a connected member on a session we initiated votes. A node that contacted us chose
-        // its own identity and socket, and answering the liveness ping does not change that.
+        // its own identity and socket, and answering the proof ping does not change that.
         let trusted = peer.direction == ConnectionDirection::Outgoing &&
             self.table_status(key.0).is_some_and(|status| status.is_connected());
         let Some(votes) = &mut self.votes else { return };
@@ -1404,25 +1400,25 @@ impl Service {
             .and_then(|bucket| bucket.get(key))
             .map(|node| node.value.clone());
         if let Some(contact) = enr.and_then(|enr| Contact::from_enr(self.ip_mode, enr)) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness: false });
+            self.start_request(now, contact, RequestKind::Ping { callback: None, capped: false });
         }
     }
 
     /// Pings a node that is not a connected member so that it can prove the socket requests to
     /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well. A `liveness` ping is also skipped if [`MAX_LIVENESS_PINGS`] of them are in flight.
-    /// Only the ping to a node whose record the application asked for is not one, because nothing
+    /// as well. A `capped` ping is also skipped if [`MAX_PROOF_PINGS`] of them are in flight. Only
+    /// the ping to a node whose record the application asked for is not capped, because nothing
     /// asks for that record again.
-    fn start_proof_ping(&mut self, now: Instant, contact: Contact, liveness: bool) {
-        let mut liveness_pings = 0;
+    fn start_proof_ping(&mut self, now: Instant, contact: Contact, capped: bool) {
+        let mut capped_pings = 0;
         let mut asked = false;
         for request in self.requests.values() {
             asked |= request.contact.key() == contact.key();
-            liveness_pings +=
-                usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
+            capped_pings +=
+                usize::from(matches!(request.kind, RequestKind::Ping { capped: true, .. }));
         }
-        if !asked && (!liveness || liveness_pings < MAX_LIVENESS_PINGS) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness });
+        if !asked && (!capped || capped_pings < MAX_PROOF_PINGS) {
+            self.start_request(now, contact, RequestKind::Ping { callback: None, capped });
         }
     }
 
@@ -1580,8 +1576,8 @@ impl Outbox {
 /// A command from the [`Discv5`](crate::Discv5) handle.
 #[derive(Debug)]
 pub enum Command {
-    /// Pings a node. Without a callback this is a liveness ping: a node that answers from the
-    /// socket its record advertises enters the routing table.
+    /// Pings a node. A node that answers from the socket its record advertises enters the
+    /// routing table, with or without a callback.
     Ping {
         /// The node.
         enr: Enr<SecretKey>,
@@ -1863,8 +1859,8 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
-        /// Whether the ping counts against [`MAX_LIVENESS_PINGS`].
-        liveness: bool,
+        /// Whether the ping is a proof ping that counts against [`MAX_PROOF_PINGS`].
+        capped: bool,
     },
     FindNode {
         distances: Distances,
