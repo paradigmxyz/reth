@@ -113,6 +113,13 @@ const MAX_QUEUED_STATE_RANGE_REQUESTS: usize = 16;
 /// wait takes only a fraction of it. A slot is otherwise spent on a response nobody awaits.
 const STATE_RANGE_REQUEST_QUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long a `snap/2` range request may wait for its root to be rebuilt before it is answered
+/// empty.
+///
+/// A rebuild takes a few seconds, so this leaves room to wait behind a couple of others while
+/// staying under the 20 seconds requesters such as reth allow a peer they haven't measured yet.
+const STATE_RANGE_REBUILD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Upper bound on the headers reserved once the first requested header resolves.
 ///
 /// Header responses are bound by [`MAX_HEADERS_SERVE`] rather than by size, so a full batch reaches
@@ -863,7 +870,7 @@ impl StateRangeRequests {
         incoming: IncomingStateRangeRequest,
         metrics: &EthRequestHandlerMetrics,
     ) {
-        self.remove_abandoned_rebuilds();
+        self.remove_stale_rebuilds(metrics);
         let root_hash = incoming.request.root_hash();
         let queued = self.rebuilds.iter().position(|(root, _)| *root == root_hash);
         if self
@@ -887,11 +894,21 @@ impl StateRangeRequests {
         }
     }
 
-    /// Drops waiting requests whose peer has gone, and the queued roots left without any, except
-    /// the one being rebuilt.
-    fn remove_abandoned_rebuilds(&mut self) {
+    /// Drops waiting requests whose peer has gone, answers empty those that waited longer than
+    /// [`STATE_RANGE_REBUILD_TIMEOUT`], and drops the queued roots left without any, except the one
+    /// being rebuilt.
+    fn remove_stale_rebuilds(&mut self, metrics: &EthRequestHandlerMetrics) {
         for (_, waiting) in &mut self.rebuilds {
-            waiting.retain(|incoming| !incoming.response.is_closed());
+            for incoming in std::mem::take(waiting) {
+                if incoming.response.is_closed() {
+                    continue
+                }
+                if incoming.rebuild_timed_out() {
+                    incoming.reply_empty(metrics);
+                } else {
+                    waiting.push(incoming);
+                }
+            }
         }
         let rebuilding = self.rebuild.is_some();
         let mut index = 0;
@@ -905,7 +922,7 @@ impl StateRangeRequests {
     /// finishes.
     ///
     /// Its waiting requests are queued like new ones that find no free slot, or answered empty if
-    /// it failed.
+    /// it failed or they waited longer than [`STATE_RANGE_REBUILD_TIMEOUT`].
     fn poll_rebuild<C>(
         &mut self,
         cx: &mut Context<'_>,
@@ -926,7 +943,7 @@ impl StateRangeRequests {
                 let waiting = self.rebuilds.pop_front().map(|(_, waiting)| waiting);
                 for incoming in waiting.into_iter().flatten() {
                     // Queued rather than started, so older queued requests take free slots first.
-                    if rebuilt {
+                    if rebuilt && !incoming.rebuild_timed_out() {
                         self.enqueue(
                             IncomingStateRangeRequest { received: Instant::now(), ..incoming },
                             metrics,
@@ -936,7 +953,7 @@ impl StateRangeRequests {
                     }
                 }
             }
-            self.remove_abandoned_rebuilds();
+            self.remove_stale_rebuilds(metrics);
             let Some(&(root_hash, _)) = self.rebuilds.front() else { return };
             let client = client.clone();
             let span = Span::current();
@@ -1054,11 +1071,17 @@ struct IncomingStateRangeRequest {
     request: StateRangeRequest,
     /// Channel the response is sent on.
     response: oneshot::Sender<RequestResult<SnapResponse>>,
-    /// When the request arrived, which bounds how long it may wait in the queue.
+    /// When the request arrived, or left the rebuild queue, which bounds how long it may wait.
     received: Instant,
 }
 
 impl IncomingStateRangeRequest {
+    /// Returns whether the request has waited longer than [`STATE_RANGE_REBUILD_TIMEOUT`] since
+    /// it arrived.
+    fn rebuild_timed_out(&self) -> bool {
+        self.received.elapsed() >= STATE_RANGE_REBUILD_TIMEOUT
+    }
+
     /// Answers the request empty without serving it.
     fn reply_empty(self, metrics: &EthRequestHandlerMetrics) {
         metrics.snap_state_range_requests_unserved_total.increment(1);
@@ -2278,7 +2301,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn finished_rebuild_queues_waiters_and_skips_abandoned_roots() {
+    async fn finished_rebuild_queues_waiters_and_skips_stale_roots() {
         let provider = MockEthProvider::default();
         let mut requests = StateRangeRequests::default();
         let metrics = EthRequestHandlerMetrics::default();
@@ -2299,13 +2322,22 @@ mod tests {
         let (queued, _queued) = incoming(1);
         requests.queue.push_back(queued);
         let (released, _released) = incoming(2);
-        requests.rebuilds.push_back((B256::ZERO, vec![released]));
-        // The next root's waiters have all gone, so only the one after it is rebuilt.
-        let (abandoned, live) = (B256::repeat_byte(0xa1), B256::repeat_byte(0xa2));
+        // A waiter that outlasted its rebuild deadline is answered empty instead.
+        let expired = |peer| {
+            let (request, rx) = incoming(peer);
+            let received = Instant::now() - STATE_RANGE_REBUILD_TIMEOUT;
+            (IncomingStateRangeRequest { received, ..request }, rx)
+        };
+        let (late, mut late_rx) = expired(5);
+        requests.rebuilds.push_back((B256::ZERO, vec![released, late]));
+        // The next roots' waiters have gone or expired, so only the one after them is rebuilt.
+        let (abandoned, stale, live) =
+            (B256::repeat_byte(0xa1), B256::repeat_byte(0xa3), B256::repeat_byte(0xa2));
         let (abandoning, gone) = incoming(3);
         drop(gone);
+        let (outlasting, mut outlasting_rx) = expired(6);
         let (waiting, _waiting) = incoming(4);
-        for (root, incoming) in [(abandoned, abandoning), (live, waiting)] {
+        for (root, incoming) in [(abandoned, abandoning), (stale, outlasting), (live, waiting)] {
             provider.set_snap_state_unbuilt(root);
             requests.rebuilds.push_back((root, vec![incoming]));
         }
@@ -2334,6 +2366,8 @@ mod tests {
             [1, 2, 4].map(PeerId::repeat_byte)
         );
         assert_eq!(provider.snap_state_rebuilds(), [live]);
+        assert_eq!(late_rx.try_recv(), Ok(Ok(empty_account_range())));
+        assert_eq!(outlasting_rx.try_recv(), Ok(Ok(empty_account_range())));
     }
 
     #[reth_concurrency::test]
