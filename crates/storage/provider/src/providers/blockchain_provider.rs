@@ -191,13 +191,14 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
                 block_hash
             }
         };
-        // Peers choose the root, so its reverts stay out of the cache the engine shares.
+        // Peers choose the root, so its reverts go to a bounded cache, not the one the engine
+        // shares.
         Ok(Some(Box::new(HistoricalStateRangeView {
             provider: provider.into_overlay_provider(
                 self.database
                     .overlay_manager()
                     .overlay_builder(block_hash)
-                    .without_trie_revert_caching(),
+                    .with_bounded_trie_revert_caching(),
             ),
         })))
     }
