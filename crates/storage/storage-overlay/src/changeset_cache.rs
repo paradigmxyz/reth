@@ -495,8 +495,8 @@ impl ChangesetCache {
         Ok(accumulated_reverts)
     }
 
-    /// Returns the reverts of `range` ending at `finish` from the bounded set, or extends a
-    /// retained prefix by blocks the engine holds or at most `max_extension` others.
+    /// Returns the reverts of `range` ending at `finish` from the bounded set or the engine's, or
+    /// extends a retained prefix by blocks the engine holds or at most `max_extension` others.
     pub(crate) fn cached_bounded_range<N, P>(
         &self,
         provider: &P,
@@ -520,34 +520,33 @@ impl ChangesetCache {
         if let Some(accumulated_reverts) = self.bounded_ranges.lock().ranges.get(&key) {
             return Ok(Some(Arc::clone(accumulated_reverts)))
         }
+        let shared = self.inner.read().get(&key);
+        if let Some(accumulated_reverts) = shared {
+            self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
+            return Ok(Some(accumulated_reverts))
+        }
         // Persistence moves `finish` past a retained range, so extend it by the newly persisted
         // blocks rather than rewinding every block of the range again.
         let Some((older_key, older)) = self.bounded_prefix(provider, range)? else {
             return Ok(None)
         };
-        // The engine may already hold the whole range, which saves extending the prefix.
-        let shared = self.inner.read().get(&key);
-        let accumulated_reverts = if let Some(accumulated_reverts) = shared {
-            accumulated_reverts
-        } else {
-            // The engine retains recently persisted blocks, so only a suffix it lacks is bounded.
-            let suffix_blocks = (older_key.end_block + 1)..=*range.end();
-            let suffix =
-                match self.get_cached_range(provider, suffix_blocks.clone(), finish.hash, false)? {
-                    Some(suffix) => suffix,
-                    None if *range.end() - older_key.end_block > max_extension => return Ok(None),
-                    None => self.get_or_compute_range(
-                        provider,
-                        suffix_blocks,
-                        partial_state_trie,
-                        finish,
-                        false,
-                        finish_builder,
-                    )?,
-                };
-            // `merge_slice` gives precedence to earlier items, so pass the older range first.
-            Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]))
-        };
+        // The engine retains recently persisted blocks, so only a suffix it lacks is bounded.
+        let suffix_blocks = (older_key.end_block + 1)..=*range.end();
+        let suffix =
+            match self.get_cached_range(provider, suffix_blocks.clone(), finish.hash, false)? {
+                Some(suffix) => suffix,
+                None if *range.end() - older_key.end_block > max_extension => return Ok(None),
+                None => self.get_or_compute_range(
+                    provider,
+                    suffix_blocks,
+                    partial_state_trie,
+                    finish,
+                    false,
+                    finish_builder,
+                )?,
+            };
+        // `merge_slice` gives precedence to earlier items, so pass the older range first.
+        let accumulated_reverts = Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]));
         let mut bounded_ranges = self.bounded_ranges.lock();
         bounded_ranges.remove(&older_key);
         bounded_ranges.insert(key, Arc::clone(&accumulated_reverts));
@@ -2130,6 +2129,9 @@ mod tests {
             })
             .unwrap();
         assert!(Arc::ptr_eq(&reused, &shared));
+        // It's pinned even when no prefix of it is retained.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        assert!(pin(0).is_some_and(|pinned| Arc::ptr_eq(&pinned, &shared)));
 
         // An overlay built with bounded caching retains the reverts it computes there.
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
