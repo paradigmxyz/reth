@@ -943,9 +943,10 @@ impl Service {
 
     /// Inserts or marks connected a node that answered our request, if its record advertises
     /// the socket it answered from and requests go to that socket. A node that answered from
-    /// another socket its record advertises is pinged on the socket requests go to instead.
-    /// Nothing to do for a node that is a connected member already. `capped` is whether that ping
-    /// is capped: always, unless the application asked for the node's record.
+    /// another socket its record advertises is pinged on the socket requests go to instead, unless
+    /// it is a member the table contacts on the socket it answered from, which is marked
+    /// connected. Nothing to do for a node that is a connected member already. `capped` is whether
+    /// that ping is capped: always, unless the application asked for the node's record.
     fn on_proven(&mut self, now: Instant, key: PeerKey, capped: bool) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
@@ -955,6 +956,12 @@ impl Service {
             return
         };
         if self.ip_mode.get_contactable_addr(enr) != Some(key.1) {
+            // A member the table contacts on this socket is alive, whatever socket a newer record
+            // of it prefers.
+            if self.set_table_state(key, ConnectionState::Connected) {
+                self.schedule_ping(now, key.0);
+                return
+            }
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
@@ -1258,19 +1265,7 @@ impl Service {
         self.fail_request(now, id, RequestError::Timeout);
         // The session stays: a lost packet does not mean the node lost the session, and if it
         // did, it answers our next message with a WHOAREYOU.
-        // A request to another socket than the one the table holds, e.g. the socket of a stale
-        // record a lookup returned, says nothing about the member or pending node.
-        let k = kbucket_key(key.0);
-        let mut kbuckets = self.shared.kbuckets.write();
-        let socket = match kbuckets.entry(&k) {
-            Entry::Present(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
-            Entry::Pending(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
-            _ => None,
-        };
-        if socket == Some(key.1) {
-            let result = kbuckets.update_node_status(&k, ConnectionState::Disconnected, None);
-            trace!(target: "net::discv5", node_id = %key.0, ?result, "marked node disconnected");
-        }
+        self.set_table_state(key, ConnectionState::Disconnected);
     }
 
     /// Removes a request. If it started a handshake, the requests waiting for it are sent again
@@ -1466,6 +1461,26 @@ impl Service {
             .get_bucket(&k)
             .and_then(|bucket| bucket.get(&k))
             .map(|n| n.status)
+    }
+
+    /// Sets the connection state of the member or pending node `key.0` if the table contacts it on
+    /// `key.1`, and returns whether it does. A request to another socket than the one the table
+    /// holds, e.g. the socket of a stale record a lookup returned, says nothing about the member
+    /// or pending node.
+    fn set_table_state(&self, key: PeerKey, state: ConnectionState) -> bool {
+        let k = kbucket_key(key.0);
+        let mut kbuckets = self.shared.kbuckets.write();
+        let socket = match kbuckets.entry(&k) {
+            Entry::Present(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            Entry::Pending(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            _ => None,
+        };
+        if socket != Some(key.1) {
+            return false
+        }
+        let result = kbuckets.update_node_status(&k, state, None);
+        trace!(target: "net::discv5", node_id = %key.0, ?state, ?result, "updated node state");
+        true
     }
 
     fn is_contact_banned(&self, contact: &Contact, now: Instant) -> bool {

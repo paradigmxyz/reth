@@ -1493,6 +1493,25 @@ fn dual_stack_proof_ping_after_a_record_refresh_is_capped() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_member_answering_on_its_table_socket_is_connected_again() {
+    let (mut net, id, v4, _) = dual_stack_net_with_unproven_node_and_full_cap();
+    // The table holds an older record of node 1 with only its IPv4 socket, and lost a ping to it.
+    let old = record_at(&net.nodes[1].key, v4);
+    assert_eq!(
+        net.nodes[0].insert(old.clone(), ConnectionState::Disconnected),
+        InsertResult::Inserted
+    );
+
+    // Node 1 answers where the table sends its requests, so it is connected again without the
+    // proof ping to the socket its newer record prefers, which the full cap drops.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+    assert_eq!(net.nodes[0].table_record(id), Some(old));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[0].id();
