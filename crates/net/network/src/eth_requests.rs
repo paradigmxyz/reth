@@ -785,12 +785,10 @@ struct StateRangeRequests {
     queue: VecDeque<IncomingStateRangeRequest>,
     /// Wakes the handler when the oldest queued request times out.
     queue_timeout: Option<Pin<Box<Sleep>>>,
-    /// Roots to rebuild, oldest first, with the requests waiting on each, at most one per peer
-    /// across these and `rebuild`.
-    rebuilds: VecDeque<(B256, Vec<IncomingStateRangeRequest>)>,
-    /// The root being rebuilt, with its waiting requests and the blocking task rebuilding it,
-    /// which returns whether it succeeded.
-    rebuild: Option<(B256, Vec<IncomingStateRangeRequest>, JoinHandle<bool>)>,
+    /// Roots to rebuild, oldest first, with the requests waiting on each, at most one per peer.
+    /// The front one is being rebuilt once it holds the blocking task rebuilding it, which returns
+    /// whether it succeeded.
+    rebuilds: VecDeque<(B256, Vec<IncomingStateRangeRequest>, Option<JoinHandle<bool>>)>,
 }
 
 impl StateRangeRequests {
@@ -874,18 +872,13 @@ impl StateRangeRequests {
     ) {
         self.remove_stale_rebuilds(metrics);
         let root_hash = incoming.request.root_hash();
-        let rebuilding = self.rebuild.as_ref().is_some_and(|(root, ..)| *root == root_hash);
-        let queued = self.rebuilds.iter().position(|(root, _)| *root == root_hash);
-        let peer_waits = self
-            .rebuild
+        let queued = self.rebuilds.iter().position(|(root, ..)| *root == root_hash);
+        if self
+            .rebuilds
             .iter()
-            .map(|(_, waiting, _)| waiting)
-            .chain(self.rebuilds.iter().map(|(_, waiting)| waiting))
-            .flatten()
-            .any(|waiting| waiting.peer_id == incoming.peer_id);
-        let roots = self.rebuilds.len() + usize::from(self.rebuild.is_some());
-        if peer_waits ||
-            (!rebuilding && queued.is_none() && roots >= MAX_QUEUED_STATE_RANGE_REQUESTS)
+            .flat_map(|(_, waiting, _)| waiting)
+            .any(|waiting| waiting.peer_id == incoming.peer_id) ||
+            (queued.is_none() && self.rebuilds.len() >= MAX_QUEUED_STATE_RANGE_REQUESTS)
         {
             debug!(
                 target: "net::snap",
@@ -895,20 +888,16 @@ impl StateRangeRequests {
             );
             return incoming.reply_empty(metrics)
         }
-        if rebuilding && let Some((_, waiting, _)) = &mut self.rebuild {
-            waiting.push(incoming);
-        } else if let Some(index) = queued {
-            self.rebuilds[index].1.push(incoming);
-        } else {
-            self.rebuilds.push_back((root_hash, vec![incoming]));
+        match queued {
+            Some(index) => self.rebuilds[index].1.push(incoming),
+            None => self.rebuilds.push_back((root_hash, vec![incoming], None)),
         }
     }
 
     /// Drops waiting requests whose peer has gone, answers empty those that waited longer than
-    /// [`STATE_RANGE_REBUILD_TIMEOUT`], and drops the queued roots left without any.
+    /// [`STATE_RANGE_REBUILD_TIMEOUT`], and drops the roots left without any, unless being rebuilt.
     fn remove_stale_rebuilds(&mut self, metrics: &EthRequestHandlerMetrics) {
-        let rebuilding = self.rebuild.iter_mut().map(|(_, waiting, _)| waiting);
-        for waiting in rebuilding.chain(self.rebuilds.iter_mut().map(|(_, waiting)| waiting)) {
+        for (_, waiting, _) in &mut self.rebuilds {
             for incoming in std::mem::take(waiting) {
                 if incoming.response.is_closed() {
                     continue
@@ -920,7 +909,7 @@ impl StateRangeRequests {
                 }
             }
         }
-        self.rebuilds.retain(|(_, waiting)| !waiting.is_empty());
+        self.rebuilds.retain(|(_, waiting, task)| task.is_some() || !waiting.is_empty());
     }
 
     /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
@@ -939,7 +928,7 @@ impl StateRangeRequests {
     {
         let mut released = Vec::new();
         loop {
-            if let Some((_, waiting, task)) = &mut self.rebuild {
+            if let Some((_, waiting, Some(task))) = self.rebuilds.front_mut() {
                 let Poll::Ready(result) = Pin::new(task).poll(cx) else { return released };
                 let rebuilt = result.unwrap_or_else(|error| {
                     error!(target: "net::snap", %error, "state range rebuild task failed");
@@ -954,13 +943,14 @@ impl StateRangeRequests {
                         incoming.reply_empty(metrics);
                     }
                 }
-                self.rebuild = None;
+                self.rebuilds.pop_front();
             }
             self.remove_stale_rebuilds(metrics);
-            let Some((root_hash, waiting)) = self.rebuilds.pop_front() else { return released };
+            let Some((root_hash, _, task)) = self.rebuilds.front_mut() else { return released };
+            let root_hash = *root_hash;
             let client = client.clone();
             let span = Span::current();
-            let task = reth_concurrency::_async::task::spawn_blocking(move || {
+            *task = Some(reth_concurrency::_async::task::spawn_blocking(move || {
                 let _guard = span.enter();
                 // Only to build the view's overlay, which rebuilds the root's trie history and
                 // retains it for later requests: the `ZERO..ZERO` range reads a single account.
@@ -978,8 +968,7 @@ impl StateRangeRequests {
                     );
                 }
                 rebuilt.is_ok()
-            });
-            self.rebuild = Some((root_hash, waiting, task));
+            }));
         }
     }
 
@@ -2128,6 +2117,7 @@ mod tests {
                 received: Instant::now(),
                 queued: Instant::now(),
             }],
+            None,
         ));
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
         let answer = reth_concurrency::_async::time::timeout(
@@ -2165,7 +2155,7 @@ mod tests {
         while !rebuild.is_finished() {
             tokio::task::yield_now().await;
         }
-        state_range_requests.rebuild = Some((
+        state_range_requests.rebuilds.push_back((
             B256::ZERO,
             vec![IncomingStateRangeRequest {
                 peer_id: PeerId::repeat_byte(0xfd),
@@ -2174,7 +2164,7 @@ mod tests {
                 received: Instant::now(),
                 queued: Instant::now(),
             }],
-            rebuild,
+            Some(rebuild),
         ));
         let answer = reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
@@ -2360,7 +2350,7 @@ mod tests {
             requests
                 .rebuilds
                 .iter()
-                .map(|(root, waiting)| (*root, waiting.len()))
+                .map(|(root, waiting, _)| (*root, waiting.len()))
                 .collect::<Vec<_>>(),
             std::iter::once((B256::repeat_byte(1), 2))
                 .chain((3..=last).map(|byte| (B256::repeat_byte(byte), 1)))
@@ -2372,9 +2362,7 @@ mod tests {
         assert!(refused.iter_mut().all(|rx| rx.try_recv() == Ok(Ok(empty_account_range()))));
 
         // The root being rebuilt still counts toward the limit.
-        let (root, rebuilding) = requests.rebuilds.pop_front().expect("first root is queued");
-        let task = reth_concurrency::_async::spawn(futures::future::pending());
-        requests.rebuild = Some((root, rebuilding, task));
+        requests.rebuilds[0].2 = Some(reth_concurrency::_async::spawn(futures::future::pending()));
         let mut refused_rx = wait(&mut requests, 0xfd, 0xfd);
         assert_eq!(refused_rx.try_recv(), Ok(Ok(empty_account_range())));
 
@@ -2383,10 +2371,9 @@ mod tests {
         waiting.truncate(1);
         let mut admitted = wait(&mut requests, 0xfe, 0xfe);
         assert_eq!(admitted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        assert_eq!(requests.rebuild.as_ref().map(|(root, ..)| *root), Some(B256::repeat_byte(1)));
         assert_eq!(
-            requests.rebuilds.iter().map(|(root, _)| *root).collect::<Vec<_>>(),
-            [3, 0xfe].map(B256::repeat_byte)
+            requests.rebuilds.iter().map(|(root, ..)| *root).collect::<Vec<_>>(),
+            [1, 3, 0xfe].map(B256::repeat_byte)
         );
     }
 
@@ -2429,20 +2416,20 @@ mod tests {
         let (waiting, _waiting) = incoming(4);
         for (root, incoming) in [(abandoned, abandoning), (stale, outlasting), (live, waiting)] {
             provider.set_snap_state_unbuilt(root);
-            requests.rebuilds.push_back((root, vec![incoming]));
+            requests.rebuilds.push_back((root, vec![incoming], None));
         }
         let rebuild = reth_concurrency::_async::spawn(async { true });
         while !rebuild.is_finished() {
             tokio::task::yield_now().await;
         }
-        requests.rebuild = Some((B256::ZERO, vec![released, late], rebuild));
+        requests.rebuilds.push_front((B256::ZERO, vec![released, late], Some(rebuild)));
 
         let mut released = Vec::new();
         reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 released.extend(requests.poll_rebuild(cx, &provider, &metrics));
-                if requests.rebuild.is_none() {
+                if requests.rebuilds.is_empty() {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
