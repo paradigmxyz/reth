@@ -1381,13 +1381,10 @@ impl Discv4Service {
         if let Some(idx) = self.queued_pings.iter().position(|(queued, _)| {
             queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
         }) {
-            let (queued, queued_reason) = &self.queued_pings[idx];
-            // Prefer the proven port when two bond pings compete for the same peer and IP.
-            if matches!(reason, PingReason::EstablishBond) &&
-                matches!(queued_reason, PingReason::EstablishBond) &&
-                queued.udp_port != node.udp_port &&
-                self.is_proven_endpoint(&node)
-            {
+            let queued_port = self.queued_pings[idx].0.udp_port;
+            // A ping to the proven port supersedes a queued ping to another port of the same peer
+            // and IP, so a lookup to a port advertised in `Neighbours` can't hold back a renewal.
+            if queued_port != node.udp_port && self.is_proven_endpoint(&node) {
                 self.queued_pings.remove(idx);
             } else {
                 return
@@ -3432,6 +3429,27 @@ mod tests {
 
         service.try_ping(renewal, PingReason::RePing);
         assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+    }
+
+    #[reth_concurrency::test]
+    async fn proven_renewal_supersedes_queued_wrong_port_lookup() {
+        let (_, mut service) = create_discv4().await;
+        let renewal = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, renewal);
+        for _ in 0..MAX_NODES_PING - RESERVED_PINGS / 2 {
+            insert_initial_ping(&mut service, rng_record(&mut rand::rng()));
+        }
+
+        // A `Neighbours` record advertises another port for the proven peer.
+        let lookup = renewal.with_udp_port(30304);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.try_ping(lookup, PingReason::Lookup(lookup, ctx));
+        assert_eq!(service.queued_pings.len(), 1);
+
+        service.try_ping(renewal, PingReason::RePing);
+        assert_eq!(service.pending_pings[&renewal.id].node, renewal);
+        assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+        assert!(service.queued_pings.is_empty());
     }
 
     #[reth_concurrency::test]
