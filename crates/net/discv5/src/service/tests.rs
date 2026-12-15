@@ -1508,6 +1508,27 @@ fn record_refresh_is_requested_once_per_node() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn pong_of_a_node_outside_the_table_triggers_no_refresh() {
+    // Node 1 can only become pending in the full bucket, never a member.
+    let mut net = Net::new(1);
+    net.nodes[0].fill_far_bucket(None);
+    let key = net.nodes[0].far_key();
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30002).build(&key).unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 30002));
+    net.nodes.push(TestNode::with_enr(key, enr, addr, false));
+    let old = net.nodes[1].enr();
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+
+    // The PONG reports a newer record than the one node 0 knows.
+    let (callback, mut ping) = oneshot::channel();
+    net.command(0, Command::Ping { enr: old, callback: Some(callback) });
+    assert_eq!(ping.try_recv().unwrap().unwrap().enr_seq, 2);
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).is_none());
+    assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE", "PONG"]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn request_id_is_echoed_byte_for_byte() {
     let mut net = Net::new(2);
     net.connect(0, 1);

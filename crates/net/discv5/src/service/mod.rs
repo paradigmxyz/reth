@@ -731,7 +731,9 @@ impl Service {
                     .peek(&key)
                     .and_then(|peer| peer.enr.as_ref())
                     .is_some_and(|enr| enr.seq() < enr_seq);
-                if outdated {
+                // Only members are refreshed, so refresh requests are bounded by what the table
+                // admits.
+                if outdated && self.table_status(key.0).is_some() {
                     self.refresh_enr(now, key);
                 }
             }
