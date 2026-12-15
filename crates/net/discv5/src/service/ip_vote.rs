@@ -47,7 +47,7 @@ impl IpVotes {
     /// Records the vote of `voter` for `socket` and returns the winning socket of its family, if
     /// there is one.
     ///
-    /// `trusted` votes come from connected table nodes on sessions we initiated. Other votes
+    /// `trusted` votes come from connected table nodes that we contacted first. Other votes
     /// only count while the family lacks [`MIN_VOTES`] votes and `accept_untrusted` is set.
     pub(crate) fn insert(
         &mut self,

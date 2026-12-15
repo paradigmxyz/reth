@@ -729,10 +729,11 @@ impl Service {
             ) => {
                 let Some(request) = self.take_request(now, id, true) else { return };
                 let recipient = canonical(SocketAddr::new(recipient_ip, recipient_port));
-                if let RequestKind::Ping { callback, .. } = request.kind {
+                if let RequestKind::Ping { callback, provoked_by } = request.kind {
                     respond(callback, Ok(Pong { enr_seq, recipient }));
+                    let origin = if provoked_by.is_some() { Origin::Provoked } else { Origin::Own };
+                    self.on_proven(now, key, origin);
                 }
-                self.on_proven(now, key, true);
                 self.on_vote(now, key, recipient);
                 let outdated = self
                     .sessions
@@ -781,7 +782,7 @@ impl Service {
                 {
                     respond(Some(callback), Ok(response.to_vec()));
                 }
-                self.on_proven(now, key, true);
+                self.on_proven(now, key, Origin::Own);
             }
             (_, message) => {
                 trace!(target: "net::discv5", src = %key.1, ?message, "ignoring mismatched response");
@@ -797,8 +798,11 @@ impl Service {
             return
         };
         let key = contact.key();
-        // Only the record the application asked for is not asked for again.
-        let capped = !matches!(purpose, FindNodePurpose::RequestEnr(_));
+        let origin = if matches!(purpose, FindNodePurpose::RequestEnr(_)) {
+            Origin::RecordRequest
+        } else {
+            Origin::Own
+        };
         match purpose {
             FindNodePurpose::Query(query_id) => {
                 if let Some(query) = self.queries.get_mut(&query_id) {
@@ -822,7 +826,7 @@ impl Service {
                 }
             }
         }
-        self.on_proven(now, key, capped);
+        self.on_proven(now, key, origin);
     }
 
     /// Answers FINDNODE with up to [`QUERY_RESULTS`] records in at most [`MAX_NODES_PACKETS`]
@@ -945,9 +949,9 @@ impl Service {
     /// the socket it answered from and requests go to that socket. A node that answered from
     /// another socket its record advertises is pinged on the socket requests go to instead, unless
     /// it is a member the table contacts on the socket it answered from, which is marked
-    /// connected. Nothing to do for a node that is a connected member already. `capped` is whether
-    /// that ping is capped: always, unless the application asked for the node's record.
-    fn on_proven(&mut self, now: Instant, key: PeerKey, capped: bool) {
+    /// connected. Nothing to do for a node that is a connected member already. `origin` is why the
+    /// answered request was sent.
+    fn on_proven(&mut self, now: Instant, key: PeerKey, origin: Origin) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
@@ -965,12 +969,19 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_proof_ping(now, contact, capped.then_some(key.1.ip()));
+                self.start_proof_ping(
+                    now,
+                    contact,
+                    (origin != Origin::RecordRequest).then_some(key.1.ip()),
+                );
             }
             return
         }
         let enr = enr.clone();
-        let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
+        // A node that made us send the ping it answered is incoming, whatever session that ping
+        // ended up on.
+        let mut direction =
+            if origin == Origin::Provoked { ConnectionDirection::Incoming } else { peer.direction };
         let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
         // A ban is recorded before it clears the table, so a node banned while its response was on
@@ -992,6 +1003,12 @@ impl Service {
             );
             return
         }
+        // A member or pending node keeps its direction: answering a later request on a session we
+        // initiated does not turn a node that contacted us into one we found.
+        if let Entry::Present(_, status) | Entry::Pending(_, status) = kbuckets.entry(&k) {
+            direction = status.direction;
+        }
+        let status = NodeStatus { direction, state: ConnectionState::Connected };
         let result = kbuckets.insert_or_update(&k, enr, status, now);
         drop(kbuckets);
         trace!(target: "net::discv5", node_id = %key.0, ?result, "node proved its endpoint");
@@ -1028,11 +1045,13 @@ impl Service {
 
     /// Records the external address a PONG reports and updates the local ENR if it wins.
     fn on_vote(&mut self, now: Instant, key: PeerKey, recipient: SocketAddr) {
-        let Some(peer) = self.votes.as_ref().and_then(|_| self.sessions.peek(&key)) else { return };
-        // Only a connected member on a session we initiated votes. A node that contacted us chose
-        // its own identity and socket, and answering the proof ping does not change that.
-        let trusted = peer.direction == ConnectionDirection::Outgoing &&
-            self.table_status(key.0).is_some_and(|status| status.is_connected());
+        // Only a connected member we found ourselves votes. A node that contacted us chose its own
+        // identity and socket, and answering the proof ping does not change that. The table says
+        // which it is, not the session: a node makes us initiate a new one by answering a request
+        // with a WHOAREYOU.
+        let trusted = self
+            .table_status(key.0)
+            .is_some_and(|status| status.is_connected() && !status.is_incoming());
         let Some(votes) = &mut self.votes else { return };
         let Some(winner) =
             votes.insert(now, key.0, recipient, trusted, self.ip_mode == IpMode::DualStack)
@@ -1947,6 +1966,20 @@ enum FindNodePurpose {
     Refresh,
     /// The caller asked for the node's record.
     RequestEnr(oneshot::Sender<Result<Enr<SecretKey>, RequestError>>),
+}
+
+/// Why a request was sent, which decides how the node that answers it is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// The node made us send it: a proof ping it provoked by contacting us or by answering from
+    /// its other socket. A node it proves enters the table as an incoming node.
+    Provoked,
+    /// The application asked for the node's record. A proof ping that follows is sent whatever
+    /// the caps, because nothing asks for that record again.
+    RecordRequest,
+    /// Any other request: a lookup step, a record refresh, a table ping, or a ping or TALKREQ of
+    /// the application.
+    Own,
 }
 
 /// Returns the routing table key of a node id.

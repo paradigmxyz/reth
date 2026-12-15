@@ -1522,7 +1522,9 @@ fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
     net.command(0, Command::Ping { enr: v4_only, callback: Some(callback) });
     assert_eq!(pong.try_recv().unwrap().unwrap().recipient, net.nodes[0].addr);
     // Node 1 learned node 0's record from the handshake and pings its preferred IPv6 socket.
-    assert!(net.nodes[1].table_status(id).unwrap().is_connected());
+    // It is an incoming node although node 1 initiated the session on that socket.
+    let status = net.nodes[1].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
     let v6 = net.nodes[0].addr6.unwrap();
     assert!(net.nodes[1].service.sessions.peek(&(id, v6)).is_some());
 }
@@ -1583,14 +1585,14 @@ fn node_banned_while_its_response_is_on_the_way_is_not_inserted() {
 
     // Without a ban a proven node enters the table.
     remove(&net);
-    net.nodes[0].service.on_proven(net.now, key, false);
+    net.nodes[0].service.on_proven(net.now, key, Origin::Own);
     assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
 
     // The ban is recorded before it clears the table, so a response past the ingress check
     // finds the ban when it takes the table lock.
     remove(&net);
     net.nodes[0].service.shared.bans.write().ban_ip(key.1.ip(), net.now, None);
-    net.nodes[0].service.on_proven(net.now, key, false);
+    net.nodes[0].service.on_proven(net.now, key, Origin::Own);
     assert_eq!(net.nodes[0].table_status(peer), None);
 }
 
@@ -2109,6 +2111,64 @@ fn nodes_that_contacted_us_do_not_vote() {
     assert_eq!(net.nodes[0].enr().udp4_socket().map(|socket| socket.port()), Some(40000));
     let events = net.nodes[0].take_events();
     assert!(!events.iter().any(|event| matches!(event, Event::SocketUpdated(_))));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn nodes_that_contacted_us_do_not_vote_on_a_session_we_initiated() {
+    // Node 0 advertises port 40000 but receives on 30001.
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
+    let mut nodes =
+        vec![TestNode::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)), true)];
+    nodes.extend((0..ip_vote::MIN_VOTES).map(|i| TestNode::new(30002 + i as u16)));
+    let mut net = Net::with_nodes(nodes);
+    // The other nodes reach node 0 on the socket it receives on, not the one its record advertises.
+    let reachable = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30001).build(&key).unwrap();
+    for i in 1..net.nodes.len() {
+        let (callback, mut pong) = oneshot::channel();
+        net.command(i, Command::Ping { enr: reachable.clone(), callback: Some(callback) });
+        let _ = pong.try_recv().unwrap().unwrap();
+        let status = net.nodes[0].table_status(net.nodes[i].id()).unwrap();
+        assert!(status.is_connected() && status.is_incoming());
+
+        // The node forgets its session, so it answers the next ping with a WHOAREYOU and node 0
+        // initiates a new one.
+        let (local, peer) = (session_key(&net, 0), kbucket_key(net.nodes[i].id()));
+        net.nodes[i].service.sessions.remove(&local);
+        net.nodes[0].service.ping_member(net.now, &peer);
+        net.run();
+        let session = net.nodes[0].service.sessions.peek(&session_key(&net, i)).unwrap();
+        assert_eq!(session.direction, ConnectionDirection::Outgoing);
+    }
+    assert_eq!(net.nodes[0].enr().udp4_socket().map(|socket| socket.port()), Some(40000));
+    let events = net.nodes[0].take_events();
+    assert!(!events.iter().any(|event| matches!(event, Event::SocketUpdated(_))));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn incoming_member_stays_incoming_when_proven_on_a_session_we_initiated() {
+    let mut net = Net::new(2);
+    let id = net.nodes[1].id();
+    let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(id).unwrap().is_incoming());
+
+    // Node 1 stops answering and node 0 marks it disconnected.
+    net.unreachable.insert(net.nodes[1].addr);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    net.advance(REQUEST_TIMEOUT);
+    assert!(!net.nodes[0].table_status(id).unwrap().is_connected());
+
+    // It answers again, but forgot the session, so node 0 initiates a new one.
+    net.unreachable.clear();
+    let local = session_key(&net, 0);
+    net.nodes[1].service.sessions.remove(&local);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    let status = net.nodes[0].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
