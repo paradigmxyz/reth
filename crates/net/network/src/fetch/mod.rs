@@ -223,12 +223,11 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
 
     /// Returns the next action to return
     fn poll_action(&mut self) -> PollAction {
-        // we only check and not pop here since we don't know yet whether a peer is available.
-        if self.queued_requests.is_empty() {
+        let Some(request) =
+            std::iter::from_fn(|| self.queued_requests.pop_front()).find(|req| !req.is_canceled())
+        else {
             return PollAction::NoRequests
-        }
-
-        let request = self.queued_requests.pop_front().expect("not empty");
+        };
         let Some(peer_id) = self.next_best_peer(request.best_peer_requirements()) else {
             // Optional BAL/snap requests can lose their capable peer while queued; complete them
             // instead of waiting for future peer churn.
@@ -364,7 +363,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         }
     }
 
-    /// Returns a queued followup request the peer can serve.
+    /// Returns the first non-canceled queued request the peer can serve.
     ///
     /// This is an immediate scheduling shortcut after a successful response. It skips queued
     /// requests whose hard requirements do not match this peer, leaving them for the regular peer
@@ -373,10 +372,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// Caution: this expects that the peer is _not_ closed.
     fn followup_request(&mut self, peer_id: PeerId) -> Option<BlockResponseOutcome> {
         let peer = self.peers.get_mut(&peer_id)?;
-        let req_idx = self.queued_requests.iter().position(|req| {
-            // Find the first queued request this peer can serve.
-            peer.satisfies(&req.best_peer_requirements())
-        })?;
+        let req_idx = self
+            .queued_requests
+            .iter()
+            .position(|req| !req.is_canceled() && peer.satisfies(&req.best_peer_requirements()))?;
         let req = self.queued_requests.remove(req_idx).expect("valid request index");
 
         peer.state = req.peer_state();
@@ -850,6 +849,17 @@ impl<N: NetworkPrimitives> DownloadRequest<N> {
         matches!(self, Self::GetSnap { .. })
     }
 
+    /// Returns whether the caller dropped the response future.
+    fn is_canceled(&self) -> bool {
+        match self {
+            Self::GetBlockHeaders { response, .. } => response.is_closed(),
+            Self::GetBlockBodies { response, .. } => response.is_closed(),
+            Self::GetBlockAccessLists { response, .. } => response.is_closed(),
+            Self::GetReceipts { response, .. } => response.is_closed(),
+            Self::GetSnap { response, .. } => response.is_closed(),
+        }
+    }
+
     /// Sends an error response to the waiting caller.
     fn send_err_response(self, err: RequestError) {
         let _ = match self {
@@ -929,6 +939,7 @@ mod tests {
         GetAccountRangeMessage, GetByteCodesMessage, GetStorageRangesMessage, StorageData,
         StorageRangesMessage,
     };
+    use reth_network_p2p::bodies::client::BodiesClient;
     use std::{
         future::poll_fn,
         task::{Context, Poll},
@@ -2588,5 +2599,29 @@ mod tests {
             assert_eq!(rx.await.unwrap().unwrap().1, headers);
         }
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::None), Some(slow));
+    }
+
+    #[reth_concurrency::test]
+    async fn skips_canceled_queued_downloads() {
+        let (mut fetcher, peer_id) = fetcher_with_peer();
+        let client = fetcher.client();
+        drop(client.get_block_body(key(1)));
+        let _first = client.get_block_body(key(2));
+        let canceled = client.get_block_body(key(3));
+        let _next = client.get_block_body(key(4));
+
+        let waker = noop_waker();
+        let Poll::Ready(FetchAction::BlockRequest { request, .. }) =
+            fetcher.poll(&mut Context::from_waker(&waker))
+        else {
+            panic!("expected a body request")
+        };
+        assert_eq!(request, BlockRequest::GetBlockBodies(GetBlockBodies(vec![key(2)])));
+
+        // Cancel while queued, before the response triggers an immediate followup.
+        drop(canceled);
+        let outcome = fetcher.on_block_bodies_response(peer_id, Ok(vec![Default::default()]));
+        let expected = BlockRequest::GetBlockBodies(GetBlockBodies(vec![key(4)]));
+        assert_eq!(outcome, Some(BlockResponseOutcome::Request(peer_id, expected)));
     }
 }

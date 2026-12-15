@@ -1261,6 +1261,7 @@ impl Discv4Service {
         let mut is_at_capacity = false;
         let mut needs_bond = !self.has_bond(record.id, record.address);
         let mut is_proven = false;
+        let mut corrected_record = None;
 
         let old_enr = match self.kbuckets.entry(&key) {
             kbucket::Entry::Present(mut entry, _) => {
@@ -1271,6 +1272,9 @@ impl Discv4Service {
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
                 }
+                if is_proven {
+                    corrected_record = entry.value_mut().update_tcp_port(&record);
+                }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
             kbucket::Entry::Pending(mut entry, _) => {
@@ -1280,6 +1284,9 @@ impl Discv4Service {
                     needs_bond = true;
                 } else {
                     is_proven = entry.value().has_endpoint_proof;
+                }
+                if is_proven {
+                    corrected_record = entry.value_mut().update_tcp_port(&record);
                 }
                 entry.value_mut().update_with_enr(ping.enr_sq)
             }
@@ -1328,6 +1335,11 @@ impl Discv4Service {
             enr_sq: self.enr_seq(),
         });
         self.send_packet(pong, remote_addr);
+
+        // Announce the node's own TCP port in place of the referred one.
+        if let Some(record) = corrected_record {
+            self.notify(DiscoveryUpdate::Updated(record));
+        }
 
         if is_at_capacity {
             self.on_discovered_at_capacity(record);
@@ -1378,38 +1390,42 @@ impl Discv4Service {
             return
         }
 
-        if let Some(idx) = self.queued_pings.iter().position(|(queued, _)| {
-            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
-        }) {
-            let (queued, queued_reason) = &self.queued_pings[idx];
-            // Prefer the proven port when two bond pings compete for the same peer and IP.
-            if matches!(reason, PingReason::EstablishBond) &&
-                matches!(queued_reason, PingReason::EstablishBond) &&
-                queued.udp_port != node.udp_port &&
-                self.is_proven_endpoint(&node)
-            {
-                self.queued_pings.remove(idx);
-            } else {
-                return
-            }
-        }
-
-        if self.pending_pings.contains_key(&node.id) ||
-            self.pending_find_nodes.contains_key(&node.id)
+        // Only a ping to the proven port replaces a queued ping to the same peer and IP, so a
+        // lookup to a port advertised in `Neighbours` can't hold back a renewal.
+        let queued = self.queued_ping_index(&node);
+        if let Some(idx) = queued &&
+            (self.queued_pings[idx].0.udp_port == node.udp_port ||
+                !self.is_proven_endpoint(&node))
         {
-            if matches!(reason, PingReason::EstablishBond) &&
-                self.queued_pings.len() < MAX_QUEUED_PINGS
-            {
-                self.queued_pings.push_back((node, reason));
-            }
             return
         }
 
-        if self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
+        // While a request to the node is in flight, only a bond ping may wait in the queue.
+        let is_busy = self.has_pending_request(&node.id);
+        if is_busy && !matches!(reason, PingReason::EstablishBond) {
+            return
+        }
+
+        if let Some(idx) = queued {
+            self.queued_pings.remove(idx);
+        }
+        if !is_busy && self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
         }
+    }
+
+    // Returns the index of the queued ping to the same peer and IP as `node`.
+    fn queued_ping_index(&self, node: &NodeRecord) -> Option<usize> {
+        self.queued_pings.iter().position(|(queued, _)| {
+            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
+        })
+    }
+
+    // Whether a ping or `FindNode` request to the node is in flight.
+    fn has_pending_request(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) || self.pending_find_nodes.contains_key(id)
     }
 
     // Returns how many pings may be in flight before a ping to `node` has to wait. Pings to an
@@ -2786,6 +2802,20 @@ impl NodeEntry {
         self.last_seen = Instant::now();
         f(self)
     }
+
+    // Takes the TCP port from a ping sent from the stored endpoint of a node with a fresh endpoint
+    // proof. Returns the record if it changed. Port 0 means the node doesn't listen, so it's
+    // ignored.
+    fn update_tcp_port(&mut self, ping: &NodeRecord) -> Option<NodeRecord> {
+        // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+        let is_stored_endpoint = self.record.udp_port == ping.udp_port &&
+            self.record.address.to_canonical() == ping.address.to_canonical();
+        if !is_stored_endpoint || ping.tcp_port == 0 || self.record.tcp_port == ping.tcp_port {
+            return None
+        }
+        self.record.tcp_port = ping.tcp_port;
+        Some(self.record)
+    }
 }
 
 // === impl NodeEntry ===
@@ -2823,6 +2853,9 @@ pub enum DiscoveryUpdate {
     DiscoveredAtCapacity(NodeRecord),
     /// Received a [`ForkId`] via EIP-868 for the given [`NodeRecord`].
     EnrForkId(NodeRecord, ForkId),
+    /// A proven node pinged from its stored endpoint with a new TCP port, replacing the record
+    /// announced before.
+    Updated(NodeRecord),
     /// Node that was removed from the table
     Removed(PeerId),
     /// A series of updates
@@ -3432,6 +3465,43 @@ mod tests {
 
         service.try_ping(renewal, PingReason::RePing);
         assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+    }
+
+    #[reth_concurrency::test]
+    async fn proven_renewal_supersedes_queued_wrong_port_lookup() {
+        let (_, mut service) = create_discv4().await;
+        let renewal = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, renewal);
+        for _ in 0..MAX_NODES_PING - RESERVED_PINGS / 2 {
+            insert_initial_ping(&mut service, rng_record(&mut rand::rng()));
+        }
+
+        // A `Neighbours` record advertises another port for the proven peer.
+        let lookup = renewal.with_udp_port(30304);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.try_ping(lookup, PingReason::Lookup(lookup, ctx));
+        assert_eq!(service.queued_pings.len(), 1);
+
+        service.try_ping(renewal, PingReason::RePing);
+        assert_eq!(service.pending_pings[&renewal.id].node, renewal);
+        assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::RePing));
+        assert!(service.queued_pings.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn dropped_renewal_keeps_queued_bond_ping() {
+        let (_, mut service) = create_discv4().await;
+        let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        queue_wrong_port_bond(&mut service, proven, MAX_NODES_PING);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.pending_find_nodes.insert(proven.id, FindNodeRequest::new(ctx, proven.address));
+
+        // A `FindNode` is in flight, so the renewal is dropped and the bond ping stays queued.
+        service.try_ping(proven, PingReason::RePing);
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+        assert!(service.queued_pings.iter().any(|(node, reason)| {
+            *node == proven.with_udp_port(30304) && matches!(reason, PingReason::EstablishBond)
+        }));
     }
 
     #[reth_concurrency::test]
@@ -4640,5 +4710,77 @@ mod tests {
         assert!(!bans.is_banned_ip(&expired_ip));
         assert!(!bans.is_banned_ip(&expired_peer_ip));
         assert!(!bans.is_banned_peer(&expired_peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_ping_from_stored_endpoint_corrects_referred_tcp_port() {
+        let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
+        // A referral named the node at its real UDP endpoint with a forged TCP port.
+        let referred = NodeRecord {
+            address: "127.0.0.1".parse().unwrap(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        insert_proven_node(&mut service, referred);
+        let ping_with_tcp = |service: &Discv4Service, udp_port, tcp_port| Ping {
+            from: NodeRecord { udp_port, tcp_port, ..referred }.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+
+        // A ping from another UDP port does not speak for the stored endpoint.
+        let other = SocketAddr::new(referred.address, 30304);
+        service.on_ping(ping_with_tcp(&service, 30304, 30304), other, referred.id, B256::random());
+        assert_eq!(service.on_entry(referred.id, |entry| entry.record.tcp_port), Some(9));
+        assert!(updates.try_recv().is_err());
+
+        // Port 0 means the node doesn't listen, so it doesn't replace a known port.
+        let ping = ping_with_tcp(&service, 30303, 0);
+        service.on_ping(ping, referred.udp_addr(), referred.id, B256::random());
+        assert_eq!(service.on_entry(referred.id, |entry| entry.record.tcp_port), Some(9));
+        assert!(updates.try_recv().is_err());
+
+        let ping = ping_with_tcp(&service, 30303, 30305);
+        service.on_ping(ping, referred.udp_addr(), referred.id, B256::random());
+        let corrected = NodeRecord { tcp_port: 30305, ..referred };
+        assert_eq!(service.on_entry(referred.id, |entry| entry.record), Some(corrected));
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::Updated(announced)) if announced == corrected
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_ping_without_endpoint_proof_keeps_tcp_port() {
+        let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
+        let record = NodeRecord {
+            address: "127.0.0.1".parse().unwrap(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        let _ = service.kbuckets.insert_or_update(
+            &kad_key(record.id),
+            NodeEntry::new(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Disconnected,
+            },
+        );
+
+        // Without a fresh endpoint proof the ping can't correct the port yet.
+        let ping = Ping {
+            from: NodeRecord { tcp_port: 30305, ..record }.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, record.udp_addr(), record.id, B256::random());
+        assert_eq!(service.on_entry(record.id, |entry| entry.record.tcp_port), Some(9));
+        assert!(!matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(_))));
     }
 }
