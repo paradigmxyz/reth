@@ -103,7 +103,7 @@ impl MethodSink {
         msg: String,
         timeout: Duration,
     ) -> Result<(), SendTimeoutError> {
-        self.tx.send_timeout(msg, timeout).await.map_err(Into::into)
+        reth_concurrency::_async::send_timeout(&self.tx, msg, timeout).await.map_err(Into::into)
     }
 
     /// Get the capacity of the channel.
@@ -130,7 +130,7 @@ pub fn prepare_error(data: &[u8]) -> (Id<'_>, ErrorCode) {
     (id, ErrorCode::InvalidRequest)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::prepare_error;
     use jsonrpsee_types::{ErrorCode, Id};

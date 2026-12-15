@@ -465,13 +465,29 @@ impl<'de: 'a, 'a> Deserialize<'de> for Id<'a> {
 /// Maximum message length of an invalid-params error, which can quote request input.
 const MAX_INVALID_PARAMS_MESSAGE: usize = 1024;
 
-fn invalid_params(e: impl ToString) -> ErrorObjectOwned {
-    let mut message = e.to_string();
-    message.truncate(message.floor_char_boundary(MAX_INVALID_PARAMS_MESSAGE));
-    ErrorObject::owned(ErrorCode::InvalidParams.code(), message, None::<()>)
+fn invalid_params(e: impl fmt::Display) -> ErrorObjectOwned {
+    let mut message = BoundedMessage(String::new());
+    // A full message makes the writer fail, which stops formatting the rest of the error.
+    let _ = fmt::Write::write_fmt(&mut message, format_args!("{e}"));
+    ErrorObject::owned(ErrorCode::InvalidParams.code(), message.0, None::<()>)
 }
 
-#[cfg(test)]
+// Keeps the first `MAX_INVALID_PARAMS_MESSAGE` bytes written to it, cut at a char boundary.
+struct BoundedMessage(String);
+
+impl fmt::Write for BoundedMessage {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = MAX_INVALID_PARAMS_MESSAGE - self.0.len();
+        self.0.push_str(&s[..s.floor_char_boundary(room)]);
+        if s.len() > room {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod test {
     use super::*;
     use crate::response::SubscriptionPayload;
@@ -758,5 +774,23 @@ mod test {
         let err = Params::new(Some(&params)).sequence().next::<u64>().unwrap_err();
         assert!(err.data().is_none());
         assert_eq!(err.message(), format!("invalid type: string \"{}", "🦀".repeat(250)));
+    }
+
+    // A full message stops formatting, so a long error is never built whole.
+    #[test]
+    fn invalid_params_stops_formatting_a_full_message() {
+        struct Chunks(std::cell::Cell<usize>);
+        impl fmt::Display for Chunks {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                (0..2 * MAX_INVALID_PARAMS_MESSAGE).try_for_each(|_| {
+                    self.0.set(self.0.get() + 1);
+                    f.write_str("a")
+                })
+            }
+        }
+
+        let chunks = Chunks(Default::default());
+        assert_eq!(invalid_params(&chunks).message().len(), MAX_INVALID_PARAMS_MESSAGE);
+        assert_eq!(chunks.0.get(), MAX_INVALID_PARAMS_MESSAGE + 1);
     }
 }

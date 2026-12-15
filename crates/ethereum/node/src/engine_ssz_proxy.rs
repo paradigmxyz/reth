@@ -48,6 +48,7 @@ use std::{
 };
 use tokio::sync::RwLock;
 use tower::{BoxError, Layer, Service};
+use tracing::debug;
 
 const OCTET_STREAM: &str = "application/octet-stream";
 const APPLICATION_JSON: &str = "application/json";
@@ -1102,7 +1103,8 @@ fn blob_response<T, E: std::fmt::Display>(
 }
 
 fn ssz_decode_error_response(error: ssz::DecodeError) -> HttpResponse {
-    problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
+    debug!(target: "rpc::engine", ?error, "SSZ payload decoding failed");
+    problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", None)
 }
 
 fn check_ssz_bound(actual: usize, max: usize, field: &str) -> Result<(), ssz::DecodeError> {
@@ -1355,7 +1357,7 @@ mod tests {
     use ssz::Encode;
     use tokio::sync::mpsc::unbounded_channel;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn witness_capabilities_follow_both_wiring_orders() {
         #[derive(Clone)]
         struct Api(bool);
@@ -1390,7 +1392,7 @@ mod tests {
         assert!(handle.witness_enabled().await);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn witness_is_only_advertised_when_configured() {
         for enabled in [false, true] {
             let body = handle_capabilities(enabled).into_body().collect().await.unwrap().to_bytes();
@@ -1406,6 +1408,18 @@ mod tests {
             parse_engine_path("/engine/v1/payloads/witness"),
             Some(EngineSszEndpoint::PayloadsWithWitness)
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn payload_ssz_decode_errors_are_canned() {
+        let response = ssz_decode_error_response(
+            decode_new_payload_request(EngineSszFork::Paris, &[]).unwrap_err(),
+        );
+        assert_eq!(response.status(), STATUS_BAD_REQUEST);
+        assert_eq!(response.headers()[CONTENT_TYPE], PROBLEM_JSON);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem, serde_json::json!({ "type": "/engine-api/errors/ssz-decode-error" }));
     }
 
     #[test]
@@ -1474,7 +1488,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_keeps_invalid_status_with_long_validation_error() {
         let (to_engine, mut engine_rx) = unbounded_channel();
         let chain_spec = MAINNET.clone();
@@ -1587,7 +1601,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn engine_errors_preserve_validation_semantics() {
         for (error, status, kind) in [
             (EngineApiError::UnknownPayload, 404, "unknown-payload"),
@@ -1687,7 +1701,7 @@ mod tests {
         assert!(timestamp_matches_fork(&chain_spec, EngineSszFork::Amsterdam, 50));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn payload_bodies_hash_request_limits_and_media_type() {
         for content_length in [false, true] {
             for count in [32, 33] {
@@ -1723,7 +1737,7 @@ mod tests {
         assert_eq!(response.status(), STATUS_UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn payload_bodies_errors_and_capabilities_match_rest_spec() {
         let response =
             engine_error_response(EngineApiError::InvalidBodiesRange { start: 0, count: 1 });
@@ -1847,7 +1861,7 @@ mod tests {
         assert!(custody_columns.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn built_payload_witness_route_validation() {
         let handle =
             EngineSszProxyHandle::with_engine_api(reth_node_builder::rpc::NoopEngineApi::default());
@@ -1886,7 +1900,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn built_payload_witness_failure_returns_internal_error() {
         struct Witness(bool);
         impl EngineSszWitness for Witness {

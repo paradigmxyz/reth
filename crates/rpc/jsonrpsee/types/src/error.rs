@@ -320,7 +320,7 @@ pub fn reject_too_big_response(limit: usize) -> ErrorObjectOwned {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::{ErrorCode, ErrorObject};
 

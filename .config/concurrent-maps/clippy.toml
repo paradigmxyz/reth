@@ -1,0 +1,7 @@
+disallowed-types = [
+    { path = "dashmap::DashMap", reason = "Use reth_concurrency::sync::dashmap so map locking and iteration participate in simulation." },
+    { path = "dashmap::DashSet", reason = "Use reth_concurrency::sync::dashmap so map locking and iteration participate in simulation." },
+    { path = "dashmap::mapref::one::Ref", reason = "Use reth_concurrency::sync::dashmap so map locking and iteration participate in simulation." },
+    { path = "dashmap::mapref::one::RefMut", reason = "Use reth_concurrency::sync::dashmap so map locking and iteration participate in simulation." },
+    { path = "dashmap::mapref::entry::Entry", reason = "Use reth_concurrency::sync::dashmap so map locking and iteration participate in simulation." },
+]

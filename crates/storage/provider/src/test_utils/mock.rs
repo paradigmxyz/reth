@@ -18,9 +18,16 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotifications, CanonStateSubscriptions, ExecutedBlock};
 use reth_chainspec::{ChainInfo, EthChainSpec};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc,
+};
 use reth_db::transaction::DbTx;
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
@@ -49,12 +56,9 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
     ops::{RangeBounds, RangeInclusive},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 /// A mock implementation for Provider interfaces.
 #[derive(Debug)]
@@ -106,7 +110,12 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     prune_modes: Arc<PruneModes>,
     /// The earliest block whose history has not expired.
     earliest_block_number: Arc<AtomicU64>,
+    /// Pauses the next state lookup by block hash, see [`Self::pause_next_state_lookup`].
+    state_lookup_gate: Arc<Mutex<Option<StateLookupGate>>>,
 }
+
+/// Signals that a paused state lookup started, and blocks it until resumed.
+type StateLookupGate = (oneshot::Sender<()>, mpsc::Receiver<()>);
 
 /// Optional mock account entries paired with why the range ended.
 type MockAccountRange = Option<(Vec<(B256, Account)>, RangeEnd)>;
@@ -153,6 +162,7 @@ where
             tx: self.tx.clone(),
             prune_modes: self.prune_modes.clone(),
             earliest_block_number: self.earliest_block_number.clone(),
+            state_lookup_gate: self.state_lookup_gate.clone(),
         }
     }
 }
@@ -185,6 +195,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             tx: Default::default(),
             prune_modes: Default::default(),
             earliest_block_number: Default::default(),
+            state_lookup_gate: Default::default(),
         }
     }
 }
@@ -347,6 +358,16 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.earliest_block_number.store(number, Ordering::Relaxed);
     }
 
+    /// Pauses the next `history_by_block_hash` call on the thread that makes it.
+    ///
+    /// Returns a receiver that resolves once that call has started, and a sender that resumes it.
+    pub fn pause_next_state_lookup(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (started, started_rx) = oneshot::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *self.state_lookup_gate.lock() = Some((started, resume_rx));
+        (started_rx, resume)
+    }
+
     /// Set chain spec.
     pub fn with_chain_spec<C>(self, chain_spec: C) -> MockEthProvider<T, C> {
         MockEthProvider {
@@ -374,6 +395,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             tx: self.tx,
             prune_modes: self.prune_modes,
             earliest_block_number: self.earliest_block_number,
+            state_lookup_gate: self.state_lookup_gate,
         }
     }
 
@@ -1287,6 +1309,11 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> StateProviderFactory
     }
 
     fn history_by_block_hash(&self, _block: BlockHash) -> ProviderResult<StateProviderBox> {
+        let gate = self.state_lookup_gate.lock().take();
+        if let Some((started, resume)) = gate {
+            let _ = started.send(());
+            let _ = resume.recv();
+        }
         Ok(Box::new(self.clone()))
     }
 
@@ -1406,7 +1433,8 @@ mod tests {
     use alloy_primitives::BlockHash;
     use reth_ethereum_primitives::Receipt;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 
@@ -1437,7 +1465,8 @@ mod tests {
         assert_eq!(empty_range, Vec::<Vec<Receipt>>::new());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts_multiple_blocks() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 

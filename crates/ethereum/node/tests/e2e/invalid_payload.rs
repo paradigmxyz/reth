@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// - Node 1: Produces valid payloads and advances the chain
 /// - Node 2: Receives payloads from node 1, but we also inject modified payloads with invalid state
 ///   roots in between to verify error handling
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_handle_invalid_payload_then_valid() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -134,7 +134,7 @@ async fn can_handle_invalid_payload_then_valid() -> eyre::Result<()> {
 
 /// Tests that a node can handle multiple consecutive invalid payloads
 /// before receiving a valid one.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_handle_multiple_invalid_payloads() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -227,7 +227,7 @@ async fn can_handle_multiple_invalid_payloads() -> eyre::Result<()> {
 ///
 /// This test sends real transactions to node 1, produces blocks with those transactions,
 /// then sends invalid (corrupted state root) and valid payloads to node 2.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_handle_invalid_payload_with_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -338,7 +338,7 @@ async fn can_handle_invalid_payload_with_transactions() -> eyre::Result<()> {
 
 /// Tests that sender recovery and EVM transaction validation failures return `INVALID`,
 /// and that the valid payload is still accepted afterwards.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn invalid_transaction_is_invalid_payload() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -393,7 +393,7 @@ async fn invalid_transaction_is_invalid_payload() -> eyre::Result<()> {
 
 /// Tests that `engine_newPayloadV5` returns `INVALID` with no latest valid hash for undecodable
 /// block access list bytes.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn undecodable_bal_is_invalid_payload() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -454,7 +454,7 @@ async fn undecodable_bal_is_invalid_payload() -> eyre::Result<()> {
 /// Tests that `submit_payload` returns an error with the validation error and the latest valid
 /// hash if the engine reports the payload invalid, while `submit_payload_with_status` returns the
 /// `INVALID` status.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn submit_payload_errors_on_invalid_payload() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

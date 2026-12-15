@@ -4,7 +4,7 @@ use reth_transaction_pool::{
     TransactionOrigin, TransactionPool,
 };
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_new_pending_txs() {
     let txpool = TestPoolBuilder::default();
     let mut mock_tx_factory = MockTransactionFactory::default();

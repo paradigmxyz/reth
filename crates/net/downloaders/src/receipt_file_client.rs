@@ -1,8 +1,7 @@
 use std::{fmt, io};
 
-use futures::Future;
+use futures::{Future, StreamExt};
 use tokio::io::AsyncReadExt;
-use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
 use tracing::{trace, warn};
 
@@ -509,7 +508,7 @@ mod test {
         assert_eq!(receipt_block_3(), third_decoded_receipt);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipt_file_client_ovm_codec() {
         init_test_tracing();
 
@@ -544,7 +543,7 @@ mod test {
         assert!(receipts[3].is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn no_receipts_middle_block() {
         init_test_tracing();
 
@@ -580,7 +579,7 @@ mod test {
         assert_eq!(receipt_block_3().receipt, receipts[3][0].clone());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn two_receipts_same_block() {
         init_test_tracing();
 

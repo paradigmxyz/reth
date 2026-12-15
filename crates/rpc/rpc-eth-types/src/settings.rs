@@ -6,6 +6,7 @@ use reth_rpc_server_types::constants::{
     DEFAULT_ETH_PROOF_WINDOW, DEFAULT_MAX_BLOCKING_IO_REQUEST, DEFAULT_MAX_SIMULATE_BLOCKS,
     DEFAULT_PROOF_PERMITS, RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
 };
+use reth_transaction_pool::BatchTxLimits;
 use std::time::Duration;
 
 /// Settings used when initializing the API and serving `eth` RPC requests.
@@ -21,6 +22,8 @@ pub struct EthApiSettings {
     pub proof_permits: usize,
     /// Maximum batch size for transaction insertions.
     pub max_batch_size: usize,
+    /// Aggregate count and retained-byte limits for queued and processing RPC transactions.
+    pub tx_admission_limits: BatchTxLimits,
     /// Maximum number of concurrent blocking IO requests.
     pub max_blocking_io_requests: usize,
     /// Cache computed block access lists for transaction tracing.
@@ -54,6 +57,7 @@ impl Default for EthApiSettings {
             sender_recovery_cache: None,
             proof_permits: DEFAULT_PROOF_PERMITS,
             max_batch_size: 1,
+            tx_admission_limits: BatchTxLimits::default(),
             max_blocking_io_requests: DEFAULT_MAX_BLOCKING_IO_REQUEST,
             cache_computed_bals: false,
             gas_cap: RPC_DEFAULT_GAS_CAP.into(),

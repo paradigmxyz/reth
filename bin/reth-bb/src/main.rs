@@ -222,6 +222,10 @@ where
 // ---------------------------------------------------------------------------
 
 fn main() {
+    reth_concurrency::Runtime::new().run(run);
+}
+
+fn run() {
     #[cfg(feature = "jit")]
     match reth_node_ethereum::node::maybe_run_jit_helper() {
         Ok(std::ops::ControlFlow::Break(())) => return,

@@ -252,18 +252,18 @@ pub trait EthState: LoadState + SpawnBlocking {
                 let multiproof =
                     state.multiproof_v2(proof_targets, false).map_err(Self::Error::from_eth_err)?;
 
-                targets
+                let proofs = multiproof
+                    .account_proofs(&targets)
+                    .map_err(RethError::other)
+                    .map_err(Self::Error::from_eth_err)?;
+                Ok(proofs
                     .into_iter()
-                    .map(|(address, slots)| {
-                        let proof = multiproof
-                            .account_proof(address, &slots)
-                            .map_err(RethError::other)
-                            .map_err(Self::Error::from_eth_err)?;
-                        let storage_keys =
-                            slots.into_iter().map(JsonStorageKey::from).collect::<Vec<_>>();
-                        Ok(proof.into_eip1186_response_with(storage_keys, true))
+                    .zip(targets)
+                    .map(|(proof, (_, slots))| {
+                        let storage_keys = slots.into_iter().map(JsonStorageKey::from).collect();
+                        proof.into_eip1186_response_with(storage_keys, true)
                     })
-                    .collect::<Result<Vec<_>, Self::Error>>()
+                    .collect())
             })
             .await
         })

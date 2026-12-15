@@ -1,14 +1,12 @@
 use eyre::Result;
 use futures_util::StreamExt;
+use reth_concurrency::sync::atomic::{AtomicBool, Ordering};
 use reth_ethereum::{
     exex::{ExExContext, ExExEvent},
     node::api::{FullNodeComponents, NodeTypes},
     EthPrimitives,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 /// ExEx tests - WAL behavior
 #[expect(dead_code)]

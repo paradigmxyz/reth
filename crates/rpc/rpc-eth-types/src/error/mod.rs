@@ -16,9 +16,12 @@ use reth_rpc_convert::{CallFeesError, EthTxEnvError, TransactionConversionError}
 use reth_rpc_server_types::result::{
     internal_rpc_err, invalid_params_rpc_err, rpc_err, rpc_error_with_code,
 };
-use reth_transaction_pool::error::{
-    Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
-    PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+use reth_transaction_pool::{
+    error::{
+        Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
+        PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+    },
+    BatchTxSendError,
 };
 use std::convert::Infallible;
 use tokio::sync::oneshot::error::RecvError;
@@ -1172,6 +1175,22 @@ pub enum SignError {
     /// No chain ID was given.
     #[error("no chainid")]
     NoChainId,
+}
+
+impl From<BatchTxSendError> for EthApiError {
+    fn from(error: BatchTxSendError) -> Self {
+        match error {
+            BatchTxSendError::Closed => Self::BatchTxSendError,
+            BatchTxSendError::Busy => Self::other(rpc_error_with_code(
+                jsonrpsee_types::error::SERVER_IS_BUSY_CODE,
+                error.to_string(),
+            )),
+            BatchTxSendError::TooLarge { .. } => Self::other(rpc_error_with_code(
+                EthRpcErrorCode::TransactionRejected.code(),
+                error.to_string(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

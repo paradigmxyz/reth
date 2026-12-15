@@ -566,7 +566,7 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                 let error_id = id.clone();
                 let params = params.into_owned();
 
-                tokio::task::spawn_blocking(move || {
+                reth_concurrency::_async::task::spawn_blocking(move || {
                     let rp = callback(params, ctx).into_response();
                     MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
                 })
@@ -733,7 +733,7 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                     // This runs until the subscription callback has completed.
                     let sub_fut = callback(params.into_owned(), sink, ctx.clone());
 
-                    tokio::spawn(async move {
+                    reth_concurrency::_async::spawn(async move {
                         // This will wait for the subscription future to be resolved
                         let response = match futures_util::future::try_join(
                             sub_fut.map(|f| Ok(f)),
@@ -805,12 +805,12 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
     ///             // the return value will be "ignored" as it's not
     ///             // allowed to send out any further notifications on
     ///             // on the subscription.
-    ///             tokio::spawn(pending.reject(ErrorObjectOwned::from(e)));
+    ///             reth_concurrency::_async::spawn(pending.reject(ErrorObjectOwned::from(e)));
     ///             return;
     ///         }
     ///     };
     ///
-    ///     tokio::spawn(async move {
+    ///     reth_concurrency::_async::spawn(async move {
     ///         // Mark the subscription is accepted after the params has been parsed successful.
     ///         // This is actually responds the underlying RPC method call and may fail if the
     ///         // connection is closed.

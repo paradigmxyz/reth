@@ -250,10 +250,16 @@ pub struct NetworkArgs {
     #[command(flatten)]
     pub discovery: DiscoveryArgs,
 
-    /// Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with
-    /// it, and uses the staged pipeline while the chain head predates block access lists.
+    /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
+    /// the staged pipeline while the chain head predates block access lists. Can't be combined
+    /// with custom `RLPx` subprotocols.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
+
+    /// Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs
+    /// Osaka: legacy EIP-4844 sidecars can't travel over eth/72.
+    #[arg(long = "eth.v72")]
+    pub eth_v72: bool,
 
     #[expect(clippy::doc_markdown)]
     /// Comma separated enode URLs or ENRs of trusted peers for P2P connections.
@@ -389,8 +395,9 @@ pub struct NetworkArgs {
     /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
     /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
     ///
-    /// A sampled transaction can't be included in a locally built block, so block builders should
-    /// set this to 100.
+    /// A sampled transaction can't be included in a locally built block, so a node fetches every
+    /// one in full once the consensus client asks it to build a payload. Builders that don't build
+    /// through the engine API should set this to 100.
     #[arg(
         long = "tx-blob-fetch-probability",
         value_name = "PERCENT",
@@ -623,6 +630,7 @@ impl NetworkArgs {
         // Configure basic network stack
         NetworkConfigBuilder::<N>::new(secret_key, executor)
             .with_snap(self.snap_v2)
+            .with_eth72(self.eth_v72)
             .external_ip_resolver(self.nat.clone())
             .sessions_config(
                 config.sessions.clone().with_upscaled_event_buffer(peers_config.max_peers()),
@@ -754,6 +762,7 @@ impl Default for NetworkArgs {
         Self {
             discovery: DiscoveryArgs::default(),
             snap_v2: false,
+            eth_v72: false,
             trusted_peers: vec![],
             trusted_only: false,
             bootnodes: None,
@@ -1098,6 +1107,9 @@ impl DiscoveryArgs {
             // disable native enr update if addresses manually set or nat disabled
             discv5_config_builder.disable_enr_update();
         }
+        // Caps the routing table at 10 nodes per IPv4 /24 and 2 per bucket, so one host cannot
+        // fill the buckets that seed lookups.
+        discv5_config_builder.ip_limit();
         reth_discv5::Config::builder(rlpx_tcp_socket)
             .discv5_config(discv5_config_builder.build())
             .add_unsigned_boot_nodes(boot_nodes)
@@ -1647,7 +1659,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn snap_v2_flag_controls_advertisement() {
         for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--snap.v2"], true)] {
             let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
@@ -1672,7 +1685,32 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn eth_v72_flag_controls_advertisement() {
+        for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--eth.v72"], true)] {
+            let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
+            assert_eq!(args.eth_v72, enabled);
+            let config = args
+                .network_config::<EthNetworkPrimitives>(
+                    &Config::default(),
+                    MAINNET.clone(),
+                    SecretKey::from_secret_bytes([1u8; 32]).unwrap(),
+                    PathBuf::new(),
+                    Runtime::test(),
+                )
+                .build_with_noop_provider(MAINNET.clone());
+            let advertised = config
+                .hello_message
+                .protocols
+                .iter()
+                .any(|protocol| protocol.cap.name == "eth" && protocol.cap.version == 72);
+            assert_eq!(advertised, enabled);
+        }
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_preserves_basic_nodes_from_peers_file() {
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303?discport=30301";
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1707,7 +1745,8 @@ mod tests {
         let _ = fs::remove_file(&peers_file);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_prefers_cli_bootnodes_over_config_file() {
         let enr = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8";
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303";
@@ -1734,7 +1773,8 @@ mod tests {
         assert_eq!(boot_nodes(&args), vec![enode.parse::<TrustedPeer>().unwrap()]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_enforce_enr_fork_id_from_config_or_cli() {
         let secret_key = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
@@ -1761,5 +1801,13 @@ mod tests {
         config.peers.enforce_enr_fork_id = false;
         let args = NetworkArgs { enforce_enr_fork_id: true, ..args };
         assert!(enforced(&args, &config));
+    }
+
+    #[test]
+    fn discv5_enables_ip_limit() {
+        let rlpx = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_DISCOVERY_PORT));
+        let mut config = DiscoveryArgs::default().discovery_v5_builder(rlpx, []).build();
+
+        assert!(config.discv5_config_mut().ip_limit);
     }
 }

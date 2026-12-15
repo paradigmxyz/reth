@@ -245,7 +245,7 @@ mod tests {
         repairs
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_field_both_branches_change_needs_no_repair() {
         let mut repairs = scheduled(&balance(1));
 
@@ -254,7 +254,7 @@ mod tests {
         assert!(repairs.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_field_only_the_old_branch_changes_stays_scheduled() {
         let mut repairs = scheduled(&balance(1));
 
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(repairs, scheduled(&balance(1)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn slots_are_resolved_one_by_one() {
         let mut repairs = scheduled(&slots(&[1, 2]));
 
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(remaining, [keccak256(B256::with_last_byte(2))]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_fetched_account_resolves_every_field() {
         let mut repairs =
             scheduled(&balance(1).with_nonce_change(NonceChange::new(BlockAccessIndex::new(1), 1)));

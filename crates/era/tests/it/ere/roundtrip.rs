@@ -213,7 +213,7 @@ fn decode_body(data: &[u8]) -> eyre::Result<BlockBody<TransactionSigned>> {
 #[test_case::test_case("mainnet-01900-34196a7e.erae"; "ere_roundtrip_mainnet_1900_postmerge")]
 #[test_case::test_case("mainnet-02500-73f28496.erae"; "ere_roundtrip_mainnet_2500_postmerge")]
 #[test_case::test_case("mainnet-02992-d3f7961d.erae"; "ere_roundtrip_mainnet_2992_postmerge")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 #[ignore = "download intensive"]
 async fn test_roundtrip_compression_encoding_mainnet(filename: &str) -> eyre::Result<()> {
     let downloader = EraTestDownloader::new().await?;

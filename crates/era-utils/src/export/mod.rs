@@ -15,13 +15,14 @@ use alloy_consensus::{BlockHeader, Sealable};
 use alloy_primitives::{BlockNumber, B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_concurrency::sync::time::Instant;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_fs_util as fs;
 use reth_primitives_traits::{Block, Receipt};
 use reth_storage_api::{BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{info, warn};
 
@@ -404,7 +405,8 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("exceeds ERA1 limit"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn export_range_uses_the_canonical_header_tip() {
         let factory = create_test_provider_factory();
         let mut parent_hash = B256::ZERO;

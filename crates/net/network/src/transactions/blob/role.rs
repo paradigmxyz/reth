@@ -4,11 +4,11 @@
 use super::fetcher::MAX_PROVIDERS_PER_TRANSACTION;
 use alloy_eips::eip7594::BlobCellMask;
 use rand::Rng;
-use reth_transaction_pool::blobstore::DATA_COLUMNS;
 
 // Most custody columns sampled, so a retry to each provider still fits an extra column in the
 // data columns the body is charged for.
-const MAX_SAMPLED_CUSTODY: usize = DATA_COLUMNS.count() - 1 - MAX_PROVIDERS_PER_TRANSACTION;
+const MAX_SAMPLED_CUSTODY: usize =
+    BlobCellMask::DATA_COLUMNS.count() - 1 - MAX_PROVIDERS_PER_TRANSACTION;
 
 /// Whether a transaction's cells are fetched in full or sampled, chosen when it's first announced.
 /// A sample that doesn't become available in time is fetched in full.
@@ -25,7 +25,7 @@ impl Role {
     /// Returns the columns to fetch.
     pub(super) const fn target(self) -> BlobCellMask {
         match self {
-            Self::Provider => DATA_COLUMNS,
+            Self::Provider => BlobCellMask::DATA_COLUMNS,
             Self::Sampler { custody, extra, .. } => custody.union(extra),
         }
     }
@@ -33,7 +33,7 @@ impl Role {
     /// Returns the columns kept once checked.
     pub(super) const fn keep(self) -> BlobCellMask {
         match self {
-            Self::Provider => DATA_COLUMNS,
+            Self::Provider => BlobCellMask::DATA_COLUMNS,
             Self::Sampler { custody, .. } => custody,
         }
     }
@@ -61,7 +61,7 @@ impl Role {
         let Self::Sampler { custody, .. } = self else { return requested };
         if announced != BlobCellMask::ALL ||
             !requested.is_subset_of(custody) ||
-            held.union(requested).count() >= DATA_COLUMNS.count()
+            held.union(requested).count() >= BlobCellMask::DATA_COLUMNS.count()
         {
             return requested
         }
@@ -90,7 +90,7 @@ impl Role {
         let extra =
             if extra.is_subset_of(custody) { random_free_column(custody, rng) } else { extra };
         // Leaves room for an extra column in flight, as `with_extra` does.
-        if held.union(custody).union(extra).count() >= DATA_COLUMNS.count() {
+        if held.union(custody).union(extra).count() >= BlobCellMask::DATA_COLUMNS.count() {
             return Self::Provider
         }
         Self::Sampler { custody, extra, available }
@@ -110,7 +110,7 @@ pub(super) fn fetch_role(custody: BlobCellMask, fetch_probability: u8, rng: &mut
 }
 
 // Returns a random column outside `taken`. Callers bound `taken` by `MAX_SAMPLED_CUSTODY` custody
-// columns and fewer than `DATA_COLUMNS` held ones, which leaves a column free.
+// columns and fewer than `BlobCellMask::DATA_COLUMNS` held ones, which leaves a column free.
 fn random_free_column(taken: BlobCellMask, rng: &mut impl Rng) -> BlobCellMask {
     let others = BlobCellMask::ALL.difference(taken);
     let index = rng.random_range(0..others.count());
@@ -164,7 +164,8 @@ mod tests {
         let with_extra = requested.union(BlobCellMask::from_bits(1));
         assert_eq!(role.with_extra(with_extra, BlobCellMask::ALL, custody, &mut rng), with_extra);
         // Nor once they would exceed the data columns the body was charged for.
-        let filled = BlobCellMask::ALL.first(DATA_COLUMNS.count() - requested.count());
+        let filled =
+            BlobCellMask::ALL.first(BlobCellMask::DATA_COLUMNS.count() - requested.count());
         assert_eq!(role.with_extra(requested, BlobCellMask::ALL, filled, &mut rng), requested);
     }
 
@@ -183,7 +184,7 @@ mod tests {
         assert_eq!(role.add_custody(added, custody, &mut rng), widened);
         assert_eq!(role.add_custody(BlobCellMask::default(), custody, &mut rng), role);
         // Gaining no columns keeps the sample, even with every charged column held.
-        let full = BlobCellMask::ALL.first(DATA_COLUMNS.count()).union(custody);
+        let full = BlobCellMask::ALL.first(BlobCellMask::DATA_COLUMNS.count()).union(custody);
         assert_eq!(role.add_custody(custody.first(2), full, &mut rng), role);
         // An extra column the custody gains is redrawn outside it.
         let Role::Sampler { custody: sampled, extra, available: true } =
@@ -195,9 +196,9 @@ mod tests {
         assert_eq!((extra.count(), extra.intersection(sampled).count()), (1, 0));
         // Extra columns held must leave room for the gained ones, and one more in flight, in the
         // data columns the body is charged for.
-        let held = BlobCellMask::ALL.first(DATA_COLUMNS.count() - 7);
+        let held = BlobCellMask::ALL.first(BlobCellMask::DATA_COLUMNS.count() - 7);
         assert_eq!(role.add_custody(added, held.union(custody), &mut rng), widened);
-        let held = BlobCellMask::ALL.first(DATA_COLUMNS.count() - 6);
+        let held = BlobCellMask::ALL.first(BlobCellMask::DATA_COLUMNS.count() - 6);
         assert_eq!(role.add_custody(added, held.union(custody), &mut rng), Role::Provider);
         // Past the sampled custody bound it's fetched in full, and a provider stays one.
         let past = BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY + 1);

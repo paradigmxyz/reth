@@ -25,13 +25,14 @@ use reth_storage_api::{
 use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInputSorted};
 use reth_trie_common::bundle_state::BundleState;
 use reth_trie_db::DatabaseHashedPostState;
-use std::{
-    io::Error,
-    ops::RangeInclusive,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io::Error, ops::RangeInclusive, sync::Arc, time::Duration};
 use tracing::{debug, debug_span, instrument};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::time::Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 
 #[cfg(feature = "rayon")]
 use reth_concurrency::sync::rayon;

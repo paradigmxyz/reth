@@ -490,7 +490,7 @@ mod tests {
         BestTransactions, Priority,
     };
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_iter() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -516,7 +516,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(best.size_hint(), (0, Some(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_fees_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(best.size_hint(), (0, Some(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transaction_filter_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(filter.size_hint(), (0, Some(0)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_prioritized_senders_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(best.size_hint(), (5, Some(5)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_iter_invalid() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -627,7 +627,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_iter_invalid() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -654,7 +654,7 @@ mod tests {
         assert!(Iterator::next(&mut best).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_base_fee_satisfied() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -683,7 +683,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_base_fee_violated() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -708,7 +708,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_blob_fee_satisfied() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -746,7 +746,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_blob_fee_violated() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -772,7 +772,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_mixed_fees() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -813,7 +813,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_add_transaction_with_next_nonce() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -859,7 +859,7 @@ mod tests {
         assert!(best.independent.contains(&pending_tx));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_add_transaction_with_ancestor() {
         // Initialize a new PendingPool with default MockOrdering and MockTransactionFactory
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -929,7 +929,7 @@ mod tests {
         assert!(!best.independent.contains(&pending_tx2));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_filter_trait_object() {
         // Initialize a new PendingPool with default MockOrdering and MockTransactionFactory
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -959,7 +959,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_prioritized_senders() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1004,7 +1004,7 @@ mod tests {
         assert_eq!(top_of_block_tx2.sender(), prioritized_tx2.sender());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_no_blob_fee_required() {
         // Tests transactions without blob fees where base fees are checked.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1035,7 +1035,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_mix_of_blob_and_non_blob_transactions() {
         // Tests mixed scenarios with both blob and non-blob transactions.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1070,7 +1070,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_skipping_blobs() {
         // Tests the skip_blobs functionality to ensure blob transactions are skipped.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1097,7 +1097,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_no_updates() {
         // Tests the no_updates functionality to ensure it properly clears the
         // new_transaction_receiver.
@@ -1126,7 +1126,7 @@ mod tests {
         assert!(best.new_transaction_receiver.is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_yields_updates_after_empty() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut best = pool.best();
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(*best.next().expect("new transaction should be yielded").hash(), expected_hash);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_update_transaction_priority() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1191,7 +1191,7 @@ mod tests {
     ///
     /// Sender A contributes 5-blob transactions while sender B contributes 1-blob transactions.
     /// A single payload build should be able to fill the block with 6 blobs total (5+1).
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_transaction_ordering_multiple_clients_shape() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();

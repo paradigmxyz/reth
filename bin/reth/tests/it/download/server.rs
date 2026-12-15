@@ -1,12 +1,13 @@
 use http_body_util::Full;
 use hyper::{body::Bytes, server::conn::http1, service::service_fn, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use reth_concurrency::_async::task::JoinHandle;
 use std::{
     collections::BTreeMap,
     convert::Infallible,
     sync::{Arc, Mutex},
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::TcpListener;
 
 /// Loopback snapshot server with optional byte-range support and a request log.
 /// Each test owns its server, so ports and responses are isolated across parallel runs.
@@ -23,11 +24,11 @@ impl SnapshotServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let files = Arc::new(files);
-        let task = tokio::spawn(async move {
+        let task = reth_concurrency::_async::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let files = Arc::clone(&files);
                 let log = Arc::clone(&log);
-                tokio::spawn(async move {
+                reth_concurrency::_async::spawn(async move {
                     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                         let path = request.uri().path().to_owned();
                         let range =

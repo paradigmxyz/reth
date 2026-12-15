@@ -15,9 +15,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 async fn recv_block_hashes(
     notifications_rx: &mut UnboundedReceiver<ExExNotification>,
 ) -> eyre::Result<(Option<Vec<B256>>, Option<Vec<B256>>)> {
-    let notification = tokio::time::timeout(WAIT_TIMEOUT, notifications_rx.recv())
-        .await?
-        .ok_or_else(|| eyre::eyre!("ExEx stopped before sending a notification"))?;
+    let notification =
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, notifications_rx.recv())
+            .await?
+            .ok_or_else(|| eyre::eyre!("ExEx stopped before sending a notification"))?;
     let hashes = |chain: Option<Arc<Chain>>| {
         chain.map(|chain| chain.blocks_iter().map(|block| block.hash()).collect())
     };
@@ -25,7 +26,7 @@ async fn recv_block_hashes(
 }
 
 /// An `ExEx` receives the reverted and the committed blocks of every reorg of the node.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn exex_receives_reorgs() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -61,7 +62,7 @@ async fn exex_receives_reorgs() -> eyre::Result<()> {
 
 /// An `ExEx` whose head was reorged out before it processed the reorg gets the head reverted from
 /// the WAL after a restart, then the new canonical blocks backfilled before resuming live delivery.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn exex_reverts_orphaned_head_from_wal_after_restart() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

@@ -34,7 +34,7 @@ pub struct TransactionsManagerConfig {
     /// remains may exceed this limit by at most 255 transactions; broadcasts are truncated to fit.
     #[cfg_attr(feature = "serde", serde(default = "default_max_pending_pool_imports"))]
     pub max_pending_pool_imports: usize,
-    /// Soft limit on the encoded byte size of concurrent transaction imports, including blob
+    /// Soft limit on the in-memory byte size of concurrent transaction imports, including blob
     /// sidecars. A fetched response admitted while capacity remains may exceed this limit by one
     /// response message; broadcasts are truncated to fit.
     #[cfg_attr(feature = "serde", serde(default = "default_max_pending_pool_imports_bytes"))]

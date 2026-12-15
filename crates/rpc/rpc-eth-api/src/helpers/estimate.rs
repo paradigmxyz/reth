@@ -40,6 +40,7 @@ pub trait EstimateCall: Call {
     ///  - `disable_eip3607` is set to `true`
     ///  - `disable_base_fee` is set to `true`
     ///  - `disable_fee_charge` is set to `true`
+    ///  - `memory_limit` is set to [`Call::evm_memory_limit`]
     ///  - `nonce` is set to `None`
     fn estimate_gas_with<S>(
         &self,
@@ -65,6 +66,8 @@ pub trait EstimateCall: Call {
         evm_env.version_mut().features.remove(
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
+
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
 
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.as_mut().take_nonce();

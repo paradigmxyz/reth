@@ -1,9 +1,6 @@
-use alloy_primitives::Sealable;
+use alloy_primitives::{Sealable, B256};
 use futures::Stream;
-use reth_network_p2p::headers::{
-    downloader::{HeaderDownloader, SyncTarget},
-    error::HeadersDownloaderError,
-};
+use reth_network_p2p::headers::{downloader::HeaderDownloader, error::HeadersDownloaderError};
 use reth_primitives_traits::SealedHeader;
 use std::fmt::Debug;
 
@@ -19,7 +16,7 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader
 
     fn update_local_head(&mut self, _: SealedHeader<H>) {}
 
-    fn update_sync_target(&mut self, _: SyncTarget) {}
+    fn update_sync_target(&mut self, _: B256) {}
 
     fn set_batch_size(&mut self, _: usize) {}
 }

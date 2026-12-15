@@ -8,8 +8,9 @@ pub use config::{ConnectionsConfig, PeersConfig};
 pub use reputation::{Reputation, ReputationChange, ReputationChangeKind, ReputationChangeWeights};
 
 use alloy_eip2124::ForkId;
+use reth_concurrency::sync::time::Instant;
 use reth_network_peers::{NodeRecord, PeerId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::trace;
 
 use crate::{
