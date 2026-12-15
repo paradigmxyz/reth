@@ -181,6 +181,16 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         false
     }
 
+    /// Keeps only the members and pending nodes for which `keep` returns `true`.
+    ///
+    /// Removing a member frees a slot that the bucket's pending node, if kept, takes at the next
+    /// [`Self::apply_pending`] after its timeout.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Node<TNodeId, TVal>) -> bool) {
+        for bucket in &mut self.buckets {
+            bucket.retain(&mut keep);
+        }
+    }
+
     /// Returns the entry for `key`, [`Entry::SelfEntry`] for the local key.
     pub fn entry<'a>(&'a mut self, key: &'a Key<TNodeId>) -> Entry<'a, TNodeId, TVal> {
         let Some(bucket) = self.bucket_mut(key) else { return Entry::SelfEntry };
@@ -767,6 +777,59 @@ mod tests {
 
         assert!(table.apply_pending(now + TIMEOUT).is_empty());
         assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn retain_drops_members_and_pending_nodes() {
+        // Disconnected members `0` and `1`, connected members `2..16` and the pending node `100`.
+        let full_bucket_with_pending = |now| {
+            let mut table = table(MAX_NODES_PER_BUCKET);
+            for n in 0..2 {
+                assert_eq!(
+                    table.insert_or_update(&key(256, n), 0, DISCONNECTED, now),
+                    InsertResult::Inserted
+                );
+            }
+            for n in 2..MAX_NODES_PER_BUCKET as u8 {
+                assert_eq!(
+                    table.insert_or_update(&key(256, n), 0, CONNECTED, now),
+                    InsertResult::Inserted
+                );
+            }
+            assert_eq!(
+                table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
+                InsertResult::Pending { disconnected: key(256, 0) }
+            );
+            table
+        };
+        let now = Instant::now();
+        let key_100 = key(256, 100);
+
+        // Dropping a disconnected member, a connected member and the pending node leaves the
+        // other members in order, and nothing is left to apply.
+        let mut table = full_bucket_with_pending(now);
+        table.retain(|node| !matches!(node.key.preimage()[31], 0 | 5 | 100));
+        assert_eq!(bucket_keys(&table, &key_100), [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_connected(), 13);
+        assert!(matches!(table.entry(&key_100), Entry::Absent(_)));
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
+        assert_eq!(bucket_keys(&table, &key_100), [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+
+        // Keeping the pending node while a member goes frees the slot it takes.
+        let mut table = full_bucket_with_pending(now);
+        table.retain(|node| node.key.preimage()[31] != 0);
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_entries(), MAX_NODES_PER_BUCKET - 1);
+        assert!(matches!(table.entry(&key_100), Entry::Pending(..)));
+        assert_eq!(
+            table.apply_pending(now + TIMEOUT),
+            [AppliedPending { inserted: key(256, 100), evicted: None }]
+        );
+        assert_eq!(
+            bucket_keys(&table, &key_100),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 100]
+        );
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_connected(), 15);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

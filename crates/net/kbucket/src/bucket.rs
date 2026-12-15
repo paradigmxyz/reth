@@ -240,6 +240,18 @@ impl<TNodeId, TVal> KBucket<TNodeId, TVal> {
         self.nodes.remove(pos)
     }
 
+    /// Keeps only the members and the pending node for which `keep` returns `true`.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Node<TNodeId, TVal>) -> bool) {
+        for pos in (0..self.nodes.len()).rev() {
+            if !keep(&self.nodes[pos]) {
+                self.remove_at(pos);
+            }
+        }
+        if self.pending.as_ref().is_some_and(|pending| !keep(&pending.node)) {
+            self.pending = None;
+        }
+    }
+
     /// Places a node with room in the bucket at the most recent end of its status region and
     /// returns its position.
     fn place(&mut self, node: Node<TNodeId, TVal>) -> usize {

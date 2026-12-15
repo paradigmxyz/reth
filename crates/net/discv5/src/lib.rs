@@ -184,7 +184,7 @@ impl Discv5 {
         self.ban_with(peer_id, ip, None)
     }
 
-    /// Adds the ip to the ban list.
+    /// Adds the ip to the ban list and removes the nodes at that ip from the table.
     ///
     /// This will prevent any future inclusion in the table
     pub fn ban_ip(&self, ip: IpAddr) {
@@ -219,11 +219,19 @@ impl Discv5 {
         }
     }
 
-    /// Adds the ip to the ban list for the given duration, or indefinitely if `None`.
+    /// Adds the ip to the ban list for the given duration, or indefinitely if `None`, and removes
+    /// the nodes at that ip from the table.
     ///
     /// This replaces any existing ban of the ip, including an indefinite one.
     pub fn ban_ip_with(&self, ip: IpAddr, duration: Option<Duration>) {
-        self.inner.shared.bans.write().ban_ip(ip, Instant::now(), duration);
+        let shared = &self.inner.shared;
+        shared.bans.write().ban_ip(ip, Instant::now(), duration);
+        let ip = ip.to_canonical();
+        // Requests to a banned ip fail before they are sent, so no timeout would mark its nodes
+        // disconnected, and a pending node would enter its bucket once its timeout has elapsed.
+        shared.kbuckets.write().retain(|node| {
+            shared.ip_mode.get_contactable_addr(&node.value).is_none_or(|socket| socket.ip() != ip)
+        });
     }
 
     /// Returns the [`NodeRecord`] of the local node.
@@ -1086,6 +1094,49 @@ mod test {
 
         let mut kbuckets = discv5.inner.shared.kbuckets.write();
         assert!(matches!(kbuckets.entry(&key), Entry::Absent(_)));
+        assert!(kbuckets.apply_pending(now + KBUCKET_PENDING_TIMEOUT).is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn ban_ip_removes_members_and_pending_nodes() {
+        let discv5 = discv5_noop(None);
+        let local = discv5.local_enr().node_id();
+        let record = |ip: Ipv4Addr, port: u16| {
+            Enr::builder().ip4(ip).udp4(port).build(&key_at_distance(local, 256)).unwrap()
+        };
+        let status = |state| NodeStatus { direction: ConnectionDirection::Outgoing, state };
+        let other_ip = record(Ipv4Addr::new(127, 0, 0, 2), 1);
+        let mut kbuckets = discv5.inner.shared.kbuckets.write();
+        for enr in (2..=MAX_NODES_PER_BUCKET as u16)
+            .map(|port| record(Ipv4Addr::LOCALHOST, port))
+            .chain([other_ip.clone()])
+        {
+            let inserted = kbuckets.insert_or_update(
+                &kbucket_key(enr.node_id()),
+                enr,
+                status(ConnectionState::Disconnected),
+                Instant::now(),
+            );
+            assert_eq!(inserted, InsertResult::Inserted);
+        }
+        let pending = record(Ipv4Addr::LOCALHOST, MAX_NODES_PER_BUCKET as u16 + 1);
+        let pending_key = kbucket_key(pending.node_id());
+        let now = Instant::now();
+        let inserted = kbuckets.insert_or_update(
+            &pending_key,
+            pending,
+            status(ConnectionState::Connected),
+            now,
+        );
+        assert!(matches!(inserted, InsertResult::Pending { .. }));
+        drop(kbuckets);
+
+        discv5.ban_ip(Ipv4Addr::LOCALHOST.into());
+
+        assert_eq!(discv5.table_entries_id(), [other_ip.node_id()]);
+        let mut kbuckets = discv5.inner.shared.kbuckets.write();
+        assert!(matches!(kbuckets.entry(&pending_key), Entry::Absent(_)));
         assert!(kbuckets.apply_pending(now + KBUCKET_PENDING_TIMEOUT).is_empty());
     }
 
