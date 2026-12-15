@@ -1080,12 +1080,21 @@ where
     /// Note: EIP-4844 are disallowed from being broadcast in full and are only ever sent as hashes, see also <https://eips.ethereum.org/EIPS/eip-4844#networking>.
     fn propagate_transactions(
         &mut self,
-        to_propagate: Vec<PropagateTransaction>,
+        mut to_propagate: Vec<PropagateTransaction>,
         propagation_mode: PropagationMode,
     ) -> PropagatedTransactions {
         let mut propagated = PropagatedTransactions::default();
         if self.network.tx_gossip_disabled() {
             return propagated
+        }
+
+        // Inserting a new hash can evict a known one later in the batch. Deduplicate once
+        // across peers and defer new entries until each peer's messages are built.
+        let defer_seen = !propagation_mode.is_forced() && to_propagate.len() > 1;
+        if defer_seen {
+            let mut unique =
+                B256Set::with_capacity_and_hasher(to_propagate.len(), Default::default());
+            to_propagate.retain(|tx| unique.insert(*tx.tx_hash()));
         }
 
         // send full transactions to a set of the connected peers based on the configured mode
@@ -1110,21 +1119,14 @@ where
             // Transactions are optimistically marked as seen by the peer when included in the
             // message, see `PeerMetadata::seen_transactions`, so filter out those the peer's
             // version can't carry before marking them.
-            let eligible = to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version));
-            if propagation_mode.is_forced() {
-                for tx in eligible {
-                    peer.seen_transactions.insert(*tx.tx_hash());
+            for tx in to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version)) {
+                let unseen = if defer_seen {
+                    peer.seen_transactions.get(tx.tx_hash()).is_none()
+                } else {
+                    peer.seen_transactions.insert(*tx.tx_hash())
+                };
+                if unseen || propagation_mode.is_forced() {
                     builder.push(tx);
-                }
-            } else {
-                // Iterate through the transactions to propagate and fill the hashes and full
-                // transaction lists, before deciding whether or not to send full transactions to
-                // the peer.
-                for tx in eligible {
-                    // Only include the transaction if the peer hasn't seen it yet
-                    if peer.seen_transactions.insert(*tx.tx_hash()) {
-                        builder.push(tx);
-                    }
                 }
             }
 
@@ -1157,6 +1159,9 @@ where
                 }
 
                 for hash in new_pooled_hashes.iter_hashes().copied() {
+                    if defer_seen {
+                        peer.seen_transactions.insert(hash);
+                    }
                     propagated.record(hash, PropagateKind::Hash(*peer_id));
                 }
 
@@ -1169,6 +1174,9 @@ where
             // send full transactions, if any
             if let Some(new_full_transactions) = full {
                 for hash in new_full_transactions.iter_hashes() {
+                    if defer_seen {
+                        peer.seen_transactions.insert(*hash);
+                    }
                     propagated.record(*hash, PropagateKind::Full(*peer_id));
                 }
 
@@ -4485,6 +4493,32 @@ mod tests {
             builder.push_pooled(blob);
             assert!(builder.build().is_empty());
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn propagation_skips_known_transactions_evicted_in_the_same_batch() {
+        let (mut manager, _network) = new_tx_manager().await;
+        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        let [new, known] = [0, 1].map(|nonce| {
+            PropagateTransaction::new(tx_gen.transaction().nonce(nonce).into_eip1559())
+        });
+
+        // With two peers the default policy sends one full transaction and one hash.
+        for id in [PeerId::random(), PeerId::random()] {
+            let (mut peer, _rx) = new_mock_session(id, EthVersion::Eth68);
+            peer.seen_transactions = LruCache::with_hasher(1, Default::default());
+            peer.seen_transactions.insert(*known.tx_hash());
+            manager.peers.insert(id, peer);
+        }
+
+        let new_hash = *new.tx_hash();
+        let propagated =
+            manager.propagate_transactions(vec![new.clone(), known, new], PropagationMode::Basic);
+        assert_eq!(propagated.len(), 1);
+        let sends = propagated.get(&new_hash).unwrap();
+        assert_eq!(sends.len(), 2);
+        assert!(sends[0].is_full());
+        assert!(sends[1].is_hash());
     }
 
     #[reth_concurrency::test]
