@@ -85,7 +85,7 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     receiver: UnboundedReceiver<ExExEvent>,
     /// The ID of the next notification to send to this `ExEx`.
     next_notification_id: usize,
-    /// The height safe to use for skipping commits and pruning, if known.
+    /// The height safe to use for pruning, if known.
     finished_height: Option<BlockNumHash>,
     /// The number of sent notifications that revert blocks, plus unfinished checks of the `ExEx`
     /// head, that the `ExEx`'s notification stream has not acknowledged with
@@ -136,33 +136,14 @@ impl<N: NodePrimitives> ExExHandle<N> {
     /// Reserves a slot in the `PollSender` channel and sends the notification if the slot was
     /// successfully reserved.
     ///
-    /// When the notification is sent, it is considered delivered.
+    /// When the notification is sent, it is considered delivered. Commits at or below the finished
+    /// height are sent too: the `ExEx`'s stream drops what its head already covers, while skipping
+    /// them here would leave a gap if the stream later reverts that height.
     fn send(
         &mut self,
         cx: &mut Context<'_>,
         (notification_id, notification): &(usize, ExExNotification<N>),
     ) -> Poll<Result<(), PollSendError<ExExNotification<N>>>> {
-        // Reverts always go through, even below the finished height.
-        if let ExExNotification::ChainCommitted { new } = notification {
-            // A held report isn't confirmed yet, so only the applied height skips commits.
-            let tip = new.tip().number();
-            if let Some(finished_height) = self.finished_height &&
-                finished_height.number >= tip
-            {
-                debug!(
-                    target: "exex::manager",
-                    exex_id = %self.id,
-                    %notification_id,
-                    ?finished_height,
-                    new_tip = %tip,
-                    "Skipping notification"
-                );
-
-                self.next_notification_id = notification_id + 1;
-                return Poll::Ready(Ok(()))
-            }
-        }
-
         // Rewind on every attempt, so the pruner doesn't treat blocks of the new branch as
         // processed while the revert waits for a slot, and so a height the ExEx reports in the
         // meantime is rewound too before the revert is sent.
@@ -1313,7 +1294,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn test_notification_if_finished_height_gt_chain_tip() {
+    async fn test_sends_commit_below_finished_height() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
         let provider = BlockchainProvider::new(provider_factory).unwrap();
@@ -1342,16 +1323,11 @@ mod tests {
 
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
 
-        // Send the notification
-        match exex_handle.send(&mut cx, &(22, notification)) {
+        // The commit is delivered even though the finished height covers it.
+        match exex_handle.send(&mut cx, &(22, notification.clone())) {
             Poll::Ready(Ok(())) => {
-                poll_fn(|cx| {
-                    // The notification should be skipped, so nothing should be sent.
-                    // Check that the receiver channel is indeed empty
-                    assert!(notifications.poll_next_unpin(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
+                let received = notifications.next().now_or_never().flatten().unwrap().unwrap();
+                assert_eq!(received, notification);
             }
             Poll::Pending | Poll::Ready(Err(_)) => {
                 panic!("Notification should not be pending or fail");
