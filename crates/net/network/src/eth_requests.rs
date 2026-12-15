@@ -767,7 +767,7 @@ where
 /// at most [`STATE_RANGE_REQUEST_QUEUE_TIMEOUT`].
 ///
 /// A request whose root must be rebuilt first, which takes seconds, waits outside the slots while
-/// the root is rebuilt on its own task, one at a time, and is then served.
+/// the root is rebuilt on its own task, one at a time, and is then admitted like a new request.
 #[derive(Debug, Default)]
 struct StateRangeRequests {
     /// Requests being served on blocking tasks, with their peer. A task returns its request if the
@@ -896,8 +896,14 @@ impl StateRangeRequests {
 
     /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
     /// finishes.
-    fn poll_rebuild<C>(&mut self, cx: &mut Context<'_>, client: &C)
-    where
+    ///
+    /// Its waiting requests are admitted like new ones.
+    fn poll_rebuild<C>(
+        &mut self,
+        cx: &mut Context<'_>,
+        client: &C,
+        metrics: &EthRequestHandlerMetrics,
+    ) where
         C: StateRangeProviderFactory + Clone + Send + 'static,
     {
         loop {
@@ -907,13 +913,14 @@ impl StateRangeRequests {
                     error!(target: "net::snap", %error, "state range rebuild task failed");
                 }
                 self.rebuild = None;
-                // Waiting requests go to the front of the queue, as served from the rebuilt root.
+                // The queue timeout restarts here, as a rebuild outlasts it.
                 let waiting = self.rebuilds.pop_front().map(|(_, waiting)| waiting);
-                for incoming in waiting.into_iter().flatten().rev() {
-                    self.queue.push_front(IncomingStateRangeRequest {
-                        received: Instant::now(),
-                        ..incoming
-                    });
+                for incoming in waiting.into_iter().flatten() {
+                    self.admit(
+                        IncomingStateRangeRequest { received: Instant::now(), ..incoming },
+                        client,
+                        metrics,
+                    );
                 }
             }
             let Some(&(root_hash, _)) = self.rebuilds.front() else { return };
@@ -990,7 +997,7 @@ impl StateRangeRequests {
             for incoming in waiting {
                 self.wait_for_rebuild(incoming, metrics);
             }
-            self.poll_rebuild(cx, client);
+            self.poll_rebuild(cx, client, metrics);
 
             let mut spawned = false;
             let mut index = 0;
@@ -2060,6 +2067,36 @@ mod tests {
             .iter_mut()
             .all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
         assert_eq!(provider.snap_state_range_resolutions(), 0);
+
+        // A request released by its rebuild is admitted like a new one, so the full queue turns it
+        // away instead of letting it jump ahead of the queued requests.
+        let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
+            unreachable!("fixture is an account range request")
+        };
+        let (response, mut released) = oneshot::channel();
+        handler.state_range_requests.rebuilds.push_back((
+            B256::ZERO,
+            vec![IncomingStateRangeRequest {
+                peer_id: PeerId::repeat_byte(0xfe),
+                request: StateRangeRequest::Account(request),
+                response,
+                received: Instant::now(),
+            }],
+        ));
+        let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
+        let answer = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                state_range_requests.poll(cx, client, metrics);
+                Pin::new(&mut released).poll(cx)
+            }),
+        )
+        .await
+        .expect("released request must be answered");
+        assert_eq!(answer.unwrap(), Ok(empty_account_range()));
+        assert!(waiting
+            .iter_mut()
+            .all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
     }
 
     #[reth_concurrency::test]
