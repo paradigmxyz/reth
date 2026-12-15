@@ -3,7 +3,7 @@
 use crate::{
     config::ListenConfig,
     error::Error,
-    service::{Command, Service},
+    service::{Command, Outbox, Service},
 };
 use reth_concurrency::{
     _async::{select, time},
@@ -33,6 +33,10 @@ const COMMAND_BUDGET: usize = 64;
 
 /// Wakeup interval while the service has no deadline.
 const IDLE_WAKEUP: Duration = Duration::from_secs(60);
+
+/// Longest wait for full send buffers to drain while sending the outbox. Datagrams the sockets
+/// still refuse after it are dropped.
+const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The UDP sockets of the node.
 #[derive(Debug)]
@@ -72,23 +76,36 @@ impl Sockets {
         ListenConfig::FromSockets { ipv4: self.ipv4.clone(), ipv6: self.ipv6.clone() }
     }
 
-    /// Sends a datagram on the socket of the destination's family. IPv4 destinations use the
-    /// IPv6 socket if there is no IPv4 one. Drops the datagram if the socket is not writable.
-    fn send(&self, to: SocketAddr, packet: &[u8]) {
-        let (socket, to) = match (to, &self.ipv4, &self.ipv6) {
-            (SocketAddr::V4(_), Some(socket), _) | (SocketAddr::V6(_), _, Some(socket)) => {
-                (socket, to)
+    /// Sends the datagrams of `outbox` in order, each on the socket of its destination's family.
+    /// IPv4 destinations use the IPv6 socket if there is no IPv4 one.
+    ///
+    /// A full send buffer is waited for, for [`SEND_TIMEOUT`] in total. Datagrams it still refuses
+    /// then are dropped, like datagrams that fail to send.
+    async fn send_all(&self, outbox: &Outbox) {
+        let mut deadline = None;
+        for (to, packet) in outbox.iter() {
+            let (socket, to) = match (to, &self.ipv4, &self.ipv6) {
+                (SocketAddr::V4(_), Some(socket), _) | (SocketAddr::V6(_), _, Some(socket)) => {
+                    (socket, to)
+                }
+                (SocketAddr::V4(v4), None, Some(socket)) => {
+                    (socket, SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()))
+                }
+                _ => {
+                    trace!(target: "net::discv5", %to, "no socket for destination address family");
+                    continue
+                }
+            };
+            let mut result = socket.try_send_to(packet, to);
+            if result.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock) {
+                let deadline = *deadline.get_or_insert_with(|| time::Instant::now() + SEND_TIMEOUT);
+                result = time::timeout_at(deadline, socket.send_to(packet, to))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::WouldBlock.into()));
             }
-            (SocketAddr::V4(v4), None, Some(socket)) => {
-                (socket, SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()))
+            if let Err(err) = result {
+                trace!(target: "net::discv5", %to, %err, "dropped outgoing datagram");
             }
-            _ => {
-                trace!(target: "net::discv5", %to, "no socket for destination address family");
-                return
-            }
-        };
-        if let Err(err) = socket.try_send_to(packet, to) {
-            trace!(target: "net::discv5", %to, %err, "dropped outgoing datagram");
         }
     }
 }
@@ -103,9 +120,7 @@ pub(crate) async fn run(
     let sleep = time::sleep(IDLE_WAKEUP);
     let mut sleep = std::pin::pin!(sleep);
     loop {
-        for (to, packet) in service.outbox().iter() {
-            sockets.send(to, packet);
-        }
+        sockets.send_all(service.outbox()).await;
         service.clear_outbox();
         let wait = service
             .next_timeout()
