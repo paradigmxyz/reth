@@ -32,7 +32,7 @@ use query::{Query, QueryId};
 use reth_concurrency::sync::{parking_lot::RwLock, time::Instant};
 use reth_lru::LruMap;
 use reth_net_kbucket::{
-    ConnectionDirection, ConnectionState, InsertResult, KBucket, KBucketsTable, Key, Node,
+    ConnectionDirection, ConnectionState, Entry, InsertResult, KBucket, KBucketsTable, Key, Node,
     NodeStatus, MAX_NODES_PER_BUCKET,
 };
 use secp256k1::{PublicKey, SecretKey};
@@ -1224,13 +1224,14 @@ impl Service {
         // The session stays: a lost packet does not mean the node lost the session, and if it
         // did, it answers our next message with a WHOAREYOU.
         // A request to another socket than the one the table holds, e.g. the socket of a stale
-        // record a lookup returned, says nothing about the member.
+        // record a lookup returned, says nothing about the member or pending node.
         let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
-        let socket = kbuckets
-            .get_bucket(&k)
-            .and_then(|bucket| bucket.get(&k))
-            .and_then(|node| self.ip_mode.get_contactable_addr(&node.value));
+        let socket = match kbuckets.entry(&k) {
+            Entry::Present(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            Entry::Pending(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            _ => None,
+        };
         if socket == Some(key.1) {
             let result = kbuckets.update_node_status(&k, ConnectionState::Disconnected, None);
             trace!(target: "net::discv5", node_id = %key.0, ?result, "marked node disconnected");

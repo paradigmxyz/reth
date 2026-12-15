@@ -979,6 +979,30 @@ fn timeout_on_another_socket_keeps_the_member_connected() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn timeout_marks_a_pending_node_disconnected() {
+    let mut net = Net::new(2);
+    // Node 1 is the connected pending node of node 0's full far bucket.
+    let key = net.nodes[0].far_key();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 30002));
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30002).build(&key).unwrap();
+    net.nodes[1] = TestNode::with_enr(key, enr.clone(), addr, false);
+    net.nodes[0].fill_far_bucket(None);
+    let result = net.nodes[0].insert(enr.clone(), ConnectionState::Connected);
+    assert!(matches!(result, InsertResult::Pending { .. }));
+    // It does not answer, so the ping times out.
+    net.unreachable.insert(addr);
+    let (callback, mut ping) = oneshot::channel();
+    net.command(0, Command::Ping { enr, callback: Some(callback) });
+    net.advance(REQUEST_TIMEOUT);
+    assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+    let k = kbucket_key(net.nodes[1].id());
+    let mut kbuckets = net.nodes[0].service.shared.kbuckets.write();
+    let Entry::Pending(_, status) = kbuckets.entry(&k) else { panic!("pending") };
+    assert!(!status.is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn lost_request_does_not_fail_answered_sibling() {
     let mut net = Net::new(2);
     net.connect(0, 1);
