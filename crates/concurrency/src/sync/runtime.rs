@@ -5,16 +5,31 @@ use super::deterministic;
 
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
-/// Runtime construction exposes no scheduler configuration. Simulation runs one
-/// fixed round-robin execution. On exit, async tasks are cancelled and synchronous threads
+/// Simulation runs one execution, using round-robin scheduling by default.
+/// On exit, async tasks are cancelled and synchronous threads
 /// are drained before stopping the virtual clock.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Runtime;
+pub struct Runtime {
+    #[cfg(all(feature = "fuzz", dst))]
+    seed: Option<u64>,
+}
 
 impl Runtime {
     /// Creates an execution entry point.
     pub const fn new() -> Self {
-        Self
+        Self {
+            #[cfg(all(feature = "fuzz", dst))]
+            seed: None,
+        }
+    }
+
+    /// Schedules simulated threads and async tasks using a seeded random scheduler.
+    ///
+    /// Each run starts from the same seed so a deterministic workload can replay its
+    /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { seed: Some(seed) }
     }
 
     /// Runs `work` and returns its result after simulation teardown completes.
@@ -48,7 +63,7 @@ impl Runtime {
         }
         #[cfg(all(feature = "fuzz", dst))]
         {
-            deterministic::run(work)
+            deterministic::run(self.seed, work)
         }
     }
 
