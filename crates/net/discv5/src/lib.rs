@@ -4,6 +4,11 @@
 //! node: the [`wire`] codec, the sans-IO [`service`] holding all protocol state, and a task that
 //! connects it to the UDP sockets. On top of the node it filters discovered peers for `RLPx` and
 //! keeps the routing table populated with periodic lookups.
+//!
+//! The node is based on [sigp/discv5](https://github.com/sigp/discv5) by Sigma Prime, the crate
+//! reth ran before: its configuration, routing table rules, address votes and defaults are kept.
+//! The protocol code is written against the spec, and the routing table is [`reth_net_kbucket`],
+//! a port of that crate's `kbucket` module.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
