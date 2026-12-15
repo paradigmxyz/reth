@@ -109,12 +109,16 @@ impl<'a> Message<'a> {
         let request_id = RequestId::decode(&mut payload)?;
         let message = match message_type {
             PING => Self::Ping { request_id, enr_seq: u64::decode(&mut payload)? },
-            PONG => Self::Pong {
-                request_id,
-                enr_seq: u64::decode(&mut payload)?,
-                recipient_ip: decode_ip(&mut payload)?,
-                recipient_port: u16::decode(&mut payload)?,
-            },
+            PONG => {
+                let enr_seq = u64::decode(&mut payload)?;
+                let recipient_ip = decode_ip(&mut payload)?;
+                let recipient_port = u16::decode(&mut payload)?;
+                // No packet is sent from port zero, so no PING was received from it.
+                if recipient_port == 0 {
+                    return Err(MessageError::ZeroRecipientPort)
+                }
+                Self::Pong { request_id, enr_seq, recipient_ip, recipient_port }
+            }
             FINDNODE => {
                 let mut list = Header::decode_bytes(&mut payload, true)?;
                 let mut distances = Distances::default();
@@ -371,6 +375,9 @@ pub enum MessageError {
     /// The PONG recipient IP is neither 4 nor 16 bytes.
     #[error("invalid ip address length {0}")]
     InvalidIpLength(usize),
+    /// The PONG recipient port is zero.
+    #[error("recipient port is zero")]
+    ZeroRecipientPort,
     /// A FINDNODE distance is above 256.
     #[error("invalid distance {0}")]
     InvalidDistance(u64),
@@ -457,7 +464,7 @@ pub(crate) mod tests {
         prop_oneof![
             (arb_request_id(), any::<u64>())
                 .prop_map(|(request_id, enr_seq)| Message::Ping { request_id, enr_seq }),
-            (arb_request_id(), any::<u64>(), arb_ip(), any::<u16>()).prop_map(
+            (arb_request_id(), any::<u64>(), arb_ip(), 1..=u16::MAX).prop_map(
                 |(request_id, enr_seq, recipient_ip, recipient_port)| Message::Pong {
                     request_id,
                     enr_seq,
@@ -622,6 +629,17 @@ pub(crate) mod tests {
             };
             assert_eq!(Message::decode(&encode(&message)).unwrap(), message);
         }
+    }
+
+    #[test]
+    fn pong_rejects_port_zero() {
+        let message = Message::Pong {
+            request_id: RequestId::default(),
+            enr_seq: 1,
+            recipient_ip: Ipv4Addr::LOCALHOST.into(),
+            recipient_port: 0,
+        };
+        assert_eq!(Message::decode(&encode(&message)), Err(MessageError::ZeroRecipientPort));
     }
 
     #[test]
