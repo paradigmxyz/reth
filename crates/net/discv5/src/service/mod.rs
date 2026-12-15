@@ -1204,12 +1204,18 @@ impl Service {
         self.fail_request(now, id, RequestError::Timeout);
         // The session stays: a lost packet does not mean the node lost the session, and if it
         // did, it answers our next message with a WHOAREYOU.
-        let result = self.shared.kbuckets.write().update_node_status(
-            &kbucket_key(key.0),
-            ConnectionState::Disconnected,
-            None,
-        );
-        trace!(target: "net::discv5", node_id = %key.0, ?result, "marked node disconnected");
+        // A request to another socket than the one the table holds, e.g. the socket of a stale
+        // record a lookup returned, says nothing about the member.
+        let k = kbucket_key(key.0);
+        let mut kbuckets = self.shared.kbuckets.write();
+        let socket = kbuckets
+            .get_bucket(&k)
+            .and_then(|bucket| bucket.get(&k))
+            .and_then(|node| self.ip_mode.get_contactable_addr(&node.value));
+        if socket == Some(key.1) {
+            let result = kbuckets.update_node_status(&k, ConnectionState::Disconnected, None);
+            trace!(target: "net::discv5", node_id = %key.0, ?result, "marked node disconnected");
+        }
     }
 
     /// Removes a request. If it started a handshake, the requests waiting for it are sent again

@@ -871,6 +871,21 @@ fn timeout_fails_without_resending_and_keeps_session() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn timeout_on_another_socket_keeps_the_member_connected() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // A record of node 1 with a socket nobody listens on, as a lookup may return it.
+    let key = net.nodes[1].key;
+    let stale = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(1).build(&key).unwrap();
+    let (callback, mut ping) = oneshot::channel();
+    net.command(0, Command::Ping { enr: stale, callback: Some(callback) });
+    net.advance(REQUEST_TIMEOUT);
+    assert_eq!(ping.try_recv().unwrap(), Err(RequestError::Timeout));
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn lost_request_does_not_fail_answered_sibling() {
     let mut net = Net::new(2);
     net.connect(0, 1);
