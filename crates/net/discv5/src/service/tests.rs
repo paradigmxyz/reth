@@ -1197,13 +1197,27 @@ fn table_nodes_are_pinged_periodically() {
     let start = net.labels(0, 1).len();
     net.advance(PING_INTERVAL);
     assert_eq!(net.labels(0, 1)[start..], ["PING", "PONG"]);
-    // A node that stops answering is marked disconnected and no longer pinged.
+    // A node that stops answering is marked disconnected.
     net.unreachable.insert(net.nodes[1].addr);
     net.advance_by_steps(PING_INTERVAL + REQUEST_TIMEOUT, REQUEST_TIMEOUT);
     assert!(!net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
-    let sent = net.log.len();
-    net.advance_by_steps(3 * PING_INTERVAL, PING_INTERVAL);
-    assert!(net.log[sent..].iter().all(|sent| sent.from != net.nodes[0].addr));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn disconnected_members_keep_being_pinged() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let b = net.nodes[1].id();
+    // One lost ping marks node 1 disconnected.
+    net.unreachable.insert(net.nodes[1].addr);
+    net.advance(PING_INTERVAL);
+    net.advance(REQUEST_TIMEOUT);
+    assert!(!net.nodes[0].table_status(b).unwrap().is_connected());
+    // It is pinged again at the next interval, and its answer connects it.
+    net.unreachable.clear();
+    net.advance(PING_INTERVAL);
+    assert!(net.nodes[0].table_status(b).unwrap().is_connected());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

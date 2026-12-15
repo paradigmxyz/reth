@@ -96,7 +96,7 @@ pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// packets, since 3 records always fit one.
 pub(crate) const MAX_NODES_PACKETS: u8 = 6;
 
-/// Interval at which connected table nodes are pinged.
+/// Interval at which table nodes are pinged.
 pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Maximum number of scheduled pings, one per table node.
@@ -160,7 +160,7 @@ pub struct Service {
     query_timeouts: VecDeque<(Instant, QueryId)>,
     /// Id of the next query.
     next_query_id: QueryId,
-    /// Next liveness ping of connected table nodes, in order.
+    /// Next liveness ping of table nodes, in order.
     pings: VecDeque<(Instant, NodeId)>,
     /// Nodes with an entry in `pings`, so that each table node has at most one.
     scheduled_pings: HashSet<NodeId>,
@@ -1335,21 +1335,13 @@ impl Service {
         }
     }
 
-    /// Pings a connected table node and schedules its next ping.
+    /// Pings a table member and schedules its next ping.
+    ///
+    /// A member is pinged whatever its connection state, because one lost datagram marks it
+    /// disconnected and its answer to a later ping connects it again.
     fn ping_table_node(&mut self, now: Instant, node_id: NodeId) {
-        let k = kbucket_key(node_id);
-        let enr = self
-            .shared
-            .kbuckets
-            .read()
-            .get_bucket(&k)
-            .and_then(|bucket| bucket.get(&k))
-            .filter(|node| node.status.is_connected())
-            .map(|node| node.value.clone());
-        if let Some(enr) = enr &&
-            let Some(contact) = Contact::from_enr(self.ip_mode, enr)
-        {
-            self.start_request(now, contact, RequestKind::Ping { callback: None });
+        if self.table_status(node_id).is_some() {
+            self.ping_member(now, &kbucket_key(node_id));
             self.schedule_ping(now, node_id);
         }
     }
