@@ -1107,27 +1107,55 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
                 .unwrap();
         };
 
+        let state = harness.fcu_state(new_hash);
+        let send_forkchoice = || {
+            let (tx, rx) = oneshot::channel();
+            harness
+                .to_tree_tx
+                .send(FromEngine::Request(
+                    BeaconEngineMessage::ForkchoiceUpdated {
+                        cause: Span::none(),
+                        state,
+                        payload_attrs: None,
+                        tx,
+                    }
+                    .into(),
+                ))
+                .unwrap();
+            rx
+        };
+        // Drains engine events: backfill actions as `Some`, forkchoice updates as `None`.
+        let drain_events = |rx: &mut UnboundedReceiver<EngineApiEvent>| {
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(match event {
+                    EngineApiEvent::BackfillAction(action) => Some(action),
+                    EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::ForkchoiceUpdated(
+                        ..,
+                    )) => None,
+                    event => panic!("unexpected engine event: {event:?}"),
+                });
+            }
+            events
+        };
+
         // Queue the forkchoice before the loop starts: completion is checked before any incoming
         // command when it is already queued.
         if persistence_first {
             complete_persistence();
         }
-        let (fcu_tx, fcu_rx) = oneshot::channel();
-        harness
-            .to_tree_tx
-            .send(FromEngine::Request(
-                BeaconEngineMessage::ForkchoiceUpdated {
-                    cause: Span::none(),
-                    state: harness.fcu_state(new_hash),
-                    payload_attrs: None,
-                    tx: fcu_tx,
-                }
-                .into(),
-            ))
-            .unwrap();
+        let fcu_rx = send_forkchoice();
         let engine = spawn_thread("engine", move || harness.tree.run());
         let response = timeout(Duration::from_secs(5), fcu_rx).await.unwrap().unwrap().unwrap();
         assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
+        if !persistence_first {
+            // The engine advances persistence after replying, so a second reply shows that step
+            // also ran before the events are checked.
+            let response =
+                timeout(Duration::from_secs(5), send_forkchoice()).await.unwrap().unwrap().unwrap();
+            assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
+        }
+        let at_forkchoice = drain_events(&mut harness.from_tree_rx);
         if !persistence_first {
             complete_persistence();
         }
@@ -1141,36 +1169,32 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
         engine.join().unwrap();
         // The in-flight save covers the full local chain, so no second save is sent.
         assert!(harness.action_rx.try_recv().is_err());
+        let at_shutdown = drain_events(&mut harness.from_tree_rx);
 
-        let mut actions = Vec::new();
-        let mut actions_at_forkchoice = None;
-        while let Ok(event) = harness.from_tree_rx.try_recv() {
-            match event {
-                EngineApiEvent::BackfillAction(action) => actions.push(action),
-                EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::ForkchoiceUpdated(..)) => {
-                    assert_eq!(actions_at_forkchoice.replace(actions.len()), None);
-                }
-                event => panic!("unexpected engine event: {event:?}"),
-            }
-        }
-
-        let (before, after) = actions.split_at(actions_at_forkchoice.unwrap());
         if persistence_first {
             assert_eq!(
-                before,
+                at_forkchoice,
                 [
-                    BackfillAction::UpdateFinalized(original_hash),
-                    original_start,
-                    BackfillAction::UpdateTargets { head: new_hash, backfill_target: new_hash },
-                    BackfillAction::UpdateFinalized(new_hash),
+                    Some(BackfillAction::UpdateFinalized(original_hash)),
+                    Some(original_start),
+                    Some(BackfillAction::UpdateTargets {
+                        head: new_hash,
+                        backfill_target: new_hash
+                    }),
+                    Some(BackfillAction::UpdateFinalized(new_hash)),
+                    None,
                 ]
             );
-            assert!(after.is_empty());
+            assert!(at_shutdown.is_empty());
         } else {
-            assert!(before.is_empty());
+            // No backfill starts while the save is in flight.
+            assert_eq!(at_forkchoice, [None, None]);
             assert_eq!(
-                after,
-                [BackfillAction::UpdateFinalized(new_hash), BackfillAction::Start(new_hash.into())]
+                at_shutdown,
+                [
+                    Some(BackfillAction::UpdateFinalized(new_hash)),
+                    Some(BackfillAction::Start(new_hash.into())),
+                ]
             );
         }
     }
