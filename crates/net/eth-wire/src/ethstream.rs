@@ -172,6 +172,7 @@ where
     /// and carries at most as many items as that request asked for, see
     /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
     /// [`EthStreamError::ResponseExceedsMemoryBudget`].
+    /// A `NewBlock` over the same budget returns [`EthStreamError::NewBlockExceedsMemoryBudget`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
@@ -187,10 +188,8 @@ where
         self.take_pending_response(&bytes)?;
 
         if bytes.first() == Some(&EthMessageID::NewBlock.to_u8()) &&
-            new_block_transactions_exceed_budget::<N>(
-                &bytes[1..],
-                self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
-            )
+            new_block_transactions_exceed_budget::<N>(&bytes[1..], self.response_memory_budget())
+                .unwrap_or(false)
         {
             return Err(EthStreamError::NewBlockExceedsMemoryBudget)
         }
@@ -289,17 +288,17 @@ where
             })
         }
 
-        if nested_items_exceed_budget::<N>(
-            message_id,
-            payload,
-            self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
-        )
-        .map_err(MessageError::from)?
+        if nested_items_exceed_budget::<N>(message_id, payload, self.response_memory_budget())
+            .map_err(MessageError::from)?
         {
             return Err(EthStreamError::ResponseExceedsMemoryBudget { message_id, request_id })
         }
 
         Ok(())
+    }
+
+    const fn response_memory_budget(&self) -> usize {
+        self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER)
     }
 }
 
@@ -562,17 +561,14 @@ fn nested_items_exceed_budget<N: NetworkPrimitives>(
 fn new_block_transactions_exceed_budget<N: NetworkPrimitives>(
     mut payload: &[u8],
     memory_budget: usize,
-) -> bool {
-    let mut exceeds = || {
-        let mut fields = Header::decode_bytes(&mut payload, true)?;
-        let mut block = Header::decode_bytes(&mut fields, true)?;
-        let header = Header::decode(&mut block)?;
-        // `Header::decode` checked that the payload is in bounds.
-        block = &block[header.payload_length..];
-        let max_txs = memory_budget / size_of::<<N::BlockBody as BlockBody>::Transaction>();
-        list_exceeds_items(&mut block, max_txs)
-    };
-    exceeds().unwrap_or(false)
+) -> alloy_rlp::Result<bool> {
+    // Match the derived decoders, which check both parent lengths after reading the fields.
+    if !Header::decode(&mut payload)?.list || !Header::decode(&mut payload)?.list {
+        return Err(alloy_rlp::Error::UnexpectedString)
+    }
+    Header::decode_bytes(&mut payload, true)?;
+    let max_txs = memory_budget / size_of::<<N::BlockBody as BlockBody>::Transaction>();
+    list_exceeds_items(&mut payload, max_txs)
 }
 
 /// Decodes the header of the RLP list at the front of `buf` and returns whether the list holds
@@ -615,7 +611,7 @@ mod tests {
         bytes::{Bytes, BytesMut},
         B128, B256, U256,
     };
-    use alloy_rlp::Decodable;
+    use alloy_rlp::{Decodable, Header};
     use futures::{SinkExt, StreamExt};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
@@ -1319,7 +1315,7 @@ mod tests {
             EthVersion::Eth69,
             MAX_MESSAGE_SIZE,
         );
-        let mut new_block = |txs| {
+        let new_block = |txs| {
             let block = Block {
                 header: Default::default(),
                 body: BlockBody {
@@ -1328,15 +1324,25 @@ mod tests {
                     withdrawals: None,
                 },
             };
-            eth.decode_message(encode(EthMessage::NewBlock(Box::new(NewBlock {
-                block,
-                td: Default::default(),
-            }))))
+            encode(EthMessage::NewBlock(Box::new(NewBlock { block, td: Default::default() })))
         };
-        assert!(new_block(max_txs).is_ok());
-        let err = new_block(max_txs + 1).unwrap_err();
+        assert!(eth.decode_message(new_block(max_txs)).is_ok());
+        let bytes = new_block(max_txs + 1);
+        let err = eth.decode_message(bytes.clone()).unwrap_err();
         assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
         assert!(err.is_protocol_breach());
+
+        // Shorten each parent independently without moving the transaction list.
+        let mut offset = 1;
+        for _ in 0..2 {
+            let mut short = bytes.clone();
+            let mut header = Header::decode(&mut &bytes[offset..]).unwrap();
+            header.payload_length /= 2;
+            header.encode(&mut &mut short[offset..]);
+            let err = eth.decode_message(short).unwrap_err();
+            assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
+            offset += header.length();
+        }
     }
 
     #[test]
