@@ -53,6 +53,37 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
         bucket.update_status(key, state, direction)
     }
 
+    /// Replaces the value of a node or pending node and, if given, its connection state.
+    ///
+    /// Returns [`UpdateResult::NotModified`] for the local key and
+    /// [`FailureReason::KeyNonExistent`] for a key that is not in the table.
+    pub fn update_node(
+        &mut self,
+        key: &Key<TNodeId>,
+        value: TVal,
+        state: Option<ConnectionState>,
+    ) -> UpdateResult
+    where
+        TVal: PartialEq,
+    {
+        let Some(bucket) = self.bucket_mut(key) else { return UpdateResult::NotModified };
+        let value_result = bucket.update_value(key, value);
+        if let UpdateResult::Failed(_) = value_result {
+            return value_result
+        }
+        let status_result =
+            state.map_or(UpdateResult::NotModified, |state| bucket.update_status(key, state, None));
+        match (value_result, status_result) {
+            (_, failed @ UpdateResult::Failed(_)) => failed,
+            (_, UpdateResult::UpdatedAndPromoted) => UpdateResult::UpdatedAndPromoted,
+            (UpdateResult::UpdatedPending, _) | (_, UpdateResult::UpdatedPending) => {
+                UpdateResult::UpdatedPending
+            }
+            (UpdateResult::NotModified, UpdateResult::NotModified) => UpdateResult::NotModified,
+            _ => UpdateResult::Updated,
+        }
+    }
+
     /// Inserts a node or updates the status and value of an existing node.
     ///
     /// Updating an existing node with an identical value and status reports
@@ -162,6 +193,38 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     {
         self.closest_nodes(target)
             .map(|node| ClosestValue { key: node.key.clone(), value: node.value.clone() })
+    }
+
+    /// Returns up to `max_nodes` connected members at the given log2 distances from the local key,
+    /// used to answer a `FINDNODE` request.
+    ///
+    /// Distances are visited in the given order, skipping repeated ones and those outside
+    /// `1..=256`. Nodes of one distance are returned in bucket order.
+    pub fn nodes_by_distances(
+        &self,
+        log2_distances: &[u64],
+        max_nodes: usize,
+    ) -> Vec<EntryRefView<'_, TNodeId, TVal>> {
+        let mut seen = [false; KEY_BITS];
+        let mut indices = [0; KEY_BITS];
+        let mut num_indices = 0;
+        for &log2 in log2_distances {
+            if let Some(index) = log2.checked_sub(1).and_then(|index| usize::try_from(index).ok()) &&
+                index < KEY_BITS &&
+                !seen[index]
+            {
+                seen[index] = true;
+                indices[num_indices] = index;
+                num_indices += 1;
+            }
+        }
+        indices[..num_indices]
+            .iter()
+            .flat_map(|&index| self.buckets[index].iter())
+            .filter(|node| node.status.is_connected())
+            .take(max_nodes)
+            .map(EntryRefView::new)
+            .collect()
     }
 
     /// Applies every pending node whose timeout has elapsed at `now` and returns the applied
@@ -456,8 +519,17 @@ mod tests {
             table.insert_or_update(&key, 2, INCOMING, now),
             InsertResult::Updated { promoted_to_connected: false }
         );
+        assert_eq!(table.update_node(&key, 2, None), UpdateResult::NotModified);
+        assert_eq!(
+            table.update_node(&key, 3, Some(ConnectionState::Disconnected)),
+            UpdateResult::Updated
+        );
+        assert_eq!(
+            table.update_node(&key, 3, Some(ConnectionState::Connected)),
+            UpdateResult::UpdatedAndPromoted
+        );
         let Entry::Present(entry, status) = table.entry(&key) else { panic!("present") };
-        assert_eq!((*entry.value(), status), (2, INCOMING));
+        assert_eq!((*entry.value(), status), (3, INCOMING));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -543,6 +615,8 @@ mod tests {
 
         // Reads cannot apply the node, and a mutation at a time it is due does not either.
         assert_eq!(table.closest_values(&key_100).count(), MAX_NODES_PER_BUCKET);
+        still_pending(&mut table);
+        assert_eq!(table.nodes_by_distances(&[256], MAX_NODES_PER_BUCKET).len(), 15);
         still_pending(&mut table);
         assert_eq!(
             table.insert_or_update(&key(256, 1), 1, CONNECTED, now + TIMEOUT),
@@ -732,6 +806,40 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn nodes_by_distances_returns_connected_nodes() {
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        for n in 0..4 {
+            let _ = table.insert_or_update(&key(256, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(255, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(254, n), 0, DISCONNECTED, now);
+        }
+        let ids = |table: &Table, distances: &[u64], max| {
+            table
+                .nodes_by_distances(distances, max)
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.node.key.log2_distance(&Key::new_raw((), [0; 32])),
+                        entry.node.key.preimage()[31],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&table, &[255, 0, 257, 254, 256, 255], 16),
+            [255, 255, 255, 255, 256, 256, 256, 256]
+                .into_iter()
+                .zip([0, 1, 2, 3, 0, 1, 2, 3])
+                .map(|(d, n)| (Some(d), n))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ids(&table, &[256, 255], 3).len(), 3);
+        assert!(ids(&table, &[254, u64::MAX], 16).is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn table_and_iterators_are_send_sync() {
         const fn assert_send_sync<T: Send + Sync>(_: &T) {}
         let table = KBucketsTable::<[u8; 32], u32>::new(
@@ -751,9 +859,11 @@ mod tests {
         Insert { key: (usize, u8), value: u32, connected: bool, incoming: bool },
         EntryInsert { key: (usize, u8), connected: bool, incoming: bool },
         UpdateStatus { key: (usize, u8), connected: bool, incoming: Option<bool> },
+        UpdateValue { key: (usize, u8), value: u32 },
         Remove { key: (usize, u8) },
         Advance { secs: u64 },
         Closest { target: [u8; 32] },
+        ByDistances { distances: Vec<u64>, max: usize },
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -769,9 +879,12 @@ mod tests {
             4 => (key.clone(), any::<bool>(), any::<Option<bool>>()).prop_map(
                 |(key, connected, incoming)| Op::UpdateStatus { key, connected, incoming }
             ),
+            1 => (key.clone(), 0u32..3).prop_map(|(key, value)| Op::UpdateValue { key, value }),
             1 => key.prop_map(|key| Op::Remove { key }),
             2 => (0u64..=12).prop_map(|secs| Op::Advance { secs }),
             1 => any::<[u8; 32]>().prop_map(|target| Op::Closest { target }),
+            1 => (vec(250u64..=258, 0..6), 0usize..40)
+                .prop_map(|(distances, max)| Op::ByDistances { distances, max }),
         ]
     }
 
@@ -875,6 +988,9 @@ mod tests {
                                 incoming.map(|_| status.direction),
                             );
                         }
+                        Op::UpdateValue { key: (log2, n), value } => {
+                            let _ = table.update_node(&key(log2, n), value, None);
+                        }
                         Op::Remove { key: (log2, n) } => {
                             let _ = table.remove(&key(log2, n));
                         }
@@ -903,6 +1019,16 @@ mod tests {
                                 "not strictly sorted"
                             );
                             prop_assert_eq!(distances.len(), table.iter_ref().count());
+                        }
+                        Op::ByDistances { distances, max } => {
+                            let local = table.local_key.clone();
+                            let nodes = table.nodes_by_distances(&distances, max);
+                            prop_assert!(nodes.len() <= max);
+                            for node in nodes {
+                                prop_assert!(node.status.is_connected());
+                                let log2 = node.node.key.log2_distance(&local).unwrap();
+                                prop_assert!(distances.contains(&log2));
+                            }
                         }
                     }
                     check_invariants(&table, MAX_INCOMING)?;

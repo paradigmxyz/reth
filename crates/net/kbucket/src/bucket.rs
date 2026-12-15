@@ -188,6 +188,26 @@ impl<TNodeId, TVal> KBucket<TNodeId, TVal> {
         UpdateResult::UpdatedPending
     }
 
+    /// Replaces the value of the member or pending node with the given key without moving it.
+    pub(crate) fn update_value(&mut self, key: &Key<TNodeId>, value: TVal) -> UpdateResult
+    where
+        TVal: PartialEq,
+    {
+        if let Some(pos) = self.position(key) {
+            let node = &mut self.nodes[pos];
+            if node.value == value {
+                return UpdateResult::NotModified
+            }
+            node.value = value;
+            return UpdateResult::Updated
+        }
+        let Some(pending) = self.pending_mut(key) else {
+            return UpdateResult::Failed(FailureReason::KeyNonExistent)
+        };
+        pending.value = value;
+        UpdateResult::UpdatedPending
+    }
+
     pub(crate) fn remove_at(&mut self, pos: usize) -> Node<TNodeId, TVal> {
         if pos < self.first_connected {
             self.first_connected -= 1;
