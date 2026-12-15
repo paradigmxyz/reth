@@ -1332,7 +1332,7 @@ impl Discv4Service {
         });
         self.send_packet(pong, remote_addr);
 
-        // The record was announced with a referred TCP port, so announce the node's own port.
+        // Announce the node's own TCP port in place of the referred one.
         if let Some(record) = corrected_record {
             self.notify(DiscoveryUpdate::Updated(record));
         }
@@ -2799,8 +2799,8 @@ impl NodeEntry {
         f(self)
     }
 
-    // Applies the TCP port a node announced in a ping from its stored endpoint, replacing one
-    // learned from a referral. Returns the corrected record if it changed and is proven.
+    // Takes the TCP port from a ping sent from the stored endpoint. Returns the record if it
+    // changed and is proven.
     fn update_tcp_port(&mut self, ping: &NodeRecord) -> Option<NodeRecord> {
         // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
         let is_stored_endpoint = self.record.udp_port == ping.udp_port &&
@@ -2848,9 +2848,8 @@ pub enum DiscoveryUpdate {
     DiscoveredAtCapacity(NodeRecord),
     /// Received a [`ForkId`] via EIP-868 for the given [`NodeRecord`].
     EnrForkId(NodeRecord, ForkId),
-    /// A proven node in the table pinged from its stored endpoint with another TCP port. Unlike
-    /// [`DiscoveryUpdate::Added`], whose TCP port may come from a referral, the node announced
-    /// this record itself, so it replaces the one announced before.
+    /// A proven node pinged from its stored endpoint with a new TCP port, replacing the record
+    /// announced before.
     Updated(NodeRecord),
     /// Node that was removed from the table
     Removed(PeerId),

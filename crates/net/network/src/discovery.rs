@@ -405,8 +405,7 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        // Discovery protocols may use different UDP ports for the same dial address, so only a
-        // changed TCP endpoint is forwarded again.
+        // Forward again only if the TCP endpoint changed, not just the UDP port.
         if let Some(known) = self.discovered_nodes.get(&peer_id) &&
             known.tcp().port() == tcp_addr.port() &&
             known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
@@ -421,9 +420,8 @@ impl Discovery {
         }));
     }
 
-    /// Processes a discv4 [`NodeRecord`] whose TCP port may come from a referral.
-    ///
-    /// A referral can name a node with any TCP port, so it never replaces a known dial address.
+    /// Forwards a referred discv4 [`NodeRecord`] only for unknown nodes, as its TCP port may be
+    /// forged.
     fn on_referred_node_record(&mut self, record: NodeRecord) {
         if self.discovered_nodes.get(&record.id).is_none() {
             self.on_node_record_update(record, None);

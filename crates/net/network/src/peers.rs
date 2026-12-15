@@ -1006,8 +1006,7 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then its address is updated, and its `fork_id` if one is
-    /// provided.
+    /// If the peer exists, its address is updated, and its `fork_id` if one is provided.
     pub(crate) fn add_peer(&mut self, peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId>) {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
@@ -1042,8 +1041,7 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then its address is updated, and its `fork_id` if one is
-    /// provided.
+    /// If the peer exists, its address is updated, and its `fork_id` if one is provided.
     /// If the peer exists and a [`PeerKind`] is provided then the peer's kind is updated.
     /// New peers without an explicit kind inherit trust registered for their ID.
     pub(crate) fn add_peer_kind(
