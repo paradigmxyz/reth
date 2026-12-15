@@ -425,7 +425,7 @@ mod tests {
         BaseEvmTypes, SpecId,
     };
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_filters_preserve_custom_provider_cache_and_metadata() {
         let spec = SpecId::OSAKA;
         let hidden = Address::with_last_byte(2);
