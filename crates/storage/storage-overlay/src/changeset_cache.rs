@@ -2009,13 +2009,14 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt, cold);
 
-        // After a reorg a stale range can end at the same height as a canonical one, which is
-        // still extended.
-        let mut bounded_ranges = cache.bounded_ranges.lock();
-        *bounded_ranges = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
-        bounded_ranges.insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
-        drop(bounded_ranges);
+        // After a reorg a stale range can end at the same height as a canonical one. Used last, it
+        // is checked first, and the canonical range behind it is still extended.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
         compute_before();
+        cache
+            .bounded_ranges
+            .lock()
+            .insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
         let extended = cache
             .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
                 manager.overlay_builder(finish.hash)
