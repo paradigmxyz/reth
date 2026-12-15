@@ -37,6 +37,10 @@ use reth_concurrency::sync::time::Instant;
 #[cfg(feature = "rayon")]
 use reth_concurrency::sync::rayon;
 
+/// Most blocks outside the engine's cache that pinning rewinds to extend a cached range, ~85ms at
+/// ~10ms a block, so a serving slot never rewinds for seconds; longer ones go to the lane.
+const MAX_PINNED_EXTENSION_BLOCKS: u64 = 8;
+
 /// Contains the trie and hashed-state data required to initialize an overlay state provider.
 #[derive(Debug, Clone)]
 pub struct StateTrieOverlay {
@@ -347,6 +351,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
             &revert_blocks,
             partial_state_trie,
             finish,
+            MAX_PINNED_EXTENSION_BLOCKS,
             || self.overlay_manager.overlay_builder_from(self.blocks.clone(), finish.hash),
         )?
         else {

@@ -477,6 +477,7 @@ impl ChangesetCache {
             &range,
             partial_state_trie,
             finish,
+            u64::MAX,
             &finish_builder,
         )? {
             return Ok(accumulated_reverts)
@@ -494,14 +495,15 @@ impl ChangesetCache {
         Ok(accumulated_reverts)
     }
 
-    /// Returns the reverts of `range` ending at `finish` from the bounded set, extending a retained
-    /// prefix by the blocks persisted since, or `None` if only a full rewind would compute them.
+    /// Returns the reverts of `range` ending at `finish` from the bounded set, or extends a
+    /// retained prefix by blocks the engine holds or at most `max_extension` others.
     pub(crate) fn cached_bounded_range<N, P>(
         &self,
         provider: &P,
         range: &RangeInclusive<BlockNumber>,
         partial_state_trie: BlockNumHash,
         finish: BlockNumHash,
+        max_extension: u64,
         finish_builder: impl FnOnce() -> OverlayBuilder<N>,
     ) -> ProviderResult<Option<Arc<TrieUpdatesSorted>>>
     where
@@ -528,14 +530,21 @@ impl ChangesetCache {
         let accumulated_reverts = if let Some(accumulated_reverts) = shared {
             accumulated_reverts
         } else {
-            let suffix = self.get_or_compute_range(
-                provider,
-                (older_key.end_block + 1)..=*range.end(),
-                partial_state_trie,
-                finish,
-                false,
-                finish_builder,
-            )?;
+            // The engine retains recently persisted blocks, so only a suffix it lacks is bounded.
+            let suffix_blocks = (older_key.end_block + 1)..=*range.end();
+            let suffix =
+                match self.get_cached_range(provider, suffix_blocks.clone(), finish.hash, false)? {
+                    Some(suffix) => suffix,
+                    None if *range.end() - older_key.end_block > max_extension => return Ok(None),
+                    None => self.get_or_compute_range(
+                        provider,
+                        suffix_blocks,
+                        partial_state_trie,
+                        finish,
+                        false,
+                        finish_builder,
+                    )?,
+                };
             // `merge_slice` gives precedence to earlier items, so pass the older range first.
             Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]))
         };
@@ -2084,6 +2093,28 @@ mod tests {
             .ranges
             .iter()
             .any(|(key, _)| *key == ChangesetRangeKey::new(1, 2, before_finish.hash)));
+
+        // Pinning extends a retained prefix by at most `max_extension` blocks.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let pin = |max_extension| {
+            cache
+                .cached_bounded_range(&after, &(1..=3), frontier, finish, max_extension, || {
+                    manager.overlay_builder(finish.hash)
+                })
+                .unwrap()
+        };
+        assert_eq!(pin(0), None);
+        assert_eq!(pin(1), Some(cold.clone()));
+        // Blocks the engine retains extend it whatever their number.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        cache
+            .get_or_compute_range(&after, 3..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(pin(0), Some(cold));
 
         // The engine's exact range is reused instead of extending a retained prefix.
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
