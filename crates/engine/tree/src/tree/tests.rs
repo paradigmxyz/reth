@@ -1107,28 +1107,28 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
                 .unwrap();
         };
 
-        // Completion is checked before any incoming command when it is already queued.
+        // Queue the forkchoice before the loop starts: completion is checked before any incoming
+        // command when it is already queued.
         if persistence_first {
             complete_persistence();
         }
-        let state = harness.fcu_state(new_hash);
-        // The in-flight save covers the full local chain. Disconnect the service so an unexpected
-        // second save cannot block shutdown.
-        drop(harness.action_rx);
-        let engine = spawn_thread("engine", move || harness.tree.run());
         let (fcu_tx, fcu_rx) = oneshot::channel();
         harness
             .to_tree_tx
             .send(FromEngine::Request(
                 BeaconEngineMessage::ForkchoiceUpdated {
                     cause: Span::none(),
-                    state,
+                    state: harness.fcu_state(new_hash),
                     payload_attrs: None,
                     tx: fcu_tx,
                 }
                 .into(),
             ))
             .unwrap();
+        // The in-flight save covers the full local chain. Disconnect the service so an unexpected
+        // second save cannot block shutdown.
+        drop(harness.action_rx);
+        let engine = spawn_thread("engine", move || harness.tree.run());
         let response = timeout(Duration::from_secs(5), fcu_rx).await.unwrap().unwrap().unwrap();
         assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
         if !persistence_first {
