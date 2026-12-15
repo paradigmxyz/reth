@@ -2177,8 +2177,10 @@ mod tests {
             provider.set_snap_state_unbuilt(root);
         }
         let mut handler = snap_handler(provider.clone());
+        let resume = provider.pause_snap_rebuilds();
 
-        // Two peers on unbuilt roots and one on a built root.
+        // Two peers on unbuilt roots, which would take both slots if rebuilt there, and one on a
+        // built root.
         let mut receivers = Vec::new();
         for (byte, root_hash) in [(1, unbuilt[0]), (2, unbuilt[1]), (0xff, B256::ZERO)] {
             let request = GetAccountRangeMessage {
@@ -2196,6 +2198,23 @@ mod tests {
             );
             receivers.push(rx);
         }
+
+        // The built root is served while the first rebuild holds, with the other root waiting.
+        let mut built = receivers.pop().expect("built root request was sent");
+        let served = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            let mut served = None;
+            while served.is_none() || provider.snap_state_rebuilds().is_empty() {
+                let _ = futures::poll!(&mut handler);
+                served = served.or_else(|| built.try_recv().ok());
+                tokio::task::yield_now().await;
+            }
+            served
+        })
+        .await
+        .expect("built root must be served while a rebuild holds");
+        assert_eq!(provider.snap_state_rebuilds().len(), 1);
+        drop(resume);
+
         let mut responses = std::pin::pin!(futures::future::join_all(receivers));
         let responses = reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
@@ -2207,13 +2226,16 @@ mod tests {
         .await
         .expect("every request must be served");
 
-        for response in responses {
+        for response in responses.into_iter().chain(served.map(Ok)) {
             let Ok(Ok(SnapResponse::AccountRange(range))) = response else {
                 panic!("expected an account range, got {response:?}")
             };
             assert_eq!(range.accounts.len(), 1);
         }
-        assert_eq!(provider.snap_state_rebuilds(), unbuilt);
+        // The two roots go to the rebuild queue in whichever order their slots notice.
+        let mut rebuilds = provider.snap_state_rebuilds();
+        rebuilds.sort();
+        assert_eq!(rebuilds, unbuilt);
 
         // A failed rebuild answers its request empty instead of rebuilding again.
         let failing = B256::repeat_byte(0xa3);
