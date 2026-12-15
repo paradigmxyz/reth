@@ -4,7 +4,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::B256;
 use futures::{future, stream, StreamExt, TryStreamExt};
-use reth_concurrency::_async::time::sleep;
+use reth_concurrency::_async::{select, time::sleep};
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_p2p::block_access_lists::client::BlockAccessListsClient;
 use reth_primitives_traits::SealedHeader;
@@ -13,6 +13,7 @@ use reth_storage_api::{
     BalStoreHandle, BlockReaderIdExt, RawBal,
 };
 use std::{iter, ops::RangeInclusive, time::Duration};
+use tokio::sync::broadcast;
 use tracing::{debug, error};
 
 const BATCH_SIZE: u64 = 16;
@@ -54,14 +55,24 @@ where
         }
     }
 
-    /// Runs a pass at startup and periodically thereafter. Run on a shutdown-aware blocking
+    /// Runs at startup, on canonical chain changes, and on a timer to retry gaps. Each notification
+    /// only signals that the current head should be read again. Run on a shutdown-aware blocking
     /// executor because header reads, hashing, and store writes are synchronous.
-    pub async fn run(mut self) {
+    pub async fn run(mut self, mut heads: broadcast::Receiver<impl Clone>) {
         loop {
             if let Err(err) = self.backfill().await {
                 error!(target: "reth::bal", %err, "BAL backfill pass failed");
             }
-            sleep(PASS_INTERVAL).await;
+            select! {
+                result = heads.recv() => {
+                    if matches!(result, Err(broadcast::error::RecvError::Closed)) {
+                        return;
+                    }
+                }
+                _ = sleep(PASS_INTERVAL) => {}
+            }
+            // A fresh receiver skips queued notifications. The next pass reads the latest head.
+            heads = heads.resubscribe();
         }
     }
 

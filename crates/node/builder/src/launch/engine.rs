@@ -12,7 +12,7 @@ use crate::{
 };
 use alloy_consensus::BlockHeader;
 use futures::{stream::FusedStream, stream_select, FutureExt, StreamExt};
-use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
+use reth_chain_state::{CanonStateSubscriptions, CanonicalInMemoryStateWriter, InMemoryState};
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_db::{database_metrics::DatabaseMetrics, Database};
 use reth_downloaders::bal::BalBackfill;
@@ -223,13 +223,14 @@ impl<B> EngineNodeLauncher<B> {
         if let Some(distance) = node_config.engine.bal_backfill_distance &&
             let Some(retention) = bal_store.persisted_retention_distance()
         {
+            let heads = ctx.blockchain_db().subscribe_to_canonical_state();
             let backfill = BalBackfill::new(
                 ctx.blockchain_db().clone(),
                 bal_store.clone(),
                 network_client.clone(),
                 distance.get().min(retention),
             );
-            ctx.task_executor().spawn_blocking_task(backfill.run());
+            ctx.task_executor().spawn_blocking_task(backfill.run(heads));
         }
 
         let pipeline_events = pipeline.events();

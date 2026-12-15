@@ -122,6 +122,33 @@ async fn skips_a_head_without_a_commitment() {
     assert_eq!(backfill.covered_head, None);
 }
 
+#[reth_concurrency::test(start_paused = true)]
+async fn coalesces_heads_received_during_a_pass_and_retries_on_the_timer() {
+    let (backfill, mut rx) = setup(1, 1, 1, InMemoryBalStore::default());
+    let provider = backfill.provider.clone();
+    let (heads, subscription) = broadcast::channel(2);
+    let task = spawn(backfill.run(subscription));
+    let (startup, startup_tx) = request(&mut rx).await;
+    assert_eq!(startup, hashes(&provider, [1]));
+
+    for number in 2..=5 {
+        append_headers(&provider, number..=number, 1);
+        heads.send(()).unwrap();
+    }
+    reply(startup_tx, vec![Some(raw().into_raw())]);
+
+    let (latest, tx) = request(&mut rx).await;
+    assert_eq!(latest, hashes(&provider, [5, 4]));
+    tx.send(Err(RequestError::UnsupportedCapability)).unwrap();
+
+    assert!(timeout(PASS_INTERVAL / 2, rx.recv()).await.is_err());
+    let (retry, tx) = timeout(PASS_INTERVAL, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(retry, latest);
+    reply(tx, vec![Some(raw().into_raw()); retry.len()]);
+    drop(heads);
+    timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+}
+
 #[reth_concurrency::test]
 async fn fills_and_persists_only_missing_bals_in_window() {
     let dir = tempfile::tempdir().unwrap();
