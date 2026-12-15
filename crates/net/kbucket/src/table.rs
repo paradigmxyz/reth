@@ -167,9 +167,10 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
 
     /// Removes a member of the table and returns whether it was present.
     ///
-    /// A pending node is not a member, so this returns `false` for it and keeps it pending.
-    /// Removing a member frees a slot that the bucket's pending node takes at the next
-    /// [`Self::apply_pending`] after its timeout.
+    /// A pending node is not a member, so this returns `false` for it and keeps it pending; use
+    /// [`PendingEntry::remove`](crate::PendingEntry::remove) to drop it. Removing a member frees a
+    /// slot that the bucket's pending node takes at the next [`Self::apply_pending`] after its
+    /// timeout.
     pub fn remove(&mut self, key: &Key<TNodeId>) -> bool {
         if let Some(bucket) = self.bucket_mut(key) &&
             let Some(pos) = bucket.position(key)
@@ -747,7 +748,7 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-    fn pending_entry_update() {
+    fn pending_entry_remove_and_update() {
         let now = Instant::now();
         let mut table = table(MAX_NODES_PER_BUCKET);
         full_bucket(&mut table, now);
@@ -762,6 +763,10 @@ mod tests {
         let key_256_100 = key(256, 100);
         let Entry::Pending(entry, status) = table.entry(&key_256_100) else { panic!("pending") };
         assert_eq!((*entry.value(), status), (5, INCOMING));
+        entry.remove();
+
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
+        assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

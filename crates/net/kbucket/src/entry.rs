@@ -126,6 +126,11 @@ impl<TNodeId, TVal> PendingEntry<'_, TNodeId, TVal> {
         }
         self
     }
+
+    /// Removes the pending node, so it never enters the bucket.
+    pub fn remove(self) {
+        *self.slot = None;
+    }
 }
 
 /// A key that is not in the table and is not the local key.

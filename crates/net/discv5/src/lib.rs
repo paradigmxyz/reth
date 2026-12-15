@@ -203,7 +203,15 @@ impl Discv5 {
             Ok(node_id) => {
                 let shared = &self.inner.shared;
                 shared.bans.write().ban_node(node_id, ban_expiry(duration));
-                shared.kbuckets.write().remove(&kbucket_key(node_id));
+                let key = kbucket_key(node_id);
+                let mut kbuckets = shared.kbuckets.write();
+                // A pending node would enter its bucket once its timeout has elapsed.
+                if let Entry::Pending(entry, _) = kbuckets.entry(&key) {
+                    entry.remove();
+                } else {
+                    kbuckets.remove(&key);
+                }
+                drop(kbuckets);
                 self.ban_ip_with(ip, duration);
             }
             Err(err) => error!(target: "net::discv5",
@@ -908,10 +916,10 @@ mod test {
     use alloy_primitives::B512;
     use rand::rng;
     use reth_chainspec::MAINNET;
-    use reth_net_kbucket::Key;
+    use reth_net_kbucket::{InsertResult, Key, MAX_NODES_PER_BUCKET};
     use service::{
         tests::{key_at_distance, start_service_shared},
-        MAX_NODES_PER_SUBNET_BUCKET,
+        KBUCKET_PENDING_TIMEOUT, MAX_NODES_PER_SUBNET_BUCKET,
     };
     use std::net::UdpSocket;
 
@@ -1092,6 +1100,49 @@ mod test {
         assert_eq!(discv5.connected_peers(), 0);
         discv5.ban(enr_to_discv4_id(&enr), Ipv4Addr::new(1, 2, 3, 4).into());
         assert!(discv5.table_entries_id().is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn ban_removes_a_pending_node() {
+        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let local = discv5.local_enr().node_id();
+        let record = |port: u16| {
+            Enr::builder()
+                .ip4(Ipv4Addr::LOCALHOST)
+                .udp4(port)
+                .build(&key_at_distance(local, 256))
+                .unwrap()
+        };
+        let status = |state| NodeStatus { direction: ConnectionDirection::Outgoing, state };
+        let mut kbuckets = discv5.inner.shared.kbuckets.write();
+        for port in 1..=MAX_NODES_PER_BUCKET as u16 {
+            let enr = record(port);
+            let inserted = kbuckets.insert_or_update(
+                &kbucket_key(enr.node_id()),
+                enr,
+                status(ConnectionState::Disconnected),
+                Instant::now(),
+            );
+            assert_eq!(inserted, InsertResult::Inserted);
+        }
+        let pending = record(MAX_NODES_PER_BUCKET as u16 + 1);
+        let key = kbucket_key(pending.node_id());
+        let now = Instant::now();
+        let inserted = kbuckets.insert_or_update(
+            &key,
+            pending.clone(),
+            status(ConnectionState::Connected),
+            now,
+        );
+        assert!(matches!(inserted, InsertResult::Pending { .. }));
+        drop(kbuckets);
+
+        discv5.ban(enr_to_discv4_id(&pending), Ipv4Addr::LOCALHOST.into());
+
+        let mut kbuckets = discv5.inner.shared.kbuckets.write();
+        assert!(matches!(kbuckets.entry(&key), Entry::Absent(_)));
+        assert!(kbuckets.apply_pending(now + KBUCKET_PENDING_TIMEOUT).is_empty());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
