@@ -62,6 +62,17 @@ impl ProtocolSpy {
     }
 }
 
+// The default message limits and frame format of a session.
+impl Default for SessionMessageConfig {
+    fn default() -> Self {
+        Self {
+            eth_max_message_size: MAX_MESSAGE_SIZE,
+            p2p_max_payload_size: MAX_PAYLOAD_SIZE,
+            rlpx_frame_size_width: FrameSizeWidth::Standard,
+        }
+    }
+}
+
 /// The name sorts after `eth` so that `eth` keeps the first message id offset on both ends.
 fn spy_protocol() -> Protocol {
     Protocol::new(Capability::new_static("tst", 1), 1)
@@ -169,9 +180,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
-            FrameSizeWidth::Standard,
+            SessionMessageConfig::default(),
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -228,9 +237,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
     reth_concurrency::_async::spawn(async move {
         start_pending_outbound_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
-            FrameSizeWidth::Standard,
+            SessionMessageConfig::default(),
             disconnect_rx,
             events_tx,
             SessionId(0),
@@ -271,9 +278,10 @@ async fn matching_identity_establishes_session() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            ETH_MAX_MESSAGE_SIZE,
-            MAX_PAYLOAD_SIZE,
-            FrameSizeWidth::Standard,
+            SessionMessageConfig {
+                eth_max_message_size: ETH_MAX_MESSAGE_SIZE,
+                ..Default::default()
+            },
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -367,9 +375,7 @@ async fn extra_protocol_waits_for_status_handshake() {
             let (incoming, remote_addr) = listener.accept().await.unwrap();
             start_pending_incoming_session::<EthNetworkPrimitives>(
                 Arc::new(EthHandshake::default()),
-                MAX_MESSAGE_SIZE,
-                MAX_PAYLOAD_SIZE,
-                FrameSizeWidth::Standard,
+                SessionMessageConfig::default(),
                 disconnect_rx,
                 SessionId(0),
                 incoming,
@@ -550,9 +556,7 @@ async fn cancellation_interrupts_stalled_ecies() {
     let (events, mut rx) = mpsc::channel(1);
     let mut auth = Box::pin(authenticate::<EthNetworkPrimitives>(
         Arc::new(EthHandshake::default()),
-        MAX_MESSAGE_SIZE,
-        MAX_PAYLOAD_SIZE,
-        FrameSizeWidth::Standard,
+        SessionMessageConfig::default(),
         disconnect_rx,
         events,
         stream,
@@ -828,16 +832,11 @@ async fn wide_frame_size_raises_frame_limit() {
     let (incoming, outgoing) = tokio::io::duplex(1024);
     let (incoming_key, incoming_id) = new_peer();
     let (outgoing_key, _) = new_peer();
-    let width = FrameSizeWidth::Wide;
+    let config =
+        SessionMessageConfig { rlpx_frame_size_width: FrameSizeWidth::Wide, ..Default::default() };
     let (incoming, outgoing) = futures::join!(
-        get_ecies_stream(incoming, incoming_key, Direction::Incoming, MAX_PAYLOAD_SIZE, width),
-        get_ecies_stream(
-            outgoing,
-            outgoing_key,
-            Direction::Outgoing(incoming_id),
-            MAX_PAYLOAD_SIZE,
-            width
-        ),
+        get_ecies_stream(incoming, incoming_key, Direction::Incoming, config),
+        get_ecies_stream(outgoing, outgoing_key, Direction::Outgoing(incoming_id), config),
     );
 
     let max_size = max_frame_size_for_payload(MAX_PAYLOAD_SIZE);

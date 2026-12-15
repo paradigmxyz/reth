@@ -19,4 +19,10 @@ pub trait BodyDownloader: Send + Stream<Item = BodyDownloaderResult<Self::Block>
 
     /// Method for setting the download range.
     fn set_download_range(&mut self, range: RangeInclusive<BlockNumber>) -> DownloadResult<()>;
+
+    /// Resets the downloader after an unwind, before the next range is set.
+    ///
+    /// Discard pending work and buffered results so previously returned blocks can be
+    /// downloaded again.
+    fn reset(&mut self);
 }
