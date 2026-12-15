@@ -40,13 +40,6 @@ pub struct DiscoveredPeersMetrics {
     sessions_raw_total: Gauge,
     /// Total number of sessions established by [`Discv5`](crate::Discv5).
     established_sessions_raw_total: Counter,
-    /// Total number of sessions established by [`Discv5`](crate::Discv5), with peers that don't
-    /// advertise a socket which is reachable from the local node in their node record.
-    ///
-    /// These peers can't make it into [`Discv5`](crate::Discv5)'s kbuckets, and hence won't be
-    /// part of queries (neither shared with peers in NODES responses, nor queried for peers with
-    /// FINDNODE requests).
-    established_sessions_unreachable_enr_total: Counter,
     /// Total number of sessions established by [`Discv5`](crate::Discv5), that pass configured
     /// [`filter`](crate::filter) rules.
     established_sessions_custom_filtered_total: Counter,
@@ -78,12 +71,6 @@ impl DiscoveredPeersMetrics {
     /// Increments number of sessions established by [`Discv5`](crate::Discv5).
     pub fn increment_established_sessions_raw(&self, num: u64) {
         self.established_sessions_raw_total.increment(num)
-    }
-
-    /// Increments number of sessions established by [`Discv5`](crate::Discv5), with peers that
-    /// don't have a reachable node record.
-    pub fn increment_established_sessions_unreachable_enr(&self, num: u64) {
-        self.established_sessions_unreachable_enr_total.increment(num)
     }
 
     /// Increments number of sessions established by [`Discv5`](crate::Discv5), that pass configured
