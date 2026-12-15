@@ -701,11 +701,14 @@ impl BoundedRanges {
         Self { ranges: LruMap::new(MAX_BOUNDED_RANGES), nodes: 0, max_nodes }
     }
 
-    // Retains `reverts`, evicting the least recently used ranges until it fits. The newest range
-    // is always kept, even past the budget, so the next request for its root reuses it.
+    // Retains `reverts`, evicting the least recently used ranges until it fits. A range over the
+    // whole budget isn't retained, so one peer-chosen root can't flush every other range.
     fn insert(&mut self, key: ChangesetRangeKey, reverts: Arc<TrieUpdatesSorted>) {
         self.remove(&key);
         let nodes = reverts.total_len();
+        if nodes > self.max_nodes {
+            return
+        }
         while self.nodes + nodes > self.max_nodes &&
             let Some((_, evicted)) = self.ranges.pop_oldest()
         {
@@ -2050,7 +2053,7 @@ mod tests {
     }
 
     // The bounded ranges evict the least recently used ones until the newest fits in the node
-    // budget, and always keep the newest.
+    // budget, and never retain one larger than the budget.
     #[test]
     fn bounded_ranges_evict_to_node_budget() {
         let reverts = |nodes: u8| {
@@ -2073,14 +2076,14 @@ mod tests {
         ranges.insert(key(2), reverts(1));
         assert_eq!(state(&ranges), (vec![2, 3], 5));
 
-        // A range over the budget evicts every other one and is still kept.
+        // A range over the budget isn't retained, so it evicts nothing.
         ranges.insert(key(4), reverts(12));
-        assert_eq!(state(&ranges), (vec![4], 12));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
 
         ranges.insert(key(4), reverts(2));
-        assert_eq!(state(&ranges), (vec![4], 2));
+        assert_eq!(state(&ranges), (vec![4, 2, 3], 7));
         ranges.remove(&key(4));
-        assert_eq!(state(&ranges), (vec![], 0));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
 
         // Past the range limit the oldest range is evicted and its nodes uncounted.
         for block in 0..=MAX_BOUNDED_RANGES as u64 {
