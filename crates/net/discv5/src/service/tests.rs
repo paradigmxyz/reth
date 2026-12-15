@@ -2228,7 +2228,7 @@ fn challenges_are_limited_per_subnet() {
     }
     assert_eq!(contact(v4([8, 8, 8, 200]), now), 0);
     assert_eq!(contact(v4([8, 8, 9, 1]), now), 1);
-    // Expired challenges do not count.
+    // The next window starts over.
     assert_eq!(contact(v4([8, 8, 8, 200]), now + REQUEST_TIMEOUT), 1);
 }
 

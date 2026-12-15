@@ -41,7 +41,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     iter,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -73,9 +73,10 @@ pub(crate) const MAX_SESSIONS: u32 = 1000;
 /// beyond it.
 pub(crate) const MAX_CHALLENGES: u32 = 1000;
 
-/// Maximum number of pending WHOAREYOU challenges for one subnet, see [`same_subnet`], so that one
-/// host cannot fill the challenge table and evict the challenges of other nodes. Local network
-/// addresses are not limited, see [`is_local_network`].
+/// Maximum number of WHOAREYOU challenges sent to one subnet, see [`subnet`], per
+/// [`REQUEST_TIMEOUT`], the lifetime of a challenge, so that one host cannot fill the challenge
+/// table and evict the challenges of other nodes. Local network addresses are not limited, see
+/// [`is_local_network`].
 pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
 
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
@@ -87,7 +88,7 @@ pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 /// that a flood of handshakes leaves the request slots to lookups and table pings.
 pub(crate) const MAX_PROOF_PINGS: usize = 64;
 
-/// Maximum number of provoked proof pings in flight for nodes of one subnet, see [`same_subnet`],
+/// Maximum number of provoked proof pings in flight for nodes of one subnet, see [`subnet`],
 /// so that one host with many node ids cannot use up [`MAX_PROOF_PINGS`]. The subnet is that of
 /// the address the node made us send the ping from, not of the socket the ping goes to, which in
 /// dual-stack mode is whatever its record claims. Local network addresses are not limited, see
@@ -159,6 +160,9 @@ pub struct Service {
     sessions: LruMap<PeerKey, Peer>,
     /// WHOAREYOU challenges we sent, waiting for a handshake packet.
     challenges: LruMap<PeerKey, Challenge>,
+    /// End of the current window of each subnet and the number of challenges sent to it in that
+    /// window, see [`MAX_CHALLENGES_PER_SUBNET`].
+    challenge_windows: LruMap<IpAddr, (Instant, usize)>,
     /// Our requests in flight.
     requests: HashMap<RequestId, Request>,
     /// Request of the last packet sent for it, by destination socket and nonce, to match WHOAREYOU
@@ -230,6 +234,7 @@ impl Service {
             shared,
             sessions: LruMap::new(MAX_SESSIONS),
             challenges: LruMap::new(MAX_CHALLENGES),
+            challenge_windows: LruMap::new(MAX_CHALLENGES),
             requests: HashMap::new(),
             nonces: HashMap::new(),
             handshakes: HashMap::new(),
@@ -1156,7 +1161,7 @@ impl Service {
     }
 
     /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one, unless
-    /// its subnet has [`MAX_CHALLENGES_PER_SUBNET`] pending.
+    /// its subnet was sent [`MAX_CHALLENGES_PER_SUBNET`] in the current window.
     fn send_challenge(&mut self, now: Instant, key: PeerKey, nonce: &MessageNonce) {
         if let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) {
             let packet = challenge.packet;
@@ -1166,17 +1171,17 @@ impl Service {
         }
         let ip = key.1.ip();
         if !is_local_network(ip) &&
-            self.challenges
-                .iter()
-                .filter(|(other, challenge)| {
-                    challenge.expires > now && same_subnet(ip, other.1.ip())
-                })
-                .take(MAX_CHALLENGES_PER_SUBNET)
-                .count() ==
-                MAX_CHALLENGES_PER_SUBNET
+            let Some((window_end, sent)) =
+                self.challenge_windows.get_or_insert(subnet(ip), || (now + REQUEST_TIMEOUT, 0))
         {
-            trace!(target: "net::discv5", src = %key.1, "too many pending challenges for the subnet");
-            return
+            if *window_end <= now {
+                (*window_end, *sent) = (now + REQUEST_TIMEOUT, 0);
+            }
+            if *sent == MAX_CHALLENGES_PER_SUBNET {
+                trace!(target: "net::discv5", src = %key.1, "too many challenges for the subnet");
+                return
+            }
+            *sent += 1;
         }
         let enr = self.sessions.peek(&key).and_then(|peer| peer.enr.clone()).or_else(|| {
             let k = kbucket_key(key.0);
@@ -1468,7 +1473,7 @@ impl Service {
             asked |= request.contact.key() == contact.key();
             if let RequestKind::Ping { provoked_by: Some(other), .. } = request.kind {
                 provoked += 1;
-                in_subnet += usize::from(provoked_by.is_some_and(|ip| same_subnet(ip, other)));
+                in_subnet += usize::from(provoked_by.is_some_and(|ip| subnet(ip) == subnet(other)));
             }
         }
         let has_room = provoked_by.is_none_or(|ip| {
@@ -2017,7 +2022,7 @@ pub(crate) const fn canonical(socket: SocketAddr) -> SocketAddr {
 /// [`MAX_NODES_PER_SUBNET_BUCKET`] other members of its bucket and fewer than
 /// [`MAX_NODES_PER_SUBNET_TABLE`] other members of the table share its subnet.
 ///
-/// Subnets are those of [`same_subnet`]. Members count with the address the local node contacts
+/// Subnets are those of [`subnet`]. Members count with the address the local node contacts
 /// their record at, see [`IpMode::get_contactable_addr`], and are told apart by node id, so the
 /// node's own entry, whatever its record, never counts against it. Addresses of the local network,
 /// see [`is_local_network`], are not restricted.
@@ -2037,7 +2042,7 @@ pub(crate) fn subnet_has_room(
         node.key != *key &&
             ip_mode
                 .get_contactable_addr(&node.value)
-                .is_some_and(|other| same_subnet(ip, other.ip()))
+                .is_some_and(|other| subnet(other.ip()) == subnet(ip))
     };
     kbuckets.get_bucket(key).is_none_or(|bucket| {
         bucket.iter().filter(in_subnet).take(MAX_NODES_PER_SUBNET_BUCKET).count() <
@@ -2062,16 +2067,18 @@ const fn is_local_network(ip: IpAddr) -> bool {
     }
 }
 
-/// Returns `true` if both addresses are in one subnet: an IPv4 /24 or an IPv6 /48.
-fn same_subnet(a: IpAddr, b: IpAddr) -> bool {
-    match (a, b) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => {
-            a.octets().get(..IPV4_SUBNET_PREFIX_BYTES) == b.octets().get(..IPV4_SUBNET_PREFIX_BYTES)
+/// Returns the subnet of an address, its IPv4 /24 or IPv6 /48, as the address with the other bits
+/// zeroed.
+const fn subnet(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(ip) => {
+            let host_bits = u32::BITS - 8 * IPV4_SUBNET_PREFIX_BYTES as u32;
+            IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() >> host_bits << host_bits))
         }
-        (IpAddr::V6(a), IpAddr::V6(b)) => {
-            a.octets().get(..IPV6_SUBNET_PREFIX_BYTES) == b.octets().get(..IPV6_SUBNET_PREFIX_BYTES)
+        IpAddr::V6(ip) => {
+            let host_bits = u128::BITS - 8 * IPV6_SUBNET_PREFIX_BYTES as u32;
+            IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() >> host_bits << host_bits))
         }
-        _ => false,
     }
 }
 
