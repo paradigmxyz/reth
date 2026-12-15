@@ -744,9 +744,9 @@ impl<N: NodePrimitives> ExExManagerHandle<N> {
 /// Moves `block` to the fork block of `reverted` if `reverted` contains it.
 ///
 /// A reverted block no longer proves that the ExEx processed the blocks at its height, so it is
-/// replaced by the fork block, which is on both branches. Otherwise, commits of the new branch at
-/// or below the old block would be skipped. The notification stream tracks the ExEx head with a
-/// broader rule, because it also has to decide which reverts the ExEx needs.
+/// replaced by the fork block, which is on both branches. Otherwise, the pruner would treat blocks
+/// of the new branch at or below the old block as processed. The notification stream tracks the
+/// ExEx head with a broader rule, because it also has to decide which reverts the ExEx needs.
 fn rewind_to_fork_block<N: NodePrimitives>(block: &mut BlockNumHash, reverted: &Chain<N>) {
     if reverted.block_number(block.hash) == Some(block.number) {
         *block = reverted.fork_block();
