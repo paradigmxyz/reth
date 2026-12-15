@@ -1,4 +1,4 @@
-use self::blob_cache::BlobValidationCache;
+use self::{blob_cache::BlobValidationCache, parent_bal::ParentBalDb};
 use alloy_consensus::{
     BlobTransactionValidationError, BlockHeader, EnvKzgSettings, Transaction, TxReceipt,
 };
@@ -39,6 +39,7 @@ use reth_primitives_traits::{
     SealedBlock, SealedHeaderFor,
 };
 use reth_rpc_api::BlockSubmissionValidationApiServer;
+use reth_rpc_eth_types::EthStateCache;
 use reth_rpc_server_types::result::{internal_rpc_err, invalid_params_rpc_err};
 use reth_storage_api::{
     BlockReaderIdExt, HashedPostStateProvider, StateProvider, StateProviderFactory,
@@ -51,12 +52,15 @@ use tokio::sync::{oneshot, RwLock};
 use tracing::warn;
 
 mod blob_cache;
+mod parent_bal;
 
 /// The type that implements the `validation` rpc namespace trait
 #[derive(Clone, Debug, derive_more::Deref)]
 pub struct ValidationApi<Provider, E: ConfigureEvm, T: PayloadTypes> {
     #[deref]
     inner: Arc<ValidationApiInner<Provider, E, T>>,
+    /// The cache the parent block's access list is requested from, if enabled.
+    parent_bals: Option<EthStateCache<E::Primitives>>,
 }
 
 impl<Provider, E, T> ValidationApi<Provider, E, T>
@@ -101,7 +105,17 @@ where
         let hash_gauge = gauge!("builder_validation_disallow_hash", "hash" => disallow_hash);
         hash_gauge.set(1.0);
 
-        Self { inner }
+        Self { inner, parent_bals: None }
+    }
+
+    /// Reads the storage slots the parent block wrote from its block access list, which is
+    /// requested from the given cache for every submission.
+    ///
+    /// Without a cache, or for a parent the cache has no access list for, all state is read from
+    /// the provider.
+    pub fn with_parent_bal_cache(mut self, cache: EthStateCache<E::Primitives>) -> Self {
+        self.parent_bals = Some(cache);
+        self
     }
 
     /// Returns a copy of the cached state for the given head hash.
@@ -246,12 +260,22 @@ where
         let parent_header_hash = parent_header.hash();
         let state_provider = self.provider.state_by_block_hash(parent_header_hash)?;
 
+        // The parent header commits to its access list, so one with a different hash is not used.
+        let parent_bal = if let Some(cache) = &self.parent_bals &&
+            let Some(hash) = parent_header.block_access_list_hash()
+        {
+            cache.get_bal(parent_header_hash).await?.filter(|bal| bal.hash() == hash)
+        } else {
+            None
+        };
+
         let mut request_cache = self.cached_reads(parent_header_hash).await;
 
         let (output, block_access_list_hash) = {
-            let cached_db = request_cache
-                .reads
-                .as_db_mut(StateProviderDatabase::new((&state_provider).into_evm_state_provider()));
+            let cached_db = request_cache.reads.as_db_mut(ParentBalDb {
+                db: StateProviderDatabase::new((&state_provider).into_evm_state_provider()),
+                bal: parent_bal,
+            });
             let mut executor = self.evm_config.batch_executor(cached_db);
 
             let result = executor.execute_one(&block)?;
@@ -883,21 +907,24 @@ mod tests {
         hash_disallow_list, validate_message_against_payload, AddressSet, CachedState,
         ValidationApi, ValidationApiConfig, ValidationApiError,
     };
-    use alloy_consensus::{BlockHeader, Header};
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_consensus::{BlockHeader, Header, SignableTransaction, TxLegacy};
+    use alloy_eip7928::{bal::DecodedBal, StorageChange};
+    use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
     use alloy_rpc_types_beacon::relay::BidTrace;
     use alloy_rpc_types_engine::{ExecutionData, ExecutionPayload, ExecutionPayloadV1};
-    use evm2::evm::AccountInfo;
+    use evm2::evm::{AccountBal, AccountInfo, Bal, BalChanges, BlockAccessIndex};
+    use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_consensus::noop::NoopConsensus;
     use reth_engine_primitives::PayloadValidator;
     use reth_errors::ConsensusError;
     use reth_ethereum_engine_primitives::EthPayloadTypes;
-    use reth_ethereum_primitives::Block;
+    use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::BlockExecutionOutput;
     use reth_payload_primitives::NewPayloadError;
     use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_rpc_eth_types::{EthStateCache, EthStateCacheConfig};
     use reth_tasks::Runtime;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
     use std::sync::Arc;
@@ -1387,5 +1414,115 @@ mod tests {
         let cache = api.cached_reads(head).await;
         assert_eq!(cache.gas, 20);
         assert_eq!(cache.reads.accounts.len(), 2);
+    }
+
+    /// The contract pays the proposer the value of a storage slot that only the parent block's
+    /// access list holds, so the bid is only paid if the slot is read from the access list.
+    #[reth_concurrency::test]
+    async fn test_storage_is_read_from_the_parent_block_access_list() {
+        let (contract, sender, proposer) =
+            (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+        // CALL(gas, proposer, sload(1), 0, 0, 0, 0)
+        let code = [
+            &[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x54, 0x73],
+            proposer.as_slice(),
+            &[0x5a, 0xf1, 0x00],
+        ]
+        .concat();
+
+        let mut account = AccountBal::default();
+        account.storage.storage.insert(
+            U256::from(1),
+            BalChanges::new(vec![StorageChange::new(BlockAccessIndex::new(1), U256::from(5))]),
+        );
+        let mut bal = Bal::default();
+        bal.accounts.insert(contract, account);
+        let raw = Bytes::from(alloy_rlp::encode(bal.to_alloy_bal()));
+        let bal = DecodedBal::new_unchecked(Arc::new(bal), raw.clone(), keccak256(&raw));
+
+        // The access list is only used if the parent header commits to it.
+        for (parent_bal_hash, paid) in [(bal.hash(), true), (B256::ZERO, false)] {
+            let chain_spec =
+                Arc::new(ChainSpecBuilder::from(&*MAINNET).amsterdam_activated().build());
+            let mut provider = MockEthProvider::default();
+            provider.chain_spec = chain_spec.clone();
+            provider.add_account(
+                contract,
+                ExtendedAccount::new(1, U256::from(5)).with_bytecode(code.clone().into()),
+            );
+
+            let parent = SealedHeader::seal_slow(Header {
+                gas_limit: 30_000_000,
+                block_access_list_hash: Some(parent_bal_hash),
+                ..Default::default()
+            });
+            provider.add_block(
+                parent.hash(),
+                Block { header: parent.clone_header(), body: Default::default() },
+            );
+
+            let transaction = TxLegacy {
+                chain_id: Some(chain_spec.chain.id()),
+                gas_limit: 1_000_000,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature());
+            let block = RecoveredBlock::new_unhashed(
+                Block {
+                    header: Header {
+                        parent_hash: parent.hash(),
+                        number: 1,
+                        timestamp: 12,
+                        gas_limit: parent.gas_limit(),
+                        base_fee_per_gas: Some(0),
+                        excess_blob_gas: Some(0),
+                        parent_beacon_block_root: Some(B256::ZERO),
+                        block_access_list_hash: Some(B256::ZERO),
+                        ..Default::default()
+                    },
+                    body: BlockBody {
+                        transactions: vec![TransactionSigned::from(transaction)],
+                        withdrawals: Some(Default::default()),
+                        ..Default::default()
+                    },
+                },
+                vec![sender],
+            );
+            provider.state_roots.lock().push(block.state_root());
+
+            let cache = EthStateCache::spawn_with(
+                provider.clone(),
+                EthStateCacheConfig::default(),
+                Runtime::test(),
+            );
+            cache.insert_bal(parent.hash(), bal.clone());
+            let api = ValidationApi::<_, _, EthPayloadTypes>::new(
+                provider,
+                NoopConsensus::arc(),
+                EthEvmConfig::new(chain_spec),
+                ValidationApiConfig::default(),
+                Runtime::test(),
+                Arc::new(UnusedPayloadValidator),
+                None,
+            )
+            .with_parent_bal_cache(cache);
+
+            let message = BidTrace {
+                parent_hash: parent.hash(),
+                block_hash: block.hash(),
+                gas_limit: block.gas_limit(),
+                proposer_fee_recipient: proposer,
+                value: U256::from(5),
+                ..Default::default()
+            };
+            let gas_limit = block.gas_limit();
+            let result = api.validate_message_against_block(block, message, gas_limit, None).await;
+            if paid {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(ValidationApiError::ProposerPayment)), "{result:?}");
+            }
+        }
     }
 }
