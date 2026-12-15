@@ -73,6 +73,11 @@ pub(crate) const MAX_SESSIONS: u32 = 1000;
 /// beyond it.
 pub(crate) const MAX_CHALLENGES: u32 = 1000;
 
+/// Maximum number of pending WHOAREYOU challenges for one subnet, see [`same_subnet`], so that one
+/// host cannot fill the challenge table and evict the challenges of other nodes. Local network
+/// addresses are not limited, see [`is_local_network`].
+pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
+
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
@@ -1150,12 +1155,27 @@ impl Service {
         self.announce(key);
     }
 
-    /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one.
+    /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one, unless
+    /// its subnet has [`MAX_CHALLENGES_PER_SUBNET`] pending.
     fn send_challenge(&mut self, now: Instant, key: PeerKey, nonce: &MessageNonce) {
         if let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) {
             let packet = challenge.packet;
             self.outbox.push(key.1, |buf| buf.extend_from_slice(&packet));
             trace!(target: "net::discv5", src = %key.1, "resent WHOAREYOU");
+            return
+        }
+        let ip = key.1.ip();
+        if !is_local_network(ip) &&
+            self.challenges
+                .iter()
+                .filter(|(other, challenge)| {
+                    challenge.expires > now && same_subnet(ip, other.1.ip())
+                })
+                .take(MAX_CHALLENGES_PER_SUBNET)
+                .count() ==
+                MAX_CHALLENGES_PER_SUBNET
+        {
+            trace!(target: "net::discv5", src = %key.1, "too many pending challenges for the subnet");
             return
         }
         let enr = self.sessions.peek(&key).and_then(|peer| peer.enr.clone()).or_else(|| {

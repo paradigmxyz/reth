@@ -2210,6 +2210,30 @@ fn challenges_and_sessions_are_bounded() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn challenges_are_limited_per_subnet() {
+    let mut node = TestNode::new(30001);
+    let now = Instant::now();
+    let mask = HeaderMask::new(&node.id());
+    // Sends a random packet from `src` and returns the number of packets node answers with.
+    let mut contact = |src: SocketAddr, now: Instant| {
+        let mut packet = Vec::new();
+        encode_random_packet(&mut packet, &mask, &NodeId::random());
+        node.service.on_datagram(now, src, &mut packet);
+        let answers = node.service.outbox().len();
+        node.service.clear_outbox();
+        answers
+    };
+    for i in 0..MAX_CHALLENGES_PER_SUBNET as u8 {
+        assert_eq!(contact(v4([8, 8, 8, i]), now), 1);
+    }
+    assert_eq!(contact(v4([8, 8, 8, 200]), now), 0);
+    assert_eq!(contact(v4([8, 8, 9, 1]), now), 1);
+    // Expired challenges do not count.
+    assert_eq!(contact(v4([8, 8, 8, 200]), now + REQUEST_TIMEOUT), 1);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn session_table_is_bounded() {
     let mut net = Net::new(1);
     net.nodes[0].service.sessions = LruMap::new(4);
