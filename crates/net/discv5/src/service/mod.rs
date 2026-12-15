@@ -39,6 +39,7 @@ use secp256k1::{PublicKey, SecretKey};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    hash::Hash,
     iter,
     net::{IpAddr, SocketAddr},
     ops::Range,
@@ -108,9 +109,6 @@ pub(crate) const KBUCKET_PENDING_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum number of pending node deadlines. Each bucket has at most one pending node, but
 /// deadlines of pending nodes dropped meanwhile keep their entries until they expire.
 pub(crate) const MAX_PENDING_DEADLINES: usize = 256;
-
-/// Maximum number of banned node ids, and separately of banned IPs.
-pub(crate) const MAX_BANS: u32 = 10_000;
 
 /// Maximum number of routing table members in one subnet, see [`subnet_has_room`].
 pub(crate) const MAX_NODES_PER_SUBNET_TABLE: usize = 10;
@@ -1441,43 +1439,52 @@ pub(crate) struct Shared {
     pub(crate) active_sessions: AtomicUsize,
 }
 
-/// Banned node ids and IPs, each with an optional expiry. Holds at most [`MAX_BANS`] of each,
-/// dropping the oldest ban beyond that.
-#[derive(Debug)]
+/// Banned node ids and IPs, each with an optional expiry. The maps are not capped, since making
+/// room would lift an active ban. Expired bans are dropped whenever a map is full, before it
+/// grows.
+#[derive(Debug, Default)]
 pub(crate) struct Bans {
-    nodes: LruMap<NodeId, Option<Instant>>,
-    ips: LruMap<IpAddr, Option<Instant>>,
-}
-
-impl Default for Bans {
-    fn default() -> Self {
-        Self { nodes: LruMap::new(MAX_BANS), ips: LruMap::new(MAX_BANS) }
-    }
+    nodes: HashMap<NodeId, Option<Instant>>,
+    ips: HashMap<IpAddr, Option<Instant>>,
 }
 
 impl Bans {
-    /// Bans a node id until `until`, or indefinitely if `None`.
-    pub(crate) fn ban_node(&mut self, node_id: NodeId, until: Option<Instant>) {
-        self.nodes.insert(node_id, until);
+    /// Bans a node id for `duration` from `now`, or indefinitely if `None`.
+    pub(crate) fn ban_node(&mut self, node_id: NodeId, now: Instant, duration: Option<Duration>) {
+        insert_ban(&mut self.nodes, node_id, now, duration)
     }
 
-    /// Bans an IP until `until`, or indefinitely if `None`.
-    pub(crate) fn ban_ip(&mut self, ip: IpAddr, until: Option<Instant>) {
-        self.ips.insert(ip.to_canonical(), until);
+    /// Bans an IP for `duration` from `now`, or indefinitely if `None`.
+    pub(crate) fn ban_ip(&mut self, ip: IpAddr, now: Instant, duration: Option<Duration>) {
+        insert_ban(&mut self.ips, ip.to_canonical(), now, duration)
     }
 
     /// Returns `true` if the node id is banned at `now`.
     pub(crate) fn is_node_banned(&self, node_id: &NodeId, now: Instant) -> bool {
-        self.nodes.peek(node_id).is_some_and(|until| until.is_none_or(|until| now < until))
+        self.nodes.get(node_id).is_some_and(|until| until.is_none_or(|until| now < until))
     }
 
     /// Returns `true` if the IP is banned at `now`.
     pub(crate) fn is_ip_banned(&self, ip: IpAddr, now: Instant) -> bool {
         !self.ips.is_empty() &&
             self.ips
-                .peek(&ip.to_canonical())
+                .get(&ip.to_canonical())
                 .is_some_and(|until| until.is_none_or(|until| now < until))
     }
+}
+
+/// Inserts a ban of `duration` from `now`, an indefinite one if `None`, after dropping the
+/// expired bans of a full map.
+fn insert_ban<K: Eq + Hash>(
+    bans: &mut HashMap<K, Option<Instant>>,
+    key: K,
+    now: Instant,
+    duration: Option<Duration>,
+) {
+    if bans.len() == bans.capacity() {
+        bans.retain(|_, until| until.is_none_or(|until| now < until));
+    }
+    bans.insert(key, duration.and_then(|duration| now.checked_add(duration)));
 }
 
 /// Packets queued for sending: one buffer holding all packets back to back.

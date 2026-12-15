@@ -1233,7 +1233,7 @@ fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
 fn banned_nodes_and_ips_get_no_answer() {
     let mut net = Net::new(2);
     let a = net.nodes[0].id();
-    net.nodes[1].service.shared.bans.write().ban_node(a, None);
+    net.nodes[1].service.shared.bans.write().ban_node(a, net.now, None);
     let mut ping = net.ping(0, 1);
     assert_eq!(net.labels(1, 0), Vec::<&str>::new());
     net.advance(REQUEST_TIMEOUT);
@@ -1241,7 +1241,7 @@ fn banned_nodes_and_ips_get_no_answer() {
 
     let mut net = Net::new(2);
     let ip = net.nodes[0].addr.ip();
-    net.nodes[1].service.shared.bans.write().ban_ip(ip, Some(net.now + Duration::from_secs(10)));
+    net.nodes[1].service.shared.bans.write().ban_ip(ip, net.now, Some(Duration::from_secs(10)));
     let _ping = net.ping(0, 1);
     assert!(net.labels(1, 0).is_empty());
     // Bans expire.
@@ -1250,7 +1250,7 @@ fn banned_nodes_and_ips_get_no_answer() {
 
     // Requests to banned nodes fail without sending.
     let mut net = Net::new(2);
-    net.nodes[0].service.shared.bans.write().ban_node(net.nodes[1].id(), None);
+    net.nodes[0].service.shared.bans.write().ban_node(net.nodes[1].id(), net.now, None);
     assert_eq!(net.ping(0, 1).try_recv().unwrap(), Err(RequestError::Banned));
     assert!(net.log.is_empty());
 }
@@ -1262,8 +1262,7 @@ fn node_reenters_table_after_temporary_ban() {
     net.connect(0, 1);
     let peer = net.nodes[1].id();
     // What `Discv5::ban_with` does for a node, the session survives it.
-    let until = net.now + Duration::from_secs(10);
-    net.nodes[0].service.shared.bans.write().ban_node(peer, Some(until));
+    net.nodes[0].service.shared.bans.write().ban_node(peer, net.now, Some(Duration::from_secs(10)));
     net.nodes[0].service.shared.kbuckets.write().remove(&kbucket_key(peer));
     assert_eq!(net.ping(0, 1).try_recv().unwrap(), Err(RequestError::Banned));
 
@@ -1271,6 +1270,50 @@ fn node_reenters_table_after_temporary_ban() {
     let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
     assert_eq!(net.labels(0, 1).last(), Some(&"PING"));
     assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn newer_bans_never_lift_an_active_ban() {
+    let now = Instant::now();
+    let hour = Some(Duration::from_secs(3600));
+    let node_id = |i: u32| {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&i.to_be_bytes());
+        NodeId::new(&raw)
+    };
+    let mut bans = Bans::default();
+    for i in 0..20_000u32 {
+        bans.ban_ip(IpAddr::from(Ipv4Addr::from(i)), now, hour);
+        bans.ban_node(node_id(i), now, hour);
+    }
+
+    assert!((0..20_000u32).all(|i| bans.is_ip_banned(IpAddr::from(Ipv4Addr::from(i)), now)));
+    assert!((0..20_000u32).all(|i| bans.is_node_banned(&node_id(i), now)));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn expired_bans_are_dropped_when_the_map_is_full() {
+    let now = Instant::now();
+    let second = Some(Duration::from_secs(1));
+    let mut bans = Bans::default();
+    let permanent = IpAddr::from(Ipv4Addr::from(0));
+    bans.ban_ip(permanent, now, None);
+    let mut next = 1u32;
+    while next <= 100 || bans.ips.len() < bans.ips.capacity() {
+        bans.ban_ip(IpAddr::from(Ipv4Addr::from(next)), now, second);
+        next += 1;
+    }
+
+    let later = now + Duration::from_secs(1);
+    let newest = IpAddr::from(Ipv4Addr::from(next));
+    bans.ban_ip(newest, later, None);
+
+    assert_eq!(bans.ips.len(), 2);
+    assert!(bans.is_ip_banned(permanent, later));
+    assert!(bans.is_ip_banned(newest, later));
+    assert!(!bans.is_ip_banned(IpAddr::from(Ipv4Addr::from(1)), later));
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

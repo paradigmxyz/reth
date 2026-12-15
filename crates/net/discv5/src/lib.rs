@@ -200,7 +200,7 @@ impl Discv5 {
             Ok(public_key) => {
                 let node_id = NodeId::from(public_key);
                 let shared = &self.inner.shared;
-                shared.bans.write().ban_node(node_id, ban_expiry(duration));
+                shared.bans.write().ban_node(node_id, Instant::now(), duration);
                 let key = kbucket_key(node_id);
                 let mut kbuckets = shared.kbuckets.write();
                 // A pending node would enter its bucket once its timeout has elapsed.
@@ -223,7 +223,7 @@ impl Discv5 {
     ///
     /// This replaces any existing ban of the ip, including an indefinite one.
     pub fn ban_ip_with(&self, ip: IpAddr, duration: Option<Duration>) {
-        self.inner.shared.bans.write().ban_ip(ip, ban_expiry(duration));
+        self.inner.shared.bans.write().ban_ip(ip, Instant::now(), duration);
     }
 
     /// Returns the [`NodeRecord`] of the local node.
@@ -818,11 +818,6 @@ pub fn get_lookup_target(kbucket_index: usize, local_node_id: NodeId) -> NodeId 
     rng.fill_bytes(&mut target[byte + 1..]);
 
     target.into()
-}
-
-/// Returns the expiry of a ban of `duration`, `None` for an indefinite ban.
-fn ban_expiry(duration: Option<Duration>) -> Option<Instant> {
-    duration.and_then(|duration| Instant::now().checked_add(duration))
 }
 
 /// Builds the [`NodeRecord`] usable by `RLPx` from the [`Enr`] of a session and the socket
