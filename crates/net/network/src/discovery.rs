@@ -421,9 +421,21 @@ impl Discovery {
         }));
     }
 
+    /// Processes a discv4 [`NodeRecord`] whose TCP port may come from a referral.
+    ///
+    /// A referral can name a node with any TCP port, so it never replaces a known dial address.
+    fn on_referred_node_record(&mut self, record: NodeRecord) {
+        if self.discovered_nodes.get(&record.id).is_none() {
+            self.on_node_record_update(record, None);
+        }
+    }
+
     fn on_discv4_update(&mut self, update: DiscoveryUpdate) {
         match update {
             DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
+                self.on_referred_node_record(record);
+            }
+            DiscoveryUpdate::Updated(record) => {
                 self.on_node_record_update(record, None);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
@@ -1143,6 +1155,30 @@ mod tests {
     }
 
     #[test]
+    fn discv4_referral_keeps_known_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let known = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 30303,
+            id: PeerId::random(),
+        };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(known));
+        discovery.queued_events.clear();
+
+        // A full bucket announces a referred record at once if the node is already bonded.
+        let forged = NodeRecord { tcp_port: 9, ..known };
+        discovery.on_discv4_update(DiscoveryUpdate::DiscoveredAtCapacity(forged));
+        discovery.on_discv4_update(DiscoveryUpdate::Added(forged));
+        assert!(discovery.queued_events.is_empty());
+        assert_eq!(
+            discovery.discovered_nodes.get(&known.id).map(|addr| addr.tcp().port()),
+            Some(30303)
+        );
+    }
+
+    #[test]
     fn discv4_update_forwards_changed_tcp_endpoint() {
         let mut discovery = Discovery::noop();
         discovery.discovered_nodes = LruMap::new(1);
@@ -1165,11 +1201,11 @@ mod tests {
 
         // Another UDP port for the same dial address is not forwarded again.
         let other_udp = NodeRecord { udp_port: 30304, ..referred };
-        discovery.on_discv4_update(DiscoveryUpdate::Added(other_udp));
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(other_udp));
         assert!(discovery.queued_events.is_empty());
 
         let corrected = NodeRecord { tcp_port: 30303, ..referred };
-        discovery.on_discv4_update(DiscoveryUpdate::Added(corrected));
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
         assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected)));
     }
 }

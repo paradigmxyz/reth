@@ -1337,7 +1337,7 @@ impl Discv4Service {
 
         // The record was announced with a referred TCP port, so announce the node's own port.
         if let Some(record) = corrected_record {
-            self.notify(DiscoveryUpdate::Added(record));
+            self.notify(DiscoveryUpdate::Updated(record));
         }
 
         if is_at_capacity {
@@ -2848,6 +2848,10 @@ pub enum DiscoveryUpdate {
     DiscoveredAtCapacity(NodeRecord),
     /// Received a [`ForkId`] via EIP-868 for the given [`NodeRecord`].
     EnrForkId(NodeRecord, ForkId),
+    /// A proven node in the table pinged from its stored endpoint with another TCP port. Unlike
+    /// [`DiscoveryUpdate::Added`], whose TCP port may come from a referral, the node announced
+    /// this record itself, so it replaces the one announced before.
+    Updated(NodeRecord),
     /// Node that was removed from the table
     Removed(PeerId),
     /// A series of updates
@@ -4678,7 +4682,7 @@ mod tests {
         assert_eq!(service.on_entry(referred.id, |entry| entry.record), Some(corrected));
         assert!(matches!(
             updates.try_recv(),
-            Ok(DiscoveryUpdate::Added(announced)) if announced == corrected
+            Ok(DiscoveryUpdate::Updated(announced)) if announced == corrected
         ));
     }
 }
