@@ -1256,7 +1256,7 @@ fn incoming_node_with_a_pending_request_is_not_pinged() {
     // Node 0 has a request to node 1 waiting when node 1 contacts it.
     net.unreachable.insert(b);
     let _ping = net.ping(0, 1);
-    let _ = net.ping(1, 0);
+    let _incoming = net.ping(1, 0);
     let mut challenge =
         net.log.iter().find(|sent| sent.description.label == "WHOAREYOU").unwrap().bytes.clone();
     net.unreachable.remove(&b);
