@@ -50,7 +50,7 @@ pub mod wire;
 
 mod driver;
 
-pub use enr::{Enr, EnrKey, NodeId};
+pub use enr::{Enr, NodeId};
 
 pub use config::{
     BootNode, Config, ConfigBuilder, IpMode, ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION,
@@ -409,7 +409,7 @@ impl Discv5 {
 
     /// Returns the [`ForkId`] of the given [`Enr`] w.r.t. the local node's network stack, if field
     /// is set.
-    pub fn get_fork_id<K: EnrKey>(&self, enr: &Enr<K>) -> Result<ForkId, Error> {
+    pub fn get_fork_id(&self, enr: &Enr<SecretKey>) -> Result<ForkId, Error> {
         let Some(key) = self.inner.fork_key else { return Err(Error::NetworkStackIdNotConfigured) };
         let fork_id = enr
             .get_decodable::<EnrForkIdEntry>(key)

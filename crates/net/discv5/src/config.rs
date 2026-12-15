@@ -595,10 +595,9 @@ impl From<SocketAddr> for ListenConfig {
 }
 
 /// The address families discv5 can reach peers on, derived from the [`ListenConfig`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpMode {
     /// IPv4 only.
-    #[default]
     Ip4,
     /// IPv6 only.
     Ip6,
@@ -607,11 +606,6 @@ pub enum IpMode {
 }
 
 impl IpMode {
-    /// Returns `true` for [`IpMode::Ip4`].
-    pub const fn is_ipv4(&self) -> bool {
-        matches!(self, Self::Ip4)
-    }
-
     /// Returns the UDP socket of `enr` that this mode can send to.
     ///
     /// Returns `None` if the record has no UDP socket of a supported family, or if that socket
