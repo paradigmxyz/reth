@@ -455,8 +455,7 @@ impl Discv5 {
     }
 
     /// Looks up the nodes closest to `target`. Returns up to 16 records of the closest nodes that
-    /// answered, closest first, or an empty list if the table has no connected node to start
-    /// from.
+    /// answered, closest first, or an empty list if the table has no node to start from.
     pub async fn find_node(&self, target: NodeId) -> Result<Vec<Enr<SecretKey>>, Error> {
         self.request(|callback| Command::FindNode { target, callback }).await
     }
