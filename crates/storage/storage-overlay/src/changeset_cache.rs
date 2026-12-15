@@ -490,16 +490,22 @@ impl ChangesetCache {
             self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
             return Ok(accumulated_reverts)
         };
-        let suffix = self.get_or_compute_range(
-            provider,
-            (older_key.end_block + 1)..=*range.end(),
-            partial_state_trie,
-            finish,
-            false,
-            finish_builder,
-        )?;
-        // `merge_slice` gives precedence to earlier items, so pass the older range first.
-        let accumulated_reverts = Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]));
+        // The engine may already hold the whole range, which saves extending the prefix.
+        let shared = self.inner.read().get(&key);
+        let accumulated_reverts = if let Some(accumulated_reverts) = shared {
+            accumulated_reverts
+        } else {
+            let suffix = self.get_or_compute_range(
+                provider,
+                (older_key.end_block + 1)..=*range.end(),
+                partial_state_trie,
+                finish,
+                false,
+                finish_builder,
+            )?;
+            // `merge_slice` gives precedence to earlier items, so pass the older range first.
+            Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]))
+        };
         let mut bounded_ranges = self.bounded_ranges.lock();
         bounded_ranges.remove(&older_key);
         bounded_ranges.insert(key, Arc::clone(&accumulated_reverts));
@@ -2038,6 +2044,21 @@ mod tests {
             .ranges
             .iter()
             .any(|(key, _)| *key == ChangesetRangeKey::new(1, 2, before_finish.hash)));
+
+        // The engine's exact range is reused instead of extending a retained prefix.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let shared = cache
+            .get_or_compute_range(&after, 1..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        let reused = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&reused, &shared));
 
         // An overlay built with bounded caching retains the reverts it computes there.
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
