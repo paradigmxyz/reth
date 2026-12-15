@@ -455,10 +455,11 @@ where
 {
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.snap_state_range_resolutions.fetch_add(1, Ordering::Relaxed);
+        // A failed read leaves the root unbuilt, like a failed rebuild.
+        self.ensure_snap_state_reads_succeed()?;
         if self.snap_state_unbuilt_roots.lock().remove(&state_root) {
             self.snap_state_rebuilds.lock().push(state_root);
         }
-        self.ensure_snap_state_reads_succeed()?;
         if !self.snap_state_range_available.load(Ordering::Relaxed) {
             return Ok(None)
         }

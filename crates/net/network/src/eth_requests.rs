@@ -780,8 +780,8 @@ struct StateRangeRequests {
     /// Roots to rebuild, oldest first, with the requests waiting on each, at most one per peer.
     /// The front one is being rebuilt.
     rebuilds: VecDeque<(B256, Vec<IncomingStateRangeRequest>)>,
-    /// Rebuilds the front of `rebuilds` on a blocking task.
-    rebuild: Option<JoinHandle<()>>,
+    /// Rebuilds the front of `rebuilds` on a blocking task, returning whether it succeeded.
+    rebuild: Option<JoinHandle<bool>>,
 }
 
 impl StateRangeRequests {
@@ -897,7 +897,7 @@ impl StateRangeRequests {
     /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
     /// finishes.
     ///
-    /// Its waiting requests are admitted like new ones.
+    /// Its waiting requests are admitted like new ones, or answered empty if it failed.
     fn poll_rebuild<C>(
         &mut self,
         cx: &mut Context<'_>,
@@ -909,18 +909,23 @@ impl StateRangeRequests {
         loop {
             if let Some(task) = &mut self.rebuild {
                 let Poll::Ready(result) = Pin::new(task).poll(cx) else { return };
-                if let Err(error) = result {
+                let rebuilt = result.unwrap_or_else(|error| {
                     error!(target: "net::snap", %error, "state range rebuild task failed");
-                }
+                    false
+                });
                 self.rebuild = None;
                 // The queue timeout restarts here, as a rebuild outlasts it.
                 let waiting = self.rebuilds.pop_front().map(|(_, waiting)| waiting);
                 for incoming in waiting.into_iter().flatten() {
-                    self.admit(
-                        IncomingStateRangeRequest { received: Instant::now(), ..incoming },
-                        client,
-                        metrics,
-                    );
+                    if rebuilt {
+                        self.admit(
+                            IncomingStateRangeRequest { received: Instant::now(), ..incoming },
+                            client,
+                            metrics,
+                        );
+                    } else {
+                        incoming.reply_empty(metrics);
+                    }
                 }
             }
             let Some(&(root_hash, _)) = self.rebuilds.front() else { return };
@@ -935,7 +940,7 @@ impl StateRangeRequests {
                         state.account_range(B256::ZERO, B256::ZERO, 0).map(drop)
                     })
                 });
-                if let Err(error) = rebuilt {
+                if let Err(error) = &rebuilt {
                     debug!(
                         target: "net::snap",
                         %error,
@@ -943,6 +948,7 @@ impl StateRangeRequests {
                         "failed to rebuild state range"
                     );
                 }
+                rebuilt.is_ok()
             }));
         }
     }
@@ -2182,6 +2188,34 @@ mod tests {
             assert_eq!(range.accounts.len(), 1);
         }
         assert_eq!(provider.snap_state_rebuilds(), unbuilt);
+
+        // A failed rebuild answers its request empty instead of rebuilding again.
+        let failing = B256::repeat_byte(0xa3);
+        provider.set_snap_state_unbuilt(failing);
+        provider.set_snap_state_reads_fail(true);
+        let request = GetAccountRangeMessage {
+            request_id: 1,
+            root_hash: failing,
+            starting_hash: B256::ZERO,
+            limit_hash: B256::repeat_byte(0xff),
+            response_bytes: SOFT_RESPONSE_LIMIT as u64,
+        };
+        let (response, mut rx) = oneshot::channel();
+        handler.on_snap_request(
+            PeerId::repeat_byte(1),
+            SnapProtocolMessage::GetAccountRange(request),
+            response,
+        );
+        let answer = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let _ = Pin::new(&mut handler).poll(cx);
+                Pin::new(&mut rx).poll(cx)
+            }),
+        )
+        .await
+        .expect("request on a failed rebuild must be answered");
+        assert_eq!(answer.unwrap(), Ok(empty_account_range()));
     }
 
     #[reth_concurrency::test]
