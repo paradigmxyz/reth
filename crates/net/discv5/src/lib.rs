@@ -27,7 +27,6 @@ use std::{
 };
 
 use alloy_primitives::bytes::Bytes;
-use enr::discv4_id_to_discv5_id;
 use itertools::Itertools;
 use rand::{Rng, RngCore};
 use reth_concurrency::{_async::task, sync::time::Instant};
@@ -35,14 +34,13 @@ use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_net_kbucket::{
     BucketInsertResult, ConnectionDirection, ConnectionState, Entry, FailureReason, NodeStatus,
 };
-use reth_network_peers::{id2pk, NodeRecord, PeerId};
+use reth_network_peers::{id2pk, pk2id, NodeRecord, PeerId};
 use secp256k1::SecretKey;
 use service::{kbucket_key, subnet_has_room, Command, Service, Shared};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, trace, Instrument};
 
 pub mod config;
-pub mod enr;
 pub mod error;
 pub mod filter;
 pub mod metrics;
@@ -52,7 +50,7 @@ pub mod wire;
 
 mod driver;
 
-pub use ::enr::{Enr, EnrKey, NodeId};
+pub use enr::{Enr, EnrKey, NodeId};
 
 pub use config::{
     BootNode, Config, ConfigBuilder, IpMode, ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION,
@@ -60,7 +58,6 @@ pub use config::{
     DEFAULT_DISCOVERY_V5_LISTEN_CONFIG, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
-pub use enr::enr_to_discv4_id;
 pub use error::{Error, RequestError};
 pub use filter::{FilterOutcome, MustNotIncludeKeys};
 pub use network_stack_id::NetworkStackId;
@@ -199,8 +196,9 @@ impl Discv5 {
     ///
     /// This replaces any existing ban of the peer or ip, including an indefinite one.
     pub fn ban_with(&self, peer_id: PeerId, ip: IpAddr, duration: Option<Duration>) {
-        match discv4_id_to_discv5_id(peer_id) {
-            Ok(node_id) => {
+        match id2pk(peer_id) {
+            Ok(public_key) => {
+                let node_id = NodeId::from(public_key);
                 let shared = &self.inner.shared;
                 shared.bans.write().ban_node(node_id, ban_expiry(duration));
                 let key = kbucket_key(node_id);
@@ -842,7 +840,7 @@ fn reachable_node_record(enr: &Enr<SecretKey>, socket: SocketAddr) -> NodeRecord
     let address = socket.ip();
     let udp_port = socket.port();
 
-    let id = enr_to_discv4_id(enr);
+    let id = pk2id(&enr.public_key());
 
     // The port must pair with the session socket's address, so select the
     // ENR field by the socket's address family, not by the local node's
@@ -1049,7 +1047,7 @@ mod test {
         discv5.add_node(enr.clone()).unwrap();
         assert_eq!(discv5.table_entries_id(), [enr.node_id()]);
         assert_eq!(discv5.connected_peers(), 0);
-        discv5.ban(enr_to_discv4_id(&enr), Ipv4Addr::new(1, 2, 3, 4).into());
+        discv5.ban(pk2id(&enr.public_key()), Ipv4Addr::new(1, 2, 3, 4).into());
         assert!(discv5.table_entries_id().is_empty());
     }
 
@@ -1089,7 +1087,7 @@ mod test {
         assert!(matches!(inserted, InsertResult::Pending { .. }));
         drop(kbuckets);
 
-        discv5.ban(enr_to_discv4_id(&pending), Ipv4Addr::LOCALHOST.into());
+        discv5.ban(pk2id(&pending.public_key()), Ipv4Addr::LOCALHOST.into());
 
         let mut kbuckets = discv5.inner.shared.kbuckets.write();
         assert!(matches!(kbuckets.entry(&key), Entry::Absent(_)));
@@ -1169,7 +1167,7 @@ mod test {
                 address: remote_socket.ip(),
                 udp_port: remote_socket.port(),
                 tcp_port: REMOTE_RLPX_PORT,
-                id: enr_to_discv4_id(&remote_enr),
+                id: pk2id(&remote_enr.public_key()),
             },
             filtered_peer.unwrap().node_record
         )
@@ -1194,7 +1192,7 @@ mod test {
                 address: socket.ip(),
                 udp_port: socket.port(),
                 tcp_port: 30303,
-                id: enr_to_discv4_id(&other_enr),
+                id: pk2id(&other_enr.public_key()),
             }
         );
     }

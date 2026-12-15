@@ -618,7 +618,7 @@ mod tests {
     }
 
     use reth_discv4::Discv4ConfigBuilder;
-    use reth_discv5::enr_to_discv4_id;
+    use reth_network_peers::pk2id;
     use tracing::trace;
 
     async fn start_discovery_node(udp_port_discv4: u16, udp_port_discv5: u16) -> Discovery {
@@ -787,8 +787,8 @@ mod tests {
         // test
 
         // assert discovery version 4 and version 5 nodes have same id
-        assert_eq!(discv4_id_1, enr_to_discv4_id(&discv5_enr_node_1));
-        assert_eq!(discv4_id_2, enr_to_discv4_id(&discv5_enr_node_2));
+        assert_eq!(discv4_id_1, pk2id(&discv5_enr_node_1.public_key()));
+        assert_eq!(discv4_id_2, pk2id(&discv5_enr_node_2.public_key()));
 
         // add node_2:discv4 manually to node_1:discv4
         node_1.add_discv4_node(discv4_enr_2);
@@ -881,8 +881,8 @@ mod tests {
         let discv5_enr_1 = node_1.discv5.as_ref().unwrap().local_enr();
         let discv5_enr_2 = node_2.discv5.as_ref().unwrap().local_enr();
 
-        let peer_id_1 = enr_to_discv4_id(&discv5_enr_1);
-        let peer_id_2 = enr_to_discv4_id(&discv5_enr_2);
+        let peer_id_1 = pk2id(&discv5_enr_1.public_key());
+        let peer_id_2 = pk2id(&discv5_enr_2.public_key());
 
         // Add node_2's ENR to node_1's discv5 kbuckets and trigger a ping to establish a session.
         // send_ping awaits the PONG, so the handshake completes before we poll the Discovery
