@@ -67,7 +67,7 @@ where
 
     async fn backfill(&mut self) -> ProviderResult<()> {
         let result = self.fill_window().await;
-        self.retry_flush = result.is_err();
+        self.retry_flush |= result.is_err();
         result
     }
 
@@ -127,7 +127,11 @@ where
             .await;
         self.activation_boundary = boundary;
 
-        if complete? {
+        let complete = complete?;
+        // Draining the batches reached the BAL-bearing head and retried any pending flush.
+        self.retry_flush = false;
+
+        if complete {
             let tip = self.provider.chain_info()?;
             if head_id == BlockNumHash::new(tip.best_number, tip.best_hash) ||
                 (tip.best_number > head_id.number &&

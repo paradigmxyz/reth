@@ -428,3 +428,30 @@ async fn retries_failed_flush_without_redownloading() {
     assert!(backfill.covered_head.is_some());
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 }
+
+#[reth_concurrency::test]
+async fn retries_failed_flush_after_head_rolls_back_and_returns() {
+    let store = FailingFlush::default();
+    let flush_retried = store.flush_retried.clone();
+    let (backfill, mut rx) = setup(1, 1, 1, store);
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    let hash = requested[0];
+    reply(tx, vec![Some(raw().into_raw())]);
+    let (mut backfill, result) = task.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(ProviderError::Database(DatabaseError::Other(message))) if message == "flush failed"
+    ));
+
+    let header = backfill.provider.headers.lock().remove(&hash).unwrap();
+    backfill.backfill().await.unwrap();
+    assert!(!flush_retried.load(Ordering::Relaxed));
+
+    backfill.provider.add_header(hash, header);
+    backfill.backfill().await.unwrap();
+    assert!(flush_retried.load(Ordering::Relaxed));
+    assert!(!backfill.retry_flush);
+    assert_eq!(backfill.covered_head, Some(BlockNumHash::new(1, hash)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
