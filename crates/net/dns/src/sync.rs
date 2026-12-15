@@ -3,7 +3,7 @@ use enr::EnrKeyUnambiguous;
 use hashlink::LinkedHashSet;
 use reth_concurrency::sync::time::Instant;
 use secp256k1::SecretKey;
-use std::{hash::RandomState, time::Duration};
+use std::{collections::HashSet, hash::RandomState, time::Duration};
 
 /// A sync-able tree
 pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
@@ -19,6 +19,13 @@ pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
     unresolved_links: LinkedHashSet<String, RandomState>,
     /// Unresolved nodes of the tree
     unresolved_nodes: LinkedHashSet<String, RandomState>,
+    /// Link subtree labels already handed out for lookup since the link root last changed.
+    ///
+    /// Branches may list children that other branches already listed, and those can still be
+    /// queued or in flight, so they would be missing from the record cache and looked up again.
+    visited_links: HashSet<String>,
+    /// ENR subtree labels already handed out for lookup since the ENR root last changed.
+    visited_nodes: HashSet<String>,
 }
 
 // === impl SyncTree ===
@@ -32,6 +39,8 @@ impl<K: EnrKeyUnambiguous> SyncTree<K> {
             sync_state: SyncState::Pending,
             unresolved_links: Default::default(),
             unresolved_nodes: Default::default(),
+            visited_links: Default::default(),
+            visited_nodes: Default::default(),
         }
     }
 
@@ -83,12 +92,18 @@ impl<K: EnrKeyUnambiguous> SyncTree<K> {
             SyncState::RootUpdate => return None,
         }
 
-        if let Some(link) = self.unresolved_links.pop_front() {
-            return Some(SyncAction::Link(link))
+        while let Some(link) = self.unresolved_links.pop_front() {
+            if self.visited_links.insert(link.clone()) {
+                return Some(SyncAction::Link(link))
+            }
         }
 
-        let enr = self.unresolved_nodes.pop_front()?;
-        Some(SyncAction::Enr(enr))
+        while let Some(enr) = self.unresolved_nodes.pop_front() {
+            if self.visited_nodes.insert(enr.clone()) {
+                return Some(SyncAction::Enr(enr))
+            }
+        }
+        None
     }
 
     /// Records that the scheduled root lookup failed.
@@ -128,17 +143,21 @@ impl<K: EnrKeyUnambiguous> SyncTree<K> {
             // only ENR changed
             (false, true) => {
                 self.unresolved_nodes.clear();
+                self.visited_nodes.clear();
                 SyncState::Enr
             }
             // only LINK changed
             (true, false) => {
                 self.unresolved_links.clear();
+                self.visited_links.clear();
                 SyncState::Link
             }
             // both changed
             (false, false) => {
                 self.unresolved_nodes.clear();
                 self.unresolved_links.clear();
+                self.visited_nodes.clear();
+                self.visited_links.clear();
                 SyncState::Pending
             }
         };
@@ -361,6 +380,38 @@ mod tests {
         for expected in ["d", "c"] {
             assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == expected);
         }
+        assert!(tree.poll(now, timeout).is_none());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn children_shared_by_branches_are_handed_out_once_per_root() {
+        let mut tree = make_tree();
+        advance_to_active(&mut tree);
+        let now = Instant::now();
+        let timeout = Duration::from_secs(60);
+
+        // a second branch lists children the first branch already listed and that were handed out
+        tree.extend_children(ResolveKind::Link, ["a", "b"].map(String::from));
+        tree.extend_children(ResolveKind::Enr, ["c", "d"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "a");
+        tree.extend_children(ResolveKind::Link, ["a", "e"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "b");
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "e");
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
+        tree.extend_children(ResolveKind::Enr, ["c", "f"].map(String::from));
+        for expected in ["d", "f"] {
+            assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == expected);
+        }
+        assert!(tree.poll(now, timeout).is_none());
+
+        // a new ENR root starts a new walk of that subtree
+        let mut new_root = base_root();
+        new_root.enr_root = "NEW_ENR_ROOT".to_string();
+        tree.update_root(new_root);
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "NEW_ENR_ROOT");
+        tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
         assert!(tree.poll(now, timeout).is_none());
     }
 }
