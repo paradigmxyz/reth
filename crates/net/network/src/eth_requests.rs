@@ -1132,6 +1132,12 @@ impl StateRangeRequest {
         &self,
         client: &impl StateRangeProviderFactory,
     ) -> ProviderResult<Option<SnapResponse>> {
+        // Nothing would be read, so the root isn't rebuilt for it.
+        if let Self::Storage(req) = self &&
+            req.account_hashes.is_empty()
+        {
+            return Ok(Some(self.empty_response()))
+        }
         let state = match client.rebuilt_state_range_provider(self.root_hash())? {
             RebuiltStateRange::View(state) => state,
             RebuiltStateRange::RebuildRequired => return Ok(None),
@@ -2286,6 +2292,41 @@ mod tests {
         let mut rebuilds = provider.snap_state_rebuilds();
         rebuilds.sort();
         assert_eq!(rebuilds, unbuilt);
+
+        // A storage request for no accounts is answered without rebuilding its root.
+        let request = GetStorageRangesMessage {
+            request_id: 1,
+            root_hash: B256::repeat_byte(0xa4),
+            account_hashes: Vec::new(),
+            starting_hash: B256::ZERO.into(),
+            limit_hash: B256::repeat_byte(0xff).into(),
+            response_bytes: SOFT_RESPONSE_LIMIT as u64,
+        };
+        provider.set_snap_state_unbuilt(request.root_hash);
+        let (response, mut rx) = oneshot::channel();
+        handler.on_snap_request(
+            PeerId::repeat_byte(1),
+            SnapProtocolMessage::GetStorageRanges(request),
+            response,
+        );
+        let answer = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let _ = Pin::new(&mut handler).poll(cx);
+                Pin::new(&mut rx).poll(cx)
+            }),
+        )
+        .await
+        .expect("storage request for no accounts must be answered");
+        assert_eq!(
+            answer.unwrap(),
+            Ok(SnapResponse::StorageRanges(StorageRangesMessage {
+                request_id: 1,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            }))
+        );
+        assert_eq!(provider.snap_state_rebuilds().len(), unbuilt.len());
 
         // A failed rebuild answers its request empty instead of rebuilding again.
         let failing = B256::repeat_byte(0xa3);
