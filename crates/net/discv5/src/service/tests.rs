@@ -1193,6 +1193,9 @@ fn incoming_session_without_matching_endpoint_is_not_pinged() {
 fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
+    // Node 1 holds node 0 already, so it does not ping node 0 back and only node 0's own ping to
+    // the preferred socket can prove node 1.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
     // Node 0 only knows node 1's IPv4 socket, like that of a boot node given as an enode.
     let (callback, mut record) = oneshot::channel();
     let command = Command::RequestEnr {
@@ -1207,8 +1210,6 @@ fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
     assert!(net.nodes[0].table_status(id).unwrap().is_connected());
     let v6 = net.nodes[1].addr6.unwrap();
     assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
-    // Node 1 took node 0 in the same way.
-    assert!(net.nodes[1].table_status(net.nodes[0].id()).unwrap().is_connected());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
