@@ -244,7 +244,7 @@ impl Discv5 {
 
     /// The port the discv5 service is listening on.
     pub fn local_port(&self) -> u16 {
-        self.inner.local_node_record.udp_port
+        self.inner.local_port
     }
 
     /// Binds the sockets of `discv5_config`, starts the node and returns its handle and the
@@ -260,7 +260,9 @@ impl Discv5 {
         //
         let sockets = driver::Sockets::bind(&discv5_config.listen_config).await?;
         discv5_config.listen_config = sockets.listen_config();
-        let (enr, local_node_record, fork_key, rlpx_ip_mode) = build_local_enr(sk, &discv5_config)?;
+        let enr = build_local_enr(sk, &discv5_config)?;
+        let local_port = discv5_config.discovery_socket().port();
+        let fork_key = discv5_config.fork.as_ref().map(|(key, _)| *key);
 
         trace!(target: "net::discv5", ?enr, "local ENR");
 
@@ -287,11 +289,10 @@ impl Discv5 {
             inner: Arc::new(Inner {
                 commands: command_tx,
                 shared,
-                rlpx_ip_mode,
                 fork_key,
                 discovered_peer_filter,
                 metrics: metrics.clone(),
-                local_node_record,
+                local_port,
             }),
         };
 
@@ -569,11 +570,6 @@ impl Discv5 {
     // Complementary
     ////////////////////////////////////////////////////////////////////////////////////////////////
 
-    /// Returns the `RLPx` [`IpMode`] of the local node.
-    pub fn ip_mode(&self) -> IpMode {
-        self.inner.rlpx_ip_mode
-    }
-
     /// Returns the key to use to identify the [`ForkId`] kv-pair on the [`Enr`].
     pub fn fork_key(&self) -> Option<&[u8]> {
         self.inner.fork_key
@@ -602,16 +598,14 @@ struct Inner {
     commands: mpsc::Sender<Command>,
     /// State shared with the service.
     shared: Arc<Shared>,
-    /// [`IpMode`] of the `RLPx` network.
-    rlpx_ip_mode: IpMode,
     /// Key used in kv-pair to ID chain, e.g. 'opstack' or 'eth'.
     fork_key: Option<&'static [u8]>,
     /// Filter applied to a discovered peers before passing it up to app.
     discovered_peer_filter: MustNotIncludeKeys,
     /// Metrics for the node and filtered discovered peers.
     metrics: Discv5Metrics,
-    /// The _local_ [`NodeRecord`] this service was started with, with the bound UDP port.
-    local_node_record: NodeRecord,
+    /// The UDP port the node listens on, the IPv6 one if it listens on both families.
+    local_port: u16,
 }
 
 /// Result of successfully processing a peer discovered by [`Discv5`].
@@ -627,11 +621,7 @@ pub struct DiscoveredPeer {
 ///
 /// Returns [`Error::Enr`] if the record exceeds the maximum record size, e.g. because of large
 /// additional kv-pairs.
-#[expect(clippy::type_complexity, reason = "callers destructure the tuple")]
-pub fn build_local_enr(
-    sk: &SecretKey,
-    config: &Config,
-) -> Result<(Enr<SecretKey>, NodeRecord, Option<&'static [u8]>, IpMode), Error> {
+pub fn build_local_enr(sk: &SecretKey, config: &Config) -> Result<Enr<SecretKey>, Error> {
     let mut builder = Enr::builder();
 
     let Config {
@@ -644,48 +634,38 @@ pub fn build_local_enr(
         ..
     } = config;
 
-    let socket = {
-        let v4 = crate::config::ipv4(listen_config);
-        let v6 = crate::config::ipv6(listen_config);
+    let v4 = crate::config::ipv4(listen_config);
+    let v6 = crate::config::ipv6(listen_config);
 
-        // Prefer an explicit advertised IP for ENR IP fields. Listen sockets still supply UDP
-        // ports and determine which address-family fields are emitted.
-        if let Some(addr) = v4 {
-            if let Some(ip) = advertised_ipv4 {
-                builder.ip4(*ip);
-            } else if *addr.ip() != Ipv4Addr::UNSPECIFIED {
-                builder.ip4(*addr.ip());
-            }
-            builder.udp4(addr.port());
+    // Prefer an explicit advertised IP for ENR IP fields. Listen sockets still supply UDP
+    // ports and determine which address-family fields are emitted.
+    if let Some(addr) = v4 {
+        if let Some(ip) = advertised_ipv4 {
+            builder.ip4(*ip);
+        } else if *addr.ip() != Ipv4Addr::UNSPECIFIED {
+            builder.ip4(*addr.ip());
         }
-        if let Some(addr) = v6 {
-            if let Some(ip) = advertised_ipv6 {
-                builder.ip6(*ip);
-            } else if *addr.ip() != Ipv6Addr::UNSPECIFIED {
-                builder.ip6(*addr.ip());
-            }
-            builder.udp6(addr.port());
+        builder.udp4(addr.port());
+    }
+    if let Some(addr) = v6 {
+        if let Some(ip) = advertised_ipv6 {
+            builder.ip6(*ip);
+        } else if *addr.ip() != Ipv6Addr::UNSPECIFIED {
+            builder.ip6(*addr.ip());
         }
-        // Advertise tcp4 when v4 is configured, else tcp6.
-        if v4.is_some() {
-            builder.tcp4(tcp_socket.port());
-        } else if v6.is_some() {
-            builder.tcp6(tcp_socket.port());
-        }
-
-        // Prefer v6 when both are configured
-        v6.map(SocketAddr::V6)
-            .or_else(|| v4.map(SocketAddr::V4))
-            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-    };
-
-    let rlpx_ip_mode = if tcp_socket.is_ipv4() { IpMode::Ip4 } else { IpMode::Ip6 };
+        builder.udp6(addr.port());
+    }
+    // Advertise tcp4 when v4 is configured, else tcp6.
+    if v4.is_some() {
+        builder.tcp4(tcp_socket.port());
+    } else if v6.is_some() {
+        builder.tcp6(tcp_socket.port());
+    }
 
     // identifies which network node is on
-    let network_stack_id = fork.as_ref().map(|(network_stack_id, fork_value)| {
+    if let Some((network_stack_id, fork_value)) = fork {
         builder.add_value_rlp(network_stack_id, alloy_rlp::encode(fork_value).into());
-        *network_stack_id
-    });
+    }
 
     // add other data
     for (key, value) in other_enr_kv_pairs {
@@ -694,12 +674,7 @@ pub fn build_local_enr(
 
     // enr v4 not to get confused with discv4, independent versioning enr and
     // discovery
-    let enr = builder.build(sk)?;
-
-    // backwards compatible enr
-    let bc_enr = NodeRecord::from_secret_key(socket, sk);
-
-    Ok((enr, bc_enr, network_stack_id, rlpx_ip_mode))
+    Ok(builder.build(sk)?)
 }
 
 /// Bootstraps the node with configured peers.
@@ -923,20 +898,16 @@ mod test {
     };
     use std::net::UdpSocket;
 
-    fn discv5_noop(rlpx_ip_mode: IpMode, fork_key: Option<&'static [u8]>) -> Discv5 {
+    fn discv5_noop(fork_key: Option<&'static [u8]>) -> Discv5 {
         let (commands, _) = mpsc::channel(1);
         Discv5 {
             inner: Arc::new(Inner {
                 commands,
                 shared: start_service_shared(),
-                rlpx_ip_mode,
                 fork_key,
                 discovered_peer_filter: MustNotIncludeKeys::default(),
                 metrics: Discv5Metrics::default(),
-                local_node_record: NodeRecord::new(
-                    (Ipv4Addr::LOCALHOST, 30303).into(),
-                    PeerId::random(),
-                ),
+                local_port: 30303,
             }),
         }
     }
@@ -1085,7 +1056,7 @@ mod test {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn add_node_rejects_uncontactable_and_banned() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let sk = SecretKey::new(&mut rng());
         let no_socket = Enr::builder().tcp4(30303).build(&sk).unwrap();
         assert!(matches!(discv5.add_node(no_socket), Err(Error::NotContactable)));
@@ -1094,7 +1065,7 @@ mod test {
         discv5.ban_ip(Ipv4Addr::new(1, 2, 3, 4).into());
         assert!(matches!(discv5.add_node(enr.clone()), Err(Error::Banned)));
 
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         discv5.add_node(enr.clone()).unwrap();
         assert_eq!(discv5.table_entries_id(), [enr.node_id()]);
         assert_eq!(discv5.connected_peers(), 0);
@@ -1105,7 +1076,7 @@ mod test {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn ban_removes_a_pending_node() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let local = discv5.local_enr().node_id();
         let record = |port: u16| {
             Enr::builder()
@@ -1148,7 +1119,7 @@ mod test {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn add_node_rejects_full_subnet() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let records = full_subnet_records(&discv5);
         let (over, members) = records.split_last().unwrap();
         for enr in members {
@@ -1165,7 +1136,7 @@ mod test {
 
     #[reth_concurrency::test]
     async fn bootstrap_skips_boot_nodes_of_full_subnets() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let boot_nodes = full_subnet_records(&discv5).into_iter().map(BootNode::Enr).collect();
         bootstrap(boot_nodes, &discv5).await.unwrap();
         assert_eq!(discv5.table_entries_id().len(), MAX_NODES_PER_SUBNET_BUCKET);
@@ -1179,7 +1150,7 @@ mod test {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn eip868_value_is_stored_as_rlp() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let fork_id = MAINNET.latest_fork_id();
         let seq = discv5.local_enr().seq();
         discv5.encode_and_set_eip868_in_local_enr(
@@ -1207,7 +1178,7 @@ mod test {
         let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().tcp4(REMOTE_RLPX_PORT).build(&remote_key).unwrap();
 
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
 
         // test
         let filtered_peer = discv5.on_discovered_peer(&remote_enr, remote_socket);
@@ -1225,7 +1196,7 @@ mod test {
 
     #[test]
     fn unverifiable_enr_of_another_node_is_dropped() {
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let socket: SocketAddr = "104.28.44.25:9000".parse().unwrap();
         let session_enr = Enr::empty(&SecretKey::new(&mut rng())).unwrap();
         let other_enr = Enr::builder()
@@ -1271,7 +1242,7 @@ mod test {
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
         for local_mode in [IpMode::Ip4, IpMode::Ip6] {
-            let discv5 = discv5_noop(local_mode, None);
+            let discv5 = discv5_noop(None);
 
             let record = discv5.try_into_reachable(&remote_enr, v4_socket);
             assert_eq!(
@@ -1299,17 +1270,15 @@ mod test {
         let remote_enr = Enr::builder().tcp4(TCP4_PORT).tcp6(TCP6_PORT).build(&remote_key).unwrap();
         let mapped_socket: SocketAddr = "[::ffff:104.28.44.25]:9000".parse().unwrap();
 
-        for local_mode in [IpMode::Ip4, IpMode::Ip6] {
-            let discv5 = discv5_noop(local_mode, None);
+        let discv5 = discv5_noop(None);
 
-            let record = discv5.try_into_reachable(&remote_enr, mapped_socket);
-            assert_eq!(record.tcp_port, TCP4_PORT);
-            assert_eq!(record.address, mapped_socket.ip());
-            assert_eq!(record.udp_port, mapped_socket.port());
+        let record = discv5.try_into_reachable(&remote_enr, mapped_socket);
+        assert_eq!(record.tcp_port, TCP4_PORT);
+        assert_eq!(record.address, mapped_socket.ip());
+        assert_eq!(record.udp_port, mapped_socket.port());
 
-            let peer = discv5.on_discovered_peer(&remote_enr, mapped_socket).unwrap();
-            assert_eq!(peer.node_record, record);
-        }
+        let peer = discv5.on_discovered_peer(&remote_enr, mapped_socket).unwrap();
+        assert_eq!(peer.node_record, record);
     }
 
     #[test]
@@ -1322,7 +1291,7 @@ mod test {
 
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
-        let discv5 = discv5_noop(IpMode::Ip6, None);
+        let discv5 = discv5_noop(None);
         let record = discv5.try_into_reachable(&remote_enr, v6_socket);
         assert_eq!(record.tcp_port, TCP4_PORT);
     }
@@ -1334,7 +1303,7 @@ mod test {
         let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().build(&remote_key).unwrap();
 
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
         assert_eq!(discv5.try_into_reachable(&remote_enr, v4_socket).tcp_port, 30305);
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
@@ -1364,7 +1333,7 @@ mod test {
             .build();
 
         let sk = SecretKey::new(&mut rng());
-        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         let decoded_fork_id = enr
             .get_decodable::<EnrForkIdEntry>(NetworkStackId::ETH)
@@ -1402,7 +1371,7 @@ mod test {
             .build(&sk)
             .unwrap();
 
-        let discv5 = discv5_noop(IpMode::Ip4, Some(NetworkStackId::OPEL));
+        let discv5 = discv5_noop(Some(NetworkStackId::OPEL));
         assert_eq!(discv5.get_fork_id(&enr_with_opel).unwrap(), fork_id);
 
         // Test 2: ENR with ETH fork ID, Discv5 configured for OPEL (fallback to ETH)
@@ -1424,7 +1393,7 @@ mod test {
         ));
 
         // Test 4: discv5 without network stack id configured (should fail)
-        let discv5 = discv5_noop(IpMode::Ip4, None);
+        let discv5 = discv5_noop(None);
         assert!(matches!(
             discv5.get_fork_id(&enr_without_network_stack_id),
             Err(Error::NetworkStackIdNotConfigured)

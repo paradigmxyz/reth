@@ -931,7 +931,7 @@ mod tests {
             Some([0xc1, 0x02].as_slice())
         );
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
         )
@@ -952,7 +952,7 @@ mod tests {
         let discv4 = config.discovery_v4_config.expect("should build discv4 config");
         assert!(!discv4.additional_eip868_rlp_pairs.contains_key(b"snap".as_slice()));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
         )
@@ -1043,7 +1043,7 @@ mod tests {
             )
             .build_with_noop_provider(Arc::new(chain_spec));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
         )
@@ -1086,7 +1086,7 @@ mod tests {
             .discovery_v5(reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 30303).into()))
             .build_with_noop_provider(Arc::new(chain_spec));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
         )

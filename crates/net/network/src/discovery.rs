@@ -745,7 +745,7 @@ mod tests {
 
         set_bound_rlpx_port_if_unset(&mut discv5_config, bound_rlpx_port);
 
-        let (enr, _, _, _) = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
+        let enr = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
         assert_eq!(enr.tcp4(), Some(bound_rlpx_port));
     }
 
@@ -760,7 +760,7 @@ mod tests {
 
         set_bound_rlpx_port_if_unset(&mut discv5_config, 30307);
 
-        let (enr, _, _, _) = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
+        let enr = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
         assert_eq!(enr.tcp4(), Some(advertised_addr.port()));
     }
 

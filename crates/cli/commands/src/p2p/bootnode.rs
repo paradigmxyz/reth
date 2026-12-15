@@ -540,7 +540,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         // discv5 shares discv4's port, so it advertises the `--addr` port.
         assert_eq!(enr.ip6(), Some("2001:db8::1".parse().unwrap()));
@@ -562,7 +562,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         assert_eq!(enr.ip4(), Some("1.2.3.4".parse().unwrap()));
         assert_eq!(enr.udp4(), Some(45678));
@@ -584,7 +584,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         assert_eq!(enr.ip6(), Some("2001:db8::1".parse().unwrap()));
         assert_eq!(enr.udp6(), Some(45678));
@@ -923,7 +923,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config).unwrap();
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         // discv5 shares discv4's port, so both families advertise the `--addr` port.
         assert_eq!(enr.ip4(), Some("1.2.3.4".parse().unwrap()));
