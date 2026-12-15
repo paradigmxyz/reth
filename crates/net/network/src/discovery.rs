@@ -405,19 +405,35 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        _ =
-            self.discovered_nodes.get_or_insert(peer_id, || {
-                self.queued_events.push_back(DiscoveryEvent::NewNode(
-                    DiscoveredEvent::EventQueued { peer_id, addr, fork_id },
-                ));
+        // Forward again only if the TCP endpoint changed, not just the UDP port.
+        if let Some(known) = self.discovered_nodes.get(&peer_id) &&
+            known.tcp().port() == tcp_addr.port() &&
+            known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
+        {
+            return
+        }
+        self.discovered_nodes.insert(peer_id, addr);
+        self.queued_events.push_back(DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+            peer_id,
+            addr,
+            fork_id,
+        }));
+    }
 
-                addr
-            })
+    /// Forwards a referred discv4 [`NodeRecord`] only for unknown nodes, as its TCP port may be
+    /// forged.
+    fn on_referred_node_record(&mut self, record: NodeRecord) {
+        if self.discovered_nodes.get(&record.id).is_none() {
+            self.on_node_record_update(record, None);
+        }
     }
 
     fn on_discv4_update(&mut self, update: DiscoveryUpdate) {
         match update {
             DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
+                self.on_referred_node_record(record);
+            }
+            DiscoveryUpdate::Updated(record) => {
                 self.on_node_record_update(record, None);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
@@ -1134,5 +1150,60 @@ mod tests {
                 "primary discovery IP: {primary_ip}, TCP IP: {tcp_ip}, peer IP: {peer_ip}"
             );
         }
+    }
+
+    #[test]
+    fn discv4_referral_keeps_known_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let known = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 30303,
+            id: PeerId::random(),
+        };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(known));
+        discovery.queued_events.clear();
+
+        // A full bucket announces a referred record at once if the node is already bonded.
+        let forged = NodeRecord { tcp_port: 9, ..known };
+        discovery.on_discv4_update(DiscoveryUpdate::DiscoveredAtCapacity(forged));
+        discovery.on_discv4_update(DiscoveryUpdate::Added(forged));
+        assert!(discovery.queued_events.is_empty());
+        assert_eq!(
+            discovery.discovered_nodes.get(&known.id).map(|addr| addr.tcp().port()),
+            Some(30303)
+        );
+    }
+
+    #[test]
+    fn discv4_update_forwards_changed_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let referred = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        let added = |record: NodeRecord| {
+            DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                peer_id: record.id,
+                addr: PeerAddr::new(record.tcp_addr(), Some(record.udp_addr())),
+                fork_id: None,
+            })
+        };
+
+        discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred)));
+
+        // Another UDP port for the same dial address is not forwarded again.
+        let other_udp = NodeRecord { udp_port: 30304, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(other_udp));
+        assert!(discovery.queued_events.is_empty());
+
+        let corrected = NodeRecord { tcp_port: 30303, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected)));
     }
 }
