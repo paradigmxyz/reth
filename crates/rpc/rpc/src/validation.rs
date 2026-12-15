@@ -108,11 +108,11 @@ where
         Self { inner, parent_bals: None }
     }
 
-    /// Reads the storage slots the parent block wrote from its block access list, which is
-    /// requested from the given cache for every submission.
+    /// Reads the storage slots the parent block wrote from its block access list, if the given
+    /// cache holds it.
     ///
-    /// Without a cache, or for a parent the cache has no access list for, all state is read from
-    /// the provider.
+    /// The access list is never fetched: without a cache, or for a parent whose access list is
+    /// not cached, all state is read from the provider.
     pub fn with_parent_bal_cache(mut self, cache: EthStateCache<E::Primitives>) -> Self {
         self.parent_bals = Some(cache);
         self
@@ -264,7 +264,7 @@ where
         let parent_bal = if let Some(cache) = &self.parent_bals &&
             let Some(hash) = parent_header.block_access_list_hash()
         {
-            cache.get_bal(parent_header_hash).await?.filter(|bal| bal.hash() == hash)
+            cache.get_cached_bal(parent_header_hash).await?.filter(|bal| bal.hash() == hash)
         } else {
             None
         };
