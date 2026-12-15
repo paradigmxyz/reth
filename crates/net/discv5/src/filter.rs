@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-use derive_more::Constructor;
 use enr::Enr;
 use itertools::Itertools;
 use secp256k1::SecretKey;
@@ -26,55 +25,29 @@ impl FilterOutcome {
     }
 }
 
-/// Filter requiring that peers advertise that they belong to some fork of a certain key.
-#[derive(Debug, Constructor, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MustIncludeKey {
-    /// Kv-pair key which node record must advertise.
-    key: &'static [u8],
-}
-
-impl MustIncludeKey {
-    /// Returns [`FilterOutcome::Ok`] if [`Enr`] contains the configured kv-pair key.
-    pub fn filter(&self, enr: &Enr<SecretKey>) -> FilterOutcome {
-        if enr.get_raw_rlp(self.key).is_none() {
-            return FilterOutcome::Ignore {
-                reason: format!("{} fork required", String::from_utf8_lossy(self.key)),
-            }
-        }
-        FilterOutcome::Ok
-    }
-}
-
 /// Filter requiring that peers not advertise kv-pairs using certain keys, e.g. b"eth2".
 #[derive(Debug, Clone, Default)]
 pub struct MustNotIncludeKeys {
-    keys: HashSet<MustIncludeKey>,
+    keys: HashSet<&'static [u8]>,
 }
 
 impl MustNotIncludeKeys {
     /// Returns a new instance that disallows node records with a kv-pair that has any of the given
     /// keys.
     pub fn new(disallow_keys: &[&'static [u8]]) -> Self {
-        let mut keys = HashSet::with_capacity(disallow_keys.len());
-        for key in disallow_keys {
-            _ = keys.insert(MustIncludeKey::new(key));
-        }
-
-        Self { keys }
+        Self { keys: disallow_keys.iter().copied().collect() }
     }
 }
 
 impl MustNotIncludeKeys {
-    /// Returns `true` if [`Enr`] passes filtering rules.
+    /// Returns [`FilterOutcome::Ok`] if [`Enr`] has none of the disallowed keys.
     pub fn filter(&self, enr: &Enr<SecretKey>) -> FilterOutcome {
-        for key in &self.keys {
-            if key.filter(enr).is_ok() {
-                return FilterOutcome::Ignore {
-                    reason: format!(
-                        "{} forks not allowed",
-                        self.keys.iter().map(|key| String::from_utf8_lossy(key.key)).format(",")
-                    ),
-                }
+        if self.keys.iter().any(|key| enr.get_raw_rlp(key).is_some()) {
+            return FilterOutcome::Ignore {
+                reason: format!(
+                    "{} forks not allowed",
+                    self.keys.iter().map(|key| String::from_utf8_lossy(key)).format(",")
+                ),
             }
         }
 
@@ -83,9 +56,7 @@ impl MustNotIncludeKeys {
 
     /// Adds a key that must not be present for any kv-pair in a node record.
     pub fn add_disallowed_keys(&mut self, keys: &[&'static [u8]]) {
-        for key in keys {
-            self.keys.insert(MustIncludeKey::new(key));
-        }
+        self.keys.extend(keys);
     }
 }
 
