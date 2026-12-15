@@ -48,6 +48,7 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
     test(=tests::queued_proven_renewal_supersedes_wrong_port) or
