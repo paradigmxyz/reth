@@ -451,7 +451,7 @@ fn record_at(key: &SecretKey, socket: SocketAddr) -> Enr<SecretKey> {
     builder.build(key).unwrap()
 }
 
-/// Puts [`MAX_PROOF_PINGS`] capped proof pings to sockets nobody listens on in flight on `node`.
+/// Puts [`MAX_PROOF_PINGS`] provoked proof pings to sockets nobody listens on in flight on `node`.
 fn fill_proof_pings(net: &mut Net, node: usize) {
     for port in 40000..40000 + MAX_PROOF_PINGS as u16 {
         let enr = record_at(
