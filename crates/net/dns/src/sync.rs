@@ -19,12 +19,15 @@ pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
     unresolved_links: LinkedHashSet<String, RandomState>,
     /// Unresolved nodes of the tree
     unresolved_nodes: LinkedHashSet<String, RandomState>,
-    /// Link subtree labels already handed out for lookup since the link root last changed.
+    /// Link subtree labels already handed out for lookup since the link root last changed or was
+    /// last rechecked.
     ///
     /// Branches may list children that other branches already listed, and those can still be
     /// queued or in flight, so they would be missing from the record cache and looked up again.
+    /// Clearing at every recheck keeps this to the labels looked up within one recheck interval.
     visited_links: HashSet<String>,
-    /// ENR subtree labels already handed out for lookup since the ENR root last changed.
+    /// ENR subtree labels already handed out for lookup since the ENR root last changed or was
+    /// last rechecked.
     visited_nodes: HashSet<String>,
 }
 
@@ -85,6 +88,8 @@ impl<K: EnrKeyUnambiguous> SyncTree<K> {
             }
             SyncState::Active => {
                 if now > self.root_updated + update_timeout {
+                    self.visited_links.clear();
+                    self.visited_nodes.clear();
                     self.sync_state = SyncState::RootUpdate;
                     return Some(SyncAction::UpdateRoot)
                 }
@@ -413,5 +418,14 @@ mod tests {
         tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
         assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
         assert!(tree.poll(now, timeout).is_none());
+
+        // a recheck forgets the handed out labels even when the root comes back unchanged
+        let due = Instant::now() + timeout * 2;
+        assert_matches!(tree.poll(due, timeout), Some(SyncAction::UpdateRoot));
+        tree.root_update_failed();
+        tree.extend_children(ResolveKind::Link, ["a"].map(String::from));
+        tree.extend_children(ResolveKind::Enr, ["c"].map(String::from));
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == "a");
+        assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == "c");
     }
 }
