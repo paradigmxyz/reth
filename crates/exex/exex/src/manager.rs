@@ -1750,6 +1750,65 @@ mod tests {
         Ok(())
     }
 
+    // A head set after the stream was polled is checked again. Its applied height is withdrawn
+    // from pruning meanwhile, and restored once the head is found canonical.
+    #[reth_concurrency::test]
+    async fn recheck_restores_applied_height() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, mut notifications) =
+            single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let genesis = BlockNumHash::new(0, B256::ZERO);
+        manager.provider.add_header(genesis.hash, Default::default());
+        let finished = manager.handle().finished_height();
+
+        assert!(notifications.try_poll_next_unpin(&mut cx)?.is_pending());
+        events.send(ExExEvent::FinishedHeight(genesis))?;
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(*finished.borrow(), FinishedExExHeight::Height(genesis.number));
+
+        notifications.set_with_head(ExExHead { block: genesis });
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(*finished.borrow(), FinishedExExHeight::NotReady);
+
+        assert!(notifications.try_poll_next_unpin(&mut cx)?.is_pending());
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(*finished.borrow(), FinishedExExHeight::Height(genesis.number));
+        Ok(())
+    }
+
+    // The stream reverts a canonical head above the node head it launched with, so a report of
+    // that head must not skip the commits the ExEx then needs again.
+    #[reth_concurrency::test]
+    async fn checkpoint_above_launch_head_gets_commits_again() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, mut notifications) =
+            single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let updates = canonical_notifications(2);
+        manager.provider.add_header(updates[0].tip().parent_hash(), Default::default());
+        manager
+            .provider
+            .extend_headers(updates.iter().map(|n| (n.tip().hash(), n.tip().clone_header())));
+        let checkpoint = updates[1].tip().num_hash();
+        events.send(ExExEvent::FinishedHeight(checkpoint))?;
+        for update in &updates {
+            manager.handle().send(ExExNotificationSource::BlockchainTree, update.clone().into())?;
+        }
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+
+        notifications.set_with_head(ExExHead { block: checkpoint });
+        let mut received = Vec::new();
+        while let Poll::Ready(Some(notification)) = notifications.try_poll_next_unpin(&mut cx)? {
+            received.push(notification);
+            assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        }
+        let commits = updates.into_iter().map(ExExNotification::from);
+        let reverts = commits.clone().rev().map(ExExNotification::into_inverted);
+        assert_eq!(received, reverts.chain(commits).collect::<Vec<_>>());
+        Ok(())
+    }
+
     /// The provider is already back on A when the ExEx reports A2, but the queued reorg
     /// to B still undoes that work. The ExEx must receive A2 again after switching back.
     #[reth_concurrency::test]
