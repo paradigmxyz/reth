@@ -1177,7 +1177,7 @@ mod test {
     fn unverifiable_enr_dials_the_session_socket() {
         let discv5 = discv5_noop(None);
         let socket: SocketAddr = "104.28.44.25:9000".parse().unwrap();
-        let other_enr = Enr::builder()
+        let enr = Enr::builder()
             .ip4(Ipv4Addr::new(203, 0, 113, 7))
             .udp4(30303)
             .tcp4(30303)
@@ -1185,14 +1185,14 @@ mod test {
             .unwrap();
 
         // A peer behind NAT still gets its session socket as the dial address.
-        let nat = Event::UnverifiableEnr { enr: other_enr.clone(), socket };
+        let nat = Event::UnverifiableEnr { enr: enr.clone(), socket };
         assert_eq!(
             discv5.on_discv5_update(nat).unwrap().node_record,
             NodeRecord {
                 address: socket.ip(),
                 udp_port: socket.port(),
                 tcp_port: 30303,
-                id: pk2id(&other_enr.public_key()),
+                id: pk2id(&enr.public_key()),
             }
         );
     }
