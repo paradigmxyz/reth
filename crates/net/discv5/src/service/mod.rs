@@ -1410,9 +1410,9 @@ impl Service {
 
     /// Pings a node that is not a connected member so that it can prove the socket requests to
     /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well. A `liveness` ping is also skipped if [`MAX_LIVENESS_PINGS`] of them are in flight:
-    /// every such ping is one, except the ping to a node whose record the application asked for,
-    /// because nothing asks for that record again.
+    /// as well. A `liveness` ping is also skipped if [`MAX_LIVENESS_PINGS`] of them are in flight.
+    /// Only the ping to a node whose record the application asked for is not one, because nothing
+    /// asks for that record again.
     fn start_proof_ping(&mut self, now: Instant, contact: Contact, liveness: bool) {
         let mut liveness_pings = 0;
         let mut asked = false;
