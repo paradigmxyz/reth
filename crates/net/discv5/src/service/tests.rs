@@ -1345,34 +1345,64 @@ fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn dual_stack_proof_ping_counts_against_the_liveness_cap() {
+fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
     let v6 = net.nodes[1].addr6.unwrap();
     // Node 1 holds node 0 already, so it does not ping node 0 back.
     net.nodes[1].insert_connected(net.nodes[0].enr());
     fill_liveness_pings(&mut net, 0);
-    let request_enr = |net: &mut Net| {
-        let (callback, mut record) = oneshot::channel();
-        let command = Command::RequestEnr {
-            node_id: id,
-            public_key: net.nodes[1].enr().public_key(),
-            socket: net.nodes[1].addr,
-            callback,
-        };
-        net.command(0, command);
-        assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
+    let (callback, mut record) = oneshot::channel();
+    let command = Command::RequestEnr {
+        node_id: id,
+        public_key: net.nodes[1].enr().public_key(),
+        socket: net.nodes[1].addr,
+        callback,
     };
+    net.command(0, command);
+    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
 
-    // The ping to the preferred socket is over the cap.
-    request_enr(&mut net);
-    assert_eq!(net.nodes[0].table_status(id), None);
-    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_none());
-
-    net.advance(REQUEST_TIMEOUT);
-    request_enr(&mut net);
+    // Our own request is answered, so the ping to the preferred socket is sent whatever the cap.
     assert!(net.nodes[0].table_status(id).unwrap().is_connected());
     assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_proof_ping_after_a_liveness_ping_is_capped() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[1].id();
+    let (v4, v6) = (net.nodes[1].addr, net.nodes[1].addr6.unwrap());
+    // Node 1 holds node 0 already, so it does not ping node 0 back.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+
+    // Node 0 learns node 1's record, but the ping to its preferred socket is lost.
+    net.unreachable.insert(v6);
+    let (callback, mut record) = oneshot::channel();
+    let command = Command::RequestEnr {
+        node_id: id,
+        public_key: net.nodes[1].enr().public_key(),
+        socket: v4,
+        callback,
+    };
+    net.command(0, command);
+    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
+    net.advance(REQUEST_TIMEOUT);
+    net.unreachable.remove(&v6);
+    assert_eq!(net.nodes[0].table_status(id), None);
+
+    // The liveness ping is answered from the other socket with the cap used up.
+    fill_liveness_pings(&mut net, 0);
+    let contact =
+        Contact::from_enr(net.nodes[0].service.ip_mode, record_at(&net.nodes[1].key, v4)).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::Ping { callback: None, liveness: true },
+    );
+    net.run();
+    assert_eq!(net.nodes[0].table_status(id), None);
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_none());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1448,14 +1478,14 @@ fn node_banned_while_its_response_is_on_the_way_is_not_inserted() {
 
     // Without a ban a proven node enters the table.
     remove(&net);
-    net.nodes[0].service.on_proven(net.now, key);
+    net.nodes[0].service.on_proven(net.now, key, false);
     assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
 
     // The ban is recorded before it clears the table, so a response past the ingress check
     // finds the ban when it takes the table lock.
     remove(&net);
     net.nodes[0].service.shared.bans.write().ban_ip(key.1.ip(), net.now, None);
-    net.nodes[0].service.on_proven(net.now, key);
+    net.nodes[0].service.on_proven(net.now, key, false);
     assert_eq!(net.nodes[0].table_status(peer), None);
 }
 

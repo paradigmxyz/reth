@@ -76,10 +76,10 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of liveness pings in flight: pings that let a node that is not a connected
-/// member prove its endpoint, after it contacted us or answered from its other socket. Nodes
-/// beyond it are not pinged, so that a flood of handshakes leaves the request slots to lookups and
-/// table pings.
+/// Maximum number of liveness pings in flight: pings a node that is not a connected member made
+/// us send to prove its endpoint, by contacting us or by answering such a ping from its other
+/// socket. Nodes beyond it are not pinged, so that a flood of handshakes leaves the request slots
+/// to lookups and table pings.
 pub(crate) const MAX_LIVENESS_PINGS: usize = 64;
 
 /// Maximum number of requests waiting for the handshake with one node.
@@ -717,15 +717,16 @@ impl Service {
         };
         match (&mut request.kind, message) {
             (
-                RequestKind::Ping { .. },
+                RequestKind::Ping { liveness, .. },
                 Message::Pong { enr_seq, recipient_ip, recipient_port, .. },
             ) => {
+                let liveness = *liveness;
                 let Some(request) = self.take_request(now, id, true) else { return };
                 let recipient = canonical(SocketAddr::new(recipient_ip, recipient_port));
                 if let RequestKind::Ping { callback, .. } = request.kind {
                     respond(callback, Ok(Pong { enr_seq, recipient }));
                 }
-                self.on_proven(now, key);
+                self.on_proven(now, key, liveness);
                 self.on_vote(now, key, recipient);
                 let outdated = self
                     .sessions
@@ -774,7 +775,7 @@ impl Service {
                 {
                     respond(Some(callback), Ok(response.to_vec()));
                 }
-                self.on_proven(now, key);
+                self.on_proven(now, key, false);
             }
             (_, message) => {
                 trace!(target: "net::discv5", src = %key.1, ?message, "ignoring mismatched response");
@@ -813,7 +814,7 @@ impl Service {
                 }
             }
         }
-        self.on_proven(now, key);
+        self.on_proven(now, key, false);
     }
 
     /// Answers FINDNODE with up to [`QUERY_RESULTS`] records in at most [`MAX_NODES_PACKETS`]
@@ -911,7 +912,7 @@ impl Service {
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
             // A node that keeps handshaking gets one ping, not one per handshake.
-            self.start_liveness_ping(now, contact);
+            self.start_proof_ping(now, contact, true);
         }
     }
 
@@ -935,8 +936,9 @@ impl Service {
     /// Inserts or marks connected a node that answered our request, if its record advertises
     /// the socket it answered from and requests go to that socket. A node that answered from
     /// another socket its record advertises is pinged on the socket requests go to instead.
-    /// Nothing to do for a node that is a connected member already.
-    fn on_proven(&mut self, now: Instant, key: PeerKey) {
+    /// Nothing to do for a node that is a connected member already. `liveness` is whether the
+    /// answered request was a liveness ping, which makes the ping to the other socket one as well.
+    fn on_proven(&mut self, now: Instant, key: PeerKey, liveness: bool) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
@@ -948,7 +950,7 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_liveness_ping(now, contact);
+                self.start_proof_ping(now, contact, liveness);
             }
             return
         }
@@ -1407,8 +1409,10 @@ impl Service {
 
     /// Pings a node that is not a connected member so that it can prove the socket requests to
     /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well, or if [`MAX_LIVENESS_PINGS`] such pings are in flight.
-    fn start_liveness_ping(&mut self, now: Instant, contact: Contact) {
+    /// as well. A `liveness` ping is one the node made us send, by contacting us or by answering
+    /// such a ping from its other socket, and is skipped if [`MAX_LIVENESS_PINGS`] of them are in
+    /// flight.
+    fn start_proof_ping(&mut self, now: Instant, contact: Contact, liveness: bool) {
         let mut liveness_pings = 0;
         let mut asked = false;
         for request in self.requests.values() {
@@ -1416,8 +1420,8 @@ impl Service {
             liveness_pings +=
                 usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
         }
-        if !asked && liveness_pings < MAX_LIVENESS_PINGS {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness: true });
+        if !asked && (!liveness || liveness_pings < MAX_LIVENESS_PINGS) {
+            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness });
         }
     }
 
@@ -1858,8 +1862,8 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
-        /// Whether the ping lets a node that is not a connected member prove its endpoint, see
-        /// [`MAX_LIVENESS_PINGS`].
+        /// Whether the node made us send this ping, by contacting us or by answering such a ping
+        /// from its other socket, see [`MAX_LIVENESS_PINGS`].
         liveness: bool,
     },
     FindNode {
