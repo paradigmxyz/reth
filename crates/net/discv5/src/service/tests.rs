@@ -25,6 +25,8 @@ struct TestNode {
     key: SecretKey,
     /// Socket the node receives on.
     addr: SocketAddr,
+    /// IPv6 socket of a dual-stack node: it receives there too and sends to IPv6 sockets from it.
+    addr6: Option<SocketAddr>,
     events: mpsc::Receiver<Event>,
     /// Keeps the command channel open for [`TalkRequest`] responses.
     _commands_tx: mpsc::Sender<Command>,
@@ -39,15 +41,48 @@ impl TestNode {
         Self::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), false)
     }
 
+    /// A node on 127.0.0.1 and `::1` advertising `port` on both, without ENR updates from address
+    /// votes.
+    fn dual_stack(port: u16) -> Self {
+        let key = SecretKey::new(&mut rand::rng());
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(port)
+            .ip6(Ipv6Addr::LOCALHOST)
+            .udp6(port)
+            .build(&key)
+            .unwrap();
+        let listen_config = ListenConfig::DualStack {
+            ipv4: Ipv4Addr::LOCALHOST,
+            ipv4_port: port,
+            ipv6: Ipv6Addr::LOCALHOST,
+            ipv6_port: port,
+        };
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let addr6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        Self::build(key, enr, addr, Some(addr6), listen_config, false)
+    }
+
     fn with_enr(key: SecretKey, enr: Enr<SecretKey>, addr: SocketAddr, enr_update: bool) -> Self {
-        let mut builder = Config::builder(addr).listen_config(ListenConfig::from(addr));
+        Self::build(key, enr, addr, None, ListenConfig::from(addr), enr_update)
+    }
+
+    fn build(
+        key: SecretKey,
+        enr: Enr<SecretKey>,
+        addr: SocketAddr,
+        addr6: Option<SocketAddr>,
+        listen_config: ListenConfig,
+        enr_update: bool,
+    ) -> Self {
+        let mut builder = Config::builder(addr).listen_config(listen_config);
         if !enr_update {
             builder = builder.disable_enr_update();
         }
         let (events_tx, events) = mpsc::channel(1024);
         let (commands_tx, commands) = mpsc::channel(1024);
         let service = Service::new(key, enr, &builder.build(), events_tx, commands_tx.downgrade());
-        Self { service, key, addr, events, _commands_tx: commands_tx, commands }
+        Self { service, key, addr, addr6, events, _commands_tx: commands_tx, commands }
     }
 
     fn id(&self) -> NodeId {
@@ -223,7 +258,8 @@ impl Net {
             let mut packets = Vec::new();
             for node in &mut self.nodes {
                 for (to, bytes) in node.service.outbox().iter() {
-                    packets.push((node.addr, to, bytes.to_vec()));
+                    let from = node.addr6.filter(|_| to.is_ipv6()).unwrap_or(node.addr);
+                    packets.push((from, to, bytes.to_vec()));
                 }
                 node.service.clear_outbox();
             }
@@ -241,7 +277,7 @@ impl Net {
     /// Delivers one datagram and logs it.
     fn deliver(&mut self, from: SocketAddr, to: SocketAddr, bytes: &mut [u8]) {
         let dropped = self.unreachable.contains(&to);
-        let receiver = self.nodes.iter_mut().find(|node| node.addr == to);
+        let receiver = self.nodes.iter_mut().find(|node| node.addr == to || node.addr6 == Some(to));
         let description = receiver
             .as_ref()
             .map_or(Description::label("NOBODY"), |node| node.describe(from, bytes));
@@ -1069,6 +1105,47 @@ fn incoming_session_without_matching_endpoint_is_not_pinged() {
     assert!(matches!(&events[0], Event::SessionEstablished(_, socket) if socket.port() == 30001));
     assert!(matches!(&events[1], Event::UnverifiableEnr { socket, .. } if socket.port() == 30003));
     assert_eq!(events.len(), 2);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[1].id();
+    // Node 1 holds node 0 already, so it does not ping node 0 on the IPv6 sockets at the same time
+    // as node 0 pings it there.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+    // Node 0 only knows node 1's IPv4 socket, like that of a boot node given as an enode.
+    let (callback, mut record) = oneshot::channel();
+    let command = Command::RequestEnr {
+        node_id: id,
+        public_key: net.nodes[1].enr().public_key(),
+        socket: net.nodes[1].addr,
+        callback,
+    };
+    net.command(0, command);
+    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
+    // The record prefers its IPv6 socket, where node 1 answered node 0's ping.
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+    let v6 = net.nodes[1].addr6.unwrap();
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[0].id();
+    // Node 0 contacts node 1 on its IPv4 socket, the only one of its record node 0 knows.
+    let key = net.nodes[1].key;
+    let v4_only = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30002).build(&key).unwrap();
+    let (callback, mut pong) = oneshot::channel();
+    net.command(0, Command::Ping { enr: v4_only, callback: Some(callback) });
+    assert_eq!(pong.try_recv().unwrap().unwrap().recipient, net.nodes[0].addr);
+    // Node 1 learned node 0's record from the handshake and pings its preferred IPv6 socket.
+    assert!(net.nodes[1].table_status(id).unwrap().is_connected());
+    let v6 = net.nodes[0].addr6.unwrap();
+    assert!(net.nodes[1].service.sessions.peek(&(id, v6)).is_some());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

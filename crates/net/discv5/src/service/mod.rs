@@ -864,7 +864,7 @@ impl Service {
         let liveness = (direction == ConnectionDirection::Incoming)
             .then(|| peer.enr.clone())
             .flatten()
-            .filter(|enr| self.ip_mode.get_contactable_addr(enr) == Some(key.1));
+            .filter(|enr| self.ip_mode.advertises(enr, key.1));
         if direction == ConnectionDirection::Incoming &&
             let Some(votes) = &mut self.votes
         {
@@ -872,14 +872,9 @@ impl Service {
         }
         self.announce(key);
         if let Some(enr) = liveness &&
-            !self.table_status(key.0).is_some_and(|status| status.is_connected())
+            !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
+            let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
-            let contact = Contact {
-                node_id: key.0,
-                public_key: enr.public_key(),
-                socket: key.1,
-                enr: Some(enr),
-            };
             self.start_request(now, contact, RequestKind::Ping { callback: None });
         }
     }
@@ -902,17 +897,25 @@ impl Service {
     }
 
     /// Inserts or marks connected a node that answered our request, if its record advertises
-    /// the socket it answered from. Nothing to do for a node that is a connected member already.
+    /// the socket it answered from and requests go to that socket. A node that answered from
+    /// another socket its record advertises is pinged on the socket requests go to instead.
+    /// Nothing to do for a node that is a connected member already.
     fn on_proven(&mut self, now: Instant, key: PeerKey) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
         let Some(peer) = self.sessions.peek(&key) else { return };
-        let Some(enr) =
-            peer.enr.as_ref().filter(|enr| self.ip_mode.get_contactable_addr(enr) == Some(key.1))
-        else {
+        let Some(enr) = peer.enr.as_ref().filter(|enr| self.ip_mode.advertises(enr, key.1)) else {
             return
         };
+        if self.ip_mode.get_contactable_addr(enr) != Some(key.1) {
+            // The node answered from its other advertised socket. The table holds a node only
+            // once it answered from the socket requests go to, so it enters when it answers there.
+            if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
+                self.start_request(now, contact, RequestKind::Ping { callback: None });
+            }
+            return
+        }
         if self.shared.bans.read().is_node_banned(&key.0, now) {
             return
         }

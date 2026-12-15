@@ -590,6 +590,19 @@ impl IpMode {
             Self::DualStack => v6().or_else(v4),
         }
     }
+
+    /// Returns whether `enr` advertises `socket` as a UDP socket this mode can send to.
+    ///
+    /// In dual-stack mode this holds for both sockets of a record with two, while requests only
+    /// go to the one [`Self::get_contactable_addr`] returns.
+    pub(crate) fn advertises(&self, enr: &Enr<SecretKey>, socket: SocketAddr) -> bool {
+        let family = match socket {
+            SocketAddr::V4(_) => Self::Ip4,
+            SocketAddr::V6(_) => Self::Ip6,
+        };
+        (*self == Self::DualStack || *self == family) &&
+            family.get_contactable_addr(enr) == Some(socket)
+    }
 }
 
 /// Returns the IPv4 discovery socket if one is configured.
@@ -870,6 +883,14 @@ mod test {
         assert_eq!(IpMode::Ip4.get_contactable_addr(&both), Some(v4.into()));
         assert_eq!(IpMode::Ip6.get_contactable_addr(&both), Some(v6.into()));
         assert_eq!(IpMode::DualStack.get_contactable_addr(&both), Some(v6.into()));
+        assert!(IpMode::DualStack.advertises(&both, v4.into()));
+        assert!(IpMode::DualStack.advertises(&both, v6.into()));
+        assert!(IpMode::Ip4.advertises(&both, v4.into()));
+        assert!(!IpMode::Ip4.advertises(&both, v6.into()));
+        assert!(IpMode::Ip6.advertises(&both, v6.into()));
+        assert!(!IpMode::Ip6.advertises(&both, v4.into()));
+        let other_port = SocketAddrV4::new(*v4.ip(), v4.port() + 1);
+        assert!(!IpMode::DualStack.advertises(&both, other_port.into()));
 
         let zero_port = Enr::builder().ip4(*v4.ip()).udp4(0).build(&sk).unwrap();
         assert_eq!(IpMode::Ip4.get_contactable_addr(&zero_port), None);
