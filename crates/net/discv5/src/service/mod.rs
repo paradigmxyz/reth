@@ -193,7 +193,7 @@ impl Service {
         commands: mpsc::WeakSender<Command>,
     ) -> Self {
         let local_id = local_enr.node_id();
-        let ip_mode = IpMode::new_from_listen_config(config.listen_config());
+        let ip_mode = config.listen_config().ip_mode();
         let shared = Arc::new(Shared {
             secret_key,
             local_enr: RwLock::new(local_enr),

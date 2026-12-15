@@ -634,8 +634,8 @@ pub fn build_local_enr(sk: &SecretKey, config: &Config) -> Result<Enr<SecretKey>
         ..
     } = config;
 
-    let v4 = crate::config::ipv4(listen_config);
-    let v6 = crate::config::ipv6(listen_config);
+    let v4 = listen_config.ipv4();
+    let v6 = listen_config.ipv6();
 
     // Prefer an explicit advertised IP for ENR IP fields. Listen sockets still supply UDP
     // ports and determine which address-family fields are emitted.

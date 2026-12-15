@@ -422,8 +422,8 @@ impl Config {
 
     /// Returns `true` if any socket in the discv5 listen config matches the given address.
     pub fn has_matching_socket(&self, addr: SocketAddr) -> bool {
-        ipv4(&self.listen_config).is_some_and(|v4| SocketAddr::V4(v4) == addr) ||
-            ipv6(&self.listen_config).is_some_and(|v6| SocketAddr::V6(v6) == addr)
+        self.listen_config.ipv4().is_some_and(|v4| SocketAddr::V4(v4) == addr) ||
+            self.listen_config.ipv6().is_some_and(|v6| SocketAddr::V6(v6) == addr)
     }
 
     /// Inserts a new boot node to the list of boot nodes.
@@ -453,9 +453,10 @@ impl Config {
     /// IPv4 and v6 are configured. This socket will be advertised to peers in the local [`Enr`].
     pub fn discovery_socket(&self) -> SocketAddr {
         // Prefer v6 when both are configured.
-        ipv6(&self.listen_config)
+        self.listen_config
+            .ipv6()
             .map(SocketAddr::V6)
-            .or_else(|| ipv4(&self.listen_config).map(SocketAddr::V4))
+            .or_else(|| self.listen_config.ipv4().map(SocketAddr::V4))
             .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
     }
 
@@ -535,6 +536,56 @@ impl ListenConfig {
             (None, None) => DEFAULT_DISCOVERY_V5_LISTEN_CONFIG,
         }
     }
+
+    /// Returns the IPv4 discovery socket if one is configured.
+    pub fn ipv4(&self) -> Option<SocketAddrV4> {
+        match self {
+            Self::Ipv4 { ip, port } | Self::DualStack { ipv4: ip, ipv4_port: port, .. } => {
+                Some(SocketAddrV4::new(*ip, *port))
+            }
+            Self::FromSockets { ipv4: Some(s), .. } => match s.local_addr().ok()? {
+                SocketAddr::V4(addr) => Some(addr),
+                SocketAddr::V6(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns the IPv6 discovery socket if one is configured.
+    pub fn ipv6(&self) -> Option<SocketAddrV6> {
+        match self {
+            Self::Ipv6 { ip, port } | Self::DualStack { ipv6: ip, ipv6_port: port, .. } => {
+                Some(SocketAddrV6::new(*ip, *port, 0, 0))
+            }
+            Self::FromSockets { ipv6: Some(s), .. } => match s.local_addr().ok()? {
+                SocketAddr::V6(addr) => Some(addr),
+                SocketAddr::V4(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns the address for the opposite-family sibling socket in shared-port mode: that
+    /// family's configured listen address, rebound to the shared port that discv4 advertises
+    /// for both families.
+    pub fn sibling_addr(&self, primary: SocketAddr, shared_port: u16) -> Option<SocketAddr> {
+        let mut addr = if primary.is_ipv4() {
+            SocketAddr::V6(self.ipv6()?)
+        } else {
+            SocketAddr::V4(self.ipv4()?)
+        };
+        addr.set_port(shared_port);
+        Some(addr)
+    }
+
+    /// Returns the address families of the sockets in the config.
+    pub fn ip_mode(&self) -> IpMode {
+        match (self.ipv4(), self.ipv6()) {
+            (Some(_), Some(_)) => IpMode::DualStack,
+            (None, Some(_)) => IpMode::Ip6,
+            _ => IpMode::Ip4,
+        }
+    }
 }
 
 impl From<SocketAddr> for ListenConfig {
@@ -556,15 +607,6 @@ pub enum IpMode {
 }
 
 impl IpMode {
-    /// Returns the address families of the sockets in `listen_config`.
-    pub fn new_from_listen_config(listen_config: &ListenConfig) -> Self {
-        match (ipv4(listen_config), ipv6(listen_config)) {
-            (Some(_), Some(_)) => Self::DualStack,
-            (None, Some(_)) => Self::Ip6,
-            _ => Self::Ip4,
-        }
-    }
-
     /// Returns `true` for [`IpMode::Ip4`].
     pub const fn is_ipv4(&self) -> bool {
         matches!(self, Self::Ip4)
@@ -605,53 +647,6 @@ impl IpMode {
     }
 }
 
-/// Returns the IPv4 discovery socket if one is configured.
-pub fn ipv4(listen_config: &ListenConfig) -> Option<SocketAddrV4> {
-    match listen_config {
-        ListenConfig::Ipv4 { ip, port } |
-        ListenConfig::DualStack { ipv4: ip, ipv4_port: port, .. } => {
-            Some(SocketAddrV4::new(*ip, *port))
-        }
-        ListenConfig::FromSockets { ipv4: Some(s), .. } => match s.local_addr().ok()? {
-            SocketAddr::V4(addr) => Some(addr),
-            SocketAddr::V6(_) => None,
-        },
-        _ => None,
-    }
-}
-
-/// Returns the IPv6 discovery socket if one is configured.
-pub fn ipv6(listen_config: &ListenConfig) -> Option<SocketAddrV6> {
-    match listen_config {
-        ListenConfig::Ipv6 { ip, port } |
-        ListenConfig::DualStack { ipv6: ip, ipv6_port: port, .. } => {
-            Some(SocketAddrV6::new(*ip, *port, 0, 0))
-        }
-        ListenConfig::FromSockets { ipv6: Some(s), .. } => match s.local_addr().ok()? {
-            SocketAddr::V6(addr) => Some(addr),
-            SocketAddr::V4(_) => None,
-        },
-        _ => None,
-    }
-}
-
-/// Returns the address for the opposite-family sibling socket in shared-port mode: that
-/// family's configured listen address, rebound to the shared port that discv4 advertises
-/// for both families.
-pub fn sibling_addr(
-    listen_config: &ListenConfig,
-    primary: SocketAddr,
-    shared_port: u16,
-) -> Option<SocketAddr> {
-    let mut addr = if primary.is_ipv4() {
-        SocketAddr::V6(ipv6(listen_config)?)
-    } else {
-        SocketAddr::V4(ipv4(listen_config)?)
-    };
-    addr.set_port(shared_port);
-    Some(addr)
-}
-
 /// Returns the amended [`ListenConfig`] based on the `RLPx` IP address. The ENR is limited to one
 /// IP address per IP version (atm, may become spec'd how to advertise different addresses). The
 /// `RLPx` address overwrites the discv5 address w.r.t. IP version.
@@ -659,8 +654,8 @@ pub fn amend_listen_config_wrt_rlpx(
     listen_config: &ListenConfig,
     rlpx_addr: IpAddr,
 ) -> ListenConfig {
-    let discv5_socket_ipv4 = ipv4(listen_config);
-    let discv5_socket_ipv6 = ipv6(listen_config);
+    let discv5_socket_ipv4 = listen_config.ipv4();
+    let discv5_socket_ipv6 = listen_config.ipv6();
 
     let discv5_port_ipv4 =
         discv5_socket_ipv4.map(|socket| socket.port()).unwrap_or(DEFAULT_DISCOVERY_V5_PORT);
@@ -821,11 +816,11 @@ mod test {
 
         let amended_config = amend_listen_config_wrt_rlpx(&listen_config, rlpx_addr.into());
 
-        let config_socket_ipv4 = ipv4(&amended_config).unwrap();
+        let config_socket_ipv4 = amended_config.ipv4().unwrap();
 
         assert_eq!(*config_socket_ipv4.ip(), rlpx_addr);
         assert_eq!(config_socket_ipv4.port(), DEFAULT_DISCOVERY_V5_PORT);
-        assert_eq!(ipv6(&amended_config), ipv6(&listen_config));
+        assert_eq!(amended_config.ipv6(), listen_config.ipv6());
     }
 
     #[test]
@@ -836,11 +831,11 @@ mod test {
 
         let amended_config = amend_listen_config_wrt_rlpx(&listen_config, rlpx_addr.into());
 
-        let config_socket_ipv6 = ipv6(&amended_config).unwrap();
+        let config_socket_ipv6 = amended_config.ipv6().unwrap();
 
         assert_eq!(*config_socket_ipv6.ip(), rlpx_addr);
         assert_eq!(config_socket_ipv6.port(), DEFAULT_DISCOVERY_V5_PORT);
-        assert_eq!(ipv4(&amended_config), ipv4(&listen_config));
+        assert_eq!(amended_config.ipv4(), listen_config.ipv4());
     }
 
     #[test]
@@ -853,11 +848,11 @@ mod test {
         };
         let primary: SocketAddr = "0.0.0.0:30303".parse().unwrap();
 
-        let addr = sibling_addr(&listen_config, primary, 30303).unwrap();
+        let addr = listen_config.sibling_addr(primary, 30303).unwrap();
         assert_eq!(addr, "[::]:30303".parse::<SocketAddr>().unwrap());
 
         let listen_config = ListenConfig::Ipv4 { ip: Ipv4Addr::UNSPECIFIED, port: 30303 };
-        assert_eq!(sibling_addr(&listen_config, primary, 30303), None);
+        assert_eq!(listen_config.sibling_addr(primary, 30303), None);
     }
 
     #[test]

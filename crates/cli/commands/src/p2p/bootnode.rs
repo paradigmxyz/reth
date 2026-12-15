@@ -82,11 +82,7 @@ impl Command {
             // same port. That sibling socket doubles as discv4's secondary-family egress, so
             // discv4 answers both families on the shared port.
             let mut discv5_config = self.discv5_config(&nat, &seeds);
-            let secondary_addr = reth_discv5::config::sibling_addr(
-                discv5_config.listen_config(),
-                self.addr,
-                shared_port,
-            );
+            let secondary_addr = discv5_config.listen_config().sibling_addr(self.addr, shared_port);
             let secondary_socket = match secondary_addr {
                 Some(addr) => Some(bind_socket(addr).await?),
                 None => None,
