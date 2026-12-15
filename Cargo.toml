@@ -454,9 +454,9 @@ evm2-inspectors = { version = "1.0.0", default-features = false }
 evm2-jit = { version = "1.0.0", default-features = false }
 
 # eth
-alloy-dyn-abi = "1.6.1"
-alloy-primitives = { version = "1.6.1", default-features = false, features = ["map-foldhash"] }
-alloy-sol-types = { version = "1.6.1", default-features = false }
+alloy-dyn-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["map-foldhash"] }
+alloy-sol-types = { version = "1.8.1", default-features = false }
 
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-eip2124 = { version = "0.2.0", default-features = false }
@@ -576,9 +576,6 @@ futures-util = { version = "0.3", default-features = false }
 hyper = "1.9"
 hyper-util = "0.1.5"
 pin-project = "1.1.12"
-# FIXME: rustls >=0.23.48 offers X25519MLKEM768 first, but it only prefers post-quantum key
-# exchange and falls back to classical groups. Revisit key share selection (and requiring PQ)
-# once https://github.com/rustls/rustls/pull/3498 lands.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 tower = "0.5"
 tower-http = "0.6"
@@ -611,6 +608,7 @@ toml = "0.9"
 
 # rocksdb
 rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
+rocksdb-dst = { package = "rocksdb", git = "https://github.com/paradigmxyz/rust-rocksdb", rev = "8ce1adc5994df1838d17ae5472997f808648405d", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 
 # otlp obs
 opentelemetry_sdk = "0.32"

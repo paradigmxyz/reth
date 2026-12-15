@@ -48,8 +48,11 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::dropped_renewal_keeps_queued_bond_ping) or
+    test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
+    test(=tests::proven_renewal_supersedes_queued_wrong_port_lookup) or
     test(=tests::queued_proven_renewal_supersedes_wrong_port) or
     test(=tests::reserved_pings_admit_lookups) or
     test(=tests::reserved_pings_admit_proven_renewals) or
@@ -83,6 +86,8 @@ not (
     test(=tests::test_ping_advertises_tcp_port_per_family) or
     test(=tests::test_ping_at_capacity_announced_after_pong) or
     test(=tests::test_ping_establishes_bond_per_ip) or
+    test(=tests::test_ping_from_stored_endpoint_corrects_referred_tcp_port) or
+    test(=tests::test_ping_without_endpoint_proof_keeps_tcp_port) or
     test(=tests::test_pong_from_unpinged_ip_does_not_establish_bond) or
     test(=tests::test_random_lookup) or
     test(=tests::test_reping_on_find_node_failures) or
@@ -273,6 +278,7 @@ not (
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
+    test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
     test(=transactions::tests::test_bad_blob_sidecar_not_cached_as_bad_import) or
     test(=transactions::tests::test_failed_request_retries_on_alternate_peer) or
     test(=transactions::tests::test_handle_incoming_transactions) or
@@ -553,11 +559,7 @@ not (
     test(=providers::database::tests::insert_block_with_prune_modes) or
     test(=providers::database::tests::legacy_and_verified_bodies_checkpoints_after_reopen) or
     test(=providers::database::tests::take_block_transaction_range_recover_senders) or
-    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_checkpoint_zero_with_rocksdb_data_prunes_all) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_mdbx_behind_checkpoint_needs_unwind) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_rocksdb_ahead_of_checkpoint_prunes_excess) or
-    test(=providers::rocksdb::invariants::tests::test_prune_transaction_hash_numbers_by_range)
+    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files)
   )) or
   (binary_id(=reth-prune) and (
     test(=segments::tests::test_prune_input_get_next_tx_checkpoint_without_tx_number) or
