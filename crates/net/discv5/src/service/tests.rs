@@ -468,6 +468,34 @@ fn fill_liveness_pings(net: &mut Net, node: usize) {
     net.run();
 }
 
+/// Returns a net of two dual-stack nodes, node 1's id and its IPv4 and IPv6 sockets. Node 0 holds a
+/// session with node 1 on IPv4 whose record prefers IPv6, but node 1 is not a member of its table,
+/// and node 0 has [`MAX_LIVENESS_PINGS`] liveness pings in flight.
+fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr, SocketAddr) {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[1].id();
+    let (v4, v6) = (net.nodes[1].addr, net.nodes[1].addr6.unwrap());
+    // Node 1 holds node 0 already, so it does not ping node 0 back.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+
+    // Node 0 learns node 1's record, but the ping to its preferred socket is lost.
+    net.unreachable.insert(v6);
+    let (callback, mut record) = oneshot::channel();
+    let command = Command::RequestEnr {
+        node_id: id,
+        public_key: net.nodes[1].enr().public_key(),
+        socket: v4,
+        callback,
+    };
+    net.command(0, command);
+    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
+    net.advance(REQUEST_TIMEOUT);
+    net.unreachable.remove(&v6);
+
+    fill_liveness_pings(&mut net, 0);
+    (net, id, v4, v6)
+}
+
 /// Returns a node on `socket` whose node id is at log2 `distance` from `local`.
 fn node_at(local: NodeId, distance: u64, socket: SocketAddr) -> TestNode {
     let key = key_at_distance(local, distance);
@@ -1362,7 +1390,8 @@ fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
     net.command(0, command);
     assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
 
-    // Our own request is answered, so the ping to the preferred socket is sent whatever the cap.
+    // The application asked for the record, so the ping to the preferred socket is sent whatever
+    // the cap.
     assert!(net.nodes[0].table_status(id).unwrap().is_connected());
     assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
 }
@@ -1370,29 +1399,10 @@ fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_proof_ping_after_a_liveness_ping_is_capped() {
-    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
-    let id = net.nodes[1].id();
-    let (v4, v6) = (net.nodes[1].addr, net.nodes[1].addr6.unwrap());
-    // Node 1 holds node 0 already, so it does not ping node 0 back.
-    net.nodes[1].insert_connected(net.nodes[0].enr());
-
-    // Node 0 learns node 1's record, but the ping to its preferred socket is lost.
-    net.unreachable.insert(v6);
-    let (callback, mut record) = oneshot::channel();
-    let command = Command::RequestEnr {
-        node_id: id,
-        public_key: net.nodes[1].enr().public_key(),
-        socket: v4,
-        callback,
-    };
-    net.command(0, command);
-    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
-    net.advance(REQUEST_TIMEOUT);
-    net.unreachable.remove(&v6);
+    let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node_and_full_cap();
     assert_eq!(net.nodes[0].table_status(id), None);
 
     // The liveness ping is answered from the other socket with the cap used up.
-    fill_liveness_pings(&mut net, 0);
     let contact =
         Contact::from_enr(net.nodes[0].service.ip_mode, record_at(&net.nodes[1].key, v4)).unwrap();
     net.nodes[0].service.start_request(
@@ -1400,6 +1410,20 @@ fn dual_stack_proof_ping_after_a_liveness_ping_is_capped() {
         contact,
         RequestKind::Ping { callback: None, liveness: true },
     );
+    net.run();
+    assert_eq!(net.nodes[0].table_status(id), None);
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_none());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_proof_ping_after_a_record_refresh_is_capped() {
+    let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node_and_full_cap();
+    assert_eq!(net.nodes[0].table_status(id), None);
+
+    // The node asked for the refresh by reporting a newer record, so the ping to the preferred
+    // socket is over the cap.
+    net.nodes[0].service.refresh_enr(net.now, (id, v4));
     net.run();
     assert_eq!(net.nodes[0].table_status(id), None);
     assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_none());
