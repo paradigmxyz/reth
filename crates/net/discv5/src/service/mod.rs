@@ -607,6 +607,22 @@ impl Service {
                 return
             }
         };
+        // Both nodes answered the other's challenge before the other's handshake packet arrived.
+        // Each holds the session it initiated, and each taking the other's would leave them with
+        // different keys again, so both keep the session of the node with the lower id. Ours is
+        // in flight for as long as the request sent with it is pending.
+        if self.local_id.raw() < key.0.raw() &&
+            self.sessions.peek(&key).is_some_and(|peer| {
+                peer.direction == ConnectionDirection::Outgoing && !peer.established
+            }) &&
+            self.requests
+                .values()
+                .any(|request| request.challenged && request.contact.key() == key)
+        {
+            trace!(target: "net::discv5", node_id = %key.0, src = %key.1, "kept our session over a crossed handshake");
+            self.handle_message(now, key, message);
+            return
+        }
         trace!(target: "net::discv5", node_id = %key.0, src = %key.1, "incoming session");
         let mut peer = Peer::new(
             session,
