@@ -1,4 +1,5 @@
 use crate::{
+    sort::sort_nibbles_entries,
     utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
     BranchNodeCompact, HashBuilder, Nibbles,
 };
@@ -158,23 +159,12 @@ impl TrieUpdates {
     }
 
     /// Converts trie updates into [`TrieUpdatesSorted`].
-    pub fn into_sorted(mut self) -> TrieUpdatesSorted {
-        let mut account_nodes = self
-            .account_nodes
-            .drain()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
-                self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        account_nodes.extend(self.removed_nodes.drain().map(|path| (path, None)));
-        account_nodes.sort_unstable_by_key(|a| a.0);
+    pub fn into_sorted(self) -> TrieUpdatesSorted {
+        let account_nodes = into_sorted_nodes(self.account_nodes, self.removed_nodes);
 
         let storage_tries = self
             .storage_tries
-            .drain()
+            .into_iter()
             .map(|(hashed_address, updates)| (hashed_address, updates.into_sorted()))
             .collect();
         TrieUpdatesSorted { account_nodes, storage_tries }
@@ -196,7 +186,7 @@ impl TrieUpdates {
                 .filter(|path| !self.account_nodes.contains_key(*path))
                 .map(|path| (*path, None)),
         );
-        account_nodes.sort_unstable_by_key(|a| a.0);
+        sort_nibbles_entries(&mut account_nodes);
 
         let storage_tries = self
             .storage_tries
@@ -326,19 +316,8 @@ impl StorageTrieUpdates {
     }
 
     /// Convert storage trie updates into [`StorageTrieUpdatesSorted`].
-    pub fn into_sorted(mut self) -> StorageTrieUpdatesSorted {
-        let mut storage_nodes = self
-            .storage_nodes
-            .into_iter()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
-                self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        storage_nodes.extend(self.removed_nodes.into_iter().map(|path| (path, None)));
-        storage_nodes.sort_unstable_by_key(|a| a.0);
+    pub fn into_sorted(self) -> StorageTrieUpdatesSorted {
+        let storage_nodes = into_sorted_nodes(self.storage_nodes, self.removed_nodes);
 
         StorageTrieUpdatesSorted { storage_nodes }
     }
@@ -359,7 +338,7 @@ impl StorageTrieUpdates {
                 .filter(|path| !self.storage_nodes.contains_key(*path))
                 .map(|path| (*path, None)),
         );
-        storage_nodes.sort_unstable_by_key(|a| a.0);
+        sort_nibbles_entries(&mut storage_nodes);
 
         StorageTrieUpdatesSorted { storage_nodes }
     }
@@ -819,6 +798,23 @@ impl StorageTrieUpdatesSorted {
             storage_nodes: kway_merge_sorted(updates.iter().map(|u| u.storage_nodes.as_slice())),
         }
     }
+}
+
+/// Converts updated and removed trie nodes into a vector sorted by path.
+///
+/// Updated nodes take precedence over removed nodes. Only removed paths are probed against the
+/// updated nodes, since there are usually far fewer of them.
+fn into_sorted_nodes(
+    updated: HashMap<Nibbles, BranchNodeCompact>,
+    removed: HashSet<Nibbles>,
+) -> Vec<(Nibbles, Option<BranchNodeCompact>)> {
+    let mut nodes = Vec::with_capacity(updated.len() + removed.len());
+    nodes.extend(
+        removed.into_iter().filter(|path| !updated.contains_key(path)).map(|path| (path, None)),
+    );
+    nodes.extend(updated.into_iter().map(|(path, node)| (path, Some(node))));
+    sort_nibbles_entries(&mut nodes);
+    nodes
 }
 
 /// Excludes empty nibbles from the given iterator.
