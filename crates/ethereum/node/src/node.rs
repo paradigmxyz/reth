@@ -51,7 +51,7 @@ use reth_rpc_eth_api::{
         config::{EthConfigApiServer, EthConfigHandler},
         pending_block::BuildPendingEnv,
     },
-    RpcConvert, RpcNodeCoreExt, RpcTypes, SignableTxRequest,
+    RpcConvert, RpcNodeCore, RpcNodeCoreExt, RpcTypes, SignableTxRequest,
 };
 use reth_rpc_eth_types::{error::FromEvmError, EthApiError};
 use reth_rpc_server_types::RethRpcModule;
@@ -326,6 +326,7 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
+    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: Send,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
@@ -421,6 +422,7 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
+    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: PayloadValidatorBuilder<N>,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
