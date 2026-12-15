@@ -295,6 +295,25 @@ where
         (self.oldest != NONE).then(|| self.take(self.oldest))
     }
 
+    /// Removes the entries for which `f` returns `false`.
+    ///
+    /// `f` is called once for each entry, from the most to the least recently used one, and can
+    /// change the value. The entries that stay keep their order, and no entry is marked as used.
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        let mut index = self.newest;
+        while index != NONE {
+            let node = self.node_mut(index);
+            let older = node.older;
+            // SAFETY: linked nodes are initialized.
+            let (key, value) =
+                unsafe { (node.key.assume_init_ref(), node.value.assume_init_mut()) };
+            if !f(key, value) {
+                self.take(index);
+            }
+            index = older;
+        }
+    }
+
     #[inline]
     fn find<Q>(&self, key: &Q) -> Option<u32>
     where
@@ -530,6 +549,12 @@ mod tests {
         assert_eq!(map.pop_oldest(), Some((3, 31)));
         assert_eq!(map.len(), 2);
         assert_eq!(map.iter().len(), 2);
+        map.retain(|key, value| {
+            *value += 1;
+            *key != 5
+        });
+        assert_eq!(keys(&map), [1]);
+        assert_eq!(map.peek(&1), Some(&11));
     }
 
     #[test]
@@ -565,8 +590,8 @@ mod tests {
         assert_eq!(map.len(), 5);
     }
 
-    /// Every value is dropped exactly once across evictions, removals, replacements, clears and
-    /// drop.
+    /// Every value is dropped exactly once across evictions, removals, replacements, retains,
+    /// clears and drop.
     #[test]
     fn drops_each_value_once() {
         let token = Arc::new(());
@@ -579,6 +604,9 @@ mod tests {
                 }
                 if i % 5 == 0 {
                     map.pop_oldest();
+                }
+                if i % 4 == 0 {
+                    map.retain(|key, _| key % 2 == 0);
                 }
                 map.get_or_insert(i % 11, || Arc::clone(&token));
                 assert_eq!(Arc::strong_count(&token), 1 + map.len());
@@ -629,6 +657,18 @@ mod tests {
                     5 => assert_eq!(map.remove(&key), position.map(|p| model.remove(p).1)),
                     6 => assert_eq!(map.pop_oldest(), model.pop()),
                     _ => assert_eq!(map.peek(&key).copied(), position.map(|p| model[p].1)),
+                }
+                if step % 1013 == 0 {
+                    let keep = |entry: (u64, u64)| entry.0 % 3 != key % 3;
+                    model.retain_mut(|entry| {
+                        entry.1 += 1;
+                        keep(*entry)
+                    });
+                    map.retain(|k, v| {
+                        *v += 1;
+                        keep((*k, *v))
+                    });
+                    assert_eq!(map.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(), model);
                 }
                 assert_eq!(map.len(), model.len());
                 if step % 997 == 0 {

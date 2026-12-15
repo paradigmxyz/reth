@@ -398,7 +398,7 @@ mod tests {
         assert_send(account.tx_for::<AnyNetwork>().into_future());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn tx_builder_fills_account_defaults() {
         let mut account = Wallet::default()
             .with_chain_id(1337)
@@ -445,7 +445,7 @@ mod tests {
     }
 
     /// The builder works for any network whose transactions the account's wallet can sign.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn tx_builder_is_network_generic() {
         let mut account = Wallet::default().account(0);
         let to = Address::repeat_byte(0x11);

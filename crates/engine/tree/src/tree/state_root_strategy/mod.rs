@@ -56,7 +56,10 @@
 mod sparse_trie;
 
 use self::sparse_trie::{SparseTrieCacheTask, SparseTrieTaskMetrics};
-use crate::tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig};
+use crate::{
+    tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig},
+    FastInstant as Instant,
+};
 use alloy_primitives::B256;
 use reth_chain_state::{ExecutedBlock, PreservedSparseTrie, SparseTrieWithStorageRoots};
 use reth_concurrency::sync::{
@@ -66,7 +69,6 @@ use reth_concurrency::sync::{
         Receiver,
     },
     thread,
-    time::FastInstant as Instant,
 };
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;

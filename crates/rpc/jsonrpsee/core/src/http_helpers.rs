@@ -213,7 +213,7 @@ fn read_header_content_length(headers: &http::header::HeaderMap) -> Option<u32> 
     length.to_str().ok()?.parse().ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::{read_body, read_header_content_length};
 

@@ -17,7 +17,7 @@ use reth_ethereum::{
     tasks::Runtime,
 };
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     // This block provider implementation is used for testing purposes.
     let client = NoopProvider::default();
@@ -36,7 +36,7 @@ async fn main() -> eyre::Result<()> {
     let handle = network.handle().clone();
 
     // spawn the network
-    tokio::task::spawn(network);
+    reth_concurrency::_async::task::spawn(network);
 
     // interact with the network
     let mut events = handle.event_listener();

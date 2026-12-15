@@ -36,7 +36,7 @@ use reth_network::{
             tx_manager::{
                 DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS, DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
                 DEFAULT_MAX_COUNT_TRANSACTIONS_SEEN_BY_PEER,
-                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FETCH_PROBABILITY,
             },
         },
         TransactionFetcherConfig, TransactionPropagationMode, TransactionsManagerConfig,
@@ -83,6 +83,8 @@ pub struct DefaultNetworkArgs {
     pub max_capacity_cache_txns_pending_fetch: u32,
     /// Default memory limit (in bytes) for the network manager → transactions manager channel.
     pub tx_channel_memory_limit_bytes: usize,
+    /// Default probability, in percent, of fetching an eth/72 blob transaction in full.
+    pub blob_fetch_probability: u8,
     /// Default transaction propagation policy.
     pub tx_propagation_policy: TransactionPropagationKind,
     /// Default transaction ingress policy.
@@ -183,6 +185,12 @@ impl DefaultNetworkArgs {
         self
     }
 
+    /// Set the default probability, in percent, of fetching an eth/72 blob transaction in full.
+    pub const fn with_blob_fetch_probability(mut self, v: u8) -> Self {
+        self.blob_fetch_probability = v;
+        self
+    }
+
     /// Set the default transaction propagation policy.
     pub const fn with_tx_propagation_policy(mut self, v: TransactionPropagationKind) -> Self {
         self.tx_propagation_policy = v;
@@ -225,6 +233,7 @@ impl Default for DefaultNetworkArgs {
                 DEFAULT_SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESP_ON_PACK_GET_POOLED_TRANSACTIONS_REQ,
             max_capacity_cache_txns_pending_fetch: DEFAULT_MAX_CAPACITY_CACHE_PENDING_FETCH,
             tx_channel_memory_limit_bytes: DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+            blob_fetch_probability: MIN_BLOB_FETCH_PROBABILITY,
             tx_propagation_policy: TransactionPropagationKind::default(),
             tx_ingress_policy: TransactionIngressPolicy::default(),
             propagation_mode: TransactionPropagationMode::Sqrt,
@@ -241,10 +250,16 @@ pub struct NetworkArgs {
     #[command(flatten)]
     pub discovery: DiscoveryArgs,
 
-    /// Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with
-    /// it, and uses the staged pipeline while the chain head predates block access lists.
+    /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
+    /// the staged pipeline while the chain head predates block access lists. Can't be combined
+    /// with custom `RLPx` subprotocols.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
+
+    /// Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs
+    /// Osaka: legacy EIP-4844 sidecars can't travel over eth/72.
+    #[arg(long = "eth.v72")]
+    pub eth_v72: bool,
 
     #[expect(clippy::doc_markdown)]
     /// Comma separated enode URLs or ENRs of trusted peers for P2P connections.
@@ -376,6 +391,20 @@ pub struct NetworkArgs {
     /// memory growth under sustained P2P transaction flooding.
     #[arg(long = "tx-channel-memory-limit", value_name = "BYTES", default_value_t = DefaultNetworkArgs::get_global().tx_channel_memory_limit_bytes, verbatim_doc_comment)]
     pub tx_channel_memory_limit_bytes: usize,
+
+    /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
+    /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
+    ///
+    /// A sampled transaction can't be included in a locally built block, so a node fetches every
+    /// one in full once the consensus client asks it to build a payload. Builders that don't build
+    /// through the engine API should set this to 100.
+    #[arg(
+        long = "tx-blob-fetch-probability",
+        value_name = "PERCENT",
+        default_value_t = DefaultNetworkArgs::get_global().blob_fetch_probability,
+        value_parser = clap::value_parser!(u8).range(i64::from(MIN_BLOB_FETCH_PROBABILITY)..=100)
+    )]
+    pub blob_fetch_probability: u8,
 
     /// Name of network interface used to communicate with peers.
     ///
@@ -540,6 +569,7 @@ impl NetworkArgs {
             propagation_mode: self.propagation_mode,
             ingress_policy: self.tx_ingress_policy,
             tx_channel_memory_limit_bytes: self.tx_channel_memory_limit_bytes,
+            blob_fetch_probability: self.blob_fetch_probability,
         }
     }
 
@@ -600,6 +630,7 @@ impl NetworkArgs {
         // Configure basic network stack
         NetworkConfigBuilder::<N>::new(secret_key, executor)
             .with_snap(self.snap_v2)
+            .with_eth72(self.eth_v72)
             .external_ip_resolver(self.nat.clone())
             .sessions_config(
                 config.sessions.clone().with_upscaled_event_buffer(peers_config.max_peers()),
@@ -722,6 +753,7 @@ impl Default for NetworkArgs {
             soft_limit_byte_size_pooled_transactions_response_on_pack_request,
             max_capacity_cache_txns_pending_fetch,
             tx_channel_memory_limit_bytes,
+            blob_fetch_probability,
             tx_propagation_policy,
             tx_ingress_policy,
             propagation_mode,
@@ -730,6 +762,7 @@ impl Default for NetworkArgs {
         Self {
             discovery: DiscoveryArgs::default(),
             snap_v2: false,
+            eth_v72: false,
             trusted_peers: vec![],
             trusted_only: false,
             bootnodes: None,
@@ -753,6 +786,7 @@ impl Default for NetworkArgs {
             max_seen_tx_history,
             max_capacity_cache_txns_pending_fetch,
             tx_channel_memory_limit_bytes,
+            blob_fetch_probability,
             net_if: None,
             tx_propagation_policy,
             tx_ingress_policy,
@@ -1073,6 +1107,9 @@ impl DiscoveryArgs {
             // disable native enr update if addresses manually set or nat disabled
             discv5_config_builder.disable_enr_update();
         }
+        // Caps the routing table at 10 nodes per IPv4 /24 and 2 per bucket, so one host cannot
+        // fill the buckets that seed lookups.
+        discv5_config_builder.ip_limit();
         reth_discv5::Config::builder(rlpx_tcp_socket)
             .discv5_config(discv5_config_builder.build())
             .add_unsigned_boot_nodes(boot_nodes)
@@ -1260,6 +1297,25 @@ mod tests {
         let config = args.transactions_manager_config();
 
         assert_eq!(config.max_pending_pool_imports, 50_000);
+    }
+
+    #[test]
+    fn parse_blob_fetch_probability() {
+        let args = CommandParser::<NetworkArgs>::parse_from(["reth"]).args;
+        assert_eq!(args.transactions_manager_config().blob_fetch_probability, 15);
+        let args =
+            CommandParser::<NetworkArgs>::parse_from(["reth", "--tx-blob-fetch-probability", "40"])
+                .args;
+        assert_eq!(args.transactions_manager_config().blob_fetch_probability, 40);
+        // EIP-8070 sets the minimum.
+        for percent in ["14", "101"] {
+            assert!(CommandParser::<NetworkArgs>::try_parse_from([
+                "reth",
+                "--tx-blob-fetch-probability",
+                percent
+            ])
+            .is_err());
+        }
     }
 
     #[test]
@@ -1603,7 +1659,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn snap_v2_flag_controls_advertisement() {
         for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--snap.v2"], true)] {
             let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
@@ -1628,7 +1685,32 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn eth_v72_flag_controls_advertisement() {
+        for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--eth.v72"], true)] {
+            let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
+            assert_eq!(args.eth_v72, enabled);
+            let config = args
+                .network_config::<EthNetworkPrimitives>(
+                    &Config::default(),
+                    MAINNET.clone(),
+                    SecretKey::from_secret_bytes([1u8; 32]).unwrap(),
+                    PathBuf::new(),
+                    Runtime::test(),
+                )
+                .build_with_noop_provider(MAINNET.clone());
+            let advertised = config
+                .hello_message
+                .protocols
+                .iter()
+                .any(|protocol| protocol.cap.name == "eth" && protocol.cap.version == 72);
+            assert_eq!(advertised, enabled);
+        }
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_preserves_basic_nodes_from_peers_file() {
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303?discport=30301";
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1663,7 +1745,8 @@ mod tests {
         let _ = fs::remove_file(&peers_file);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_prefers_cli_bootnodes_over_config_file() {
         let enr = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8";
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303";
@@ -1690,7 +1773,8 @@ mod tests {
         assert_eq!(boot_nodes(&args), vec![enode.parse::<TrustedPeer>().unwrap()]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_enforce_enr_fork_id_from_config_or_cli() {
         let secret_key = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
@@ -1717,5 +1801,13 @@ mod tests {
         config.peers.enforce_enr_fork_id = false;
         let args = NetworkArgs { enforce_enr_fork_id: true, ..args };
         assert!(enforced(&args, &config));
+    }
+
+    #[test]
+    fn discv5_enables_ip_limit() {
+        let rlpx = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_DISCOVERY_PORT));
+        let mut config = DiscoveryArgs::default().discovery_v5_builder(rlpx, []).build();
+
+        assert!(config.discv5_config_mut().ip_limit);
     }
 }

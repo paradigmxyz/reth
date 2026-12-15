@@ -76,7 +76,7 @@ use reth_provider::{
     RocksDBBalStore, RocksDBProviderFactory, StageCheckpointReader, StaticFileProviderBuilder,
     StaticFileProviderFactory, StorageSettingsCache,
 };
-use reth_prune::{PruneMode, PruneModes, PrunerBuilder};
+use reth_prune::{PruneModes, PrunerBuilder};
 use reth_rpc_builder::config::RethRpcServerConfig;
 use reth_rpc_layer::JwtSecret;
 use reth_stages::{
@@ -84,7 +84,7 @@ use reth_stages::{
     stages::{EraImportSource, EraStage, MerkleStage},
     MetricEvent, PipelineBuilder, PipelineTarget, StageId, StageSet,
 };
-use reth_static_file::{blocks_per_file_for_prune_distance, StaticFileProducer, StaticFileSegment};
+use reth_static_file::StaticFileProducer;
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::TaskExecutor;
 use reth_tracing::tracing::{debug, error, info, warn};
@@ -513,17 +513,8 @@ where
 
         let prune_config = self.prune_config();
 
-        let mut blocks_per_file = static_files_config.as_blocks_per_file_map();
-        // Receipts in static files are pruned by deleting whole files, so with the default file
-        // size a distance-based prune target is only reached every 500k blocks. Unless a file size
-        // is explicitly configured, derive one from the prune distance so retention tracks the
-        // configured distance.
-        if blocks_per_file.get(StaticFileSegment::Receipts).is_none() &&
-            let Some(PruneMode::Distance(distance)) = prune_config.segments.receipts
-        {
-            blocks_per_file
-                .insert(StaticFileSegment::Receipts, blocks_per_file_for_prune_distance(distance));
-        }
+        let blocks_per_file =
+            static_files_config.blocks_per_file_with_pruning(prune_config.segments.receipts);
 
         // Apply per-segment blocks_per_file configuration
         let static_file_provider =

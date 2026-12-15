@@ -6,11 +6,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 futures.workspace = true
 jsonrpsee.workspace = true
 reth-ethereum = { workspace = true, features = ["test-utils", "node", "provider", "pool", "network", "rpc"] }
 reth-storage-overlay.workspace = true
-tokio = { workspace = true, features = ["full"] }
 eyre.workspace = true
 
 [lints]
+
+[features]
+fuzz = [
+    "reth-storage-overlay/fuzz",
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]
