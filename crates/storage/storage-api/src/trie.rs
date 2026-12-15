@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{Address, Bytes, B256, U256};
+use core::fmt;
 use reth_primitives_traits::Account;
 use reth_storage_errors::provider::ProviderResult;
 use reth_trie_common::{
@@ -112,10 +113,33 @@ pub trait StateRangeProviderFactory {
     /// Returns a view pinned to `state_root`, or `None` if that root is not retained.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>>;
 
-    /// Returns whether the first read of a view of `state_root` rebuilds its trie history, which
-    /// can take seconds. Only recently rebuilt roots stay retained.
-    fn state_range_rebuild_required(&self, _state_root: B256) -> ProviderResult<bool> {
-        Ok(false)
+    /// Like [`Self::state_range_provider`], but resolves a view only if its trie history is
+    /// already rebuilt, so reading it never takes the seconds a rebuild does.
+    fn rebuilt_state_range_provider(&self, state_root: B256) -> ProviderResult<RebuiltStateRange> {
+        Ok(self
+            .state_range_provider(state_root)?
+            .map_or(RebuiltStateRange::Unavailable, RebuiltStateRange::View))
+    }
+}
+
+/// A view resolved by [`StateRangeProviderFactory::rebuilt_state_range_provider`].
+pub enum RebuiltStateRange {
+    /// The root is not retained.
+    Unavailable,
+    /// The root is retained, but its trie history must be rebuilt first, which
+    /// [`StateRangeProviderFactory::state_range_provider`] does on the first read of its view.
+    RebuildRequired,
+    /// A view that reads only trie history rebuilt before it was resolved.
+    View(StateRangeView),
+}
+
+impl fmt::Debug for RebuiltStateRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::RebuildRequired => f.write_str("RebuildRequired"),
+            Self::View(_) => f.debug_tuple("View").finish_non_exhaustive(),
+        }
     }
 }
 

@@ -2,10 +2,10 @@ use crate::{
     traits::{BlockSource, ReceiptProvider},
     AccountReader, BalProvider, BalStoreHandle, BlockHashReader, BlockIdReader, BlockNumReader,
     BlockReader, BlockReaderIdExt, ChainSpecProvider, ChangeSetReader, HeaderProvider,
-    PruneCheckpointReader, RangeEnd, RangeResponse, RangeResult, ReceiptProviderIdExt,
-    StateProvider, StateProviderBox, StateProviderFactory, StateRangeProvider,
-    StateRangeProviderFactory, StateRangeView, StateReader, StateRootProvider, StorageRangeResult,
-    TransactionVariant, TransactionsProvider,
+    PruneCheckpointReader, RangeEnd, RangeResponse, RangeResult, RebuiltStateRange,
+    ReceiptProviderIdExt, StateProvider, StateProviderBox, StateProviderFactory,
+    StateRangeProvider, StateRangeProviderFactory, StateRangeView, StateReader, StateRootProvider,
+    StorageRangeResult, TransactionVariant, TransactionsProvider,
 };
 use alloy_consensus::{
     constants::EMPTY_ROOT_HASH,
@@ -466,8 +466,13 @@ where
         Ok(Some(Box::new(self.clone())))
     }
 
-    fn state_range_rebuild_required(&self, state_root: B256) -> ProviderResult<bool> {
-        Ok(self.snap_state_unbuilt_roots.lock().contains(&state_root))
+    fn rebuilt_state_range_provider(&self, state_root: B256) -> ProviderResult<RebuiltStateRange> {
+        if self.snap_state_unbuilt_roots.lock().contains(&state_root) {
+            return Ok(RebuiltStateRange::RebuildRequired)
+        }
+        Ok(self
+            .state_range_provider(state_root)?
+            .map_or(RebuiltStateRange::Unavailable, RebuiltStateRange::View))
     }
 }
 

@@ -255,24 +255,25 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
     /// Use it for anchors a peer or RPC caller chooses: cached reverts are keyed by the anchor and
     /// stay until their start block is evicted, so they would otherwise pile up in the cache the
     /// engine shares.
-    pub const fn without_trie_revert_caching(mut self) -> Self {
+    pub fn without_trie_revert_caching(mut self) -> Self {
         self.trie_revert_caching = TrieRevertCaching::Disabled;
         self
     }
 
     /// Retains accumulated trie reverts in a small set of recently used ranges instead of the
     /// shared changeset cache, for anchors peers choose such as snap range roots.
-    pub const fn with_bounded_trie_revert_caching(mut self) -> Self {
+    pub fn with_bounded_trie_revert_caching(mut self) -> Self {
         self.trie_revert_caching = TrieRevertCaching::Bounded;
         self
     }
 
-    /// Returns whether building this overlay over `provider` must compute trie reverts that the
-    /// bounded set of [`Self::with_bounded_trie_revert_caching`] doesn't hold.
-    pub fn requires_bounded_trie_reverts<Provider>(
-        &self,
+    /// Pins the trie reverts this builder needs over `provider` from the bounded set of
+    /// [`Self::with_bounded_trie_revert_caching`], or returns `None` if the set doesn't hold them.
+    /// Overlays it then resolves over `provider` never compute reverts.
+    pub fn with_retained_trie_reverts<Provider>(
+        mut self,
         provider: &Provider,
-    ) -> ProviderResult<bool>
+    ) -> ProviderResult<Option<Self>>
     where
         Provider: StageCheckpointReader
             + BlockNumReader
@@ -281,11 +282,16 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
             + StorageChangeSetReader,
     {
         let anchor_for_parent = self.anchor_at_parent(provider)?;
-        let AnchorForParent::RevertsRequired { finish, .. } = anchor_for_parent else {
-            return Ok(false)
-        };
-        let Some(revert_blocks) = self.revert_blocks(&anchor_for_parent)? else { return Ok(false) };
-        Ok(!self.overlay_manager.changeset_cache().contains_bounded_range(&revert_blocks, finish))
+        if let AnchorForParent::RevertsRequired { finish, .. } = anchor_for_parent &&
+            let Some(revert_blocks) = self.revert_blocks(&anchor_for_parent)?
+        {
+            let cache = self.overlay_manager.changeset_cache();
+            let Some(reverts) = cache.bounded_range(&revert_blocks, finish) else {
+                return Ok(None)
+            };
+            self.trie_revert_caching = TrieRevertCaching::Pinned(reverts);
+        }
+        Ok(Some(self))
     }
 
     /// Returns this builder resolving in-memory blocks against `snapshot`, the blocks tracked when
@@ -558,7 +564,8 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                         self.overlay_manager
                             .overlay_builder_from(self.blocks.clone(), finish_tip_block.hash)
                     };
-                    let accumulated_reverts = match self.trie_revert_caching {
+                    let accumulated_reverts = match &self.trie_revert_caching {
+                        TrieRevertCaching::Pinned(reverts) => Arc::clone(reverts),
                         TrieRevertCaching::Bounded => cache.get_or_compute_bounded_range(
                             provider,
                             revert_blocks.clone(),
@@ -571,7 +578,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                             revert_blocks.clone(),
                             state_trie_tip_block,
                             finish_tip_block,
-                            caching == TrieRevertCaching::Shared,
+                            matches!(caching, TrieRevertCaching::Shared),
                             finish_builder,
                         )?,
                     };
@@ -944,7 +951,7 @@ enum AnchorForParent {
 }
 
 /// Where an [`OverlayBuilder`] retains the trie reverts it accumulates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum TrieRevertCaching {
     /// In the changeset cache the engine shares, until the range's start block is evicted.
     Shared,
@@ -952,6 +959,8 @@ enum TrieRevertCaching {
     Disabled,
     /// In the cache's bounded set of recently used ranges.
     Bounded,
+    /// Already taken from the bounded set, so none are computed.
+    Pinned(Arc<TrieUpdatesSorted>),
 }
 
 /// The in-memory blocks an [`OverlayBuilder`] resolves block hashes against.

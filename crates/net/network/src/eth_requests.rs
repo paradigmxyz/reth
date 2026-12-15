@@ -38,8 +38,8 @@ use reth_network_peers::PeerId;
 use reth_primitives_traits::Block;
 use reth_storage_api::{
     errors::provider::ProviderResult, BalProvider, BlockReader, BytecodeReader,
-    GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
-    StateRangeProviderFactory,
+    GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, RebuiltStateRange,
+    StateProviderFactory, StateRangeProvider, StateRangeProviderFactory,
 };
 use reth_transaction_pool::{
     blobstore::BlobStoreError, pool::MAX_SIDECAR_BLOBS_SERVE, BlobStore, TransactionPool,
@@ -1098,37 +1098,32 @@ impl StateRangeRequest {
         &self,
         client: &impl StateRangeProviderFactory,
     ) -> ProviderResult<Option<SnapResponse>> {
-        if client.state_range_rebuild_required(self.root_hash())? {
-            return Ok(None)
-        }
+        let state = match client.rebuilt_state_range_provider(self.root_hash())? {
+            RebuiltStateRange::View(state) => state,
+            RebuiltStateRange::RebuildRequired => return Ok(None),
+            RebuiltStateRange::Unavailable => return Ok(Some(self.empty_response())),
+        };
         Ok(Some(match self {
             Self::Account(req) => {
-                SnapResponse::AccountRange(Self::serve_account_range(client, req)?)
+                SnapResponse::AccountRange(Self::serve_account_range(&*state, req)?)
             }
             Self::Storage(req) => {
-                SnapResponse::StorageRanges(Self::serve_storage_ranges(client, req)?)
+                SnapResponse::StorageRanges(Self::serve_storage_ranges(&*state, req)?)
             }
         }))
     }
 
-    /// Serves a `GetAccountRange` request via [`StateRangeProviderFactory`].
+    /// Serves a `GetAccountRange` request from `state`.
     ///
     /// Fails the request if a storage root or proof becomes unavailable after the range lookup.
     /// Proves the boundary between `starting_hash` and the last returned account, per snap/2's
     /// boundary-proof requirement, unless the range is a zero-origin range that exhausted the
     /// trie, in which case no proof is needed.
     fn serve_account_range(
-        client: &impl StateRangeProviderFactory,
+        state: &dyn StateRangeProvider,
         req: &GetAccountRangeMessage,
     ) -> ProviderResult<AccountRangeMessage> {
-        let empty = AccountRangeMessage {
-            request_id: req.request_id,
-            accounts: Vec::new(),
-            proof: Vec::new(),
-        };
-
         let response_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);
-        let Some(state) = client.state_range_provider(req.root_hash)? else { return Ok(empty) };
         let RangeResponse { items: accounts, end } =
             state.account_range(req.starting_hash, req.limit_hash, response_bytes)?;
 
@@ -1151,7 +1146,7 @@ impl StateRangeRequest {
         Ok(AccountRangeMessage { request_id: req.request_id, accounts: account_data, proof })
     }
 
-    /// Serves a `GetStorageRanges` request via [`StateRangeProviderFactory`].
+    /// Serves a `GetStorageRanges` request from `state`.
     ///
     /// `starting_hash`/`limit_hash` apply only to the first account. An account unavailable at
     /// this root makes the whole response empty, rather than skipping it and shifting later
@@ -1159,7 +1154,7 @@ impl StateRangeRequest {
     /// complete, zero-origin range. A repeated account reuses its earlier range instead of being
     /// looked up again.
     fn serve_storage_ranges(
-        client: &impl StateRangeProviderFactory,
+        state: &dyn StateRangeProvider,
         req: &GetStorageRangesMessage,
     ) -> ProviderResult<StorageRangesMessage> {
         let empty = StorageRangesMessage {
@@ -1167,7 +1162,6 @@ impl StateRangeRequest {
             slots: Vec::new(),
             proof: Vec::new(),
         };
-        let Some(state) = client.state_range_provider(req.root_hash)? else { return Ok(empty) };
         let mut slots: Vec<Vec<StorageData>> = Vec::new();
         let mut proof = Vec::new();
         let mut remaining_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);

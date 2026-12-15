@@ -448,17 +448,14 @@ impl ChangesetCache {
         Ok(accumulated_reverts)
     }
 
-    /// Returns whether the bounded set holds the reverts of `range`, which ends at `finish`.
-    pub(crate) fn contains_bounded_range(
+    /// Returns the reverts of `range`, which ends at `finish`, if the bounded set holds them.
+    pub(crate) fn bounded_range(
         &self,
         range: &RangeInclusive<BlockNumber>,
         finish: BlockNumHash,
-    ) -> bool {
-        self.bounded_ranges.lock().ranges.contains(&ChangesetRangeKey::new(
-            *range.start(),
-            *range.end(),
-            finish.hash,
-        ))
+    ) -> Option<Arc<TrieUpdatesSorted>> {
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
+        self.bounded_ranges.lock().ranges.get(&key).cloned()
     }
 
     /// Like [`Self::get_or_compute_range`] for a `range` ending at `finish`, but retains the
@@ -2014,6 +2011,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rebuilt, cold);
+
+        // A builder pins the retained reverts, so its overlay computes none once they're evicted.
+        let builder = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .with_bounded_trie_revert_caching()
+            .with_retained_trie_reverts(&after)
+            .unwrap()
+            .expect("retained reverts must be pinned");
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
+        assert!(cache.bounded_ranges.lock().ranges.is_empty());
+        assert!(manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .with_bounded_trie_revert_caching()
+            .with_retained_trie_reverts(&after)
+            .unwrap()
+            .is_none());
     }
 
     // The bounded ranges evict the least recently used ones until the newest fits in the node
