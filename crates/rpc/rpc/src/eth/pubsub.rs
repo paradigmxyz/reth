@@ -903,7 +903,8 @@ mod tests {
         let (syncing_id, mut syncing) = subscribe(&module, r#"["syncing"]"#).await;
         let (logs_id, mut logs) = subscribe(&module, r#"["logs"]"#).await;
         let (receipts_id, mut receipts) = subscribe(&module, &params).await;
-        assert_eq!(feed_subscribers(feed), Some(3));
+        let (heads_id, _heads) = subscribe(&module, r#"["newHeads"]"#).await;
+        assert_eq!(feed_subscribers(feed), Some(4));
         let producer = feed.sender.lock().clone().unwrap();
 
         assert_eq!(
@@ -918,10 +919,26 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["transactionHash"], serde_json::json!(hash));
 
-        for id in [syncing_id, logs_id, receipts_id] {
+        for id in [syncing_id, logs_id, receipts_id, heads_id] {
             unsubscribe(&module, &id).await;
         }
         wait_until_stopped(&producer).await;
+    }
+
+    #[reth_concurrency::test]
+    async fn canonical_feed_attaches_before_returning() {
+        let (provider, mut writer) = test_provider();
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api = EthApiBuilder::new(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .build();
+
+        // Committed before the producer task could run.
+        let mut notifications = api.rpc_canonical_state_stream();
+        commit(&mut writer, chain_with_logs(1));
+        reth_concurrency::_async::time::timeout(TIMEOUT, notifications.next())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[reth_concurrency::test]

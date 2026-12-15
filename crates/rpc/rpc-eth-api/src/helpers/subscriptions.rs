@@ -163,7 +163,8 @@ pub trait EthSubscriptions:
     /// Returns the canonical state stream for pubsub.
     ///
     /// Implementations can share an upstream listener across subscriptions. The listener must be
-    /// attached before this method returns so it can receive updates before the first poll.
+    /// attached before this method returns so it can receive updates before the first poll. A type
+    /// that wraps another implementation forwards to it to keep its shared listener.
     fn rpc_canonical_state_stream(&self) -> CanonStateNotificationStream<Self::Primitives> {
         self.provider().canonical_state_stream()
     }
