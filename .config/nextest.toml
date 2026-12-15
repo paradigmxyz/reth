@@ -48,6 +48,7 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
     test(=tests::queued_proven_renewal_supersedes_wrong_port) or
@@ -247,7 +248,9 @@ not (
     test(=session::tests::incoming_hello_with_spoofed_identity_is_rejected) or
     test(=session::tests::matching_identity_establishes_session) or
     test(=session::tests::outgoing_hello_with_spoofed_identity_is_rejected) or
+    test(=session::tests::rejected_inbound_disconnect_uses_frame_size_width) or
     test(=session::tests::silent_rejected_inbound_releases_disconnect_slot) or
+    test(=session::tests::wide_frame_size_carries_frame_over_16_mib) or
     test(=transactions::blob::fetcher::tests::refetch_deadline_wakes_idle_transaction_manager) or
     test(=transactions::test_harness::tests::broadcasts_cannot_starve_announced_transactions) or
     test(=transactions::test_harness::tests::broadcasts_leave_import_bytes_for_fetched_transactions) or
