@@ -5937,7 +5937,22 @@ dependencies = [
 [[package]]
 name = "librocksdb-sys"
 version = "0.17.3+10.4.2"
-source = "git+https://github.com/paradigmxyz/rocksdb?rev=d2d13bfb7df466c00e88195e0e487402f36b2d15#d2d13bfb7df466c00e88195e0e487402f36b2d15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cef2a00ee60fe526157c9023edab23943fae1ce2ab6f4abb2a807c1746835de9"
+dependencies = [
+ "bindgen",
+ "bzip2-sys",
+ "cc",
+ "libc",
+ "libz-sys",
+ "lz4-sys",
+ "zstd-sys",
+]
+
+[[package]]
+name = "librocksdb-sys"
+version = "0.17.3+10.4.2"
+source = "git+https://github.com/paradigmxyz/rust-rocksdb?rev=8ce1adc5994df1838d17ae5472997f808648405d#8ce1adc5994df1838d17ae5472997f808648405d"
 dependencies = [
  "bindgen",
  "bzip2-sys",
@@ -10061,7 +10076,8 @@ dependencies = [
  "reth-testing-utils",
  "reth-trie",
  "reth-trie-db",
- "rocksdb",
+ "rocksdb 0.24.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rocksdb 0.24.0 (git+https://github.com/paradigmxyz/rust-rocksdb?rev=8ce1adc5994df1838d17ae5472997f808648405d)",
  "smallvec",
  "strum 0.27.2",
  "tempfile",
@@ -11195,10 +11211,20 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.24.0"
-source = "git+https://github.com/paradigmxyz/rocksdb?rev=d2d13bfb7df466c00e88195e0e487402f36b2d15#d2d13bfb7df466c00e88195e0e487402f36b2d15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
 dependencies = [
  "libc",
- "librocksdb-sys",
+ "librocksdb-sys 0.17.3+10.4.2 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "rocksdb"
+version = "0.24.0"
+source = "git+https://github.com/paradigmxyz/rust-rocksdb?rev=8ce1adc5994df1838d17ae5472997f808648405d#8ce1adc5994df1838d17ae5472997f808648405d"
+dependencies = [
+ "libc",
+ "librocksdb-sys 0.17.3+10.4.2 (git+https://github.com/paradigmxyz/rust-rocksdb?rev=8ce1adc5994df1838d17ae5472997f808648405d)",
 ]
 
 [[package]]
