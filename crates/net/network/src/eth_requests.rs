@@ -767,7 +767,7 @@ where
 /// at most [`STATE_RANGE_REQUEST_QUEUE_TIMEOUT`].
 ///
 /// A request whose root must be rebuilt first, which takes seconds, waits outside the slots while
-/// the root is rebuilt on its own task, one at a time, and is then admitted like a new request.
+/// the root is rebuilt on its own task, one at a time, and is then queued like a new request.
 #[derive(Debug, Default)]
 struct StateRangeRequests {
     /// Requests being served on blocking tasks, with their peer. A task returns its request if the
@@ -803,7 +803,13 @@ impl StateRangeRequests {
         if self.can_start(incoming.peer_id) {
             return self.spawn(incoming, client)
         }
+        self.enqueue(incoming, metrics);
+    }
 
+    /// Queues `incoming` behind the requests already waiting for a slot.
+    ///
+    /// Answers it empty if the queue is full or its peer already holds a place in it.
+    fn enqueue(&mut self, incoming: IncomingStateRangeRequest, metrics: &EthRequestHandlerMetrics) {
         self.remove_stale(metrics);
         if self.queue.len() >= MAX_QUEUED_STATE_RANGE_REQUESTS ||
             self.queue.iter().any(|queued| queued.peer_id == incoming.peer_id)
@@ -897,7 +903,8 @@ impl StateRangeRequests {
     /// Frees the finished rebuild and starts the next one, registering `cx` to be woken when it
     /// finishes.
     ///
-    /// Its waiting requests are admitted like new ones, or answered empty if it failed.
+    /// Its waiting requests are queued like new ones that find no free slot, or answered empty if
+    /// it failed.
     fn poll_rebuild<C>(
         &mut self,
         cx: &mut Context<'_>,
@@ -917,10 +924,10 @@ impl StateRangeRequests {
                 // The queue timeout restarts here, as a rebuild outlasts it.
                 let waiting = self.rebuilds.pop_front().map(|(_, waiting)| waiting);
                 for incoming in waiting.into_iter().flatten() {
+                    // Queued rather than started, so older queued requests take free slots first.
                     if rebuilt {
-                        self.admit(
+                        self.enqueue(
                             IncomingStateRangeRequest { received: Instant::now(), ..incoming },
-                            client,
                             metrics,
                         );
                     } else {
@@ -2068,7 +2075,7 @@ mod tests {
             .all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
         assert_eq!(provider.snap_state_range_resolutions(), 0);
 
-        // A request released by its rebuild is admitted like a new one, so the full queue turns it
+        // A request released by its rebuild is queued like a new one, so the full queue turns it
         // away instead of letting it jump ahead of the queued requests.
         let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
             unreachable!("fixture is an account range request")
@@ -2264,6 +2271,46 @@ mod tests {
         assert_eq!(
             requests.rebuilds.iter().map(|(root, _)| *root).collect::<Vec<_>>(),
             [1, 3, 0xfe].map(B256::repeat_byte)
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn released_rebuild_waiters_queue_behind_older_requests() {
+        let mut requests = StateRangeRequests::default();
+        let metrics = EthRequestHandlerMetrics::default();
+        let incoming = |peer: u8| {
+            let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
+                unreachable!("fixture is an account range request")
+            };
+            let (response, rx) = oneshot::channel();
+            let request = IncomingStateRangeRequest {
+                peer_id: PeerId::repeat_byte(peer),
+                request: StateRangeRequest::Account(request),
+                response,
+                received: Instant::now(),
+            };
+            (request, rx)
+        };
+        // A slot is free and a request still waits in the queue when the rebuild finishes.
+        let (queued, _queued) = incoming(1);
+        requests.queue.push_back(queued);
+        let (released, _released) = incoming(2);
+        requests.rebuilds.push_back((B256::ZERO, vec![released]));
+        let rebuild = reth_concurrency::_async::spawn(async { true });
+        while !rebuild.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        requests.rebuild = Some(rebuild);
+
+        std::future::poll_fn(|cx| {
+            requests.poll_rebuild(cx, &MockEthProvider::default(), &metrics);
+            Poll::Ready(())
+        })
+        .await;
+        assert!(requests.tasks.is_empty());
+        assert_eq!(
+            requests.queue.iter().map(|queued| queued.peer_id).collect::<Vec<_>>(),
+            [PeerId::repeat_byte(1), PeerId::repeat_byte(2)]
         );
     }
 
