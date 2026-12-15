@@ -462,10 +462,48 @@ fn fill_proof_pings(net: &mut Net, node: usize) {
         net.nodes[node].service.start_request(
             net.now,
             contact,
-            RequestKind::Ping { callback: None, capped: true },
+            RequestKind::Ping { callback: None, provoked_by: Some(Ipv4Addr::LOCALHOST.into()) },
         );
     }
     net.run();
+}
+
+/// Returns a net of dual-stack node 0 and one node on each of the IPv4 addresses `ips`, each of
+/// which contacted node 0. Their records prefer an IPv6 socket nobody listens on, each in another
+/// subnet, so that the proof pings of node 0 stay in flight.
+fn net_with_unanswered_proof_pings(ips: &[[u8; 4]]) -> Net {
+    let mut nodes = vec![TestNode::dual_stack(30001)];
+    for (i, ip) in ips.iter().enumerate() {
+        let key = SecretKey::new(&mut rand::rng());
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::from(*ip))
+            .udp4(30303)
+            .ip6(Ipv6Addr::new(0x2001, 0xdb8, i as u16, 0, 0, 0, 0, 1))
+            .udp6(30303)
+            .build(&key)
+            .unwrap();
+        nodes.push(TestNode::with_enr(key, enr, v4(*ip), false));
+    }
+    let mut net = Net::with_nodes(nodes);
+    for i in 1..=ips.len() {
+        let _ = net.ping(i, 0).try_recv().unwrap().unwrap();
+    }
+    net
+}
+
+/// Returns the addresses of the nodes that provoked the proof pings `node` has in flight, sorted.
+fn provoked_proof_pings(node: &TestNode) -> Vec<IpAddr> {
+    let mut provoked = node
+        .service
+        .requests
+        .values()
+        .filter_map(|request| match request.kind {
+            RequestKind::Ping { provoked_by, .. } => provoked_by,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    provoked.sort();
+    provoked
 }
 
 /// Returns a net of two dual-stack nodes, node 1's id and its IPv4 and IPv6 sockets. Node 0 holds a
@@ -1349,6 +1387,30 @@ fn proof_pings_are_capped() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn proof_pings_are_limited_per_subnet() {
+    let net =
+        net_with_unanswered_proof_pings(&[[8, 8, 8, 1], [8, 8, 8, 2], [8, 8, 8, 3], [8, 8, 9, 1]]);
+
+    // The pings go to IPv6 sockets of different subnets, but count for the subnet the nodes
+    // contacted us from.
+    assert_eq!(
+        provoked_proof_pings(&net.nodes[0]),
+        [IpAddr::from([8, 8, 8, 1]), IpAddr::from([8, 8, 8, 2]), IpAddr::from([8, 8, 9, 1]),]
+    );
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn proof_pings_of_the_local_network_are_not_limited_per_subnet() {
+    let net = net_with_unanswered_proof_pings(&[[10, 0, 0, 1], [10, 0, 0, 2], [10, 0, 0, 3]]);
+    assert_eq!(
+        provoked_proof_pings(&net.nodes[0]),
+        [IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]), IpAddr::from([10, 0, 0, 3])]
+    );
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
@@ -1408,7 +1470,7 @@ fn dual_stack_proof_ping_after_a_proof_ping_is_capped() {
     net.nodes[0].service.start_request(
         net.now,
         contact,
-        RequestKind::Ping { callback: None, capped: true },
+        RequestKind::Ping { callback: None, provoked_by: Some(Ipv4Addr::LOCALHOST.into()) },
     );
     net.run();
     assert_eq!(net.nodes[0].table_status(id), None);

@@ -76,11 +76,18 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of capped proof pings in flight. A proof ping lets a node that is not a connected
-/// member prove its endpoint, after it contacted us or answered from its other socket. Nodes
-/// beyond the cap are not pinged, so that a flood of handshakes leaves the request slots to
-/// lookups and table pings.
+/// Maximum number of provoked proof pings in flight. A proof ping lets a node that is not a
+/// connected member prove its endpoint, and it is provoked if the node made us send it, by
+/// contacting us or by answering from its other socket. Nodes beyond the cap are not pinged, so
+/// that a flood of handshakes leaves the request slots to lookups and table pings.
 pub(crate) const MAX_PROOF_PINGS: usize = 64;
+
+/// Maximum number of provoked proof pings in flight for nodes of one subnet, see [`same_subnet`],
+/// so that one host with many node ids cannot use up [`MAX_PROOF_PINGS`]. The subnet is that of
+/// the address the node made us send the ping from, not of the socket the ping goes to, which in
+/// dual-stack mode is whatever its record claims. Local network addresses are not limited, see
+/// [`is_local_network`].
+pub(crate) const MAX_PROOF_PINGS_PER_SUBNET: usize = 2;
 
 /// Maximum number of requests waiting for the handshake with one node.
 pub(crate) const MAX_QUEUED_REQUESTS: usize = 16;
@@ -320,7 +327,11 @@ impl Service {
         match command {
             Command::Ping { enr, callback } => match Contact::from_enr(self.ip_mode, enr) {
                 Some(contact) => {
-                    self.start_request(now, contact, RequestKind::Ping { callback, capped: false });
+                    self.start_request(
+                        now,
+                        contact,
+                        RequestKind::Ping { callback, provoked_by: None },
+                    );
                 }
                 None => respond(callback, Err(RequestError::NotContactable)),
             },
@@ -909,7 +920,7 @@ impl Service {
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
             // A node that keeps handshaking gets one ping, not one per handshake.
-            self.start_proof_ping(now, contact, true);
+            self.start_proof_ping(now, contact, Some(key.1.ip()));
         }
     }
 
@@ -947,7 +958,7 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_proof_ping(now, contact, capped);
+                self.start_proof_ping(now, contact, capped.then_some(key.1.ip()));
             }
             return
         }
@@ -1400,25 +1411,38 @@ impl Service {
             .and_then(|bucket| bucket.get(key))
             .map(|node| node.value.clone());
         if let Some(contact) = enr.and_then(|enr| Contact::from_enr(self.ip_mode, enr)) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, capped: false });
+            self.start_request(
+                now,
+                contact,
+                RequestKind::Ping { callback: None, provoked_by: None },
+            );
         }
     }
 
     /// Pings a node that is not a connected member so that it can prove the socket requests to
     /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well. A `capped` ping is also skipped if [`MAX_PROOF_PINGS`] of them are in flight. Only
-    /// the ping to a node whose record the application asked for is not capped, because nothing
-    /// asks for that record again.
-    fn start_proof_ping(&mut self, now: Instant, contact: Contact, capped: bool) {
-        let mut capped_pings = 0;
+    /// as well. `provoked_by` is the address of the node if it made us send the ping: such a ping
+    /// is also skipped if [`MAX_PROOF_PINGS`] of them are in flight, or
+    /// [`MAX_PROOF_PINGS_PER_SUBNET`] for nodes of its subnet. Only the ping to a node whose
+    /// record the application asked for is not provoked, because nothing asks for that record
+    /// again.
+    fn start_proof_ping(&mut self, now: Instant, contact: Contact, provoked_by: Option<IpAddr>) {
         let mut asked = false;
+        let mut provoked = 0;
+        let mut in_subnet = 0;
         for request in self.requests.values() {
             asked |= request.contact.key() == contact.key();
-            capped_pings +=
-                usize::from(matches!(request.kind, RequestKind::Ping { capped: true, .. }));
+            if let RequestKind::Ping { provoked_by: Some(other), .. } = request.kind {
+                provoked += 1;
+                in_subnet += usize::from(provoked_by.is_some_and(|ip| same_subnet(ip, other)));
+            }
         }
-        if !asked && (!capped || capped_pings < MAX_PROOF_PINGS) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, capped });
+        let has_room = provoked_by.is_none_or(|ip| {
+            provoked < MAX_PROOF_PINGS &&
+                (in_subnet < MAX_PROOF_PINGS_PER_SUBNET || is_local_network(ip))
+        });
+        if !asked && has_room {
+            self.start_request(now, contact, RequestKind::Ping { callback: None, provoked_by });
         }
     }
 
@@ -1859,8 +1883,10 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
-        /// Whether the ping is a proof ping that counts against [`MAX_PROOF_PINGS`].
-        capped: bool,
+        /// Address of the node if it made us send the ping, by contacting us or by answering from
+        /// its other socket. Such a ping counts against [`MAX_PROOF_PINGS`] and
+        /// [`MAX_PROOF_PINGS_PER_SUBNET`].
+        provoked_by: Option<IpAddr>,
     },
     FindNode {
         distances: Distances,
@@ -1923,12 +1949,10 @@ pub(crate) const fn canonical(socket: SocketAddr) -> SocketAddr {
 /// [`MAX_NODES_PER_SUBNET_BUCKET`] other members of its bucket and fewer than
 /// [`MAX_NODES_PER_SUBNET_TABLE`] other members of the table share its subnet.
 ///
-/// A subnet is an IPv4 /24 or an IPv6 /48. Members count with the address the local node contacts
+/// Subnets are those of [`same_subnet`]. Members count with the address the local node contacts
 /// their record at, see [`IpMode::get_contactable_addr`], and are told apart by node id, so the
-/// node's own entry, whatever its record, never counts against it. Loopback, private and
-/// link-local IPv4 addresses and loopback, unique local and link-local IPv6 addresses are not
-/// restricted: only a node on the local network can prove such an address, and local devnets put
-/// all their nodes in one subnet.
+/// node's own entry, whatever its record, never counts against it. Addresses of the local network,
+/// see [`is_local_network`], are not restricted.
 ///
 /// Reads no clock and takes no lock: callers hold the table lock across the check and the
 /// mutation it guards.
@@ -1938,28 +1962,14 @@ pub(crate) fn subnet_has_room(
     key: &Key<NodeId>,
     ip: IpAddr,
 ) -> bool {
-    let local = match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    };
-    if local {
+    if is_local_network(ip) {
         return true
     }
     let in_subnet = |node: &&Node<NodeId, Enr<SecretKey>>| {
         node.key != *key &&
-            ip_mode.get_contactable_addr(&node.value).is_some_and(|other| {
-                match (ip, other.ip()) {
-                    (IpAddr::V4(ip), IpAddr::V4(other)) => {
-                        ip.octets().get(..IPV4_SUBNET_PREFIX_BYTES) ==
-                            other.octets().get(..IPV4_SUBNET_PREFIX_BYTES)
-                    }
-                    (IpAddr::V6(ip), IpAddr::V6(other)) => {
-                        ip.octets().get(..IPV6_SUBNET_PREFIX_BYTES) ==
-                            other.octets().get(..IPV6_SUBNET_PREFIX_BYTES)
-                    }
-                    _ => false,
-                }
-            })
+            ip_mode
+                .get_contactable_addr(&node.value)
+                .is_some_and(|other| same_subnet(ip, other.ip()))
     };
     kbuckets.get_bucket(key).is_none_or(|bucket| {
         bucket.iter().filter(in_subnet).take(MAX_NODES_PER_SUBNET_BUCKET).count() <
@@ -1971,6 +1981,30 @@ pub(crate) fn subnet_has_room(
         .take(MAX_NODES_PER_SUBNET_TABLE)
         .count() <
         MAX_NODES_PER_SUBNET_TABLE
+}
+
+/// Returns `true` for an address of the local network, which the subnet limits do not restrict: a
+/// loopback, private or link-local IPv4 address or a loopback, unique local or link-local IPv6
+/// address. Only a node on the local network can use such an address, and local devnets put all
+/// their nodes in one subnet.
+fn is_local_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// Returns `true` if both addresses are in one subnet: an IPv4 /24 or an IPv6 /48.
+fn same_subnet(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            a.octets().get(..IPV4_SUBNET_PREFIX_BYTES) == b.octets().get(..IPV4_SUBNET_PREFIX_BYTES)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            a.octets().get(..IPV6_SUBNET_PREFIX_BYTES) == b.octets().get(..IPV6_SUBNET_PREFIX_BYTES)
+        }
+        _ => false,
+    }
 }
 
 /// Returns the unexpired session for `key`, removing an expired one and updating the
