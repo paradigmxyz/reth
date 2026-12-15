@@ -393,7 +393,8 @@ impl Service {
             let mut kbuckets = self.shared.kbuckets.write();
             let mut applied = kbuckets.apply_pending(now);
             // Inserts and record updates since a node became pending may have filled its subnet.
-            // The member it evicted stays evicted.
+            // The member it evicted stays evicted: it was disconnected and has not answered since,
+            // so its slot is better left free than held by a silent node.
             applied.retain(|applied| {
                 let key = &applied.inserted;
                 let has_room = kbuckets
