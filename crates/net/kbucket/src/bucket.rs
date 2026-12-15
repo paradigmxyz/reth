@@ -147,7 +147,8 @@ impl<TNodeId, TVal> KBucket<TNodeId, TVal> {
         if let Some(direction) = direction {
             node.status.direction = direction;
         }
-        // The member the pending node would replace proved it is alive.
+        // The member the pending node would replace proved it is alive. The bucket reads no
+        // clock, so a pending node that is due but not applied yet is dropped as well.
         if pos == 0 && node.status.is_connected() {
             self.pending = None;
         }
@@ -298,7 +299,8 @@ pub enum BucketInsertResult<TNodeId> {
     Pending {
         /// The least-recently connected disconnected member the pending node will replace.
         ///
-        /// Updating it to connected before the timeout keeps it and drops the pending node.
+        /// Updating it to connected before the pending node is applied keeps it and drops the
+        /// pending node, even if the timeout has elapsed by then.
         disconnected: Key<TNodeId>,
     },
     /// The bucket is full and the node cannot become pending: it is disconnected, every member is

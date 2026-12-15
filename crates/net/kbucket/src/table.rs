@@ -220,7 +220,8 @@ pub enum InsertResult<TNodeId> {
     Pending {
         /// The least-recently connected disconnected member the pending node will replace.
         ///
-        /// Updating it to connected before the timeout keeps it and drops the pending node.
+        /// Updating it to connected before the pending node is applied keeps it and drops the
+        /// pending node, even if the timeout has elapsed by then.
         disconnected: Key<TNodeId>,
     },
     /// The node existed and only its status changed.
