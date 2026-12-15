@@ -909,12 +909,12 @@ impl Service {
             !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
-            // The answer to a request that is already pending proves the node as well, and a node
-            // that keeps handshaking gets one ping, not one per handshake.
+            // The answer to a request that is already pending to that socket proves the node as
+            // well, and a node that keeps handshaking gets one ping, not one per handshake.
             let mut liveness_pings = 0;
             let mut asked = false;
             for request in self.requests.values() {
-                asked |= request.contact.node_id == key.0;
+                asked |= request.contact.key() == contact.key();
                 liveness_pings +=
                     usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
             }

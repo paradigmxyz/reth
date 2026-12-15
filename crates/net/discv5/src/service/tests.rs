@@ -1271,6 +1271,21 @@ fn incoming_node_with_a_pending_request_is_not_pinged() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn incoming_node_is_pinged_despite_a_request_to_its_old_socket() {
+    let mut net = Net::new(2);
+    // Node 0 asks the socket a cached record of node 1 advertises, where nobody listens.
+    let old_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 40000));
+    let old = record_at(&net.nodes[1].key, old_addr);
+    net.command(0, Command::Ping { enr: old, callback: None });
+
+    // Node 1 contacts node 0 from its real socket, which still has to prove itself.
+    let _incoming = net.ping(1, 0);
+    assert_eq!(net.labels(0, 1), ["WHOAREYOU", "PONG", "PING"]);
+    assert!(net.nodes[0].table_status(net.nodes[1].id()).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn liveness_pings_are_capped() {
     let mut net = Net::new(3);
     for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
