@@ -639,8 +639,9 @@ where
         request: StateRangeRequest,
         response: oneshot::Sender<RequestResult<SnapResponse>>,
     ) {
+        let received = Instant::now();
         let incoming =
-            IncomingStateRangeRequest { peer_id, request, response, received: Instant::now() };
+            IncomingStateRangeRequest { peer_id, request, response, received, queued: received };
         self.state_range_requests.admit(incoming, &self.client, &self.metrics);
     }
 
@@ -947,10 +948,8 @@ impl StateRangeRequests {
                 for incoming in std::mem::take(waiting) {
                     if rebuilt && !incoming.rebuild_timed_out() {
                         // The queue timeout restarts here, as a rebuild outlasts it.
-                        released.push(IncomingStateRangeRequest {
-                            received: Instant::now(),
-                            ..incoming
-                        });
+                        released
+                            .push(IncomingStateRangeRequest { queued: Instant::now(), ..incoming });
                     } else {
                         incoming.reply_empty(metrics);
                     }
@@ -992,7 +991,7 @@ impl StateRangeRequests {
             let queued = &self.queue[index];
             if queued.response.is_closed() {
                 self.queue.remove(index);
-            } else if queued.received.elapsed() < STATE_RANGE_REQUEST_QUEUE_TIMEOUT {
+            } else if queued.queued.elapsed() < STATE_RANGE_REQUEST_QUEUE_TIMEOUT {
                 index += 1;
             } else if let Some(incoming) = self.queue.remove(index) {
                 debug!(
@@ -1066,7 +1065,7 @@ impl StateRangeRequests {
             self.queue_timeout = None;
             return false
         };
-        let deadline = oldest.received + STATE_RANGE_REQUEST_QUEUE_TIMEOUT;
+        let deadline = oldest.queued + STATE_RANGE_REQUEST_QUEUE_TIMEOUT;
         let timeout = self.queue_timeout.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
         timeout.as_mut().reset(deadline);
         timeout.as_mut().poll(cx).is_ready()
@@ -1082,8 +1081,11 @@ struct IncomingStateRangeRequest {
     request: StateRangeRequest,
     /// Channel the response is sent on.
     response: oneshot::Sender<RequestResult<SnapResponse>>,
-    /// When the request arrived, or left the rebuild queue, which bounds how long it may wait.
+    /// When the request arrived, which bounds how long it may wait on rebuilds.
     received: Instant,
+    /// When the request arrived or its root was rebuilt, which bounds how long it may wait in the
+    /// queue.
+    queued: Instant,
 }
 
 impl IncomingStateRangeRequest {
@@ -2001,8 +2003,8 @@ mod tests {
             peer_id: PeerId::repeat_byte(0x81),
             request: StateRangeRequest::Account(request),
             response,
-            received: Instant::now() + Duration::from_millis(50) -
-                STATE_RANGE_REQUEST_QUEUE_TIMEOUT,
+            received: Instant::now(),
+            queued: Instant::now() + Duration::from_millis(50) - STATE_RANGE_REQUEST_QUEUE_TIMEOUT,
         });
 
         // Only the queue is polled, so nothing but its timeout can wake this task before the wait
@@ -2124,6 +2126,7 @@ mod tests {
                 request: StateRangeRequest::Account(request),
                 response,
                 received: Instant::now(),
+                queued: Instant::now(),
             }],
         ));
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
@@ -2169,6 +2172,7 @@ mod tests {
                 request: StateRangeRequest::Account(request),
                 response,
                 received: Instant::now(),
+                queued: Instant::now(),
             }],
             rebuild,
         ));
@@ -2338,6 +2342,7 @@ mod tests {
                     request: StateRangeRequest::Account(request),
                     response,
                     received: Instant::now(),
+                    queued: Instant::now(),
                 },
                 &metrics,
             );
@@ -2400,10 +2405,14 @@ mod tests {
                 request: StateRangeRequest::Account(request),
                 response,
                 received: Instant::now(),
+                queued: Instant::now(),
             };
             (request, rx)
         };
+        // A released request keeps its arrival time, so waiting on a later rebuild stays bounded.
         let (released, _released) = incoming(2);
+        let arrived = Instant::now() - Duration::from_secs(1);
+        let released = IncomingStateRangeRequest { received: arrived, ..released };
         // A waiter that outlasted its rebuild deadline is answered empty instead.
         let expired = |peer| {
             let (request, rx) = incoming(peer);
@@ -2447,6 +2456,7 @@ mod tests {
             released.iter().map(|incoming| incoming.peer_id).collect::<Vec<_>>(),
             [2, 4].map(PeerId::repeat_byte)
         );
+        assert_eq!(released[0].received, arrived);
         assert_eq!(provider.snap_state_rebuilds(), [live]);
         assert_eq!(late_rx.try_recv(), Ok(Ok(empty_account_range())));
         assert_eq!(outlasting_rx.try_recv(), Ok(Ok(empty_account_range())));
