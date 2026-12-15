@@ -2011,6 +2011,13 @@ mod tests {
             cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             vec![ChangesetRangeKey::new(1, 3, finish.hash)]
         );
+        // The next request for the range is served from the bounded set as is.
+        let repeated = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&repeated, &extended));
 
         // A retained range ending at a block that is no longer canonical is not extended.
         let mut bounded_ranges = cache.bounded_ranges.lock();
