@@ -34,8 +34,7 @@ pub(crate) type QueryId = u64;
 pub(crate) struct Query {
     /// The lookup target.
     target: Key<NodeId>,
-    /// Candidates by increasing distance to the target, at most [`MAX_QUERY_PEERS`] unless more
-    /// are being asked.
+    /// Candidates by increasing distance to the target, at most [`MAX_QUERY_PEERS`].
     peers: Vec<QueryPeer>,
     /// Receives the result.
     callback: oneshot::Sender<Result<Vec<Enr<SecretKey>>, RequestError>>,
@@ -133,8 +132,8 @@ impl Query {
         }
     }
 
-    /// Inserts new candidates in distance order, keeping the closest [`MAX_QUERY_PEERS`] and the
-    /// candidates being asked.
+    /// Inserts new candidates in distance order. Beyond [`MAX_QUERY_PEERS`] the farthest
+    /// candidate that is not being asked is dropped.
     fn add_peers(&mut self, records: impl IntoIterator<Item = Enr<SecretKey>>) {
         for enr in records {
             let distance = kbucket_key(enr.node_id()).distance(&self.target);
