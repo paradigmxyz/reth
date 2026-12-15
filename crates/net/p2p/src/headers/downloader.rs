@@ -26,18 +26,18 @@ pub trait HeaderDownloader:
     ///
     /// See also [`HeaderDownloader::update_sync_target`] and
     /// [`HeaderDownloader::update_local_head`]
-    fn update_sync_gap(&mut self, head: SealedHeader<Self::Header>, target: SyncTarget) {
+    fn update_sync_gap(&mut self, head: SealedHeader<Self::Header>, tip: B256) {
         self.update_local_head(head);
-        self.update_sync_target(target);
+        self.update_sync_target(tip);
     }
 
     /// Updates the block number of the local database
     fn update_local_head(&mut self, head: SealedHeader<Self::Header>);
 
-    /// Updates the target we want to sync to.
+    /// Updates the tip we want to sync to _inclusively_, the upper end of the gap `(head...tip]`.
     ///
     /// Once the target moves to a new tip, no result for the old one is returned, including errors.
-    fn update_sync_target(&mut self, target: SyncTarget);
+    fn update_sync_target(&mut self, tip: B256);
 
     /// Sets the headers batch size that the Stream should return.
     fn set_batch_size(&mut self, limit: usize);
@@ -50,42 +50,21 @@ pub trait HeaderDownloader:
     }
 }
 
-/// Specifies the target to sync for [`HeaderDownloader::update_sync_target`]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum SyncTarget {
-    /// This represents a range missing headers in the form of `(head,..`
-    ///
-    /// Sync _inclusively_ to the given block hash.
-    ///
-    /// This target specifies the upper end of the sync gap `(head...tip]`
-    Tip(B256),
-}
-
-// === impl SyncTarget ===
-
-impl SyncTarget {
-    /// Returns the tip to sync to _inclusively_.
-    pub const fn tip(&self) -> B256 {
-        let Self::Tip(tip) = self;
-        *tip
-    }
-}
-
 /// Represents a gap to sync: from `local_head` to `target`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderSyncGap<H: Sealable = Header> {
     /// The local head block. Represents lower bound of sync range.
     pub local_head: SealedHeader<H>,
 
-    /// The sync target. Represents upper bound of sync range.
-    pub target: SyncTarget,
+    /// The tip to sync to _inclusively_. Represents upper bound of sync range.
+    pub target: B256,
 }
 
 impl<H: BlockHeader + Sealable> HeaderSyncGap<H> {
     /// Returns `true` if the gap from the head to the target was closed
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.local_head.hash() == self.target.tip()
+        self.local_head.hash() == self.target
     }
 }
 
