@@ -379,7 +379,7 @@ impl Discv5 {
         let metrics = &self.inner.metrics;
         metrics.discovered_peers_advertised_networks.increment_once_by_network_type(enr);
 
-        let node_record = self.try_into_reachable(enr, socket);
+        let node_record = reachable_node_record(enr, socket);
         if let FilterOutcome::Ignore { reason } = self.filter_discovered_peer(enr) {
             trace!(target: "net::discv5",
                 ?enr,
@@ -401,44 +401,6 @@ impl Discv5 {
         );
 
         Some(DiscoveredPeer { node_record, fork_id })
-    }
-
-    /// Builds the [`NodeRecord`] usable by `RLPx` from the [`Enr`] of a session and the socket
-    /// the session runs on, which may differ from the socket the record advertises, see
-    /// [`Event::UnverifiableEnr`].
-    ///
-    /// NOTE: Fallback solution to be compatible with Geth which includes peers into the discv5
-    /// WAN topology which, for example, advertise in their ENR that localhost is their UDP IP
-    /// address. These peers are only discovered if they initiate a connection attempt, and we by
-    /// such means learn their reachable IP address. If we receive their ENR from any other peer
-    /// as part of a lookup query, we won't find a reachable IP address on which to dial them by
-    /// reading their ENR.
-    pub fn try_into_reachable(&self, enr: &Enr<SecretKey>, socket: SocketAddr) -> NodeRecord {
-        // Use the sender's address as received so discovery IP bans match source sockets.
-        let address = socket.ip();
-        let udp_port = socket.port();
-
-        let id = enr_to_discv4_id(enr);
-
-        // The port must pair with the session socket's address, so select the
-        // ENR field by the socket's address family, not by the local node's
-        // RLPx listen family: an IPv4 session dials the `tcp` port, an IPv6
-        // session the `tcp6` port (falling back to `tcp`).
-        // Mapped IPv4 sessions use `tcp`, while the record retains the original socket address.
-        let tcp_port = (match address.to_canonical() {
-            IpAddr::V4(_) => enr.tcp4(),
-            IpAddr::V6(_) => enr.tcp6().or_else(|| enr.tcp4()),
-        })
-        .unwrap_or(
-            // tcp socket is missing from ENR for the session's address family.
-            //
-            // by default geth runs discv5 and discv4 behind the same udp port (the discv4 default
-            // port 30303), so rlpx has a chance of successfully dialing the peer on its discv5
-            // udp port if its running geth's p2p code.
-            udp_port,
-        );
-
-        NodeRecord { address, tcp_port, udp_port, id }
     }
 
     /// Applies filtering rules on an ENR. Returns [`Ok`](FilterOutcome::Ok) if peer should be
@@ -865,6 +827,44 @@ fn ban_expiry(duration: Option<Duration>) -> Option<Instant> {
     duration.and_then(|duration| Instant::now().checked_add(duration))
 }
 
+/// Builds the [`NodeRecord`] usable by `RLPx` from the [`Enr`] of a session and the socket
+/// the session runs on, which may differ from the socket the record advertises, see
+/// [`Event::UnverifiableEnr`].
+///
+/// NOTE: Fallback solution to be compatible with Geth which includes peers into the discv5
+/// WAN topology which, for example, advertise in their ENR that localhost is their UDP IP
+/// address. These peers are only discovered if they initiate a connection attempt, and we by
+/// such means learn their reachable IP address. If we receive their ENR from any other peer
+/// as part of a lookup query, we won't find a reachable IP address on which to dial them by
+/// reading their ENR.
+fn reachable_node_record(enr: &Enr<SecretKey>, socket: SocketAddr) -> NodeRecord {
+    // Use the sender's address as received so discovery IP bans match source sockets.
+    let address = socket.ip();
+    let udp_port = socket.port();
+
+    let id = enr_to_discv4_id(enr);
+
+    // The port must pair with the session socket's address, so select the
+    // ENR field by the socket's address family, not by the local node's
+    // RLPx listen family: an IPv4 session dials the `tcp` port, an IPv6
+    // session the `tcp6` port (falling back to `tcp`).
+    // Mapped IPv4 sessions use `tcp`, while the record retains the original socket address.
+    let tcp_port = (match address.to_canonical() {
+        IpAddr::V4(_) => enr.tcp4(),
+        IpAddr::V6(_) => enr.tcp6().or_else(|| enr.tcp4()),
+    })
+    .unwrap_or(
+        // tcp socket is missing from ENR for the session's address family.
+        //
+        // by default geth runs discv5 and discv4 behind the same udp port (the discv4 default
+        // port 30303), so rlpx has a chance of successfully dialing the peer on its discv5
+        // udp port if its running geth's p2p code.
+        udp_port,
+    );
+
+    NodeRecord { address, tcp_port, udp_port, id }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1213,25 +1213,15 @@ mod test {
         let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
-        for local_mode in [IpMode::Ip4, IpMode::Ip6] {
-            let discv5 = discv5_noop(None);
+        let record = reachable_node_record(&remote_enr, v4_socket);
+        assert_eq!(record.tcp_port, TCP4_PORT, "v4 session must dial the tcp4 port");
+        assert_eq!(record.address, v4_socket.ip());
+        assert_eq!(record.udp_port, v4_socket.port());
 
-            let record = discv5.try_into_reachable(&remote_enr, v4_socket);
-            assert_eq!(
-                record.tcp_port, TCP4_PORT,
-                "v4 session with local mode {local_mode:?} must dial the tcp4 port"
-            );
-            assert_eq!(record.address, v4_socket.ip());
-            assert_eq!(record.udp_port, v4_socket.port());
-
-            let record = discv5.try_into_reachable(&remote_enr, v6_socket);
-            assert_eq!(
-                record.tcp_port, TCP6_PORT,
-                "v6 session with local mode {local_mode:?} must dial the tcp6 port"
-            );
-            assert_eq!(record.address, v6_socket.ip());
-            assert_eq!(record.udp_port, v6_socket.port());
-        }
+        let record = reachable_node_record(&remote_enr, v6_socket);
+        assert_eq!(record.tcp_port, TCP6_PORT, "v6 session must dial the tcp6 port");
+        assert_eq!(record.address, v6_socket.ip());
+        assert_eq!(record.udp_port, v6_socket.port());
     }
 
     #[test]
@@ -1244,7 +1234,7 @@ mod test {
 
         let discv5 = discv5_noop(None);
 
-        let record = discv5.try_into_reachable(&remote_enr, mapped_socket);
+        let record = reachable_node_record(&remote_enr, mapped_socket);
         assert_eq!(record.tcp_port, TCP4_PORT);
         assert_eq!(record.address, mapped_socket.ip());
         assert_eq!(record.udp_port, mapped_socket.port());
@@ -1263,8 +1253,7 @@ mod test {
 
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
 
-        let discv5 = discv5_noop(None);
-        let record = discv5.try_into_reachable(&remote_enr, v6_socket);
+        let record = reachable_node_record(&remote_enr, v6_socket);
         assert_eq!(record.tcp_port, TCP4_PORT);
     }
 
@@ -1275,11 +1264,10 @@ mod test {
         let remote_key = SecretKey::new(&mut rng());
         let remote_enr = Enr::builder().build(&remote_key).unwrap();
 
-        let discv5 = discv5_noop(None);
         let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
-        assert_eq!(discv5.try_into_reachable(&remote_enr, v4_socket).tcp_port, 30305);
+        assert_eq!(reachable_node_record(&remote_enr, v4_socket).tcp_port, 30305);
         let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
-        assert_eq!(discv5.try_into_reachable(&remote_enr, v6_socket).tcp_port, 30307);
+        assert_eq!(reachable_node_record(&remote_enr, v6_socket).tcp_port, 30307);
     }
 
     #[test]
