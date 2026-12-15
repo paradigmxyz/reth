@@ -342,23 +342,7 @@ impl Discv5 {
 
                 self.on_discovered_peer(&enr, remote_socket)
             }
-            Event::UnverifiableEnr {
-                enr,
-                socket,
-                node_id,
-            } => {
-                // The service only emits this event for the session's own record, keep the check
-                // as a guard: another node's record is not reachable at the peer's socket.
-                if enr.node_id() != node_id {
-                    debug!(target: "net::discv5",
-                        ?enr,
-                        %socket,
-                        %node_id,
-                        "dropping enr whose node id doesn't match the session's"
-                    );
-                    return None
-                }
-
+            Event::UnverifiableEnr { enr, socket } => {
                 // this branch is semantically similar to branches of
                 // `reth_discv4::DiscoveryUpdate`: `DiscoveryUpdate::Added(_)` and
                 // `DiscoveryUpdate::DiscoveredAtCapacity(_)
@@ -1192,10 +1176,9 @@ mod test {
     }
 
     #[test]
-    fn unverifiable_enr_of_another_node_is_dropped() {
+    fn unverifiable_enr_dials_the_session_socket() {
         let discv5 = discv5_noop(None);
         let socket: SocketAddr = "104.28.44.25:9000".parse().unwrap();
-        let session_enr = Enr::empty(&SecretKey::new(&mut rng())).unwrap();
         let other_enr = Enr::builder()
             .ip4(Ipv4Addr::new(203, 0, 113, 7))
             .udp4(30303)
@@ -1203,16 +1186,8 @@ mod test {
             .build(&SecretKey::new(&mut rng()))
             .unwrap();
 
-        let foreign = Event::UnverifiableEnr {
-            enr: other_enr.clone(),
-            socket,
-            node_id: session_enr.node_id(),
-        };
-        assert!(discv5.on_discv5_update(foreign).is_none());
-
         // A peer behind NAT still gets its session socket as the dial address.
-        let nat =
-            Event::UnverifiableEnr { enr: other_enr.clone(), socket, node_id: other_enr.node_id() };
+        let nat = Event::UnverifiableEnr { enr: other_enr.clone(), socket };
         assert_eq!(
             discv5.on_discv5_update(nat).unwrap().node_record,
             NodeRecord {

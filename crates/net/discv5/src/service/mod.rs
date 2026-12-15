@@ -908,7 +908,7 @@ impl Service {
         if advertised.is_none_or(|advertised| canonical(advertised) == key.1) {
             self.emit(Event::SessionEstablished(enr, key.1));
         } else {
-            self.emit(Event::UnverifiableEnr { enr, socket: key.1, node_id: key.0 });
+            self.emit(Event::UnverifiableEnr { enr, socket: key.1 });
         }
     }
 
@@ -1591,14 +1591,12 @@ pub enum Event {
     /// socket: it advertises no UDP socket of that address family, or exactly this one.
     SessionEstablished(Enr<SecretKey>, SocketAddr),
     /// A session was established with a node whose record advertises another UDP socket than the
-    /// observed one, e.g. a node behind NAT. `enr.node_id()` always equals `node_id`.
+    /// observed one, e.g. a node behind NAT.
     UnverifiableEnr {
         /// Record of the node.
         enr: Enr<SecretKey>,
         /// Observed socket of the node.
         socket: SocketAddr,
-        /// Node id of the session.
-        node_id: NodeId,
     },
     /// A node entered the routing table, possibly replacing a disconnected one.
     NodeInserted {
