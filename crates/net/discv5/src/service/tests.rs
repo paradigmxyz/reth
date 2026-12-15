@@ -1427,6 +1427,31 @@ fn ip_vote_update_is_kept_when_reachable() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn nodes_that_contacted_us_do_not_vote() {
+    // Node 0 advertises port 40000 but receives on 30001.
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
+    let mut nodes =
+        vec![TestNode::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)), true)];
+    nodes.extend((0..ip_vote::MIN_VOTES).map(|i| TestNode::new(30002 + i as u16)));
+    let mut net = Net::with_nodes(nodes);
+    // The other nodes reach node 0 on the socket it receives on, not the one its record advertises.
+    let reachable = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30001).build(&key).unwrap();
+    for i in 1..net.nodes.len() {
+        let (callback, mut pong) = oneshot::channel();
+        net.command(i, Command::Ping { enr: reachable.clone(), callback: Some(callback) });
+        let _ = pong.try_recv().unwrap().unwrap();
+        // Node 0 pinged the node on its session and holds it as a connected member.
+        let status = net.nodes[0].table_status(net.nodes[i].id()).unwrap();
+        assert!(status.is_connected() && status.is_incoming());
+    }
+    assert_eq!(net.nodes[0].enr().udp4_socket().map(|socket| socket.port()), Some(40000));
+    let events = net.nodes[0].take_events();
+    assert!(!events.iter().any(|event| matches!(event, Event::SocketUpdated(_))));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn sessions_expire() {
     let mut net = Net::new(2);
     net.connect(0, 1);

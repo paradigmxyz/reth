@@ -948,9 +948,9 @@ impl Service {
     /// Records the external address a PONG reports and updates the local ENR if it wins.
     fn on_vote(&mut self, now: Instant, key: PeerKey, recipient: SocketAddr) {
         let Some(peer) = self.votes.as_ref().and_then(|_| self.sessions.peek(&key)) else { return };
-        // A PONG on a session the node initiated counts only if the node is a connected member,
-        // i.e. answered from the socket its record advertises.
-        let trusted = peer.direction == ConnectionDirection::Outgoing ||
+        // Only a connected member on a session we initiated votes. A node that contacted us chose
+        // its own identity and socket, and answering the liveness ping does not change that.
+        let trusted = peer.direction == ConnectionDirection::Outgoing &&
             self.table_status(key.0).is_some_and(|status| status.is_connected());
         let Some(votes) = &mut self.votes else { return };
         let Some(winner) =
