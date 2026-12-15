@@ -205,6 +205,13 @@ where
             ExExNotificationsInner::WithoutHead(notifications) => {
                 Box::new(notifications.with_head(exex_head))
             }
+            // Setting the same unchecked head again keeps its check, and any report it holds.
+            ExExNotificationsInner::WithHead(notifications)
+                if notifications.pending_check_canonical &&
+                    notifications.exex_head == exex_head =>
+            {
+                notifications
+            }
             ExExNotificationsInner::WithHead(mut notifications) => {
                 notifications.drop_pending_notifications();
                 Box::new(ExExNotificationsWithHead::new(

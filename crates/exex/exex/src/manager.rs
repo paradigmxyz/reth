@@ -1730,6 +1730,26 @@ mod tests {
         Ok(())
     }
 
+    // Setting the same canonical head again before polling keeps the report sent in between.
+    #[reth_concurrency::test]
+    async fn same_unchecked_head_keeps_report() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, mut notifications) =
+            single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let genesis = BlockNumHash::new(0, B256::ZERO);
+        manager.provider.add_header(genesis.hash, Default::default());
+        let finished = manager.handle().finished_height();
+
+        notifications.set_with_head(ExExHead { block: genesis });
+        events.send(ExExEvent::FinishedHeight(genesis))?;
+        notifications.set_with_head(ExExHead { block: genesis });
+        assert!(notifications.try_poll_next_unpin(&mut cx)?.is_pending());
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(*finished.borrow(), FinishedExExHeight::Height(genesis.number));
+        Ok(())
+    }
+
     /// The provider is already back on A when the ExEx reports A2, but the queued reorg
     /// to B still undoes that work. The ExEx must receive A2 again after switching back.
     #[reth_concurrency::test]
