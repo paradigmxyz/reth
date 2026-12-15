@@ -7,13 +7,16 @@ use crate::{
     Cursor, Error, Stat, TableObject,
 };
 use ffi::{MDBX_txn_flags_t, MDBX_TXN_RDONLY, MDBX_TXN_READWRITE};
-use parking_lot::{Mutex, MutexGuard};
+use reth_concurrency::sync::{
+    mpsc::sync_channel,
+    parking_lot::{Mutex, MutexGuard},
+};
 use std::{
     ffi::{c_uint, c_void},
     fmt::{self, Debug},
     mem::size_of,
     ptr, slice,
-    sync::{atomic::AtomicBool, mpsc::sync_channel, Arc},
+    sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
 
@@ -572,6 +575,15 @@ impl TransactionPtr {
     #[cfg(feature = "read-tx-timeouts")]
     pub(crate) fn set_timed_out(&self) {
         self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Returns `true` if both pointers refer to the same transaction handle.
+    ///
+    /// Unlike comparing the raw pointers, this tells apart a transaction from a later one that
+    /// reuses the same MDBX handle.
+    #[cfg(feature = "read-tx-timeouts")]
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lock, &other.lock)
     }
 
     /// Acquires the inner transaction lock to guarantee exclusive access to the transaction

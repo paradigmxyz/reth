@@ -77,11 +77,14 @@ mod tests {
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip4895::Withdrawal,
         eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE},
+        eip7251::{CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_CODE},
     };
     use alloy_primitives::{bytes, keccak256, Address, Signature, TxKind, U256};
     use evm2::{
         bytecode::Bytecode,
-        evm::{AccountInfo, InMemoryDB},
+        evm::{
+            AccountInfo, InMemoryDB, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+        },
     };
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_api::{tables, transaction::DbTxMut};
@@ -126,7 +129,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn read_only_entries_write_nothing() {
         let changes = AccountChanges::new(ACCOUNT).with_storage_read(U256::ONE);
 
@@ -135,7 +138,7 @@ mod tests {
         assert_eq!(update, BalStateUpdate::default());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn empty_slot_entries_write_nothing() {
         let changes =
             AccountChanges::new(ACCOUNT).with_storage_change(SlotChanges::new(U256::ONE, vec![]));
@@ -145,7 +148,7 @@ mod tests {
         assert_eq!(update, BalStateUpdate::default());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn accounts_not_downloaded_yet_are_left_unresolved() {
         // Even a fully determined account is left to the download against the later root.
         let changes = AccountChanges::new(ACCOUNT)
@@ -160,7 +163,7 @@ mod tests {
         assert!(update.bytecodes.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn zeroed_slots_and_cleared_code_are_written() {
         let existing = Account::new(1, U256::ONE, Some(B256::repeat_byte(1)));
         let changes = AccountChanges::new(ACCOUNT)
@@ -257,7 +260,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn applying_the_list_matches_execution() {
         let contract = Address::repeat_byte(0xc0);
@@ -272,6 +275,15 @@ mod tests {
             1,
             WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone(),
         );
+        insert(
+            &mut db,
+            CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+            1,
+            CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone(),
+        );
+        for address in [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS] {
+            insert(&mut db, address, 1, bytes!("00"));
+        }
         db.insert_account_info(
             &SENDER,
             AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },

@@ -2,7 +2,6 @@
 
 use alloy_primitives::{Bytes, B256};
 use alloy_rpc_types_eth::BlockNumberOrTag;
-use jsonrpsee_core::client::ClientT;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{eth_payload_attributes, test_chain_spec, E2ETestSetupExt};
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
@@ -11,7 +10,7 @@ use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use serde_json::Value;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Result<()> {
     for (fork, is_amsterdam) in
         [(EthereumHardfork::Cancun, false), (EthereumHardfork::Amsterdam, true)]
@@ -59,7 +58,7 @@ async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Res
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn testing_rpc_commit_block_works() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Amsterdam);
     let (node, _) = EthereumNode::test_setup(1, chain_spec.clone())

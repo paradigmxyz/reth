@@ -1,9 +1,8 @@
-use crate::{formatter::LogFormat, LayerInfo, LogFilterReloadHandle};
+use crate::{formatter::LogFormat, rolling::RollingFileWriter, LayerInfo, LogFilterReloadHandle};
 #[cfg(feature = "otlp-logs")]
 use reth_tracing_otlp::{log_layer, OtlpLogsConfig};
 #[cfg(feature = "otlp")]
 use reth_tracing_otlp::{span_layer, OtlpConfig};
-use rolling_file::{RollingConditionBasic, RollingFileAppender};
 use std::{
     fmt,
     fs::File,
@@ -51,7 +50,7 @@ pub(crate) type BoxedLayer<S> = Box<dyn Layer<S> + Send + Sync>;
 /// 1. Disable high-frequency debug logs from dependencies such as `hyper`, `hickory-resolver`,
 ///    `hickory_proto`, `discv5`, `jsonrpsee-server`, and `hyper_util::client::legacy::pool`.
 /// 2. Set noisy crates like `opentelemetry_*`, `rustls`, and `tungstenite` to `WARN`.
-const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
+pub(crate) const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
     "hyper::proto::h1=off",
     "hickory_resolver=off",
     "hickory_proto=off",
@@ -72,6 +71,7 @@ const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
 #[derive(Default)]
 pub struct Layers {
     inner: Vec<BoxedLayer<Registry>>,
+    skip_stdout: bool,
 }
 
 impl fmt::Debug for Layers {
@@ -113,6 +113,11 @@ impl Layers {
         Ok(())
     }
 
+    /// Skips installing the built-in stdout layer when initializing the tracer.
+    pub const fn disable_stdout(&mut self) {
+        self.skip_stdout = true;
+    }
+
     /// Adds a stdout layer with specified formatting and filtering.
     ///
     /// # Arguments
@@ -134,6 +139,9 @@ impl Layers {
         color: Option<String>,
         reloadable: bool,
     ) -> eyre::Result<Option<LogFilterReloadHandle>> {
+        if self.skip_stdout {
+            return Ok(None)
+        }
         let filter = build_env_filter(Some(default_directive), filters)?;
 
         // When reloadable, always show target since the user may switch to DEBUG/TRACE
@@ -326,9 +334,9 @@ impl FileInfo {
     ) -> eyre::Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard)> {
         let log_dir = self.create_log_dir()?;
         let (writer, guard) = tracing_appender::non_blocking(
-            RollingFileAppender::new(
+            RollingFileWriter::new(
                 log_dir.join(&self.file_name),
-                RollingConditionBasic::new().max_size(self.max_size_bytes),
+                self.max_size_bytes,
                 self.max_files,
             )
             .map_err(|err| eyre::eyre!("Could not initialize file logging: {err}"))?,

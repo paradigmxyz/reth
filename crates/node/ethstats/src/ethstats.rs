@@ -15,18 +15,12 @@ use reth_primitives_traits::{Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockReaderIdExt};
 use reth_transaction_pool::TransactionPool;
 
-use chrono::Local;
 use futures_util::FutureExt;
+use jiff::Zoned;
+use reth_concurrency::_async::time::{interval, sleep, timeout, Instant};
 use serde_json::Value;
-use std::{
-    str::FromStr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::{
-    sync::{mpsc, Mutex, RwLock},
-    time::{interval, sleep, timeout},
-};
+use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_stream::StreamExt;
 use tokio_tungstenite::connect_async;
 use tracing::{debug, info};
@@ -233,7 +227,7 @@ where
         let ping_time = Instant::now();
         *self.last_ping.lock().await = Some(ping_time);
 
-        let client_time = Local::now().format("%Y-%m-%d %H:%M:%S%.f %:z %Z").to_string();
+        let client_time = Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.f %:z %Z").to_string();
         let ping_msg = PingMsg { id: self.credentials.node_id.clone(), client_time };
 
         let message = ping_msg.generate_ping_message();
@@ -242,7 +236,7 @@ where
         // Start ping timeout
         let active_ping = self.last_ping.clone();
         let conn_ref = self.conn.clone();
-        tokio::spawn(
+        reth_concurrency::_async::spawn(
             async move {
                 sleep(PING_TIMEOUT).await;
                 let timed_out = {
@@ -572,6 +566,7 @@ where
                 let block_numbers = block_numbers
                     .unwrap()
                     .iter()
+                    .take(HISTORY_UPDATE_RANGE as usize + 1)
                     .map(|val| {
                         val.as_u64().ok_or_else(|| {
                             debug!(
@@ -614,7 +609,7 @@ where
             let message_tx = message_tx.clone();
             let shutdown_tx = shutdown_tx.clone();
 
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 loop {
                     let conn_clone = {
                         let conn_guard = conn_arc.read().await;
@@ -654,7 +649,7 @@ where
             let head_tx = head_tx.clone();
             let shutdown_tx = shutdown_tx.clone();
 
-            tokio::spawn(
+            reth_concurrency::_async::spawn(
                 async move {
                     while let Some(head) = canonical_stream.next().await {
                         if head_tx.send(head).await.is_err() {
@@ -676,7 +671,7 @@ where
 
         // Main event loop using select!
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 // Handle shutdown signal
                 _ = shutdown_rx.recv() => {
                     info!(target: "ethstats", "Shutting down ethstats service");
@@ -773,11 +768,11 @@ mod tests {
     const TEST_HOST: &str = "127.0.0.1";
     const TEST_PORT: u16 = 0; // Let OS choose port
 
-    async fn setup_mock_server() -> (String, tokio::task::JoinHandle<()>) {
+    async fn setup_mock_server() -> (String, reth_concurrency::_async::task::JoinHandle<()>) {
         let listener = TcpListener::bind((TEST_HOST, TEST_PORT)).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws_stream = tokio_tungstenite::accept_async(stream).await.unwrap();
 
@@ -811,7 +806,7 @@ mod tests {
         (addr.to_string(), handle)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_connection_and_login() {
         let (server_url, server_handle) = setup_mock_server().await;
         let ethstats_url = format!("test-node:test-secret@{server_url}");
@@ -831,7 +826,7 @@ mod tests {
         server_handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_history_command_handling() {
         let (server_url, server_handle) = setup_mock_server().await;
         let ethstats_url = format!("test-node:test-secret@{server_url}");
@@ -855,7 +850,7 @@ mod tests {
         server_handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_invalid_url_handling() {
         let network = NoopNetwork::default();
         let provider = NoopProvider::default();
@@ -882,7 +877,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[reth_concurrency::test(flavor = "current_thread")]
     async fn report_latency_lock_order_regression() {
         // Simulate a live connection so a pong handler (report_latency) can grab conn.read().
         let (server_url, server_handle) = setup_mock_server().await;

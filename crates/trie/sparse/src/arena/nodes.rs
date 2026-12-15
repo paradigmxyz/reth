@@ -1,11 +1,11 @@
 use super::{
     branch_child_idx::{BranchChildIdx, BranchChildIter},
-    ArenaSparseSubtrie, BranchChild, NodeArena,
+    ArenaSparseSubtrie, BranchChild, Index, NodeArena,
 };
 use alloc::{boxed::Box, vec::Vec};
 use alloy_primitives::{keccak256, B256};
 use alloy_trie::{BranchNodeCompact, TrieMask};
-use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNodeV2, RlpNode, TrieNodeV2};
+use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNode, RlpNode, TrieNode};
 use smallvec::SmallVec;
 use strum::AsRefStr;
 
@@ -62,9 +62,6 @@ pub(super) struct ArenaSparseNodeBranch {
     /// Bitmask indicating which of the 16 child slots are occupied (have an entry
     /// in `children`).
     pub(super) state_mask: TrieMask,
-    /// The short key (extension key) for this branch. When non-empty, the node's path is the
-    /// path of the parent extension node with this short key.
-    pub(super) short_key: Nibbles,
     /// Tree mask and hash mask for database persistence (`TrieUpdates`).
     pub(super) branch_masks: BranchNodeMasks,
 }
@@ -152,6 +149,15 @@ pub(super) enum ArenaSparseNode {
     },
     /// A branch node with up to 16 children.
     Branch(ArenaSparseNodeBranch),
+    /// An extension node with a revealed or blinded branch child.
+    Extension {
+        /// The extension key.
+        key: Nibbles,
+        /// The extension's revealed or blinded branch child.
+        child: ExtensionChild,
+        /// Cached or dirty state of the extension, independent of its branch child.
+        state: ArenaSparseNodeState,
+    },
     /// A leaf node containing a value.
     Leaf {
         /// Cached or dirty state of this node.
@@ -172,27 +178,31 @@ pub(super) enum ArenaSparseNode {
 }
 
 impl ArenaSparseNode {
-    /// Returns the state of an `EmptyRoot`, `Branch`, `Leaf`, or `Subtrie` root node, or `None` for
-    /// other types.
+    /// Returns the state of an empty root, branch, extension, leaf, or subtrie root,
+    /// or `None` for other types.
     pub(super) fn state_ref(&self) -> Option<&ArenaSparseNodeState> {
         match self {
-            Self::EmptyRoot { state } | Self::Leaf { state, .. } => Some(state),
+            Self::EmptyRoot { state } |
+            Self::Leaf { state, .. } |
+            Self::Extension { state, .. } => Some(state),
             Self::Branch(b) => Some(&b.state),
             Self::Subtrie(s) => s.arena[s.root].state_ref(),
             _ => None,
         }
     }
 
-    /// Returns a mutable reference to the state of an `EmptyRoot`, `Branch`, or `Leaf` node.
+    /// Returns the mutable state of an empty root, branch, extension, or leaf.
     ///
     /// # Panics
     ///
-    /// Panics if called on a non-EmptyRoot/Branch/Leaf node.
+    /// Panics if called on a subtrie or vacant node.
     pub(super) fn state_mut(&mut self) -> &mut ArenaSparseNodeState {
         match self {
-            Self::EmptyRoot { state } | Self::Leaf { state, .. } => state,
+            Self::EmptyRoot { state } |
+            Self::Leaf { state, .. } |
+            Self::Extension { state, .. } => state,
             Self::Branch(b) => &mut b.state,
-            _ => panic!("state_mut called on non-EmptyRoot/Branch/Leaf node"),
+            _ => panic!("state_mut called on a node without its own state"),
         }
     }
 
@@ -201,11 +211,26 @@ impl ArenaSparseNode {
         self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
 
-    /// Returns the short key of the branch or leaf, or None.
+    /// Returns the short key of the extension or leaf, or None.
     pub(super) const fn short_key(&self) -> Option<&Nibbles> {
         match self {
-            Self::Branch(b) => Some(&b.short_key),
-            Self::Leaf { key, .. } => Some(key),
+            Self::Extension { key, .. } | Self::Leaf { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Returns the extension key, if this is an extension node.
+    pub(super) const fn extension_key(&self) -> Option<&Nibbles> {
+        match self {
+            Self::Extension { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Returns the revealed branch index of this extension, or `None` for a blinded child.
+    pub(super) const fn extension_child(&self) -> Option<Index> {
+        match self {
+            Self::Extension { child, .. } => child.revealed_index(),
             _ => None,
         }
     }
@@ -243,32 +268,18 @@ impl ArenaSparseNode {
         }
     }
 
-    /// Returns the branch data if this node (or its subtrie root) is a branch, or `None`.
-    pub(super) fn as_branch(&self) -> Option<&ArenaSparseNodeBranch> {
-        match self {
-            Self::Branch(b) => Some(b),
-            Self::Subtrie(s) => s.arena[s.root].as_branch(),
-            _ => None,
-        }
-    }
-
     /// Returns `true` if this node should contribute a set bit in its parent's `hash_mask`.
     ///
-    /// That is, if the node is a branch with no short key (no extension) whose cached
-    /// RLP is a hash (>= 32 bytes). Small branches whose RLP is embedded don't get a
-    /// `hash_mask` bit.
+    /// That is, if the node is a branch without a parent extension whose cached RLP is a hash
+    /// (>= 32 bytes). Small branches whose RLP is embedded don't get a `hash_mask` bit.
     pub(super) fn hash_mask_bit(&self) -> bool {
-        self.as_branch().is_some_and(|b| {
-            b.short_key.is_empty() &&
+        match self {
+            Self::Branch(b) => {
                 b.state.cached_rlp_node().expect("branch's RlpNode must be cached").is_hash()
-        })
-    }
-
-    /// Returns `true` if this node should contribute a set bit in its parent's `tree_mask`.
-    ///
-    /// That is, if the node is a branch with any non-empty `branch_masks`.
-    pub(super) fn tree_mask_bit(&self) -> bool {
-        self.as_branch().is_some_and(|b| !b.branch_masks.is_empty())
+            }
+            Self::Subtrie(s) => s.arena[s.root].hash_mask_bit(),
+            _ => false,
+        }
     }
 
     /// Returns the cached hash of this node. Panics if the node's state is not `Cached`.
@@ -278,9 +289,11 @@ impl ArenaSparseNode {
     /// case where a branch's RLP is small enough to be embedded rather than hashed.
     pub(super) fn cached_hash(&self) -> B256 {
         let rlp_node = match self {
-            Self::Branch(ArenaSparseNodeBranch { state, .. }) | Self::Leaf { state, .. } => state
+            Self::Branch(ArenaSparseNodeBranch { state, .. }) |
+            Self::Extension { state, .. } |
+            Self::Leaf { state, .. } => state
                 .cached_rlp_node()
-                .expect("cached_hash called on non-Cached branch or leaf: {self:?}"),
+                .expect("cached_hash called on non-Cached branch, extension, or leaf: {self:?}"),
             Self::Subtrie(s) => return s.arena[s.root].cached_hash(),
             _ => panic!("cached_hash called on {self:?}"),
         };
@@ -289,23 +302,22 @@ impl ArenaSparseNode {
 }
 
 impl ArenaSparseNode {
-    /// Converts a [`ProofTrieNodeV2`] into an [`ArenaSparseNode`], storing the RLP of a branch's
-    /// unrevealed children in `arena`'s blinded side table.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the node is an `Extension`, which should have been merged into a branch
-    /// by [`TrieNodeV2`].
-    pub(super) fn from_proof_node(arena: &mut NodeArena, proof_node: ProofTrieNodeV2) -> Self {
-        let ProofTrieNodeV2 { node, masks, .. } = proof_node;
+    /// Converts a calculator proof node into an arena node, retaining a blinded backing branch
+    /// when the extension's separate branch proof is not supplied.
+    pub(super) fn from_proof_node(
+        arena: &mut NodeArena,
+        proof_node: ProofTrieNode,
+        extension_child: Option<ProofTrieNode>,
+    ) -> Self {
+        let ProofTrieNode { node, masks, .. } = proof_node;
         match node {
-            TrieNodeV2::EmptyRoot => Self::EmptyRoot { state: ArenaSparseNodeState::Revealed },
-            TrieNodeV2::Leaf(leaf) => Self::Leaf {
+            TrieNode::EmptyRoot => Self::EmptyRoot { state: ArenaSparseNodeState::Revealed },
+            TrieNode::Leaf(leaf) => Self::Leaf {
                 state: ArenaSparseNodeState::Revealed,
                 key: leaf.key,
                 value: leaf.value,
             },
-            TrieNodeV2::Branch(branch) => {
+            TrieNode::Branch(branch) => {
                 let children = branch.stack[..branch.state_mask.count_bits() as usize]
                     .iter()
                     .map(|rlp| arena.insert_blinded(rlp.clone()))
@@ -314,13 +326,38 @@ impl ArenaSparseNode {
                     state: ArenaSparseNodeState::Revealed,
                     children,
                     state_mask: branch.state_mask,
-                    short_key: branch.key,
                     branch_masks: masks.unwrap_or_default(),
                 })
             }
-            TrieNodeV2::Extension(_) => {
-                panic!("Extension nodes should be merged into branches by TrieNodeV2")
+            TrieNode::Extension(extension) => {
+                let child = match extension_child {
+                    Some(branch) => {
+                        let branch = Self::from_proof_node(arena, branch, None);
+                        ExtensionChild::Revealed(arena.insert(branch))
+                    }
+                    None => ExtensionChild::Blinded(extension.child),
+                };
+                Self::Extension { key: extension.key, child, state: ArenaSparseNodeState::Revealed }
             }
+        }
+    }
+}
+
+/// The branch referenced by an extension, without allocating an arena slot until revealed.
+#[derive(Debug, Clone)]
+pub(super) enum ExtensionChild {
+    /// The index of a revealed branch in the same arena.
+    Revealed(Index),
+    /// The branch reference supplied by the extension proof.
+    Blinded(RlpNode),
+}
+
+impl ExtensionChild {
+    /// Returns the branch index, or `None` while the branch is blinded.
+    pub(super) const fn revealed_index(&self) -> Option<Index> {
+        match self {
+            Self::Revealed(index) => Some(*index),
+            Self::Blinded(_) => None,
         }
     }
 }

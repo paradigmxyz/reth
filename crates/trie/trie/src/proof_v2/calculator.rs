@@ -18,8 +18,8 @@ use alloy_rlp::Encodable;
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    prefix_set::PrefixSet, BranchNodeMasks, BranchNodeRef, BranchNodeV2, Nibbles, ProofTrieNodeV2,
-    ProofV2Target, RlpNode, TrieNodeV2,
+    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, ProofTrieNode, ProofV2Target,
+    RlpNode, TrieNode,
 };
 use std::{cmp::Ordering, sync::Arc};
 use tracing::{error, instrument, trace};
@@ -72,7 +72,7 @@ pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
     cached_branch_stack: Vec<(Nibbles, BranchNodeCompact)>,
     /// The proofs which will be returned from the calculation. This gets taken at the end of every
     /// proof call.
-    retained_proofs: Vec<ProofTrieNodeV2>,
+    retained_proofs: Vec<ProofTrieNode>,
     /// Free-list of re-usable buffers of [`RlpNode`]s, used for encoding branch nodes to RLP.
     ///
     /// We are generally able to re-use these buffers across different branch nodes for the
@@ -261,6 +261,7 @@ where
     /// cursor. Children which are not retained are converted later, in [`Self::pop_branch`].
     fn commit_child(
         &mut self,
+        targets: &mut Option<TargetsCursor<'_>>,
         child_path: Nibbles,
         child: ProofTrieBranchChild<VE::DeferredEncoder>,
     ) -> Result<RlpNode, StateProofError> {
@@ -272,18 +273,25 @@ where
 
         trace!(target: TRACE_TARGET, ?child_path, "Retaining child");
 
-        // Convert to `ProofTrieNodeV2`, which will be what is retained.
+        // Convert to `ProofTrieNode`, which will be what is retained.
         //
         // If this node is a branch then its `rlp_nodes_buf` will be taken and not returned to the
         // `rlp_nodes_bufs` free-list.
         self.rlp_encode_buf.clear();
-        let proof_node = child.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
+        let (proof_node, branch_node) =
+            child.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
 
-        // Use the `ProofTrieNodeV2` to encode the `RlpNode`, and then push it onto retained nodes
+        // Use the `ProofTrieNode` to encode the `RlpNode`, and then push it onto retained nodes
         // before returning.
         self.rlp_encode_buf.clear();
         proof_node.node.encode(&mut self.rlp_encode_buf);
 
+        // An extension proves absence on its own when the target diverges within its key.
+        if let Some(branch_node) = branch_node &&
+            self.should_retain(targets, &branch_node.path, true)
+        {
+            self.retained_proofs.push(branch_node);
+        }
         self.retained_proofs.push(proof_node);
         Ok(RlpNode::from_rlp(&self.rlp_encode_buf))
     }
@@ -354,7 +362,7 @@ where
         // to pop_branch() to give DeferredEncoder time for async work.
         if self.should_retain(targets, &child_path, true) {
             let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-            let child_rlp_node = self.commit_child(child_path, child)?;
+            let child_rlp_node = self.commit_child(targets, child_path, child)?;
             trace!(target: TRACE_TARGET, ?child_rlp_node, "Pushing committed child RlpNode onto stack");
             self.child_stack.push(ProofTrieBranchChild::RlpNode {
                 node: child_rlp_node,
@@ -586,23 +594,15 @@ where
             self.branch_path.len() - branch.ext_len as usize,
         );
 
-        // Compute hash for the branch node if it has a parent extension.
-        let rlp_node = if short_key.is_empty() {
-            None
-        } else {
-            self.rlp_encode_buf.clear();
-            BranchNodeRef::new(&rlp_nodes_buf, branch.state_mask).encode(&mut self.rlp_encode_buf);
-            Some(RlpNode::from_rlp(&self.rlp_encode_buf))
-        };
-
         // Update the branch_path. If this branch is the only branch then only its extension needs
         // to be trimmed, otherwise we also need to remove its nibble from its parent.
         let new_path_len =
             self.branch_path.len() - branch.ext_len as usize - self.maybe_parent_nibble();
 
-        // Wrap the `BranchNodeV2` so it can be pushed onto the child stack.
+        // Keep the branch and its pending parent extension key on the child stack.
         let branch_as_child = ProofTrieBranchChild::Branch {
-            node: BranchNodeV2::new(short_key, rlp_nodes_buf, branch.state_mask, rlp_node),
+            node: BranchNode::new(rlp_nodes_buf, branch.state_mask),
+            short_key,
             masks: (!masks.is_empty()).then_some(masks),
         };
 
@@ -1342,19 +1342,24 @@ where
         // A full-trie calculation always retains a root, using an empty root when traversal
         // produced no root node.
         if sub_trie_targets.parent_prefix.is_none() {
-            let mut root_node = if let Some(root_node) = root_node {
+            let (mut root_node, branch_node) = if let Some(root_node) = root_node {
                 self.rlp_encode_buf.clear();
                 root_node.into_proof_trie_node(Nibbles::new(), &mut self.rlp_encode_buf)?
             } else {
-                ProofTrieNodeV2::empty()
+                (ProofTrieNode::empty(), None)
             };
 
             // Direct root branches do not have an entry in the branch node table. A root extension
-            // still carries the masks of the child branch embedded within it.
-            if matches!(&root_node.node, TrieNodeV2::Branch(branch) if branch.key.is_empty()) {
+            // has a separate child branch carrying its own masks.
+            if matches!(&root_node.node, TrieNode::Branch(_)) {
                 root_node.masks = None;
             }
 
+            if let Some(branch_node) = branch_node &&
+                self.should_retain(&mut targets, &branch_node.path, true)
+            {
+                self.retained_proofs.push(branch_node);
+            }
             self.retained_proofs.push(root_node);
             return Ok(())
         };
@@ -1380,7 +1385,13 @@ where
         // Retain the requested child with only the path below its parent edge in the short key.
         root_node.trim_short_key_prefix(child_path_len);
         self.rlp_encode_buf.clear();
-        let root_node = root_node.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
+        let (root_node, branch_node) =
+            root_node.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
+        if let Some(branch_node) = branch_node &&
+            self.should_retain(&mut targets, &branch_node.path, true)
+        {
+            self.retained_proofs.push(branch_node);
+        }
         self.retained_proofs.push(root_node);
 
         Ok(())
@@ -1402,7 +1413,7 @@ where
         &mut self,
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
-    ) -> Result<Vec<ProofTrieNodeV2>, StateProofError> {
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         // If there are no targets then nothing could be returned, return early.
         if targets.is_empty() {
             trace!(target: TRACE_TARGET, "Empty targets, returning");
@@ -1472,8 +1483,9 @@ where
 
     /// Generate a proof for the given targets.
     ///
-    /// Given a set of [`ProofV2Target`]s, returns nodes whose paths are a prefix of any target. The
-    /// returned nodes are sorted in depth-first post-order (children before parents).
+    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths. An extension's
+    /// child branch is retained only if its path also matches a target. Nodes are sorted in
+    /// depth-first post-order (children before parents).
     ///
     /// Targets may be supplied in any order. Calculation sorts the slice in place by known parent
     /// context, then by key within each group.
@@ -1482,7 +1494,7 @@ where
         &mut self,
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
-    ) -> Result<Vec<ProofTrieNodeV2>, StateProofError> {
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
         self.proof_inner(value_encoder, targets)
@@ -1496,7 +1508,7 @@ where
     /// This method reuses the internal RLP encode buffer for efficiency.
     pub fn compute_root_hash(
         &mut self,
-        proof_nodes: &[ProofTrieNodeV2],
+        proof_nodes: &[ProofTrieNode],
     ) -> Result<Option<B256>, StateProofError> {
         // Find the root node (node at empty path)
         let root_node = proof_nodes.iter().find(|node| node.path.is_empty());
@@ -1515,13 +1527,11 @@ where
 
     /// Calculates the root node of the trie.
     ///
-    /// This method does not accept targets nor retain proofs. Returns the root node which can
-    /// be used to compute the root hash via [`Self::compute_root_hash`].
+    /// This method does not accept targets or retain descendant proofs. Returns the standard root
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
-    pub fn root_node(
-        &mut self,
-        value_encoder: &mut VE,
-    ) -> Result<ProofTrieNodeV2, StateProofError> {
+    pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
 
@@ -1548,26 +1558,9 @@ where
             return Err(err);
         }
 
-        // `proof_subtrie` retains the root node when there is no known parent, regardless of
-        // whether there are any targets.
-        let mut proofs = core::mem::take(&mut self.retained_proofs);
-        trace!(
-            target: TRACE_TARGET,
-            proofs_len = ?proofs.len(),
-            "root_node: extracting root",
-        );
-
-        // The root node is at the empty path. Since there is no parent and targets is empty, there
-        // should be no other retained proofs.
-        debug_assert_eq!(
-            proofs.len(), 1,
-            "prefix is empty, parent path is None, and targets is empty, so there must be only the root node"
-        );
-
-        // Find and remove the root node (node at empty path)
-        let root_node = proofs.pop().expect("prefix is empty, parent path is None, and targets is empty, so there must be only the root node");
-
-        Ok(root_node)
+        self.retained_proofs.pop().ok_or_else(|| {
+            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
+        })
     }
 }
 
@@ -1586,8 +1579,9 @@ where
 
     /// Generate a proof for a storage trie at the given hashed address.
     ///
-    /// Given a set of [`ProofV2Target`]s, returns nodes whose paths are a prefix of any target. The
-    /// returned nodes are sorted in depth-first post-order (children before parents).
+    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths. An extension's
+    /// child branch is retained only if its path also matches a target. Nodes are sorted in
+    /// depth-first post-order (children before parents).
     ///
     /// Targets may be supplied in any order. Calculation sorts the slice in place by known parent
     /// context, then by key within each group.
@@ -1596,15 +1590,15 @@ where
         &mut self,
         hashed_address: B256,
         targets: &mut [ProofV2Target],
-    ) -> Result<Vec<ProofTrieNodeV2>, StateProofError> {
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
 
         // Shortcut: check if storage is empty
         if self.hashed_cursor.is_storage_empty()? {
             return Ok(if targets.iter().any(|target| !target.parent.is_known()) {
-                vec![ProofTrieNodeV2 {
+                vec![ProofTrieNode {
                     path: Nibbles::default(),
-                    node: TrieNodeV2::EmptyRoot,
+                    node: TrieNode::EmptyRoot,
                     masks: None,
                 }]
             } else {
@@ -1623,21 +1617,18 @@ where
 
     /// Calculates the root node of a storage trie.
     ///
-    /// This method does not accept targets nor retain proofs. Returns the root node which can
-    /// be used to compute the root hash via [`Self::compute_root_hash`].
+    /// This method does not accept targets or retain descendant proofs. Returns the standard root
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self))]
     pub fn storage_root_node(
         &mut self,
         hashed_address: B256,
-    ) -> Result<ProofTrieNodeV2, StateProofError> {
+    ) -> Result<ProofTrieNode, StateProofError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
 
         if self.hashed_cursor.is_storage_empty()? {
-            return Ok(ProofTrieNodeV2 {
-                path: Nibbles::default(),
-                node: TrieNodeV2::EmptyRoot,
-                masks: None,
-            })
+            return Ok(ProofTrieNode::empty());
         }
 
         // Don't call `set_hashed_address` on the trie cursor until after the previous shortcut has
@@ -1854,7 +1845,6 @@ mod tests {
             mock::MockHashedCursorFactory, noop::NoopHashedCursor, HashedCursorFactory,
             HashedPostStateCursor,
         },
-        proof::StorageProof as LegacyStorageProof,
         test_utils::TrieTestHarness,
         trie_cursor::{
             depth_first, noop::NoopStorageTrieCursor, InMemoryTrieCursor, TrieCursorFactory,
@@ -1864,37 +1854,20 @@ mod tests {
     use alloy_rlp::Decodable;
     use alloy_trie::proof::AddedRemovedKeys;
     use itertools::Itertools;
+    use rand::prelude::*;
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
+        proof::ProofRetainer,
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, ProofTrieNode, ProofV2TargetParent, TrieNode,
-        EMPTY_ROOT_HASH,
+        HashBuilder, HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
-    /// Converts legacy proofs to V2 proofs by combining extension nodes with their child branch
-    /// nodes.
-    ///
-    /// In the legacy proof format, extension nodes and branch nodes are separate. In the V2 format,
-    /// they are combined into a single `BranchNodeV2` where the extension's key becomes the
-    /// branch's `key` field.
-    ///
-    /// Converts legacy proofs (sorted in depth-first order) to V2 format.
-    ///
-    /// In depth-first order, children come BEFORE parents. So when we encounter an extension node,
-    /// its child branch has already been processed and is in the result. We need to pop it and
-    /// combine it with the extension.
-    fn convert_legacy_proofs_to_v2(legacy_proofs: &[ProofTrieNode]) -> Vec<ProofTrieNodeV2> {
-        ProofTrieNodeV2::from_sorted_trie_nodes(
-            legacy_proofs.iter().map(|p| (p.path, p.node.clone(), p.masks)),
-        )
-    }
-
-    /// Projects a legacy proof node into the representation requested by a V2 target.
-    fn project_legacy_proof_node(
-        node: &ProofTrieNodeV2,
+    /// Projects a reference proof node into the representation requested by a V2 target.
+    fn project_reference_proof_node(
+        node: &ProofTrieNode,
         target: &ProofV2Target,
-    ) -> Option<ProofTrieNodeV2> {
+    ) -> Option<ProofTrieNode> {
         let Some(parent_path_len) = target.parent.path_len() else {
             return target.key_nibbles.starts_with(&node.path).then(|| node.clone())
         };
@@ -1904,9 +1877,9 @@ mod tests {
         }
 
         let logical_path = match &node.node {
-            TrieNodeV2::Leaf(leaf) => node.path.join(&leaf.key),
-            TrieNodeV2::Branch(branch) => node.path.join(&branch.key),
-            TrieNodeV2::EmptyRoot | TrieNodeV2::Extension(_) => return None,
+            TrieNode::Leaf(leaf) => node.path.join(&leaf.key),
+            TrieNode::Extension(ext) => node.path.join(&ext.key),
+            TrieNode::EmptyRoot | TrieNode::Branch(_) => return None,
         };
         let child_path_len = parent_path_len + 1;
         if logical_path.len() < child_path_len {
@@ -1922,27 +1895,30 @@ mod tests {
         let mut projected = node.clone();
         projected.path = child_path;
         match &mut projected.node {
-            TrieNodeV2::Leaf(leaf) => leaf.key = leaf.key.slice(trim_len..),
-            TrieNodeV2::Branch(branch) => {
-                branch.key = branch.key.slice(trim_len..);
-                if branch.key.is_empty() {
-                    branch.branch_rlp_node = None;
+            TrieNode::Leaf(leaf) => leaf.key = leaf.key.slice(trim_len..),
+            TrieNode::Extension(ext) => {
+                // The branch itself is projected separately when the extension is fully trimmed.
+                if ext.key.len() == trim_len {
+                    return None;
                 }
+                ext.key = ext.key.slice(trim_len..);
             }
-            TrieNodeV2::EmptyRoot | TrieNodeV2::Extension(_) => unreachable!(),
+            TrieNode::EmptyRoot | TrieNode::Branch(_) => unreachable!(),
         }
         Some(projected)
     }
 
-    /// Builds the exact V2 representation expected for a legacy proof and set of targets.
-    fn project_legacy_proof(
-        legacy_nodes: &[ProofTrieNodeV2],
+    /// Builds the exact V2 representation expected for a reference proof and set of targets.
+    fn project_reference_proof(
+        reference_nodes: &[ProofTrieNode],
         targets: &[ProofV2Target],
-    ) -> Vec<ProofTrieNodeV2> {
+    ) -> Vec<ProofTrieNode> {
         let mut projected = targets
             .iter()
             .flat_map(|target| {
-                legacy_nodes.iter().filter_map(move |node| project_legacy_proof_node(node, target))
+                reference_nodes
+                    .iter()
+                    .filter_map(move |node| project_reference_proof_node(node, target))
             })
             .collect::<Vec<_>>();
         projected.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
@@ -1956,11 +1932,7 @@ mod tests {
         projected
     }
 
-    /// A test harness for comparing `StorageProofCalculator` and legacy `StorageProof`
-    /// implementations.
-    ///
-    /// Wraps [`TrieTestHarness`] and adds a method to test that both proof implementations
-    /// produce equivalent results for storage proofs.
+    /// Compares `StorageProofCalculator` with proofs built independently from all leaves.
     struct ProofTestHarness {
         inner: TrieTestHarness,
     }
@@ -1992,8 +1964,7 @@ mod tests {
             calculator.compute_root_hash(&proof).unwrap()
         }
 
-        /// Asserts that `StorageProofCalculator` and legacy `StorageProof` produce equivalent
-        /// results for storage proofs.
+        /// Compares V2 proofs with an independently built trie from the full leaf set.
         fn assert_proof(
             &self,
             targets: impl IntoIterator<Item = ProofV2Target>,
@@ -2006,40 +1977,49 @@ mod tests {
             // Verify the root hash matches the expected root (if the proof contains a root
             // node)
             if let Some(root_hash) = root_hash {
-                pretty_assertions::assert_eq!(self.original_root(), root_hash);
+                similar_asserts::assert_eq!(self.original_root(), root_hash);
             }
 
-            // Fully materialize the legacy proof so compressed branches can be projected across
+            // Fully materialize the reference proof so compressed branches can be projected across
             // arbitrary parent boundaries, including absence targets that diverge inside them.
-            let legacy_targets = targets_vec
+            let reference_targets = targets_vec
                 .iter()
                 .map(|target| B256::from_slice(&target.key_nibbles.pack()))
                 .chain(self.storage().keys().copied())
                 .collect::<B256Set>();
 
-            // Call legacy StorageProof::storage_multiproof
-            let proof_legacy_result = LegacyStorageProof::new_hashed(
-                self.trie_cursor_factory(),
-                self.hashed_cursor_factory(),
-                self.hashed_address(),
-            )
-            .with_branch_node_masks(true)
-            .with_added_removed_keys(Some(AddedRemovedKeys::default().with_assume_added(true)))
-            .storage_multiproof(legacy_targets)?;
+            // Build the reference trie independently from the complete sorted leaf set.
+            let mut builder = HashBuilder::default()
+                .with_proof_retainer(
+                    ProofRetainer::from_iter(reference_targets.into_iter().map(Nibbles::unpack))
+                        .with_added_removed_keys(Some(
+                            AddedRemovedKeys::default().with_assume_added(true),
+                        )),
+                )
+                .with_updates(true);
+            for (key, value) in self.storage() {
+                builder
+                    .add_leaf(Nibbles::unpack(key), alloy_rlp::encode_fixed_size(value).as_ref());
+            }
+            assert_eq!(builder.root(), self.original_root());
+            let reference_nodes = builder.take_proof_nodes();
+            let reference_branches = builder.updated_branch_nodes.take().unwrap_or_default();
 
-            // Decode and sort legacy proof nodes
-            let proof_legacy_nodes = proof_legacy_result
-                .subtree
+            // Decode and sort reference proof nodes
+            let reference_proof_nodes = reference_nodes
                 .iter()
                 .map(|(path, node_enc)| {
                     let mut buf = node_enc.as_ref();
                     let node = TrieNode::decode(&mut buf)
-                        .expect("legacy implementation should not produce malformed proof nodes");
+                        .expect("reference builder should not produce malformed proof nodes");
 
                     let masks = if path.is_empty() {
                         None
                     } else {
-                        proof_legacy_result.branch_node_masks.get(path).copied()
+                        reference_branches.get(path).map(|branch| BranchNodeMasks {
+                            hash_mask: branch.hash_mask,
+                            tree_mask: branch.tree_mask,
+                        })
                     };
 
                     ProofTrieNode { path: *path, node, masks }
@@ -2047,11 +2027,8 @@ mod tests {
                 .sorted_by(|a, b| depth_first::cmp(&a.path, &b.path))
                 .collect::<Vec<_>>();
 
-            // Convert legacy proofs to V2 proofs by combining extensions with their child branches
-            let all_legacy_nodes_v2 = convert_legacy_proofs_to_v2(&proof_legacy_nodes);
-
-            let expected_v2 = project_legacy_proof(&all_legacy_nodes_v2, &targets_vec);
-            pretty_assertions::assert_eq!(expected_v2, proof_v2_result);
+            let expected_v2 = project_reference_proof(&reference_proof_nodes, &targets_vec);
+            similar_asserts::assert_eq!(expected_v2, proof_v2_result);
 
             Ok(())
         }
@@ -2061,7 +2038,7 @@ mod tests {
     /// `StorageProofCalculator` to be reused after a mid-computation error left stale state.
     /// Before the fix, stale data in `branch_stack`, `child_stack`, and `branch_path`
     /// could cause a `usize` underflow panic in `pop_branch`.
-    #[test]
+    #[reth_concurrency::test]
     fn test_proof_calculator_reuse_after_error() {
         reth_tracing::init_test_tracing();
 
@@ -2116,10 +2093,10 @@ mod tests {
         let mut fresh_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
         let fresh_result = fresh_calculator.storage_proof(hashed_address, &mut targets).unwrap();
 
-        pretty_assertions::assert_eq!(fresh_result, result);
+        similar_asserts::assert_eq!(fresh_result, result);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_root_node_reuse_with_overlay() {
         let storage = BTreeMap::from([
             (B256::right_padding_from(&[0x10]), U256::ONE),
@@ -2144,17 +2121,17 @@ mod tests {
         let mut calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
 
         let first_root = calculator.root_node(&mut StorageValueEncoder).unwrap();
-        assert!(matches!(first_root.node, TrieNodeV2::Branch(_)));
+        assert!(matches!(first_root.node, TrieNode::Branch(_)));
         assert_eq!(
             calculator.compute_root_hash(core::slice::from_ref(&first_root)).unwrap(),
             Some(harness.original_root())
         );
 
         let second_root = calculator.root_node(&mut StorageValueEncoder).unwrap();
-        pretty_assertions::assert_eq!(first_root, second_root);
+        similar_asserts::assert_eq!(first_root, second_root);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_partial_storage_proof_after_root_calculation() {
         let slot_a = B256::right_padding_from(&[0xae, 0xd4, 0x00]);
         let slot_b = B256::right_padding_from(&[0xae, 0xd4, 0x10]);
@@ -2180,7 +2157,7 @@ mod tests {
         let (expected, root) = harness.proof_v2(&mut expected_targets);
 
         assert!(root.is_none());
-        pretty_assertions::assert_eq!(expected, actual);
+        similar_asserts::assert_eq!(expected, actual);
     }
 
     mod proptest_tests {
@@ -2243,7 +2220,7 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(4000))]
-            #[test]
+            #[reth_concurrency::test]
             /// Tests that `StorageProofCalculator` produces valid proofs for randomly generated
             /// storage datasets with proof targets.
             fn proptest_proof_with_targets(
@@ -2261,7 +2238,7 @@ mod tests {
                 harness.assert_proof(targets).expect("Proof generation failed");
             }
 
-            #[test]
+            #[reth_concurrency::test]
             fn proptest_proof_with_dirty_prefixes(
                 before in prop::collection::btree_map(dirty_key_strategy(), 1u64..100, 0..80),
                 changes in prop::collection::btree_map(dirty_key_strategy(), 0u64..100, 0..8),
@@ -2313,7 +2290,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_exact_subtrie_targets_with_root_target() {
         reth_tracing::init_test_tracing();
 
@@ -2334,7 +2311,7 @@ mod tests {
         harness.assert_proof(targets).expect("Proof generation failed");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_rebases_singleton_subtrie_root_below_known_parent() {
         let slot = B256::right_padding_from(&[0xae, 0xd4, 0x09]);
         let slot_nibbles = Nibbles::unpack(slot);
@@ -2346,13 +2323,13 @@ mod tests {
         assert!(root.is_none());
         assert_eq!(proof.len(), 1);
         assert_eq!(proof[0].path, slot_nibbles.slice(0..4));
-        let TrieNodeV2::Leaf(leaf) = &proof[0].node else {
+        let TrieNode::Leaf(leaf) = &proof[0].node else {
             panic!("singleton subtrie root should remain a leaf")
         };
         assert_eq!(leaf.key, slot_nibbles.slice(4..));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_rebases_singleton_leaf_at_max_parent_depth() {
         let slot = B256::repeat_byte(0xae);
         let slot_nibbles = Nibbles::unpack(slot);
@@ -2364,13 +2341,13 @@ mod tests {
         assert!(root.is_none());
         assert_eq!(proof.len(), 1);
         assert_eq!(proof[0].path, slot_nibbles);
-        let TrieNodeV2::Leaf(leaf) = &proof[0].node else {
+        let TrieNode::Leaf(leaf) = &proof[0].node else {
             panic!("singleton subtrie root should remain a leaf")
         };
         assert!(leaf.key.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_root_and_root_parent_targets_retain_both_singleton_representations() {
         let slot = B256::right_padding_from(&[0x20]);
         let slot_nibbles = Nibbles::unpack(slot);
@@ -2384,19 +2361,19 @@ mod tests {
 
         assert_eq!(root, Some(harness.original_root()));
         let root_node = proof.iter().find(|node| node.path.is_empty()).expect("root proof");
-        let TrieNodeV2::Leaf(root_leaf) = &root_node.node else { panic!("root should be a leaf") };
+        let TrieNode::Leaf(root_leaf) = &root_node.node else { panic!("root should be a leaf") };
         assert_eq!(root_leaf.key, slot_nibbles);
 
         let child_path = slot_nibbles.slice(0..1);
         let child_node =
             proof.iter().find(|node| node.path == child_path).expect("rebased root child proof");
-        let TrieNodeV2::Leaf(child_leaf) = &child_node.node else {
+        let TrieNode::Leaf(child_leaf) = &child_node.node else {
             panic!("root child should be a leaf")
         };
         assert_eq!(child_leaf.key, slot_nibbles.slice(1..));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_exhausted_cursor_resets_at_equal_target_boundary() {
         let first = B256::ZERO;
         let last = B256::with_last_byte(1);
@@ -2415,11 +2392,11 @@ mod tests {
             .iter()
             .find(|node| node.path == last_nibbles)
             .expect("depth-63 target child proof");
-        let TrieNodeV2::Leaf(leaf) = &child.node else { panic!("target child should be a leaf") };
+        let TrieNode::Leaf(leaf) = &child.node else { panic!("target child should be a leaf") };
         assert!(leaf.key.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_rebases_compressed_branch_subtrie_root() {
         let slot_a = B256::right_padding_from(&[0xae, 0xd4, 0x00]);
         let slot_b = B256::right_padding_from(&[0xae, 0xd4, 0x10]);
@@ -2434,14 +2411,12 @@ mod tests {
         let branch_path = slot_nibbles.slice(0..4);
         let branch_node =
             proof.iter().find(|node| node.path == branch_path).expect("rebased compressed branch");
-        let TrieNodeV2::Branch(branch) = &branch_node.node else {
+        let TrieNode::Branch(_) = &branch_node.node else {
             panic!("rebased node should be a branch")
         };
-        assert!(branch.key.is_empty());
-        assert!(branch.branch_rlp_node.is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_known_parent_retains_child() {
         let slot_a = B256::right_padding_from(&[0xae, 0xd2]);
         let slot_b = B256::right_padding_from(&[0xae, 0xd4]);
@@ -2457,7 +2432,7 @@ mod tests {
         assert!(proof.iter().any(|node| node.path == slot_nibbles.slice(0..4)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_rebased_root_matches_direct_child_not_full_short_key() {
         let stored_slot = B256::right_padding_from(&[0xae, 0xd4, 0x09]);
         let same_child_target = B256::right_padding_from(&[0xae, 0xd4, 0xff]);
@@ -2475,7 +2450,7 @@ mod tests {
         assert!(proof.is_empty(), "a different direct child is unrelated to the target");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_known_parent_separate_child_ranges() {
         let stored_slot_a = B256::right_padding_from(&[0xea, 0x53]);
         let stored_slot_b = B256::right_padding_from(&[0xeb, 0x53]);
@@ -2499,7 +2474,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_known_parent_does_not_use_stale_parent_mask() {
         let stored_slot_a = B256::right_padding_from(&[0xea, 0x53]);
         let stored_slot = B256::right_padding_from(&[0xeb, 0x53]);
@@ -2533,13 +2508,13 @@ mod tests {
         assert!(root.is_none());
         assert_eq!(proof.len(), 1);
         assert_eq!(proof[0].path, stored_slot_nibbles.slice(0..2));
-        let TrieNodeV2::Leaf(leaf) = &proof[0].node else {
+        let TrieNode::Leaf(leaf) = &proof[0].node else {
             panic!("live direct child should be reconstructed as a leaf")
         };
         assert_eq!(leaf.key, stored_slot_nibbles.slice(2..));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_empty_storage_respects_parent_context() {
         let harness = ProofTestHarness::new(BTreeMap::new());
         let slot = B256::ZERO;
@@ -2553,15 +2528,14 @@ mod tests {
         let mut root_target = [ProofV2Target::new(slot)];
         let (root_proof, root) = harness.proof_v2(&mut root_target);
         assert_eq!(root_proof.len(), 1);
-        assert!(matches!(root_proof[0].node, TrieNodeV2::EmptyRoot));
+        assert!(matches!(root_proof[0].node, TrieNode::EmptyRoot));
         assert_eq!(root, Some(EMPTY_ROOT_HASH));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_big_trie() {
-        use rand::prelude::*;
-
         reth_tracing::init_test_tracing();
+
         let mut rng = rand::rngs::SmallRng::seed_from_u64(1);
 
         let mut rand_b256 = || {
@@ -2593,7 +2567,7 @@ mod tests {
             .expect("Proof generation failed");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_node_with_masked_empty_child() {
         reth_tracing::init_test_tracing();
 
@@ -2649,7 +2623,7 @@ mod tests {
     /// the hashed cursor still has keys (at `0x70...`), so `proof_subtrie` does not break and
     /// re-enters `next_uncached_key_range` with `uncalculated_lower_bound = Some(0x7)`.
     /// Since `0x7` is past `0x6`, all remaining children are skipped and the branch is popped.
-    #[test]
+    #[reth_concurrency::test]
     fn test_node_with_masked_empty_child_lower_bound_past_branch() {
         reth_tracing::init_test_tracing();
 
@@ -2703,7 +2677,7 @@ mod tests {
     /// The prefix set contains the new key. Without prefix set support, the calculator would
     /// skip nibble 3 entirely and produce a stale root hash. With prefix set support, nibble 3
     /// is discovered and its subtrie is recalculated from leaves.
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_adds_child_nibbles() {
         reth_tracing::init_test_tracing();
 
@@ -2739,7 +2713,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set should match fresh computation"
@@ -2754,7 +2728,7 @@ mod tests {
     /// dirty. Without prefix set support, the calculator would use the stale cached hash for
     /// nibble 5 and produce a wrong root. With prefix set support, the cached hash is skipped
     /// and the subtrie is recalculated from the updated leaf data.
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_invalidates_cached_hash() {
         reth_tracing::init_test_tracing();
 
@@ -2795,7 +2769,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set invalidation should match fresh computation"
@@ -2806,7 +2780,7 @@ mod tests {
         B256::from_slice(&alloy_primitives::hex::decode(s).expect("valid hex string"))
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_root_proof_processes_sibling_after_cached_descendant() {
         reth_tracing::init_test_tracing();
 
@@ -2829,14 +2803,14 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "root proof must process a prefix-set sibling after a cached descendant",
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_root_proof_processes_trailing_dirty_sibling() {
         reth_tracing::init_test_tracing();
 
@@ -2860,13 +2834,13 @@ mod tests {
         prefix_set.insert(Nibbles::unpack(b256(keys[2])));
         prefix_set.insert(Nibbles::unpack(b256(keys[6])));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_preserves_cached_siblings() {
         let storage = (0..4096u16)
             .map(|key| (B256::right_padding_from(&key.to_be_bytes()), U256::from(1)))
@@ -2902,7 +2876,7 @@ mod tests {
             .any(|visit| visit.visited_key == Some(clean_key)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_finishes_branch_before_returning_to_ancestor() {
         let storage =
             [[0x10, 0x00, 0x00], [0x12, 0x10, 0x00], [0x12, 0x10, 0x20], [0x12, 0x11, 0x00]]
@@ -3006,20 +2980,20 @@ mod tests {
         let root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(expected_root, root);
+        similar_asserts::assert_eq!(expected_root, root);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_branch_collapse_removed_child_before_remaining() {
         assert_branch_collapse(1, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_branch_collapse_removed_child_after_remaining() {
         assert_branch_collapse(4, 9);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_root_proof_preserves_clean_sibling_after_cached_branch_collapse() {
         reth_tracing::init_test_tracing();
 
@@ -3048,18 +3022,18 @@ mod tests {
         prefix_set_with_sibling.insert(Nibbles::unpack(dirty));
         prefix_set_with_sibling.insert(Nibbles::unpack(clean_sibling));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set_with_sibling.freeze()),
         );
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "a dirty prefix must not omit a clean sibling after collapsing a cached branch",
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prefix_set_range_skips_covered_cached_branch() {
         reth_tracing::init_test_tracing();
 
@@ -3082,13 +3056,13 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_cached_branch_extension_skips_diverging_target() {
         reth_tracing::init_test_tracing();
 
@@ -3179,7 +3153,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves"
@@ -3199,7 +3173,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_cached_branch_extension_skips_diverging_target_before() {
         reth_tracing::init_test_tracing();
 
@@ -3290,7 +3264,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves before cached branch"
@@ -3310,7 +3284,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_skipped_parent_branch_with_unskipped_child() {
         reth_tracing::init_test_tracing();
 
@@ -3375,10 +3349,10 @@ mod tests {
             .compute_root_hash(&[root_node])
             .expect("root hash should succeed")
             .expect("root should get hashed");
-        pretty_assertions::assert_eq!(expected_root, got_root);
+        similar_asserts::assert_eq!(expected_root, got_root);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blinded_local_root_returns_trie_inconsistency() {
         let key = B256::right_padding_from(&[0x63, 0xaa]);
         let value = U256::ONE;
@@ -3404,7 +3378,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_cached_hash_with_deleted_leaf() {
         reth_tracing::init_test_tracing();
 
@@ -3468,7 +3442,11 @@ mod tests {
         let proofs = calculator
             .storage_proof(harness.hashed_address(), &mut targets)
             .expect("storage_proof should succeed");
-        assert_eq!(1, proofs.len());
+        assert_eq!(2, proofs.len());
+        assert_eq!(proofs[0].path, Nibbles::from_nibbles([6]));
+        assert!(matches!(proofs[0].node, TrieNode::Branch(_)));
+        assert!(matches!(proofs[1].node, TrieNode::Extension(_)));
+        assert!(proofs[1].masks.is_none());
         let got_root = calculator
             .compute_root_hash(&proofs)
             .expect("compute_root_hash should succeed")
@@ -3476,11 +3454,57 @@ mod tests {
 
         // With the bug, nibble 5 gets hashes[0] (nibble 3's hash) and nibble 8 gets
         // hashes[1] (nibble 5's hash), producing a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match trie without key_63; cached hash index is off when \
              an earlier hashed child has no leaves (absence proof target)"
         );
+    }
+
+    #[reth_concurrency::test]
+    fn test_extension_children_require_matching_targets() {
+        let slot_a = B256::right_padding_from(&[0x34, 0x30]);
+        let slot_b = B256::right_padding_from(&[0x34, 0x31]);
+        let before = B256::right_padding_from(&[0x34, 0x20]);
+        let after = B256::right_padding_from(&[0x34, 0x40]);
+        let missing_child = B256::right_padding_from(&[0x34, 0x32]);
+        let branch_path = Nibbles::from_nibbles([3, 4, 3]);
+
+        for has_sibling in [false, true] {
+            let mut storage = BTreeMap::from([(slot_a, U256::ONE), (slot_b, U256::from(2))]);
+            if has_sibling {
+                storage.insert(B256::right_padding_from(&[0x90]), U256::from(3));
+            }
+            let harness = ProofTestHarness::new(storage);
+            for parent in [
+                ProofV2TargetParent::NONE,
+                ProofV2TargetParent::new(0),
+                ProofV2TargetParent::new(1),
+            ] {
+                for (keys, retains_branch) in [
+                    (vec![before], false),
+                    (vec![after], false),
+                    (vec![before, after], false),
+                    (vec![slot_a], true),
+                    (vec![missing_child], true),
+                    (vec![after, slot_a, before], true),
+                ] {
+                    let mut targets = keys
+                        .into_iter()
+                        .map(|key| ProofV2Target::new(key).with_parent(parent))
+                        .collect::<Vec<_>>();
+                    let (proof, root) = harness.proof_v2(&mut targets);
+                    assert_eq!(
+                        proof.iter().any(|node| node.path == branch_path),
+                        retains_branch,
+                        "sibling={has_sibling}, parent={parent:?}, targets={targets:?}",
+                    );
+                    assert!(proof.iter().any(|node| matches!(node.node, TrieNode::Extension(_))));
+                    assert_eq!(root, (!parent.is_known()).then(|| harness.original_root()));
+                    harness.assert_proof(targets).expect("Proof generation failed");
+                }
+            }
+        }
     }
 }

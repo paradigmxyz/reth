@@ -1,9 +1,8 @@
-use alloy_eips::{BlockId, BlockNumberOrTag};
+use alloy_eips::{eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, Bytes, B256, U256, U64};
 use alloy_rpc_types_eth::{
     state::StateOverride, BlockOverrides, EIP1186AccountProofResponse, Filter, Index, SyncStatus,
 };
-use alloy_serde::JsonStorageKey;
 use jsonrpsee::core::RpcResult as Result;
 use reth_primitives_traits::TxTy;
 use reth_rpc_api::{EngineEthApiServer, EthApiServer};
@@ -11,11 +10,10 @@ use reth_rpc_convert::RpcTxReq;
 /// Re-export for convenience
 pub use reth_rpc_engine_api::EngineApi;
 use reth_rpc_eth_api::{
-    EngineEthFilter, FullEthApiTypes, QueryLimits, RpcBlock, RpcHeader, RpcLog, RpcReceipt,
-    RpcTransaction,
+    BoundedProofTargets, BoundedStorageKeys, EngineEthFilter, FullEthApiTypes, QueryLimits,
+    RpcBlock, RpcHeader, RpcLog, RpcReceipt, RpcTransaction,
 };
-use serde_json::Value;
-use tracing_futures::Instrument;
+use tracing::Instrument;
 
 macro_rules! engine_span {
     () => {
@@ -38,7 +36,6 @@ impl<Eth, EthFilter> EngineEthApi<Eth, EthFilter> {
     }
 }
 
-#[async_trait::async_trait]
 impl<Eth, EthFilter>
     EngineEthApiServer<
         RpcTxReq<Eth::NetworkTypes>,
@@ -167,7 +164,7 @@ where
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse> {
         self.eth.get_proof(address, keys, block_number).instrument(engine_span!()).await
@@ -176,14 +173,14 @@ where
     /// Handler for `eth_getMultiProof`
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> Result<Vec<EIP1186AccountProofResponse>> {
         self.eth.get_multi_proof(targets, block_number).instrument(engine_span!()).await
     }
 
     /// Handler for `eth_getBlockAccessListByBlockHash`
-    async fn block_access_list_by_block_hash(&self, hash: B256) -> Result<Option<Value>> {
+    async fn block_access_list_by_block_hash(&self, hash: B256) -> Result<Option<BlockAccessList>> {
         self.eth.block_access_list_by_block_hash(hash).instrument(engine_span!()).await
     }
 
@@ -191,12 +188,12 @@ where
     async fn block_access_list_by_block_number(
         &self,
         block_number: BlockNumberOrTag,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<BlockAccessList>> {
         self.eth.block_access_list_by_block_number(block_number).instrument(engine_span!()).await
     }
 
     /// Handler for `eth_getBlockAccessList`
-    async fn block_access_list(&self, block_id: BlockId) -> Result<Option<Value>> {
+    async fn block_access_list(&self, block_id: BlockId) -> Result<Option<BlockAccessList>> {
         self.eth.block_access_list(block_id).instrument(engine_span!()).await
     }
 

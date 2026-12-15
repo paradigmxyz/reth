@@ -3,18 +3,75 @@
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use alloy_provider::Provider;
-use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdateError, PayloadStatusEnum};
+use alloy_rpc_types_engine::{
+    ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum,
+};
 use futures::FutureExt;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{eth_payload_attributes, test_chain_spec, E2ETestSetupExt};
 use reth_node_api::BeaconForkChoiceUpdateError;
-use reth_node_ethereum::{EthEngineTypes, EthereumNode};
+use reth_node_ethereum::EthereumNode;
 use reth_provider::{DatabaseProviderFactory, HeaderProvider};
-use reth_rpc_api::{EngineApiClient, TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
+use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use std::time::Duration;
 
-#[tokio::test]
+#[reth_concurrency::test]
+async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
+    let (mut nodes, _) = EthereumNode::test_setup(2, chain_spec.clone())
+        .with_connect_nodes(false)
+        .with_initial_forkchoice(false)
+        .build()
+        .await?;
+    let node = nodes.pop().unwrap();
+    let mut producer = nodes.pop().unwrap();
+    let engine = node.auth_server_handle().http_client();
+    let rpc = node.rpc_provider();
+    let canonical = node.inner.provider.canonical_in_memory_state();
+    assert!(canonical.get_finalized_num_hash().is_none());
+
+    for _ in 0..4 {
+        node.submit_payload(producer.advance_block().await?).await?;
+    }
+    let [b1, b2, b3, b4] = [1, 2, 3, 4].map(|number| producer.block_hash(number));
+    // Valid for every head below since it is after the last block.
+    let attributes = eth_payload_attributes(&chain_spec, producer.payload.timestamp + 1);
+
+    // Request a payload on both updates of the second round only.
+    for (attributes, parent, head) in [(None, b1, b2), (Some(attributes), b3, b4)] {
+        // Advance the head with safe at its parent, then move safe to the head.
+        for safe in [parent, head] {
+            let response = engine
+                .request::<_, ForkchoiceUpdated>(
+                    "engine_forkchoiceUpdatedV3",
+                    (
+                        ForkchoiceState {
+                            head_block_hash: head,
+                            safe_block_hash: safe,
+                            finalized_block_hash: B256::ZERO,
+                        },
+                        attributes.clone(),
+                    ),
+                )
+                .await?;
+            assert_eq!(response.payload_status.status, PayloadStatusEnum::Valid);
+            assert_eq!(response.payload_status.latest_valid_hash, Some(head));
+            assert_eq!(response.payload_id.is_some(), attributes.is_some());
+            assert_eq!(
+                rpc.get_block_by_number(BlockNumberOrTag::Latest).await?.unwrap().header.hash,
+                head
+            );
+            assert_eq!(canonical.get_safe_num_hash().map(|block| block.hash), Some(safe));
+            assert!(canonical.get_finalized_num_hash().is_none());
+        }
+    }
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -57,13 +114,12 @@ async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
             let payload = envelope.execution_payload;
             let hash = payload.payload_inner.payload_inner.block_hash;
             for client in [&producer_engine, &engine] {
-                let status = EngineApiClient::<EthEngineTypes>::new_payload_v3(
-                    client,
-                    payload.clone(),
-                    vec![],
-                    B256::ZERO,
-                )
-                .await?;
+                let status = client
+                    .request::<_, PayloadStatus>(
+                        "engine_newPayloadV3",
+                        (payload.clone(), Vec::<B256>::new(), B256::ZERO),
+                    )
+                    .await?;
                 assert_eq!(status.status, PayloadStatusEnum::Valid);
             }
             producer.update_forkchoice(genesis, hash).await?;
@@ -171,13 +227,13 @@ async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
 }
 
 /// Restoring a persisted head must update canonical state before disk reorg cleanup completes.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_restores_reorged_out_persisted_head() -> eyre::Result<()> {
     assert_fcu_restores_reorged_out_persisted_head(3).await
 }
 
 /// A stale persisted head above a shorter sibling branch must also become canonical again.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_restores_reorged_out_persisted_head_above_shorter_branch() -> eyre::Result<()> {
     assert_fcu_restores_reorged_out_persisted_head(1).await
 }
@@ -231,13 +287,12 @@ async fn assert_fcu_restores_reorged_out_persisted_head(sibling_len: u64) -> eyr
             let payload = envelope.execution_payload;
             let hash = payload.payload_inner.payload_inner.block_hash;
             for client in [&producer_engine, &engine] {
-                let status = EngineApiClient::<EthEngineTypes>::new_payload_v3(
-                    client,
-                    payload.clone(),
-                    vec![],
-                    B256::ZERO,
-                )
-                .await?;
+                let status = client
+                    .request::<_, PayloadStatus>(
+                        "engine_newPayloadV3",
+                        (payload.clone(), Vec::<B256>::new(), B256::ZERO),
+                    )
+                    .await?;
                 assert_eq!(status.status, PayloadStatusEnum::Valid);
             }
             producer.update_forkchoice(genesis, hash).await?;
@@ -254,9 +309,10 @@ async fn assert_fcu_restores_reorged_out_persisted_head(sibling_len: u64) -> eyr
     // persistence task attempts to remove A, leaving the old headers visible on disk.
     let provider = node.inner.provider.clone();
     let disk_reorg_guard =
-        tokio::task::spawn_blocking(move || provider.database_provider_rw()).await??;
+        reth_concurrency::_async::task::spawn_blocking(move || provider.database_provider_rw())
+            .await??;
     for head in [*b.last().unwrap(), a[3]] {
-        let status = tokio::time::timeout(
+        let status = reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             node.engine.forkchoice_updated(ForkchoiceState {
                 head_block_hash: head,
@@ -294,7 +350,7 @@ async fn assert_fcu_restores_reorged_out_persisted_head(sibling_len: u64) -> eyr
 
 /// A forkchoice update to genesis must unwind the canonical chain when unwinding to a canonical
 /// ancestor is enabled. Genesis is always loaded from the database and has no parent state.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn fcu_unwinds_canonical_chain_to_genesis() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -333,9 +389,12 @@ async fn fcu_unwinds_canonical_chain_to_genesis() -> eyre::Result<()> {
         };
         let payload = envelope.execution_payload;
         let hash = payload.payload_inner.payload_inner.block_hash;
-        let status =
-            EngineApiClient::<EthEngineTypes>::new_payload_v3(&engine, payload, vec![], B256::ZERO)
-                .await?;
+        let status = engine
+            .request::<_, PayloadStatus>(
+                "engine_newPayloadV3",
+                (payload, Vec::<B256>::new(), B256::ZERO),
+            )
+            .await?;
         assert_eq!(status.status, PayloadStatusEnum::Valid);
         node.update_forkchoice(genesis, hash).await?;
         head = hash;
@@ -363,7 +422,7 @@ async fn fcu_unwinds_canonical_chain_to_genesis() -> eyre::Result<()> {
 /// Payload jobs the harness did not start or did not resolve must not affect the next block it
 /// builds, e.g. a job started by a forkchoice update with payload attributes sent by the test, or
 /// by a cancelled `advance_block`.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -373,12 +432,12 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     let engine = node.auth_server_handle().http_client();
 
     let attributes = eth_payload_attributes(&chain_spec, node.payload.timestamp + 10);
-    let updated = EngineApiClient::<EthEngineTypes>::fork_choice_updated_v3(
-        &engine,
-        ForkchoiceState::same_hash(genesis),
-        Some(attributes),
-    )
-    .await?;
+    let updated = engine
+        .request::<_, ForkchoiceUpdated>(
+            "engine_forkchoiceUpdatedV3",
+            (ForkchoiceState::same_hash(genesis), Some(attributes)),
+        )
+        .await?;
     assert!(updated.payload_id.is_some());
 
     // The first poll sends the forkchoice update that starts the payload job.
@@ -388,5 +447,34 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     assert_eq!(payload.block().parent_hash, genesis);
     assert_eq!(node.block_hash(1), payload.block().hash());
 
+    Ok(())
+}
+
+/// Backfill stops at finalized block 127; live sync must connect buffered blocks 128 and 129.
+#[reth_concurrency::test]
+async fn cold_sync_reaches_head_above_finalized() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, _) = EthereumNode::test_setup_for(EthereumHardfork::Shanghai)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .build()
+        .await?;
+    let mut follower = nodes.pop().unwrap();
+    let mut producer = nodes.pop().unwrap();
+    let head = producer.advance_blocks(129).await?.pop().unwrap();
+    let state = ForkchoiceState {
+        head_block_hash: producer.block_hash(129),
+        safe_block_hash: producer.block_hash(128),
+        finalized_block_hash: producer.block_hash(127),
+    };
+    producer.connect(&mut follower).await;
+
+    assert_eq!(
+        follower.engine.new_payload_from_block(head.block().clone(), None).await?.status,
+        PayloadStatusEnum::Syncing
+    );
+    follower.sync_to_forkchoice(state).await?;
+    assert_eq!(follower.current_forkchoice_state()?, state);
     Ok(())
 }

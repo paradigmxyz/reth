@@ -5,19 +5,33 @@ use alloy_primitives::{
     Address, Bytes,
 };
 use evm2::{
-    evm::precompile::{PrecompileOutput, PrecompileProvider},
+    evm::{
+        precompile::{PrecompileOutput, PrecompileProvider},
+        PrewarmSet,
+    },
     interpreter::{GasTracker, Message},
     Evm, EvmTypesHost, PrecompileError,
 };
-use moka::policy::EvictionPolicy;
+use reth_concurrency::sync::dashmap::DashMap;
 #[cfg(feature = "metrics")]
 use reth_metrics::Metrics;
-use reth_primitives_traits::dashmap::DashMap;
 use std::{fmt, hash::Hash, sync::Arc};
 use tracing::error;
 
-/// Default max cache size for [`PrecompileCache`].
-const MAX_CACHE_SIZE: u32 = 1024 * 1024;
+/// Largest input kept in [`PrecompileCache::small`], which covers ecrecover, the BN254 additions
+/// and multiplications, and short hashes.
+const SMALL_INPUT_SIZE: usize = 128;
+
+/// Number of entries of [`PrecompileCache::small`].
+///
+/// A full table takes at most about 12 MiB with inputs and outputs of [`SMALL_INPUT_SIZE`].
+const SMALL_CACHE_ENTRIES: usize = 1 << 15;
+
+/// Number of entries of [`PrecompileCache::large`].
+///
+/// A full table takes at most about 4 MiB with inputs and outputs of
+/// [`MAX_PRECOMPILE_CACHE_INPUT_SIZE`].
+const LARGE_CACHE_ENTRIES: usize = 1 << 10;
 
 /// Maximum input retained by a precompile cache.
 const MAX_PRECOMPILE_CACHE_INPUT_SIZE: usize = 2 * 1024;
@@ -58,10 +72,28 @@ where
 }
 
 /// Cache for one precompile's inputs and outputs.
+///
+/// Lookups are a probe of a fixed-size table, where a new entry replaces the one it collides
+/// with. Inputs are split by size so that many small entries fit without letting large ones
+/// grow the cache past about 16 MiB.
 struct PrecompileCache<S> {
-    cache: moka::sync::Cache<Bytes, CacheEntry<S>, DefaultHashBuilder>,
+    /// Entries with inputs of up to [`SMALL_INPUT_SIZE`].
+    small: PrecompileCacheTable<S>,
+    /// Entries with larger inputs, up to [`MAX_PRECOMPILE_CACHE_INPUT_SIZE`].
+    large: PrecompileCacheTable<S>,
     #[cfg(feature = "metrics")]
-    metrics: std::sync::OnceLock<CachedPrecompileMetrics>,
+    metrics: reth_concurrency::sync::OnceLock<CachedPrecompileMetrics>,
+}
+
+/// A table of [`PrecompileCache`].
+type PrecompileCacheTable<S> =
+    fixed_cache::Cache<Bytes, CacheEntry<S>, DefaultHashBuilder, PrecompileCacheConfig>;
+
+/// Configuration of [`PrecompileCacheTable`].
+struct PrecompileCacheConfig;
+
+impl fixed_cache::CacheConfig for PrecompileCacheConfig {
+    const STATS: bool = false;
 }
 
 impl<S> fmt::Debug for PrecompileCache<S> {
@@ -76,12 +108,8 @@ where
 {
     fn default() -> Self {
         Self {
-            cache: moka::sync::CacheBuilder::new(MAX_CACHE_SIZE as u64)
-                .eviction_policy(EvictionPolicy::lru())
-                .weigher(|key: &Bytes, value: &CacheEntry<S>| {
-                    (key.len() + value.output.bytes().len()) as u32
-                })
-                .build_with_hasher(Default::default()),
+            small: fixed_cache::Cache::new(SMALL_CACHE_ENTRIES, Default::default()),
+            large: fixed_cache::Cache::new(LARGE_CACHE_ENTRIES, Default::default()),
             #[cfg(feature = "metrics")]
             metrics: Default::default(),
         }
@@ -93,12 +121,19 @@ where
     S: Eq + Hash + std::fmt::Debug + Send + Sync + Clone + 'static,
 {
     fn get(&self, input: &[u8], spec: S) -> Option<CacheEntry<S>> {
-        self.cache.get(input).filter(|entry| entry.spec == spec)
+        self.table(input.len()).get(input).filter(|entry| entry.spec == spec)
     }
 
-    fn insert(&self, input: Bytes, value: CacheEntry<S>) -> usize {
-        self.cache.insert(input, value);
-        self.cache.entry_count() as usize
+    fn insert(&self, input: Bytes, value: CacheEntry<S>) {
+        self.table(input.len()).insert(input, value)
+    }
+
+    const fn table(&self, input_len: usize) -> &PrecompileCacheTable<S> {
+        if input_len <= SMALL_INPUT_SIZE {
+            &self.small
+        } else {
+            &self.large
+        }
     }
 }
 
@@ -165,6 +200,10 @@ where
         self.inner.addresses()
     }
 
+    fn warm_addresses(&self, warm: &mut PrewarmSet) {
+        self.inner.warm_addresses(warm);
+    }
+
     fn precompile_ids(&self) -> Vec<(Address, evm2::precompiles::PrecompileId)> {
         self.inner.precompile_ids()
     }
@@ -226,7 +265,7 @@ where
 
         let cacheable_input = message.input.len() <= MAX_PRECOMPILE_CACHE_INPUT_SIZE;
         if cacheable_input &&
-            let Some(entry) = cache.get(message.input.as_ref(), self.spec_id.clone())
+            let Some(entry) = cache.get(evm.message_input(message), self.spec_id.clone())
         {
             return Some(match gas.spend(entry.regular_gas_used).map_err(PrecompileError::from) {
                 Ok(()) => {
@@ -246,12 +285,14 @@ where
             })
         }
 
+        // Copy the input before running the precompile: it may be a range of the caller's memory.
+        let input = cacheable_input.then(|| Bytes::copy_from_slice(evm.message_input(message)));
         let before = GasSnapshot::new(gas);
         let result = self.inner.execute(evm, message, gas)?;
         let after = GasSnapshot::new(gas);
 
         match &result {
-            Ok(output) if cacheable_input => {
+            Ok(output) if let Some(input) = input => {
                 if before.reservoir != after.reservoir {
                     error!(
                         target: "evm::precompile_cache",
@@ -271,8 +312,8 @@ where
                         "cacheable precompile changed refund gas, skipping cache insertion"
                     );
                 } else if let Some(regular_gas_used) = after.spent.checked_sub(before.spent) {
-                    let _size = cache.insert(
-                        Bytes::copy_from_slice(message.input.as_ref()),
+                    cache.insert(
+                        input,
                         CacheEntry {
                             output: output.clone(),
                             regular_gas_used,
@@ -281,7 +322,6 @@ where
                     );
                     #[cfg(feature = "metrics")]
                     if let Some(metrics) = metrics {
-                        metrics.precompile_cache_size.set(_size as f64);
                         metrics.precompile_cache_misses.increment(1);
                     }
                 } else {
@@ -361,9 +401,6 @@ pub struct CachedPrecompileMetrics {
     /// Precompile cache misses.
     pub precompile_cache_misses: metrics::Counter,
 
-    /// Precompile cache size. Uses the LRU cache length as the size metric.
-    pub precompile_cache_size: metrics::Gauge,
-
     /// Precompile execution errors.
     pub precompile_errors: metrics::Counter,
 }
@@ -432,6 +469,11 @@ mod tests {
         assert!(evm.precompiles().contains(&custom));
         assert!(!evm.precompiles().contains(&identity));
         assert!(!evm.precompiles().contains(&standard));
+        // The cache forwards the inner warm set, which keeps the addresses from before the move.
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(warm.is_warm(&standard));
+        assert!(!warm.is_warm(&moved));
         crate::Evm::move_precompiles(&mut evm, [(custom, identity)]).unwrap();
         assert!(!evm.precompiles().contains(&custom));
         assert!(evm.precompiles().contains(&identity));
@@ -441,7 +483,7 @@ mod tests {
         assert_eq!(evm.precompiles().precompile_ids(), before);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn moves_isolate_cached_outputs_without_disabling_caching() {
         let spec = SpecId::OSAKA;
         let identity = Address::with_last_byte(4);
@@ -477,7 +519,7 @@ mod tests {
             destination,
             code_address: destination,
             call_target: destination,
-            input: input.clone(),
+            input: input.clone().into(),
             ..Default::default()
         };
         for _ in 0..2 {
@@ -503,7 +545,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn caches_successful_precompile_output() {
         let cache_map = PrecompileCacheMap::default();
         let mut provider = CachedPrecompileProvider::new(
@@ -526,7 +568,7 @@ mod tests {
             gas_limit: 30_000,
             destination: address,
             caller: Address::ZERO,
-            input: Bytes::copy_from_slice(b"cached-input"),
+            input: Bytes::copy_from_slice(b"cached-input").into(),
             value: U256::ZERO,
             code_address: address,
             call_target: address,
@@ -542,7 +584,8 @@ mod tests {
         assert_eq!(output.bytes(), b"cached-input");
 
         let cache = cache_map.cache_for_address(address);
-        let entry = cache.get(message.input.as_ref(), SpecId::OSAKA).expect("cache entry exists");
+        let entry =
+            cache.get(evm.message_input(&message), SpecId::OSAKA).expect("cache entry exists");
         assert_eq!(entry.output.bytes(), b"cached-input");
         assert_eq!(entry.regular_gas_used, 18);
 
@@ -554,7 +597,7 @@ mod tests {
         assert_eq!(output.bytes(), b"cached-input");
         assert_eq!(hit_gas.spent(), 18);
     }
-    #[test]
+    #[reth_concurrency::test]
     fn identity_cache_obeys_input_size_boundary() {
         let cache = PrecompileCacheMap::default();
         let mut provider = CachedPrecompileProvider::new(
@@ -579,25 +622,25 @@ mod tests {
                 destination: address,
                 code_address: address,
                 call_target: address,
-                input: Bytes::from(vec![1; len]),
+                input: Bytes::from(vec![1; len]).into(),
                 ..Default::default()
             };
             let output = provider
                 .execute(&mut evm, &message, &mut GasTracker::new(30_000))
                 .unwrap()
                 .unwrap();
-            assert_eq!(output.bytes(), message.input.as_ref());
+            assert_eq!(output.bytes(), evm.message_input(&message));
             assert_eq!(
                 cache
                     .cache_for_address(address)
-                    .get(message.input.as_ref(), SpecId::OSAKA)
+                    .get(evm.message_input(&message), SpecId::OSAKA)
                     .is_some(),
                 len == 2048
             );
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn caller_dependent_precompiles_are_not_cached() {
         let spec = SpecId::OSAKA;
         let custom = Address::with_last_byte(0x40);
@@ -644,6 +687,31 @@ mod tests {
             }
             assert!(!cache.0.contains_key(&identity));
             assert!(!provider.cache_map.0.contains_key(&identity));
+        }
+    }
+
+    #[test]
+    fn splits_entries_by_input_size() {
+        let spec = SpecId::OSAKA;
+        let cache = PrecompileCache::default();
+        for len in [SMALL_INPUT_SIZE, SMALL_INPUT_SIZE + 1, MAX_PRECOMPILE_CACHE_INPUT_SIZE] {
+            let input = Bytes::from(vec![1; len]);
+            cache.insert(
+                input.clone(),
+                CacheEntry {
+                    output: PrecompileOutput::new(input.clone()),
+                    regular_gas_used: 15,
+                    spec,
+                },
+            );
+            assert_eq!(cache.get(&input, spec).unwrap().output.bytes(), &input);
+            let (holds, other) = if len <= SMALL_INPUT_SIZE {
+                (&cache.small, &cache.large)
+            } else {
+                (&cache.large, &cache.small)
+            };
+            assert!(holds.get(input.as_ref()).is_some());
+            assert!(other.get(input.as_ref()).is_none());
         }
     }
 }

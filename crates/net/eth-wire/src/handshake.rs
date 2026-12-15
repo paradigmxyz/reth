@@ -1,10 +1,13 @@
 use crate::{
     errors::{EthHandshakeError, EthStreamError, P2PStreamError},
     message::MAX_MESSAGE_SIZE,
+    p2pstream::log_prefix,
     CanDisconnect,
 };
+use alloy_primitives::hex;
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream};
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{
     DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage, StatusMessage,
     UnifiedStatus,
@@ -12,7 +15,6 @@ use reth_eth_wire_types::{
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::GotExpected;
 use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
-use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use tracing::{debug, trace};
 
@@ -117,7 +119,12 @@ where
         ) {
             Ok(status) => status,
             Err(err) => {
-                debug!("decode error in eth handshake: msg={their_msg:x}");
+                debug!(
+                    %err,
+                    len = their_msg.len(),
+                    msg = %hex::encode(log_prefix(&their_msg)),
+                    "decode error in eth handshake"
+                );
                 unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
                 return Err(EthStreamError::InvalidMessage(err));
             }

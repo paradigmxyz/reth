@@ -5,6 +5,8 @@ mod custom_genesis;
 mod dev;
 mod eip6780;
 mod eth;
+mod eth72;
+mod executor_replay;
 mod exex;
 mod finality;
 mod forkchoice;
@@ -15,9 +17,11 @@ mod prestate;
 mod reorg;
 mod restart;
 mod rpc;
+mod rpc_gas_cap;
 mod selfdestruct;
 mod simulate;
 mod snap;
 mod utils;
+mod witness;
 
 const fn main() {}

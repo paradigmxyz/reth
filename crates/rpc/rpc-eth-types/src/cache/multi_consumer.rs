@@ -2,20 +2,23 @@
 //! a cache miss.
 
 use super::metrics::CacheMetrics;
+use alloy_primitives::map::DefaultHashBuilder;
+use reth_concurrency::_async::time::Instant;
+use reth_lru::LruMap;
 use reth_primitives_traits::InMemorySize;
-use schnellru::{ByLength, LruMap};
 use std::{
     collections::{hash_map::Entry, HashMap},
     fmt::{self, Debug, Formatter},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     time::Duration,
 };
-use tokio::time::Instant;
 
 /// A multi-consumer LRU cache bounded by entry count and estimated payload size.
-pub struct MultiConsumerLruCache<K: Hash + Eq, V, S> {
+///
+/// `H` hashes the keys of the cached values.
+pub struct MultiConsumerLruCache<K: Hash + Eq, V, S, H = DefaultHashBuilder> {
     /// The LRU cache.
-    cache: LruMap<K, CachedValue<V>>,
+    cache: LruMap<K, CachedValue<V>, H>,
     /// All queued consumers.
     queued: HashMap<K, Vec<S>>,
     /// Cache metrics.
@@ -28,7 +31,7 @@ pub struct MultiConsumerLruCache<K: Hash + Eq, V, S> {
     metrics_dirty: bool,
 }
 
-impl<K: Hash + Eq, V, S> Debug for MultiConsumerLruCache<K, V, S> {
+impl<K: Hash + Eq, V, S, H> Debug for MultiConsumerLruCache<K, V, S, H> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MultiConsumerLruCache")
             .field("cache_length", &self.cache.len())
@@ -39,13 +42,16 @@ impl<K: Hash + Eq, V, S> Debug for MultiConsumerLruCache<K, V, S> {
     }
 }
 
-impl<K: Hash + Eq, V, S> MultiConsumerLruCache<K, V, S> {
+impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
     /// Creates an empty cache with entry and payload byte limits and a metric label.
     ///
     /// Setting either limit to zero disables caching, but consumers can still queue requests.
-    pub fn new(max_len: u32, max_bytes: usize, cache_id: &str) -> Self {
+    pub fn new(max_len: u32, max_bytes: usize, cache_id: &str) -> Self
+    where
+        H: Default,
+    {
         Self {
-            cache: LruMap::new(ByLength::new(max_len)),
+            cache: LruMap::with_hasher(max_len, H::default()),
             queued: Default::default(),
             metrics: CacheMetrics::new_with_labels(&[("cache", cache_id.to_string())]),
             memory_usage: 0,
@@ -125,7 +131,7 @@ impl<K: Hash + Eq, V, S> MultiConsumerLruCache<K, V, S> {
     where
         V: InMemorySize,
     {
-        if self.cache.limiter().max_length() == 0 || self.max_bytes == 0 {
+        if self.cache.max_length() == 0 || self.max_bytes == 0 {
             return false
         }
         let size = value.size();
@@ -138,24 +144,18 @@ impl<K: Hash + Eq, V, S> MultiConsumerLruCache<K, V, S> {
             self.memory_usage -= previous.size;
             self.metrics_dirty = true;
         }
-        while self.cache.len() >= self.cache.limiter().max_length() as usize ||
+        while self.cache.len() >= self.cache.max_length() as usize ||
             self.memory_usage > self.max_bytes - size
         {
             self.pop_oldest();
         }
 
-        let previous_len = self.cache.len();
-        let inserted = self.cache.insert(key, CachedValue { value, size, last_access: now });
-        if inserted {
-            self.memory_usage += size;
-            self.metrics_dirty = true;
-        }
-        if self.cache.len() != previous_len + usize::from(inserted) {
-            // A failed allocation can make the LRU evict internally while trying to insert.
-            self.memory_usage = self.cache.iter().map(|(_, entry)| entry.size).sum();
-            self.metrics_dirty = true;
-        }
-        inserted
+        // The loop above made room, so this never evicts.
+        let evicted = self.cache.insert(key, CachedValue { value, size, last_access: now });
+        debug_assert!(evicted.is_none());
+        self.memory_usage += size;
+        self.metrics_dirty = true;
+        true
     }
 
     /// Shrinks the capacity of the queue with a lower limit.
@@ -220,10 +220,8 @@ struct CachedValue<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[derive(Debug, PartialEq, Eq)]
     struct Weighted(usize);
@@ -243,7 +241,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn count_and_byte_limits_evict_oldest_entries() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(3, 10, "test");
         for key in 0..3 {
@@ -262,7 +260,7 @@ mod tests {
         assert_eq!(cache.memory_usage, 10);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replacement_removal_and_oversized_values() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(cache.insert(0, Weighted(6)));
@@ -286,31 +284,31 @@ mod tests {
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn idle_eviction_preserves_hits_and_queued_consumers() {
-        let mut cache = MultiConsumerLruCache::new(3, 10, "test");
+        let mut cache = MultiConsumerLruCache::<_, _, _>::new(3, 10, "test");
         let timeout = Duration::from_secs(10);
         for key in 0..3 {
             assert!(cache.insert(key, Weighted(3)));
         }
         assert!(cache.queue(1, 42));
         assert!(!cache.queue(1, 43));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.get(&0).is_some());
         assert!(cache.contains_key(&1));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 3);
         assert_eq!(cache.remove(&1), Some(vec![42, 43]));
         assert!(cache.contains_key(&0));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), Duration::ZERO);
         assert_eq!(cache.memory_usage, 3);
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn payloads_are_only_measured_on_enabled_insertions() {
         for (count, bytes) in [(0, 10), (10, 0), (10, 3)] {
             let measurements = Arc::new(AtomicUsize::new(0));
@@ -328,7 +326,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gauges_only_republished_after_cache_changes() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(!cache.update_cached_metrics());
@@ -342,7 +340,7 @@ mod tests {
         assert!(cache.update_cached_metrics());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn batched_timestamps_preserve_idle_eviction_order() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(4, 12, "test");
         let start = Instant::now();
@@ -350,26 +348,26 @@ mod tests {
         for key in 0..3 {
             assert!(cache.insert_at(key, Weighted(3), start));
         }
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         let now = Instant::now();
         assert!(cache.get_at(&0, now).is_some());
 
         // Insertions and later hits in a batch share its timestamp even if the clock advances.
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.insert_at(3, Weighted(3), now));
         assert!(cache.get_at(&2, now).is_some());
         cache.evict_expired(Instant::now(), timeout);
         assert!(!cache.contains_key(&1));
         assert_eq!(cache.memory_usage, 9);
 
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn idle_eviction_is_bounded_and_preserves_renewed_entries() {
-        let mut cache = MultiConsumerLruCache::new(12, 36, "test");
+        let mut cache = MultiConsumerLruCache::<_, _, _>::new(12, 36, "test");
         let start = Instant::now();
         let timeout = Duration::from_secs(10);
         for key in 0..12 {

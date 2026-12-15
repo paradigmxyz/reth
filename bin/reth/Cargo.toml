@@ -21,6 +21,7 @@ assets = [
     ["../../LICENSE-APACHE", "usr/share/doc/reth/", "644"],
     ["../../LICENSE-MIT", "usr/share/doc/reth/", "644"],
     ["../../LICENSES/*", "usr/share/doc/reth/LICENSES/", "644"],
+    ["../../crates/rpc/jsonrpsee/LICENSE", "usr/share/doc/reth/LICENSES/jsonrpsee-MIT.txt", "644"],
 ]
 systemd-units = { enable = false, start = false, unit-name = "reth", unit-scripts = "../../pkg/reth/debian" }
 
@@ -28,6 +29,7 @@ systemd-units = { enable = false, start = false, unit-name = "reth", unit-script
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-ethereum-cli.workspace = true
 reth-chainspec.workspace = true
@@ -42,7 +44,7 @@ reth-consensus-common.workspace = true
 reth-rpc-builder.workspace = true
 reth-rpc.workspace = true
 reth-rpc-convert.workspace = true
-reth-rpc-api = { workspace = true, features = ["client"] }
+reth-rpc-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
 reth-network = { workspace = true, features = ["serde"] }
@@ -66,14 +68,14 @@ alloy-rpc-types = { workspace = true, features = ["engine"] }
 tracing.workspace = true
 
 # misc
-aquamarine.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
+reth-cli-commands.workspace = true
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-node-bindings.workspace = true
 alloy-provider = { workspace = true, features = ["reqwest"] }
 alloy-rpc-types-eth.workspace = true
-backon.workspace = true
 blake3.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
@@ -85,7 +87,31 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 toml.workspace = true
 zstd.workspace = true
 
+[build-dependencies]
+reth-node-version-build.workspace = true
+
 [features]
+fuzz = [
+    "alloy-primitives/map-fixed-hash",
+    "reth-concurrency/fuzz",
+    "reth-cli-commands/fuzz",
+    "reth-cli-runner/fuzz",
+    "reth-db/fuzz",
+    "reth-network/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-node-metrics/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-provider/fuzz",
+    "reth-rpc/fuzz",
+    "reth-rpc-builder/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-ethereum-cli/fuzz",
+]
 default = [
     "jemalloc",
     "otlp",
@@ -106,6 +132,13 @@ jit = [
 gmp = [
     "reth-ethereum-cli/gmp",
     "reth-node-ethereum/gmp",
+]
+# Runs the BN254 precompiles on MCL instead of arkworks. On x86-64 CPUs with BMI2 and ADX, MCL's
+# static destructor frees its JIT code at process exit, so a BN254 call still running on another
+# thread then can crash the process.
+bn254-mcl = [
+    "reth-ethereum-cli/bn254-mcl",
+    "reth-node-ethereum/bn254-mcl",
 ]
 
 otlp = [

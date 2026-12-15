@@ -221,6 +221,10 @@ pub enum Eip4844PoolTransactionError {
     /// Thrown if blob transaction has an EIP-7594 style sidecar but EIP-7594 support is disabled.
     #[error("eip-7594 sidecar disallowed")]
     Eip7594SidecarDisallowed,
+    /// Thrown if a blob transaction fetched as cells keeps no cells at all, so there is nothing
+    /// to store.
+    #[error("too few eip-7594 cells")]
+    TooFewEip7594Cells,
 }
 
 /// Represents all errors that can happen when validating transactions for the pool for EIP-7702
@@ -382,7 +386,10 @@ impl InvalidPoolTransactionError {
                 false
             }
             Self::ExceedsMaxInitCodeSize(_, _) => true,
-            Self::OversizedData { .. } => true,
+            Self::OversizedData { .. } => {
+                // local setting
+                false
+            }
             Self::Underpriced => {
                 // local setting
                 false
@@ -417,7 +424,8 @@ impl InvalidPoolTransactionError {
                     }
                     Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka |
                     Eip4844PoolTransactionError::UnexpectedEip7594SidecarBeforeOsaka |
-                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed => {
+                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed |
+                    Eip4844PoolTransactionError::TooFewEip7594Cells => {
                         // for now we do not want to penalize peers for broadcasting different
                         // sidecars
                         false
@@ -559,5 +567,13 @@ mod tests {
         );
 
         assert!(!err.is_bad_blob_sidecar());
+    }
+
+    #[test]
+    fn oversized_data_is_not_bad_transaction() {
+        let err = InvalidPoolTransactionError::OversizedData { size: 2048, limit: 1024 };
+        assert!(err.is_oversized());
+        assert!(!err.is_bad_transaction());
+        assert!(!PoolError::new(TxHash::ZERO, err).is_bad_transaction());
     }
 }

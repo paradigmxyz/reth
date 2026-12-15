@@ -4,6 +4,7 @@ use alloy_consensus::{constants::ETH_TO_WEI, Header, TxEip1559, TxReceipt};
 use alloy_eips::eip1559::INITIAL_BASE_FEE;
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, Address, Bytes, TxKind, B256, U256};
+use futures_util::{FutureExt, StreamExt};
 use reth_chainspec::{ChainSpecBuilder, ChainSpecProvider, MAINNET};
 use reth_config::config::StageConfig;
 use reth_consensus::noop::NoopConsensus;
@@ -16,10 +17,7 @@ use reth_downloaders::{
 use reth_ethereum_primitives::{Block, BlockBody, Transaction};
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_evm_ethereum::EthEvmConfig;
-use reth_network_p2p::{
-    bodies::downloader::BodyDownloader,
-    headers::downloader::{HeaderDownloader, SyncTarget},
-};
+use reth_network_p2p::{bodies::downloader::BodyDownloader, headers::downloader::HeaderDownloader};
 use reth_primitives_traits::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
     RecoveredBlock, SealedBlock,
@@ -34,16 +32,19 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{sets::DefaultStages, stages::StorageHashingStage};
 use reth_stages_api::{
-    ExecInput, ExecOutput, Pipeline, Stage, StageError, StageId, StageSet, UnwindInput,
-    UnwindOutput,
+    ExecInput, ExecOutput, Pipeline, PipelineEvent, Stage, StageError, StageId, StageSet,
+    UnwindInput, UnwindOutput,
 };
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::{
     ChangeSetReader, StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
 };
+use reth_storage_overlay::OverlayManager;
 use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{
+    hashed_cursor::HashedPostStateCursorFactory, HashedPostState, KeccakKeyHasher, StateRoot,
+};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -153,7 +154,7 @@ fn build_downloaders_from_file_client(
         .build(file_client.clone(), consensus.clone())
         .into_task_with(&runtime);
     header_downloader.update_local_head(genesis);
-    header_downloader.update_sync_target(SyncTarget::Tip(tip));
+    header_downloader.update_sync_target(tip);
 
     let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
         .build(file_client, consensus, provider_factory)
@@ -360,15 +361,17 @@ async fn run_pipeline_forward_and_unwind(
         // Convert bundle state to hashed post state and compute state root
         let hashed_state =
             HashedPostState::from_bundle_state::<KeccakKeyHasher>(output.state.state());
-        type TestStateRoot<'a, TX, A> = StateRoot<
-            reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-            reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
-        >;
+        let sorted = hashed_state.clone().into_sorted();
         let (state_root, _trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-            TestStateRoot::<_, A>::overlay_root_with_updates(
-                provider.tx_ref(),
-                &hashed_state.clone().into_sorted(),
+            StateRoot::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                    &sorted,
+                ),
             )
+            .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+            .root_with_updates()
         })?;
 
         // Create receipts for receipt root calculation (one per transaction)
@@ -424,6 +427,7 @@ async fn run_pipeline_forward_and_unwind(
     let tip = file_client.tip().expect("tip");
 
     let mut stages_config = StageConfig::default();
+    stages_config.execution.max_blocks = Some(1);
     if interrupt_unwind {
         // Exercise full Merkle rebuilds with the five-block interruption fixture.
         stages_config.merkle.rebuild_threshold = 1;
@@ -540,7 +544,16 @@ async fn run_pipeline_forward_and_unwind(
         assert_eq!(pipeline_provider_factory.provider()?.pipeline_unwind()?, None);
         pipeline_provider_factory.clone().assert_consistent()?;
     } else {
+        let mut events = pipeline.events();
         pipeline.unwind(unwind_target, None)?;
+        let mut execution_tip = num_blocks;
+        while let Some(Some(event)) = events.next().now_or_never() {
+            if let PipelineEvent::Unwound { stage_id: StageId::Execution, result } = event {
+                assert_eq!(result.checkpoint.block_number, execution_tip - 1);
+                execution_tip = result.checkpoint.block_number;
+            }
+        }
+        assert_eq!(execution_tip, unwind_target);
     }
 
     // Verify unwind
@@ -593,7 +606,7 @@ async fn run_pipeline_forward_and_unwind(
             .build(resync_file_client.clone(), resync_consensus.clone())
             .into_task_with(&resync_runtime);
     resync_header_downloader.update_local_head(unwind_head);
-    resync_header_downloader.update_sync_target(SyncTarget::Tip(tip));
+    resync_header_downloader.update_sync_target(tip);
 
     let mut resync_body_downloader = BodiesDownloaderBuilder::new(resync_stages_config.bodies)
         .build(resync_file_client, resync_consensus, pipeline_provider_factory.clone())
@@ -677,7 +690,7 @@ async fn run_pipeline_forward_and_unwind(
 /// 4. Forward syncs to block 5, unwinds to block 2, then re-syncs to block 5
 ///
 /// This exercises both account and storage hashing/history stages.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(None, 5, 2, false).await
 }
@@ -690,13 +703,13 @@ async fn test_pipeline() -> eyre::Result<()> {
 /// - `AccountHashingStage` and `StorageHashingStage` are no-ops during forward execution
 /// - Changesets are stored in static files with pre-hashed storage keys
 /// - Unwind must still revert hashed state via the hashing stages before `MerkleUnwind` validates
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_pipeline_v2() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(Some(StorageSettings::v2()), 5, 2, false).await
 }
 
 /// A fresh pipeline must finish the durable unwind before trusting Execution's checkpoint.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn interrupted_storage_v2_unwind_recovers() -> eyre::Result<()> {
     run_pipeline_forward_and_unwind(Some(StorageSettings::v2()), 5, 2, true).await
 }
@@ -735,7 +748,7 @@ async fn reopen_provider_factory(
     let db = factory.db_ref().clone();
     let datadir = db.path().to_path_buf();
     drop(factory);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
         while Arc::strong_count(&db) != 1 {
             tokio::task::yield_now().await;
         }
@@ -745,25 +758,30 @@ async fn reopen_provider_factory(
     drop(db.into_inner_db());
     let db = reth_db::init_db(datadir.join("db"), reth_db::mdbx::DatabaseArguments::test())?;
     // A downloader can release its MDBX handle just before its RocksDB handle finishes closing.
-    let rocksdb = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match RocksDBProvider::builder(datadir.join("rocksdb")).with_default_tables().build() {
-                Ok(provider) => break Ok(provider),
-                Err(reth_provider::ProviderError::Database(reth_db::DatabaseError::Open(
-                    error,
-                ))) if error.message.contains("lock hold by current process") => {
-                    tokio::task::yield_now().await;
+    let rocksdb =
+        reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match RocksDBProvider::builder(datadir.join("rocksdb"))
+                    .with_default_tables()
+                    .build()
+                {
+                    Ok(provider) => break Ok(provider),
+                    Err(reth_provider::ProviderError::Database(reth_db::DatabaseError::Open(
+                        error,
+                    ))) if error.message.contains("lock hold by current process") => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => break Err(error),
                 }
-                Err(error) => break Err(error),
             }
-        }
-    })
-    .await??;
+        })
+        .await??;
     ProviderFactory::new(
         Arc::new(reth_db::test_utils::TempDatabase::new(db, datadir.clone())),
         chain_spec,
         StaticFileProvider::read_write(datadir.join("static_files"))?,
         rocksdb,
+        OverlayManager::default(),
         reth_tasks::Runtime::test(),
     )
     .map_err(Into::into)

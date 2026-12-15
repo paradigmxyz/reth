@@ -37,8 +37,8 @@ use crate::{
 use alloy_eips::eip2124::Head;
 use alloy_primitives::{BlockNumber, B256};
 use eyre::Context;
-use rayon::ThreadPoolBuilder;
 use reth_chainspec::{Chain, EthChainSpec, EthereumHardforks};
+use reth_concurrency::sync::rayon::ThreadPoolBuilder;
 use reth_config::{config::EtlConfig, PruneConfig};
 use reth_consensus::noop::NoopConsensus;
 use reth_db_api::{
@@ -76,7 +76,7 @@ use reth_provider::{
     RocksDBBalStore, RocksDBProviderFactory, StageCheckpointReader, StaticFileProviderBuilder,
     StaticFileProviderFactory, StorageSettingsCache,
 };
-use reth_prune::{PruneMode, PruneModes, PrunerBuilder};
+use reth_prune::{PruneModes, PrunerBuilder};
 use reth_rpc_builder::config::RethRpcServerConfig;
 use reth_rpc_layer::JwtSecret;
 use reth_stages::{
@@ -84,7 +84,7 @@ use reth_stages::{
     stages::{EraImportSource, EraStage, MerkleStage},
     MetricEvent, PipelineBuilder, PipelineTarget, StageId, StageSet,
 };
-use reth_static_file::{blocks_per_file_for_prune_distance, StaticFileProducer, StaticFileSegment};
+use reth_static_file::StaticFileProducer;
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::TaskExecutor;
 use reth_tracing::tracing::{debug, error, info, warn};
@@ -513,17 +513,8 @@ where
 
         let prune_config = self.prune_config();
 
-        let mut blocks_per_file = static_files_config.as_blocks_per_file_map();
-        // Receipts in static files are pruned by deleting whole files, so with the default file
-        // size a distance-based prune target is only reached every 500k blocks. Unless a file size
-        // is explicitly configured, derive one from the prune distance so retention tracks the
-        // configured distance.
-        if blocks_per_file.get(StaticFileSegment::Receipts).is_none() &&
-            let Some(PruneMode::Distance(distance)) = prune_config.segments.receipts
-        {
-            blocks_per_file
-                .insert(StaticFileSegment::Receipts, blocks_per_file_for_prune_distance(distance));
-        }
+        let blocks_per_file =
+            static_files_config.blocks_per_file_with_pruning(prune_config.segments.receipts);
 
         // Apply per-segment blocks_per_file configuration
         let static_file_provider =
@@ -552,18 +543,22 @@ where
             .map(|distance| {
                 RocksDBBalStore::with_buffer_retention_distance(rocksdb_provider.clone(), distance)
             })
-            .unwrap_or_else(|| RocksDBBalStore::new(rocksdb_provider.clone()));
+            .unwrap_or_else(|| RocksDBBalStore::new(rocksdb_provider.clone()))
+            .with_bodies_prune_mode(
+                prune_config.segments.bodies_history,
+                prune_config.minimum_pruning_distance,
+            );
         let bal_store = BalStoreHandle::new(bal_store);
         let factory = ProviderFactory::new(
             self.right().clone(),
             self.chain_spec(),
             static_file_provider,
             rocksdb_provider,
+            overlay_manager,
             self.task_executor().clone(),
         )?
         .with_prune_modes(prune_config.segments)
         .with_minimum_pruning_distance(prune_config.minimum_pruning_distance)
-        .with_overlay_manager(overlay_manager)
         .with_bal_store(bal_store);
 
         recover(&factory)?;
@@ -892,7 +887,7 @@ where
     DB: Database + DatabaseMetrics + Clone + Unpin + 'static,
 {
     /// Returns the configured `ProviderFactory`.
-    const fn provider_factory(&self) -> &ProviderFactory<NodeTypesWithDBAdapter<N, DB>> {
+    pub const fn provider_factory(&self) -> &ProviderFactory<NodeTypesWithDBAdapter<N, DB>> {
         &self.right().provider_factory
     }
 

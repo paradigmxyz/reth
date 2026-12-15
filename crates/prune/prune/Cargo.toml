@@ -12,6 +12,7 @@ description = "Pruning implementation"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth
 reth-exex-types.workspace = true
 reth-db-api.workspace = true
@@ -38,13 +39,22 @@ tracing.workspace = true
 thiserror.workspace = true
 itertools.workspace = true
 tokio.workspace = true
-rustc-hash.workspace = true
 
 [dev-dependencies]
 # reth
 reth-stages = { workspace = true, features = ["test-utils"] }
 reth-primitives-traits = { workspace = true, features = ["arbitrary"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 
 assert_matches.workspace = true
+
+[features]
+fuzz = [
+    "reth-db-api/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-provider/fuzz",
+    "reth-stages/fuzz",
+]

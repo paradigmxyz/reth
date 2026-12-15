@@ -2,9 +2,8 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use crate::common::CliNodeTypes;
+use crate::common::{retry, CliNodeTypes};
 use alloy_eips::BlockHashOrNumber;
-use backon::{ConstantBuilder, Retryable};
 use clap::{Parser, Subcommand};
 use eyre::WrapErr;
 use futures::FutureExt;
@@ -39,40 +38,43 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
             Subcommands::Header { args, id } => {
                 let handle = args.launch_network::<N>().await?;
                 let fetch_client = handle.fetch_client().await?;
-                let backoff = args.backoff();
 
-                let header = (move || get_single_header(fetch_client.clone(), id))
-                    .retry(backoff)
-                    .notify(|err, _| tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying..."))
-                    .await?;
+                let header = retry(
+                    args.max_retries(),
+                    || get_single_header(fetch_client.clone(), id),
+                    |err| tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying..."),
+                )
+                .await?;
                 tracing::info!(target: "reth::cli", ?header, "Successfully downloaded header");
             }
 
             Subcommands::Body { args, id } => {
                 let handle = args.launch_network::<N>().await?;
                 let fetch_client = handle.fetch_client().await?;
-                let backoff = args.backoff();
+                let max_retries = args.max_retries();
 
                 let hash = match id {
                     BlockHashOrNumber::Hash(hash) => hash,
                     BlockHashOrNumber::Number(number) => {
                         tracing::info!(target: "reth::cli", "Block number provided. Downloading header first...");
                         let client = fetch_client.clone();
-                        let header = (move || {
-                            get_single_header(client.clone(), BlockHashOrNumber::Number(number))
-                        })
-                        .retry(backoff)
-                        .notify(|err, _| tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying..."))
+                        let header = retry(
+                            max_retries,
+                            || get_single_header(client.clone(), BlockHashOrNumber::Number(number)),
+                            |err| tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying..."),
+                        )
                         .await?;
                         header.hash()
                     }
                 };
-                let (_, result) = (move || {
-                    let client = fetch_client.clone();
-                    client.get_block_bodies(vec![hash])
-                })
-                .retry(backoff)
-                .notify(|err, _| tracing::warn!(target: "reth::cli", error = %err, "Error requesting block. Retrying..."))
+                let (_, result) = retry(
+                    max_retries,
+                    || {
+                        let client = fetch_client.clone();
+                        client.get_block_bodies(vec![hash])
+                    },
+                    |err| tracing::warn!(target: "reth::cli", error = %err, "Error requesting block. Retrying..."),
+                )
                 .await?
                 .split();
                 if result.len() != 1 {
@@ -216,13 +218,14 @@ impl<C: ChainSpecParser> DownloadArgs<C> {
                 .manager()
                 .await?;
         let handle = net.handle().clone();
-        tokio::task::spawn(net.boxed());
+        reth_concurrency::_async::task::spawn(net.boxed());
 
         Ok(handle)
     }
 
-    pub fn backoff(&self) -> ConstantBuilder {
-        ConstantBuilder::default().with_max_times(self.retries.max(1))
+    /// Returns how often a failed request is retried, at least once.
+    fn max_retries(&self) -> usize {
+        self.retries.max(1)
     }
 }
 

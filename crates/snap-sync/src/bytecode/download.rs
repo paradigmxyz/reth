@@ -196,7 +196,7 @@ mod tests {
         provider.tx_ref().get::<tables::Bytecodes>(keccak256(code)).unwrap().is_some()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_code_is_requested_once_and_persisted_for_every_account() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -218,7 +218,7 @@ mod tests {
         assert!(coverage.is_complete());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_repair_requests_only_the_code_of_its_account() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(*client.code_requests(), [vec![keccak256(code(2))]]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn code_a_peer_does_not_have_stays_missing() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -271,7 +271,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn requests_ask_for_at_most_the_configured_hashes() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);

@@ -149,6 +149,7 @@ impl MetricServer {
         task_executor: TaskExecutor,
         pprof_dump_dir: PathBuf,
     ) -> eyre::Result<()> {
+        // HTTP transport remains native I/O; the selected runtime does not model sockets.
         let listener = tokio::net::TcpListener::bind(listen_addr)
             .await
             .wrap_err("Could not bind to address")?;
@@ -158,7 +159,7 @@ impl MetricServer {
         let executor = task_executor.clone();
         let requests = Arc::new(Semaphore::new(MAX_CONCURRENT_METRICS_REQUESTS));
         task_executor.spawn_with_graceful_shutdown_signal(async move |mut signal| loop {
-            let io = tokio::select! {
+            let io = reth_concurrency::_async::select! {
                 _ = &mut signal => break,
                 io = listener.accept() => {
                     match io {
@@ -210,7 +211,7 @@ impl MetricServer {
                             let _entered = span.enter();
                             // Keep the concurrency slot even if the client disconnects.
                             let _permit = permit;
-                            tokio::runtime::Handle::current().block_on(async move {
+                            reth_concurrency::_async::runtime::Handle::current().block_on(async move {
                                 let (parts, body) = response.into_parts();
                                 body.collect().await.map(|body| {
                                     Response::from_parts(parts, Full::new(body.to_bytes()))
@@ -233,7 +234,7 @@ impl MetricServer {
             });
 
             let mut shutdown = signal.clone().ignore_guard();
-            tokio::task::spawn(async move {
+            reth_concurrency::_async::task::spawn(async move {
                 let _ = jsonrpsee_server::serve_with_graceful_shutdown(io, service, &mut shutdown)
                     .await
                     .inspect_err(|error| tracing::debug!(%error, "failed to serve request"));
@@ -259,12 +260,12 @@ impl MetricServer {
             tracing::info!(url = %url, interval = ?interval, "Starting task to push metrics to gateway");
             let handle = install_prometheus_recorder();
             loop {
-                tokio::select! {
+                reth_concurrency::_async::select! {
                     _ = &mut signal => {
                         tracing::info!("Shutting down task to push metrics to gateway");
                         break;
                     }
-                    _ = tokio::time::sleep(interval) => {
+                    _ = reth_concurrency::_async::time::sleep(interval) => {
                         hooks.refresh_background(&executor);
                         let hooks = hooks.clone();
                         let metrics_handle = handle.handle().clone();
@@ -519,8 +520,9 @@ fn handle_pprof_heap(_pprof_dump_dir: &PathBuf) -> Response<Full<Bytes>> {
     response
 }
 
-#[cfg(tokio_unstable)]
+#[cfg(all(tokio_unstable, not(all(feature = "fuzz", dst))))]
 async fn handle_tokio_dump() -> Response<Full<Bytes>> {
+    // This diagnostic inspects native Tokio workers, not the deterministic scheduler.
     let handle = tokio::runtime::Handle::current();
     let dump = handle.dump().await;
 
@@ -535,7 +537,7 @@ async fn handle_tokio_dump() -> Response<Full<Bytes>> {
     response
 }
 
-#[cfg(not(tokio_unstable))]
+#[cfg(any(not(tokio_unstable), all(feature = "fuzz", dst)))]
 async fn handle_tokio_dump() -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(
         b"tokio task dump not available. Rebuild with RUSTFLAGS=\"--cfg tokio_unstable\" and tokio's `taskdump` feature.",
@@ -571,7 +573,7 @@ mod tests {
         listener.local_addr().unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_metrics_endpoint() {
         // Install the recorder before serve() so gauge registrations are captured,
         // mirroring how start_prometheus_endpoint() works in the real node launch.
@@ -688,7 +690,7 @@ mod tests {
             .await
             .unwrap();
         let busy_url = format!("http://{busy_addr}");
-        let mut scrapes = tokio::task::JoinSet::new();
+        let mut scrapes = reth_concurrency::_async::task::JoinSet::new();
         for _ in 0..MAX_CONCURRENT_METRICS_REQUESTS {
             let client = client.clone();
             let url = busy_url.clone();
@@ -700,7 +702,7 @@ mod tests {
                 response.bytes().await.unwrap();
             });
         }
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             started.acquire_many(MAX_CONCURRENT_METRICS_REQUESTS as u32),
         )
@@ -708,7 +710,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .forget();
-        let response = tokio::time::timeout(
+        let response = reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             client.get(&busy_url).header(ACCEPT_ENCODING, "gzip").send(),
         )
@@ -720,7 +722,9 @@ mod tests {
         // Closing the channel releases every collector, including during panic unwinding.
         drop(release);
         while let Some(result) =
-            tokio::time::timeout(Duration::from_secs(10), scrapes.join_next()).await.unwrap()
+            reth_concurrency::_async::time::timeout(Duration::from_secs(10), scrapes.join_next())
+                .await
+                .unwrap()
         {
             result.unwrap();
         }
@@ -730,7 +734,7 @@ mod tests {
         drop(runtime);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_background_hooks_do_not_block_collection() {
         install_prometheus_recorder();
 
@@ -788,7 +792,9 @@ mod tests {
 
         // once it completes, its values are rendered by the following scrape
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), completed.notified()).await.unwrap();
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), completed.notified())
+            .await
+            .unwrap();
         let body = Client::new().get(&url).send().await.unwrap().text().await.unwrap();
         assert!(
             body.contains("test_background_hook_collections"),

@@ -51,7 +51,7 @@ use reth_rpc_eth_api::{
         config::{EthConfigApiServer, EthConfigHandler},
         pending_block::BuildPendingEnv,
     },
-    RpcConvert, RpcNodeCore, RpcNodeCoreExt, RpcTypes, SignableTxRequest,
+    RpcConvert, RpcTypes, SignableTxRequest,
 };
 use reth_rpc_eth_types::{error::FromEvmError, EthApiError};
 use reth_rpc_server_types::RethRpcModule;
@@ -305,7 +305,10 @@ where
     /// Sets the tokio runtime for the RPC servers.
     ///
     /// Caution: This runtime must not be created from within asynchronous context.
-    pub fn with_tokio_runtime(self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Self { inner } = self;
         Self { inner: inner.with_tokio_runtime(tokio_runtime) }
     }
@@ -323,7 +326,6 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
-    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: Send,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
@@ -349,8 +351,6 @@ where
             ctx.sender_recovery_cache.clone(),
         );
 
-        let parent_bal_validation = ctx.config.rpc.rpc_flashbots_parent_bal;
-
         let eth_config =
             EthConfigHandler::new(ctx.node.provider().clone(), ctx.node.evm_config().clone());
 
@@ -374,12 +374,6 @@ where
             })
             .map_auth_http_middleware(|middleware| Stack::new(ssz_proxy_layer, middleware))
             .launch_add_ons_with(ctx, move |container| {
-                let validation_api = if parent_bal_validation {
-                    validation_api
-                        .with_parent_bal_cache(container.registry.eth_api().cache().clone())
-                } else {
-                    validation_api
-                };
                 container.modules.merge_if_module_configured(
                     RethRpcModule::Flashbots,
                     validation_api.into_rpc(),
@@ -425,7 +419,6 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
-    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: PayloadValidatorBuilder<N>,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
@@ -545,7 +538,12 @@ pub fn build_evm_config<C: EthereumHardforks>(
     dump_dir: Option<std::path::PathBuf>,
 ) -> eyre::Result<(EthEvmConfig<C, RethEvmFactory>, Option<Arc<JitMetrics>>)> {
     if !jit.enabled {
-        let factory = RethEvmFactory::disabled();
+        // Keep the configured mode and tuning so `reth_jit enable` starts the backend with them.
+        // Blocking mode would start the backend immediately, so it only applies with `--jit`.
+        let config = RuntimeConfig { blocking: false, ..jit_runtime_config(jit) };
+        #[cfg(not(unix))]
+        let config = RuntimeConfig { jit_mode: JitMode::InProcess, ..config };
+        let factory = RethEvmFactory::new(JitBackend::new(config)?);
         return Ok((EthEvmConfig::new_with_evm_factory(chain_spec, factory), None));
     }
 
@@ -626,8 +624,8 @@ where
             ctx.task_executor().spawn_with_graceful_shutdown_signal(|shutdown| async move {
                 let mut shutdown = std::pin::pin!(shutdown);
                 loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    reth_concurrency::_async::select! {
+                        _ = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)) => {
                             jit_metrics.record(&metrics_backend.stats());
                         }
                         _ = &mut shutdown => break,

@@ -1,8 +1,10 @@
 //! `Eth` bundle implementation and helpers.
 
-use alloy_consensus::{transaction::TxHashRef, EnvKzgSettings, Transaction as _};
+use crate::eth::sim_bundle::{DEFAULT_SIM_TIMEOUT, MAX_SIM_TIMEOUT};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, EnvKzgSettings, Transaction as _};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{uint, Keccak256, U256};
+use alloy_rpc_types_eth::BlockOverrides;
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTransactionResult};
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
@@ -18,9 +20,12 @@ use reth_rpc_eth_types::{
 use reth_storage_api::BlockReaderIdExt;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{
-    EthBlobTransactionSidecar, EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
+    EthBlobTransactionSidecar, EthPoolTransaction, PoolTransaction, TransactionPool,
 };
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// `Eth` bundle implementation.
 pub struct EthBundle<Eth> {
@@ -48,6 +53,13 @@ where
     /// another (or the same) block. This can be used to simulate future blocks with the current
     /// state, or it can be used to simulate a past block. The sender is responsible for signing the
     /// transactions and using the correct nonce and ensuring validity
+    ///
+    /// Contracts observe the simulated block's gas limit unless the request overrides it.
+    /// The RPC gas cap also bounds the gas available to the bundle.
+    ///
+    /// The simulation is bounded by the request's `timeout` in milliseconds, capped at 30
+    /// seconds, or by 5 seconds if it is missing or zero. No transaction starts after it expires,
+    /// the request then fails with [`EthApiError::ExecutionTimedOut`].
     pub async fn call_bundle(
         &self,
         bundle: EthCallBundle,
@@ -57,7 +69,7 @@ where
             block_number,
             coinbase,
             state_block_number,
-            timeout: _,
+            timeout,
             timestamp,
             gas_limit,
             difficulty,
@@ -87,18 +99,26 @@ where
             )
         }
 
-        let transactions =
-            self.eth_api().recover_raw_transactions::<PoolPooledTx<Eth::Pool>>(txs)?;
+        // A zero timeout selects the default instead of expiring immediately.
+        let timeout = timeout
+            .filter(|timeout| *timeout > 0)
+            .map(Duration::from_millis)
+            .map_or(DEFAULT_SIM_TIMEOUT, |timeout| timeout.min(MAX_SIM_TIMEOUT));
 
         let block_id: alloy_rpc_types_eth::BlockId = state_block_number.into();
         // Note: the block number is considered the `parent` block: <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2104>
         let (mut evm_env, at, parent) = if block_id.is_pending() {
-            let PendingBlockEnv { evm_env, origin } = self.eth_api().pending_block_env_and_cfg()?;
+            let PendingBlockEnv { mut evm_env, origin } =
+                self.eth_api().pending_block_env_and_cfg()?;
             let at = origin.state_block_id();
             let parent = match origin {
                 PendingBlockEnvOrigin::ActualPending(block, _) => block.clone_sealed_header(),
                 PendingBlockEnvOrigin::DerivedFromLatest(header) => header,
             };
+            // need to adjust the timestamp for the next block
+            if timestamp.is_none() {
+                evm_env.block_env_mut().timestamp += uint!(12_U256);
+            }
             (evm_env, at, parent)
         } else {
             let parent = self
@@ -107,47 +127,46 @@ where
                 .sealed_header_by_id(block_id)
                 .map_err(Eth::Error::from_eth_err)?
                 .ok_or(EthApiError::HeaderNotFound(block_id))?;
-            let evm_env = self.eth_api().evm_env_for_header(&parent)?;
+            // The bundle runs in the block after the state block, so it uses that block's fork
+            // rules. The timestamp selects them, so it is applied before the environment is built.
+            let mut evm_env = self.eth_api().next_evm_env_with_overrides(
+                &parent,
+                Some(&BlockOverrides { time: timestamp, ..Default::default() }),
+            )?;
+            // The next block's randomness is unknown, so keep the state block's as before.
+            evm_env.block_env_mut().prevrandao =
+                parent.mix_hash().map(|hash| U256::from_be_bytes(hash.0)).unwrap_or_default();
+            evm_env.block_env_mut().difficulty = parent.difficulty();
             (evm_env, parent.hash().into(), parent)
         };
+
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         if let Some(coinbase) = coinbase {
             evm_env.block_env_mut().beneficiary = coinbase;
         }
 
-        // need to adjust the timestamp for the next block
         if let Some(timestamp) = timestamp {
             evm_env.block_env_mut().timestamp = U256::from(timestamp);
-        } else {
-            evm_env.block_env_mut().timestamp += uint!(12_U256);
         }
 
         if let Some(difficulty) = difficulty {
             evm_env.block_env_mut().difficulty = difficulty;
         }
 
-        // Validate that the bundle does not contain more than MAX_BLOB_NUMBER_PER_BLOCK blob
-        // transactions.
-        let blob_gas_used = transactions.iter().filter_map(|tx| tx.blob_gas_used()).sum::<u64>();
-        if blob_gas_used > 0 {
-            let blob_params = self
-                .eth_api()
-                .provider()
-                .chain_spec()
-                .blob_params_at_timestamp(evm_env.block_env().timestamp.saturating_to())
-                .unwrap_or_else(BlobParams::cancun);
-            if blob_gas_used > blob_params.max_blob_gas_per_block() {
-                return Err(EthApiError::InvalidParams(
-                    EthBundleError::Eip4844BlobGasExceeded(blob_params.max_blob_gas_per_block())
-                        .to_string(),
-                )
-                .into())
-            }
-        }
+        // The blob transactions of the bundle share the blob gas of one block.
+        let max_blob_gas_per_block = self
+            .eth_api()
+            .provider()
+            .chain_spec()
+            .blob_params_at_timestamp(evm_env.block_env().timestamp.saturating_to())
+            .unwrap_or_else(BlobParams::cancun)
+            .max_blob_gas_per_block();
 
-        // Apply gas limit: default to call gas limit unless user requests a smaller limit
-        let block_gas_limit = gas_limit.unwrap_or(call_gas_limit);
-        evm_env.block_env_mut().gas_limit = U256::from(block_gas_limit);
+        if let Some(gas_limit) = gas_limit {
+            evm_env.block_env_mut().gas_limit = U256::from(gas_limit);
+        }
+        let bundle_gas_limit = call_gas_limit.min(evm_env.block_env().gas_limit.saturating_to());
 
         // The bundle is simulated on top of the state block, so default to the next block's base
         // fee. <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2130>
@@ -162,7 +181,7 @@ where
             evm_env.block_env_mut().basefee = U256::from(next_base_fee);
         }
 
-        let state_block_number = evm_env.block_env().number;
+        let state_block_number = parent.number();
         // use the block number of the request
         evm_env.block_env_mut().number = U256::from(block_number);
 
@@ -183,35 +202,44 @@ where
                     .map_err(Eth::Error::from_eth_err)?
                     .map(|acc| acc.balance)
                     .unwrap_or_default();
-                let separate_block_gas = evm_env.version().feature(evm2::EvmFeatures::EIP8037);
-                let tx_gas_limit_cap = evm_env.version().tx_gas_limit_cap;
+                let mut block_gas = BundleBlockGas::new(bundle_gas_limit, evm_env.version());
                 let mut evm = eth_api.evm_config().evm_with_env(&mut db, evm_env);
                 let mut coinbase_balance_before_tx = initial_coinbase;
                 let mut coinbase_balance_after_tx = initial_coinbase;
-                let mut total_gas_used = 0u64;
-                let mut regular_gas_used = 0u64;
-                let mut state_gas_used = 0u64;
                 let mut total_gas_fees = U256::ZERO;
                 let mut hasher = Keccak256::new();
 
-                let mut results = Vec::with_capacity(transactions.len());
-                for tx in transactions {
+                let mut blob_gas_used = 0u64;
+                // Not sized from `txs`, which are not decoded yet. Block gas bounds the pushes.
+                let mut results = Vec::new();
+                // Starts here, so waiting for the permit does not count.
+                let deadline = Instant::now() + timeout;
+                for tx in txs {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
 
-                    // Admit each transaction against the gas left in the block, like the block
-                    // executor does: EIP-8037 keeps separate regular and state gas pools.
-                    let regular_limit = tx.gas_limit().min(tx_gas_limit_cap);
-                    let exceeds_block_gas = if separate_block_gas {
-                        regular_limit > block_gas_limit.saturating_sub(regular_gas_used) ||
-                            tx.gas_limit() > block_gas_limit.saturating_sub(state_gas_used)
-                    } else {
-                        regular_limit > block_gas_limit.saturating_sub(total_gas_used)
-                    };
-                    if exceeds_block_gas {
+                    if Instant::now() >= deadline {
+                        return Err(EthApiError::ExecutionTimedOut(timeout).into())
+                    }
+
+                    // Decode and recover a transaction only when the loop reaches it, so that the
+                    // deadline and the gas limit also bound this work.
+                    let tx = eth_api.recover_raw_pooled_transaction(&tx)?;
+
+                    blob_gas_used =
+                        blob_gas_used.saturating_add(tx.blob_gas_used().unwrap_or_default());
+                    if blob_gas_used > max_blob_gas_per_block {
                         return Err(EthApiError::InvalidParams(
-                            EthBundleError::BundleGasLimitExceeded(block_gas_limit).to_string(),
+                            EthBundleError::Eip4844BlobGasExceeded(max_blob_gas_per_block)
+                                .to_string(),
+                        )
+                        .into())
+                    }
+
+                    if !block_gas.admits(tx.gas_limit()) {
+                        return Err(EthApiError::InvalidParams(
+                            EthBundleError::BundleGasLimitExceeded(bundle_gas_limit).to_string(),
                         )
                         .into())
                     }
@@ -246,9 +274,7 @@ where
                     let result = evm.transact_commit(&tx_env).map_err(Eth::Error::from_evm_err)?;
 
                     let gas_used = result.tx_gas_used();
-                    total_gas_used += gas_used;
-                    regular_gas_used += result.execution_gas_spent();
-                    state_gas_used += result.state_gas_spent();
+                    block_gas.record(&result);
 
                     let gas_fees = U256::from(gas_used) * U256::from(gas_price);
                     total_gas_fees += gas_fees;
@@ -291,6 +317,7 @@ where
 
                 // populate the response
 
+                let total_gas_used = block_gas.gas_used();
                 let coinbase_diff = coinbase_balance_after_tx.saturating_sub(initial_coinbase);
                 let eth_sent_to_coinbase = coinbase_diff.saturating_sub(total_gas_fees);
                 let bundle_gas_price =
@@ -302,7 +329,7 @@ where
                     eth_sent_to_coinbase,
                     gas_fees: total_gas_fees,
                     results,
-                    state_block_number: state_block_number.to(),
+                    state_block_number,
                     total_gas_used,
                 };
 
@@ -312,7 +339,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<Eth> EthCallBundleApiServer for EthBundle<Eth>
 where
     Eth: EthTransactions + Call,
@@ -361,32 +387,96 @@ pub enum EthBundleError {
     BundleGasLimitExceeded(u64),
 }
 
+/// Gas a simulated bundle uses from the block it is simulated in.
+///
+/// Transactions are admitted against the gas left in the block, like the block executor does:
+/// EIP-8037 keeps separate regular and state gas pools.
+#[derive(Debug)]
+pub(crate) struct BundleBlockGas {
+    limit: u64,
+    tx_gas_limit_cap: u64,
+    separate_pools: bool,
+    gas_used: u64,
+    regular_gas_used: u64,
+    state_gas_used: u64,
+}
+
+impl BundleBlockGas {
+    /// Creates an unused budget of `limit` gas for a block executed with `version`.
+    pub(crate) const fn new(limit: u64, version: &evm2::Version) -> Self {
+        Self {
+            limit,
+            tx_gas_limit_cap: version.tx_gas_limit_cap,
+            separate_pools: version.feature(evm2::EvmFeatures::EIP8037),
+            gas_used: 0,
+            regular_gas_used: 0,
+            state_gas_used: 0,
+        }
+    }
+
+    /// Returns the receipt gas used by the recorded transactions.
+    pub(crate) const fn gas_used(&self) -> u64 {
+        self.gas_used
+    }
+
+    /// Returns whether a transaction with `gas_limit` fits in the gas left in the block.
+    pub(crate) fn admits(&self, gas_limit: u64) -> bool {
+        let regular_limit = gas_limit.min(self.tx_gas_limit_cap);
+        if self.separate_pools {
+            regular_limit <= self.limit.saturating_sub(self.regular_gas_used) &&
+                gas_limit <= self.limit.saturating_sub(self.state_gas_used)
+        } else {
+            regular_limit <= self.limit.saturating_sub(self.gas_used)
+        }
+    }
+
+    /// Records the gas spent by an executed transaction.
+    pub(crate) const fn record<E>(&mut self, result: &evm2::TxResultExt<E>) {
+        self.gas_used += result.tx_gas_used();
+        self.regular_gas_used += result.execution_gas_spent();
+        self.state_gas_used += result.state_gas_spent();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EthApiBuilder;
-    use alloy_consensus::{transaction::SignerRecoverable, TxEip1559};
-    use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip2718::Encodable2718, BlockNumberOrTag};
+    use alloy_consensus::{
+        transaction::SignerRecoverable, SignableTransaction, TxEip1559, TxEip4844,
+        TxEip4844WithSidecar,
+    };
+    use alloy_eips::{
+        eip1559::INITIAL_BASE_FEE,
+        eip2718::Encodable2718,
+        eip4844::{Blob, BlobTransactionSidecar},
+        BlockNumberOrTag,
+    };
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{Address, TxKind};
-    use reth_chain_state::ExecutedBlock;
-    use reth_chainspec::ChainSpecBuilder;
+    use alloy_primitives::{Address, TxKind, B256};
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock};
+    use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::Block as EthBlock;
+    use reth_ethereum_primitives::{Block as EthBlock, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::RecoveredBlock;
+    use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock};
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{
+            create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_in_memory_state_writer,
+        },
     };
     use reth_rpc_eth_api::helpers::SpawnBlocking;
-    use reth_storage_overlay::OverlayManager;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::{
+        noop::NoopTransactionPool, test_utils::testing_pool, EthPooledTransaction,
+    };
 
     /// The bundle is simulated in the block after the state block, so a transaction that only
     /// covers the next block's base fee, but not the state block's, must be accepted.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_uses_next_block_base_fee() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -415,11 +505,17 @@ mod tests {
             )]);
         let chain_spec =
             Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
-        let overlay_manager = OverlayManager::default();
-        let factory = create_test_provider_factory_with_chain_spec(chain_spec)
-            .with_overlay_manager(overlay_manager.clone());
+        let (factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(chain_spec);
         init_genesis(&factory).unwrap();
-        let provider = BlockchainProvider::new(factory).unwrap();
+        let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers().unwrap(),
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+        );
 
         let eth_api = EthApiBuilder::new(
             provider.clone(),
@@ -447,6 +543,7 @@ mod tests {
                 let expected_tip =
                     (next_base_fee + 1) as u128 - base_fee.unwrap_or(next_base_fee as u128);
                 assert_bundle_fees(&response, expected_tip);
+                assert_eq!(response.state_block_number, 0);
             }
         }
 
@@ -476,8 +573,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        overlay_manager.insert_block(pending_block.clone());
-        provider.canonical_in_memory_state().set_pending_block(pending_block);
+        canonical_in_memory_state_writer.set_pending_block(pending_block);
         let pending_next_base_fee = next_base_fee - next_base_fee / 8;
         for base_fee in [None, Some((pending_next_base_fee - 1) as u128)] {
             let response = api
@@ -497,7 +593,7 @@ mod tests {
 
     /// The bundle's transactions share the block gas limit, and the simulation waits for a
     /// blocking IO permit.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_shares_gas_limit_and_takes_blocking_io_permit() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -560,7 +656,7 @@ mod tests {
 
         let bundle = EthCallBundle { gas_limit: Some(42_000), ..bundle };
         let permit = eth_api.acquire_owned_blocking_io().await.unwrap();
-        assert!(tokio::time::timeout(
+        assert!(reth_concurrency::_async::time::timeout(
             std::time::Duration::from_millis(200),
             api.call_bundle(bundle.clone())
         )
@@ -572,10 +668,153 @@ mod tests {
         assert_eq!(response.total_gas_used, 42_000);
     }
 
+    /// A transaction is decoded and its sender recovered only when the loop reaches it, so the
+    /// gas limit rejects the bundle before it looks at the transactions that follow.
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
+    async fn call_bundle_recovers_transactions_as_it_reaches_them() {
+        let mut rng = generators::rng();
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut rng),
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                gas_limit: 21_000,
+                max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                to: TxKind::Call(Address::random()),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+            )]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        // The second transaction does not decode.
+        let bundle = EthCallBundle {
+            txs: vec![tx.encoded_2718().into(), vec![0xff].into()],
+            block_number: 1,
+            state_block_number: BlockNumberOrTag::Number(0),
+            ..Default::default()
+        };
+
+        let error = api
+            .call_bundle(EthCallBundle { gas_limit: Some(20_999), ..bundle.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            EthApiError::InvalidParams(EthBundleError::BundleGasLimitExceeded(20_999).to_string())
+                .to_string()
+        );
+
+        let error = api.call_bundle(bundle).await.unwrap_err();
+        assert_eq!(error.to_string(), EthApiError::FailedToDecodeSignedTransaction.to_string());
+    }
+
+    /// The blob transactions of a bundle share the blob gas of one block: two transactions that
+    /// each fit in a block are rejected when together they do not.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn call_bundle_rejects_blob_gas_above_one_block() {
+        let blob_params = BlobParams::cancun();
+        let first = blob_params.max_blob_count / 2;
+        let second = blob_params.max_blob_count - first + 1;
+
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        let secret = B256::from_slice(&key.to_secret_bytes()[..]);
+        let txs: Vec<_> = [first, second]
+            .into_iter()
+            .enumerate()
+            .map(|(nonce, blobs)| {
+                let sidecar = BlobTransactionSidecar::try_from_blobs_with_settings(
+                    vec![Blob::ZERO; blobs as usize],
+                    EnvKzgSettings::Default.get(),
+                )
+                .unwrap();
+                let tx = TxEip4844 {
+                    chain_id: 1,
+                    nonce: nonce as u64,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                    max_fee_per_blob_gas: 1,
+                    blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+                    ..Default::default()
+                };
+                let signature = sign_message(secret, tx.signature_hash()).unwrap();
+                PooledTransactionVariant::Eip4844(
+                    TxEip4844WithSidecar { tx, sidecar: sidecar.into() }.into_signed(signature),
+                )
+            })
+            .collect();
+        let sender = txs[0].recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+            )]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        // The mock pool transaction drops the blob hashes when it converts back to a consensus
+        // transaction, so use the pool transaction of a node.
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            NoopTransactionPool::<EthPooledTransaction>::new(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+        let bundle = |txs: &[PooledTransactionVariant]| EthCallBundle {
+            txs: txs.iter().map(|tx| tx.encoded_2718().into()).collect(),
+            block_number: 1,
+            state_block_number: BlockNumberOrTag::Number(0),
+            ..Default::default()
+        };
+
+        // The first transaction alone fits.
+        api.call_bundle(bundle(&txs[..1])).await.unwrap();
+
+        let error = api.call_bundle(bundle(&txs)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            EthApiError::InvalidParams(
+                EthBundleError::Eip4844BlobGasExceeded(blob_params.max_blob_gas_per_block())
+                    .to_string()
+            )
+            .to_string()
+        );
+    }
+
     /// Under EIP-8037 the bundle admits transactions against separate regular and state gas
     /// pools, so a bundle that fits a block is accepted even when its receipt gas does not fit
     /// one pool.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_uses_separate_gas_pools_after_amsterdam() {
         const TX_GAS_LIMIT: u64 = 1_000_000;
 
@@ -640,7 +879,7 @@ mod tests {
 
     /// A pre-London state has no base fee check in the EVM, so the bundle must reject a fee cap
     /// below the supplied base fee instead of panicking.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_rejects_fee_cap_below_base_fee_before_london() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -695,9 +934,69 @@ mod tests {
         );
     }
 
+    /// A bundle on the last pre-London state runs in the first London block, so it accepts
+    /// EIP-1559 transactions and pays the coinbase only the tip.
+    #[reth_concurrency::test]
+    async fn call_bundle_uses_next_block_fork_rules() {
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        let tip = INITIAL_BASE_FEE as u128;
+        let tx = sign_tx_with_key_pair(
+            key,
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                // Covers the tip whether or not the first London block gets the initial base fee.
+                max_fee_per_gas: 2 * tip,
+                max_priority_fee_per_gas: tip,
+                to: TxKind::Call(Address::random()),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default().with_gas_limit(30_000_000).extend_accounts([(
+            sender,
+            GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+        )]);
+        let chain_spec = Arc::new(
+            ChainSpecBuilder::mainnet()
+                .berlin_activated()
+                .with_fork(EthereumHardfork::London, ForkCondition::Block(1))
+                .genesis(genesis)
+                .build(),
+        );
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        let response = api
+            .call_bundle(EthCallBundle {
+                txs: vec![tx.encoded_2718().into()],
+                block_number: 1,
+                state_block_number: BlockNumberOrTag::Number(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_bundle_fees(&response, tip);
+        assert_eq!(response.results[0].eth_sent_to_coinbase, U256::ZERO);
+        assert_eq!(response.state_block_number, 0);
+    }
+
     /// A pre-Cancun transaction can selfdestruct the coinbase; later fees must then be counted
     /// from a zero balance.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_counts_fees_after_coinbase_selfdestruct() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -762,6 +1061,88 @@ mod tests {
 
         assert_eq!(response.results[0].revert, None);
         assert_eq!(response.results[1].coinbase_diff, response.results[1].gas_fees);
+    }
+
+    /// No transaction starts once the bundle's timeout has expired, and a zero timeout selects
+    /// the default instead of expiring immediately.
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn call_bundle_times_out() {
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        let looping = Address::random();
+        let tx = |nonce, to, gas_limit| {
+            sign_tx_with_key_pair(
+                key,
+                reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                    chain_id: 1,
+                    nonce,
+                    gas_limit,
+                    max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                    to: TxKind::Call(to),
+                    ..Default::default()
+                }),
+            )
+        };
+        // Burns its whole gas limit, which takes longer than 1ms.
+        let slow = tx(0, looping, 10_000_000);
+        let transfer = |nonce| tx(nonce, Address::random(), 21_000);
+        let sender = slow.recover_signer().unwrap();
+
+        // `JUMPDEST PUSH0 JUMP`
+        let looping_code = [0x5b, 0x5f, 0x56];
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([
+                (sender, GenesisAccount::default().with_balance(U256::from(10u128.pow(18)))),
+                (looping, GenesisAccount::default().with_code(Some(looping_code.into()))),
+            ]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        let bundle = EthCallBundle {
+            block_number: 1,
+            state_block_number: BlockNumberOrTag::Number(0),
+            ..Default::default()
+        };
+
+        let error = api
+            .call_bundle(EthCallBundle {
+                txs: vec![slow.encoded_2718().into(), transfer(1).encoded_2718().into()],
+                timeout: Some(1),
+                ..bundle.clone()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EthApiError::ExecutionTimedOut(timeout) if timeout == Duration::from_millis(1)
+            ),
+            "{error:?}"
+        );
+
+        let response = api
+            .call_bundle(EthCallBundle {
+                txs: vec![transfer(0).encoded_2718().into()],
+                timeout: Some(0),
+                ..bundle
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.results.len(), 1);
     }
 
     fn assert_bundle_fees(response: &EthCallBundleResponse, expected_tip: u128) {

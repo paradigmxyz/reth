@@ -40,7 +40,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// Returns handle to semaphore for blocking IO tasks.
     ///
     /// This semaphore is used to limit concurrent blocking IO operations like `eth_call`,
-    /// `eth_estimateGas` and the `eth_getLogs` range scans.
+    /// `eth_estimateGas` and the `eth_getLogs` queries that read from the provider.
     fn blocking_io_task_guard(&self) -> &Arc<Semaphore>;
 
     /// Acquires a permit from the tracing task semaphore.
@@ -81,7 +81,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// Acquires a permit from the blocking IO request semaphore.
     ///
     /// This should be used for operations like `eth_call`, `eth_estimateGas` and the `eth_getLogs`
-    /// range scans, which are spawned as blocking tasks.
+    /// queries that read from the provider, which are spawned as blocking tasks.
     ///
     /// See also [`Semaphore::acquire_owned`](`tokio::sync::Semaphore::acquire_owned`).
     fn acquire_owned_blocking_io(
@@ -168,7 +168,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         let this = self.clone();
         let cancel = CancelOnDrop::default();
         let request = cancel.clone();
-        self.io_task_spawner().spawn_blocking_task(async move {
+        self.io_task_spawner().spawn_blocking_task_fn_detached(move || {
             if tx.is_closed() {
                 return
             }
@@ -201,7 +201,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         self.io_task_spawner().spawn_blocking_task(async move {
             let fut = f(this);
             tokio::pin!(fut);
-            let res = tokio::select! {
+            let res = reth_concurrency::_async::select! {
                 // Futures executed here may perform blocking work before their first yield.
                 biased;
                 _ = tx.closed() => None,
