@@ -28,11 +28,6 @@ impl<T> Key<T> {
         &self.preimage
     }
 
-    /// Consumes the key and returns its preimage.
-    pub fn into_preimage(self) -> T {
-        self.preimage
-    }
-
     /// Returns the XOR distance between the hashes of the two keys.
     pub fn distance<U>(&self, other: &Key<U>) -> Distance {
         Distance(std::array::from_fn(|i| self.hash[i] ^ other.hash[i]))

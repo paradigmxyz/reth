@@ -68,11 +68,6 @@ impl<TNodeId, TVal> PresentEntry<'_, TNodeId, TVal> {
         let (pos, _) = self.bucket.update_status_at(self.pos, state, direction)?;
         Ok(Self { bucket: self.bucket, pos })
     }
-
-    /// Removes the node from the table.
-    pub fn remove(self) {
-        self.bucket.remove_at(self.pos);
-    }
 }
 
 /// A key that is the pending node of its bucket.
@@ -105,11 +100,6 @@ impl<TNodeId, TVal> PendingEntry<'_, TNodeId, TVal> {
             pending.node.status = status;
         }
         self
-    }
-
-    /// Removes the pending node, so it never enters the bucket.
-    pub fn remove(self) {
-        *self.slot = None;
     }
 }
 
