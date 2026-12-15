@@ -13,7 +13,7 @@ use reth_db_api::{
 };
 use reth_etl::Collector;
 use reth_network_p2p::headers::{
-    downloader::{HeaderDownloader, HeaderSyncGap, SyncTarget},
+    downloader::{HeaderDownloader, HeaderSyncGap},
     error::HeadersDownloaderError,
 };
 use reth_primitives_traits::{FullBlockHeader, HeaderTy, NodePrimitives, SealedHeader};
@@ -129,10 +129,10 @@ where
     /// A download keeps its target because the tip can move with every new block, and restarting
     /// the download each time would never let a long one finish. The zero hash means that no tip
     /// has been set yet, so it is not kept.
-    fn sync_target(&self) -> SyncTarget {
+    fn sync_target(&self) -> B256 {
         match &self.sync_gap {
-            Some(gap) if gap.target != SyncTarget::Tip(B256::ZERO) => gap.target.clone(),
-            _ => SyncTarget::Tip(*self.tip.borrow()),
+            Some(gap) if gap.target != B256::ZERO => gap.target,
+            _ => *self.tip.borrow(),
         }
     }
 
@@ -156,20 +156,19 @@ where
             return Poll::Ready(())
         }
 
-        let target = gap.target.tip();
+        let target = gap.target;
         let head = gap.local_head.number();
         let latest = *self.tip.borrow();
         let collected = self.header_collector.len();
         // Peers served the chain of collected headers, so moving would only throw them away.
-        if collected > 0 || gap.target == SyncTarget::Tip(latest) {
+        if collected > 0 || gap.target == latest {
             warn!(target: "sync::stages::headers", ?target, head, ?progress, collected, ?timeout, "Header download stalled");
             return Poll::Ready(())
         }
 
         // The downloader switches in the same step, so a tip that moves back cannot resume it.
         warn!(target: "sync::stages::headers", ?target, %latest, head, ?timeout, "Header download stalled, moving it to the latest tip");
-        let gap =
-            HeaderSyncGap { local_head: gap.local_head.clone(), target: SyncTarget::Tip(latest) };
+        let gap = HeaderSyncGap { local_head: gap.local_head.clone(), target: latest };
         self.set_sync_gap(gap);
         self.stall_timeout = (timeout * 2).min(MAX_STALL_TIMEOUT);
         Poll::Ready(())
@@ -180,7 +179,7 @@ where
     where
         Downloader::Header: Clone,
     {
-        self.downloader.update_sync_gap(gap.local_head.clone(), gap.target.clone());
+        self.downloader.update_sync_gap(gap.local_head.clone(), gap.target);
         self.sync_gap = Some(gap);
         self.stall_timer = None;
         self.last_progress = None;
@@ -303,9 +302,8 @@ where
 
         // Lookup the head and tip of the sync range
         let local_head = self.provider.local_tip_header(current_checkpoint.block_number)?;
-        let target = self.sync_target();
-        let gap = HeaderSyncGap { local_head, target };
-        let tip = gap.target.tip();
+        let tip = self.sync_target();
+        let gap = HeaderSyncGap { local_head, target: tip };
 
         // Nothing to sync
         if gap.is_closed() {
@@ -814,8 +812,7 @@ mod tests {
 
         fn update_local_head(&mut self, _head: SealedHeader) {}
 
-        fn update_sync_target(&mut self, target: SyncTarget) {
-            let SyncTarget::Tip(tip) = target else { panic!("the stage syncs to a tip") };
+        fn update_sync_target(&mut self, tip: B256) {
             self.targets.push(tip);
             self.batches = self.scripts.get(&tip).cloned().unwrap_or_default();
             self.progress = None;

@@ -36,9 +36,7 @@ pub trait CanonStateSubscriptions: Send + Sync {
 
     /// Convenience method to get a stream of [`CanonStateNotification`].
     fn canonical_state_stream(&self) -> CanonStateNotificationStream<Self::Primitives> {
-        CanonStateNotificationStream {
-            st: BroadcastStream::new(self.subscribe_to_canonical_state()),
-        }
+        CanonStateNotificationStream::new(self.subscribe_to_canonical_state())
     }
 }
 
@@ -61,6 +59,13 @@ pub struct CanonStateNotificationStream<N: NodePrimitives = reth_ethereum_primit
 {
     #[pin]
     st: BroadcastStream<CanonStateNotification<N>>,
+}
+
+impl<N: NodePrimitives> CanonStateNotificationStream<N> {
+    /// Wraps a canonical state receiver, skipping lagged notifications and ending when it closes.
+    pub fn new(receiver: CanonStateNotifications<N>) -> Self {
+        Self { st: BroadcastStream::new(receiver) }
+    }
 }
 
 impl<N: NodePrimitives> Stream for CanonStateNotificationStream<N> {
