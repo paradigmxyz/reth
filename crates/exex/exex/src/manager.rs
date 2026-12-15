@@ -1827,6 +1827,28 @@ mod tests {
         Ok(())
     }
 
+    // A head check that ends while a sent revert is still unacknowledged must not apply the held
+    // report, because the revert undoes it.
+    #[reth_concurrency::test]
+    async fn head_check_keeps_report_held_before_sent_revert() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let (mut manager, events, mut notifications) =
+            single_exex_manager(Wal::new(temp_dir.path())?);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let update = canonical_notifications(1).remove(0);
+        let revert = ExExNotification::ChainReverted { old: update.committed() };
+
+        events.send(ExExEvent::FinishedHeight(update.tip().num_hash()))?;
+        manager.handle().send(ExExNotificationSource::Pipeline, revert.clone())?;
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+
+        // The first poll ends the head check, then takes the revert.
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(revert)));
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.exex_handles[0].finished_height, None);
+        Ok(())
+    }
+
     #[reth_concurrency::test]
     async fn test_sends_chain_reorged_notification() {
         let provider_factory = create_test_provider_factory();
