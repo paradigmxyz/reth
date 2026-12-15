@@ -66,7 +66,7 @@ pub use filter::{FilterOutcome, MustNotIncludeKeys};
 pub use network_stack_id::NetworkStackId;
 pub use service::{Event, Pong, TalkRequest};
 
-use metrics::{DiscoveredPeersMetrics, Discv5Metrics};
+use metrics::Discv5Metrics;
 
 /// Max kbucket index is 255.
 ///
@@ -284,14 +284,13 @@ impl Discv5 {
             ..
         } = discv5_config;
 
-        let metrics = Discv5Metrics::default();
         let discv5 = Self {
             inner: Arc::new(Inner {
                 commands: command_tx,
                 shared,
                 fork_key,
                 discovered_peer_filter,
-                metrics: metrics.clone(),
+                metrics: Discv5Metrics::default(),
                 local_port,
             }),
         };
@@ -299,17 +298,15 @@ impl Discv5 {
         //
         // 3. add boot nodes
         //
-        bootstrap(bootstrap_nodes, &discv5).await?;
+        discv5.bootstrap(bootstrap_nodes)?;
 
         //
         // 4. start bg kbuckets maintenance
         //
-        spawn_populate_kbuckets_bg(
+        discv5.spawn_populate_kbuckets_bg(
             lookup_interval,
             bootstrap_lookup_interval,
             bootstrap_lookup_countdown,
-            metrics,
-            &discv5,
         );
 
         Ok((discv5, event_rx))
@@ -584,6 +581,173 @@ impl Discv5 {
         self.inner.commands.send(command(tx)).await.map_err(|_| RequestError::ServiceStopped)?;
         Ok(rx.await.map_err(|_| RequestError::ServiceStopped)??)
     }
+
+    /// Bootstraps the node with configured peers.
+    ///
+    /// Boot nodes given as an ENR are added to the kbuckets right away, skipping those whose subnet
+    /// is full, see [`Error::SubnetLimit`]. Boot nodes given as an enode need their ENR requested
+    /// over the wire first, which is driven in the background: an unreachable boot node only
+    /// answers after the request timeout, and waiting for that would stall node startup. A boot
+    /// node that answers enters the table like any node that answered a request.
+    ///
+    /// Must be called inside a runtime, because it may spawn a task to drive the ENR requests.
+    fn bootstrap(&self, bootstrap_nodes: HashSet<BootNode>) -> Result<(), Error> {
+        trace!(target: "net::discv5",
+            ?bootstrap_nodes,
+            "adding bootstrap nodes .."
+        );
+
+        let mut enr_requests = vec![];
+        for node in bootstrap_nodes {
+            match node {
+                BootNode::Enr(node) => {
+                    let node_id = node.node_id();
+                    match self.add_node(node) {
+                        Err(err @ Error::SubnetLimit) => {
+                            debug!(target: "net::discv5", %node_id, %err, "failed adding boot node")
+                        }
+                        result => result?,
+                    }
+                }
+                BootNode::Enode(enode) => {
+                    let Ok(public_key) = id2pk(enode.id) else { continue };
+                    let (callback, rx) = oneshot::channel();
+                    let command = Command::RequestEnr {
+                        node_id: public_key.into(),
+                        public_key,
+                        socket: enode.udp_addr(),
+                        callback,
+                    };
+                    match self.inner.commands.try_send(command) {
+                        Ok(()) => enr_requests.push((enode, rx)),
+                        Err(err) => {
+                            debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only the result receivers move into the task, so it does not keep the node alive.
+        if !enr_requests.is_empty() {
+            task::spawn(
+                async move {
+                    for (enode, rx) in enr_requests {
+                        match rx.await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                debug!(target: "net::discv5",
+                                    ?enode,
+                                    %err,
+                                    "failed adding boot node"
+                                )
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+                .in_current_span(),
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Backgrounds regular look up queries, in order to keep kbuckets populated.
+    ///
+    /// The task holds a weak reference to the node and stops once every handle is dropped.
+    fn spawn_populate_kbuckets_bg(
+        &self,
+        lookup_interval: u64,
+        bootstrap_lookup_interval: u64,
+        bootstrap_lookup_countdown: u64,
+    ) {
+        let lookup_interval = Duration::from_secs(lookup_interval);
+        let mut kbucket_index = MAX_KBUCKET_INDEX;
+        let pulse_lookup_interval = Duration::from_secs(bootstrap_lookup_interval);
+        let local_node_id = self.local_enr().node_id();
+        let discv5 = Arc::downgrade(&self.inner);
+        task::spawn(
+            async move {
+                // make many fast lookup queries at bootstrap, trying to fill kbuckets at furthest
+                // log2distance from local node
+                for i in (0..bootstrap_lookup_countdown).rev() {
+                    let target = NodeId::random();
+
+                    trace!(target: "net::discv5",
+                        %target,
+                        bootstrap_boost_runs_countdown=i,
+                        lookup_interval=format!("{:#?}", pulse_lookup_interval),
+                        "starting bootstrap boost lookup query"
+                    );
+
+                    if !lookup_weak(target, &discv5).await {
+                        return
+                    }
+
+                    reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
+                }
+
+                // initiate regular lookups to populate kbuckets
+                loop {
+                    // make sure node is connected to each subtree in the network by target
+                    // selection (ref kademlia)
+                    let target = get_lookup_target(kbucket_index, local_node_id);
+
+                    trace!(target: "net::discv5",
+                        %target,
+                        lookup_interval=format!("{:#?}", lookup_interval),
+                        "starting periodic lookup query"
+                    );
+
+                    if !lookup_weak(target, &discv5).await {
+                        return
+                    }
+
+                    if kbucket_index > DEFAULT_MIN_TARGET_KBUCKET_INDEX {
+                        // try to populate bucket one step closer
+                        kbucket_index -= 1
+                    } else {
+                        // start over with bucket furthest away
+                        kbucket_index = MAX_KBUCKET_INDEX
+                    }
+
+                    reth_concurrency::_async::time::sleep(lookup_interval).await;
+                }
+            }
+            .in_current_span(),
+        );
+    }
+
+    /// Runs a lookup query.
+    async fn lookup(&self, target: NodeId) {
+        let metrics = &self.inner.metrics.discovered_peers;
+        metrics.set_total_sessions(self.active_sessions());
+        metrics.set_total_kbucket_peers(self.inner.shared.kbuckets.read().iter_ref().count());
+
+        match self.find_node(target).await {
+            Err(err) => trace!(target: "net::discv5",
+                %err,
+                "lookup query failed"
+            ),
+            Ok(peers) => trace!(target: "net::discv5",
+                target=format!("{:#?}", target),
+                peers_count=peers.len(),
+                peers=format!("[{:#}]", peers.iter()
+                    .map(|enr| enr.node_id()
+                ).format(", ")),
+                "peers returned by lookup query"
+            ),
+        }
+
+        // `Discv5::connected_peers` can be subset of sessions, not all peers make it
+        // into kbuckets, e.g. incoming sessions from peers with
+        // unreachable enrs
+        debug!(target: "net::discv5",
+            connected_peers=self.connected_peers(),
+            "connected peers in routing table"
+        );
+    }
 }
 
 impl fmt::Debug for Discv5 {
@@ -677,149 +841,10 @@ pub fn build_local_enr(sk: &SecretKey, config: &Config) -> Result<Enr<SecretKey>
     Ok(builder.build(sk)?)
 }
 
-/// Bootstraps the node with configured peers.
-///
-/// Boot nodes given as an ENR are added to the kbuckets right away, skipping those whose subnet is
-/// full, see [`Error::SubnetLimit`]. Boot nodes given as an enode need their ENR requested over the
-/// wire first, which is driven in the background: an unreachable boot node only answers after the
-/// request timeout, and waiting for that would stall node startup. A boot node that answers enters
-/// the table like any node that answered a request.
-///
-/// Stays `async` because spawning those requests requires a tokio runtime context.
-pub async fn bootstrap(bootstrap_nodes: HashSet<BootNode>, discv5: &Discv5) -> Result<(), Error> {
-    trace!(target: "net::discv5",
-        ?bootstrap_nodes,
-        "adding bootstrap nodes .."
-    );
-
-    let mut enr_requests = vec![];
-    for node in bootstrap_nodes {
-        match node {
-            BootNode::Enr(node) => {
-                let node_id = node.node_id();
-                match discv5.add_node(node) {
-                    Err(err @ Error::SubnetLimit) => {
-                        debug!(target: "net::discv5", %node_id, %err, "failed adding boot node")
-                    }
-                    result => result?,
-                }
-            }
-            BootNode::Enode(enode) => {
-                let Ok(public_key) = id2pk(enode.id) else { continue };
-                let (callback, rx) = oneshot::channel();
-                let command = Command::RequestEnr {
-                    node_id: public_key.into(),
-                    public_key,
-                    socket: enode.udp_addr(),
-                    callback,
-                };
-                match discv5.inner.commands.try_send(command) {
-                    Ok(()) => enr_requests.push((enode, rx)),
-                    Err(err) => {
-                        debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
-                    }
-                }
-            }
-        }
-    }
-
-    // Only the result receivers move into the task, so it does not keep the node alive.
-    if !enr_requests.is_empty() {
-        task::spawn(
-            async move {
-                for (enode, rx) in enr_requests {
-                    match rx.await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => {
-                            debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
-                        }
-                        Err(_) => return,
-                    }
-                }
-            }
-            .in_current_span(),
-        );
-    }
-
-    Ok(())
-}
-
-/// Backgrounds regular look up queries, in order to keep kbuckets populated.
-///
-/// The task holds a weak reference to the node and stops once every handle is dropped.
-pub fn spawn_populate_kbuckets_bg(
-    lookup_interval: u64,
-    bootstrap_lookup_interval: u64,
-    bootstrap_lookup_countdown: u64,
-    metrics: Discv5Metrics,
-    discv5: &Discv5,
-) {
-    let lookup_interval = Duration::from_secs(lookup_interval);
-    let metrics = metrics.discovered_peers;
-    let mut kbucket_index = MAX_KBUCKET_INDEX;
-    let pulse_lookup_interval = Duration::from_secs(bootstrap_lookup_interval);
-    let local_node_id = discv5.local_enr().node_id();
-    let discv5 = Arc::downgrade(&discv5.inner);
-    task::spawn(
-        async move {
-            // make many fast lookup queries at bootstrap, trying to fill kbuckets at furthest
-            // log2distance from local node
-            for i in (0..bootstrap_lookup_countdown).rev() {
-                let target = NodeId::random();
-
-                trace!(target: "net::discv5",
-                    %target,
-                    bootstrap_boost_runs_countdown=i,
-                    lookup_interval=format!("{:#?}", pulse_lookup_interval),
-                    "starting bootstrap boost lookup query"
-                );
-
-                if !lookup_weak(target, &discv5, &metrics).await {
-                    return
-                }
-
-                reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
-            }
-
-            // initiate regular lookups to populate kbuckets
-            loop {
-                // make sure node is connected to each subtree in the network by target
-                // selection (ref kademlia)
-                let target = get_lookup_target(kbucket_index, local_node_id);
-
-                trace!(target: "net::discv5",
-                    %target,
-                    lookup_interval=format!("{:#?}", lookup_interval),
-                    "starting periodic lookup query"
-                );
-
-                if !lookup_weak(target, &discv5, &metrics).await {
-                    return
-                }
-
-                if kbucket_index > DEFAULT_MIN_TARGET_KBUCKET_INDEX {
-                    // try to populate bucket one step closer
-                    kbucket_index -= 1
-                } else {
-                    // start over with bucket furthest away
-                    kbucket_index = MAX_KBUCKET_INDEX
-                }
-
-                reth_concurrency::_async::time::sleep(lookup_interval).await;
-            }
-        }
-        .in_current_span(),
-    );
-}
-
 /// Runs a lookup if the node is still running. Returns `false` once every handle is dropped.
-async fn lookup_weak(
-    target: NodeId,
-    discv5: &Weak<Inner>,
-    metrics: &DiscoveredPeersMetrics,
-) -> bool {
+async fn lookup_weak(target: NodeId, discv5: &Weak<Inner>) -> bool {
     let Some(inner) = discv5.upgrade() else { return false };
-    lookup(target, &Discv5 { inner }, metrics).await;
+    Discv5 { inner }.lookup(target).await;
     true
 }
 
@@ -849,35 +874,6 @@ pub fn get_lookup_target(kbucket_index: usize, local_node_id: NodeId) -> NodeId 
     rng.fill_bytes(&mut target[byte + 1..]);
 
     target.into()
-}
-
-/// Runs a lookup query.
-pub async fn lookup(target: NodeId, discv5: &Discv5, metrics: &DiscoveredPeersMetrics) {
-    metrics.set_total_sessions(discv5.active_sessions());
-    metrics.set_total_kbucket_peers(discv5.inner.shared.kbuckets.read().iter_ref().count());
-
-    match discv5.find_node(target).await {
-        Err(err) => trace!(target: "net::discv5",
-            %err,
-            "lookup query failed"
-        ),
-        Ok(peers) => trace!(target: "net::discv5",
-            target=format!("{:#?}", target),
-            peers_count=peers.len(),
-            peers=format!("[{:#}]", peers.iter()
-                .map(|enr| enr.node_id()
-            ).format(", ")),
-            "peers returned by lookup query"
-        ),
-    }
-
-    // `Discv5::connected_peers` can be subset of sessions, not all peers make it
-    // into kbuckets, e.g. incoming sessions from peers with
-    // unreachable enrs
-    debug!(target: "net::discv5",
-        connected_peers=discv5.connected_peers(),
-        "connected peers in routing table"
-    );
 }
 
 /// Returns the expiry of a ban of `duration`, `None` for an indefinite ban.
@@ -1134,17 +1130,18 @@ mod test {
         );
     }
 
-    #[reth_concurrency::test]
-    async fn bootstrap_skips_boot_nodes_of_full_subnets() {
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn bootstrap_skips_boot_nodes_of_full_subnets() {
         let discv5 = discv5_noop(None);
         let boot_nodes = full_subnet_records(&discv5).into_iter().map(BootNode::Enr).collect();
-        bootstrap(boot_nodes, &discv5).await.unwrap();
+        discv5.bootstrap(boot_nodes).unwrap();
         assert_eq!(discv5.table_entries_id().len(), MAX_NODES_PER_SUBNET_BUCKET);
 
         // Other errors still abort startup.
         let no_socket = Enr::builder().tcp4(30303).build(&SecretKey::new(&mut rng())).unwrap();
         let boot_nodes = HashSet::from([BootNode::Enr(no_socket)]);
-        assert!(matches!(bootstrap(boot_nodes, &discv5).await, Err(Error::NotContactable)));
+        assert!(matches!(discv5.bootstrap(boot_nodes), Err(Error::NotContactable)));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
