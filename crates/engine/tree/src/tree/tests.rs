@@ -1125,9 +1125,6 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
                 .into(),
             ))
             .unwrap();
-        // The in-flight save covers the full local chain. Disconnect the service so an unexpected
-        // second save cannot block shutdown.
-        drop(harness.action_rx);
         let engine = spawn_thread("engine", move || harness.tree.run());
         let response = timeout(Duration::from_secs(5), fcu_rx).await.unwrap().unwrap().unwrap();
         assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
@@ -1142,6 +1139,8 @@ async fn backfill_tracks_forkchoice_racing_persistence() {
             .unwrap();
         timeout(Duration::from_secs(5), terminate_rx).await.unwrap().unwrap();
         engine.join().unwrap();
+        // The in-flight save covers the full local chain, so no second save is sent.
+        assert!(harness.action_rx.try_recv().is_err());
 
         let mut actions = Vec::new();
         let mut actions_at_forkchoice = None;
