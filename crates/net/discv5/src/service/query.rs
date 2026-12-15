@@ -8,8 +8,9 @@ use secp256k1::SecretKey;
 use tokio::sync::oneshot;
 use tracing::trace;
 
-/// Maximum number of candidates a query tracks. Farther candidates are dropped. It is several
-/// times the number of candidates a query asks, so the free slots always find one.
+/// Maximum number of candidates a query tracks. Farther candidates are dropped, unless they are
+/// being asked. It is several times the number of candidates a query asks, so the free slots
+/// always find one.
 pub(crate) const MAX_QUERY_PEERS: usize = 256;
 
 /// Number of distances asked from each peer, around its distance to the target.
@@ -33,7 +34,8 @@ pub(crate) type QueryId = u64;
 pub(crate) struct Query {
     /// The lookup target.
     target: Key<NodeId>,
-    /// Candidates by increasing distance to the target, at most [`MAX_QUERY_PEERS`].
+    /// Candidates by increasing distance to the target, at most [`MAX_QUERY_PEERS`] unless more
+    /// are being asked.
     peers: Vec<QueryPeer>,
     /// Receives the result.
     callback: oneshot::Sender<Result<Vec<Enr<SecretKey>>, RequestError>>,
@@ -131,7 +133,8 @@ impl Query {
         }
     }
 
-    /// Inserts new candidates in distance order, keeping the closest [`MAX_QUERY_PEERS`].
+    /// Inserts new candidates in distance order, keeping the closest [`MAX_QUERY_PEERS`] and the
+    /// candidates being asked.
     fn add_peers(&mut self, records: impl IntoIterator<Item = Enr<SecretKey>>) {
         for enr in records {
             let distance = kbucket_key(enr.node_id()).distance(&self.target);
@@ -139,7 +142,14 @@ impl Query {
                 pos < MAX_QUERY_PEERS
             {
                 self.peers.insert(pos, QueryPeer { distance, enr, state: PeerState::NotContacted });
-                self.peers.truncate(MAX_QUERY_PEERS);
+                // A candidate that is being asked stays, so that its request keeps counting
+                // against the parallelism: the farthest other candidate makes room.
+                if self.peers.len() > MAX_QUERY_PEERS &&
+                    let Some(farthest) =
+                        self.peers.iter().rposition(|peer| peer.state != PeerState::Waiting)
+                {
+                    self.peers.remove(farthest);
+                }
             }
         }
     }
@@ -272,6 +282,35 @@ mod tests {
         expected.truncate(MAX_QUERY_PEERS);
         let kept = query.peers.iter().map(|peer| peer.enr.clone()).collect::<Vec<_>>();
         assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn asked_candidates_stay_when_closer_ones_fill_the_query() {
+        let target = NodeId::random();
+        let mut candidates = (0..2 * MAX_QUERY_PEERS)
+            .map(|_| {
+                let key = SecretKey::new(&mut rand::rng());
+                Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30303).build(&key).unwrap()
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|enr| kbucket_key(enr.node_id()).distance(&kbucket_key(target)));
+        let (closer, farther) = candidates.split_at(MAX_QUERY_PEERS);
+        let (tx, _rx) = oneshot::channel();
+        let mut query = Query::new(target, farther.iter().cloned(), tx);
+        assert_eq!(query.poll().unwrap(), farther[..QUERY_PARALLELISM]);
+
+        // The closer candidates push every unasked one out and fill the query.
+        query.on_success(farther[0].node_id(), closer);
+        assert_eq!(query.peers.len(), MAX_QUERY_PEERS);
+        let waiting = query
+            .peers
+            .iter()
+            .filter(|peer| peer.state == PeerState::Waiting)
+            .map(|peer| peer.enr.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(waiting, farther[1..QUERY_PARALLELISM]);
+        // The 15 requests in flight still count, one slot is free.
+        assert_eq!(query.poll().unwrap(), closer[..1]);
     }
 
     #[test]
