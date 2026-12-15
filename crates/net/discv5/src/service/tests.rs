@@ -1335,6 +1335,29 @@ fn node_reenters_table_after_temporary_ban() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn node_banned_while_its_response_is_on_the_way_is_not_inserted() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let peer = net.nodes[1].id();
+    let key = session_key(&net, 1);
+    let remove =
+        |net: &Net| net.nodes[0].service.shared.kbuckets.write().remove(&kbucket_key(peer));
+
+    // Without a ban a proven node enters the table.
+    remove(&net);
+    net.nodes[0].service.on_proven(net.now, key);
+    assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
+
+    // The ban is recorded before it clears the table, so a response past the ingress check
+    // finds the ban when it takes the table lock.
+    remove(&net);
+    net.nodes[0].service.shared.bans.write().ban_ip(key.1.ip(), net.now, None);
+    net.nodes[0].service.on_proven(net.now, key);
+    assert_eq!(net.nodes[0].table_status(peer), None);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn newer_bans_never_lift_an_active_ban() {
     let now = Instant::now();
     let hour = Some(Duration::from_secs(3600));

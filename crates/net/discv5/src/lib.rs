@@ -110,14 +110,15 @@ impl Discv5 {
         };
         let node_id = node_record.node_id();
         let now = Instant::now();
+        let key = kbucket_key(node_id);
+        let mut kbuckets = shared.kbuckets.write();
+        // A ban is recorded before it clears the table, so it is checked under the table lock.
         {
             let bans = shared.bans.read();
             if bans.is_node_banned(&node_id, now) || bans.is_ip_banned(socket.ip(), now) {
                 return Err(Error::Banned)
             }
         }
-        let key = kbucket_key(node_id);
-        let mut kbuckets = shared.kbuckets.write();
         let has_room = subnet_has_room(&kbuckets, shared.ip_mode, &key, socket.ip());
         let result = match kbuckets.entry(&key) {
             Entry::Absent(_) if !has_room => return Err(Error::SubnetLimit),

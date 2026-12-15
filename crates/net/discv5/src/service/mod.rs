@@ -938,13 +938,18 @@ impl Service {
             }
             return
         }
-        if self.shared.bans.read().is_node_banned(&key.0, now) {
-            return
-        }
         let enr = enr.clone();
         let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
         let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
+        // A ban is recorded before it clears the table, so a node banned while its response was on
+        // the way is either refused here or removed by the ban.
+        {
+            let bans = self.shared.bans.read();
+            if bans.is_node_banned(&key.0, now) || bans.is_ip_banned(key.1.ip(), now) {
+                return
+            }
+        }
         // The record advertises the session's socket, see above.
         if !subnet_has_room(&kbuckets, self.ip_mode, &k, key.1.ip()) {
             // Only a member whose new record moved it into a full subnet is removed.
