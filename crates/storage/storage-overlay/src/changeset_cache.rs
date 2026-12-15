@@ -2151,8 +2151,16 @@ mod tests {
             .with_bounded_trie_revert_caching();
         assert!(builder.pin_cached_trie_reverts(&after).unwrap());
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
-        builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
+        let pinned =
+            builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
         assert!(cache.bounded_ranges.lock().ranges.is_empty());
+        let rewound = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .without_trie_revert_caching()
+            .build_state_trie_overlay_at_frontiers(&after, frontier, finish, true)
+            .unwrap();
+        assert!(!rewound.input().nodes.storage_tries_ref().is_empty());
+        assert_eq!(pinned.input().nodes, rewound.input().nodes);
     }
 
     // The bounded ranges evict the least recently used ones until the newest fits in the node
