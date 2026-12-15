@@ -1250,6 +1250,57 @@ fn incoming_session_without_matching_endpoint_is_not_pinged() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn incoming_node_with_a_pending_request_is_not_pinged() {
+    let mut net = Net::new(2);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    // Node 0 has a request to node 1 waiting when node 1 contacts it.
+    net.unreachable.insert(b);
+    let _ping = net.ping(0, 1);
+    let _ = net.ping(1, 0);
+    let mut challenge =
+        net.log.iter().find(|sent| sent.description.label == "WHOAREYOU").unwrap().bytes.clone();
+    net.unreachable.remove(&b);
+    net.deliver(a, b, &mut challenge);
+    net.unreachable.insert(b);
+    net.run();
+
+    // The pending request is sent again on the new session and no second PING follows. The
+    // challenge shows up twice, dropped and then delivered by hand.
+    assert_eq!(net.labels(0, 1), ["RANDOM", "WHOAREYOU", "WHOAREYOU", "PONG", "PING"]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn liveness_pings_are_capped() {
+    let mut net = Net::new(3);
+    for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
+        let enr = record_at(
+            &SecretKey::new(&mut rand::rng()),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        );
+        let contact = Contact::from_enr(net.nodes[0].service.ip_mode, enr).unwrap();
+        net.nodes[0].service.start_request(
+            net.now,
+            contact,
+            RequestKind::Ping { callback: None, liveness: true },
+        );
+    }
+    net.run();
+
+    // The pings in flight use up the cap, so the node that contacts us is not pinged.
+    let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 1), ["WHOAREYOU", "PONG"]);
+    assert_eq!(net.nodes[0].table_status(net.nodes[1].id()), None);
+
+    // Once they timed out, the next node is pinged and enters the table.
+    net.advance(REQUEST_TIMEOUT);
+    let _ = net.ping(2, 0).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 2), ["WHOAREYOU", "PONG", "PING"]);
+    assert!(net.nodes[0].table_status(net.nodes[2].id()).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();

@@ -76,6 +76,11 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
+/// Maximum number of liveness pings of incoming nodes in flight. Incoming nodes beyond it are
+/// not pinged, so that a flood of handshakes leaves the request slots to lookups and table
+/// pings.
+pub(crate) const MAX_LIVENESS_PINGS: usize = 64;
+
 /// Maximum number of requests waiting for the handshake with one node.
 pub(crate) const MAX_QUEUED_REQUESTS: usize = 16;
 
@@ -314,7 +319,11 @@ impl Service {
         match command {
             Command::Ping { enr, callback } => match Contact::from_enr(self.ip_mode, enr) {
                 Some(contact) => {
-                    self.start_request(now, contact, RequestKind::Ping { callback });
+                    self.start_request(
+                        now,
+                        contact,
+                        RequestKind::Ping { callback, liveness: false },
+                    );
                 }
                 None => respond(callback, Err(RequestError::NotContactable)),
             },
@@ -712,7 +721,7 @@ impl Service {
             ) => {
                 let Some(request) = self.take_request(now, id, true) else { return };
                 let recipient = canonical(SocketAddr::new(recipient_ip, recipient_port));
-                if let RequestKind::Ping { callback } = request.kind {
+                if let RequestKind::Ping { callback, .. } = request.kind {
                     respond(callback, Ok(Pong { enr_seq, recipient }));
                 }
                 self.on_proven(now, key);
@@ -879,7 +888,8 @@ impl Service {
     }
 
     /// Runs after a session became established: emits its event, counts incoming sessions for the
-    /// address check and pings incoming nodes that can enter the table.
+    /// address check and pings incoming nodes that can enter the table, unless a request to the
+    /// node is pending or too many such pings are in flight.
     fn on_established(&mut self, now: Instant, key: PeerKey) {
         let Some(peer) = self.sessions.peek(&key) else { return };
         let direction = peer.direction;
@@ -897,7 +907,22 @@ impl Service {
             !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
-            self.start_request(now, contact, RequestKind::Ping { callback: None });
+            // The answer to a request that is already pending proves the node as well, and a node
+            // that keeps handshaking gets one ping, not one per handshake.
+            let mut liveness_pings = 0;
+            let mut asked = false;
+            for request in self.requests.values() {
+                asked |= request.contact.node_id == key.0;
+                liveness_pings +=
+                    usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
+            }
+            if !asked && liveness_pings < MAX_LIVENESS_PINGS {
+                self.start_request(
+                    now,
+                    contact,
+                    RequestKind::Ping { callback: None, liveness: true },
+                );
+            }
         }
     }
 
@@ -934,7 +959,11 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_request(now, contact, RequestKind::Ping { callback: None });
+                self.start_request(
+                    now,
+                    contact,
+                    RequestKind::Ping { callback: None, liveness: false },
+                );
             }
             return
         }
@@ -1286,7 +1315,7 @@ impl Service {
         error: RequestError,
     ) {
         match kind {
-            RequestKind::Ping { callback } => respond(callback, Err(error)),
+            RequestKind::Ping { callback, .. } => respond(callback, Err(error)),
             RequestKind::TalkReq { callback, .. } => respond(Some(callback), Err(error)),
             RequestKind::FindNode { purpose, .. } => match purpose {
                 FindNodePurpose::Query(query_id) => {
@@ -1387,7 +1416,7 @@ impl Service {
             .and_then(|bucket| bucket.get(key))
             .map(|node| node.value.clone());
         if let Some(contact) = enr.and_then(|enr| Contact::from_enr(self.ip_mode, enr)) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None });
+            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness: false });
         }
     }
 
@@ -1828,6 +1857,8 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
+        /// Whether this is the liveness ping of an incoming node, see [`MAX_LIVENESS_PINGS`].
+        liveness: bool,
     },
     FindNode {
         distances: Distances,
