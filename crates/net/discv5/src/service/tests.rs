@@ -995,6 +995,35 @@ fn timeout_fails_without_resending_and_keeps_session() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn handshake_restarts_the_request_timeout() {
+    let mut net = Net::new(2);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    net.unreachable.insert(a);
+    let mut ping = net.ping(0, 1);
+    let mut challenge = net.log[1].bytes.clone();
+    assert_eq!(net.log[1].description.label, "WHOAREYOU");
+
+    // The challenge arrives late and node 0 answers it, but the response does not reach node 0.
+    net.advance(Duration::from_millis(600));
+    net.unreachable.clear();
+    net.deliver(b, a, &mut challenge);
+    net.unreachable.insert(a);
+    net.run();
+    let mut pong =
+        net.log.iter().rev().find(|sent| sent.description.label == "PONG").unwrap().bytes.clone();
+
+    // The request started 1.2 s ago, which is more than the timeout, but only 0.6 s since the
+    // handshake packet.
+    net.advance(Duration::from_millis(600));
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+    net.unreachable.clear();
+    net.deliver(b, a, &mut pong);
+    net.run();
+    let _ = ping.try_recv().unwrap().unwrap();
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn timeout_on_another_socket_keeps_the_member_connected() {
     let mut net = Net::new(2);
     net.connect(0, 1);

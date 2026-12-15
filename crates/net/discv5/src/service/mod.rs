@@ -58,8 +58,9 @@ mod query;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// How long we wait for the response to a request before it fails. A request that timed out is
-/// not sent again.
+/// How long we wait for the response to a request before it fails, counted again from the
+/// handshake packet if the request started a handshake. A request that timed out is not sent
+/// again.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Lifetime of a session.
@@ -524,6 +525,10 @@ impl Service {
         };
         let enr = contact.enr.clone();
         request.track_nonce(&mut self.nonces, id, new_nonce);
+        // The handshake is another round trip, so the response gets the full timeout from here.
+        let deadline = now + REQUEST_TIMEOUT;
+        request.deadline = Some(deadline);
+        self.request_timeouts.push_back((deadline, id));
         trace!(target: "net::discv5", node_id = %key.0, %src, "sent handshake");
         let peer = Peer::new(session, mask, enr, ConnectionDirection::Outgoing, now);
         self.insert_session(key, peer);
