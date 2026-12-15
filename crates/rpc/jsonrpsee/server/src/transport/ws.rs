@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     server::{handle_rpc_call, ConnectionState, ServerConfig},
+    utils::SHUTDOWN_GRACE_PERIOD,
     HttpBody, HttpResponse, LOG_TARGET,
 };
 
@@ -620,44 +621,55 @@ pub(crate) enum Shutdown {
 
 /// Enforce a graceful shutdown.
 ///
-/// This will return once the connection has been terminated or all pending calls have been
-/// executed.
+/// This will return once the connection has been terminated and the queued responses have been
+/// written. When the server is stopped, it also waits for all pending calls. Either way it waits
+/// for at most [`SHUTDOWN_GRACE_PERIOD`] in total.
 async fn graceful_shutdown<S>(
     result: Result<Shutdown, tungstenite::Error>,
     pending_calls: mpsc::Receiver<()>,
     ws_stream: S,
     mut conn_tx: oneshot::Sender<()>,
-    send_task_handle: reth_concurrency::_async::task::JoinHandle<()>,
+    mut send_task_handle: reth_concurrency::_async::task::JoinHandle<()>,
 ) where
     S: StreamExt<Item = Result<Bytes, tungstenite::Error>> + Unpin,
 {
-    let pending_calls = ReceiverStream::new(pending_calls);
+    let drain = async {
+        if let Ok(Shutdown::Stopped) = result {
+            let graceful_shutdown = ReceiverStream::new(pending_calls).for_each(|_| async {});
+            let disconnect = ws_stream.try_for_each(|_| async { Ok(()) });
 
-    if let Ok(Shutdown::Stopped) = result {
-        let graceful_shutdown = pending_calls.for_each(|_| async {});
-        let disconnect = ws_stream.try_for_each(|_| async { Ok(()) });
-
-        reth_concurrency::_async::select! {
-            _ = graceful_shutdown => {}
-            res = disconnect => {
-                if let Err(err) = res {
-                    tracing::warn!(target: LOG_TARGET, "Graceful shutdown terminated because of error: `{err}`");
+            reth_concurrency::_async::select! {
+                _ = graceful_shutdown => {}
+                res = disconnect => {
+                    if let Err(err) = res {
+                        tracing::warn!(target: LOG_TARGET, "Graceful shutdown terminated because of error: `{err}`");
+                    }
                 }
+                _ = conn_tx.closed() => {}
             }
-            _ = conn_tx.closed() => {}
         }
-    }
 
-    // Send a message to close down the "send task".
-    _ = conn_tx.send(());
-    // Ensure that send task has been closed.
-    _ = send_task_handle.await;
+        // Send a message to close down the "send task".
+        _ = conn_tx.send(());
+        // Ensure that send task has been closed.
+        _ = (&mut send_task_handle).await;
+    };
+    // A slow call, or a client that reads its responses slowly, would otherwise keep this
+    // session, and with it `ServerHandle::stopped`, pending, also when the session ended before
+    // the server was stopped. Each write is bounded on its own, but the queue holds up to
+    // `message_buffer_capacity` of them.
+    if timeout(SHUTDOWN_GRACE_PERIOD, drain).await.is_err() {
+        tracing::debug!(target: LOG_TARGET, "WS graceful shutdown timed out after {SHUTDOWN_GRACE_PERIOD:?}");
+        send_task_handle.abort();
+        _ = send_task_handle.await;
+    }
 }
 
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use futures_util::stream;
+    use test_case::test_case;
 
     #[tokio::test]
     async fn try_recv_observes_stop_while_input_stays_ready() {
@@ -667,6 +679,29 @@ mod tests {
 
         let received = try_recv(&mut always_ready, future::ready(())).await;
         assert!(matches!(received, Receive::Stopped));
+    }
+
+    #[test_case(Ok(Shutdown::Stopped))]
+    #[test_case(Ok(Shutdown::ConnectionClosed))]
+    #[test_case(Err(tungstenite::Error::ConnectionClosed))]
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_aborts_send_task_after_grace_period(
+        result: Result<Shutdown, tungstenite::Error>,
+    ) {
+        // A send task that never finishes writing its queue, and a call that never returns.
+        let send_task = reth_concurrency::_async::spawn(future::pending::<()>());
+        let send_task_abort = send_task.abort_handle();
+        let (_pending_call, pending_calls) = mpsc::channel(1);
+        let (conn_tx, _conn_rx) = oneshot::channel();
+        let ws_stream = stream::pending::<Result<Bytes, tungstenite::Error>>();
+
+        timeout(
+            SHUTDOWN_GRACE_PERIOD * 2,
+            graceful_shutdown(result, pending_calls, ws_stream, conn_tx, send_task),
+        )
+        .await
+        .expect("graceful shutdown outlasted the grace period");
+        assert!(send_task_abort.is_finished());
     }
 
     #[test]
