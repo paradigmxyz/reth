@@ -17,6 +17,7 @@ use reth_provider::{
 use reth_storage_api::{errors::db::DatabaseError, BalStore, BlockHashReader, HeaderProvider};
 use std::{
     future::Future,
+    ops::RangeInclusive,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -177,9 +178,8 @@ async fn fills_and_persists_only_missing_bals_in_window() {
     let head = BlockNumHash::new(13, header.hash_slow());
     backfill.provider.add_header(head.hash, header);
     backfill.store.insert(head, raw()).unwrap();
-    backfill.store.flush(&[head]).unwrap();
     backfill.backfill().await.unwrap();
-    assert_eq!(backfill.covered_head, Some(head));
+    assert_eq!(backfill.covered_head, Some((10, head)));
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
     let excluded = hashes(&backfill.provider, [8])[0];
@@ -189,12 +189,13 @@ async fn fills_and_persists_only_missing_bals_in_window() {
         .provider
         .set_next_chain_info(ChainInfo { best_number: head.number, best_hash: head.hash });
     backfill.backfill().await.unwrap();
-    assert_eq!(backfill.covered_head, Some(head));
+    assert_eq!(backfill.covered_head, Some((10, head)));
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
     drop(backfill);
     let reopened = RocksDBBalStore::new(open());
     assert_eq!(reopened.get_by_hashes(&expected).unwrap(), vec![Some(raw().into_raw()); 3]);
+    assert_eq!(reopened.get_by_hash(head.hash).unwrap(), Some(raw().into_raw()));
     assert_eq!(reopened.get_by_hash(excluded).unwrap(), None);
 }
 
@@ -207,7 +208,7 @@ fn rejects_a_header_range_from_a_different_fork() {
     append_headers(&backfill.provider, 2..=3, 2);
 
     let mut boundary = None;
-    let err = backfill.scan(0..=3, Some(head), &mut boundary).unwrap_err();
+    let err = backfill.scan(0, head.num_hash(), Some(head), &mut boundary).unwrap_err();
     assert!(
         matches!(
             &err,
@@ -330,6 +331,64 @@ async fn retries_unavailable_invalid_and_truncated_entries() {
     let (backfill, result) = task.await.unwrap();
     result.unwrap();
     assert!(backfill.covered_head.is_some());
+}
+
+#[reth_concurrency::test]
+async fn resumes_at_the_earliest_gap_across_batches() {
+    let (backfill, mut rx) = setup(20, 1, 19, InMemoryBalStore::default());
+    let provider = backfill.provider.clone();
+    let task = spawn(run_pass(backfill));
+    let (newer, newer_tx) = request(&mut rx).await;
+    let (older, older_tx) = request(&mut rx).await;
+    assert_eq!(newer, hashes(&provider, (5..=20).rev()));
+    assert_eq!(older, hashes(&provider, (1..=4).rev()));
+
+    let bal = Some(raw().into_raw());
+    reply(older_tx, vec![bal.clone(), None, bal.clone(), bal.clone()]);
+    let mut bals = vec![Some(raw().into_raw()); newer.len()];
+    bals[4] = None; // Block 16.
+    reply(newer_tx, bals);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    let covered = provider.sealed_header(2).unwrap().unwrap().num_hash();
+    assert_eq!(backfill.covered_head, Some((1, covered)));
+
+    // Removing a header in the covered prefix would make a full rescan fail.
+    provider.headers.lock().remove(&older[3]);
+    let task = spawn(run_pass(backfill));
+    for number in [16, 3] {
+        let (missing, tx) = request(&mut rx).await;
+        assert_eq!(missing, hashes(&provider, [number]));
+        reply(tx, vec![bal.clone()]);
+    }
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    let head = provider.sealed_header(20).unwrap().unwrap().num_hash();
+    assert_eq!(backfill.covered_head, Some((1, head)));
+}
+
+#[reth_concurrency::test]
+async fn rescans_when_a_rollback_expands_the_window() {
+    let (backfill, mut rx) = setup(6, 1, 3, InMemoryBalStore::default());
+    let provider = backfill.provider.clone();
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, hashes(&provider, (3..=6).rev()));
+    let bal = Some(raw().into_raw());
+    reply(tx, vec![None, bal.clone(), bal.clone(), bal.clone()]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    let covered = provider.sealed_header(5).unwrap().unwrap().num_hash();
+    assert_eq!(backfill.covered_head, Some((3, covered)));
+
+    provider.headers.lock().remove(&requested[0]);
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, hashes(&provider, [2]));
+    reply(tx, vec![bal]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.covered_head, Some((2, covered)));
 }
 
 #[reth_concurrency::test]
@@ -478,7 +537,32 @@ async fn retries_failed_flush_after_head_rolls_back_and_returns() {
     backfill.provider.add_header(hash, header);
     backfill.backfill().await.unwrap();
     assert!(flush_retried.load(Ordering::Relaxed));
-    assert!(!backfill.retry_flush);
-    assert_eq!(backfill.covered_head, Some(BlockNumHash::new(1, hash)));
+    assert_eq!(backfill.covered_head, Some((0, BlockNumHash::new(1, hash))));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[reth_concurrency::test]
+async fn retains_covered_prefix_when_a_newer_batch_fails_to_flush() {
+    let store = FailingFlush::default();
+    let stored = store.store.clone();
+    let (backfill, mut rx) = setup(17, 1, 16, store);
+    let provider = backfill.provider.clone();
+    let covered = provider.sealed_header(1).unwrap().unwrap().num_hash();
+    stored.insert(covered, raw()).unwrap();
+
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, hashes(&provider, (2..=17).rev()));
+    reply(tx, vec![Some(raw().into_raw()); requested.len()]);
+    let (mut backfill, result) = task.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(ProviderError::Database(DatabaseError::Other(message))) if message == "flush failed"
+    ));
+    assert_eq!(backfill.covered_head, Some((1, covered)));
+
+    backfill.backfill().await.unwrap();
+    let head = provider.sealed_header(17).unwrap().unwrap().num_hash();
+    assert_eq!(backfill.covered_head, Some((1, head)));
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 }
