@@ -1086,9 +1086,6 @@ name = "archery"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
-dependencies = [
- "triomphe",
-]
 
 [[package]]
 name = "ark-bls12-381"
@@ -1594,9 +1591,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.18.1"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b281d307588d634de920874890732659e2e7672f72b5e10e81badc1a8a83621e"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -1605,25 +1602,14 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.45.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bff6c3b54fad79a2e60b8102caf565819711497c1f5f092f49508e2f5c31b27"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
-]
-
-[[package]]
-name = "backon"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
-dependencies = [
- "fastrand",
- "tokio",
 ]
 
 [[package]]
@@ -2512,17 +2498,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comfy-table"
-version = "7.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958c5d6ecf1f214b4c2bbbbf6ab9523a864bd136dcf71a7e8904799acfe1ad47"
-dependencies = [
- "crossterm",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3399,13 +3374,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "serdect 0.4.3",
  "signature 3.0.0",
@@ -3552,9 +3527,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
  "crypto-bigint 0.7.10",
@@ -4507,12 +4482,6 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsevent-sys"
@@ -5804,8 +5773,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primeorder",
  "serdect 0.4.3",
  "sha2 0.11.0",
@@ -6812,8 +6781,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder",
  "serdect 0.4.3",
@@ -7224,7 +7193,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -7878,6 +7847,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reth-chainspec",
+ "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
  "reth-concurrency",
@@ -7991,6 +7961,7 @@ dependencies = [
  "alloy-signer-local",
  "derive_more",
  "evm2",
+ "imbl",
  "metrics",
  "pin-project",
  "rand 0.9.5",
@@ -8003,7 +7974,6 @@ dependencies = [
  "reth-testing-utils",
  "reth-trie",
  "reth-trie-sparse",
- "rpds",
  "serde",
  "tokio",
  "tokio-stream",
@@ -8052,10 +8022,8 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "arbitrary",
- "backon",
  "blake3",
  "clap",
- "comfy-table",
  "crossterm",
  "eyre",
  "fdlimit",
@@ -8099,6 +8067,7 @@ dependencies = [
  "reth-node-api",
  "reth-node-builder",
  "reth-node-core",
+ "reth-node-ethereum",
  "reth-node-events",
  "reth-node-metrics",
  "reth-primitives-traits",
@@ -8197,9 +8166,11 @@ name = "reth-concurrency"
 version = "2.12.1"
 dependencies = [
  "crossbeam-channel",
+ "dashmap",
  "either",
  "futures",
  "futures-util",
+ "indexmap 2.14.2",
  "once_cell",
  "parking_lot",
  "rand 0.9.5",
@@ -8303,9 +8274,9 @@ dependencies = [
  "eyre",
  "libc",
  "metrics",
- "page_size",
  "parking_lot",
  "proptest",
+ "reth-concurrency",
  "reth-db-api",
  "reth-fs-util",
  "reth-libmdbx",
@@ -8340,6 +8311,7 @@ dependencies = [
  "proptest-arbitrary-interop",
  "rand 0.9.5",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-models",
  "reth-ethereum-primitives",
  "reth-primitives-traits",
@@ -8464,7 +8436,6 @@ dependencies = [
  "alloy-chains",
  "alloy-primitives",
  "alloy-rlp",
- "dashmap",
  "data-encoding",
  "enr",
  "hashlink",
@@ -8685,7 +8656,6 @@ dependencies = [
  "alloy-rpc-types-debug",
  "alloy-rpc-types-engine",
  "assert_matches",
- "dashmap",
  "derive-where",
  "derive_more",
  "evm2",
@@ -9362,9 +9332,8 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "crossbeam-queue",
- "dashmap",
  "derive_more",
- "parking_lot",
+ "reth-concurrency",
  "reth-mdbx-sys",
  "smallvec",
  "tempfile",
@@ -9386,6 +9355,7 @@ version = "2.12.1"
 dependencies = [
  "bindgen",
  "cc",
+ "reth-concurrency",
 ]
 
 [[package]]
@@ -10609,7 +10579,6 @@ dependencies = [
  "futures-util",
  "itertools 0.14.0",
  "num-traits",
- "page_size",
  "paste",
  "rand 0.9.5",
  "reqwest",
@@ -10830,7 +10799,6 @@ dependencies = [
  "alloy-provider",
  "alloy-rpc-types",
  "alloy-rpc-types-eth",
- "dashmap",
  "reth-chain-state",
  "reth-chainspec",
  "reth-concurrency",
@@ -10854,7 +10822,6 @@ name = "reth-tasks"
 version = "2.12.1"
 dependencies = [
  "crossbeam-utils",
- "dashmap",
  "futures-util",
  "libc",
  "metrics",
@@ -11238,17 +11205,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rpds"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
-dependencies = [
- "archery",
- "serde",
- "smallvec",
-]
-
-[[package]]
 name = "ruint"
 version = "1.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11339,9 +11295,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -11402,9 +11358,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.16"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "aws-lc-rs",
  "ring",

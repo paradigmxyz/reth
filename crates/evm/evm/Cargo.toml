@@ -70,7 +70,6 @@ bn254-mcl = ["evm2/bn254-mcl"]
 std = [
     "reth-concurrency/std",
     "dep:tracing",
-    "reth-primitives-traits/dashmap",
     "reth-primitives-traits/std",
     "alloy-eips/std",
     "alloy-primitives/std",

@@ -15,7 +15,6 @@ use jsonrpsee::{
     types::ErrorObject,
     PendingSubscriptionSink, SubscriptionSink,
 };
-use reth_chain_state::CanonStateSubscriptions;
 use reth_concurrency::sync::parking_lot::Mutex;
 use reth_network_api::NetworkInfo;
 use reth_rpc_convert::RpcHeader;
@@ -36,15 +35,19 @@ use tokio::sync::{
     broadcast::{self, error::RecvError},
     oneshot,
 };
-use tokio_stream::{
-    wrappers::{BroadcastStream, ReceiverStream},
-    Stream,
-};
+use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tracing::{debug, error};
 
 /// Capacity of the shared feeds with one item per block. Like the canonical state notification
 /// channel, it lets a subscriber fall 256 blocks behind before it skips the oldest.
-const PER_BLOCK_FEED_CAPACITY: usize = 256;
+pub(super) const PER_BLOCK_FEED_CAPACITY: usize = 256;
+
+/// Most transaction hashes a `transactionReceipts` subscription may filter on.
+///
+/// The filter is kept for the lifetime of the subscription and scanned against every transaction of
+/// every new block, so an unbounded list costs memory per subscriber and CPU per block. This is a
+/// fixed cap: unlike the log filter limits, it is not configurable and cannot be disabled.
+const MAX_SUBSCRIPTION_TRANSACTION_HASHES: usize = 1_000;
 
 /// `Eth` pubsub RPC implementation.
 ///
@@ -173,10 +176,7 @@ where
                 Ok(())
             }
             Subscription::Syncing => {
-                // get new block subscription
-                let mut canon_state = BroadcastStream::new(
-                    self.inner.eth_api.provider().subscribe_to_canonical_state(),
-                );
+                let mut canon_state = self.inner.eth_api.rpc_canonical_state_stream();
                 let Ok(accepted_sink) = accepted_sink.await else { return Ok(()) };
                 // get current sync status
                 let mut initial_sync_status = self.inner.eth_api.network().is_syncing();
@@ -259,14 +259,22 @@ where
     /// `items` returns if the feed has none.
     fn subscribe_shared<T: Serialize + Send + 'static>(
         &self,
-        feed: fn(&SharedFeeds) -> &SharedFeed,
+        feed: fn(&SharedFeeds) -> &SharedFeed<SharedResult>,
         items: for<'a> fn(&'a Self) -> BoxStream<'a, T>,
     ) -> broadcast::Receiver<SharedResult> {
         feed(&self.inner.feeds).subscribe(|sender| {
             let pubsub = self.clone();
             let mut producer = Box::pin(async move {
                 let items = items(&pubsub);
-                feed(&pubsub.inner.feeds).produce(sender, items).await;
+                feed(&pubsub.inner.feeds)
+                    .produce(sender, items, |item| match SharedResult::new(&item) {
+                        Ok(result) => Some(result),
+                        Err(err) => {
+                            error!(target: "rpc", %err, "Failed to serialize subscription item");
+                            None
+                        }
+                    })
+                    .await;
             });
             let _guard = self.inner.subscription_task_spawner.handle().enter();
             if producer.as_mut().now_or_never().is_none() {
@@ -463,13 +471,13 @@ where
 /// Feeds of the subscriptions whose notifications are the same for every subscriber.
 struct SharedFeeds {
     /// `newHeads`.
-    new_heads: SharedFeed,
+    new_heads: SharedFeed<SharedResult>,
     /// `newPendingTransactions` with full transaction objects.
-    full_pending_transactions: SharedFeed,
+    full_pending_transactions: SharedFeed<SharedResult>,
     /// `newPendingTransactions` with transaction hashes.
-    pending_transaction_hashes: SharedFeed,
+    pending_transaction_hashes: SharedFeed<SharedResult>,
     /// `transactionReceipts` without transaction hashes, which matches every receipt.
-    transaction_receipts: SharedFeed,
+    transaction_receipts: SharedFeed<SharedResult>,
 }
 
 impl Default for SharedFeeds {
@@ -484,33 +492,31 @@ impl Default for SharedFeeds {
     }
 }
 
-/// Serializes the notifications of one subscription kind once and broadcasts them to all of its
-/// subscribers.
+/// Broadcasts one upstream stream to multiple subscribers.
 ///
-/// The producer starts with the first subscriber and stops when the last one leaves, so nothing
-/// is converted or serialized while the kind has no subscribers.
-struct SharedFeed {
+/// The producer starts with the first subscriber and stops when the last one leaves.
+pub(super) struct SharedFeed<T> {
     /// Capacity of the broadcast channel.
     capacity: usize,
     /// The running producer's sender, if any.
     ///
     /// The producer holds the only strong sender, so if it dies its subscriptions end and the
     /// next subscriber starts a new one.
-    sender: Mutex<Option<broadcast::WeakSender<SharedResult>>>,
+    sender: Mutex<Option<broadcast::WeakSender<T>>>,
 }
 
-impl SharedFeed {
+impl<T: Clone> SharedFeed<T> {
     /// Creates a feed without a producer.
-    const fn new(capacity: usize) -> Self {
+    pub(super) const fn new(capacity: usize) -> Self {
         Self { capacity, sender: Mutex::new(None) }
     }
 
     /// Starts the producer under the feed lock so concurrent subscribers join after the
     /// upstream listener is attached.
-    fn subscribe(
+    pub(super) fn subscribe(
         &self,
-        start: impl FnOnce(broadcast::Sender<SharedResult>),
-    ) -> broadcast::Receiver<SharedResult> {
+        start: impl FnOnce(broadcast::Sender<T>),
+    ) -> broadcast::Receiver<T> {
         let mut slot = self.sender.lock();
         if let Some(sender) = slot.as_ref().and_then(broadcast::WeakSender::upgrade) {
             return sender.subscribe()
@@ -521,12 +527,13 @@ impl SharedFeed {
         receiver
     }
 
-    /// Serializes the items of `items` once and broadcasts them until the feed has no subscribers
-    /// left or `items` ends.
-    async fn produce<T: Serialize>(
+    /// Converts and broadcasts `items` until the last subscriber leaves or the stream ends.
+    /// Items mapped to `None` are skipped.
+    pub(super) async fn produce<I>(
         &self,
-        sender: broadcast::Sender<SharedResult>,
-        mut items: BoxStream<'_, T>,
+        sender: broadcast::Sender<T>,
+        mut items: impl Stream<Item = I> + Unpin,
+        mut convert: impl FnMut(I) -> Option<T>,
     ) {
         // The listener is attached. Poll its items in the spawned task, outside the feed lock.
         tokio::task::yield_now().await;
@@ -544,13 +551,11 @@ impl SharedFeed {
                         *self.sender.lock() = None;
                         break
                     };
-                    match SharedResult::new(&item) {
-                        Ok(result) => {
-                            if sender.send(result).is_err() && self.stop_if_unused(&sender) {
-                                break
-                            }
-                        }
-                        Err(err) => error!(target: "rpc", %err, "Failed to serialize subscription item"),
+                    if let Some(item) = convert(item) &&
+                        sender.send(item).is_err() &&
+                        self.stop_if_unused(&sender)
+                    {
+                        break
                     }
                 }
             }
@@ -566,7 +571,7 @@ impl SharedFeed {
     ///
     /// Subscribing holds the same lock, so a new subscriber either joins before this check or
     /// starts a new producer after it.
-    fn stop_if_unused(&self, sender: &broadcast::Sender<SharedResult>) -> bool {
+    fn stop_if_unused(&self, sender: &broadcast::Sender<T>) -> bool {
         let mut slot = self.sender.lock();
         if sender.receiver_count() > 0 {
             return false
@@ -609,6 +614,15 @@ impl Subscription {
             }
             (SubscriptionKind::Syncing, _) => Ok(Self::Syncing),
             (SubscriptionKind::TransactionReceipts, Params::TransactionReceipts(filter)) => {
+                if filter
+                    .transaction_hashes
+                    .as_ref()
+                    .is_some_and(|hashes| hashes.len() > MAX_SUBSCRIPTION_TRANSACTION_HASHES)
+                {
+                    return Err(invalid_params_rpc_err(format!(
+                        "transactionReceipts filter exceeds max transaction hashes {MAX_SUBSCRIPTION_TRANSACTION_HASHES}"
+                    )))
+                }
                 Ok(Self::TransactionReceipts(filter))
             }
             // Alloy decodes objects without transactionHashes as log filters. Like geth, ignore
@@ -772,12 +786,12 @@ mod tests {
     }
 
     /// Returns how many subscribers the feed's running producer has, or `None` without one.
-    fn feed_subscribers(feed: &SharedFeed) -> Option<usize> {
+    fn feed_subscribers<T>(feed: &SharedFeed<T>) -> Option<usize> {
         feed.sender.lock().as_ref()?.upgrade().map(|sender| sender.receiver_count())
     }
 
     /// Waits until each feed has a running producer with the given number of subscribers.
-    async fn wait_for_producers(feeds: &[(&SharedFeed, usize)]) {
+    async fn wait_for_producers(feeds: &[(&SharedFeed<SharedResult>, usize)]) {
         reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while !feeds.iter().all(|(feed, count)| feed_subscribers(feed) == Some(*count)) {
                 tokio::task::yield_now().await;
@@ -788,7 +802,7 @@ mod tests {
     }
 
     /// Waits until the producer behind `sender` has exited.
-    async fn wait_until_stopped(sender: &broadcast::WeakSender<SharedResult>) {
+    async fn wait_until_stopped<T>(sender: &broadcast::WeakSender<T>) {
         reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while sender.upgrade().is_some() {
                 tokio::task::yield_now().await;
@@ -874,6 +888,60 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn canonical_rpc_subscriptions_share_a_feed() {
+        let (provider, mut writer) = test_provider();
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api = EthApiBuilder::new(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .build();
+        let module = EthPubSub::new(api.clone(), Runtime::test()).into_rpc().remove_context();
+        let feed = &api.canonical_state_feed;
+
+        let chain = chain_with_logs(1);
+        let hash = *chain.transaction_hashes().next().unwrap();
+        let params =
+            serde_json::json!(["transactionReceipts", { "transactionHashes": [hash] }]).to_string();
+        let (syncing_id, mut syncing) = subscribe(&module, r#"["syncing"]"#).await;
+        let (logs_id, mut logs) = subscribe(&module, r#"["logs"]"#).await;
+        let (receipts_id, mut receipts) = subscribe(&module, &params).await;
+        let (heads_id, _heads) = subscribe(&module, r#"["newHeads"]"#).await;
+        assert_eq!(feed_subscribers(feed), Some(4));
+        let producer = feed.sender.lock().clone().unwrap();
+
+        assert_eq!(
+            next_notification(&mut syncing).await,
+            serialized_notification(&syncing_id, &false)
+        );
+        commit(&mut writer, chain);
+        let log: Value = serde_json::from_str(&next_notification(&mut logs).await).unwrap();
+        assert_eq!(log["params"]["result"]["transactionHash"], serde_json::json!(hash));
+        let receipt: Value = serde_json::from_str(&next_notification(&mut receipts).await).unwrap();
+        let results = receipt["params"]["result"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["transactionHash"], serde_json::json!(hash));
+
+        for id in [syncing_id, logs_id, receipts_id, heads_id] {
+            unsubscribe(&module, &id).await;
+        }
+        wait_until_stopped(&producer).await;
+    }
+
+    #[reth_concurrency::test]
+    async fn canonical_feed_attaches_before_returning() {
+        let (provider, mut writer) = test_provider();
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api = EthApiBuilder::new(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .build();
+
+        // Committed before the producer task could run.
+        let mut notifications = api.rpc_canonical_state_stream();
+        commit(&mut writer, chain_with_logs(1));
+        reth_concurrency::_async::time::timeout(TIMEOUT, notifications.next())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[reth_concurrency::test]
     fn receipt_subscription_preserves_transaction_hashes() {
         let hash = TxHash::repeat_byte(1);
         let params =
@@ -888,6 +956,26 @@ mod tests {
             panic!("expected a transaction receipts subscription");
         };
         assert_eq!(filter.transaction_hashes, Some(vec![hash]));
+    }
+
+    #[reth_concurrency::test]
+    fn receipt_subscription_caps_transaction_hashes() {
+        let from_params = |count: usize| {
+            let hashes = vec![TxHash::ZERO; count];
+            Subscription::from_params(
+                SubscriptionKind::TransactionReceipts,
+                Some(Params::TransactionReceipts(TransactionReceiptsParams {
+                    transaction_hashes: Some(hashes),
+                })),
+                LogFilterLimits::default(),
+            )
+        };
+        assert!(from_params(MAX_SUBSCRIPTION_TRANSACTION_HASHES).is_ok());
+        let Err(err) = from_params(MAX_SUBSCRIPTION_TRANSACTION_HASHES + 1) else {
+            panic!("expected the oversized filter to be rejected");
+        };
+        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+        assert_eq!(err.message(), "transactionReceipts filter exceeds max transaction hashes 1000");
     }
 
     #[reth_concurrency::test]
@@ -1091,7 +1179,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn joining_subscriber_waits_for_source_startup() {
-        let feed = &SharedFeed::new(1);
+        let feed = &SharedFeed::<SharedResult>::new(1);
         let (started, starting) = channel();
         let (resume, paused) = channel();
         thread::scope(|scope| {

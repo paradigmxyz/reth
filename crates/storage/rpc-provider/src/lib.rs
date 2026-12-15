@@ -31,9 +31,9 @@ use alloy_primitives::{Address, BlockHash, BlockNumber, StorageKey, TxHash, TxNu
 use alloy_provider::{ext::DebugApi, network::Network, Provider};
 use alloy_rpc_types::BlockId;
 use alloy_rpc_types_eth::AccountInfo;
-use dashmap::DashMap;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider};
+use reth_concurrency::sync::dashmap::DashMap;
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
     models::StoredBlockBodyIndices,

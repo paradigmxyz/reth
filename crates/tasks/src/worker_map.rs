@@ -7,9 +7,9 @@
 //! Task results still use Tokio oneshot channels.
 
 use crate::metrics::WorkerThreadMetrics;
-use dashmap::DashMap;
 use reth_concurrency::sync::{
     atomic::{AtomicUsize, Ordering},
+    dashmap::DashMap,
     thread,
     time::Instant,
 };

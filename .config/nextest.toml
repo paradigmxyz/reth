@@ -48,8 +48,11 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::dropped_renewal_keeps_queued_bond_ping) or
+    test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
+    test(=tests::proven_renewal_supersedes_queued_wrong_port_lookup) or
     test(=tests::queued_proven_renewal_supersedes_wrong_port) or
     test(=tests::reserved_pings_admit_lookups) or
     test(=tests::reserved_pings_admit_proven_renewals) or
@@ -118,7 +121,8 @@ not (
     test(=stream::tests::can_write_and_read) or
     test(=stream::tests::connection_should_timeout) or
     test(=stream::tests::incoming_eof_before_auth_is_unreadable_stream) or
-    test(=stream::tests::rejects_frame_larger_than_header_can_describe)
+    test(=stream::tests::rejects_frame_larger_than_header_can_describe) or
+    test(=stream::tests::rejects_incoming_frame_over_max_frame_size)
   )) or
   (binary_id(=reth-era-downloader) and (
     test(=client::tests::changing_archive_type_uses_a_separate_file_list) or
@@ -242,11 +246,14 @@ not (
     test(=session::tests::canceled_completed_dial_sends_disconnect) or
     test(=session::tests::cancellation_interrupts_stalled_ecies) or
     test(=session::tests::extra_protocol_waits_for_status_handshake) or
+    test(=session::tests::frame_over_payload_limit_is_rejected_at_header) or
     test(=session::tests::inbound_capacity_rejection_preserves_outbound_attempt) or
     test(=session::tests::incoming_hello_with_spoofed_identity_is_rejected) or
     test(=session::tests::matching_identity_establishes_session) or
     test(=session::tests::outgoing_hello_with_spoofed_identity_is_rejected) or
+    test(=session::tests::rejected_inbound_disconnect_uses_frame_size_width) or
     test(=session::tests::silent_rejected_inbound_releases_disconnect_slot) or
+    test(=session::tests::wide_frame_size_carries_frame_over_16_mib) or
     test(=transactions::blob::fetcher::tests::refetch_deadline_wakes_idle_transaction_manager) or
     test(=transactions::test_harness::tests::broadcasts_cannot_starve_announced_transactions) or
     test(=transactions::test_harness::tests::broadcasts_leave_import_bytes_for_fetched_transactions) or
@@ -270,6 +277,7 @@ not (
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
+    test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
     test(=transactions::tests::test_bad_blob_sidecar_not_cached_as_bad_import) or
     test(=transactions::tests::test_failed_request_retries_on_alternate_peer) or
     test(=transactions::tests::test_handle_incoming_transactions) or
@@ -673,6 +681,7 @@ not (
   )) or
   binary_id(=reth-trie-db::witness) or
   (binary_id(=reth::it) and (
+    test(=db::db_checkpoints_and_settings_before_static_file_repair) or
     test(=db::db_drop_clears_rocksdb_history) or
     test(=db::db_get_mdbx_packed_trie_keys) or
     test(=db::db_get_mdbx_raw_table_range) or
@@ -687,6 +696,8 @@ not (
     test(=import_multiple_files_after_lookup_checkpoint_rewind) or
     test(=import_retains_valid_prefix_on_bad_roots) or
     test(=import_retains_valid_prefix_on_execution_error) or
+    test(=import_strict_resumes_after_process_kill) or
+    test(=import_strict_unwinds_when_receipts_lag) or
     test(=import_strict_with_filtered_receipts) or
     test(=import_unwind_below_current_chunk) or
     test(=init_applies_static_file_sizes) or

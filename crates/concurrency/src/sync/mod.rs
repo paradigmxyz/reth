@@ -2,7 +2,7 @@
 //!
 //! The default backend uses native threads, Crossbeam channels, and Rayon. With
 //! both `fuzz` and `--cfg dst`, run callers inside `Runtime::run`: stackful Shuttle tasks execute
-//! on one OS thread in fixed round-robin order. Only primitives from this crate may
+//! on one OS thread in round-robin order by default. Only primitives from this crate may
 //! block simulated tasks; native blocking or OS I/O is outside the simulation.
 
 #[cfg(not(feature = "std"))]
@@ -21,6 +21,8 @@ pub use shuttle_sync::sync::{
 
 #[cfg(feature = "std")]
 pub mod channel;
+#[cfg(feature = "std")]
+pub mod dashmap;
 #[cfg(feature = "std")]
 pub mod iter;
 #[cfg(feature = "std")]
@@ -113,6 +115,32 @@ mod tests {
         any::Any,
         panic::{catch_unwind, AssertUnwindSafe},
     };
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn seeded_runtime_replays_thread_interleavings() {
+        let run = |seed| {
+            Runtime::with_seed(seed).run(|| {
+                let order = Mutex::new(Vec::new());
+                thread::scope(|scope| {
+                    for id in 0..4 {
+                        let order = &order;
+                        scope.spawn(move || {
+                            for _ in 0..8 {
+                                order.lock().unwrap().push(id);
+                                thread::yield_now();
+                            }
+                        });
+                    }
+                });
+                order.into_inner().unwrap()
+            })
+        };
+
+        let first = run(0);
+        assert_eq!(first, run(0));
+        assert_ne!(first, run(1));
+    }
 
     #[test]
     fn lazy_lock_initializes_once_for_racing_threads() {
