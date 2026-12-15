@@ -1090,8 +1090,7 @@ where
 
         // Inserting a new hash can evict a known one later in the batch. Deduplicate once
         // across peers and defer new entries until each peer's messages are built.
-        let defer_seen = !propagation_mode.is_forced() && to_propagate.len() > 1;
-        if defer_seen {
+        if !propagation_mode.is_forced() && to_propagate.len() > 1 {
             let mut unique =
                 B256Set::with_capacity_and_hasher(to_propagate.len(), Default::default());
             to_propagate.retain(|tx| unique.insert(*tx.tx_hash()));
@@ -1116,16 +1115,10 @@ where
                 PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
             };
 
-            // Transactions are optimistically marked as seen by the peer when included in the
-            // message, see `PeerMetadata::seen_transactions`, so filter out those the peer's
-            // version can't carry before marking them.
             for tx in to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version)) {
-                let unseen = if defer_seen {
+                if propagation_mode.is_forced() ||
                     peer.seen_transactions.get(tx.tx_hash()).is_none()
-                } else {
-                    peer.seen_transactions.insert(*tx.tx_hash())
-                };
-                if unseen || propagation_mode.is_forced() {
+                {
                     builder.push(tx);
                 }
             }
@@ -1139,29 +1132,12 @@ where
 
             // send hashes if any
             for mut new_pooled_hashes in pooled {
-                // Unhappy path: too many hashes for a single message. This should not happen
-                // during regular propagation, which is capped at the soft limit per batch, and
-                // is only reachable via manual propagation commands with oversized batches.
-                if new_pooled_hashes.len() >
-                    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE
-                {
-                    // hashes that exceed the limit are not sent, so they must not be tracked as
-                    // seen by the peer
-                    for hash in new_pooled_hashes
-                        .iter_hashes()
-                        .skip(SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE)
-                    {
-                        peer.seen_transactions.remove(hash);
-                    }
-                    new_pooled_hashes.truncate(
-                        SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
-                    );
-                }
+                // Manual broadcasts can exceed the limit. Only mark hashes that will be sent.
+                new_pooled_hashes
+                    .truncate(SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE);
 
                 for hash in new_pooled_hashes.iter_hashes().copied() {
-                    if defer_seen {
-                        peer.seen_transactions.insert(hash);
-                    }
+                    peer.seen_transactions.insert(hash);
                     propagated.record(hash, PropagateKind::Hash(*peer_id));
                 }
 
@@ -1174,9 +1150,7 @@ where
             // send full transactions, if any
             if let Some(new_full_transactions) = full {
                 for hash in new_full_transactions.iter_hashes() {
-                    if defer_seen {
-                        peer.seen_transactions.insert(*hash);
-                    }
+                    peer.seen_transactions.insert(*hash);
                     propagated.record(*hash, PropagateKind::Full(*peer_id));
                 }
 
@@ -4519,6 +4493,9 @@ mod tests {
         assert_eq!(sends.len(), 2);
         assert!(sends[0].is_full());
         assert!(sends[1].is_hash());
+        for peer in manager.peers.values() {
+            assert!(peer.seen_transactions.contains(&new_hash));
+        }
     }
 
     #[reth_concurrency::test]
@@ -4538,24 +4515,32 @@ mod tests {
 
         // one more transaction than fits into a single hashes broadcast message
         let mut tx_gen = TransactionGenerator::new(rand::rng());
-        let txs = (0..=SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE)
+        let limit = SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
+        let txs = (0..=limit)
             .map(|nonce| {
                 valid_eth_pool_transaction(gen_eip1559_pooled_with_nonce(&mut tx_gen, nonce as u64))
             })
+            .map(PropagateTransaction::pool_tx)
             .collect::<Vec<_>>();
-        let last_sent = *txs[txs.len() - 2].hash();
-        let truncated = *txs[txs.len() - 1].hash();
+        let last_sent = *txs[limit - 1].tx_hash();
+        let truncated = *txs[limit].tx_hash();
+        let mut forced = vec![txs[limit - 1].clone(); limit];
+        forced.push(txs[limit].clone());
 
-        let propagated = tx_manager.propagate_transactions(
-            txs.into_iter().map(PropagateTransaction::pool_tx).collect(),
-            PropagationMode::Basic,
-        );
+        let propagated = tx_manager.propagate_transactions(txs, PropagationMode::Basic);
 
         // the truncated hash was not sent, so it must not be tracked as seen by the peer
         assert!(propagated.get(&truncated).is_none());
-        let peer = tx_manager.peers.get(&peer_id).unwrap();
+        let peer = tx_manager.peers.get_mut(&peer_id).unwrap();
         assert!(!peer.seen_transactions.contains(&truncated));
         assert!(peer.seen_transactions.contains(&last_sent));
+
+        // Repeat one known hash so the forced broadcast cannot evict the known tail from the LRU.
+        peer.seen_transactions.insert(truncated);
+        let propagated = tx_manager.propagate_transactions(forced, PropagationMode::Forced);
+        assert_eq!(propagated.get(&last_sent).unwrap().len(), limit);
+        assert!(propagated.get(&truncated).is_none());
+        assert!(tx_manager.peers[&peer_id].seen_transactions.contains(&truncated));
     }
 
     #[reth_concurrency::test]
