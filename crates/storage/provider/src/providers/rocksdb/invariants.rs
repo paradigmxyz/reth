@@ -502,7 +502,7 @@ mod tests {
     use reth_testing_utils::generators::{self, BlockRangeParams};
     use tempfile::TempDir;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_first_last_empty_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -519,7 +519,7 @@ mod tests {
         assert!(last.is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_first_last_with_data() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -612,7 +612,7 @@ mod tests {
 
     /// Tests that when checkpoint=0 and `RocksDB` has data, all entries are pruned.
     /// This simulates a crash recovery scenario where the checkpoint was lost.
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_checkpoint_zero_with_rocksdb_data_prunes_all() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -742,7 +742,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_mdbx_behind_checkpoint_needs_unwind() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(result, Some(2), "sf_tip < checkpoint requires unwind to sf_tip");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_rocksdb_ahead_of_checkpoint_prunes_excess() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -982,7 +982,7 @@ mod tests {
     /// Test that pruning works by fetching transactions and reading their hashes,
     /// rather than iterating all rows. This test uses random blocks with unique
     /// transactions so we can verify the correct entries are pruned.
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_transaction_hash_numbers_by_range() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path())
