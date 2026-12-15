@@ -580,7 +580,7 @@ impl Discv5 {
                         callback,
                     };
                     match self.inner.commands.try_send(command) {
-                        Ok(()) => enr_requests.push((enode.clone(), rx)),
+                        Ok(()) => enr_requests.push((*enode, rx)),
                         Err(err) => {
                             debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
                         }

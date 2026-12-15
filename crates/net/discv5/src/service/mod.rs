@@ -2055,7 +2055,7 @@ pub(crate) fn subnet_has_room(
 /// loopback, private or link-local IPv4 address or a loopback, unique local or link-local IPv6
 /// address. Only a node on the local network can use such an address, and local devnets put all
 /// their nodes in one subnet.
-fn is_local_network(ip: IpAddr) -> bool {
+const fn is_local_network(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
