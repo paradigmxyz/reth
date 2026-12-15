@@ -962,8 +962,8 @@ impl StateRangeRequests {
             let span = Span::current();
             let task = reth_concurrency::_async::task::spawn_blocking(move || {
                 let _guard = span.enter();
-                // The first read of a view rebuilds its trie history, which is retained for the
-                // views of later requests.
+                // Only to build the view's overlay, which rebuilds the root's trie history and
+                // retains it for later requests: the `ZERO..ZERO` range reads a single account.
                 let rebuilt = client.state_range_provider(root_hash).and_then(|state| {
                     state.map_or(Ok(()), |state| {
                         state.account_range(B256::ZERO, B256::ZERO, 0).map(drop)
