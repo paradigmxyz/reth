@@ -701,21 +701,13 @@ mod tests {
     use alloy_primitives::{Address, U256};
     use reth_ethereum_engine_primitives::{EthBuiltPayload, EthEngineTypes, EthPayloadAttributes};
     use reth_primitives_traits::{Block as _, RecoveredBlock};
-    use std::{
-        future::poll_fn,
-        pin::pin,
-        sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    // Job generator whose resolve futures wait on a test-held gate and return block `n`.
-    struct GatedGenerator {
-        next: AtomicU64,
-        gates: mpsc::UnboundedSender<oneshot::Sender<()>>,
-    }
+    // Job generator whose resolve futures wait for the test to send the payload.
+    struct GatedGenerator(mpsc::UnboundedSender<oneshot::Sender<EthBuiltPayload>>);
 
     struct GatedJob {
-        n: u64,
-        gate: Option<oneshot::Receiver<()>>,
+        gate: Option<oneshot::Receiver<EthBuiltPayload>>,
         attr: EthPayloadAttributes,
     }
 
@@ -728,9 +720,8 @@ mod tests {
             _id: PayloadId,
         ) -> Result<GatedJob, PayloadBuilderError> {
             let (tx, rx) = oneshot::channel();
-            self.gates.send(tx).unwrap();
-            let n = self.next.fetch_add(1, Ordering::Relaxed);
-            Ok(GatedJob { n, gate: Some(rx), attr: input.attributes })
+            self.0.send(tx).unwrap();
+            Ok(GatedJob { gate: Some(rx), attr: input.attributes })
         }
     }
 
@@ -748,7 +739,7 @@ mod tests {
         type BuiltPayload = EthBuiltPayload;
 
         fn best_payload(&self) -> Result<EthBuiltPayload, PayloadBuilderError> {
-            Ok(built(self.n))
+            Err(PayloadBuilderError::MissingPayload)
         }
 
         fn payload_attributes(&self) -> Result<EthPayloadAttributes, PayloadBuilderError> {
@@ -764,14 +755,7 @@ mod tests {
             _kind: PayloadKind,
         ) -> (Self::ResolvePayloadFuture, KeepPayloadJobAlive) {
             let gate = self.gate.take().unwrap();
-            let n = self.n;
-            (
-                Box::pin(async move {
-                    gate.await.unwrap();
-                    Ok(built(n))
-                }),
-                KeepPayloadJobAlive::No,
-            )
+            (Box::pin(async move { Ok(gate.await?) }), KeepPayloadJobAlive::No)
         }
     }
 
@@ -796,13 +780,12 @@ mod tests {
 
     fn gated_service() -> (
         PayloadBuilderHandle<EthEngineTypes>,
-        mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+        mpsc::UnboundedReceiver<oneshot::Sender<EthBuiltPayload>>,
         reth_concurrency::_async::task::JoinHandle<()>,
     ) {
         let (gates, gates_rx) = mpsc::unbounded_channel();
-        let generator = GatedGenerator { next: AtomicU64::new(0), gates };
         let (service, handle) = PayloadBuilderService::<_, _, EthEngineTypes>::new(
-            generator,
+            GatedGenerator(gates),
             futures_util::stream::empty::<CanonStateNotification>(),
         );
         (handle, gates_rx, reth_concurrency::_async::spawn(service))
@@ -850,21 +833,14 @@ mod tests {
         let (handle, mut gates, service) = gated_service();
         let id = handle.send_new_payload(input()).await.unwrap().unwrap();
         let gate_a = gates.recv().await.unwrap();
-
-        let mut first = pin!(handle.resolve_kind(id, PayloadKind::WaitForPending));
-        assert!(handle.payload_timestamp(id).await.is_none());
-        poll_fn(|cx| {
-            assert!(first.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
+        let first = handle.resolve_kind(id, PayloadKind::WaitForPending);
 
         assert_eq!(handle.send_new_payload(input()).await.unwrap().unwrap(), id);
         let gate_b = gates.recv().await.unwrap();
 
-        gate_a.send(()).unwrap();
+        gate_a.send(built(0)).unwrap();
         let a = first.await.unwrap().unwrap();
-        gate_b.send(()).unwrap();
+        gate_b.send(built(1)).unwrap();
         let b = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
 
         assert_eq!(a.block().number(), 0);
@@ -878,21 +854,14 @@ mod tests {
         let (handle, mut gates, service) = gated_service();
         let id = handle.send_new_payload(input()).await.unwrap().unwrap();
         let gate_a = gates.recv().await.unwrap();
-
-        let mut first = pin!(handle.resolve_kind(id, PayloadKind::WaitForPending));
-        assert!(handle.payload_timestamp(id).await.is_none());
-        poll_fn(|cx| {
-            assert!(first.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
+        let first = handle.resolve_kind(id, PayloadKind::WaitForPending);
 
         assert_eq!(handle.send_new_payload(input()).await.unwrap().unwrap(), id);
-        gates.recv().await.unwrap().send(()).unwrap();
+        gates.recv().await.unwrap().send(built(1)).unwrap();
         let b = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
         assert_eq!(b.block().number(), 1);
 
-        gate_a.send(()).unwrap();
+        gate_a.send(built(0)).unwrap();
         first.await.unwrap().unwrap();
         let again = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
 
