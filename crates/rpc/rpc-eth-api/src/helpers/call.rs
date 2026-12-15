@@ -42,6 +42,7 @@ use reth_rpc_eth_types::{
 use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider};
 use reth_tasks::cancel::is_cancelled;
 use std::fmt;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
 
 /// Result type for `eth_simulateV1` RPC method.
@@ -75,6 +76,22 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         block: Option<BlockId>,
     ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
         async move {
+            let permit =
+                self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
+            self.simulate_v1_with_permit(payload, block, permit).await
+        }
+    }
+
+    /// Like [`simulate_v1`](Self::simulate_v1), with a tracing permit the caller already holds.
+    ///
+    /// The permit moves into the blocking task and is released when the simulation finishes.
+    fn simulate_v1_with_permit(
+        &self,
+        payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        block: Option<BlockId>,
+        tracing_permit: OwnedSemaphorePermit,
+    ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
+        async move {
             if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
                 return Err(EthApiError::other(EthSimulateError::TooManyBlocks).into())
             }
@@ -94,8 +111,6 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
             // Both permits move into the blocking task, so a dropped request does not release
             // them while the simulation still runs.
-            let tracing_permit =
-                self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
             let permit = self
                 .acquire_owned_blocking_io()
                 .await

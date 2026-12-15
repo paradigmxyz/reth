@@ -600,8 +600,8 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
-        RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, simulate::EthSimulateError, EthConfig, EthStateCacheConfig,
+        GasPriceOracleConfig, RpcInvalidTransactionError,
     };
     use reth_rpc_server_types::constants::{
         gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
@@ -2935,8 +2935,8 @@ mod tests {
         }
     }
 
-    /// `eth_simulateV1` moves its permit into the blocking task that runs the simulation, so
-    /// dropping the request does not free the permit while that task still runs.
+    /// `eth_simulateV1` holds one permit from decoding through the blocking task that runs the
+    /// simulation, so a queued request cannot decode while that task still runs.
     #[reth_concurrency::test]
     async fn simulate_permit_stays_with_blocking_task() {
         let provider = MockEthProvider::default();
@@ -2949,17 +2949,29 @@ mod tests {
             EthEvmConfig::new(provider.chain_spec()),
         )
         .proof_permits(1)
+        .max_simulate_blocks(1)
         .build();
         let payload = SimulatePayload {
             block_state_calls: vec![SimBlock::default()
                 .call(TransactionRequest::default().with_to(Address::repeat_byte(0x42)))],
             ..Default::default()
         };
+        let payload = serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+        // Decoding rejects this payload, so it finishes as soon as it holds the permit.
+        let too_many_blocks =
+            serde_json::from_value(serde_json::json!({ "blockStateCalls": [{}, {}] })).unwrap();
+
+        // Both requests queue behind a held permit, so the first one decodes first.
+        let held = api.tracing_task_guard().clone().acquire_owned().await.unwrap();
+        let mut request = Box::pin(EthApiServer::simulate_v1(&api, payload, None));
+        let mut queued = Box::pin(EthApiServer::simulate_v1(&api, too_many_blocks, None));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(held);
 
         // The blocking task resolves the simulation's state itself, so the paused lookup shows
         // that it started and stalls it there.
         let (started, resume) = provider.pause_next_state_lookup();
-        let mut request = Box::pin(EthCall::simulate_v1(&api, payload, None));
         reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             reth_concurrency::_async::select! {
                 _ = &mut request => panic!("request finished before its blocking task paused"),
@@ -2969,17 +2981,19 @@ mod tests {
         .await
         .unwrap();
         drop(request);
-        assert!(futures::FutureExt::now_or_never(api.tracing_task_guard().clone().acquire_owned())
-            .is_none());
+        assert!(futures::poll!(&mut queued).is_pending());
 
         resume.send(()).unwrap();
-        // Completes once the simulation has exited and released its permit.
-        let permit = reth_concurrency::_async::time::timeout(
-            Duration::from_secs(5),
-            api.tracing_task_guard().clone().acquire_owned(),
-        )
-        .await
-        .unwrap();
-        drop(permit.unwrap());
+        // Decodes once the simulation has exited and released its permit.
+        let err = reth_concurrency::_async::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            jsonrpsee::types::ErrorObjectOwned::from(EthApiError::other(
+                EthSimulateError::TooManyBlocks
+            ))
+        );
     }
 }
