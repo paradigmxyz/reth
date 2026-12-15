@@ -1,0 +1,21 @@
+[package]
+name = "reth-net-kbucket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Kademlia routing table for node discovery"
+
+[lints]
+workspace = true
+
+[dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]
