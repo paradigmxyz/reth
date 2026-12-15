@@ -76,9 +76,10 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of liveness pings of incoming nodes in flight. Incoming nodes beyond it are
-/// not pinged, so that a flood of handshakes leaves the request slots to lookups and table
-/// pings.
+/// Maximum number of liveness pings in flight: pings that let a node that is not a connected
+/// member prove its endpoint, after it contacted us or answered from its other socket. Nodes
+/// beyond it are not pinged, so that a flood of handshakes leaves the request slots to lookups and
+/// table pings.
 pub(crate) const MAX_LIVENESS_PINGS: usize = 64;
 
 /// Maximum number of requests waiting for the handshake with one node.
@@ -909,22 +910,8 @@ impl Service {
             !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
-            // The answer to a request that is already pending to that socket proves the node as
-            // well, and a node that keeps handshaking gets one ping, not one per handshake.
-            let mut liveness_pings = 0;
-            let mut asked = false;
-            for request in self.requests.values() {
-                asked |= request.contact.key() == contact.key();
-                liveness_pings +=
-                    usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
-            }
-            if !asked && liveness_pings < MAX_LIVENESS_PINGS {
-                self.start_request(
-                    now,
-                    contact,
-                    RequestKind::Ping { callback: None, liveness: true },
-                );
-            }
+            // A node that keeps handshaking gets one ping, not one per handshake.
+            self.start_liveness_ping(now, contact);
         }
     }
 
@@ -961,11 +948,7 @@ impl Service {
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_request(
-                    now,
-                    contact,
-                    RequestKind::Ping { callback: None, liveness: false },
-                );
+                self.start_liveness_ping(now, contact);
             }
             return
         }
@@ -1422,6 +1405,22 @@ impl Service {
         }
     }
 
+    /// Pings a node that is not a connected member so that it can prove the socket requests to
+    /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
+    /// as well, or if [`MAX_LIVENESS_PINGS`] such pings are in flight.
+    fn start_liveness_ping(&mut self, now: Instant, contact: Contact) {
+        let mut liveness_pings = 0;
+        let mut asked = false;
+        for request in self.requests.values() {
+            asked |= request.contact.key() == contact.key();
+            liveness_pings +=
+                usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
+        }
+        if !asked && liveness_pings < MAX_LIVENESS_PINGS {
+            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness: true });
+        }
+    }
+
     /// Schedules the next liveness ping of a table node, unless one is scheduled already.
     fn schedule_ping(&mut self, now: Instant, node_id: NodeId) {
         if self.pings.len() < MAX_SCHEDULED_PINGS && self.scheduled_pings.insert(node_id) {
@@ -1859,7 +1858,8 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
-        /// Whether this is the liveness ping of an incoming node, see [`MAX_LIVENESS_PINGS`].
+        /// Whether the ping lets a node that is not a connected member prove its endpoint, see
+        /// [`MAX_LIVENESS_PINGS`].
         liveness: bool,
     },
     FindNode {

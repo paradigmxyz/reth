@@ -451,6 +451,23 @@ fn record_at(key: &SecretKey, socket: SocketAddr) -> Enr<SecretKey> {
     builder.build(key).unwrap()
 }
 
+/// Puts [`MAX_LIVENESS_PINGS`] liveness pings to sockets nobody listens on in flight on `node`.
+fn fill_liveness_pings(net: &mut Net, node: usize) {
+    for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
+        let enr = record_at(
+            &SecretKey::new(&mut rand::rng()),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        );
+        let contact = Contact::from_enr(net.nodes[node].service.ip_mode, enr).unwrap();
+        net.nodes[node].service.start_request(
+            net.now,
+            contact,
+            RequestKind::Ping { callback: None, liveness: true },
+        );
+    }
+    net.run();
+}
+
 /// Returns a node on `socket` whose node id is at log2 `distance` from `local`.
 fn node_at(local: NodeId, distance: u64, socket: SocketAddr) -> TestNode {
     let key = key_at_distance(local, distance);
@@ -1288,19 +1305,7 @@ fn incoming_node_is_pinged_despite_a_request_to_its_old_socket() {
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn liveness_pings_are_capped() {
     let mut net = Net::new(3);
-    for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
-        let enr = record_at(
-            &SecretKey::new(&mut rand::rng()),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        );
-        let contact = Contact::from_enr(net.nodes[0].service.ip_mode, enr).unwrap();
-        net.nodes[0].service.start_request(
-            net.now,
-            contact,
-            RequestKind::Ping { callback: None, liveness: true },
-        );
-    }
-    net.run();
+    fill_liveness_pings(&mut net, 0);
 
     // The pings in flight use up the cap, so the node that contacts us is not pinged.
     let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
@@ -1335,6 +1340,38 @@ fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
     // The record prefers its IPv6 socket, where node 1 answered node 0's ping.
     assert!(net.nodes[0].table_status(id).unwrap().is_connected());
     let v6 = net.nodes[1].addr6.unwrap();
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_proof_ping_counts_against_the_liveness_cap() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[1].id();
+    let v6 = net.nodes[1].addr6.unwrap();
+    // Node 1 holds node 0 already, so it does not ping node 0 back.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+    fill_liveness_pings(&mut net, 0);
+    let request_enr = |net: &mut Net| {
+        let (callback, mut record) = oneshot::channel();
+        let command = Command::RequestEnr {
+            node_id: id,
+            public_key: net.nodes[1].enr().public_key(),
+            socket: net.nodes[1].addr,
+            callback,
+        };
+        net.command(0, command);
+        assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
+    };
+
+    // The ping to the preferred socket is over the cap.
+    request_enr(&mut net);
+    assert_eq!(net.nodes[0].table_status(id), None);
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_none());
+
+    net.advance(REQUEST_TIMEOUT);
+    request_enr(&mut net);
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
     assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
 }
 
