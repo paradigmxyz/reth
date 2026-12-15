@@ -1378,11 +1378,9 @@ impl Discv4Service {
             return
         }
 
-        let queued = self.queued_pings.iter().position(|(queued, _)| {
-            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
-        });
-        // A ping to the proven port supersedes a queued ping to another port of the same peer and
-        // IP, so a lookup to a port advertised in `Neighbours` can't hold back a renewal.
+        // Only a ping to the proven port replaces a queued ping to the same peer and IP, so a
+        // lookup to a port advertised in `Neighbours` can't hold back a renewal.
+        let queued = self.queued_ping_index(&node);
         if let Some(idx) = queued &&
             (self.queued_pings[idx].0.udp_port == node.udp_port ||
                 !self.is_proven_endpoint(&node))
@@ -1390,28 +1388,32 @@ impl Discv4Service {
             return
         }
 
-        // While a request to the node is in flight, only a bond ping waits in the queue. Any other
-        // ping is dropped and leaves the queued ping in place.
-        let is_busy = self.pending_pings.contains_key(&node.id) ||
-            self.pending_find_nodes.contains_key(&node.id);
+        // While a request to the node is in flight, only a bond ping may wait in the queue.
+        let is_busy = self.has_pending_request(&node.id);
         if is_busy && !matches!(reason, PingReason::EstablishBond) {
             return
         }
+
         if let Some(idx) = queued {
             self.queued_pings.remove(idx);
         }
-        if is_busy {
-            if self.queued_pings.len() < MAX_QUEUED_PINGS {
-                self.queued_pings.push_back((node, reason));
-            }
-            return
-        }
-
-        if self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
+        if !is_busy && self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
         }
+    }
+
+    // Returns the index of the queued ping to the same peer and IP as `node`.
+    fn queued_ping_index(&self, node: &NodeRecord) -> Option<usize> {
+        self.queued_pings.iter().position(|(queued, _)| {
+            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
+        })
+    }
+
+    // Whether a ping or `FindNode` request to the node is in flight.
+    fn has_pending_request(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) || self.pending_find_nodes.contains_key(id)
     }
 
     // Returns how many pings may be in flight before a ping to `node` has to wait. Pings to an
