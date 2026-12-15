@@ -555,7 +555,9 @@ impl Service {
         if self.is_node_banned(&key.0, now) {
             return
         }
-        let Some(challenge) = self.challenges.remove(&key).filter(|c| c.expires > now) else {
+        // A forged packet from the node's socket must not cost the node its challenge, so it is
+        // removed only once the packet proved to answer it.
+        let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) else {
             trace!(target: "net::discv5", src = %key.1, "dropping handshake without challenge");
             return
         };
@@ -567,9 +569,9 @@ impl Service {
                 return
             }
         };
-        let enr = match (record, challenge.enr) {
-            (Some(record), Some(known)) if known.seq() > record.seq() => known,
-            (record, known) => match record.or(known) {
+        let enr = match (record, &challenge.enr) {
+            (Some(record), Some(known)) if known.seq() > record.seq() => known.clone(),
+            (record, known) => match record.or_else(|| known.clone()) {
                 Some(enr) => enr,
                 None => {
                     trace!(target: "net::discv5", src = %key.1, "dropping handshake without record");
@@ -605,6 +607,7 @@ impl Service {
                 return
             }
         };
+        self.challenges.remove(&key);
         // Both nodes answered the other's challenge before the other's handshake packet arrived.
         // Each holds the session it initiated, and each taking the other's would leave them with
         // different keys again, so both keep the session of the node with the lower id. Ours is

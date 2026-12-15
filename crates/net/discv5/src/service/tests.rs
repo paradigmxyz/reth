@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     config::{ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION},
-    wire::MAX_PACKET_SIZE,
+    wire::{MASKING_IV_SIZE, MAX_PACKET_SIZE, STATIC_HEADER_SIZE},
 };
 use alloy_primitives::Bytes;
 use proptest::prelude::*;
@@ -713,6 +713,37 @@ fn handshake_needs_a_pending_challenge() {
     // The session survives the replay.
     let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
     assert_eq!(net.labels(0, 1).last(), Some(&"PING"));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn forged_handshake_keeps_the_challenge() {
+    let mut net = Net::new(2);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    // Node 1 challenges node 0, whose handshake never reaches node 1.
+    net.unreachable.insert(a);
+    let mut ping = net.ping(0, 1);
+    net.unreachable.clear();
+    net.unreachable.insert(b);
+    let mut challenge = net.log[1].bytes.clone();
+    net.deliver(b, a, &mut challenge);
+    net.run();
+    net.unreachable.clear();
+    assert_eq!(net.labels(0, 1), ["RANDOM", "HANDSHAKE"]);
+    let mut handshake = net.log.last().unwrap().bytes.clone();
+
+    // The id signature follows the masking IV, the static header, the source id and the two size
+    // bytes, and the header mask is a stream cipher, so the flipped bit stays in place.
+    let mut forged = handshake.clone();
+    forged[MASKING_IV_SIZE + STATIC_HEADER_SIZE + 32 + 2] ^= 1;
+    net.deliver(a, b, &mut forged);
+    net.run();
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+
+    // The forged packet did not cost node 1 its challenge.
+    net.deliver(a, b, &mut handshake);
+    net.run();
+    let _ = ping.try_recv().unwrap().unwrap();
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
