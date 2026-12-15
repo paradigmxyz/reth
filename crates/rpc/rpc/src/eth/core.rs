@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use super::pubsub::{SharedFeed, PER_BLOCK_FEED_CAPACITY};
 use crate::{eth::helpers::types::EthRpcConverter, EthApiBuilder};
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumberOrTag;
@@ -10,6 +11,7 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Bytes, U256};
 use alloy_rpc_client::RpcClient;
 use derive_more::Deref;
+use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpec, ChainSpecProvider};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_network_api::noop::NoopNetwork;
@@ -257,6 +259,9 @@ pub struct EthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
 
     /// Blob sidecar converter
     blob_sidecar_converter: BlobSidecarConverter,
+
+    /// RPC listeners share one upstream canonical state subscription.
+    pub(super) canonical_state_feed: SharedFeed<CanonStateNotification<N::Primitives>>,
 }
 
 impl<N, Rpc> EthApiInner<N, Rpc>
@@ -321,6 +326,7 @@ where
             next_env_builder: Box::new(next_env),
             tx_batch_sender,
             blob_sidecar_converter: BlobSidecarConverter::new(),
+            canonical_state_feed: SharedFeed::new(PER_BLOCK_FEED_CAPACITY),
         }
     }
 }
