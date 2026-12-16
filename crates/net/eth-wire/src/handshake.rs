@@ -9,8 +9,8 @@ use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream};
 use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{
-    DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage, StatusMessage,
-    UnifiedStatus,
+    message::MessageError, DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage,
+    StatusMessage, UnifiedStatus,
 };
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::GotExpected;
@@ -126,6 +126,9 @@ where
                     "decode error in eth handshake"
                 );
                 unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+                if let MessageError::ExpectedStatusMessage(_) = err {
+                    return Err(EthHandshakeError::NonStatusMessageInHandshake.into())
+                }
                 return Err(EthStreamError::InvalidMessage(err));
             }
         };
