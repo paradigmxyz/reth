@@ -551,7 +551,10 @@ fn node_id(authdata: &[u8]) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::message::{tests::arb_message, RequestId};
+    use crate::wire::message::{
+        tests::{arb_message, with_decoded_records},
+        RequestId,
+    };
     use alloy_primitives::hex;
     use proptest::prelude::*;
     use reth_discv4::proto::{Message as Discv4Message, NodeEndpoint, Ping as Discv4Ping};
@@ -647,12 +650,12 @@ mod tests {
         )
     }
 
-    /// Decrypts and decodes the message of a packet.
+    /// Decrypts and decodes the message of a packet, with the records of NODES decoded.
     fn open<'a>(packet: Packet<'a>, session: &Session) -> Message<'a> {
         let plaintext = session
             .decrypt_in_place(&packet.nonce, packet.authenticated_data, packet.ciphertext)
             .unwrap();
-        Message::decode(plaintext).unwrap()
+        with_decoded_records(Message::decode(plaintext).unwrap())
     }
 
     #[test]

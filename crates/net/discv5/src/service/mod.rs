@@ -23,7 +23,7 @@ use crate::{
     wire::{
         decode_packet, encode_handshake_packet, encode_message_packet, encode_random_packet,
         encode_whoareyou_packet, ChallengeData, Distances, HeaderMask, Message, MessageNonce,
-        PacketError, PacketKind, RequestId, Session, MAX_MESSAGE_SIZE, MIN_PACKET_SIZE,
+        PacketError, PacketKind, Records, RequestId, Session, MAX_MESSAGE_SIZE, MIN_PACKET_SIZE,
     },
 };
 use enr::{Enr, NodeId};
@@ -769,6 +769,9 @@ impl Service {
                 if *responses == 1 {
                     *total = claimed.clamp(1, MAX_NODES_PACKETS);
                 }
+                // Only a message that answers our FINDNODE gets here, so that no other NODES
+                // message costs the signature checks of decoding its records.
+                let received = received.into_decoded();
                 let bans = self.shared.bans.read();
                 for record in received.iter() {
                     if records.len() < QUERY_RESULTS &&
@@ -2147,7 +2150,7 @@ const fn nodes_message(
     total: u8,
     records: &[Enr<SecretKey>],
 ) -> Message<'_> {
-    Message::Nodes { request_id, total, records: Cow::Borrowed(records) }
+    Message::Nodes { request_id, total, records: Records::Decoded(Cow::Borrowed(records)) }
 }
 
 /// Sends a result to a waiting caller, if any is still waiting.
