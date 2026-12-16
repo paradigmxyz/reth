@@ -20,7 +20,7 @@ use reth_concurrency::sync::{
 };
 use reth_lru::LruMap;
 use std::{fmt, ops::Deref, sync::Arc, time::Duration};
-use tracing::error;
+use tracing::{error, warn};
 pub use tracker::{BlobStoreCanonTracker, BlobStoreUpdates};
 
 pub(crate) mod cells;
@@ -445,6 +445,9 @@ pub(crate) struct RebuiltSidecars {
     cache: Mutex<RebuiltCache>,
     // Most bytes to keep, [`MAX_REBUILT_SIDECARS_SIZE`] outside tests.
     max_size: usize,
+    // How many sidecars were rebuilt by recovering their blobs.
+    #[cfg(test)]
+    recoveries: AtomicUsize,
 }
 
 impl RebuiltSidecars {
@@ -460,7 +463,26 @@ impl RebuiltSidecars {
         if !cells.is_recoverable() {
             return None
         }
-        let sidecar = match cells.recover(EnvKzgSettings::Default.get()) {
+        let settings = EnvKzgSettings::Default.get();
+        // Joining kept data columns is far cheaper than recovering the blobs. Only the kept
+        // cells' proofs were checked when stored, so the joined sidecar's proofs are checked too.
+        let joined = BlobCellMask::DATA_COLUMNS.is_subset_of(cells.mask()).then(|| {
+            let hashes = cells.versioned_hashes().collect::<Vec<_>>();
+            cells::to_full_sidecar(cells, settings)
+                .and_then(|sidecar| sidecar.validate(&hashes, settings).map(|()| sidecar))
+        });
+        let rebuilt = match joined {
+            Some(Ok(sidecar)) => Ok(sidecar),
+            joined => {
+                if let Some(Err(err)) = joined {
+                    warn!(target: "txpool::blob", %err, ?tx, "Stored cell proofs failed to verify");
+                }
+                #[cfg(test)]
+                self.recoveries.fetch_add(1, Ordering::Relaxed);
+                cells.recover(settings)
+            }
+        };
+        let sidecar = match rebuilt {
             Ok(sidecar) => Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)),
             Err(err) => {
                 // Stored cells are validated, so this is a local fault.
@@ -500,6 +522,8 @@ impl Default for RebuiltSidecars {
                 size: 0,
             }),
             max_size: MAX_REBUILT_SIDECARS_SIZE,
+            #[cfg(test)]
+            recoveries: AtomicUsize::new(0),
         }
     }
 }
@@ -740,6 +764,31 @@ mod tests {
         let cache = rebuilt.cache.lock();
         assert!(cache.sidecars.is_empty());
         assert_eq!(cache.size, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn rebuilt_sidecars_join_kept_data_columns() {
+        let (full, _) = fixture();
+        let data = subset(BlobCellMask::DATA_COLUMNS);
+        let rebuilt = RebuiltSidecars::default();
+        let sidecar = rebuilt.get_or_rebuild(B256::random(), &data).unwrap();
+        assert_eq!(sidecar.as_eip7594(), Some(full));
+        assert_eq!(rebuilt.recoveries.load(Ordering::Relaxed), 0);
+
+        // The proofs of columns not kept were never checked, so a bad one is recovered instead.
+        // The first blob is zero and all its proofs are equal, so a proof of the second is copied.
+        let mut proofs = data.proofs().to_vec();
+        proofs[2 * CELLS_PER_EXT_BLOB - 1] = proofs[CELLS_PER_EXT_BLOB];
+        let bad_proof = BlobTransactionCellSidecar::new(
+            data.commitments().to_vec(),
+            proofs,
+            data.cells().to_vec(),
+            data.mask(),
+        )
+        .unwrap();
+        let sidecar = rebuilt.get_or_rebuild(B256::random(), &bad_proof).unwrap();
+        assert_eq!(sidecar.as_eip7594(), Some(full));
+        assert_eq!(rebuilt.recoveries.load(Ordering::Relaxed), 1);
     }
 
     #[reth_concurrency::test]
