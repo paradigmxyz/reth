@@ -2772,8 +2772,9 @@ mod tests {
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
-            MockTransactionFactory, OkValidator, TestPool, TransactionGenerator,
+            blob_tx_without_blobs, blob_tx_without_blobs_at, blob_tx_without_blobs_with_settings,
+            custom_kzg_settings, testing_pool, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TransactionGenerator,
         },
         CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
         Pool, TransactionOrigin, ValidPoolTransaction,
@@ -4738,5 +4739,42 @@ mod tests {
             msg: Transactions(vec![tx; 3]),
         };
         assert_eq!(event.size(), size_of_val(&peer_id) + 3 * size_of::<TransactionSigned>());
+    }
+
+    #[reth_concurrency::test]
+    async fn fetched_cells_are_checked_with_the_pool_kzg_settings() {
+        let settings = custom_kzg_settings();
+        let (mut manager, _network) =
+            new_eth_tx_manager(OkValidator::default().with_kzg_settings(settings.clone())).await;
+        let id = PeerId::repeat_byte(1);
+        let (peer, mut rx) = new_mock_session(id, EthVersion::Eth72);
+        manager.peers.insert(id, peer);
+        // Its proofs only pass the pool's setup, as the second blob isn't zero.
+        let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let hash = *tx.hash();
+        let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![tx.encoded_length()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        });
+        let mut announcement =
+            TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+        manager.blob_fetcher.on_announcement(id, &mut announcement);
+        assert!(manager.blob_fetcher.body(id, tx));
+        let PeerRequest::GetCells { request, response } =
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![cells.matching_cells(mask).unwrap()],
+                cell_mask: mask.to_b128().into(),
+            }))
+            .unwrap();
+        poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
     }
 }

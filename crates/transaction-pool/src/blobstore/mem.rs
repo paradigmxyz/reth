@@ -447,18 +447,16 @@ mod tests {
     use super::*;
     use crate::{
         blobstore::cells::tests::{fixture, subset},
-        validate::EthTransactionValidatorBuilder,
+        test_utils::{custom_kzg_settings, OkValidator},
         CoinbaseTipOrdering, EthPooledTransaction, Pool,
     };
     use alloy_consensus::BlobTransactionSidecar;
     use alloy_eips::{
-        eip4844::{c_kzg, kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
+        eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
         eip7594::{
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
-    use reth_evm_ethereum::EthEvmConfig;
-    use reth_provider::test_utils::MockEthProvider;
     use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
@@ -702,18 +700,32 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn pool_hands_validator_kzg_settings_to_store() {
-        let settings = EnvKzgSettings::Custom(c_kzg::ethereum_kzg_settings_arc(0));
-        let store = InMemoryBlobStore::default();
-        let validator = EthTransactionValidatorBuilder::new(
-            MockEthProvider::default().with_genesis_block(),
-            EthEvmConfig::mainnet(),
+    fn pool_rebuilds_blobs_with_validator_kzg_settings() {
+        let settings = custom_kzg_settings();
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(vec![blob], settings.get())
+                .unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings.get()).unwrap();
+        // Every other column, so the blobs and proofs must be rebuilt.
+        let mask = BlobCellMask::from_bits(u128::MAX / 3);
+        let half = BlobTransactionCellSidecar::new(
+            all.commitments().to_vec(),
+            all.proofs().to_vec(),
+            all.matching_cells(mask).unwrap(),
+            mask,
         )
-        .kzg_settings(settings.clone())
-        .build::<EthPooledTransaction, _>(store.clone());
+        .unwrap();
+        let store = InMemoryBlobStore::default();
+        let tx = B256::random();
+        store.insert_cells(tx, half).unwrap();
+        let validator = OkValidator::<EthPooledTransaction>::default().with_kzg_settings(settings);
         let _pool =
             Pool::new(validator, CoinbaseTipOrdering::default(), store.clone(), Default::default());
-        // Cells are rebuilt with the settings the validator checked them with.
-        assert_eq!(store.inner.rebuilt.cache.lock().kzg_settings, settings);
+        assert_eq!(
+            store.get(tx).unwrap().unwrap(),
+            Arc::new(BlobTransactionSidecarVariant::Eip7594(full))
+        );
     }
 }
