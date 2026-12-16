@@ -2,8 +2,8 @@
 //! methods.
 
 use super::{
-    pending_block::{resolve_pending_block, ResolvedPending},
-    LoadBlock, LoadPendingBlock, LoadState, LoadTransaction, SpawnBlocking, Trace,
+    pending_block::PendingStateSource, LoadBlock, LoadPendingBlock, LoadState, LoadTransaction,
+    SpawnBlocking, Trace,
 };
 use crate::{helpers::estimate::EstimateCall, FromEvmError, FullEthApiTypes, RpcBlock};
 use alloy_consensus::{transaction::Transaction, BlockHeader};
@@ -42,7 +42,9 @@ use reth_rpc_eth_types::{
     utils::CallManyBudget,
     EthApiError, RpcInvalidTransactionError, StateCacheDb,
 };
-use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider, StateProviderFactory};
+use reth_storage_api::{
+    BlockIdReader, BlockReader, ProviderTx, StateProvider, StateProviderFactory,
+};
 use reth_tasks::cancel::is_cancelled;
 use std::fmt;
 use tokio::sync::OwnedSemaphorePermit;
@@ -122,20 +124,25 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 .await
                 .map_err(|_| EthApiError::InternalEthError)?;
 
-            let not_found = || EthApiError::other(EthSimulateError::BlockNotFound { block });
+            let not_found = |block| EthApiError::other(EthSimulateError::BlockNotFound { block });
             let is_pending = block.is_pending();
-            let (mut parent, local_pending) = if is_pending {
-                match resolve_pending_block(self).await?.ok_or_else(not_found)? {
-                    ResolvedPending::Provider(pending) => {
-                        (pending.block.clone_sealed_header(), None)
-                    }
-                    ResolvedPending::Pool(pending) => {
-                        (pending.block().clone_sealed_header(), Some(pending.executed_block))
-                    }
-                }
-            } else {
-                let base = self.recovered_block(block).await?.ok_or_else(not_found)?;
+            let (mut parent, local_pending) = if !is_pending {
+                let base = self.recovered_block(block).await?.ok_or_else(|| not_found(block))?;
                 (base.clone_sealed_header(), None)
+            } else if self.pending_block_kind().is_none() {
+                return Err(not_found(block).into())
+            } else if let Some(pending) = self.provider().pending_block()? {
+                (pending.clone_sealed_header(), None)
+            } else {
+                let source = self.local_pending_block_or_state().await?;
+                let parent = if let Some(PendingStateSource::Block(pending)) = &source {
+                    pending.block().clone_sealed_header()
+                } else {
+                    let local =
+                        self.local_pending_block().await?.ok_or_else(|| not_found(block))?;
+                    local.block.clone_sealed_header()
+                };
+                (parent, source)
             };
             let max_simulate_blocks = self.max_simulate_blocks();
 
@@ -144,18 +151,25 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 let _tracing_permit = tracing_permit;
                 // Resolving the tag again could select a different parent.
                 let provider = this.provider();
+                let hash = parent.hash();
                 let state_provider = match local_pending {
-                    Some(executed) => {
-                        provider.state_with_block_appended(parent.parent_hash(), executed)
+                    Some(PendingStateSource::Block(pending)) => provider
+                        .state_with_block_appended(parent.parent_hash(), pending.executed_block),
+                    Some(PendingStateSource::State(state)) => {
+                        // The chain may have replaced its local block between the two hooks.
+                        if state.block_hash(parent.number())? != Some(hash) {
+                            return Err(not_found(hash.into()).into())
+                        }
+                        Ok(state)
                     }
-                    None if is_pending => provider.state_by_block_hash(parent.hash()),
-                    None => provider.state_by_block_id(parent.hash().into()),
+                    None if is_pending => provider.state_by_block_hash(hash),
+                    None => provider.state_by_block_id(hash.into()),
                 }
                 .map_err(|err| match err {
-                    ProviderError::StateForHashNotFound(hash)
-                        if is_pending && hash == parent.hash() =>
+                    ProviderError::StateForHashNotFound(missing)
+                        if is_pending && missing == hash =>
                     {
-                        EthApiError::other(EthSimulateError::BlockNotFound { block: hash.into() })
+                        not_found(hash.into())
                     }
                     err => EthApiError::from(err),
                 })?;
@@ -165,7 +179,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 let mut simulation_state =
                     this.compute_state_root_for_eth_simulate().then(SimulatedState::default);
 
-                let chain_id = this.provider().chain_spec().chain_id();
+                let chain_id = provider.chain_spec().chain_id();
 
                 // Validate block ordering and fill gaps with empty blocks so every entry has an
                 // explicit `number` and `time` override and the chain is contiguous (see the

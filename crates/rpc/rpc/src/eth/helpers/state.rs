@@ -55,25 +55,38 @@ mod tests {
     use super::*;
     use crate::eth::helpers::types::EthRpcConverter;
     use alloy_eips::BlockId;
+    use alloy_network::TransactionBuilder;
     use alloy_primitives::{
+        bytes,
         map::{AddressMap, B256Map},
         Address, StorageKey, StorageValue, B256, U256,
     };
+    use alloy_rpc_types_eth::{
+        simulate::{SimBlock, SimulatePayload},
+        TransactionRequest,
+    };
     use alloy_serde::JsonStorageKey;
     use reth_chainspec::ChainSpec;
-    use reth_ethereum_primitives::Block;
+    use reth_ethereum_primitives::{Block, EthPrimitives};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
+    use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
         test_utils::{ExtendedAccount, MockEthProvider, NoopProvider},
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{
-        helpers::{pending_block::PendingEnvBuilder, EthState, SpawnBlocking},
+        helpers::{
+            estimate::EstimateCall, pending_block::PendingEnvBuilder, Call, EthCall, EthState,
+            LoadBlock, SpawnBlocking,
+        },
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiTypes,
     };
-    use reth_rpc_eth_types::{EthApiSettings, EthStateCache, PendingBlock};
+    use reth_rpc_eth_types::{
+        block::BlockAndReceipts, builder::config::PendingBlockKind, error::ToRpcError,
+        simulate::EthSimulateError, EthApiSettings, EthStateCache, PendingBlock,
+    };
     use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
     use reth_storage_api::{StateProviderBox, StateProviderFactory};
     use reth_tasks::{
@@ -84,7 +97,7 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         TransactionOrigin, TransactionPool,
     };
-    use std::{future::Future, sync::Arc};
+    use std::sync::Arc;
     use tokio::sync::{Mutex, Semaphore};
 
     fn noop_eth_api() -> EthApi<
@@ -228,8 +241,6 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_state_and_access_list_do_not_deadlock() {
-        use alloy_rpc_types_eth::TransactionRequest;
-        use reth_rpc_eth_api::helpers::EthCall;
         use std::time::Duration;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -280,7 +291,8 @@ mod tests {
     #[derive(Clone)]
     struct CustomPendingState {
         inner: MockEthApi,
-        pending: MockEthProvider,
+        pending: Option<MockEthProvider>,
+        block: Option<BlockAndReceipts<EthPrimitives>>,
     }
 
     impl EthApiTypes for CustomPendingState {
@@ -354,17 +366,28 @@ mod tests {
             self.inner.pending_env_builder()
         }
 
-        fn local_pending_state(
+        async fn local_pending_state(&self) -> Result<Option<StateProviderBox>, Self::Error> {
+            Ok(self.pending.as_ref().map(StateProviderFactory::latest).transpose()?)
+        }
+
+        async fn local_pending_block(
             &self,
-        ) -> impl Future<Output = Result<Option<StateProviderBox>, Self::Error>> + Send {
-            let state = self.pending.latest().map_err(EthApiError::from);
-            async move { state.map(Some) }
+        ) -> Result<Option<BlockAndReceipts<Self::Primitives>>, Self::Error> {
+            Ok(self.block.clone())
         }
     }
 
     impl LoadState for CustomPendingState {}
 
     impl EthState for CustomPendingState {}
+
+    impl LoadBlock for CustomPendingState {}
+
+    impl Call for CustomPendingState {}
+
+    impl EstimateCall for CustomPendingState {}
+
+    impl EthCall for CustomPendingState {}
 
     #[reth_concurrency::test]
     async fn pending_state_reads_use_existing_override() {
@@ -375,13 +398,90 @@ mod tests {
 
         let pending = MockEthProvider::default();
         pending.extend_accounts([(address, ExtendedAccount::new(0, U256::from(42)))]);
-        let eth_api = CustomPendingState { inner: eth_api, pending };
+        let eth_api = CustomPendingState { inner: eth_api, pending: Some(pending), block: None };
 
         assert_eq!(
             eth_api.balance(address, Some(BlockId::pending())).await.unwrap(),
             U256::from(42)
         );
         assert_eq!(eth_api.balance(address, None).await.unwrap(), U256::from(1337));
+    }
+
+    #[reth_concurrency::test]
+    async fn simulate_uses_custom_pending_block_and_state() {
+        let inner = mock_eth_api(Default::default());
+        let mut block = Block::default();
+        block.header.number = 13_000_000;
+        block.header.gas_limit = 30_000_000;
+        block.header.base_fee_per_gas = Some(1);
+        block.header.timestamp = 1_629_000_000;
+        let mut replacement = block.clone();
+        replacement.header.timestamp += 1;
+        let block = Arc::new(RecoveredBlock::new_unhashed(block, Vec::new()));
+        let hash = block.hash();
+        let pending = MockEthProvider::default();
+        pending.add_header(hash, block.header().clone());
+        // Only the chain-specific pending state has this contract returning its balance.
+        let contract = Address::repeat_byte(0xaa);
+        pending.add_account(
+            contract,
+            ExtendedAccount::new(1, U256::from(42)).with_bytecode(bytes!("303160005260206000f3")),
+        );
+        let mut api = CustomPendingState {
+            inner,
+            pending: Some(pending),
+            block: Some(BlockAndReceipts::new(block, Default::default())),
+        };
+        let payload = SimulatePayload::default()
+            .extend(SimBlock::default().call(TransactionRequest::default().with_to(contract)));
+        let result = api.simulate_v1(payload.clone(), Some(BlockId::pending())).await.unwrap();
+        assert_eq!(result[0].inner.header.parent_hash, hash);
+        assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), U256::from(42));
+
+        // The local block changed after the chain opened its state.
+        let replacement = Arc::new(RecoveredBlock::new_unhashed(replacement, Vec::new()));
+        let hash = replacement.hash();
+        api.block = Some(BlockAndReceipts::new(replacement.clone(), Default::default()));
+        let err = api.simulate_v1(payload.clone(), Some(BlockId::pending())).await.unwrap_err();
+        assert_eq!(
+            jsonrpsee_types::ErrorObjectOwned::from(err),
+            EthSimulateError::BlockNotFound { block: hash.into() }.to_rpc_error()
+        );
+
+        // Without a local overlay, the chain can return its latest canonical block.
+        api.pending = None;
+        api.provider().add_block(hash, replacement.clone_block());
+        let result = api.simulate_v1(payload, Some(BlockId::pending())).await.unwrap();
+        assert_eq!(result[0].inner.header.parent_hash, hash);
+        assert!(result[0].calls[0].return_data.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn simulate_requires_an_enabled_pending_parent() {
+        let disabled = EthApi::builder(
+            MockEthProvider::default(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .pending_block_kind(PendingBlockKind::None)
+        .build();
+        let missing = CustomPendingState {
+            inner: mock_eth_api(Default::default()),
+            pending: Some(MockEthProvider::default()),
+            block: None,
+        };
+        let block = BlockId::pending();
+        let payload = SimulatePayload::default().extend(SimBlock::default());
+        for result in [
+            disabled.simulate_v1(payload.clone(), Some(block)).await,
+            missing.simulate_v1(payload, Some(block)).await,
+        ] {
+            assert_eq!(
+                jsonrpsee_types::ErrorObjectOwned::from(result.unwrap_err()),
+                EthSimulateError::BlockNotFound { block }.to_rpc_error()
+            );
+        }
     }
 
     #[reth_concurrency::test]
