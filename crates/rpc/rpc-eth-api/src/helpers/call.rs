@@ -37,9 +37,9 @@ use reth_rpc_eth_types::{
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError, SimulatedState},
     utils::CallManyBudget,
-    EthApiError, RpcInvalidTransactionError, StateCacheDb,
+    EthApiError, PendingBlockEnvOrigin, RpcInvalidTransactionError, StateCacheDb,
 };
-use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider};
+use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider, StateProviderFactory};
 use reth_tasks::cancel::is_cancelled;
 use std::fmt;
 use tokio::sync::OwnedSemaphorePermit;
@@ -119,24 +119,54 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 .await
                 .map_err(|_| EthApiError::InternalEthError)?;
 
-            let base_block = self
-                .recovered_block(block)
-                .await?
-                .ok_or_else(|| EthApiError::other(EthSimulateError::BlockNotFound { block }))?;
-            let parent = base_block.sealed_header().clone();
+            let not_found = || EthApiError::other(EthSimulateError::BlockNotFound { block });
+            // A pool-built block is only available through its execution output.
+            let (mut parent, local_pending) = if block.is_pending() {
+                if self.pending_block_kind().is_none() {
+                    return Err(not_found().into())
+                }
+                let pending = self.pending_block_env_and_cfg()?;
+                match pending.origin {
+                    PendingBlockEnvOrigin::ActualPending(block, _) => {
+                        (block.clone_sealed_header(), None)
+                    }
+                    PendingBlockEnvOrigin::DerivedFromLatest(parent) => {
+                        let pending = self
+                            .build_pool_pending_block(parent, pending.evm_env)
+                            .await?
+                            .ok_or_else(not_found)?;
+                        (pending.block().clone_sealed_header(), Some(pending.executed_block))
+                    }
+                }
+            } else {
+                let base = self.recovered_block(block).await?.ok_or_else(not_found)?;
+                (base.clone_sealed_header(), None)
+            };
             let max_simulate_blocks = self.max_simulate_blocks();
-            // Load the state of the block resolved above: resolving a tag such as `latest` again
-            // could return a newer block than `parent`.
-            let state_at = if block.is_pending() { block } else { parent.hash().into() };
 
-            self.spawn_with_state_at_block(state_at, move |this, db| {
+            self.spawn_blocking_io(move |this| {
                 let _permit = permit;
                 let _tracing_permit = tracing_permit;
-                let state_provider = db.db.into_inner().into_inner().0;
+                // Resolving the tag again could select a different parent.
+                let provider = this.provider();
+                let state_provider = match local_pending {
+                    Some(executed) => {
+                        provider.state_with_block_appended(parent.parent_hash(), executed)
+                    }
+                    None if block.is_pending() => provider.state_by_block_hash(parent.hash()),
+                    None => provider.state_by_block_id(parent.hash().into()),
+                }
+                .map_err(|err| match err {
+                    ProviderError::StateForHashNotFound(hash)
+                        if block.is_pending() && hash == parent.hash() =>
+                    {
+                        EthApiError::other(EthSimulateError::BlockNotFound { block: hash.into() })
+                    }
+                    err => EthApiError::from(err),
+                })?;
                 let mut db = CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
                     (&state_provider).into_evm_state_provider(),
                 )));
-                let mut parent = parent;
                 let mut simulation_state =
                     this.compute_state_root_for_eth_simulate().then(SimulatedState::default);
 

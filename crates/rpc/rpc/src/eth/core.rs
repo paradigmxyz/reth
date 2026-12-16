@@ -620,6 +620,11 @@ mod tests {
     };
     use std::{collections::BTreeMap, time::Duration};
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_chainspec::DEV;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_provider::test_utils::create_test_provider_factory_with_in_memory_state_writer;
+
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
         EthRpcConverter<ChainSpec>,
@@ -2995,5 +3000,66 @@ mod tests {
                 EthSimulateError::TooManyBlocks
             ))
         );
+    }
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    #[test]
+    fn simulate_pins_pending_state() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (factory, mut writer) =
+                create_test_provider_factory_with_in_memory_state_writer(DEV.clone());
+            init_genesis(&factory).unwrap();
+            let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
+            let timeout = Duration::from_secs(10);
+            let simulate = || async {
+                // Return BLOCKHASH(1), the simulated block's parent.
+                let contract = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                let payload = serde_json::from_value(serde_json::json!({
+                    "blockStateCalls": [{
+                        "stateOverrides": { (contract): { "code": "0x60014060005260206000f3" } },
+                        "calls": [{ "to": contract }]
+                    }]
+                }))
+                .unwrap();
+                let request = EthApiServer::simulate_v1(&api, payload, Some(BlockId::pending()));
+                tokio::time::timeout(timeout, request).await.unwrap()
+            };
+
+            let local = simulate().await.unwrap();
+            assert_eq!(
+                B256::from_slice(&local[0].calls[0].return_data),
+                local[0].inner.header.parent_hash
+            );
+
+            let parent = DEV.sealed_genesis_header();
+            let a = api.build_block(&parent).unwrap();
+            let b = api.build_block(&parent).unwrap();
+            let hash = a.recovered_block.hash();
+            assert_ne!(hash, b.recovered_block.hash());
+            writer.set_pending_block(a);
+            let stable = simulate().await.unwrap();
+            assert_eq!(stable[0].inner.header.parent_hash, hash);
+            assert_eq!(B256::from_slice(&stable[0].calls[0].return_data), hash);
+
+            // Replace the selected parent while its state lookup is queued.
+            let (release, gate) = reth_concurrency::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || gate.recv_timeout(timeout));
+            let mut request = std::pin::pin!(simulate());
+            assert!(futures::poll!(&mut request).is_pending());
+            writer.set_pending_block(b);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert_eq!(
+                request.await.unwrap_err(),
+                jsonrpsee::types::ErrorObjectOwned::from(EthApiError::other(
+                    EthSimulateError::BlockNotFound { block: hash.into() }
+                ))
+            );
+        });
     }
 }
