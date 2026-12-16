@@ -1362,6 +1362,20 @@ connect_trusted_nodes_only = true
     }
 
     #[test]
+    fn test_partial_peers_table_keeps_defaults() {
+        let conf: Config = toml::from_str("[peers.connection_info]\nmax_outbound = 10").unwrap();
+        let defaults = reth_network_types::PeersConfig::default();
+        assert_eq!(
+            conf.peers.incoming_ip_throttle_duration,
+            defaults.incoming_ip_throttle_duration
+        );
+        assert_eq!(
+            conf.peers.connection_info.max_concurrent_outbound_dials,
+            defaults.connection_info.max_concurrent_outbound_dials
+        );
+    }
+
+    #[test]
     fn test_can_support_dns_in_trusted_nodes() {
         let reth_toml = r#"
     [peers]
