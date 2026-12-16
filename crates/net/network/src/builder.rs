@@ -18,11 +18,11 @@ use reth_storage_api::BalProvider;
 use reth_transaction_pool::TransactionPool;
 use tokio::sync::mpsc;
 
-/// We set the max channel capacity of the `EthRequestHandler` to 128.
+/// We set the max channel capacity of the `EthRequestHandler` to 256.
 ///
-/// The handler queues as many again while peers take turns, so it holds at most 256 requests.
+/// Requests the handler queues keep their channel slots, so it holds at most 256 requests.
 /// 256 requests with 10MB body requests is 2.6GB which can be absorbed by the node.
-pub(crate) const ETH_REQUEST_CHANNEL_CAPACITY: usize = 128;
+pub(crate) const ETH_REQUEST_CHANNEL_CAPACITY: usize = 256;
 
 /// A builder that can configure all components of the network.
 #[expect(missing_debug_implementations)]
@@ -87,8 +87,8 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     {
         let Self { mut network, transactions, cell_source, .. } = self;
         let (tx, rx) = mpsc::channel(ETH_REQUEST_CHANNEL_CAPACITY);
-        network.set_eth_request_handler(tx);
-        let mut request_handler = EthRequestHandler::new(client, rx);
+        network.set_eth_request_handler(tx.clone());
+        let mut request_handler = EthRequestHandler::new(client, rx).with_requests_sender(&tx);
         if let Some(cell_source) = cell_source {
             request_handler = request_handler.with_cell_source(cell_source);
         }

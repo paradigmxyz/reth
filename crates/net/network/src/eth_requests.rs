@@ -1,9 +1,8 @@
 //! Blocks/Headers management for the p2p network.
 
 use crate::{
-    budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, builder::ETH_REQUEST_CHANNEL_CAPACITY,
-    metered_poll_nested_stream_with_budget, metrics::EthRequestHandlerMetrics,
-    transactions::PropagatingPeers,
+    budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, metered_poll_nested_stream_with_budget,
+    metrics::EthRequestHandlerMetrics, transactions::PropagatingPeers,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
 use alloy_eips::{
@@ -53,7 +52,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{mpsc::Receiver, oneshot};
+use tokio::sync::{
+    mpsc::{OwnedPermit, Receiver, Sender, WeakSender},
+    oneshot,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
@@ -146,9 +148,15 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
     /// Received requests waiting to be served, grouped by peer in the order peers take turns.
     ///
-    /// Holds at most [`ETH_REQUEST_CHANNEL_CAPACITY`] requests. Beyond that they wait in the
-    /// channel, and the network drops new ones once it is full.
+    /// Each queued request but at most one holds a slot of the channel in
+    /// [`Self::reserved_slots`], so the channel and this queue share the channel's capacity.
     queued_requests: VecDeque<(PeerId, VecDeque<IncomingEthRequest<N>>)>,
+    /// Sender of the incoming requests, used to reserve a channel slot for each queued request.
+    ///
+    /// Without it, requests are taken from the channel only once the queue is empty.
+    requests_tx: Option<WeakSender<IncomingEthRequest<N>>>,
+    /// Channel slots held by queued requests, released as requests are served.
+    reserved_slots: Vec<OwnedPermit<IncomingEthRequest<N>>>,
     /// Metrics for the eth request handler.
     metrics: EthRequestHandlerMetrics,
     /// `snap/2` range requests running or waiting off the handler task.
@@ -164,9 +172,17 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
             cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
             queued_requests: VecDeque::new(),
+            requests_tx: None,
+            reserved_slots: Vec::new(),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
+    }
+
+    /// Sets the sender of the incoming requests, so that queued requests keep their channel slots.
+    pub(crate) fn with_requests_sender(mut self, tx: &Sender<IncomingEthRequest<N>>) -> Self {
+        self.requests_tx = Some(tx.downgrade());
+        self
     }
 
     /// Sets the source of the blob cells served to peers.
@@ -714,12 +730,21 @@ where
 
         // Requests are served one per peer in turn rather than in arrival order, so a peer's
         // request waits behind at most one request of every other peer.
-        let mut queued =
-            this.queued_requests.iter().map(|(_, requests)| requests.len()).sum::<usize>();
-        while queued < ETH_REQUEST_CHANNEL_CAPACITY &&
-            let Poll::Ready(Some(incoming)) = this.incoming_requests.poll_next_unpin(cx)
-        {
-            queued += 1;
+        // A request moves to the queue only with a reserved slot, or into an empty queue, so the
+        // network admits new requests only while the channel and the queue have room together.
+        loop {
+            let slot = this
+                .requests_tx
+                .as_ref()
+                .and_then(WeakSender::upgrade)
+                .and_then(|tx| tx.try_reserve_owned().ok());
+            if slot.is_none() && !this.queued_requests.is_empty() {
+                break
+            }
+            let Poll::Ready(Some(incoming)) = this.incoming_requests.poll_next_unpin(cx) else {
+                break
+            };
+            this.reserved_slots.extend(slot);
             let peer_id = incoming.peer_id();
             match this.queued_requests.iter_mut().find(|(peer, _)| *peer == peer_id) {
                 Some((_, requests)) => requests.push_back(incoming),
@@ -734,6 +759,7 @@ where
             "Incoming eth requests stream",
             DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS,
             Poll::Ready(this.queued_requests.pop_front().and_then(|(peer_id, mut requests)| {
+                this.reserved_slots.pop();
                 let next = requests.pop_front();
                 if !requests.is_empty() {
                     this.queued_requests.push_back((peer_id, requests));
@@ -2993,7 +3019,8 @@ mod tests {
         let provider = MockEthProvider::default();
         let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
         let (incoming_tx, incoming_rx) = mpsc::channel(16);
-        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx)
+            .with_requests_sender(&incoming_tx);
         let mut busy = Vec::new();
         for _ in 0..5 {
             let (response, rx) = oneshot::channel();
@@ -3025,5 +3052,7 @@ mod tests {
 
         assert_eq!(headers.try_recv().unwrap().unwrap().0.len(), 1);
         assert_eq!(busy.iter_mut().filter_map(|rx| rx.try_recv().ok()).count(), 1);
+        // The four requests still queued keep their channel slots.
+        assert_eq!(incoming_tx.capacity(), 16 - 4);
     }
 }
