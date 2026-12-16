@@ -2988,8 +2988,8 @@ mod tests {
             .into()
     }
 
-    #[test]
-    fn queued_peer_is_served_before_another_peers_backlog() {
+    #[reth_concurrency::test]
+    async fn queued_peer_is_served_before_another_peers_backlog() {
         let provider = MockEthProvider::default();
         let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
         let (incoming_tx, incoming_rx) = mpsc::channel(16);
