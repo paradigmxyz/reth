@@ -312,8 +312,7 @@ fn run_case(
                 .map(|access_list| check_delivered_access_list(block, access_list))
                 .transpose()
                 .map_err(|err| Error::block_failed(block_number, err))?
-                .flatten()
-                .is_some();
+                .unwrap_or(false);
 
             let state_provider = provider.latest();
             let state_db = StateProviderDatabase((&state_provider).into_evm_state_provider());
@@ -448,21 +447,21 @@ fn rejection(case: &BlockchainTest, block_number: u64, error: String) -> Rejecti
 
 /// Checks the access list delivered beside a block the way reth's sync checks one downloaded with
 /// it. A list whose RLP, in the order delivered, does not hash to the header's commitment, or that
-/// does not decode, is dropped (`Ok(None)`) and the block is judged on its header alone. A matching
-/// list is committed to by the header, so it must also fit the block's gas limit.
+/// does not decode, is dropped (`Ok(false)`) and the block is judged on its header alone. A
+/// matching list is committed to by the header, so it must also fit the block's gas limit before
+/// returning `Ok(true)`.
 fn check_delivered_access_list(
     block: &RecoveredBlock<Block>,
     access_list: &serde_json::Value,
-) -> Result<Option<Bal>, ConsensusError> {
+) -> Result<bool, ConsensusError> {
     if let Some(expected) = block.block_access_list_hash &&
         let Ok(access_list) = serde_json::from_value::<BlockAccessList>(access_list.clone()) &&
         RawBal::new(alloy_rlp::encode(&access_list).into()).ensure_hash(expected).is_ok()
     {
-        let access_list = Bal::from(access_list);
-        access_list.validate_gas_limit(block.gas_limit)?;
-        return Ok(Some(access_list))
+        Bal::from(access_list).validate_gas_limit(block.gas_limit)?;
+        return Ok(true)
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Reports which executor runs the block on the engine's execution-path tracing target. Block
@@ -701,15 +700,15 @@ mod tests {
     #[test]
     fn delivered_access_list_is_dropped_unless_it_matches() {
         let block = block_committing_to(&access_list("0x1"), 30_000_000);
-        assert!(check_delivered_access_list(&block, &access_list("0x1")).unwrap().is_some());
-        assert!(check_delivered_access_list(&block, &access_list("0x2")).unwrap().is_none());
+        assert!(check_delivered_access_list(&block, &access_list("0x1")).unwrap());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
         let undecodable = json!({"address": "0x01"});
-        assert!(check_delivered_access_list(&block, &undecodable).unwrap().is_none());
+        assert!(!check_delivered_access_list(&block, &undecodable).unwrap());
 
         // A matching list is committed to by the header, so it still fails the gas limit.
         let block = block_committing_to(&access_list("0x1"), 1);
         assert!(check_delivered_access_list(&block, &access_list("0x1")).is_err());
-        assert!(check_delivered_access_list(&block, &access_list("0x2")).unwrap().is_none());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
     }
 
     /// The list is hashed in the order delivered, so the same entries in another order are dropped.
@@ -728,8 +727,8 @@ mod tests {
         let first = account("0x0000000000000000000000000000000000000001");
         let second = account("0x0000000000000000000000000000000000000002");
         let block = block_committing_to(&json!([first, second]), 30_000_000);
-        assert!(check_delivered_access_list(&block, &json!([first, second])).unwrap().is_some());
-        assert!(check_delivered_access_list(&block, &json!([second, first])).unwrap().is_none());
+        assert!(check_delivered_access_list(&block, &json!([first, second])).unwrap());
+        assert!(!check_delivered_access_list(&block, &json!([second, first])).unwrap());
     }
 
     #[test]
@@ -885,7 +884,7 @@ mod tests {
     }
 
     /// Runs `check_delivered_access_list` on the case's block and its delivered list.
-    fn check_delivered(case: &BlockchainTest) -> Result<Option<Bal>, ConsensusError> {
+    fn check_delivered(case: &BlockchainTest) -> Result<bool, ConsensusError> {
         let block = SealedBlock::<Block>::decode(&mut case.blocks[0].rlp.as_ref())
             .unwrap()
             .try_recover()
@@ -903,7 +902,7 @@ mod tests {
     fn delivered_access_list_does_not_change_execution() {
         let case = system_call_case();
         // The delivered list must match the header, or the block runs without it either way.
-        assert!(check_delivered(&case).unwrap().is_some());
+        assert!(check_delivered(&case).unwrap());
 
         for options in [
             BlockTestOptions::default(),
@@ -933,7 +932,7 @@ mod tests {
             )
         });
         let (built, delivered) = deliver_instead(&mut case, access_list);
-        assert!(check_delivered(&case).unwrap().is_some());
+        assert!(check_delivered(&case).unwrap());
         let mismatch =
             format!("block access list hash mismatch: got {built}, expected {delivered}");
 
