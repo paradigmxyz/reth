@@ -1,8 +1,9 @@
 //! Blocks/Headers management for the p2p network.
 
 use crate::{
-    budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, metered_poll_nested_stream_with_budget,
-    metrics::EthRequestHandlerMetrics, transactions::PropagatingPeers,
+    budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, builder::ETH_REQUEST_CHANNEL_CAPACITY,
+    metered_poll_nested_stream_with_budget, metrics::EthRequestHandlerMetrics,
+    transactions::PropagatingPeers,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
 use alloy_eips::{
@@ -143,6 +144,11 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     cell_source: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
+    /// Received requests waiting to be served, grouped by peer in the order peers take turns.
+    ///
+    /// Holds at most [`ETH_REQUEST_CHANNEL_CAPACITY`] requests. Beyond that they wait in the
+    /// channel, and the network drops new ones once it is full.
+    queued_requests: VecDeque<(PeerId, VecDeque<IncomingEthRequest<N>>)>,
     /// Metrics for the eth request handler.
     metrics: EthRequestHandlerMetrics,
     /// `snap/2` range requests running or waiting off the handler task.
@@ -157,6 +163,7 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
             client,
             cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
+            queued_requests: VecDeque::new(),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
@@ -705,13 +712,34 @@ where
         // them and queued requests keep their turn.
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
+        // Requests are served one per peer in turn rather than in arrival order, so a peer's
+        // request waits behind at most one request of every other peer.
+        let mut queued =
+            this.queued_requests.iter().map(|(_, requests)| requests.len()).sum::<usize>();
+        while queued < ETH_REQUEST_CHANNEL_CAPACITY &&
+            let Poll::Ready(Some(incoming)) = this.incoming_requests.poll_next_unpin(cx)
+        {
+            queued += 1;
+            let peer_id = incoming.peer_id();
+            match this.queued_requests.iter_mut().find(|(peer, _)| *peer == peer_id) {
+                Some((_, requests)) => requests.push_back(incoming),
+                None => this.queued_requests.push_back((peer_id, VecDeque::from([incoming]))),
+            }
+        }
+
         let mut acc = Duration::ZERO;
         let maybe_more_incoming_requests = metered_poll_nested_stream_with_budget!(
             acc,
             "net::eth",
             "Incoming eth requests stream",
             DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS,
-            this.incoming_requests.poll_next_unpin(cx),
+            Poll::Ready(this.queued_requests.pop_front().and_then(|(peer_id, mut requests)| {
+                let next = requests.pop_front();
+                if !requests.is_empty() {
+                    this.queued_requests.push_back((peer_id, requests));
+                }
+                next
+            })),
             |incoming| {
                 match incoming {
                     IncomingEthRequest::GetBlockHeaders { peer_id, request, response } => {
@@ -1295,6 +1323,23 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
     },
 }
 
+impl<N: NetworkPrimitives> IncomingEthRequest<N> {
+    /// Returns the peer that sent the request.
+    const fn peer_id(&self) -> PeerId {
+        match self {
+            Self::GetBlockHeaders { peer_id, .. } |
+            Self::GetBlockBodies { peer_id, .. } |
+            Self::GetNodeData { peer_id, .. } |
+            Self::GetReceipts { peer_id, .. } |
+            Self::GetReceipts69 { peer_id, .. } |
+            Self::GetReceipts70 { peer_id, .. } |
+            Self::GetBlockAccessLists { peer_id, .. } |
+            Self::GetCells { peer_id, .. } |
+            Self::GetSnap { peer_id, .. } => *peer_id,
+        }
+    }
+}
+
 /// Source of the blob cells an [`EthRequestHandler`] serves to peers.
 pub(crate) trait CellSource: fmt::Debug + Send + Sync {
     /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
@@ -1377,6 +1422,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             Arc,
         },
+        task::Waker,
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -2940,5 +2986,44 @@ mod tests {
             }))
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn queued_peer_is_served_before_another_peers_backlog() {
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
+        let (incoming_tx, incoming_rx) = mpsc::channel(16);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx);
+        let mut busy = Vec::new();
+        for _ in 0..5 {
+            let (response, rx) = oneshot::channel();
+            incoming_tx
+                .try_send(IncomingEthRequest::GetReceipts {
+                    peer_id: PeerId::repeat_byte(1),
+                    request: GetReceipts(vec![hash]),
+                    response,
+                })
+                .unwrap();
+            busy.push(rx);
+        }
+        let (response, mut headers) = oneshot::channel();
+        incoming_tx
+            .try_send(IncomingEthRequest::GetBlockHeaders {
+                peer_id: PeerId::repeat_byte(2),
+                request: GetBlockHeaders {
+                    start_block: hash.into(),
+                    limit: 1,
+                    skip: 0,
+                    direction: HeadersDirection::Rising,
+                },
+                response,
+            })
+            .unwrap();
+
+        // One poll serves `DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS` requests: one per peer.
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+
+        assert_eq!(headers.try_recv().unwrap().unwrap().0.len(), 1);
+        assert_eq!(busy.iter_mut().filter_map(|rx| rx.try_recv().ok()).count(), 1);
     }
 }
