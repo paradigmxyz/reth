@@ -204,8 +204,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 continue
             }
 
-            // replace best peer if this peer has better rtt and both have same range quality
-            if maybe_better.1.timeout() < best_peer.1.timeout() {
+            // A lower timeout only breaks ties between peers with equal range quality.
+            if maybe_better.1.timeout() < best_peer.1.timeout() &&
+                !best_peer.1.is_better(maybe_better.1, &requirement)
+            {
                 best_peer = maybe_better;
             }
         }
@@ -1059,6 +1061,40 @@ mod tests {
         // Then we get peer 2 always (now lowest)
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::None), Some(peer2));
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::None), Some(peer2));
+    }
+
+    #[reth_concurrency::test]
+    async fn prefers_history_over_lower_timeout() {
+        let manager = PeersManager::new(PeersConfig::default());
+        let mut fetcher =
+            StateFetcher::<EthNetworkPrimitives>::new(manager.handle(), Default::default());
+        let a = B512::random();
+        let b = B512::random();
+
+        // Swap roles on the same keys to exercise both traversal orders.
+        for (full, pruned) in [(a, b), (b, a)] {
+            for (peer_id, earliest, timeout) in [(full, 0, 3000), (pruned, 100, 2000)] {
+                fetcher.new_active_peer(NewPeerInfo {
+                    peer_id,
+                    best_hash: B256::ZERO,
+                    best_number: 500,
+                    capabilities: Arc::new(Capabilities::new(vec![])),
+                    timeout: Arc::new(AtomicU64::new(timeout)),
+                    range_info: Some(BlockRangeInfo::new(earliest, 500, B256::ZERO)),
+                    supports_snap: false,
+                });
+            }
+
+            assert_eq!(
+                fetcher.next_best_peer(BestPeerRequirements::FullBlockRange(20..=30)),
+                Some(full)
+            );
+            assert_eq!(fetcher.next_best_peer(BestPeerRequirements::FullBlock), Some(full));
+            assert_eq!(
+                fetcher.next_best_peer(BestPeerRequirements::FullBlockRange(120..=130)),
+                Some(pruned)
+            );
+        }
     }
 
     #[reth_concurrency::test]
