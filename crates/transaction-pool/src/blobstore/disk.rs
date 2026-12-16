@@ -1986,7 +1986,8 @@ mod tests {
     fn disk_get_blobs_v3_reads_one_copy_of_a_shared_blob() {
         let (store, _dir) = tmp_store();
         let (_, all) = fixture();
-        let hashes = all.versioned_hashes().collect::<Vec<_>>();
+        // A hash no copy holds keeps the lookup going past the first copy.
+        let hashes = all.versioned_hashes().chain([B256::random()]).collect::<Vec<_>>();
         let copies = [B256::random(), B256::random(), B256::random()];
         for tx in copies {
             store.insert_cells(tx, all.clone()).unwrap();
@@ -2003,7 +2004,8 @@ mod tests {
         };
 
         let before = bytes_read();
-        assert!(store.get_by_versioned_hashes_v3(&hashes).unwrap().iter().all(Option::is_some));
+        let found = store.get_by_versioned_hashes_v3(&hashes).unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false]);
         // The first copy read covers both blobs, so the others stay unread.
         let read = bytes_read() - before;
         assert!(read < 2 * file_size, "read {read} bytes, one copy is {file_size}");
