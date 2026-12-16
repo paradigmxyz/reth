@@ -358,8 +358,8 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// How many blobs are in the blob store.
     fn blobs_len(&self) -> usize;
 
-    /// Sets the KZG settings that blobs are rebuilt from cells with. The pool passes its
-    /// validator's settings when it's created, so a store that rebuilds blobs must keep them.
+    /// Sets the KZG settings blobs are rebuilt from cells with, called when the pool is created.
+    /// The default [`Self::insert_cells`] ignores them, so a store using them must override both.
     fn set_kzg_settings(&self, _settings: EnvKzgSettings) {}
 }
 
