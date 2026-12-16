@@ -89,6 +89,9 @@ pub enum EthStreamError {
     /// Received a `NewBlock` announcement whose transactions exceed the decode memory budget.
     #[error("NewBlock announcement exceeds the decode memory budget")]
     NewBlockExceedsMemoryBudget,
+    /// Received a `Transactions` broadcast with more transactions than accepted in one message.
+    #[error("Transactions broadcast exceeds the transaction count limit")]
+    TransactionsExceedCountLimit,
 }
 
 // === impl EthStreamError ===
@@ -126,6 +129,7 @@ impl EthStreamError {
                 Self::ResponseExceedsRequest { .. } |
                 Self::ResponseExceedsMemoryBudget { .. } |
                 Self::NewBlockExceedsMemoryBudget |
+                Self::TransactionsExceedCountLimit |
                 Self::P2PStreamError(
                     P2PStreamError::Rlp(_) |
                         P2PStreamError::Snap(_) |

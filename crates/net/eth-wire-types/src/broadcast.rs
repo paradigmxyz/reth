@@ -164,8 +164,8 @@ impl<T> From<Transactions<T>> for Vec<T> {
 
 impl<T: Decodable + InMemorySize> Transactions<T> {
     /// Decodes the RLP list of transactions, stopping once the cumulative
-    /// [`InMemorySize`] of decoded transactions exceeds `memory_budget` bytes.
-    /// Any remaining transactions in the payload are skipped.
+    /// [`InMemorySize`] of decoded transactions, each charged at least its inline size, exceeds
+    /// `memory_budget` bytes. Any remaining transactions in the payload are skipped.
     pub fn decode_with_memory_budget(
         buf: &mut &[u8],
         memory_budget: usize,
@@ -174,8 +174,9 @@ impl<T: Decodable + InMemorySize> Transactions<T> {
     }
 }
 
-/// Decodes an RLP list, stopping once the cumulative [`InMemorySize`] of decoded items exceeds
-/// `memory_budget` bytes. Any remaining items in the payload are skipped.
+/// Decodes an RLP list, stopping once the cumulative [`InMemorySize`] of decoded items, each
+/// charged at least its inline size, exceeds `memory_budget` bytes. Any remaining items in the
+/// payload are skipped.
 pub fn decode_list_with_memory_budget<T: Decodable + InMemorySize>(
     buf: &mut &[u8],
     memory_budget: usize,
@@ -183,7 +184,8 @@ pub fn decode_list_with_memory_budget<T: Decodable + InMemorySize>(
     decode_list_with_memory_budget_by(buf, memory_budget, T::decode)
 }
 
-/// Decodes each item with the version-specific decoder before charging its memory usage.
+/// Decodes each item with the version-specific decoder before charging its memory usage, which is
+/// at least its inline size.
 pub(crate) fn decode_list_with_memory_budget_by<T: InMemorySize>(
     buf: &mut &[u8],
     memory_budget: usize,
@@ -201,7 +203,7 @@ pub(crate) fn decode_list_with_memory_budget_by<T: InMemorySize>(
 
     while !payload.is_empty() {
         let item = decode(&mut payload)?;
-        total_size = total_size.saturating_add(item.size());
+        total_size = total_size.saturating_add(item.size().max(size_of::<T>()));
 
         if total_size > memory_budget {
             break;
@@ -1527,5 +1529,25 @@ mod tests {
         };
         let decoded = NewPooledTransactionHashes72::decode(&mut encoded(&eth72).as_slice());
         assert_eq!(decoded, Ok(eth72));
+    }
+
+    #[test]
+    fn decode_with_memory_budget_charges_inline_size() {
+        // A legacy transaction with a one byte signature and no payload, 13 bytes on the wire.
+        let tx = TransactionSigned::decode(
+            &mut [0xcc, 0x80, 0x80, 0x83, 0x0f, 0x42, 0x40, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01]
+                .as_slice(),
+        )
+        .unwrap();
+        assert!(tx.size() < size_of::<TransactionSigned>());
+
+        let budget = 4 * size_of::<TransactionSigned>() + 1;
+        let encoded = encoded(&Transactions(vec![tx; 16]));
+        let decoded = Transactions::<TransactionSigned>::decode_with_memory_budget(
+            &mut encoded.as_slice(),
+            budget,
+        )
+        .unwrap();
+        assert_eq!(decoded.0.len(), budget / size_of::<TransactionSigned>());
     }
 }

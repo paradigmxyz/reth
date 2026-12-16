@@ -2712,7 +2712,10 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
         match self {
             Self::IncomingTransactions { peer_id, msg } => {
                 core::mem::size_of_val(peer_id) +
-                    msg.0.iter().map(InMemorySize::size).sum::<usize>()
+                    msg.0
+                        .iter()
+                        .map(|tx| tx.size().max(core::mem::size_of::<N::BroadcastedTransaction>()))
+                        .sum::<usize>()
             }
             Self::IncomingPooledTransactionHashes { peer_id, msg } => {
                 core::mem::size_of_val(peer_id) + msg.size()
@@ -4719,5 +4722,20 @@ mod tests {
         assert!(tx_manager.transactions_by_peers.contains_key(txs[0].tx_hash()));
         assert!(!tx_manager.transactions_by_peers.contains_key(txs[1].tx_hash()));
         assert_eq!(tx_manager.remaining_pool_import_capacity(), 0);
+    }
+
+    #[test]
+    fn incoming_transactions_event_size_floors_at_inline_size() {
+        // A legacy transaction with a one byte signature and no payload.
+        let tx =
+            TransactionSigned::decode(&mut hex!("cc8080830f42408080801b0101").as_slice()).unwrap();
+        assert!(tx.size() < size_of::<TransactionSigned>());
+
+        let peer_id = PeerId::random();
+        let event = NetworkTransactionEvent::<EthNetworkPrimitives>::IncomingTransactions {
+            peer_id,
+            msg: Transactions(vec![tx; 3]),
+        };
+        assert_eq!(event.size(), size_of_val(&peer_id) + 3 * size_of::<TransactionSigned>());
     }
 }
