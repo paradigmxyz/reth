@@ -1,4 +1,7 @@
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable, TxReceipt};
+use alloy_consensus::{
+    transaction::{SignerRecoverable, TxHashRef},
+    BlockHeader, Sealable, TxReceipt,
+};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
 use alloy_primitives::{bytes, hex::decode, uint, Address, Bytes, B256, U256, U64};
@@ -35,7 +38,7 @@ use reth_evm::{
 };
 use reth_primitives_traits::{
     constants::GAS_LIMIT_BOUND_DIVISOR, Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom,
-    RecoveredBlock,
+    Recovered, RecoveredBlock, SealedBlock,
 };
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
@@ -138,6 +141,10 @@ where
     /// [`Call::block_executor`](reth_rpc_eth_api::helpers::Call::block_executor).
     ///
     /// A supplied permit stays with the worker if the waiting request times out or is dropped.
+    ///
+    /// The replay recovers the sender of a transaction the block holds no sender for when it
+    /// reaches the transaction. A block from `debug_traceBlock` holds no senders, so overrides of
+    /// the pre-execution and block executor hooks it reaches should read `block.sealed_block()`.
     async fn trace_block(
         &self,
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
@@ -180,8 +187,12 @@ where
                 eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
                 let block_env = *evm_env.block_env();
+                let homestead = eth_api
+                    .provider()
+                    .chain_spec()
+                    .is_homestead_active_at_block(block.header().number());
 
-                let mut transactions = block.transactions_recovered().enumerate().peekable();
+                let mut transactions = block.body().transactions().iter().enumerate().peekable();
                 let trace_limits = eth_api.trace_limits();
                 let inspector = new_debug_inspector(opts).map_err(Eth::Error::from_eth_err)?;
                 let mut response =
@@ -192,6 +203,14 @@ where
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
+                    let sender = match block.senders().get(index) {
+                        Some(sender) => Ok(*sender),
+                        // Depending on EIP-2 we need to recover the transactions differently.
+                        None if homestead => tx.recover_signer(),
+                        None => tx.recover_signer_unchecked(),
+                    }
+                    .map_err(Eth::Error::from_eth_err)?;
+                    let tx = Recovered::new_unchecked(tx, sender);
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx.cloned());
 
@@ -373,24 +392,14 @@ where
             .map_err(RethError::other)
             .map_err(Eth::Error::from_eth_err)?;
 
-        // Depending on EIP-2 we need to recover the transactions differently
-        let senders =
-            if self.provider().chain_spec().is_homestead_active_at_block(block.header().number()) {
-                block.body().recover_signers()
-            } else {
-                block.body().recover_signers_unchecked()
-            }
-            .map_err(Eth::Error::from_eth_err)?;
+        // The replay recovers each sender when it reaches its transaction, so a transaction that
+        // fails stops the recovery of the rest.
+        let block = RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), Vec::new());
 
         // Dropping the replay cancels it before its next transaction.
         reth_concurrency::_async::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
-            self.trace_block(
-                Arc::new(block.into_recovered_with_signers(senders)),
-                evm_env,
-                opts,
-                Some(permit),
-            ),
+            self.trace_block(Arc::new(block), evm_env, opts, Some(permit)),
         )
         .await
         .map_err(|_| {
@@ -2016,7 +2025,7 @@ mod tests {
     use crate::{eth::helpers::types::EthRpcConverter, EthApi};
     use alloy_consensus::{Header, TxLegacy};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{bytes, keccak256, TxKind, U256};
+    use alloy_primitives::{bytes, keccak256, Signature, TxKind, U256};
     use alloy_rpc_types_eth::TransactionRequest;
     use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
@@ -2025,10 +2034,12 @@ mod tests {
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{Block, BlockBody, EthPrimitives, Transaction};
+    use reth_ethereum_primitives::{
+        Block, BlockBody, EthPrimitives, Transaction, TransactionSigned,
+    };
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::{SealedBlock, StorageEntry};
+    use reth_primitives_traits::StorageEntry;
     use reth_provider::test_utils::{
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
@@ -2320,6 +2331,30 @@ mod tests {
         let result =
             debug_api.debug_trace_raw_block(alloy_rlp::encode(&block).into(), Default::default());
         assert!(result.await.unwrap().is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_raw_block_recovers_senders_as_replay_reaches_them() {
+        let key = generate_key(&mut generators::rng());
+        let mut block = header_test_block(|_| {});
+        block.body.transactions = vec![
+            sign_tx_with_key_pair(
+                key,
+                Transaction::Legacy(TxLegacy { gas_limit: 100_000_000, ..Default::default() }),
+            ),
+            // No sender can be recovered from this signature.
+            TransactionSigned::new_unhashed(
+                Transaction::Legacy(TxLegacy::default()),
+                Signature::new(U256::ZERO, U256::ZERO, false),
+            ),
+        ];
+        let debug_api = header_test_debug_api(1_000_000, Vec::new());
+        let rlp_block = alloy_rlp::encode(&block).into();
+        let err = debug_api.debug_trace_raw_block(rlp_block, Default::default()).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction gas limit 100000000 is more than blocks available gas 30000000"
+        );
     }
 
     #[reth_concurrency::test]

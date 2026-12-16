@@ -922,6 +922,9 @@ pub trait Call:
     /// the block's receipts and state. The executor does not apply the block's pre-execution
     /// changes: callers apply them to `db` first or position `db` with the block's BAL, see
     /// [`attach_bal_before_tx`].
+    ///
+    /// The block may hold no senders, as for a caller-supplied block in `debug_traceBlock`, so
+    /// overrides should read `block.sealed_block()`.
     fn block_executor<'a>(
         &'a self,
         block: &'a RecoveredBlock<BlockTy<Self::Primitives>>,
