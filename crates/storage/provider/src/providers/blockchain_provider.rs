@@ -173,18 +173,24 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
             return Ok(None)
         }
 
-        // The canonical chain in memory when the transaction opened holds the newest blocks.
-        let in_memory_block = provider
-            .head_block()
+        // Both sources use the same window from this snapshot's canonical head.
+        let in_memory_head = provider.head_block();
+        let head = in_memory_head.map_or(finish.block_number, |block| block.number());
+        let oldest = head.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
+        let in_memory_block = in_memory_head
             .into_iter()
             .flat_map(|head| head.chain())
+            .take_while(|block| block.number() >= oldest)
             .find(|state| state.state_root() == state_root)
             .map(|state| state.hash());
         let block_hash = match in_memory_block {
             Some(block_hash) => block_hash,
             None => {
-                let Some(block_hash) =
-                    retained_block_hash::<N>(database_provider, finish.block_number, state_root)?
+                let Some(block_hash) = retained_block_hash::<N>(
+                    database_provider,
+                    oldest..=finish.block_number.min(head),
+                    state_root,
+                )?
                 else {
                     return Ok(None)
                 };
@@ -234,10 +240,9 @@ struct HistoricalStateRangeView<N: ProviderNodeTypes> {
 }
 
 impl<N: ProviderNodeTypes> StateRangeProviderFactory for BlockchainProvider<N> {
-    /// Resolves a retained canonical state root into a pinned range view, preferring a still
-    /// in-memory block over the persisted-history fallback. Resolves nothing while a snap attempt
-    /// is unverified, since no root describes its partially downloaded state, or while the
-    /// `Execution` checkpoint is ahead of `Finish`.
+    /// Resolves a state root from the most recent canonical blocks into a pinned range view,
+    /// preferring an in-memory block over the persisted-history fallback. Resolves nothing while
+    /// a snap attempt is unverified or while the `Execution` checkpoint is ahead of `Finish`.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.state_range_view(self.consistent_provider()?, state_root)
     }
@@ -363,16 +368,13 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
     }
 }
 
-/// Returns the hash of the canonical block with `state_root` among those retained up to `finish`,
-/// as seen by `provider`.
+/// Returns the newest persisted block hash with `state_root` in the supplied canonical range.
 fn retained_block_hash<N: ProviderNodeTypes>(
     provider: &StateRangeDbProvider<N>,
-    finish: BlockNumber,
+    range: RangeInclusive<BlockNumber>,
     state_root: B256,
 ) -> ProviderResult<Option<B256>> {
-    let oldest = finish.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
-
-    for number in (oldest..=finish).rev() {
+    for number in range.rev() {
         let Some(header) = provider.sealed_header(number)? else { continue };
         if header.state_root() == state_root {
             return Ok(Some(header.hash()))
@@ -3643,6 +3645,61 @@ mod tests {
         )?;
         provider_rw.commit()?;
         assert!(provider.state_range_provider(recent_root)?.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn state_range_provider_bounds_both_sources_from_canonical_head() -> eyre::Result<()> {
+        let (factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let provider_rw = factory.provider_rw()?;
+        let root = |number: u64| B256::from(U256::from(number));
+        let mut parent_hash = B256::ZERO;
+        let mut in_memory = Vec::new();
+        for number in 0..=SNAPSHOT_STATE_RETENTION + 2 {
+            let block = Block {
+                header: alloy_consensus::Header {
+                    number,
+                    parent_hash,
+                    state_root: root(number),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let block = RecoveredBlock::new_unhashed(block, vec![]);
+            parent_hash = block.hash();
+            if number <= 1 {
+                provider_rw.insert_block(&block)?;
+            } else {
+                in_memory
+                    .push(ExecutedBlock { recovered_block: Arc::new(block), ..Default::default() });
+            }
+        }
+        provider_rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
+        provider_rw.commit()?;
+
+        let mut writer = CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers()?,
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            writer.canonical_in_memory_state().clone(),
+        );
+
+        // With head 128, the oldest servable root is block 1, which is on disk.
+        let next = in_memory.split_off(SNAPSHOT_STATE_RETENTION as usize - 1);
+        writer.update_chain(NewCanonicalChain::Commit { new: in_memory });
+        assert!(provider.state_range_provider(root(1))?.is_some());
+        assert!(provider.state_range_provider(root(0))?.is_none());
+
+        // Two in-memory blocks advance the cutoff while Finish stays at block 1.
+        writer.update_chain(NewCanonicalChain::Commit { new: next });
+        assert!(provider.state_range_provider(root(1))?.is_none());
+        assert!(provider.state_range_provider(root(2))?.is_none());
+        assert!(provider.state_range_provider(root(3))?.is_some());
+        assert!(provider.state_range_provider(root(SNAPSHOT_STATE_RETENTION + 2))?.is_some());
 
         Ok(())
     }
