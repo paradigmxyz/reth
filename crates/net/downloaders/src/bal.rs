@@ -27,10 +27,12 @@ pub struct BalBackfill<P, C> {
     store: BalStoreHandle,
     client: C,
     distance: u64,
-    /// Window start and last block of its contiguous prefix confirmed on disk.
-    covered_head: Option<(u64, BlockNumHash)>,
+    /// Canonical head of the last pass that filled its entire window.
+    covered_head: Option<BlockNumHash>,
     /// First header without a BAL commitment encountered when scanning backwards.
     activation_boundary: Option<BlockNumHash>,
+    /// A failed write may have left BALs visible in the store's pending buffer.
+    retry_flush: bool,
     metrics: BalBackfillMetrics,
 }
 
@@ -48,6 +50,7 @@ where
             distance,
             covered_head: None,
             activation_boundary: None,
+            retry_flush: false,
             metrics: Default::default(),
         }
     }
@@ -74,10 +77,13 @@ where
     }
 
     async fn backfill(&mut self) -> ProviderResult<()> {
-        let covered_tip = self.covered_head.and_then(|(start, head)| {
-            (head.number.saturating_sub(self.distance) >= start).then_some(head)
-        });
-        if let Some(known) = covered_tip.or(self.activation_boundary) {
+        let result = self.fill_window().await;
+        self.retry_flush |= result.is_err();
+        result
+    }
+
+    async fn fill_window(&mut self) -> ProviderResult<()> {
+        if let Some(known) = self.covered_head.or(self.activation_boundary) {
             let tip = self.provider.chain_info()?;
             if known == BlockNumHash::new(tip.best_number, tip.best_hash) {
                 return Ok(());
@@ -94,15 +100,10 @@ where
             return Ok(());
         }
 
-        let window_start = head_id.number.saturating_sub(self.distance);
-        let mut start = window_start;
+        let mut start = head_id.number.saturating_sub(self.distance);
         let mut anchor = None;
-        if let Some((covered_start, covered)) = self.covered_head {
-            // A rollback can bring older blocks back into the requested window.
-            if covered_start <= start &&
-                covered.number >= start &&
-                self.is_canonical_predecessor(covered, &head)?
-            {
+        if let Some(covered) = self.covered_head {
+            if covered.number >= start && self.is_canonical_predecessor(covered, &head)? {
                 start = covered.number + 1;
                 anchor = Some(covered);
             } else {
@@ -141,49 +142,27 @@ where
             ))
         });
 
-        let progress = stream::iter(batches)
-            .map(|batch| async {
-                let candidates = batch?;
-                let oldest = candidates.last().map(|(block, _)| *block);
-                Ok::<_, ProviderError>(match self.download(candidates).await {
-                    Ok(gap) => (gap, None),
-                    Err(err) => (oldest, Some(err)),
-                })
-            })
+        let complete = stream::iter(batches)
+            .map(|batch| async { self.download(batch?).await })
             .buffer_unordered(MAX_IN_FLIGHT)
-            .try_fold((None, None), |(earliest, first_error), (gap, error)| {
-                future::ready(Ok((
-                    earliest.into_iter().chain(gap).min_by_key(|block| block.number),
-                    first_error.or(error),
-                )))
-            })
+            .try_fold(true, |complete, filled| future::ready(Ok(complete && filled)))
             .await;
         self.activation_boundary = boundary;
 
-        let (earliest_gap, error) = progress?;
-        let covered = match earliest_gap {
-            None => Some(head_id),
-            Some(gap)
-                if gap.number > start &&
-                    boundary.is_none_or(|boundary| gap.number - 1 > boundary.number) =>
-            {
-                // The gap's parent identifies the covered block even if the head moved.
-                self.provider
-                    .header(gap.hash)?
-                    .map(|header| BlockNumHash::new(gap.number - 1, header.parent_hash()))
-            }
-            _ => None,
-        };
-        if let Some(covered) = covered {
+        let complete = complete?;
+        // Draining the batches reached the BAL-bearing head and retried any pending flush.
+        self.retry_flush = false;
+
+        if complete {
             let tip = self.provider.chain_info()?;
             if head_id == BlockNumHash::new(tip.best_number, tip.best_hash) ||
                 (tip.best_number > head_id.number &&
                     self.provider.block_hash(head_id.number)? == Some(head_id.hash))
             {
-                self.covered_head = Some((window_start, covered));
+                self.covered_head = Some(head_id);
             }
         }
-        error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     fn is_canonical_predecessor(
@@ -235,49 +214,31 @@ where
         ))
     }
 
-    async fn download(
-        &self,
-        mut candidates: Vec<BalCandidate>,
-    ) -> ProviderResult<Option<BlockNumHash>> {
+    async fn download(&self, mut candidates: Vec<BalCandidate>) -> ProviderResult<bool> {
         if candidates.is_empty() {
-            return Ok(None);
+            return Ok(true);
+        }
+        if self.retry_flush {
+            let blocks = candidates.iter().map(|(block, _)| *block).collect::<Vec<_>>();
+            self.store.flush(&blocks)?;
         }
 
-        let mut entries = Vec::with_capacity(candidates.len());
+        // Engine-owned hits follow the Engine persistence path. Only failed worker flushes
+        // need an explicit retry here.
         let mut hashes = candidates.iter().map(|(block, _)| block.hash).collect::<Vec<_>>();
         {
             let mut stored = self.store.get_by_hashes(&hashes)?.into_iter();
-            candidates.retain(|(block, _)| {
-                if stored.next().flatten().is_some() {
-                    entries.push((*block, None));
-                    false
-                } else {
-                    true
-                }
-            });
+            candidates.retain(|_| stored.next().flatten().is_none());
         }
-        self.metrics.skipped.increment(entries.len() as u64);
-        let missing = if let Some((oldest, _)) = candidates.last().copied() {
-            if !entries.is_empty() {
-                hashes.clear();
-                hashes.extend(candidates.iter().map(|(block, _)| block.hash));
+        if candidates.len() < hashes.len() {
+            self.metrics.skipped.increment((hashes.len() - candidates.len()) as u64);
+            if candidates.is_empty() {
+                return Ok(true);
             }
-            self.fetch(candidates, hashes, oldest, &mut entries).await
-        } else {
-            None
-        };
+            hashes.clear();
+            hashes.extend(candidates.iter().map(|(block, _)| block.hash));
+        }
 
-        let unpersisted = self.persist(entries)?;
-        Ok(missing.into_iter().chain(unpersisted).min_by_key(|block| block.number))
-    }
-
-    async fn fetch(
-        &self,
-        candidates: Vec<BalCandidate>,
-        hashes: Vec<B256>,
-        oldest: BlockNumHash,
-        entries: &mut Vec<(BlockNumHash, Option<RawBal>)>,
-    ) -> Option<BlockNumHash> {
         self.metrics.requested.increment(candidates.len() as u64);
         // Hold the slot while the fetcher queues the request and enforces its peer timeout.
         let (peer, response) = match self.client.get_block_access_lists(hashes).await {
@@ -285,89 +246,71 @@ where
             Err(err) => {
                 self.metrics.unavailable.increment(candidates.len() as u64);
                 debug!(target: "reth::bal", %err, "BAL request unavailable");
-                return Some(oldest);
+                return Ok(false);
             }
         };
 
         if response.0.len() > candidates.len() {
             self.client.report_bad_message(peer);
             self.metrics.invalid.increment(1);
-            return Some(oldest);
+            return Ok(false);
         }
 
         let mut unavailable = candidates.len() - response.0.len();
-        // Responses cover a prefix in request order. The suffix contains the oldest requests.
-        let mut missing = (unavailable != 0).then_some(oldest);
         let mut invalid = 0;
-        for ((block, expected), bytes) in candidates.into_iter().zip(response.0).rev() {
+        let mut entries = Vec::with_capacity(response.0.len());
+        for ((block, expected), bytes) in candidates.into_iter().zip(response.0) {
             let Some(bytes) = bytes else {
                 unavailable += 1;
-                missing.get_or_insert(block);
                 continue;
             };
             let raw = RawBal::new(bytes);
             if raw.ensure_hash(expected).is_err() {
                 invalid += 1;
-                missing.get_or_insert(block);
                 continue;
             }
-            entries.push((block, Some(raw)));
+            entries.push((block, raw));
         }
         self.metrics.unavailable.increment(unavailable as u64);
         if invalid != 0 {
             self.client.report_bad_message(peer);
             self.metrics.invalid.increment(invalid);
         }
-        missing
+        let persisted = self.persist(entries)?;
+        Ok(persisted && unavailable == 0 && invalid == 0)
     }
 
-    fn persist(
-        &self,
-        mut entries: Vec<(BlockNumHash, Option<RawBal>)>,
-    ) -> ProviderResult<Option<BlockNumHash>> {
-        let Some((oldest, _)) = entries.iter().min_by_key(|(block, _)| block.number) else {
-            return Ok(None);
+    fn persist(&self, mut entries: Vec<(BlockNumHash, RawBal)>) -> ProviderResult<bool> {
+        let Some(((newest, _), (oldest, _))) = entries.first().zip(entries.last()) else {
+            return Ok(true);
         };
-        let oldest = *oldest;
-        let newest = entries.iter().map(|(block, _)| block.number).max().unwrap_or(oldest.number);
         let tip = self.provider.best_block_number()?;
         let start = oldest.number.max(tip.saturating_sub(self.distance));
-        let Some(end) = newest.min(tip).checked_add(1) else { return Ok(Some(oldest)) };
+        let Some(end) = newest.number.min(tip).checked_add(1) else { return Ok(false) };
         if start >= end {
-            return Ok(Some(oldest));
+            return Ok(false);
         }
         // One canonical snapshot for the full batch. A shortened range cannot be indexed by height.
         let hashes = self.provider.canonical_hashes_range(start, end)?;
         if hashes.len() as u64 != end - start {
-            return Ok(Some(oldest));
+            return Ok(false);
         }
 
-        let mut unpersisted = None;
+        let expected = entries.len();
         entries.retain(|(block, _)| {
-            let canonical = (start..end).contains(&block.number) &&
-                hashes[(block.number - start) as usize] == block.hash;
-            if !canonical {
-                unpersisted =
-                    unpersisted.into_iter().chain(Some(*block)).min_by_key(|block| block.number);
-            }
-            canonical
+            (start..end).contains(&block.number) &&
+                hashes[(block.number - start) as usize] == block.hash
         });
-        if !entries.is_empty() {
+        let count = entries.len();
+        if count != 0 {
+            // The store keys durable BALs by height and hash, as on the engine persistence path.
             let blocks = entries.iter().map(|(block, _)| *block).collect::<Vec<_>>();
-            let inserts = entries
-                .into_iter()
-                .filter_map(|(block, raw)| raw.map(|raw| (block, raw)))
-                .collect::<Vec<_>>();
-            let count = inserts.len();
-            self.store.insert_many(inserts)?;
-            // Hits may still be buffered, including downloads from a previously failed flush.
+            self.store.insert_many(entries)?;
             self.store.flush(&blocks)?;
-            if count != 0 {
-                self.metrics.persisted.increment(count as u64);
-                debug!(target: "reth::bal", count, "Persisted backfilled BALs");
-            }
+            self.metrics.persisted.increment(count as u64);
+            debug!(target: "reth::bal", count, "Persisted backfilled BALs");
         }
-        Ok(unpersisted)
+        Ok(count == expected)
     }
 }
 
