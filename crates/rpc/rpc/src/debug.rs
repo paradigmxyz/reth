@@ -143,7 +143,8 @@ where
     /// A supplied permit stays with the worker if the waiting request times out or is dropped.
     ///
     /// The replay recovers the sender of a transaction the block holds no sender for when it
-    /// reaches the transaction.
+    /// reaches the transaction. A block from `debug_traceBlock` holds no senders, so overrides of
+    /// the pre-execution and block executor hooks it reaches should read `block.sealed_block()`.
     async fn trace_block(
         &self,
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
