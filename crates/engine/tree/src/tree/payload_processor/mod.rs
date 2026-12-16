@@ -342,8 +342,15 @@ where
                 } else {
                     // To avoid a ~1ms stall waiting for rayon to schedule index 0, the first
                     // few transactions are recovered sequentially and sent immediately before
-                    // entering the parallel iterator for the remainder.
-                    let prefetch = Self::PARALLEL_PREFETCH_COUNT.min(transaction_count);
+                    // entering the parallel iterator for the remainder. Costly transactions skip
+                    // this head, since converting them serially delays execution more.
+                    let prefetch = if conversion_cost.saturating_sub(transaction_count) >=
+                        Self::SMALL_BLOCK_TX_THRESHOLD
+                    {
+                        0
+                    } else {
+                        Self::PARALLEL_PREFETCH_COUNT.min(transaction_count)
+                    };
                     let mut iter = transactions.into_iter();
 
                     // Convert the first few transactions sequentially so execution can
@@ -762,7 +769,7 @@ mod tests {
         test_runner::{Config, TestRunner},
     };
     use reth_chainspec::ChainSpec;
-    use reth_concurrency::sync::{channel::RecvTimeoutError, thread, Mutex};
+    use reth_concurrency::sync::{channel::RecvTimeoutError, Mutex};
     use reth_evm::WithConversionCost;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_cache::CachedStatus;
@@ -831,12 +838,13 @@ mod tests {
     fn costly_small_block_converts_in_parallel() {
         let count = 10;
         let processor = test_processor();
-        let threads = Arc::new(Mutex::new(vec![None; count]));
-        let converted = threads.clone();
+        let in_pool = Arc::new(Mutex::new(vec![false; count]));
+        let converted = in_pool.clone();
         let (_, receiver) = processor.spawn_tx_iterator(
             WithConversionCost::new(
                 ((0..count).collect::<Vec<_>>(), move |idx: usize| {
-                    converted.lock().unwrap()[idx] = Some(thread::current().id());
+                    converted.lock().unwrap()[idx] =
+                        reth_concurrency::sync::rayon::current_thread_index().is_some();
                     Ok::<_, std::io::Error>(converted_tx())
                 }),
                 count * 1000,
@@ -848,9 +856,8 @@ mod tests {
         for idx in 0..count {
             assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap().0, idx);
         }
-        let threads = threads.lock().unwrap();
-        // The serial head runs on the iterator thread, the rest on the CPU pool.
-        assert_ne!(threads[0], threads[count - 1]);
+        // Costly transactions skip the serial head, so all of them convert on the CPU pool.
+        assert!(in_pool.lock().unwrap().iter().all(|&in_pool| in_pool));
     }
 
     #[reth_concurrency::test]
