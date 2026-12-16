@@ -66,7 +66,7 @@
 //!    category (2.) and become pending.
 
 use crate::{
-    blobstore::{BlobStore, PooledBlobSidecar},
+    blobstore::{cells::add_columns, BlobStore, PooledBlobSidecar},
     error::{PoolError, PoolErrorKind, PoolResult},
     identifier::{SenderId, SenderIdentifiers, TransactionId},
     metrics::BlobStoreMetrics,
@@ -93,25 +93,25 @@ use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
 };
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 
 use alloy_eips::{
     eip2718::Encodable2718,
-    eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
+    eip7594::{
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarVariant,
+    },
     Typed2718,
+};
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, Ordering},
+    parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::Instant,
 };
 use reth_primitives_traits::Recovered;
 use rustc_hash::FxHashMap;
-use std::{
-    fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 mod events;
@@ -1447,6 +1447,37 @@ where
         self.update_blob_store_metrics();
     }
 
+    /// Adds the checked `cells` of a pooled sample to its stored cells and marks them available.
+    /// Returns the columns it holds afterwards, or `None` if it isn't pooled.
+    pub fn add_sample_cells(
+        &self,
+        hash: TxHash,
+        cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
+        // As in `insert_blob`, the pool lock keeps the tx from leaving or storing another sample
+        // while its cells are rewritten.
+        let pool = self.pool.read();
+        let tx = pool.get(&hash)?;
+        let availability = tx.transaction.blob_cell_availability()?;
+        let held = availability.get();
+        // A mask other than the stored one means an admission is still writing its own sidecar,
+        // which this would overwrite.
+        if let Ok(Some(stored)) = self.blob_store.get_cell_sidecar(hash) &&
+            held == stored.mask() &&
+            let Some(merged) = add_columns(&stored, &cells)
+        {
+            let mask = merged.mask();
+            if let Err(err) = self.blob_store.insert_cells(hash, merged) {
+                warn!(target: "txpool", %err, "[{:?}] failed to add blob cells", hash);
+                self.blob_store_metrics.blobstore_failed_inserts.increment(1);
+                return Some(held)
+            }
+            availability.set(mask);
+            return Some(mask)
+        }
+        Some(held)
+    }
+
     /// Delete a blob from the blob store
     pub fn delete_blob(&self, blob: TxHash) {
         let _ = self.blob_store.delete(blob);
@@ -1877,7 +1908,7 @@ mod tests {
         nonces
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn all_transactions_by_sender_across_reclassification() {
         let pool = testing_pool();
         let sender = Address::with_last_byte(1);
@@ -1924,7 +1955,8 @@ mod tests {
         assert_eq!(nonces(&pool.get_transactions_by_sender(sender)), [0, 1, 9]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn subscribe_transaction_events_without_pool_residency() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -1941,7 +1973,8 @@ mod tests {
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn queued_insertion_notifies_older_promotions() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2024,7 +2057,8 @@ mod tests {
         assert!(events.next().now_or_never().is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn queued_insertion_promotions_respect_propagation_filter() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2073,7 +2107,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_insertion_notifies_older_promotions() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2100,7 +2135,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discard_blobs_on_blob_tx_eviction() {
         // A zero blob, whose commitment and proof are the point at infinity, is a valid sidecar
         // that doesn't need the KZG trusted setup.
@@ -2167,7 +2203,8 @@ mod tests {
         assert_eq!(*test_pool.blob_store(), blob_store);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_auths_stored_in_identifiers() {
         // Create a test pool with default configuration.
         let test_pool = &TestPoolBuilder::default().with_config(Default::default()).pool;
@@ -2191,7 +2228,8 @@ mod tests {
         assert_eq!(identifiers.sender_id(&auth), Some(SenderId::from(1)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sender_queries_do_not_allocate_ids_for_unknown_addresses() {
         let test_pool = &TestPoolBuilder::default().with_config(Default::default()).pool;
         let sender = Address::repeat_byte(9);
@@ -2207,7 +2245,8 @@ mod tests {
         assert_eq!(test_pool.sender_id(&sender), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sampled_blob_tx_stores_only_its_cells() {
         let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
         let cells = BlobTransactionCellSidecar::new(
@@ -2282,15 +2321,52 @@ mod tests {
                 continue
             }
 
-            // A late write after the tx left the pool doesn't keep its file.
+            // Cells of new columns are merged in order and marked available, once.
+            let gained = BlobCellMask::from_bits(1 << 2 | 1 << 101);
+            let added = BlobTransactionCellSidecar::new(
+                cells.commitments().to_vec(),
+                cells.proofs().to_vec(),
+                vec![Cell::repeat_byte(5); gained.count()],
+                gained,
+            )
+            .unwrap();
+            // Cells checked against other proofs, as after the sample was replaced, aren't merged.
+            let mut proofs = cells.proofs().to_vec();
+            proofs[0] = Bytes48::repeat_byte(9);
+            let replaced = BlobTransactionCellSidecar::new(
+                cells.commitments().to_vec(),
+                proofs,
+                added.cells().to_vec(),
+                gained,
+            )
+            .unwrap();
+            assert_eq!(pool.add_sample_cells(hash, replaced), Some(mask));
+            // Nor while an admission's sample or full sidecar is still being written, which they'd
+            // overwrite.
+            let availability = pooled.transaction.blob_cell_availability().unwrap();
+            for pending in [BlobCellMask::default(), BlobCellMask::ALL] {
+                availability.set(pending);
+                assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(pending));
+            }
+            availability.set(mask);
+            let columns = mask.union(gained);
+            assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(columns));
+            assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(columns));
+            assert_eq!(pooled.transaction.blob_cell_availability().unwrap().get(), columns);
+            assert_eq!(blob_store.get_cells(hash, mask).unwrap(), Some(cells.cells().to_vec()));
+            assert_eq!(blob_store.get_cells(hash, gained).unwrap(), Some(added.cells().to_vec()));
+
+            // A late write after the tx left the pool doesn't keep its file, and no cells are
+            // added to it.
             pool.remove_transactions(vec![hash]);
+            assert_eq!(pool.add_sample_cells(hash, added), None);
             pool.insert_blob(hash, sample);
             assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn late_full_sidecar_write_is_kept() {
         let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
             vec![Blob::repeat_byte(1)],
@@ -2306,7 +2382,8 @@ mod tests {
         assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_pooled_transaction_elements_without_blobs() {
         let sidecar = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
             vec![Blob::repeat_byte(1)],
@@ -2396,7 +2473,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pooled_transaction_elements_without_blobs_stop_reading_at_cap() {
         let blobs = MAX_BLOBS_PER_TX_FUSAKA as usize;
         let commitments = (0..blobs as u8).map(Bytes48::repeat_byte).collect::<Vec<_>>();
@@ -2489,7 +2567,8 @@ mod tests {
         assert_eq!(served, servable);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn rejected_subscriptions_preserve_live_subscriber() {
         let pool = testing_pool();
         let transaction = MockTransaction::eip1559();
@@ -2530,7 +2609,8 @@ mod tests {
         assert!(!pool.pool.has_event_listeners());
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn rejected_subscriptions_discarded_on_insert_are_removed() {
         let pool = TestPoolBuilder::default().with_config(PoolConfig {
             pending_limit: SubPoolLimit::new(0, usize::MAX),

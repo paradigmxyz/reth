@@ -19,7 +19,9 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use crate::{auth::AuthRpcModule, error::WsHttpSamePortError, metrics::RpcRequestMetrics};
+use crate::{
+    auth::AuthRpcModule, cors::OriginPolicy, error::WsHttpSamePortError, metrics::RpcRequestMetrics,
+};
 use alloy_network::{Ethereum, IntoWallet};
 use alloy_provider::{fillers::RecommendedFillers, Provider, ProviderBuilder, WsConnect};
 use alloy_rpc_client::{ClientBuilder, RpcClient};
@@ -71,7 +73,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tower_http::{cors::CorsLayer, validate_request::ValidateRequestHeaderLayer};
+use tower_http::validate_request::ValidateRequestHeaderLayer;
 
 pub use cors::CorsDomainError;
 
@@ -1335,7 +1337,10 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
     }
 
     /// Configures a custom tokio runtime for the rpc server.
-    pub fn with_tokio_runtime(mut self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        mut self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Some(tokio_runtime) = tokio_runtime else { return self };
         if let Some(http_server_config) = self.http_server_config {
             self.http_server_config =
@@ -1378,11 +1383,6 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
     /// Returns whether the built-in RPC request metrics layer is enabled.
     pub const fn rpc_metrics_enabled(&self) -> bool {
         self.rpc_metrics_enabled
-    }
-
-    /// Creates the [`CorsLayer`] if any
-    fn maybe_cors_layer(cors: Option<String>) -> Result<Option<CorsLayer>, CorsDomainError> {
-        cors.as_deref().map(cors::create_cors_layer).transpose()
     }
 
     /// Creates the `Host` validation layer unless any host is allowed on `addr`.
@@ -1482,22 +1482,16 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
             self.http_server_config.is_some() &&
             self.ws_server_config.is_some()
         {
-            let cors = match (self.ws_cors_domains.as_ref(), self.http_cors_domains.as_ref()) {
-                (Some(ws_cors), Some(http_cors)) => {
-                    if ws_cors.trim() != http_cors.trim() {
-                        return Err(WsHttpSamePortError::ConflictingCorsDomains {
-                            http_cors_domains: Some(http_cors.clone()),
-                            ws_cors_domains: Some(ws_cors.clone()),
-                        }
-                        .into());
-                    }
-                    Some(ws_cors)
+            let ws = self.ws_cors_domains.as_deref();
+            let http = self.http_cors_domains.as_deref();
+            let origins = OriginPolicy::new(ws.or(http))?;
+            if ws.is_some() && http.is_some() && origins != OriginPolicy::new(http)? {
+                return Err(WsHttpSamePortError::ConflictingCorsDomains {
+                    http_cors_domains: self.http_cors_domains,
+                    ws_cors_domains: self.ws_cors_domains,
                 }
-                (a, b) => a.or(b),
+                .into());
             }
-            .cloned();
-
-            // we merge this into one server using the http setup
             modules.config.ensure_ws_http_identical()?;
 
             if let Some(config) = self.http_server_config {
@@ -1508,7 +1502,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                                 self.http_vhosts.as_deref(),
                                 http_socket_addr,
                             )?)
-                            .option_layer(Self::maybe_cors_layer(cors.clone())?)
+                            .option_layer(origins.clone().into_cors_layer())
                             .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                             .option_layer(Self::maybe_decompression_layer(
                                 self.http_max_request_body_size,
@@ -1519,9 +1513,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                                 self.http_disable_compression,
                                 self.http_compression_algorithms.as_deref(),
                             ))
-                            .layer(ValidateRequestHeaderLayer::custom(
-                                cors::WsOriginValidator::new(cors.as_deref())?,
-                            )),
+                            .layer(ValidateRequestHeaderLayer::custom(origins)),
                     )
                     .set_rpc_middleware(
                         RpcServiceBuilder::default()
@@ -1569,15 +1561,14 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         let mut http_server = None;
 
         if let Some(config) = self.ws_server_config {
+            let origins = OriginPolicy::new(self.ws_cors_domains.as_deref())?;
             let server = ServerBuilder::new()
                 .set_config(config.ws_only().build())
                 .set_http_middleware(
                     tower::ServiceBuilder::new()
-                        .option_layer(Self::maybe_cors_layer(self.ws_cors_domains.clone())?)
+                        .option_layer(origins.clone().into_cors_layer())
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
-                        .layer(ValidateRequestHeaderLayer::custom(cors::WsOriginValidator::new(
-                            self.ws_cors_domains.as_deref(),
-                        )?)),
+                        .layer(ValidateRequestHeaderLayer::custom(origins)),
                 )
                 .set_rpc_middleware(
                     RpcServiceBuilder::default()
@@ -1609,7 +1600,9 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                             self.http_vhosts.as_deref(),
                             http_socket_addr,
                         )?)
-                        .option_layer(Self::maybe_cors_layer(self.http_cors_domains.clone())?)
+                        .option_layer(
+                            OriginPolicy::new(self.http_cors_domains.as_deref())?.into_cors_layer(),
+                        )
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                         .option_layer(Self::maybe_decompression_layer(
                             self.http_max_request_body_size,
@@ -2093,56 +2086,6 @@ impl TransportRpcModules {
 
         // Merge the new method into the configured transports
         self.merge_configured(new_method)
-    }
-
-    /// Replace the given [`Methods`] in the configured http methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no http transport is configured.
-    pub fn replace_http(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_http_methods(other.method_names());
-        self.merge_http(other)
-    }
-
-    /// Replace the given [Methods] in the configured ipc methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no ipc transport is configured.
-    pub fn replace_ipc(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_ipc_methods(other.method_names());
-        self.merge_ipc(other)
-    }
-
-    /// Replace the given [Methods] in the configured ws methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no ws transport is configured.
-    pub fn replace_ws(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_ws_methods(other.method_names());
-        self.merge_ws(other)
-    }
-
-    /// Replaces the method with the given name from all configured transports.
-    ///
-    /// Returns `true` if the method was found and replaced, `false` otherwise
-    pub fn replace_configured(
-        &mut self,
-        other: impl Into<Methods>,
-    ) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.replace_http(other.clone())?;
-        self.replace_ws(other.clone())?;
-        self.replace_ipc(other)?;
-        Ok(true)
     }
 
     /// Adds or replaces given [`Methods`] in http module.
@@ -2693,59 +2636,59 @@ mod tests {
     }
 
     #[test]
-    fn test_replace_http_method() {
+    fn test_add_or_replace_http_method() {
         let mut modules =
             TransportRpcModules { http: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_http(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_http(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("anything").is_some());
     }
     #[test]
-    fn test_replace_ipc_method() {
+    fn test_add_or_replace_ipc_method() {
         let mut modules =
             TransportRpcModules { ipc: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_ipc(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_ipc(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("anything").is_some());
     }
     #[test]
-    fn test_replace_ws_method() {
+    fn test_add_or_replace_ws_method() {
         let mut modules =
             TransportRpcModules { ws: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_ws(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_ws(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("anything").is_some());
     }
 
     #[test]
-    fn test_replace_configured() {
+    fn test_add_or_replace_configured() {
         let mut modules = TransportRpcModules {
             http: Some(create_test_module()),
             ws: Some(create_test_module()),
@@ -2755,7 +2698,7 @@ mod tests {
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_configured(other_module).unwrap());
+        modules.add_or_replace_configured(other_module).unwrap();
 
         // Verify that the other_method was added
         assert!(modules.http.as_ref().unwrap().method("something").is_some());
@@ -2853,6 +2796,7 @@ mod tests {
         assert!(!closure_called, "Closure should NOT be called when module is not configured");
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_stop_rpc_servers() {
         let modules = TransportRpcModules::default()

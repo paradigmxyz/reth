@@ -55,7 +55,7 @@ const CONTENTS_1: &[u8; 1] = b"b";
     ];
     "With missing checksums file fails"
 )]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_from_local_directory(
     checksums: Result<impl AsRef<[u8]>, &str>,
     expected: [Result<&str, &str>; 2],
@@ -115,7 +115,7 @@ async fn test_streaming_from_local_directory(
     "mainnet-00000-00001-5ec1ffb8-noproofs.ere";
     "ERE era count with profile postfix"
 )]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_from_local_directory_accepts_supported_filename_variants(file_name: &str) {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path().to_owned();
@@ -161,7 +161,7 @@ async fn test_streaming_from_local_directory_accepts_supported_filename_variants
     &["mainnet-00000-00001-4b363db9.era"];
     "accepts era count segment"
 )]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_era_from_local_directory(input: &[&str], expected: &[&str]) {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path().to_owned();

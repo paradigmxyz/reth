@@ -9,9 +9,16 @@ use alloy_eips::{
     eip7594::{BlobCellMask, Cell},
     BlockHashOrNumber,
 };
-use alloy_primitives::{map::B256Set, Bytes, B256};
+use alloy_primitives::{
+    map::{B256Map, B256Set},
+    Bytes, B256,
+};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
+use reth_concurrency::_async::{
+    task::JoinHandle,
+    time::{sleep_until, Instant, Sleep},
+};
 use reth_eth_wire::{
     message::MAX_MESSAGE_SIZE,
     snap::{
@@ -32,7 +39,7 @@ use reth_primitives_traits::Block;
 use reth_storage_api::{
     errors::provider::ProviderResult, BalProvider, BlockReader, BytecodeReader,
     GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
-    StateRangeProviderFactory,
+    StateRangeProvider, StateRangeProviderFactory,
 };
 use reth_transaction_pool::{
     blobstore::BlobStoreError, pool::MAX_SIDECAR_BLOBS_SERVE, BlobStore, TransactionPool,
@@ -45,11 +52,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc::Receiver, oneshot},
-    task::JoinHandle,
-    time::{sleep_until, Instant, Sleep},
-};
+use tokio::sync::{mpsc::Receiver, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
@@ -97,6 +100,10 @@ pub const SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 /// Serving an old root can rewind the trie block by block, so these requests run off the handler
 /// task and are capped to keep them from starving other blocking work.
 const MAX_CONCURRENT_STATE_RANGE_REQUESTS: usize = 2;
+
+/// Maximum number of `snap/2` range requests served at once whose root's trie reverts aren't
+/// cached, apart from the serving slots since rewinding the trie takes up to seconds.
+const MAX_CONCURRENT_STATE_RANGE_REWINDS: usize = 1;
 
 /// Maximum number of `snap/2` range requests waiting for a serving slot, one per peer.
 ///
@@ -676,7 +683,7 @@ fn boundary_proof_keys<T>(origin: B256, last: Option<&(B256, T)>) -> Vec<B256> {
 
 /// An endless future.
 ///
-/// This should be spawned or used as part of `tokio::select!`.
+/// This should be spawned or used as part of `reth_concurrency::_async::select!`.
 impl<C, N> Future for EthRequestHandler<C, N>
 where
     N: NetworkPrimitives,
@@ -754,25 +761,84 @@ where
     }
 }
 
-/// `snap/2` state range requests served off the handler task.
-///
-/// Unlike other requests, serving a range for an old root rewinds the state to that block, which
-/// can take seconds and would stall every peer if it ran on the handler task.
-///
-/// At most [`MAX_CONCURRENT_STATE_RANGE_REQUESTS`] run at once, one per peer. A request that can't
-/// start waits in a queue of at most [`MAX_QUEUED_STATE_RANGE_REQUESTS`], one place per peer, for
-/// at most [`STATE_RANGE_REQUEST_QUEUE_TIMEOUT`].
-#[derive(Debug, Default)]
+/// `snap/2` state range requests served off the handler task, with those that rewind the trie
+/// to an uncached root in their own lane so they can't starve requests for cached ones.
+#[derive(Debug)]
 struct StateRangeRequests {
+    /// Requests served from cached trie reverts, and those not yet known to need a rewind.
+    serving: StateRangeLane,
+    /// Requests that rewind the trie.
+    rewinding: StateRangeLane,
+}
+
+impl Default for StateRangeRequests {
+    fn default() -> Self {
+        Self {
+            serving: StateRangeLane::new(StateRangeLaneKind::Serving),
+            rewinding: StateRangeLane::new(StateRangeLaneKind::Rewinding),
+        }
+    }
+}
+
+impl StateRangeRequests {
+    /// Starts `incoming` in the serving lane or queues it there, see [`StateRangeLane::admit`].
+    fn admit<C>(
+        &mut self,
+        incoming: IncomingStateRangeRequest,
+        client: &C,
+        metrics: &EthRequestHandlerMetrics,
+    ) where
+        C: StateRangeProviderFactory + Clone + Send + 'static,
+    {
+        self.serving.admit(incoming, client, metrics);
+    }
+
+    /// Advances both lanes, moving requests that need a trie rewind to the rewinding lane.
+    /// Registers `cx` to be woken when a task finishes or a queued request times out.
+    fn poll<C>(&mut self, cx: &mut Context<'_>, client: &C, metrics: &EthRequestHandlerMetrics)
+    where
+        C: StateRangeProviderFactory + Clone + Send + 'static,
+    {
+        // Finished rewinds free their slots before moved requests are admitted, then the lane is
+        // polled again so that tasks started for them wake this context.
+        self.rewinding.poll(cx, client, metrics);
+        let to_rewind = self.serving.poll(cx, client, metrics);
+        if !to_rewind.is_empty() {
+            for incoming in to_rewind {
+                self.rewinding.admit(incoming, client, metrics);
+            }
+            self.rewinding.poll(cx, client, metrics);
+        }
+    }
+}
+
+/// `snap/2` range requests served on blocking tasks, one per peer, with a queue for the rest.
+#[derive(Debug)]
+struct StateRangeLane {
+    /// What the lane serves, which sets its limits.
+    kind: StateRangeLaneKind,
     /// Requests being served on blocking tasks, with the peer each belongs to.
-    tasks: Vec<(PeerId, JoinHandle<()>)>,
+    tasks: Vec<(PeerId, JoinHandle<Option<IncomingStateRangeRequest>>)>,
     /// Requests waiting for a slot in `tasks`, oldest first.
     queue: VecDeque<IncomingStateRangeRequest>,
     /// Wakes the handler when the oldest queued request times out.
     queue_timeout: Option<Pin<Box<Sleep>>>,
 }
 
-impl StateRangeRequests {
+impl StateRangeLane {
+    /// Returns an empty lane serving `kind` requests.
+    const fn new(kind: StateRangeLaneKind) -> Self {
+        Self { kind, tasks: Vec::new(), queue: VecDeque::new(), queue_timeout: None }
+    }
+
+    /// Returns the most requests served at once.
+    const fn max_running(&self) -> usize {
+        match self.kind {
+            StateRangeLaneKind::Serving => MAX_CONCURRENT_STATE_RANGE_REQUESTS,
+            StateRangeLaneKind::Rewinding => MAX_CONCURRENT_STATE_RANGE_REWINDS,
+        }
+    }
+
     /// Starts `incoming` or queues it until a slot is free.
     ///
     /// A request whose peer has already gone is dropped. One that finds the queue full, or its
@@ -800,6 +866,7 @@ impl StateRangeRequests {
                 target: "net::snap",
                 peer_id=?incoming.peer_id,
                 queued=self.queue.len(),
+                lane=?self.kind,
                 "no room to queue state range request"
             );
             return incoming.reply_empty(metrics)
@@ -809,7 +876,7 @@ impl StateRangeRequests {
 
     /// Returns whether a request from `peer_id` can start now.
     fn can_start(&self, peer_id: PeerId) -> bool {
-        self.tasks.len() < MAX_CONCURRENT_STATE_RANGE_REQUESTS &&
+        self.tasks.len() < self.max_running() &&
             self.tasks.iter().all(|(running, _)| *running != peer_id)
     }
 
@@ -818,17 +885,22 @@ impl StateRangeRequests {
     where
         C: StateRangeProviderFactory + Clone + Send + 'static,
     {
-        let IncomingStateRangeRequest { peer_id, request, response, .. } = incoming;
+        let peer_id = incoming.peer_id;
+        let rewinds = self.kind == StateRangeLaneKind::Rewinding;
         let client = client.clone();
         let span = Span::current();
-        let task = tokio::task::spawn_blocking(move || {
+        let task = reth_concurrency::_async::task::spawn_blocking(move || {
             let _guard = span.enter();
-            let empty = request.empty_response();
-            let result = request.serve(&client).unwrap_or_else(|error| {
-                debug!(target: "net::snap", %error, "failed to serve state range");
-                empty
-            });
-            let _ = response.send(Ok(result));
+            let result = match incoming.request.serve(&client, rewinds) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Some(incoming),
+                Err(error) => {
+                    debug!(target: "net::snap", %error, "failed to serve state range");
+                    incoming.request.empty_response()
+                }
+            };
+            let _ = incoming.response.send(Ok(result));
+            None
         });
         self.tasks.push((peer_id, task));
     }
@@ -847,6 +919,7 @@ impl StateRangeRequests {
                 debug!(
                     target: "net::snap",
                     peer_id=?incoming.peer_id,
+                    lane=?self.kind,
                     "state range request timed out in queue"
                 );
                 incoming.reply_empty(metrics);
@@ -856,11 +929,18 @@ impl StateRangeRequests {
 
     /// Frees the slots of finished tasks and starts queued requests, oldest first, in their place.
     ///
-    /// Registers `cx` to be woken when a task finishes or the oldest queued request times out.
-    fn poll<C>(&mut self, cx: &mut Context<'_>, client: &C, metrics: &EthRequestHandlerMetrics)
+    /// Returns the requests whose tasks found they need a trie rewind, and registers `cx` to be
+    /// woken when a task finishes or the oldest queued request times out.
+    fn poll<C>(
+        &mut self,
+        cx: &mut Context<'_>,
+        client: &C,
+        metrics: &EthRequestHandlerMetrics,
+    ) -> Vec<IncomingStateRangeRequest>
     where
         C: StateRangeProviderFactory + Clone + Send + 'static,
     {
+        let mut to_rewind = Vec::new();
         // Runs again after starting queued requests so that their tasks wake this context, and
         // after the queue timeout fires so that it is armed for the next request.
         loop {
@@ -868,8 +948,11 @@ impl StateRangeRequests {
             self.tasks.retain_mut(|(_, task)| match Pin::new(task).poll(cx) {
                 Poll::Pending => true,
                 Poll::Ready(result) => {
-                    if let Err(error) = result {
-                        error!(target: "net::snap", %error, "state range task failed");
+                    match result {
+                        Ok(incoming) => to_rewind.extend(incoming),
+                        Err(error) => {
+                            error!(target: "net::snap", %error, "state range task failed")
+                        }
                     }
                     false
                 }
@@ -877,8 +960,7 @@ impl StateRangeRequests {
 
             let mut spawned = false;
             let mut index = 0;
-            while index < self.queue.len() && self.tasks.len() < MAX_CONCURRENT_STATE_RANGE_REQUESTS
-            {
+            while index < self.queue.len() && self.tasks.len() < self.max_running() {
                 // A peer with a request still running keeps its place and is passed over.
                 if !self.can_start(self.queue[index].peer_id) {
                     index += 1;
@@ -888,22 +970,32 @@ impl StateRangeRequests {
                 }
             }
             if !spawned && !self.poll_queue_timeout(cx) {
-                break
+                return to_rewind
             }
         }
     }
 
     /// Arms the timeout of the oldest queued request, returning whether it already fired.
     fn poll_queue_timeout(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(oldest) = self.queue.front() else {
+        // The rewinding lane queues requests as serving tasks hand them back, not as they arrived.
+        let Some(oldest) = self.queue.iter().map(|queued| queued.received).min() else {
             self.queue_timeout = None;
             return false
         };
-        let deadline = oldest.received + STATE_RANGE_REQUEST_QUEUE_TIMEOUT;
+        let deadline = oldest + STATE_RANGE_REQUEST_QUEUE_TIMEOUT;
         let timeout = self.queue_timeout.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
         timeout.as_mut().reset(deadline);
         timeout.as_mut().poll(cx).is_ready()
     }
+}
+
+/// What a [`StateRangeLane`] serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateRangeLaneKind {
+    /// Requests for any root; a task hands back a request that needs a trie rewind.
+    Serving,
+    /// Requests that rewind the trie.
+    Rewinding,
 }
 
 /// A `snap/2` range request waiting for, or holding, a serving slot.
@@ -954,36 +1046,48 @@ impl StateRangeRequest {
         }
     }
 
-    /// Serves the range from `client`.
-    fn serve(self, client: &impl StateRangeProviderFactory) -> ProviderResult<SnapResponse> {
-        match self {
+    /// Serves the range from `client`, or returns `None` if its root's trie reverts aren't cached
+    /// and `rewinds` is unset.
+    fn serve(
+        &self,
+        client: &impl StateRangeProviderFactory,
+        rewinds: bool,
+    ) -> ProviderResult<Option<SnapResponse>> {
+        let root_hash = match self {
+            Self::Account(req) => req.root_hash,
+            // With no account to read, the response is empty whatever the root.
+            Self::Storage(req) if req.account_hashes.is_empty() => {
+                return Ok(Some(self.empty_response()))
+            }
+            Self::Storage(req) => req.root_hash,
+        };
+        let Some(mut state) = client.state_range_provider(root_hash)? else {
+            return Ok(Some(self.empty_response()))
+        };
+        if !rewinds && !state.pin_cached_trie_reverts()? {
+            return Ok(None)
+        }
+        Ok(Some(match self {
             Self::Account(req) => {
-                Self::serve_account_range(client, req).map(SnapResponse::AccountRange)
+                SnapResponse::AccountRange(Self::serve_account_range(&*state, req)?)
             }
             Self::Storage(req) => {
-                Self::serve_storage_ranges(client, req).map(SnapResponse::StorageRanges)
+                SnapResponse::StorageRanges(Self::serve_storage_ranges(&*state, req)?)
             }
-        }
+        }))
     }
 
-    /// Serves a `GetAccountRange` request via [`StateRangeProviderFactory`].
+    /// Serves a `GetAccountRange` request from `state`.
     ///
     /// Fails the request if a storage root or proof becomes unavailable after the range lookup.
     /// Proves the boundary between `starting_hash` and the last returned account, per snap/2's
     /// boundary-proof requirement, unless the range is a zero-origin range that exhausted the
     /// trie, in which case no proof is needed.
     fn serve_account_range(
-        client: &impl StateRangeProviderFactory,
-        req: GetAccountRangeMessage,
+        state: &dyn StateRangeProvider,
+        req: &GetAccountRangeMessage,
     ) -> ProviderResult<AccountRangeMessage> {
-        let empty = AccountRangeMessage {
-            request_id: req.request_id,
-            accounts: Vec::new(),
-            proof: Vec::new(),
-        };
-
         let response_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);
-        let Some(state) = client.state_range_provider(req.root_hash)? else { return Ok(empty) };
         let RangeResponse { items: accounts, end } =
             state.account_range(req.starting_hash, req.limit_hash, response_bytes)?;
 
@@ -1006,25 +1110,27 @@ impl StateRangeRequest {
         Ok(AccountRangeMessage { request_id: req.request_id, accounts: account_data, proof })
     }
 
-    /// Serves a `GetStorageRanges` request via [`StateRangeProviderFactory`].
+    /// Serves a `GetStorageRanges` request from `state`.
     ///
     /// `starting_hash`/`limit_hash` apply only to the first account. An account unavailable at
     /// this root makes the whole response empty, rather than skipping it and shifting later
     /// accounts' positions. A proof stops the response at the first account that isn't a
-    /// complete, zero-origin range.
+    /// complete, zero-origin range. A repeated account reuses its earlier range instead of being
+    /// looked up again.
     fn serve_storage_ranges(
-        client: &impl StateRangeProviderFactory,
-        req: GetStorageRangesMessage,
+        state: &dyn StateRangeProvider,
+        req: &GetStorageRangesMessage,
     ) -> ProviderResult<StorageRangesMessage> {
         let empty = StorageRangesMessage {
             request_id: req.request_id,
             slots: Vec::new(),
             proof: Vec::new(),
         };
-        let Some(state) = client.state_range_provider(req.root_hash)? else { return Ok(empty) };
         let mut slots: Vec<Vec<StorageData>> = Vec::new();
         let mut proof = Vec::new();
         let mut remaining_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);
+        // Position of each account's range in `slots`.
+        let mut served = B256Map::<usize>::default();
 
         for (i, &hashed_address) in
             req.account_hashes.iter().take(MAX_STORAGE_RANGE_ACCOUNTS_SERVE).enumerate()
@@ -1033,6 +1139,17 @@ impl StateRangeRequest {
             // gets served; worst case is a lookup per account, bounded by the take() above.
             if remaining_bytes == 0 && slots.iter().any(|range| !range.is_empty()) {
                 break
+            }
+            // A range that needs a proof ends the response, so every earlier range is a
+            // zero-origin range that exhausted the trie and serves a repeat of its account
+            // without scanning it again. A lookup would only charge for the slots it returns.
+            if let Some(&index) = served.get(&hashed_address) {
+                let Some(rest) = remaining_bytes.checked_sub(slots[index].len() * 64) else {
+                    break
+                };
+                remaining_bytes = rest;
+                slots.push(slots[index].clone());
+                continue
             }
             let (origin, limit) = if i == 0 {
                 (
@@ -1051,6 +1168,7 @@ impl StateRangeRequest {
             remaining_bytes = remaining_bytes.saturating_sub(account_slots.len() * 64);
             let last = account_slots.last().map(|(hash, _)| *hash);
             let needs_proof = !origin.is_zero() || end != RangeEnd::Exhausted;
+            served.insert(hashed_address, slots.len());
             slots.push(
                 account_slots
                     .into_iter()
@@ -1297,84 +1415,85 @@ mod tests {
     #[test_case(Some(TransactionOrigin::External), true, PeerKind::Basic, false; "tx gossip disabled")]
     #[test_case(Some(TransactionOrigin::External), false, PeerKind::Trusted, true; "trusted peer, trusted policy")]
     #[test_case(Some(TransactionOrigin::External), false, PeerKind::Static, false; "untrusted peer, trusted policy")]
-    #[tokio::test]
-    async fn builder_request_handler_serves_cells_from_the_pool(
+    fn builder_request_handler_serves_cells_from_the_pool(
         origin: Option<TransactionOrigin>,
         disable_tx_gossip: bool,
         peer_kind: PeerKind,
         served: bool,
     ) {
-        let pool = testing_pool();
-        let tx = MockTransaction::eip4844();
-        let hash = *tx.get_hash();
-        if let Some(origin) = origin {
-            pool.add_transaction(origin, tx).await.unwrap();
-        }
-        // Replaces the mock's empty sidecar with cells that can be served.
-        let blob_store = pool.blob_store();
-        blob_store.delete(hash).unwrap();
-        blob_store.insert_cells(hash, blob_tx_without_blobs(1).1).unwrap();
+        reth_concurrency::sync::Runtime::new().run_async(move || async move {
+            let pool = testing_pool();
+            let tx = MockTransaction::eip4844();
+            let hash = *tx.get_hash();
+            if let Some(origin) = origin {
+                pool.add_transaction(origin, tx).await.unwrap();
+            }
+            // Replaces the mock's empty sidecar with cells that can be served.
+            let blob_store = pool.blob_store();
+            blob_store.delete(hash).unwrap();
+            blob_store.insert_cells(hash, blob_tx_without_blobs(1).1).unwrap();
 
-        let config = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
-            .listener_port(0)
-            .disable_discovery()
-            .disable_tx_gossip(disable_tx_gossip)
-            .build(NoopProvider::default());
-        // Basic peers stand for the default policy, other kinds for the trusted one.
-        let policy = if peer_kind == PeerKind::Basic {
-            TransactionPropagationKind::All
-        } else {
-            TransactionPropagationKind::Trusted
-        };
-        // Mapping the transactions manager keeps its pool's cells.
-        let (_, mut transactions, handler) = NetworkManager::new(config)
-            .await
-            .unwrap()
-            .into_builder()
-            .transactions_with_policy(pool, Default::default(), policy)
-            .map_transactions(std::convert::identity)
-            .request_handler(NoopProvider::default())
-            .split();
-        let peer_id = PeerId::random();
-        let info = SessionInfo {
-            peer_id,
-            remote_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            client_version: Arc::from(""),
-            capabilities: Arc::new(Vec::new().into()),
-            status: Arc::new(Default::default()),
-            version: EthVersion::Eth72,
-            peer_kind,
-        };
-        let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
-        transactions
-            .on_network_event(NetworkEvent::ActivePeerSession { info: info.clone(), messages });
-        let request =
-            GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
-        let (response, rx) = oneshot::channel();
-        handler.on_cells_request(peer_id, request.clone(), response);
-        let expected = if served { vec![hash] } else { Vec::new() };
-        assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
+            let config = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
+                .listener_port(0)
+                .disable_discovery()
+                .disable_tx_gossip(disable_tx_gossip)
+                .build(NoopProvider::default());
+            // Basic peers stand for the default policy, other kinds for the trusted one.
+            let policy = if peer_kind == PeerKind::Basic {
+                TransactionPropagationKind::All
+            } else {
+                TransactionPropagationKind::Trusted
+            };
+            // Mapping the transactions manager keeps its pool's cells.
+            let (_, mut transactions, handler) = NetworkManager::new(config)
+                .await
+                .unwrap()
+                .into_builder()
+                .transactions_with_policy(pool, Default::default(), policy)
+                .map_transactions(std::convert::identity)
+                .request_handler(NoopProvider::default())
+                .split();
+            let peer_id = PeerId::random();
+            let info = SessionInfo {
+                peer_id,
+                remote_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                client_version: Arc::from(""),
+                capabilities: Arc::new(Vec::new().into()),
+                status: Arc::new(Default::default()),
+                version: EthVersion::Eth72,
+                peer_kind,
+            };
+            let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+            transactions
+                .on_network_event(NetworkEvent::ActivePeerSession { info: info.clone(), messages });
+            let request =
+                GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request.clone(), response);
+            let expected = if served { vec![hash] } else { Vec::new() };
+            assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
 
-        // A reconnect as a peer the policy denies drops the grant, though the close was missed.
-        let info = SessionInfo { peer_kind: PeerKind::Static, ..info };
-        let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
-        transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
-        let (response, rx) = oneshot::channel();
-        handler.on_cells_request(peer_id, request.clone(), response);
-        let served = served && policy == TransactionPropagationKind::All;
-        assert_eq!(rx.await.unwrap().unwrap().hashes.is_empty(), !served);
+            // A reconnect as a peer the policy denies drops the grant, though the close was missed.
+            let info = SessionInfo { peer_kind: PeerKind::Static, ..info };
+            let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+            transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request.clone(), response);
+            let served = served && policy == TransactionPropagationKind::All;
+            assert_eq!(rx.await.unwrap().unwrap().hashes.is_empty(), !served);
 
-        // A closed session is no longer served.
-        transactions.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
-            peer_id,
-            reason: None,
-        }));
-        let (response, rx) = oneshot::channel();
-        handler.on_cells_request(peer_id, request, response);
-        assert!(rx.await.unwrap().unwrap().hashes.is_empty());
+            // A closed session is no longer served.
+            transactions.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
+                peer_id,
+                reason: None,
+            }));
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request, response);
+            assert!(rx.await.unwrap().unwrap().hashes.is_empty());
+        });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_blob_store_lookups() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1399,7 +1518,7 @@ mod tests {
 
     #[test_case(B128::ZERO, 0; "empty_mask")]
     #[test_case(B128::from(1u128.to_le_bytes()), 1; "duplicate_hashes")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_skips_work_that_adds_no_cells(mask: B128, lookups: usize) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1421,7 +1540,7 @@ mod tests {
         assert_eq!(get_cells_calls.load(Ordering::Relaxed), lookups);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_served_blobs() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1456,7 +1575,7 @@ mod tests {
     #[test_case(63)]
     #[test_case(64)]
     #[test_case(127)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_uses_little_endian_wire_mask(index: u32) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let numeric_mask = 1u128 << index;
@@ -1484,7 +1603,7 @@ mod tests {
         assert_eq!(Cells::decode(&mut encoded.as_slice()).unwrap(), cells);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_cells_rebuilds_table_after_omissions() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let hashes = (0..5).map(B256::repeat_byte).collect::<Vec<_>>();
@@ -1517,7 +1636,7 @@ mod tests {
         assert_eq!(cells.validate_response(&request), Ok(()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_empty_response_preserves_form() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1541,7 +1660,7 @@ mod tests {
 
     #[test_case(1; "invalid_identifier")]
     #[test_case(0; "uniform_indexed_request")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_indexed_request_performs_no_lookups(id: u8) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1561,7 +1680,7 @@ mod tests {
 
     #[test_case(false)]
     #[test_case(true)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cells_forms_share_response_limit(indexed: bool) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1596,7 +1715,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_node_data_responds_with_empty_payload() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1653,7 +1772,7 @@ mod tests {
         }),
         SnapResponse::ByteCodes(ByteCodesMessage { request_id: 3, codes: Vec::new() }); "bytecodes"
     )]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_provider_errors(
         request: SnapProtocolMessage,
         expected: SnapResponse,
@@ -1668,7 +1787,7 @@ mod tests {
         assert_eq!(rx.await.unwrap(), Ok(expected));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unavailable_snap_state_returns_empty_response() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
@@ -1714,28 +1833,32 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn busy_state_range_request_waits_for_a_slot() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         // Every slot is taken, and the requesting peer holds the one that finishes on `release`.
         let peer_id = PeerId::default();
         let (release, released) = oneshot::channel::<()>();
-        handler.state_range_requests.tasks.push((
+        handler.state_range_requests.serving.tasks.push((
             peer_id,
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 let _ = released.await;
+                None
             }),
         ));
         let busy_peer = PeerId::repeat_byte(1);
         for peer in std::iter::once(busy_peer).chain((2..).map(PeerId::repeat_byte)) {
-            if handler.state_range_requests.tasks.len() == MAX_CONCURRENT_STATE_RANGE_REQUESTS {
+            if handler.state_range_requests.serving.tasks.len() ==
+                MAX_CONCURRENT_STATE_RANGE_REQUESTS
+            {
                 break
             }
             handler
                 .state_range_requests
+                .serving
                 .tasks
-                .push((peer, tokio::spawn(futures::future::pending())));
+                .push((peer, reth_concurrency::_async::spawn(futures::future::pending())));
         }
         // A peer whose request keeps running is queued first, and must be passed over.
         let (response, mut passed_over) = oneshot::channel();
@@ -1743,7 +1866,7 @@ mod tests {
         let (response, mut rx) = oneshot::channel();
         handler.on_snap_request(peer_id, account_range_request(), response);
 
-        assert_eq!(handler.state_range_requests.queue.len(), 2);
+        assert_eq!(handler.state_range_requests.serving.queue.len(), 2);
         assert_eq!(provider.snap_state_range_resolutions(), 0);
 
         release.send(()).unwrap();
@@ -1753,7 +1876,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let started = Instant::now();
         let mut served = None;
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1761,7 +1884,8 @@ mod tests {
                     served = rx.try_recv().ok();
                 }
                 if served.is_some() &&
-                    state_range_requests.tasks.len() < MAX_CONCURRENT_STATE_RANGE_REQUESTS
+                    state_range_requests.serving.tasks.len() <
+                        MAX_CONCURRENT_STATE_RANGE_REQUESTS
                 {
                     Poll::Ready(())
                 } else {
@@ -1775,19 +1899,248 @@ mod tests {
         assert!(started.elapsed() < wait, "task started from the queue must wake the poller");
         assert_eq!(served, Some(Ok(empty_account_range())));
         assert_eq!(provider.snap_state_range_resolutions(), 1);
-        assert_eq!(handler.state_range_requests.queue.len(), 1);
+        assert_eq!(handler.state_range_requests.serving.queue.len(), 1);
         assert_eq!(passed_over.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn uncached_state_range_requests_leave_the_serving_slots() {
+        let provider = MockEthProvider::default();
+        let hash = B256::repeat_byte(0x01);
+        provider.set_snap_account_range(vec![(hash, Account::default())], RangeEnd::Exhausted);
+        provider.set_snap_storage_root(hash, EMPTY_ROOT_HASH);
+        let old_root = B256::repeat_byte(0xa1);
+        provider.set_snap_state_uncached(old_root);
+        let mut handler = snap_handler(provider);
+        // A rewind is already running, so uncached old-root requests wait for it.
+        let hold_rewinding_lane = |handler: &mut EthRequestHandler<_>| {
+            let (release, released) = oneshot::channel::<()>();
+            handler.state_range_requests.rewinding.tasks.push((
+                PeerId::repeat_byte(0xff),
+                reth_concurrency::_async::spawn(async move {
+                    let _ = released.await;
+                    None
+                }),
+            ));
+            release
+        };
+        let release = hold_rewinding_lane(&mut handler);
+        let request = |root_hash| {
+            SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+                request_id: 1,
+                root_hash,
+                starting_hash: B256::ZERO,
+                limit_hash: B256::repeat_byte(0xff),
+                response_bytes: SOFT_RESPONSE_LIMIT as u64,
+            })
+        };
+        // Old-root requests take every serving slot first, then a recent-root request and an
+        // old-root request for no account queue.
+        let mut old = Vec::new();
+        for byte in 1..=MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
+            let (response, rx) = oneshot::channel();
+            handler.on_snap_request(PeerId::repeat_byte(byte), request(old_root), response);
+            old.push(rx);
+        }
+        let (response, mut recent) = oneshot::channel();
+        handler.on_snap_request(PeerId::repeat_byte(0x80), request(B256::ZERO), response);
+        let (response, mut no_account) = oneshot::channel();
+        handler.on_snap_request(
+            PeerId::repeat_byte(0x81),
+            SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
+                request_id: 2,
+                root_hash: old_root,
+                account_hashes: Vec::new(),
+                starting_hash: B256::ZERO.into(),
+                limit_hash: B256::repeat_byte(0xff).into(),
+                response_bytes: SOFT_RESPONSE_LIMIT as u64,
+            }),
+            response,
+        );
+
+        // Both are served while the old roots wait for the running rewind.
+        let (mut recent_response, mut no_account_response) = (None, None);
+        reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let _ = Pin::new(&mut handler).poll(cx);
+                if recent_response.is_none() &&
+                    let Poll::Ready(response) = Pin::new(&mut recent).poll(cx)
+                {
+                    recent_response = Some(response);
+                }
+                if no_account_response.is_none() &&
+                    let Poll::Ready(response) = Pin::new(&mut no_account).poll(cx)
+                {
+                    no_account_response = Some(response);
+                }
+                if recent_response.is_some() &&
+                    no_account_response.is_some() &&
+                    handler.state_range_requests.rewinding.queue.len() ==
+                        MAX_CONCURRENT_STATE_RANGE_REQUESTS
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("recent root must be served while old roots wait");
+        assert_eq!(
+            no_account_response.unwrap(),
+            Ok(Ok(SnapResponse::StorageRanges(StorageRangesMessage {
+                request_id: 2,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            })))
+        );
+        assert!(old.iter_mut().all(|rx| rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)));
+
+        // Then the old roots are served in turn.
+        release.send(()).unwrap();
+        let mut old = std::pin::pin!(futures::future::join_all(old));
+        let mut responses = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let _ = Pin::new(&mut handler).poll(cx);
+                old.as_mut().poll(cx)
+            }),
+        )
+        .await
+        .expect("old roots must be served once the rewind finishes");
+
+        // Their reverts are now cached, so the old root is served while another rewind runs.
+        let _release = hold_rewinding_lane(&mut handler);
+        let (response, mut cached) = oneshot::channel();
+        handler.on_snap_request(PeerId::repeat_byte(0x82), request(old_root), response);
+        responses.push(
+            reth_concurrency::_async::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    let _ = Pin::new(&mut handler).poll(cx);
+                    Pin::new(&mut cached).poll(cx)
+                }),
+            )
+            .await
+            .expect("cached old root must be served while a rewind runs"),
+        );
+        responses.push(recent_response.unwrap());
+        for response in responses {
+            let Ok(Ok(SnapResponse::AccountRange(range))) = response else {
+                panic!("expected an account range, got {response:?}")
+            };
+            assert_eq!(range.accounts.len(), 1);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn moved_state_range_requests_see_rewinds_finished_since_the_last_poll() {
+        let provider = MockEthProvider::default();
+        provider.set_snap_account_range(
+            vec![(B256::repeat_byte(0x01), Account::default())],
+            RangeEnd::Exhausted,
+        );
+        let old_root = B256::repeat_byte(0xa1);
+        provider.set_snap_state_uncached(old_root);
+        let mut handler = snap_handler(provider);
+        // A rewind finished after the last poll, and the rewinding queue is full.
+        let finished = reth_concurrency::_async::spawn(async { None });
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        handler.state_range_requests.rewinding.tasks.push((PeerId::repeat_byte(0xff), finished));
+        let _queued = (0..MAX_QUEUED_STATE_RANGE_REQUESTS as u8)
+            .map(|byte| {
+                let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
+                    unreachable!("fixture is an account range request")
+                };
+                let (response, rx) = oneshot::channel();
+                handler.state_range_requests.rewinding.queue.push_back(IncomingStateRangeRequest {
+                    peer_id: PeerId::repeat_byte(0x40 + byte),
+                    request: StateRangeRequest::Account(request),
+                    response,
+                    received: Instant::now(),
+                });
+                rx
+            })
+            .collect::<Vec<_>>();
+        // An old-root request is handed back by its serving task before the handler polls again.
+        let SnapProtocolMessage::GetAccountRange(mut request) = account_range_request() else {
+            unreachable!("fixture is an account range request")
+        };
+        request.root_hash = old_root;
+        let (response, mut moved) = oneshot::channel();
+        handler.on_snap_request(
+            PeerId::repeat_byte(0x01),
+            SnapProtocolMessage::GetAccountRange(request),
+            response,
+        );
+        while !handler.state_range_requests.serving.tasks[0].1.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
+        std::future::poll_fn(|cx| {
+            state_range_requests.poll(cx, client, metrics);
+            Poll::Ready(())
+        })
+        .await;
+
+        // The finished rewind's slot took the oldest queued request, leaving room for this one,
+        // which is queued or, if the lane drained meanwhile, served, but never turned away.
+        if let Ok(response) = moved.try_recv() {
+            let Ok(SnapResponse::AccountRange(range)) = response else {
+                panic!("expected an account range, got {response:?}")
+            };
+            assert_eq!(range.accounts.len(), 1);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn rewinding_queue_times_out_its_oldest_request() {
+        let mut handler = snap_handler(MockEthProvider::default());
+        handler.state_range_requests.rewinding.tasks.push((
+            PeerId::repeat_byte(0xff),
+            reth_concurrency::_async::spawn(futures::future::pending()),
+        ));
+        // Requests join this queue as serving tasks hand them back, so an older one can be behind.
+        let older = Instant::now();
+        let _receivers =
+            [(0x01, older + Duration::from_millis(100)), (0x02, older)].map(|(byte, received)| {
+                let SnapProtocolMessage::GetAccountRange(request) = account_range_request() else {
+                    unreachable!("fixture is an account range request")
+                };
+                let (response, rx) = oneshot::channel();
+                handler.state_range_requests.rewinding.queue.push_back(IncomingStateRangeRequest {
+                    peer_id: PeerId::repeat_byte(byte),
+                    request: StateRangeRequest::Account(request),
+                    response,
+                    received,
+                });
+                rx
+            });
+
+        let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
+        std::future::poll_fn(|cx| {
+            state_range_requests.poll(cx, client, metrics);
+            Poll::Ready(())
+        })
+        .await;
+
+        let timeout = handler.state_range_requests.rewinding.queue_timeout.as_ref().unwrap();
+        assert_eq!(timeout.deadline(), older + STATE_RANGE_REQUEST_QUEUE_TIMEOUT);
+    }
+
+    #[reth_concurrency::test]
     async fn stale_queued_state_range_requests_are_not_served() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.serving.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         // One peer goes away while its request is queued.
         let (response, gone) = oneshot::channel();
@@ -1798,7 +2151,7 @@ mod tests {
             unreachable!("fixture is an account range request")
         };
         let (response, mut expired) = oneshot::channel();
-        handler.state_range_requests.queue.push_back(IncomingStateRangeRequest {
+        handler.state_range_requests.serving.queue.push_back(IncomingStateRangeRequest {
             peer_id: PeerId::repeat_byte(0x81),
             request: StateRangeRequest::Account(request),
             response,
@@ -1811,7 +2164,7 @@ mod tests {
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
         let wait = Duration::from_secs(5);
         let started = Instant::now();
-        let answer = tokio::time::timeout(
+        let answer = reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1823,11 +2176,11 @@ mod tests {
 
         assert!(started.elapsed() < wait, "queue timeout must wake the poller");
         assert_eq!(answer.unwrap(), Ok(empty_account_range()));
-        assert!(handler.state_range_requests.queue.is_empty());
+        assert!(handler.state_range_requests.serving.queue.is_empty());
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_state_range_request_sees_slots_freed_since_the_last_poll() {
         let provider = MockEthProvider::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(1);
@@ -1835,20 +2188,20 @@ mod tests {
         handler.incoming_requests = ReceiverStream::new(incoming_rx);
         // The peer's task finished after the last poll, and it has another request queued.
         let peer_id = PeerId::default();
-        let finished = tokio::spawn(async {});
+        let finished = reth_concurrency::_async::spawn(async { None });
         while !finished.is_finished() {
             tokio::task::yield_now().await;
         }
-        handler.state_range_requests.tasks.push((peer_id, finished));
+        handler.state_range_requests.serving.tasks.push((peer_id, finished));
         for byte in 1..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.serving.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let (response, _queued) = oneshot::channel();
         handler.on_snap_request(peer_id, account_range_request(), response);
-        assert_eq!(handler.state_range_requests.queue.len(), 1);
+        assert_eq!(handler.state_range_requests.serving.queue.len(), 1);
 
         // Its next request arrives before the handler has noticed the finished task.
         let (response, mut rx) = oneshot::channel();
@@ -1860,7 +2213,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
@@ -1876,15 +2229,15 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn overflowing_state_range_requests_return_empty_responses() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.serving.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let queued_peer = |index: usize| PeerId::repeat_byte(0x80 + index as u8);
         let (response, queued) = oneshot::channel();
@@ -1913,7 +2266,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn state_range_request_from_gone_peer_is_dropped() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
@@ -1921,23 +2274,23 @@ mod tests {
 
         handler.on_snap_request(PeerId::default(), account_range_request(), response);
 
-        assert!(handler.state_range_requests.tasks.is_empty());
+        assert!(handler.state_range_requests.serving.tasks.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn finished_state_range_request_frees_its_peer_slot() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
 
         handler.on_snap_request(PeerId::default(), account_range_request(), response);
 
-        assert_eq!(handler.state_range_requests.tasks.len(), 1);
+        assert_eq!(handler.state_range_requests.serving.tasks.len(), 1);
         rx.await.unwrap().unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
-                if handler.state_range_requests.tasks.is_empty() {
+                if handler.state_range_requests.serving.tasks.is_empty() {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -1948,7 +2301,7 @@ mod tests {
         .expect("finished state range task must free its peer slot");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_inconsistent_provider_results() {
         let missing_storage_root = MockEthProvider::default();
         missing_storage_root
@@ -1998,7 +2351,11 @@ mod tests {
             (missing_storage_root, account_request(), empty_accounts.clone()),
             (missing_account_proof, account_request(), empty_accounts),
             (missing_storage_proof, storage_request(vec![B256::ZERO]), empty_storage.clone()),
-            (storage_disappears, storage_request(vec![B256::ZERO, B256::ZERO]), empty_storage),
+            (
+                storage_disappears,
+                storage_request(vec![B256::ZERO, B256::repeat_byte(0x01)]),
+                empty_storage,
+            ),
         ];
 
         for (provider, request, expected) in cases {
@@ -2010,7 +2367,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[allow(clippy::needless_update)]
     async fn snap_account_range_response_encodes_accounts_and_proof() {
         let provider = MockEthProvider::default();
@@ -2080,7 +2437,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_account_range_response_skips_proof_for_exhausted_zero_origin_range() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2116,7 +2473,7 @@ mod tests {
         assert!(proof.is_empty(), "a zero-origin, exhausted range must not carry a boundary proof");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_range_response_encodes_values_and_proof() {
         let provider = MockEthProvider::default();
         let first_hash = B256::repeat_byte(0x01);
@@ -2159,7 +2516,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_only_bound_the_first_account() {
         let provider = MockEthProvider::default();
         provider.push_snap_storage_range(Vec::new(), RangeEnd::Exhausted);
@@ -2202,7 +2559,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_byte_codes_response_preserves_found_code_order() {
         let provider = MockEthProvider::default();
         let code = Bytes::from_static(&[0x60, 0x00]);
@@ -2239,7 +2596,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_limit_account_lookups() {
         let provider = MockEthProvider::default();
         for _ in 0..=MAX_STORAGE_RANGE_ACCOUNTS_SERVE {
@@ -2252,7 +2609,9 @@ mod tests {
             SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
                 request_id: 4,
                 root_hash: B256::ZERO,
-                account_hashes: vec![B256::ZERO; MAX_STORAGE_RANGE_ACCOUNTS_SERVE + 1],
+                account_hashes: (0..=MAX_STORAGE_RANGE_ACCOUNTS_SERVE)
+                    .map(|i| B256::from(U256::from(i)))
+                    .collect(),
                 starting_hash: B256::ZERO.into(),
                 limit_hash: B256::repeat_byte(0xff).into(),
                 response_bytes: SOFT_RESPONSE_LIMIT as u64,
@@ -2272,7 +2631,74 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn snap_storage_ranges_reuse_repeated_accounts() {
+        let provider = MockEthProvider::default();
+        let empty_account = B256::repeat_byte(0x01);
+        let slot_account = B256::repeat_byte(0x02);
+        let slot = (B256::repeat_byte(0x03), U256::ONE);
+        let served_slot = StorageData::from_value(slot.0, slot.1);
+        let limit = B256::repeat_byte(0xff);
+
+        // A repeat reuses the earlier range, a later account is still served, and a repeat that
+        // no longer fits the byte budget ends the response.
+        for (account_hashes, response_bytes, lookups, expected) in [
+            (
+                vec![empty_account; MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account)],
+                vec![Vec::new(); MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+            ),
+            (
+                vec![empty_account, empty_account, slot_account],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account), (vec![slot], slot_account)],
+                vec![Vec::new(), Vec::new(), vec![served_slot.clone()]],
+            ),
+            (
+                vec![slot_account; 3],
+                160,
+                vec![(vec![slot], slot_account)],
+                vec![vec![served_slot]; 2],
+            ),
+        ] {
+            let before = provider.snap_storage_range_requests().len();
+            for (slots, _) in &lookups {
+                provider.push_snap_storage_range(slots.clone(), RangeEnd::Exhausted);
+            }
+            let mut handler = snap_handler(provider.clone());
+            let (response, rx) = oneshot::channel();
+            handler.on_snap_request(
+                PeerId::default(),
+                SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
+                    request_id: 5,
+                    root_hash: B256::ZERO,
+                    account_hashes,
+                    starting_hash: B256::ZERO.into(),
+                    limit_hash: limit.into(),
+                    response_bytes: response_bytes as u64,
+                }),
+                response,
+            );
+            assert_eq!(
+                rx.await.unwrap(),
+                Ok(SnapResponse::StorageRanges(StorageRangesMessage {
+                    request_id: 5,
+                    slots: expected,
+                    proof: Vec::new(),
+                }))
+            );
+            assert_eq!(
+                provider.snap_storage_range_requests()[before..],
+                lookups
+                    .iter()
+                    .map(|&(_, account)| (account, B256::ZERO, limit, response_bytes))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn snap_storage_range_proves_finite_limit_from_zero_origin() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2307,7 +2733,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_are_entirely_empty_when_an_account_is_missing() {
         let provider = MockEthProvider::default();
         provider.push_missing_snap_storage_account();
@@ -2387,7 +2813,7 @@ mod tests {
         rx.await.unwrap().unwrap()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         // The block crosses the soft limit but fits within the message, so it is served whole.
@@ -2403,7 +2829,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_last_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(1024); 160];
@@ -2421,7 +2847,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_omits_block_whose_first_receipt_overflows_the_message() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(SOFT_RESPONSE_LIMIT - 1024)];
@@ -2436,7 +2862,7 @@ mod tests {
         assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: vec![first] });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_partial_block_over_message_limit() {
         let provider = MockEthProvider::default();
         // Together the receipts overflow the 10 MiB message, so the block is split across
@@ -2462,7 +2888,7 @@ mod tests {
     #[test_case(1, 0; "continuation receipt at hard limit")]
     #[test_case(0, 1; "first receipt framing exceeds hard limit")]
     #[test_case(1, 1; "continuation receipt framing exceeds hard limit")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_enforces_framed_response_limit(first_receipt_index: u64, excess: usize) {
         // Measure the actual wire encoding with the largest request ID. At these sizes, changing
         // the log data length does not change the width of any RLP length prefix.

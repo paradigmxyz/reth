@@ -7,9 +7,10 @@ use alloy_primitives::{
 };
 use itertools::Itertools;
 use metrics::Label;
-use parking_lot::Mutex;
 use reth_chain_state::ExecutedBlock;
-use reth_concurrency::sync::rayon::prelude::*;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::Mutex, rayon::prelude::*};
 use reth_db_api::{
     database_metrics::DatabaseMetrics,
     models::{
@@ -19,7 +20,9 @@ use reth_db_api::{
     table::{Compress, Decode, Decompress, Encode, Table},
     tables, BlockNumberList, DatabaseError,
 };
-use reth_primitives_traits::{BlockBody as _, FastInstant as Instant};
+use reth_primitives_traits::BlockBody as _;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
 use reth_prune_types::PruneMode;
 use reth_storage_errors::{
     db::{DatabaseErrorInfo, DatabaseWriteError, DatabaseWriteOperation, LogLevel},
@@ -226,6 +229,8 @@ impl RocksDBBuilder {
         let table_options = Self::default_table_options(cache);
 
         let mut options = Options::default();
+        #[cfg(all(feature = "fuzz", dst))]
+        super::execution::configure(&mut options);
         options.set_block_based_table_factory(&table_options);
         options.create_if_missing(true);
         options.create_missing_column_families(true);
@@ -3248,6 +3253,29 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::thread;
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[reth_concurrency::test]
+    fn rocksdb_dst_provider_shutdown() {
+        let dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
+        let other = provider.clone();
+        let hash = B256::repeat_byte(1);
+        let writer = thread::spawn(move || {
+            let tx = other.tx();
+            tx.put::<tables::TransactionHashNumbers>(hash, &42).unwrap();
+            tx.commit().unwrap();
+        });
+        provider.flush_and_compact().unwrap();
+        writer.join().unwrap();
+        drop(provider);
+
+        let reopened = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
+        assert_eq!(reopened.get::<tables::TransactionHashNumbers>(hash).unwrap(), Some(42));
+    }
+
     /// Number of deleted keys `RocksDB` skipped on this thread while running `f`.
     fn deleted_keys_skipped<R>(f: impl FnOnce() -> R) -> (R, u64) {
         set_perf_stats(PerfStatsLevel::EnableCount);
@@ -3269,7 +3297,7 @@ mod tests {
     /// deleted history of every address after it. This happens when an unwind (or the startup
     /// heal) removes the history of a large state import: each address's shards are looked up
     /// in turn, so an unbounded scan makes the whole unwind quadratic in the number of accounts.
-    #[test]
+    #[reth_concurrency::test]
     fn test_history_shards_lookup_skips_only_own_deleted_keys() {
         const ADDRESSES: u64 = 5_000;
 
@@ -3325,7 +3353,7 @@ mod tests {
         assert_eq!(provider.storage_history_shards(live, storage_key).unwrap().len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn max_open_files_adapts_to_file_descriptor_limit() {
         assert_eq!(max_open_files_for_limit(Some(HIGH_FILE_DESCRIPTOR_LIMIT)), KEEP_ALL_FILES_OPEN);
         assert_eq!(
@@ -3335,7 +3363,7 @@ mod tests {
         assert_eq!(max_open_files_for_limit(None), LIMITED_MAX_OPEN_FILES);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_with_default_tables_registers_required_column_families() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -3373,7 +3401,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn block_access_lists_store_large_payloads_in_blob_files() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3404,7 +3432,7 @@ mod tests {
         type Value = Vec<u8>;
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_reopens_with_unknown_column_family() {
         let temp_dir = TempDir::new().unwrap();
         let value = b"test_value".to_vec();
@@ -3421,7 +3449,7 @@ mod tests {
         assert_eq!(provider.get::<TestTable>(42).unwrap(), Some(value));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_reopens_blob_column_family_with_legacy_table_set() {
         let temp_dir = TempDir::new().unwrap();
         let bal_key =
@@ -3453,7 +3481,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_basic_operations() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -3479,7 +3507,7 @@ mod tests {
         assert_eq!(provider.get::<TestTable>(key).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_batch_operations() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3518,7 +3546,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_with_real_table() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -3554,7 +3582,7 @@ mod tests {
             );
         }
     }
-    #[test]
+    #[reth_concurrency::test]
     fn test_statistics_enabled() {
         let temp_dir = TempDir::new().unwrap();
         // Just verify that building with statistics doesn't panic
@@ -3576,7 +3604,7 @@ mod tests {
     /// Guards the statistics level: the counters must keep working, the per-operation timer
     /// histograms must stay empty. `rocksdb`'s `StatsLevel` discriminants do not line up with the
     /// levels the C API defines, so the variant name alone does not tell us what was selected.
-    #[test]
+    #[reth_concurrency::test]
     fn test_statistics_level_skips_timers() {
         let temp_dir = TempDir::new().unwrap();
         let cache = Cache::new_lru_cache(1 << 20);
@@ -3592,7 +3620,7 @@ mod tests {
         assert_eq!(options.get_histogram_data(Histogram::DbGet).count(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_data_persistence() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3610,7 +3638,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_read_your_writes() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3644,7 +3672,7 @@ mod tests {
         assert_eq!(committed_result, Some(value), "Committed data should be visible");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_rollback() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3671,7 +3699,7 @@ mod tests {
         assert_eq!(result, Some(initial_value), "Rollback should preserve original data");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_iterator() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3699,7 +3727,7 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_batch_manual_commit() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3731,7 +3759,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_first_and_last_entry() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -3755,7 +3783,7 @@ mod tests {
         assert_eq!(last, Some((20, b"value_20".to_vec())));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_owned_history_snapshot_outlives_provider() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3782,7 +3810,7 @@ mod tests {
         drop(provider);
 
         // Move the owner with populated iterator caches, then seek both forwards and backwards.
-        std::thread::spawn(move || {
+        reth_concurrency::sync::thread::spawn(move || {
             let snapshot = owned.as_snapshot();
             for (block, expected) in [
                 (400, HistoryInfo::InPlainState),
@@ -3803,7 +3831,7 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_history_snapshot_cached_and_private_iterators_keep_same_view() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3838,7 +3866,7 @@ mod tests {
         // Force another thread to use private iterators after the database has changed.
         let _accounts = snapshot.accounts_history_iter.lock();
         let _storages = snapshot.storages_history_iter.lock();
-        std::thread::scope(|scope| {
+        reth_concurrency::sync::thread::scope(|scope| {
             scope.spawn(|| check(snapshot, HistoryInfo::InChangeset(200))).join().unwrap();
         });
     }
@@ -3847,7 +3875,7 @@ mod tests {
     ///
     /// State queries reject this before the `RocksDB` lookup, so this verifies the low-level
     /// behavior directly.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_pruned_before_first_entry() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3869,7 +3897,7 @@ mod tests {
     }
 
     /// Verifies that a read-only (secondary) provider can catch up with primary writes.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_read_only_and_catch_up() {
         let temp_dir = TempDir::new().unwrap();
         let address = Address::repeat_byte(0x42);
@@ -3919,7 +3947,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InChangeset(500));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_ignores_blocks_above_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3943,7 +3971,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_mixed_shard_respects_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3963,7 +3991,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_only_stale_entries_use_fallback() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3984,7 +4012,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::MaybeInPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_shard_split_at_boundary() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4015,7 +4043,7 @@ mod tests {
         assert_eq!(sentinel_shard.len(), 1, "sentinel shard should have 1 element");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_multiple_shard_splits() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4059,7 +4087,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_storage_history_shard_split_at_boundary() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4091,7 +4119,7 @@ mod tests {
         assert_eq!(sentinel_shard.len(), 1, "sentinel shard should have 1 element");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_storage_history_multiple_shard_splits() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4136,7 +4164,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_clear_table() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4160,7 +4188,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_clear_empty_table() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4172,7 +4200,7 @@ mod tests {
         assert!(provider.first::<tables::AccountsHistory>().unwrap().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_basic() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4203,7 +4231,7 @@ mod tests {
         assert_eq!(blocks, (0..=5).collect::<Vec<_>>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_removes_all() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4226,7 +4254,7 @@ mod tests {
         assert!(result.is_none(), "Should have no data after full unwind");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_no_op() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4251,7 +4279,7 @@ mod tests {
         assert_eq!(blocks, (0..=5).collect::<Vec<_>>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_block_zero() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4277,7 +4305,7 @@ mod tests {
         assert_eq!(blocks, vec![0]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_multi_shard() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4320,7 +4348,7 @@ mod tests {
         assert_eq!(shards[1].1.iter().collect::<Vec<_>>(), (51..=75).collect::<Vec<_>>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_account_history_to_multi_shard_boundary_empty() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4352,7 +4380,7 @@ mod tests {
         assert_eq!(shards[0].1.iter().collect::<Vec<_>>(), (1..=50).collect::<Vec<_>>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_shards_iterator() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4382,7 +4410,7 @@ mod tests {
         assert!(shards.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_clear_account_history() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4404,7 +4432,7 @@ mod tests {
         assert!(shards.is_empty(), "All shards should be deleted");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_non_sentinel_boundary() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4450,7 +4478,7 @@ mod tests {
         assert_eq!(shards[1].1.iter().collect::<Vec<_>>(), (51..=75).collect::<Vec<_>>());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_batch_auto_commit_on_threshold() {
         let temp_dir = TempDir::new().unwrap();
         let provider =
@@ -4506,7 +4534,7 @@ mod tests {
         expected_shards: &'static [(u64, &'static [u64])],
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_account_history_cases() {
         const MAX: u64 = u64::MAX;
         const CASES: &[AccountPruneCase] = &[
@@ -4663,7 +4691,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_storage_history_cases() {
         const MAX: u64 = u64::MAX;
         const CASES: &[StoragePruneCase] = &[
@@ -4804,7 +4832,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_storage_history_does_not_affect_other_slots() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -4846,7 +4874,7 @@ mod tests {
         assert_eq!(shards2[0].1.iter().collect::<Vec<_>>(), vec![30, 40]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_invariants() {
         // Test invariants: no empty shards, sentinel is always last
         let address = Address::repeat_byte(0x42);
@@ -4949,7 +4977,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_account_history_batch_multiple_sorted_targets() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5004,7 +5032,7 @@ mod tests {
         assert_eq!(shards3[0].1.iter().collect::<Vec<_>>(), vec![100, 200]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_account_history_batch_target_with_no_shards() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5050,7 +5078,7 @@ mod tests {
         assert_eq!(shards3[0].1.iter().collect::<Vec<_>>(), vec![40]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_storage_history_batch_multiple_sorted_targets() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5141,7 +5169,7 @@ mod tests {
         batch.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_storage_history_batch_trims_sentinel_once_earlier_shards_expire() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5159,7 +5187,7 @@ mod tests {
         assert_eq!(storage_shard_layout(&provider, addr, slot), vec![(u64::MAX, vec![300])]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_account_history_batch_seeks_after_stopping_early() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5202,7 +5230,7 @@ mod tests {
         assert_eq!(account_shard_layout(&provider, addr2), vec![(u64::MAX, vec![15])]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_storage_history_batch_seeks_after_stopping_early() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5238,7 +5266,7 @@ mod tests {
 
     /// An unwind that keeps blocks in the last shard reads no other shard. The earlier shard here
     /// is not a valid block list, so reading it fails.
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_reads_only_last_history_shard() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -5294,7 +5322,7 @@ mod tests {
     /// A crash between two auto-commits of the history index stages can persist a newly split
     /// shard while the last shard still holds the list it was split from. Unwinding to the stage
     /// checkpoint must remove the split shard.
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_history_removes_shard_split_before_crash() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();

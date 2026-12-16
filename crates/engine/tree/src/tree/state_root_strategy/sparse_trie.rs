@@ -1,5 +1,6 @@
 //! Sparse Trie task related functionality.
 
+use crate::FastInstant as Instant;
 use std::{
     any::Any,
     panic::{self, AssertUnwindSafe},
@@ -16,7 +17,6 @@ use metrics::{Gauge, Histogram};
 use reth_concurrency::sync::{
     channel::{self, mpsc, select_biased, Receiver, Sender},
     rayon,
-    time::FastInstant as Instant,
 };
 use reth_metrics::Metrics;
 use reth_primitives_traits::Account;

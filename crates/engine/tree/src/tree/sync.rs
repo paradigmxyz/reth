@@ -115,12 +115,14 @@ where
         // in-memory blocks, which can still hold a block that backfill replaced at this height.
         let provider = self.provider.database_provider_ro()?;
 
-        // Pipeline unwound, memorize the invalid block.
+        // Pipeline unwound, memorize the invalid block if one is known.
         let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
-            warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
-            // update the `invalid_headers` cache with the new invalid header
-            self.state.invalid_headers.insert(**bad_block);
+            if let Some(bad_block) = bad_block {
+                warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
+                // update the `invalid_headers` cache with the new invalid header
+                self.state.invalid_headers.insert(**bad_block);
+            }
 
             // Stages below the unwind target are not unwound, and an import without state leaves
             // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
@@ -247,21 +249,32 @@ where
             self.state.buffer.lowest_ancestor(&sync_target_state.head_block_hash)
         {
             let current_head_num = self.state.tree_state.current_canonical_head.number;
-            let target_head_num = lowest_buffered.number();
+            // The buffered block is already available; only its missing ancestors need downloading.
+            let missing_parent_num = lowest_buffered.number().saturating_sub(1);
 
-            if let Some(distance) = self.distance_from_local_tip(current_head_num, target_head_num)
+            if let Some(distance) =
+                self.distance_from_local_tip(current_head_num, missing_parent_num)
             {
                 // There are blocks between current head and FCU target, download them
                 debug!(
                     target: "engine::tree",
                     %current_head_num,
-                    %target_head_num,
+                    %missing_parent_num,
                     %distance,
                     "Backfill complete, downloading remaining blocks to reach FCU target"
                 );
 
                 self.emit_event(EngineApiEvent::Download(
                     DownloadRequest::block_range(lowest_buffered.parent_num_hash(), distance)
+                        .with_access_lists(self.should_download_access_lists()),
+                ));
+                return Ok(());
+            }
+
+            // Equal heights do not identify the same parent on a fork.
+            if lowest_buffered.parent_hash() != self.state.tree_state.current_canonical_head.hash {
+                self.emit_event(EngineApiEvent::Download(
+                    DownloadRequest::single_block(lowest_buffered.parent_hash())
                         .with_access_lists(self.should_download_access_lists()),
                 ));
                 return Ok(());

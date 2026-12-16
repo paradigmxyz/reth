@@ -147,13 +147,16 @@ where
 
             // HTTP/2 allows many concurrent streams per connection, so bound how many bodies are
             // decompressed and materialized at once to cap memory and CPU usage.
-            let body = match tokio::time::timeout(DECOMPRESSION_BODY_READ_TIMEOUT, async {
-                let _permit = decompression_permits
-                    .acquire()
-                    .await
-                    .expect("decompression semaphore is never closed");
-                Limited::new(body, max_body_size).collect().await
-            })
+            let body = match reth_concurrency::_async::time::timeout(
+                DECOMPRESSION_BODY_READ_TIMEOUT,
+                async {
+                    let _permit = decompression_permits
+                        .acquire()
+                        .await
+                        .expect("decompression semaphore is never closed");
+                    Limited::new(body, max_body_size).collect().await
+                },
+            )
             .await
             {
                 Ok(Ok(body)) => body,
@@ -368,7 +371,7 @@ mod tests {
         (request, polled)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn configured_algorithms_are_decompressed_without_content_length() {
         let cases: [(&str, Compressor); 4] = [
             ("zstd", compress_zstd),
@@ -393,7 +396,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn oversized_decompressed_body_is_rejected() {
         const MAX_SIZE: usize = 1024;
         let mut service = setup_service(&["gzip"], MAX_SIZE);
@@ -404,7 +407,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn oversized_compressed_body_without_content_length_is_rejected() {
         let compressed = compress_gzip(TEST_DATA.as_bytes());
         let max_size = compressed.len() - 1;
@@ -416,7 +419,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn oversized_compressed_content_length_is_rejected() {
         let compressed = compress_gzip(TEST_DATA.as_bytes());
         let max_size = compressed.len();
@@ -429,7 +432,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn malformed_compressed_body_is_rejected() {
         let layer = DecompressionLayer::new(&["gzip"], DEFAULT_MAX_SIZE);
         let mut service = layer.layer(MockEchoService);
@@ -442,7 +445,7 @@ mod tests {
         assert_eq!(layer.pending_decompressions.available_permits(), MAX_PENDING_DECOMPRESSIONS);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn disabled_algorithm_is_rejected() {
         let mut service = setup_service(&["gzip"], DEFAULT_MAX_SIZE);
         let mut request = build_compressed_request("zstd", compress_zstd(TEST_DATA.as_bytes()));
@@ -452,7 +455,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn mixed_case_content_codings_are_accepted() {
         let cases: [(&str, Compressor); 3] =
             [("GZip", compress_gzip), ("ZSTD", compress_zstd), ("Br", compress_brotli)];
@@ -468,10 +471,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn concurrent_compressed_requests_all_complete() {
         let service = setup_service(&["gzip"], DEFAULT_MAX_SIZE);
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = reth_concurrency::_async::task::JoinSet::new();
 
         // Fill every pending slot, more than there are decompression permits, to ensure permits
         // are released and waiting requests complete.
@@ -488,7 +491,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn slow_compressed_body_times_out_and_releases_permit() {
         let mut layer = DecompressionLayer::new(&["gzip"], DEFAULT_MAX_SIZE);
         layer.decompression_permits = Arc::new(Semaphore::new(1));
@@ -497,19 +500,22 @@ mod tests {
 
         let (slow_request, slow_body_polled) = build_pending_compressed_request("gzip");
         let mut slow_service = service.clone();
-        let slow = tokio::spawn(async move { slow_service.call(slow_request).await.unwrap() });
+        let slow = reth_concurrency::_async::spawn(async move {
+            slow_service.call(slow_request).await.unwrap()
+        });
         slow_body_polled.notified().await;
         assert_eq!(permits.available_permits(), 0);
 
         // A request queued behind the stalled one shares its deadline instead of waiting forever.
-        let start = tokio::time::Instant::now();
+        let start = reth_concurrency::_async::time::Instant::now();
         let (queued_request, _) = build_pending_compressed_request("gzip");
         let mut queued_service = service.clone();
-        let queued =
-            tokio::spawn(async move { queued_service.call(queued_request).await.unwrap() });
+        let queued = reth_concurrency::_async::spawn(async move {
+            queued_service.call(queued_request).await.unwrap()
+        });
         tokio::task::yield_now().await;
 
-        tokio::time::advance(DECOMPRESSION_BODY_READ_TIMEOUT).await;
+        reth_concurrency::_async::time::advance(DECOMPRESSION_BODY_READ_TIMEOUT).await;
         assert_eq!(slow.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(queued.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(start.elapsed(), DECOMPRESSION_BODY_READ_TIMEOUT);
@@ -523,7 +529,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn compressed_requests_beyond_pending_bound_are_rejected() {
         let mut layer = DecompressionLayer::new(&["gzip"], DEFAULT_MAX_SIZE);
         layer.pending_decompressions = Arc::new(Semaphore::new(1));
@@ -532,7 +538,9 @@ mod tests {
 
         let (slow_request, slow_body_polled) = build_pending_compressed_request("gzip");
         let mut slow_service = service.clone();
-        let slow = tokio::spawn(async move { slow_service.call(slow_request).await.unwrap() });
+        let slow = reth_concurrency::_async::spawn(async move {
+            slow_service.call(slow_request).await.unwrap()
+        });
         slow_body_polled.notified().await;
 
         let mut service = service;
@@ -555,7 +563,7 @@ mod tests {
         assert_eq!(pending.available_permits(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn identity_and_unencoded_bodies_are_not_eagerly_collected() {
         for encoding in [None, Some("identity"), Some("Identity")] {
             let mut service = setup_service(&["gzip"], DEFAULT_MAX_SIZE);

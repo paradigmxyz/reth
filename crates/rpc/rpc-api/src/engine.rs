@@ -19,9 +19,9 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     state::StateOverride, BlockOverrides, EIP1186AccountProofResponse, Filter, Index, SyncStatus,
 };
-use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, RpcModule};
 use reth_engine_primitives::EngineTypes;
+use reth_rpc_eth_api::{BoundedProofTargets, BoundedStorageKeys};
 use serde::{Deserialize, Serialize};
 
 /// Helper trait for the engine api server.
@@ -497,7 +497,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -505,7 +505,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 

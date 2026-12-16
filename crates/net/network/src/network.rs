@@ -1,5 +1,5 @@
 use crate::{
-    config::NetworkMode, message::PeerMessage, protocol::RlpxSubProtocol,
+    config::NetworkMode, error, message::PeerMessage, protocol::RlpxSubProtocol,
     swarm::NetworkConnectionState, transactions::TransactionsHandle, FetchClient,
 };
 use alloy_primitives::B256;
@@ -66,6 +66,7 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
         discv5: Option<Discv5>,
         event_sender: EventSender<NetworkEvent<PeerRequest<N>>>,
         nat: Option<NatResolver>,
+        snap_enabled: bool,
     ) -> Self {
         let inner = NetworkInner {
             num_active_peers,
@@ -84,6 +85,7 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
             discv5,
             event_sender,
             nat,
+            snap_enabled,
         };
         Self { inner: Arc::new(inner) }
     }
@@ -100,6 +102,15 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
     /// Returns the mode of the network, either pow, or pos
     pub fn mode(&self) -> &NetworkMode {
         &self.inner.network_mode
+    }
+
+    /// Returns [`error::NetworkError::SnapWithSubprotocols`] if built-in `snap/2` is enabled,
+    /// which rules out other `RLPx` subprotocols.
+    pub(crate) fn ensure_subprotocols_allowed(&self) -> Result<(), error::NetworkError> {
+        if self.inner.snap_enabled {
+            return Err(error::NetworkError::SnapWithSubprotocols)
+        }
+        Ok(())
     }
 
     /// Sends a [`NetworkHandleMessage`] to the manager
@@ -252,8 +263,10 @@ impl<N: NetworkPrimitives> NetworkEventListenerProvider for NetworkHandle<N> {
 }
 
 impl<N: NetworkPrimitives> NetworkProtocols for NetworkHandle<N> {
-    fn add_rlpx_sub_protocol(&self, protocol: RlpxSubProtocol) {
-        self.send_message(NetworkHandleMessage::AddRlpxSubProtocol(protocol))
+    fn add_rlpx_sub_protocol(&self, protocol: RlpxSubProtocol) -> Result<(), error::NetworkError> {
+        self.ensure_subprotocols_allowed()?;
+        self.send_message(NetworkHandleMessage::AddRlpxSubProtocol(protocol));
+        Ok(())
     }
 }
 
@@ -560,12 +573,18 @@ struct NetworkInner<N: NetworkPrimitives = EthNetworkPrimitives> {
     event_sender: EventSender<NetworkEvent<PeerRequest<N>>>,
     /// The NAT resolver
     nat: Option<NatResolver>,
+    /// Whether built-in `snap/2` is advertised, which rules out other `RLPx` subprotocols.
+    snap_enabled: bool,
 }
 
 /// Provides access to modify the network's additional protocol handlers.
 pub trait NetworkProtocols: Send + Sync {
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
-    fn add_rlpx_sub_protocol(&self, protocol: RlpxSubProtocol);
+    ///
+    /// Returns [`error::NetworkError::SnapWithSubprotocols`] without adding the protocol if
+    /// built-in `snap/2` is enabled: only the dedicated `eth` + `snap/2` stream serves `snap/2`,
+    /// so a session that also shares this protocol couldn't.
+    fn add_rlpx_sub_protocol(&self, protocol: RlpxSubProtocol) -> Result<(), error::NetworkError>;
 }
 
 /// Internal messages that can be passed to the  [`NetworkManager`](crate::NetworkManager).

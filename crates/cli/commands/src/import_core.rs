@@ -1,6 +1,7 @@
 //! Core import functionality without CLI dependencies.
 
-use alloy_primitives::B256;
+use alloy_eips::eip1898::BlockWithParent;
+use alloy_primitives::{BlockNumber, B256};
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
 use reth_consensus::FullConsensus;
@@ -11,10 +12,7 @@ use reth_downloaders::{
     headers::reverse_headers::ReverseHeadersDownloaderBuilder,
 };
 use reth_evm::ConfigureEvm;
-use reth_network_p2p::{
-    bodies::downloader::BodyDownloader,
-    headers::downloader::{HeaderDownloader, SyncTarget},
-};
+use reth_network_p2p::{bodies::downloader::BodyDownloader, headers::downloader::HeaderDownloader};
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
@@ -22,7 +20,7 @@ use reth_provider::{
     ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
+use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
@@ -36,6 +34,7 @@ pub struct ImportConfig {
     /// Chunk byte length to read from file.
     pub chunk_len: Option<u64>,
     /// If true, fail immediately when an invalid block is encountered.
+    /// With state enabled, this checks every newly executed block's state root.
     /// By default (false), the import stops at the last valid block and exits successfully.
     pub fail_on_invalid_block: bool,
 }
@@ -124,7 +123,7 @@ where
         .expect("should have genesis");
 
     let static_file_producer =
-        StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
+        StaticFileProducer::new(provider_factory.clone(), config.prune.segments.clone());
 
     // Track if we stopped due to an invalid block
     let mut stopped_on_invalid_block = false;
@@ -145,12 +144,11 @@ where
             "Importing chain file chunk"
         );
 
-        if file_client.headers_len() == 0 {
+        let Some(tip) = file_client.tip_header().map(|header| header.num_hash()) else {
             debug!(target: "reth::import", "Skipping chain file chunk without valid blocks");
-            continue;
-        }
+            continue
+        };
 
-        let tip = file_client.tip().ok_or(eyre::eyre!("file client has no tip"))?;
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
@@ -168,30 +166,60 @@ where
         )?;
 
         // override the tip
-        pipeline.set_tip(tip);
+        pipeline.set_tip(tip.hash);
         debug!(target: "reth::import", ?tip, "Tip manually set");
 
         let latest_block_number =
             provider_factory.get_stage_checkpoint(StageId::Finish)?.map(|ch| ch.block_number);
-        tokio::spawn(
+        reth_concurrency::_async::spawn(
             reth_node_events::node::handle_events(None, latest_block_number, events).boxed(),
         );
 
         // Run pipeline
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
-            // Original behavior: fail on unwind
-            tokio::select! {
-                res = pipeline.run() => res?,
+            let run = async {
+                if !import_config.no_state {
+                    // Download bodies and recover senders once for the whole chunk.
+                    if pipeline.run_until(StageId::SenderRecovery, None).await?.is_unwind() {
+                        return Err(PipelineError::UnexpectedUnwind)
+                    }
+                    let executed = provider_factory
+                        .get_stage_checkpoint(StageId::Execution)?
+                        .unwrap_or_default()
+                        .block_number;
+                    let verified = provider_factory
+                        .get_stage_checkpoint(StageId::MerkleExecute)?
+                        .unwrap_or_default()
+                        .block_number;
+                    if executed.saturating_add(1) < tip.number {
+                        let provider = provider_factory.provider_rw()?;
+                        provider.begin_staged_import(executed + 1)?;
+                        provider.commit()?;
+                    }
+                    // Merkle checks the last root in its range. Start at the executed tip if it
+                    // still needs verification, then advance one block per pass through Merkle.
+                    for block in executed.max(verified.saturating_add(1))..tip.number {
+                        pipeline.set_max_block(block);
+                        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+                            return Err(PipelineError::UnexpectedUnwind)
+                        }
+                    }
+                    pipeline.set_max_block(tip.number);
+                }
+                pipeline.run().await
+            };
+            reth_concurrency::_async::select! {
+                res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
+                    provider_factory.recover_staged_import()?;
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
             }
         } else {
-            // Default behavior: Use run_loop() to handle unwinds gracefully
-            let result = tokio::select! {
-                res = pipeline.run_loop() => res,
+            let result = reth_concurrency::_async::select! {
+                res = import_chunk(&mut pipeline, sealed_header.num_hash().number) => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -200,8 +228,9 @@ where
 
             match result {
                 Ok(ControlFlow::Unwind { target, bad_block }) => {
-                    // An invalid block was encountered; stop at last valid block
-                    let bad = bad_block.block.number;
+                    // An invalid block was encountered; stop at last valid block. The file reader
+                    // drops blocks that don't attach, so a detached head is not expected here.
+                    let bad = bad_block.map(|block| block.block.number);
                     warn!(
                         target: "reth::import",
                         bad_block = bad,
@@ -209,7 +238,7 @@ where
                         "Invalid block encountered during import; stopping at last valid block"
                     );
                     stopped_on_invalid_block = true;
-                    bad_block_number = Some(bad);
+                    bad_block_number = bad;
                     last_valid_block_number = Some(target);
                     break;
                 }
@@ -280,6 +309,42 @@ where
     Ok(result)
 }
 
+/// Reruns the buffered chunk below each rejected block while the bad block keeps moving down.
+async fn import_chunk<N: ProviderNodeTypes>(
+    pipeline: &mut Pipeline<N>,
+    chunk_parent: BlockNumber,
+) -> Result<ControlFlow, PipelineError> {
+    let mut rejected = None::<Box<BlockWithParent>>;
+    loop {
+        match pipeline.run_loop().await? {
+            ControlFlow::Unwind { target, bad_block: Some(bad_block) }
+                if (chunk_parent..bad_block.block.number).contains(&target) &&
+                    rejected
+                        .as_ref()
+                        .is_none_or(|prev| bad_block.block.number < prev.block.number) =>
+            {
+                debug!(
+                    target: "reth::import",
+                    bad_block = bad_block.block.number,
+                    unwind_target = target,
+                    "Retrying chunk below rejected block"
+                );
+                // Even if Execution committed the parent, downstream stages may still be behind.
+                pipeline.set_tip(bad_block.parent);
+                rejected = Some(bad_block);
+            }
+            unwind @ ControlFlow::Unwind { .. } => return Ok(unwind),
+            done => {
+                // After replay, report the retained parent as the chunk's final height.
+                return Ok(rejected.map_or(done, |bad_block| ControlFlow::Unwind {
+                    target: bad_block.block.number - 1,
+                    bad_block: Some(bad_block),
+                }))
+            }
+        }
+    }
+}
+
 /// Builds import pipeline.
 ///
 /// If configured to execute, all stages will run. Otherwise, only stages that don't require state
@@ -316,7 +381,7 @@ where
     // TODO: The pipeline should correctly configure the downloader on its own.
     // Find the possibility to remove unnecessary pre-configuration.
     header_downloader.update_local_head(local_head);
-    header_downloader.update_sync_target(SyncTarget::Tip(file_client.tip().unwrap()));
+    header_downloader.update_sync_target(file_client.tip().unwrap());
 
     let mut body_downloader = BodiesDownloaderBuilder::new(config.stages.bodies)
         .build(file_client.clone(), consensus.clone(), provider_factory.clone())

@@ -15,6 +15,7 @@ use alloy_primitives::{Bytes, Sealable, B256};
 use core::marker::PhantomData;
 use futures::FutureExt;
 use reth_consensus::Consensus;
+use reth_consensus_common::validation::validate_against_parent_hash_number;
 use reth_eth_wire_types::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_peers::{PeerId, WithPeerId};
 use reth_primitives_traits::{Block, SealedBlock, SealedBlockWith, SealedHeader};
@@ -78,8 +79,9 @@ where
     /// Note: this future is cancel safe.
     ///
     /// Caution: This does no validation of body (transactions) responses but guarantees that
-    /// the headers form a valid range starting at the requested hash, and that the number of
-    /// headers and bodies received matches the requested limit.
+    /// the headers form a hash-linked range with consecutive block numbers starting at the
+    /// requested hash, and that the number of headers and bodies received matches the requested
+    /// limit. Consensus validation of the headers is left to the caller.
     ///
     /// The returned future yields bodies in falling order, i.e. with descending block numbers. It
     /// fails with [`StartNumberMismatch`] if the header at `start.hash` is not at `start.number`.
@@ -863,20 +865,20 @@ where
             return Err(StartNumberMismatch { header: headers_falling.swap_remove(0) })
         }
 
-        let headers_rising = headers_falling.iter().rev().cloned().collect::<Vec<_>>();
-        if let Err(err) = self.consensus.validate_header_range(&headers_rising) {
-            debug!(target: "downloaders", %err, ?self.start_hash, "Received bad header response");
-            self.client.report_bad_message(peer);
-            return Ok(())
+        // A linked range can belong to a consensus-invalid branch. Deliver it to the
+        // engine so it can reject the branch and identify its latest valid ancestor.
+        for pair in headers_falling.windows(2) {
+            if let Err(err) = validate_against_parent_hash_number(&*pair[0], &pair[1]) {
+                debug!(target: "downloaders", %err, ?self.start_hash, "Received unlinked header range");
+                self.client.report_bad_message(peer);
+                return Ok(())
+            }
         }
-
-        // The lowest accepted header commits to the hash of the first new header, so a failing
-        // boundary means the requested chain is invalid, not that this peer misbehaved.
         if let Some(child) = self.headers.last() &&
-            let Err(err) =
-                self.consensus.validate_header_against_parent(child, &headers_falling[0])
+            validate_against_parent_hash_number(&**child, &headers_falling[0]).is_err()
         {
-            debug!(target: "downloaders", %err, ?self.start_hash, "Requested header range is invalid");
+            // The response starts at the requested parent hash. A number mismatch at this
+            // boundary belongs to the branch and does not justify penalizing the serving peer.
             return Ok(())
         }
 
@@ -943,10 +945,9 @@ where
                 // response starts at the next header we need and does not exceed the remaining
                 // count.
                 //
-                // Responses that start at the wrong header or fail validation are penalized, empty
-                // or oversized ones are ignored. Valid headers are kept and the remaining ones
-                // requested. Once all headers are received, we start the request for the
-                // corresponding block bodies. A start header at the wrong number ends the range.
+                // Keep consecutive, hash-linked headers, then request the corresponding bodies
+                // once the range is complete. The engine validates the branch against consensus. A
+                // start header at the wrong number ends the range.
                 //
                 // The next result that should be yielded by `poll` is the bodies response.
                 RangeResponseResult::Header(res) => {
@@ -1294,16 +1295,18 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::{keccak256, map::B256Map, Bytes};
     use parking_lot::Mutex;
+    use reth_concurrency::_async::time::timeout;
     use std::{
         ops::Range,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
+        time::Duration,
     };
+    use test_case::test_case;
 
     const EMPTY_LIST_CODE: u8 = 0xc0;
-    use tokio::time::{timeout, Duration};
 
     fn sealed_header_with_access_list_hash(bal: &Bytes) -> SealedHeader {
         let header =
@@ -1317,7 +1320,7 @@ mod tests {
         blocks.iter().map(|block| block.data().clone()).collect()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block() {
         let client = TestFullBlockClient::default();
         let header: SealedHeader = SealedHeader::default();
@@ -1329,7 +1332,7 @@ mod tests {
         assert_eq!(received, SealedBlock::from_sealed_parts(header, body));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_range() {
         let client = TestFullBlockClient::default();
         let header: SealedHeader = SealedHeader::default();
@@ -1342,7 +1345,7 @@ mod tests {
         assert_eq!(*received, SealedBlock::from_sealed_parts(header, body));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1361,7 +1364,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_uses_requested_requirement() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1385,7 +1388,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_waits_for_pending_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_list_pending_polls(1);
@@ -1409,7 +1412,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_rejects_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1431,7 +1434,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_treats_none_as_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1452,7 +1455,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_rejects_wrong_empty_list() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
@@ -1474,7 +1477,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_returns_none_after_empty_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.empty_first_response.store(true, Ordering::SeqCst);
@@ -1499,7 +1502,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_single_full_block_with_access_lists_returns_block_when_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_lists_unsupported(true);
@@ -1853,7 +1856,7 @@ mod tests {
         type Block = reth_ethereum_primitives::Block;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range() {
         let client = TestFullBlockClient::default();
         let (header, body) = insert_headers_into_client(&client, 0..50);
@@ -1871,7 +1874,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_over_soft_limit() {
         // default soft limit is 20, so we will request 50 blocks
         let client = TestFullBlockClient::default();
@@ -1890,7 +1893,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_retries_after_body_error() {
         let mut client = TestFullBlockClient::default();
         client.set_soft_limit(2);
@@ -1910,7 +1913,7 @@ mod tests {
         assert_eq!(body_requests.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_keeps_partial_headers() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..5);
@@ -1932,7 +1935,7 @@ mod tests {
         assert_eq!(header_requests.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -1967,7 +1970,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Optional));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_returns_none_for_empty_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.empty_first_response.store(true, Ordering::SeqCst);
@@ -1990,7 +1993,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_uses_requested_requirement() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2014,7 +2017,7 @@ mod tests {
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_short_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_list_soft_limit(2);
@@ -2052,7 +2055,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_unavailable_entries() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2089,7 +2092,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_returns_none_when_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_access_lists_unsupported(true);
@@ -2111,7 +2114,7 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_ignores_long_response() {
         let client = FullBlockWithAccessListsClient::default();
         client.set_extra_access_list_entries(1);
@@ -2135,7 +2138,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_rejects_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2157,7 +2160,7 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_with_access_lists_preserves_valid_prefix_until_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
@@ -2183,12 +2186,12 @@ mod tests {
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn download_full_block_range_rejects_invalid_headers() {
+    #[reth_concurrency::test]
+    async fn download_full_block_range_defers_consensus_validation() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..3);
         let consensus = reth_consensus::test_utils::TestConsensus::default();
-        consensus.set_fail_validation(true);
+        consensus.set_fail_header_against_parent(true);
         let client = FullBlockClient::new(client, Arc::new(consensus));
         let mut request = client.get_full_block_range(header.num_hash(), 3);
         let headers = client
@@ -2199,12 +2202,55 @@ mod tests {
 
         request.on_headers_response(headers).unwrap();
 
-        assert!(request.headers.is_empty());
+        // Hash-linked ancestors must reach the engine so it can reject the invalid chain
+        // and report the last valid ancestor instead of retrying the download forever.
+        assert_eq!(request.headers.len(), 3);
+        let blocks = timeout(Duration::from_secs(1), request).await.unwrap().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].hash(), header.hash());
+    }
+
+    #[test_case(false, false; "unlinked headers")]
+    #[test_case(true, false; "nonconsecutive numbers")]
+    #[test_case(true, true; "nonconsecutive numbers across responses")]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    async fn download_full_block_range_rejects_invalid_ancestry(number_gap: bool, split: bool) {
+        let parent = SealedHeader::seal_slow(Header { number: 1, ..Default::default() });
+        let child = SealedHeader::seal_slow(Header {
+            number: if number_gap { 3 } else { 2 },
+            parent_hash: if number_gap { parent.hash() } else { B256::random() },
+            ..Default::default()
+        });
+        let head = SealedHeader::seal_slow(Header {
+            number: child.number + 1,
+            parent_hash: child.hash(),
+            ..Default::default()
+        });
+        let client = TestFullBlockClient::default();
+        for header in [&parent, &child, &head] {
+            client.insert(header.clone(), BlockBody::default());
+        }
+        let client = FullBlockClient::test_client(client);
+        let mut request = client.get_full_block_range(head.num_hash(), 3);
+        let peer = PeerId::random();
+        let mut headers = vec![head.unseal(), child.unseal(), parent.unseal()];
+        if split {
+            let continuation = headers.split_off(2);
+            request.on_headers_response(WithPeerId::new(peer, headers)).unwrap();
+            assert_eq!(request.headers.len(), 2);
+            headers = continuation;
+        }
+
+        request.on_headers_response(WithPeerId::new(peer, headers)).unwrap();
+
+        assert_eq!(request.headers.len(), if split { 2 } else { 0 });
+        assert_eq!(client.client.bad_messages(), if split { 0 } else { 1 });
         assert!(request.pending_headers.is_empty());
         assert!(request.request.bodies.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_full_block_range_validates_partial_headers_boundary() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..3);
@@ -2220,25 +2266,19 @@ mod tests {
         request.on_headers_response(first).unwrap();
         assert_eq!(request.headers.len(), 1);
 
-        // a single-header continuation is only checked against its parent at the boundary.
+        // Consensus checks are deferred even across partial responses.
         let parent_request = HeadersRequest::falling(header.parent_hash.into(), 1);
         consensus.set_fail_header_against_parent(true);
         request
-            .on_headers_response(client.client.get_headers(parent_request.clone()).await.unwrap())
-            .unwrap();
-        assert_eq!(request.headers.len(), 1);
-        // the peer served the requested parent, so it is not penalized for the invalid chain.
-        assert_eq!(client.client.bad_messages(), 0);
-
-        consensus.set_fail_header_against_parent(false);
-        request
             .on_headers_response(client.client.get_headers(parent_request).await.unwrap())
             .unwrap();
+        assert_eq!(client.client.bad_messages(), 0);
         assert_eq!(request.headers.len(), 2);
         assert_eq!(request.headers[1].hash(), header.parent_hash);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn download_full_block_range_rejects_wrong_start_number() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..5);

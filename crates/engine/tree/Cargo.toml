@@ -24,7 +24,7 @@ reth-evm = { workspace = true, features = ["metrics", "witness"] }
 reth-network-p2p.workspace = true
 reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
-reth-primitives-traits = { workspace = true, features = ["rayon", "dashmap", "eip7928"] }
+reth-primitives-traits = { workspace = true, features = ["rayon", "eip7928"] }
 reth-ethereum-primitives.workspace = true
 reth-provider.workspace = true
 reth-prune.workspace = true
@@ -57,7 +57,6 @@ metrics.workspace = true
 reth-metrics = { workspace = true, features = ["common"] }
 
 # misc
-dashmap.workspace = true
 indexmap.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
@@ -89,7 +88,7 @@ reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-node-ethereum.workspace = true
 reth-e2e-test-utils.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 
 assert_matches.workspace = true
 eyre.workspace = true
@@ -99,6 +98,8 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [features]
 fuzz = [
+    "reth-payload-builder/fuzz",
+    "reth-stages-api/fuzz",
     "reth-execution-cache/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
@@ -115,6 +116,10 @@ fuzz = [
     "reth-stages?/fuzz",
     "reth-static-file?/fuzz",
     "reth-prune/fuzz",
+    "reth-e2e-test-utils/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 asm-keccak = [
     "reth-evm/asm-keccak",
@@ -153,7 +158,6 @@ test-utils = [
     "reth-ethereum-primitives/test-utils",
     "reth-node-ethereum/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
     "reth-execution-cache/test-utils",
     "reth-evm-ethereum/test-utils",
 ]

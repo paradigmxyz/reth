@@ -42,11 +42,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::{middleware::Notification, BoxError, JsonRawValue};
 use jsonrpsee_types::TwoPointZero;
 use pin_project::pin_project;
+use reth_concurrency::_async::time::Sleep;
 use serde::{Deserialize, Deserializer};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Notify,
-    time::Sleep,
 };
 
 /// Largest data frame [`PermitBody`] yields.
@@ -68,6 +68,11 @@ pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default interval at which WebSocket connections are pinged, matching geth.
 pub(crate) const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a connection or WebSocket session may take to finish its in-flight requests once the
+/// server is stopped, before it is dropped. hyper's graceful shutdown waits forever on a peer that
+/// holds a partial request.
+pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 /// Notifies `request_received` whenever hyper passes a request to the service.
 #[derive(Debug, Clone)]
@@ -102,7 +107,9 @@ pub(crate) async fn no_request_within(
     timeout: Option<Duration>,
 ) -> BoxError {
     if let Some(timeout) = timeout &&
-        tokio::time::timeout(timeout, request_received.notified()).await.is_err()
+        reth_concurrency::_async::time::timeout(timeout, request_received.notified())
+            .await
+            .is_err()
     {
         return io::Error::new(io::ErrorKind::TimedOut, "no request received in time").into();
     }
@@ -111,7 +118,8 @@ pub(crate) async fn no_request_within(
 }
 
 /// Serve a service over a TCP connection with graceful shutdown.
-/// This means that pending requests will be completed before the server is stopped.
+/// This means that pending requests are given 10 seconds to complete before the connection is
+/// closed.
 ///
 /// Connections which don't send a request within 30 seconds are closed.
 pub async fn serve_with_graceful_shutdown<S, B, I>(
@@ -145,14 +153,16 @@ where
 
     tokio::pin!(stopped, conn);
 
-    tokio::select! {
+    reth_concurrency::_async::select! {
         // Return if the connection was completed.
         res = &mut conn => res,
         // If the server is stopped, we should gracefully shutdown
         // the connection and poll it until it finishes.
         _ = &mut stopped => {
             conn.as_mut().graceful_shutdown();
-            conn.await
+            reth_concurrency::_async::time::timeout(SHUTDOWN_GRACE_PERIOD, conn)
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
         }
         err = no_request_within(&request_received, Some(DEFAULT_FIRST_REQUEST_TIMEOUT)) => Err(err),
     }
@@ -201,7 +211,9 @@ where
         return Some(stopped);
     }
 
-    match future::select(pin!(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped).await {
+    match future::select(pin!(reth_concurrency::_async::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped)
+        .await
+    {
         future::Either::Left((_, stopped)) => Some(stopped),
         future::Either::Right(_) => None,
     }
@@ -347,14 +359,15 @@ fn poll_write_timeout(
         return poll;
     }
 
-    let stalled = stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+    let stalled =
+        stalled.get_or_insert_with(|| Box::pin(reth_concurrency::_async::time::sleep(timeout)));
     match stalled.as_mut().poll(cx) {
         Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
         Poll::Pending => Poll::Pending,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use tokio::time::Instant;

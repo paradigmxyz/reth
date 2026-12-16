@@ -5,20 +5,18 @@ use crate::{PipelineTarget, StageCheckpoint, StageId};
 use alloy_primitives::{BlockNumber, B256};
 pub use event::*;
 use futures_util::Future;
+use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, EitherWriter, MetadataProvider,
+    MetadataWriter, PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader,
+    StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
 use reth_tokio_util::{EventSender, EventStream};
-use std::{
-    pin::Pin,
-    time::{Duration, Instant},
-};
+use std::{pin::Pin, time::Duration};
 use tokio::sync::watch;
 use tracing::*;
 
@@ -45,7 +43,6 @@ pub type PipelineFut<N> = Pin<Box<dyn Future<Output = PipelineWithResult<N>> + S
 /// The pipeline type itself with the result of [`Pipeline::run_as_fut`]
 pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError>);
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// A staged sync pipeline.
 ///
 /// The pipeline executes queued [stages][Stage] serially. An external component determines the tip
@@ -54,9 +51,41 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 /// tip.
 ///
 /// After the entire pipeline has been run, it will run again unless asked to stop (see
-/// [`Pipeline::set_max_block`]).
+/// [`PipelineBuilder::with_max_block`](crate::PipelineBuilder::with_max_block)).
 ///
-/// `include_mmd!("docs/mermaid/pipeline.mmd`")
+/// ```mermaid
+/// graph TB
+///   Start[Start]
+///   Done[Done]
+///   Error[Error]
+///   subgraph Unwind
+///     StartUnwind(Unwind in reverse order of execution)
+///     UnwindStage(Unwind stage)
+///     NextStageToUnwind(Next stage)
+///   end
+///   subgraph Single loop
+///     RunLoop(Run loop)
+///     NextStage(Next stage)
+///     LoopDone(Loop done)
+///     subgraph Stage Execution
+///       Execute(Execute stage)
+///     end
+///   end
+///   Start --> RunLoop --> NextStage
+///   NextStage --> |No stages left| LoopDone
+///   NextStage --> |Next stage| Execute
+///   Execute --> |Not done| Execute
+///   Execute --> |Unwind requested| StartUnwind
+///   Execute --> |Done| NextStage
+///   Execute --> |Error| Error
+///   StartUnwind --> NextStageToUnwind
+///   NextStageToUnwind --> |Next stage| UnwindStage
+///   NextStageToUnwind --> |No stages left| RunLoop
+///   UnwindStage --> |Error| Error
+///   UnwindStage --> |Unwound| NextStageToUnwind
+///   LoopDone --> |Target block reached| Done
+///   LoopDone --> |Target block not reached| RunLoop
+/// ```
 ///
 /// # Unwinding
 ///
@@ -66,7 +95,7 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 ///
 /// # Defaults
 ///
-/// The [`DefaultStages`](crate::sets::DefaultStages) are used to fully sync reth.
+/// The `DefaultStages` in `reth-stages` are used to fully sync reth.
 pub struct Pipeline<N: ProviderNodeTypes> {
     /// Provider factory.
     provider_factory: ProviderFactory<N>,
@@ -106,6 +135,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// any stage during the execution of the pipeline.
     pub const fn minimum_block_number(&self) -> Option<u64> {
         self.progress.minimum_block_number
+    }
+
+    /// Set the block limit for subsequent passes and reset progress toward that limit.
+    pub fn set_max_block(&mut self, block: BlockNumber) {
+        self.max_block = Some(block);
+        self.progress = PipelineProgress::default();
     }
 
     /// Set tip for reverse sync.
@@ -291,9 +326,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
                 ControlFlow::Continue { block_number } => self.progress.update(block_number),
                 ControlFlow::Unwind { target, bad_block } => {
-                    self.unwind(target, Some(bad_block.block.number))?;
+                    self.unwind(target, bad_block.as_ref().map(|block| block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
+            }
+
+            // Publish only after Execution has committed its checkpoint and staged rows together.
+            if last_stage.is_none() && stage_id == StageId::Execution {
+                self.provider_factory.recover_staged_import()?;
             }
 
             previous_stage = Some(
@@ -329,7 +369,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// CAUTION: This method locks the static file producer Mutex, hence can block the thread if the
     /// lock is occupied.
     pub fn move_to_static_files(&self) -> RethResult<()> {
-        if self.provider_factory.cached_storage_settings().is_v2() {
+        if self.provider_factory.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(self.provider_factory.provider()?.tx_ref())?
+                .is_some()
+        {
             return Ok(())
         }
 
@@ -359,6 +402,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.provider_factory.recover_staged_import()?;
         self.resume_unwind()?;
         self.unwind_stages(PipelineUnwind {
             target: to,
@@ -693,7 +737,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 .max(self.provider_factory.static_file_provider().genesis_block_number());
 
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
-            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: local_head }))
+            // A head that does not attach shows a fork, not an invalid local head.
+            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: None }))
         } else if let StageError::Block { block, error } = err {
             match error {
                 BlockErrorKind::Validation(validation_error) => {
@@ -736,7 +781,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // otherwise, we restart the execution loop from the beginning.
             Ok(Some(ControlFlow::Unwind {
                 target: prev_checkpoint.unwrap_or_default().block_number,
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if let StageError::MissingStaticFileData { block, segment } = err {
             error!(
@@ -749,7 +794,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             Ok(Some(ControlFlow::Unwind {
                 target: block.block.number.saturating_sub(1),
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if err.is_fatal() {
             error!(target: "sync::pipeline", stage = %stage_id, "Stage encountered a fatal error: {err}");
@@ -824,7 +869,7 @@ mod tests {
     }
 
     /// Runs only the requested prefix of the pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_stops_after_the_named_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -852,7 +897,7 @@ mod tests {
     }
 
     /// A prefix run naming a stage the pipeline does not have is an error, not a full run.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_rejects_an_unknown_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -869,7 +914,7 @@ mod tests {
     }
 
     /// Runs a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -894,7 +939,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             pipeline.run().await.unwrap();
         });
 
@@ -948,7 +993,7 @@ mod tests {
 
     /// A stage targets the block the previous stage reached when it is below the max block, so a
     /// pass to a tip below the max block does not wait for blocks the previous stage never got.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline_below_max_block() {
         let provider_factory = create_test_provider_factory();
 
@@ -968,7 +1013,7 @@ mod tests {
             );
         let events = pipeline.events();
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             pipeline.run_loop().await.unwrap();
         });
 
@@ -983,7 +1028,7 @@ mod tests {
     }
 
     /// Unwinds a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -1017,7 +1062,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
@@ -1132,7 +1177,7 @@ mod tests {
     }
 
     /// Unwinds a pipeline with intermediate progress.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline_with_intermediate_progress() {
         let provider_factory = create_test_provider_factory();
 
@@ -1154,7 +1199,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
@@ -1232,7 +1277,7 @@ mod tests {
     /// - Stage A syncs back up to block 10
     /// - Stage B syncs to block 10
     /// - The pipeline finishes
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline_with_unwind() {
         let provider_factory = create_test_provider_factory();
 
@@ -1264,7 +1309,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             pipeline.run().await.expect("Could not run pipeline");
         });
 
@@ -1353,7 +1398,7 @@ mod tests {
     }
 
     /// Checks that the pipeline re-runs stages on non-fatal errors and stops on fatal ones.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_error_handling() {
         // Non-fatal
         let provider_factory = create_test_provider_factory();
@@ -1390,7 +1435,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn detached_head_unwinds_no_lower_than_genesis() {
         for genesis in [0, 5] {
             let factory = create_test_provider_factory_with_genesis_block_number(genesis);
@@ -1410,14 +1456,12 @@ mod tests {
 
             let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
-            assert_eq!(
-                flow,
-                Some(ControlFlow::Unwind { target: genesis, bad_block: block(genesis + 1) })
-            );
+            assert_eq!(flow, Some(ControlFlow::Unwind { target: genesis, bad_block: None }));
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn interrupted_unwind_preserves_scope_and_target() {
         for target in [0, 2] {
             let factory = create_test_provider_factory();
@@ -1498,7 +1542,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn forward_sync_resumes_unwind_first() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());
@@ -1531,7 +1575,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn malformed_unwind_is_not_ignored() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -1540,7 +1585,8 @@ mod tests {
         assert!(factory.provider().unwrap().pipeline_unwind().is_err());
     }
     /// A target rejected by an earlier stage must not leave the later stages unwound.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn rejected_unwind_target_leaves_all_stages_intact() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();

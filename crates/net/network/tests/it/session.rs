@@ -8,13 +8,13 @@ use reth_network::{
 };
 use reth_network_api::events::PeerEvent;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_session_established_with_highest_version() {
     let version = negotiated_version(PeerConfig::default(), PeerConfig::default()).await;
     assert_eq!(version, Some(EthVersion::LATEST));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_session_established_with_different_capability() {
     let version = negotiated_version(
         PeerConfig::default(),
@@ -24,7 +24,7 @@ async fn test_session_established_with_different_capability() {
     assert_eq!(version, Some(EthVersion::Eth66));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_capability_version_mismatch() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([EthVersion::Eth66]),
@@ -35,7 +35,7 @@ async fn test_capability_version_mismatch() {
     assert_eq!(version, None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth69_peers_can_connect() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([EthVersion::Eth69]),
@@ -45,7 +45,7 @@ async fn test_eth69_peers_can_connect() {
     assert_eq!(version, Some(EthVersion::Eth69));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_peers_negotiate_highest_version_eth69() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([
@@ -64,7 +64,7 @@ async fn test_peers_negotiate_highest_version_eth69() {
     assert_eq!(version, Some(EthVersion::Eth69));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth69_vs_eth68_incompatible() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([EthVersion::Eth69]),
@@ -75,7 +75,7 @@ async fn test_eth69_vs_eth68_incompatible() {
     assert_eq!(version, None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth69_mixed_version_negotiation() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([EthVersion::Eth69, EthVersion::Eth68]),
@@ -85,7 +85,7 @@ async fn test_eth69_mixed_version_negotiation() {
     assert_eq!(version, Some(EthVersion::Eth68));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_multiple_peers_different_eth_versions() {
     reth_tracing::init_test_tracing();
 
@@ -110,7 +110,7 @@ async fn test_multiple_peers_different_eth_versions() {
     assert_eq!(connect(all, older).await, Some(EthVersion::Eth67));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth69_capability_negotiation_fallback() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([EthVersion::Eth69, EthVersion::Eth67]),
@@ -121,7 +121,7 @@ async fn test_eth69_capability_negotiation_fallback() {
     assert_eq!(version, Some(EthVersion::Eth67));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_overlapping_version_sets_negotiation() {
     let version = negotiated_version(
         PeerConfig::default().with_protocols([

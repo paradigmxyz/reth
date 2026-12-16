@@ -8,7 +8,7 @@ use reth_stages_types::StageId;
 use std::sync::Arc;
 
 /// Tests that a node can initialize and advance with a custom genesis block number.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_run_eth_node_with_custom_genesis_number() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -45,7 +45,7 @@ async fn can_run_eth_node_with_custom_genesis_number() -> eyre::Result<()> {
 }
 
 /// Tests that block queries respect custom genesis boundaries.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn custom_genesis_block_query_boundaries() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -74,7 +74,7 @@ async fn custom_genesis_block_query_boundaries() -> eyre::Result<()> {
 
 /// Tests that payloads are built on top of a genesis that is newer than the default payload
 /// timestamp of the test context.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_advance_on_genesis_newer_than_payload_timestamp() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -95,7 +95,7 @@ async fn can_advance_on_genesis_newer_than_payload_timestamp() -> eyre::Result<(
 
 /// Tests that the next payload is built at the timestamp set on the test context, that later
 /// payloads continue from it, and that timestamps not after the latest block are rejected.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_set_next_payload_timestamp() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

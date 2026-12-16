@@ -163,7 +163,7 @@ where
                 let batch = std::mem::take(this.buf);
                 let pool = this.pool.clone();
                 let metrics = this.metrics.clone();
-                tokio::spawn(
+                reth_concurrency::_async::spawn(
                     async move {
                         Self::process_batch(&pool, batch, &metrics).await;
                     }
@@ -305,6 +305,7 @@ mod tests {
     use alloy_primitives::Signature;
     use futures::stream::{FuturesUnordered, StreamExt};
     use metrics::atomics::AtomicU64;
+    use reth_concurrency::_async::time::timeout;
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_primitives_traits::Recovered;
     use std::{
@@ -312,9 +313,8 @@ mod tests {
         task::{Wake, Waker},
         time::Duration,
     };
-    use tokio::time::timeout;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch() {
         for (batch_size, cancel_every) in [(1usize, 0), (1, 1), (100, 0), (100, 2), (100, 1)] {
             let pool = testing_pool();
@@ -358,7 +358,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch_mixed_origins() {
         let pool = testing_pool();
         let (mut processor, sender) =
@@ -402,14 +402,14 @@ mod tests {
         assert_eq!(pool.pool_size().total, 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_batch_processor() {
         let pool = testing_pool();
         let (processor, request_tx) =
             BatchTxProcessor::new(pool.clone(), 1000, BatchTxLimits::default());
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut responses = Vec::new();
 
@@ -423,7 +423,7 @@ mod tests {
             responses.push(response_rx);
         }
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
 
         for rx in responses {
             let result = timeout(Duration::from_millis(10), rx)
@@ -437,14 +437,14 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_add_transaction() {
         let pool = testing_pool();
         let (processor, request_tx) =
             BatchTxProcessor::new(pool.clone(), 1000, BatchTxLimits::default());
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut results = Vec::new();
         for i in 0..10 {
@@ -465,7 +465,7 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_max_batch_size() {
         let pool = testing_pool();
         let max_batch_size = 10;
@@ -473,7 +473,7 @@ mod tests {
             BatchTxProcessor::new(pool.clone(), max_batch_size, BatchTxLimits::default());
 
         // Spawn batch processor with threshold
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut futures = FuturesUnordered::new();
         for i in 0..max_batch_size {
@@ -499,7 +499,7 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn admission_capacity_survives_caller_cancellation() {
         let (validator, validation_task) =
             TransactionValidationTaskExecutor::new(MockTransactionValidator::default());
@@ -546,7 +546,7 @@ mod tests {
         drop(responses);
         assert_eq!(sender.send(request(0)), Err(BatchTxSendError::Busy));
         assert_eq!(sender.transaction_bytes.available_permits(), 0);
-        let worker = tokio::spawn(validation_task.run());
+        let worker = reth_concurrency::_async::spawn(validation_task.run());
         timeout(Duration::from_secs(5), processing).await.unwrap();
         assert_eq!(pool.pool_size().total, 2);
         assert_eq!(sender.transaction_slots.available_permits(), limits.max_transactions);
@@ -609,7 +609,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn completed_requests_release_capacity_before_waking_callers() {
         struct SubmitOnWake {
             sender: BatchTxSender<MockTransaction>,

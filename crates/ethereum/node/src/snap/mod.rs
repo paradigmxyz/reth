@@ -336,7 +336,7 @@ mod tests {
         Header { number: 101, ..Default::default() }.hash_slow()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn executed_state_backfills_with_the_staged_pipeline() {
         let headers = TestStage::new(StageId::Headers).add_exec(headers_done(5));
         let (pipeline, factory) = pipeline(headers);
@@ -360,7 +360,7 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_genesis_above_block_zero_still_snap_syncs() {
         let factory = create_test_provider_factory_with_genesis_block_number(5);
         let provider = factory.database_provider_rw().unwrap();
@@ -374,7 +374,7 @@ mod tests {
         assert!(backfill.needs_snap().unwrap());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_zero_hash_target_fails_without_starting_a_run() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 
@@ -384,7 +384,7 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_finalized_block_is_kept_while_idle() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
         let finalized = backfill.finalized.subscribe();
@@ -396,7 +396,7 @@ mod tests {
         assert!(poll_once(&mut backfill).is_pending());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_target_update_while_idle_starts_nothing() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 
@@ -407,7 +407,7 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_active_bootstrap_holds_the_pipeline_and_coalesces_targets() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
@@ -439,7 +439,7 @@ mod tests {
         assert!(poll_once(&mut backfill).is_pending());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_dropped_backfill_stops_its_run_and_releases_the_pipeline() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
@@ -458,7 +458,7 @@ mod tests {
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn node_shutdown_keeps_committed_progress() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(headers_checkpoint(&backfill.provider_factory), Some(0));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_failed_run_returns_the_pipeline() {
         let (mut backfill, _events) =
             backfill(TestStage::new(StageId::Headers).add_exec(Err(StageError::ChannelClosed)));
@@ -485,7 +485,7 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unwind_target_fails_without_starting_a_run() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 

@@ -5,6 +5,7 @@ use std::{
 
 use reth_chainspec::MAINNET;
 use reth_discv4::{Discv4Config, NatResolver, DEFAULT_DISCOVERY_ADDR};
+use reth_discv5::ListenConfig;
 use reth_eth_wire::{errors::P2PHandshakeError, HelloMessageWithProtocols, ProtocolVersion};
 use reth_network::{
     config::rng_secret_key,
@@ -21,14 +22,14 @@ fn is_addr_in_use_kind(err: &NetworkError, kind: ServiceKind) -> bool {
         NetworkError::AddressAlreadyInUse { kind: k, error } => {
             *k == kind && error.kind() == io::ErrorKind::AddrInUse
         }
-        NetworkError::Discv5Error(reth_discv5::Error::Discv5Error(discv5::Error::Io(err))) => {
+        NetworkError::Discv5Error(reth_discv5::Error::Io(err)) => {
             err.kind() == io::ErrorKind::AddrInUse
         }
         _ => false,
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_is_default_syncing() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -39,7 +40,7 @@ async fn test_is_default_syncing() {
     assert!(!network.handle().is_syncing());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_listener_addr_in_use() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -58,7 +59,7 @@ async fn test_listener_addr_in_use() {
     assert!(is_addr_in_use_kind(&err, ServiceKind::Listener(addr)), "{err:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discovery_addr_in_use() {
     let secret_key = rng_secret_key();
     let disc_config = Discv4Config::default();
@@ -70,7 +71,7 @@ async fn test_discovery_addr_in_use() {
     assert!(is_addr_in_use_kind(&result.err().unwrap(), ServiceKind::Discovery(addr)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discv5_and_discv4_same_socket_ok() {
     // Pick a free port for the shared UDP discovery socket and TCP RLPx listener.
     let test_port = unused_tcp_and_udp_port();
@@ -80,20 +81,15 @@ async fn test_discv5_and_discv4_same_socket_ok() {
         .listener_port(test_port)
         .discovery_port(test_port)
         .discovery_v5(
-            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into()).discv5_config(
-                discv5::ConfigBuilder::new(discv5::ListenConfig::from_ip(
-                    DEFAULT_DISCOVERY_ADDR,
-                    test_port,
-                ))
-                .build(),
-            ),
+            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into())
+                .listen_config(ListenConfig::from_ip(DEFAULT_DISCOVERY_ADDR, test_port)),
         )
         .disable_dns_discovery()
         .build(NoopProvider::default());
     let _network = NetworkManager::new(config).await.expect("shared port discovery should start");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
     let test_port = unused_tcp_and_udp_port();
 
@@ -102,13 +98,8 @@ async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
         .listener_port(test_port)
         .disable_discv4_discovery()
         .discovery_v5(
-            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into()).discv5_config(
-                discv5::ConfigBuilder::new(discv5::ListenConfig::from_ip(
-                    DEFAULT_DISCOVERY_ADDR,
-                    test_port,
-                ))
-                .build(),
-            ),
+            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into())
+                .listen_config(ListenConfig::from_ip(DEFAULT_DISCOVERY_ADDR, test_port)),
         )
         .disable_dns_discovery()
         .build(NoopProvider::default());
@@ -116,7 +107,7 @@ async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/8851>
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tcp_port_node_record_no_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -134,7 +125,7 @@ async fn test_tcp_port_node_record_no_discovery() {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/8851>
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tcp_port_node_record_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -153,7 +144,7 @@ async fn test_tcp_port_node_record_discovery() {
     assert_ne!(record.udp_port, 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_node_record_address_with_nat() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -169,7 +160,7 @@ async fn test_node_record_address_with_nat() {
     assert_eq!(record.address, IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_node_record_address_with_nat_disable_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -185,7 +176,8 @@ async fn test_node_record_address_with_nat_disable_discovery() {
     assert_eq!(record.address, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(flavor = "multi_thread"))]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn test_unsupported_protocol_version() {
     let builder = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
         .disable_discovery()

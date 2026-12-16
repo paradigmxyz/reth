@@ -731,7 +731,7 @@ fn limit_exceeded() -> io::Error {
     io::Error::new(io::ErrorKind::OutOfMemory, "Memory capacity exceeded")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use jsonrpsee_types::error::OVERSIZED_RESPONSE_CODE;

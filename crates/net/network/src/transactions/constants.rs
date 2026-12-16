@@ -43,7 +43,7 @@ pub mod tx_manager {
     pub const DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS: usize =
         SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 
-    /// Default maximum encoded byte size of pending pool imports to tolerate, including blob
+    /// Default maximum in-memory byte size of pending pool imports to tolerate, including blob
     /// sidecars.
     ///
     /// Default is 256 MiB, which holds about 320 transactions carrying six blobs each.

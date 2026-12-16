@@ -30,7 +30,8 @@ use reth_chain_state::{
     NewCanonicalChain,
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
-use reth_concurrency::sync::thread;
+use reth_concurrency::{_async::time::timeout, sync::thread};
+use reth_consensus::ConsensusError;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
@@ -672,7 +673,7 @@ fn block_access_list_decode_resend_returns_null_latest_valid_hash() {
     );
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_tree_persist_blocks() {
     let tree_config = TreeConfig::default();
@@ -1077,6 +1078,129 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
 }
 
 #[reth_concurrency::test]
+async fn backfill_tracks_forkchoice_racing_persistence() {
+    for persistence_first in [false, true] {
+        let (mut harness, blocks, original_start) = deferred_backfill_harness();
+        let BackfillAction::Start(target) = &original_start else {
+            panic!("expected a backfill start")
+        };
+        let original_hash = target.sync_target().unwrap();
+        let original_block = harness.tree.state.buffer.block(&original_hash).unwrap();
+        let new_block =
+            harness.block_builder.generate_random_block(original_block.number() + 1, original_hash);
+        let new_hash = new_block.hash();
+        assert_ne!(original_hash, new_hash);
+        harness.tree.state.buffer.insert_block(new_block.into());
+
+        let persisted = blocks.last().unwrap().recovered_block().num_hash();
+        let (persistence_tx, persistence_rx) = channel::bounded(1);
+        harness.tree.persistence_state.start_save(persisted, persistence_rx);
+        harness.tree.emit_event(EngineApiEvent::BackfillAction(original_start.clone()));
+
+        let complete_persistence = || {
+            persistence_tx
+                .send(PersistenceResult {
+                    last_block: persisted,
+                    last_state_trie_block: persisted,
+                    commit_duration: Some(Duration::ZERO),
+                })
+                .unwrap();
+        };
+
+        let state = harness.fcu_state(new_hash);
+        let send_forkchoice = || {
+            let (tx, rx) = oneshot::channel();
+            harness
+                .to_tree_tx
+                .send(FromEngine::Request(
+                    BeaconEngineMessage::ForkchoiceUpdated {
+                        cause: Span::none(),
+                        state,
+                        payload_attrs: None,
+                        tx,
+                    }
+                    .into(),
+                ))
+                .unwrap();
+            rx
+        };
+        // Drains engine events: backfill actions as `Some`, forkchoice updates as `None`.
+        let drain_events = |rx: &mut UnboundedReceiver<EngineApiEvent>| {
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(match event {
+                    EngineApiEvent::BackfillAction(action) => Some(action),
+                    EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::ForkchoiceUpdated(
+                        ..,
+                    )) => None,
+                    event => panic!("unexpected engine event: {event:?}"),
+                });
+            }
+            events
+        };
+
+        // Queue the forkchoice before the loop starts: completion is checked before any incoming
+        // command when it is already queued.
+        if persistence_first {
+            complete_persistence();
+        }
+        let fcu_rx = send_forkchoice();
+        let engine = spawn_thread("engine", move || harness.tree.run());
+        let response = timeout(Duration::from_secs(5), fcu_rx).await.unwrap().unwrap().unwrap();
+        assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
+        if !persistence_first {
+            // The engine advances persistence after replying, so a second reply shows that step
+            // also ran before the events are checked.
+            let response =
+                timeout(Duration::from_secs(5), send_forkchoice()).await.unwrap().unwrap().unwrap();
+            assert_eq!(response.forkchoice_status(), ForkchoiceStatus::Syncing);
+        }
+        let at_forkchoice = drain_events(&mut harness.from_tree_rx);
+        if !persistence_first {
+            complete_persistence();
+        }
+
+        let (terminate_tx, terminate_rx) = oneshot::channel();
+        harness
+            .to_tree_tx
+            .send(FromEngine::Event(FromOrchestrator::Terminate { tx: terminate_tx }))
+            .unwrap();
+        timeout(Duration::from_secs(5), terminate_rx).await.unwrap().unwrap();
+        engine.join().unwrap();
+        // The in-flight save covers the full local chain, so no second save is sent.
+        assert!(harness.action_rx.try_recv().is_err());
+        let at_shutdown = drain_events(&mut harness.from_tree_rx);
+
+        if persistence_first {
+            assert_eq!(
+                at_forkchoice,
+                [
+                    Some(BackfillAction::UpdateFinalized(original_hash)),
+                    Some(original_start),
+                    Some(BackfillAction::UpdateTargets {
+                        head: new_hash,
+                        backfill_target: new_hash
+                    }),
+                    Some(BackfillAction::UpdateFinalized(new_hash)),
+                    None,
+                ]
+            );
+            assert!(at_shutdown.is_empty());
+        } else {
+            // No backfill starts while the save is in flight.
+            assert_eq!(at_forkchoice, [None, None]);
+            assert_eq!(
+                at_shutdown,
+                [
+                    Some(BackfillAction::UpdateFinalized(new_hash)),
+                    Some(BackfillAction::Start(new_hash.into())),
+                ]
+            );
+        }
+    }
+}
+
+#[reth_concurrency::test]
 fn a_backfill_starts_with_the_latest_finalized_block() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     let finalized = B256::repeat_byte(0x41);
@@ -1170,7 +1294,7 @@ fn process_payload_attributes_shares_sparse_trie_during_validation_fallback() {
     assert!(!test_harness.tree.payload_builds.is_active());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_in_memory_state_trait_impl() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..10).collect();
@@ -1195,7 +1319,7 @@ async fn test_in_memory_state_trait_impl() {
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_request_during_backfill() {
     let tree_config = TreeConfig::default();
@@ -1314,7 +1438,7 @@ fn test_validated_payload_bal_is_inserted_into_store() {
     assert_eq!(bal_store.get_by_hash(child_num_hash.hash).unwrap(), Some(raw_bal));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_holesky_payload() {
     let s = include_str!("../../test-data/holesky/1.rlp");
@@ -1440,7 +1564,7 @@ fn test_backpressure_excludes_in_memory_buffer() {
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_tree_state_on_new_head_reorg() {
     reth_tracing::init_test_tracing();
@@ -1657,7 +1781,7 @@ fn test_tree_state_on_new_head_genesis() {
     assert!(test_harness.tree.on_new_head(genesis_hash).unwrap().is_none());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_get_canonical_blocks_to_persist() {
     let chain_spec = MAINNET.clone();
@@ -1791,7 +1915,7 @@ fn test_threshold_persistence_with_state_masking_blocks() {
     assert!(test_harness.tree.canonical_in_memory_state().state_by_hash(retained_hash).is_some());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_tree_fcu_missing_head() {
     let chain_spec = MAINNET.clone();
@@ -1820,7 +1944,7 @@ async fn test_engine_tree_fcu_missing_head() {
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
     reth_tracing::init_test_tracing();
@@ -1967,7 +2091,7 @@ fn backfill_finish_drops_in_memory_blocks_below_the_backfill_height_off_the_pers
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
     // Test for issue where FCU with canonical ancestor doesn't update Latest block state
@@ -2050,7 +2174,7 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
     );
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
     reth_tracing::init_test_tracing();
@@ -2136,7 +2260,7 @@ async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
     assert_eq!(input.parent_hash, finalized.hash());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build() {
     reth_tracing::init_test_tracing();
@@ -2445,28 +2569,34 @@ fn test_on_backfill_sync_finished_full_unwind() {
         .get_executed_blocks(1..5)
         .map(|block| block.recovered_block().clone())
         .collect();
-    let mut test_harness =
-        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
-    test_harness.persist_blocks(blocks.clone());
-    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
-    test_harness.provider.enable_database_provider();
-    for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
-        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
-    }
+    // Only a known bad block is cached as invalid; a detached head unwinds without one.
+    let bad_block = BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash());
+    for bad_block in [Some(Box::new(bad_block)), None] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
+        }
+        let cached = bad_block.is_some();
 
-    test_harness
-        .tree
-        .on_backfill_sync_finished(ControlFlow::Unwind {
-            target: 2,
-            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
-        })
-        .unwrap();
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind { target: 2, bad_block })
+            .unwrap();
 
-    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
-    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
-    assert!(test_harness.tree.backfill_sync_state.is_idle());
-    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
-        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
+        assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
+        assert_eq!(
+            test_harness.tree.state.invalid_headers.get(&blocks[2].hash()).is_some(),
+            cached
+        );
+        assert!(test_harness.tree.backfill_sync_state.is_idle());
+        while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+            assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        }
     }
 }
 
@@ -2505,7 +2635,10 @@ fn test_on_backfill_sync_finished_partial_unwind() {
             .tree
             .on_backfill_sync_finished(ControlFlow::Unwind {
                 target: 2,
-                bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+                bad_block: Some(Box::new(BlockWithParent::new(
+                    blocks[1].hash(),
+                    blocks[2].num_hash(),
+                ))),
             })
             .unwrap();
 
@@ -2572,7 +2705,7 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         .tree
         .on_backfill_sync_finished(ControlFlow::Unwind {
             target: 10,
-            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+            bad_block: Some(Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash()))),
         })
         .unwrap_err();
     assert_matches!(
@@ -3102,7 +3235,7 @@ mod forkchoice_updated_tests {
     use super::*;
 
     /// Test that validates the forkchoice state pre-validation logic
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_validate_forkchoice_state() {
         let chain_spec = MAINNET.clone();
@@ -3149,7 +3282,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test that verifies canonical head handling
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_handle_canonical_head() {
         let chain_spec = MAINNET.clone();
@@ -3186,7 +3319,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test that verifies chain update application
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_apply_chain_update() {
         let chain_spec = MAINNET.clone();
@@ -3223,7 +3356,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test that verifies missing block handling
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_handle_missing_block() {
         let chain_spec = MAINNET.clone();
@@ -3253,7 +3386,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test the complete `on_forkchoice_updated` flow with all helper methods
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_on_forkchoice_updated_integration() {
         reth_tracing::init_test_tracing();
@@ -3304,7 +3437,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test edge case: FCU with invalid ancestor
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_fcu_with_invalid_ancestor() {
         let chain_spec = MAINNET.clone();
@@ -3330,7 +3463,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test `OpStack` specific behavior with canonical head
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_opstack_canonical_head_behavior() {
         let chain_spec = MAINNET.clone();
@@ -3981,7 +4114,7 @@ async fn assert_post_backfill_recheck_uses_threshold(
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_opstack_retriggers_backfill_to_buffered_head() {
     assert_post_backfill_recheck_uses_threshold(
@@ -3992,7 +4125,7 @@ async fn test_on_backfill_sync_finished_opstack_retriggers_backfill_to_buffered_
     .await;
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_eth_retriggers_backfill_to_buffered_finalized() {
     assert_post_backfill_recheck_uses_threshold(
@@ -4003,7 +4136,7 @@ async fn test_on_backfill_sync_finished_eth_retriggers_backfill_to_buffered_fina
     .await;
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_resumes_live_sync_with_higher_threshold() {
     for engine_kind in [EngineApiKind::Ethereum, EngineApiKind::OpStack] {
@@ -4197,14 +4330,14 @@ async fn assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(sibling_len
 }
 
 /// A reorged-out head must become canonical again while its disk reorg is still pending.
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_back_to_reorged_out_head_with_pending_disk_reorg() {
     assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(3).await;
 }
 
 /// Same as above, but the reorged-out head is above the tip of the shorter sibling branch.
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_back_to_reorged_out_head_above_shorter_branch_with_pending_disk_reorg() {
     assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(1).await;
@@ -4274,4 +4407,100 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for EngineSpanParents {
             self.0.lock().unwrap().push(ctx.span(id).unwrap().parent().map(|parent| parent.id()));
         }
     }
+}
+
+#[reth_concurrency::test]
+fn test_backfill_downloads_only_missing_parent_gap() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..6).collect();
+    harness = harness.with_blocks(vec![blocks[0].clone()]);
+    let backfill_tip = blocks[2].sealed_block();
+    harness.provider.enable_database_provider();
+    harness.provider.add_block(backfill_tip.hash(), backfill_tip.clone().into_block());
+    for block in &blocks[4..] {
+        harness.tree.state.buffer.insert_block(block.sealed_block().clone().into());
+    }
+    harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: blocks[5].sealed_block().hash(),
+            safe_block_hash: blocks[4].sealed_block().hash(),
+            finalized_block_hash: backfill_tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number: 2 }).unwrap();
+
+    assert_matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::Download(DownloadRequest::BlockRange { start, count: 1, .. })
+            if start == blocks[3].sealed_block().num_hash()
+    );
+}
+
+#[reth_concurrency::test]
+fn test_backfill_downloads_fork_parent_at_tip_height() {
+    for engine_kind in [EngineApiKind::Ethereum, EngineApiKind::OpStack] {
+        let mut harness = TestHarness::new(MAINNET.clone());
+        harness.tree.engine_kind = engine_kind;
+        let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..3).collect();
+        harness = harness.with_blocks(vec![blocks[0].clone()]);
+        let backfill_tip = blocks[2].sealed_block();
+        harness.provider.enable_database_provider();
+        harness.provider.add_block(backfill_tip.hash(), backfill_tip.clone().into_block());
+
+        let mut fork_parent = backfill_tip.clone().into_block();
+        fork_parent.header.extra_data = Bytes::from_static(b"fork");
+        let fork_parent = fork_parent.seal_slow();
+        assert_ne!(fork_parent.hash(), backfill_tip.hash());
+        let buffered_head = harness.block_builder.generate_random_block(3, fork_parent.hash());
+        harness.tree.state.buffer.insert_block(buffered_head.clone().into());
+        harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: buffered_head.hash(),
+                safe_block_hash: B256::ZERO,
+                finalized_block_hash: if engine_kind.is_opstack() {
+                    B256::ZERO
+                } else {
+                    blocks[1].sealed_block().hash()
+                },
+            },
+            ForkchoiceStatus::Syncing,
+        );
+
+        harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number: 2 }).unwrap();
+
+        assert_matches!(
+            harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::Download(DownloadRequest::BlockSet { hashes, .. })
+                if hashes == B256Set::from_iter([fork_parent.hash()])
+        );
+    }
+}
+
+#[reth_concurrency::test]
+fn test_future_timestamp_error_does_not_cache_invalid_header() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let parent_hash = harness.tree.state.tree_state.canonical_block_hash();
+    let block = harness.block_builder.generate_random_block(1, parent_hash);
+    let block_hash = block.hash();
+    let block_with_parent = block.block_with_parent();
+    let error = ConsensusError::TimestampIsInFuture { timestamp: u64::MAX, present_timestamp: 0 };
+
+    let status = harness
+        .tree
+        .on_insert_block_error(InsertBlockError::consensus_error(error, block.clone()))
+        .unwrap();
+    assert!(status.is_invalid());
+    assert!(harness.tree.state.invalid_headers.get(&block_hash).is_none());
+
+    // A permanent failure on the same block must still be cached.
+    harness
+        .tree
+        .on_insert_block_error(InsertBlockError::consensus_error(
+            ConsensusError::BaseFeeMissing,
+            block,
+        ))
+        .unwrap();
+    assert_eq!(harness.tree.state.invalid_headers.get(&block_hash), Some(block_with_parent));
 }

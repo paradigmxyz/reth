@@ -1472,7 +1472,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dump_state_uses_storage_v2_destinations() {
         let storage_key = B256::with_last_byte(3);
         let input = br#"{"address":"0x0000000000000000000000000000000000000001","balance":"0x1"}
@@ -1546,7 +1547,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dump_state_v2_resets_presnapshot_changeset_static_files() {
         let storage_key = B256::with_last_byte(3);
         let input = br#"{"address":"0x0000000000000000000000000000000000000002","balance":"0x0","storage":{"0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000004"}}

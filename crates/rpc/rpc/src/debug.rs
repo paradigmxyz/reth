@@ -383,7 +383,7 @@ where
             .map_err(Eth::Error::from_eth_err)?;
 
         // Dropping the replay cancels it before its next transaction.
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
             self.trace_block(
                 Arc::new(block.into_recovered_with_signers(senders)),
@@ -508,6 +508,7 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<DebugTrace, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let Some((TransactionSource::Block { transaction: tx, index, .. }, block, mut bal)) =
             self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await?
         else {
@@ -546,6 +547,7 @@ where
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
+                let _permit = permit;
                 let inspector = new_debug_inspector(opts).map_err(Eth::Error::from_eth_err)?;
                 let limits =
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
@@ -622,11 +624,13 @@ where
                 .await;
         }
 
+        let permit = self.acquire_trace_permit().await;
         let interrupt = JsTraceInterrupt::new(&tracing_options)?;
         let tracer_interrupt = interrupt.clone();
         let this = self.clone();
         let trace =
             self.eth_api().spawn_with_call_at(call, at, overrides, move |db, evm_env, tx_env| {
+                let _permit = permit;
                 let inspector =
                     new_debug_inspector(tracing_options).map_err(Eth::Error::from_eth_err)?;
                 let limits = ResponseBudget::new(
@@ -662,6 +666,7 @@ where
         tracing_options: GethDebugTracingOptions,
         overrides: EvmOverrides,
     ) -> Result<DebugTrace, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         // Get the target block to check transaction count
         let (block, bal) = self
             .eth_api()
@@ -690,6 +695,7 @@ where
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
+                let _permit = permit;
                 // 1. position the state before the transaction at the index
                 eth_api.replay_block_until(&mut db, &block, tx_index, bal.as_deref())?;
 
@@ -727,6 +733,7 @@ where
         if bundles.is_empty() {
             return Err(EthApiError::InvalidParams(String::from("bundles are empty.")).into())
         }
+        let permit = self.acquire_trace_permit().await;
         let mut budget = CallManyBudget::for_bundles(&bundles, self.eth_api().call_gas_limit())?;
 
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
@@ -762,6 +769,7 @@ where
 
         self.eth_api()
             .spawn_with_state_at_block(at, move |eth_api, mut db| {
+                let _permit = permit;
                 // the outer vec for the bundles
                 let mut all_bundles = Vec::with_capacity(bundles.len());
 
@@ -851,14 +859,7 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(hash.into())
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(hash.into()))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(hash.into(), mode, None).await
     }
 
     /// The `debug_executionWitness` method allows for re-execution of a block with the purpose of
@@ -870,14 +871,7 @@ where
         block_id: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(block_id)
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(block_id, mode, None).await
     }
 
     /// Generates an execution witness, using the given recovered block.
@@ -886,9 +880,41 @@ where
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         mode: ExecutionWitnessMode,
     ) -> Result<ExecutionWitness, Eth::Error> {
+        self.execution_witness_for_block(block, mode, None).await
+    }
+
+    /// Generates an execution witness for the block with the given id, see
+    /// [`Self::execution_witness_for_block`].
+    async fn execution_witness(
+        &self,
+        block_id: BlockId,
+        mode: Option<ExecutionWitnessMode>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
+        let block = self
+            .eth_api()
+            .recovered_block(block_id)
+            .await?
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
+
+        self.execution_witness_for_block(block, mode.unwrap_or_default(), permit).await
+    }
+
+    /// Generates an execution witness, using the given recovered block.
+    ///
+    /// The block executes without cancellation checks, so a supplied permit stays with the worker
+    /// if the waiting request is dropped.
+    async fn execution_witness_for_block(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        mode: ExecutionWitnessMode,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
         let block_number = block.header().number();
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
+
                 let output = eth_api
                     .evm_config()
                     .executor(&mut db)
@@ -945,6 +971,7 @@ where
         F: FnOnce(&mut StateCacheDb) -> Result<R, Eth::Error> + Send + 'static,
         R: Send + 'static,
     {
+        let permit = self.acquire_trace_permit().await;
         let block = self
             .eth_api()
             .recovered_block(block_id)
@@ -961,6 +988,7 @@ where
 
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
                 eth_api.replay_block_until(&mut db, &block, tx_index + 1, None)?;
 
                 f(&mut db)
@@ -1058,6 +1086,7 @@ where
     /// holds the roots before that transaction. A bad block's header must extend its parent like a
     /// raw block's, see [`Self::debug_trace_raw_block`].
     pub async fn intermediate_roots(&self, block_hash: B256) -> Result<Vec<B256>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let block = match self.eth_api().recovered_block(block_hash.into()).await? {
             Some(block) => block,
             None => {
@@ -1076,6 +1105,7 @@ where
 
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
                 let tx_count = block.body().transactions().len();
                 let mut state = eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
@@ -1417,7 +1447,7 @@ where
                         break
                     }
                 };
-                let permit = tokio::select! {
+                let permit = reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     permit = this.acquire_trace_permit() => match permit {
                         Ok(permit) => permit,
@@ -1508,7 +1538,6 @@ where
         tx_hash: B256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<DebugTrace> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_trace_transaction(self, tx_hash, opts.unwrap_or_default())
             .await
             .map_err(Into::into)
@@ -1521,7 +1550,6 @@ where
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<DebugTrace> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_trace_call(self, request, block_id, opts.unwrap_or_default())
             .await
             .map_err(Into::into)
@@ -1533,7 +1561,6 @@ where
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<Vec<DebugTrace>>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_trace_call_many(self, bundles.0, state_context, opts).await.map_err(Into::into)
     }
 
@@ -1543,8 +1570,8 @@ where
         block: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness(self, block, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(block, mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_executionWitnessByBlockHash`
@@ -1553,8 +1580,8 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness_by_block_hash(self, hash, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(hash.into(), mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_accountAt`
@@ -1564,7 +1591,6 @@ where
         tx_index: Index,
         address: Address,
     ) -> RpcResult<Option<Account>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_account_at(self, block_id, tx_index, address).await.map_err(Into::into)
     }
 
@@ -1575,7 +1601,6 @@ where
         tx_index: Index,
         address: Address,
     ) -> RpcResult<Option<AccountInfo>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_account_info_at(self, block_id, tx_index, address).await.map_err(Into::into)
     }
 
@@ -1696,7 +1721,6 @@ where
         block_hash: B256,
         _opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<B256>> {
-        let _permit = self.acquire_trace_permit().await;
         self.intermediate_roots(block_hash).await.map_err(Into::into)
     }
 
@@ -1768,7 +1792,7 @@ where
         block_hash: B256,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
+        let permit = self.acquire_trace_permit().await.ok();
         let entry = self
             .inner
             .bad_block_store
@@ -1785,7 +1809,7 @@ where
             .to_rpc_result()?;
 
         let opts = opts.map(|o| o.tracing_options).unwrap_or_default();
-        self.trace_block(entry.block.clone(), evm_env, opts, None).await.map_err(Into::into)
+        self.trace_block(entry.block.clone(), evm_env, opts, permit).await.map_err(Into::into)
     }
 }
 
@@ -1965,7 +1989,7 @@ impl JsTraceInterrupt {
         async move {
             #[cfg(feature = "js-tracer")]
             if let Some((_interrupt_on_drop, timeout)) = js {
-                return tokio::time::timeout(timeout, trace)
+                return reth_concurrency::_async::time::timeout(timeout, trace)
                     .await
                     .map_err(|_| E::from_eth_err(EthApiError::ExecutionTimedOut(timeout)))?
             }
@@ -2309,7 +2333,7 @@ mod tests {
                 error: "invalid header".to_string(),
             }],
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             while debug_api.inner.bad_block_store.get(hash).is_none() {
                 tokio::task::yield_now().await;
             }
@@ -2387,7 +2411,7 @@ mod tests {
     }
 
     #[cfg(feature = "js-tracer")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn js_trace_interrupt_times_out_and_interrupts_tracer() {
         let interrupt = JsTraceInterrupt::new(&js_tracer_opts(Some("10ms"))).unwrap();
         let err =
@@ -2409,7 +2433,7 @@ mod tests {
         assert!(tracer_interrupt.is_interrupted());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn witness_preserves_parent_storage_and_code_reads() {
         let address = Address::with_last_byte(1);
         let slots = [B256::with_last_byte(1), B256::with_last_byte(2)];
@@ -2460,7 +2484,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashed_post_state_zeroes_destroyed_account_parent_storage() {
         let factory = create_test_provider_factory();
         let address = Address::with_last_byte(1);
@@ -2628,5 +2652,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, expected);
+    }
+
+    /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the
+    /// block, so dropping the request does not free the permit while that task still runs.
+    #[reth_concurrency::test]
+    async fn execution_witness_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let key = generate_key(&mut generators::rng());
+        let transaction = sign_tx_with_key_pair(
+            key,
+            Transaction::Legacy(TxLegacy {
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                ..Default::default()
+            }),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        let block = Block {
+            header,
+            body: BlockBody { transactions: vec![transaction], ..Default::default() },
+        };
+        provider.add_block(block_hash, block);
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let debug_api =
+            DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
+
+        // The blocking task resolves the parent state itself, so the paused lookup shows that it
+        // started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        let mut request =
+            Box::pin(DebugApiServer::debug_execution_witness(&debug_api, block_hash.into(), None));
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(futures::FutureExt::now_or_never(guard.clone().acquire_owned()).is_none());
+
+        resume.send(()).unwrap();
+        // Completes once the execution has exited and released its permit.
+        let permit =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), guard.acquire_owned())
+                .await
+                .unwrap();
+        drop(permit.unwrap());
     }
 }

@@ -3,6 +3,7 @@ use crate::{
     chain::FromOrchestrator,
     engine::{DownloadRequest, EngineApiEvent, EngineApiKind, EngineApiRequest, FromEngine},
     persistence::PersistenceHandle,
+    FastInstant as Instant,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -16,7 +17,6 @@ use reth_chain_state::{
 use reth_concurrency::sync::{
     channel,
     channel::{mpsc, select_biased, Receiver, Sender},
-    time::FastInstant as Instant,
 };
 use reth_consensus::FullConsensus;
 use reth_engine_primitives::{

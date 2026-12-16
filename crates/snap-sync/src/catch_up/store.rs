@@ -437,7 +437,7 @@ mod tests {
         provider.tx_ref().get::<tables::HashedAccounts>(hashed_address).unwrap()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn progress_starts_at_the_first_pivot_and_resumes_where_it_left_off() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -458,7 +458,7 @@ mod tests {
         assert_eq!(provider.catch_up_progress(write).unwrap(), Some(progress));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_list_commits_with_the_block_it_carries_the_state_to() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(provider.catch_up_progress(write).unwrap().unwrap().applied(), block);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_block_already_applied_is_refused() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(stored(&provider, keccak256(CHANGED)).unwrap().balance, U256::from(10));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_block_the_applied_state_has_not_reached_is_refused() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(stored(&provider, keccak256(CHANGED)).unwrap().balance, U256::ONE);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_block_the_canonical_chain_no_longer_holds_is_refused() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(stored(&provider, keccak256(CHANGED)).unwrap().balance, U256::ONE);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_list_proved_against_an_orphaned_pivot_is_refused() {
         let accounts = accounts();
         let (factory, write, orphaned) = orphaned_pivot(&accounts);
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(SnapStateSnapshot::read(&factory.database_provider_ro().unwrap()), before);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_orphaned_pivot_cannot_be_replaced() {
         let accounts = accounts();
         let (factory, write, orphaned) = orphaned_pivot(&accounts);
@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(SnapStateSnapshot::read(&factory.database_provider_ro().unwrap()), before);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_block_building_on_another_chain_is_refused() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(provider.catch_up_progress(write).unwrap().unwrap().applied().number, 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_account_the_list_empties_loses_its_storage() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -599,7 +599,7 @@ mod tests {
         assert!(crate::test_utils::stored_slots(&provider, keccak256(CHANGED)).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_block_past_the_pivot_is_refused() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(stored(&provider, keccak256(CHANGED)).unwrap().balance, U256::from(10));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_account_outside_the_coverage_is_left_to_its_range() {
         let accounts = accounts();
         let index = changed_index(&accounts);
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(progress.applied(), block);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn slots_persisted_ahead_of_their_range_follow_the_lists() {
         let factory = hashed_factory();
         let mut moved = accounts();
@@ -673,7 +673,7 @@ mod tests {
         assert!(coverage.is_complete());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn skipped_storage_from_an_abandoned_attempt_is_not_reused() {
         let factory = hashed_factory();
@@ -746,7 +746,7 @@ mod tests {
             .is_complete());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_list_from_a_replaced_attempt_changes_nothing() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -760,7 +760,7 @@ mod tests {
         assert!(matches!(provider.catch_up_progress(write), Err(SnapSyncError::StaleWrite { .. })));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_record_this_build_cannot_read_is_reported() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -776,7 +776,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_list_resolves_the_repairs_it_overwrites() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, accounts.len());
@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(provider.snap_repairs(write).unwrap(), expected);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn repairs_of_an_account_outside_the_coverage_stay_scheduled() {
         let accounts = accounts();
         let (factory, write) = started(&accounts, changed_index(&accounts));

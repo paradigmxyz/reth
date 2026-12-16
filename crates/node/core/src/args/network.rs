@@ -20,7 +20,7 @@ use reth_cli_util::{get_secret_key, load_secret_key::SecretKeyError};
 use reth_config::Config;
 use reth_discv4::{NodeRecord, DEFAULT_DISCOVERY_ADDR, DEFAULT_DISCOVERY_PORT};
 use reth_discv5::{
-    discv5::ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
+    ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
 use reth_net_banlist::IpFilter;
@@ -251,7 +251,8 @@ pub struct NetworkArgs {
     pub discovery: DiscoveryArgs,
 
     /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
-    /// the staged pipeline while the chain head predates block access lists.
+    /// the staged pipeline while the chain head predates block access lists. Can't be combined
+    /// with custom `RLPx` subprotocols.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
 
@@ -394,8 +395,9 @@ pub struct NetworkArgs {
     /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
     /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
     ///
-    /// A sampled transaction can't be included in a locally built block, so block builders should
-    /// set this to 100.
+    /// A sampled transaction can't be included in a locally built block, so a node fetches every
+    /// one in full once the consensus client asks it to build a payload. Builders that don't build
+    /// through the engine API should set this to 100.
     #[arg(
         long = "tx-blob-fetch-probability",
         value_name = "PERCENT",
@@ -1094,19 +1096,19 @@ impl DiscoveryArgs {
             SocketAddr::V6(addr) => Some(*addr.ip()),
         });
 
-        let mut discv5_config_builder =
-            reth_discv5::discv5::ConfigBuilder::new(ListenConfig::from_two_sockets(
+        let mut builder = reth_discv5::Config::builder(rlpx_tcp_socket).listen_config(
+            ListenConfig::from_two_sockets(
                 discv5_addr_ipv4.map(|addr| SocketAddrV4::new(addr, discv5_port.unwrap_or(*port))),
                 discv5_addr_ipv6
                     .map(|addr| SocketAddrV6::new(addr, discv5_port_ipv6.unwrap_or(*port), 0, 0)),
-            ));
+            ),
+        );
 
         if has_discv5_addr_args || self.disable_nat {
             // disable native enr update if addresses manually set or nat disabled
-            discv5_config_builder.disable_enr_update();
+            builder = builder.disable_enr_update();
         }
-        reth_discv5::Config::builder(rlpx_tcp_socket)
-            .discv5_config(discv5_config_builder.build())
+        builder
             .add_unsigned_boot_nodes(boot_nodes)
             .lookup_interval(*discv5_lookup_interval)
             .bootstrap_lookup_interval(*discv5_bootstrap_lookup_interval)
@@ -1654,7 +1656,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn snap_v2_flag_controls_advertisement() {
         for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--snap.v2"], true)] {
             let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
@@ -1679,7 +1682,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn eth_v72_flag_controls_advertisement() {
         for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--eth.v72"], true)] {
             let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
@@ -1702,7 +1706,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_preserves_basic_nodes_from_peers_file() {
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303?discport=30301";
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1737,7 +1742,8 @@ mod tests {
         let _ = fs::remove_file(&peers_file);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_prefers_cli_bootnodes_over_config_file() {
         let enr = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8";
         let enode = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:30303";
@@ -1764,7 +1770,8 @@ mod tests {
         assert_eq!(boot_nodes(&args), vec![enode.parse::<TrustedPeer>().unwrap()]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn network_config_enforce_enr_fork_id_from_config_or_cli() {
         let secret_key = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 

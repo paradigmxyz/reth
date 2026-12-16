@@ -182,7 +182,7 @@ impl RpcServiceT for RpcService {
                 // methods, invalid entries) would otherwise run the whole batch in one poll.
                 // This yields only once the task's budget is used up, so a long batch can't hold
                 // a worker or ignore cancellation.
-                tokio::task::coop::consume_budget().await;
+                reth_concurrency::_async::task::consume_budget().await;
 
                 match batch_entry {
                     Ok(BatchEntry::Call(req)) => {
@@ -248,7 +248,7 @@ where
         .unwrap_or_else(|_| MethodResponse::error(id, ErrorObject::from(ErrorCode::InternalError)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::RpcModule;
