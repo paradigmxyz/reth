@@ -32,6 +32,9 @@ use std::{
 };
 use tracing::{debug, trace};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 /// How many [`BlobTransactionSidecarVariant`] to cache in memory.
 pub const DEFAULT_MAX_CACHED_BLOBS: u32 = 100;
 
@@ -616,6 +619,9 @@ struct DiskFileBlobStoreInner {
     rebuilt: RebuiltSidecars,
     // Cells computed from full sidecars.
     computed: ComputedCells,
+    // Files read by `read_many_raw`, so tests can check which reads a lookup skips.
+    #[cfg(test)]
+    files_read: AtomicUsize,
 }
 
 impl DiskFileBlobStoreInner {
@@ -634,6 +640,8 @@ impl DiskFileBlobStoreInner {
             cell_sidecars: Default::default(),
             rebuilt: Default::default(),
             computed: Default::default(),
+            #[cfg(test)]
+            files_read: Default::default(),
         }
     }
 
@@ -971,6 +979,8 @@ impl DiskFileBlobStoreInner {
             let path = self.blob_disk_file(tx);
             match fs::read(&path) {
                 Ok(data) => {
+                    #[cfg(test)]
+                    self.files_read.fetch_add(1, Ordering::Relaxed);
                     res.push((tx, data));
                 }
                 Err(err) => {
@@ -1282,7 +1292,6 @@ mod tests {
     use crate::blobstore::cells::tests::{fixture, subset};
     use alloy_primitives::{b256, hex, keccak256};
     use reth_concurrency::sync::time::Instant;
-    use std::sync::atomic::Ordering;
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1981,34 +1990,20 @@ mod tests {
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
     }
 
-    #[cfg(target_os = "linux")]
     #[reth_concurrency::test]
     fn disk_get_blobs_v3_reads_one_copy_of_a_shared_blob() {
         let (store, _dir) = tmp_store();
         let (_, all) = fixture();
         // A hash no copy holds keeps the lookup going past the first copy.
         let hashes = all.versioned_hashes().chain([B256::random()]).collect::<Vec<_>>();
-        let copies = [B256::random(), B256::random(), B256::random()];
-        for tx in copies {
-            store.insert_cells(tx, all.clone()).unwrap();
+        for _ in 0..3 {
+            store.insert_cells(B256::random(), all.clone()).unwrap();
         }
-        let file_size = fs::metadata(store.inner.blob_disk_file(copies[0])).unwrap().len();
-        // Bytes read by this thread, from the kernel's per-thread I/O accounting.
-        let bytes_read = || {
-            let io = fs::read_to_string("/proc/thread-self/io").unwrap();
-            io.lines()
-                .find_map(|line| line.strip_prefix("rchar: "))
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        };
 
-        let before = bytes_read();
         let found = store.get_by_versioned_hashes_v3(&hashes).unwrap();
         assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false]);
         // The first copy read covers both blobs, so the others stay unread.
-        let read = bytes_read() - before;
-        assert!(read < 2 * file_size, "read {read} bytes, one copy is {file_size}");
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 1);
     }
 
     #[test]
