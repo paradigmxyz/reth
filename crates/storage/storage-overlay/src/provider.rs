@@ -478,6 +478,22 @@ where
         let overlay = self.execution_overlay.get().expect("execution overlay was just initialized");
         Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
     }
+
+    /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
+    /// that read would rewind the trie, which takes up to seconds for an old parent.
+    pub fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool>
+    where
+        Provider::Target: StageCheckpointReader
+            + PruneCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + DBProvider
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let Some(overlay_builder) = &mut self.overlay_builder else { return Ok(true) };
+        overlay_builder.pin_cached_trie_reverts(&*self.provider.as_ref().get_ref().0)
+    }
 }
 
 impl<Provider, N: NodePrimitives> Drop for OverlayStateProvider<Provider, N>

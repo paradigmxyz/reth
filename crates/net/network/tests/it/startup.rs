@@ -5,6 +5,7 @@ use std::{
 
 use reth_chainspec::MAINNET;
 use reth_discv4::{Discv4Config, NatResolver, DEFAULT_DISCOVERY_ADDR};
+use reth_discv5::ListenConfig;
 use reth_eth_wire::{errors::P2PHandshakeError, HelloMessageWithProtocols, ProtocolVersion};
 use reth_network::{
     config::rng_secret_key,
@@ -21,7 +22,7 @@ fn is_addr_in_use_kind(err: &NetworkError, kind: ServiceKind) -> bool {
         NetworkError::AddressAlreadyInUse { kind: k, error } => {
             *k == kind && error.kind() == io::ErrorKind::AddrInUse
         }
-        NetworkError::Discv5Error(reth_discv5::Error::Discv5Error(discv5::Error::Io(err))) => {
+        NetworkError::Discv5Error(reth_discv5::Error::Io(err)) => {
             err.kind() == io::ErrorKind::AddrInUse
         }
         _ => false,
@@ -80,13 +81,8 @@ async fn test_discv5_and_discv4_same_socket_ok() {
         .listener_port(test_port)
         .discovery_port(test_port)
         .discovery_v5(
-            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into()).discv5_config(
-                discv5::ConfigBuilder::new(discv5::ListenConfig::from_ip(
-                    DEFAULT_DISCOVERY_ADDR,
-                    test_port,
-                ))
-                .build(),
-            ),
+            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into())
+                .listen_config(ListenConfig::from_ip(DEFAULT_DISCOVERY_ADDR, test_port)),
         )
         .disable_dns_discovery()
         .build(NoopProvider::default());
@@ -102,13 +98,8 @@ async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
         .listener_port(test_port)
         .disable_discv4_discovery()
         .discovery_v5(
-            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into()).discv5_config(
-                discv5::ConfigBuilder::new(discv5::ListenConfig::from_ip(
-                    DEFAULT_DISCOVERY_ADDR,
-                    test_port,
-                ))
-                .build(),
-            ),
+            reth_discv5::Config::builder((DEFAULT_DISCOVERY_ADDR, test_port).into())
+                .listen_config(ListenConfig::from_ip(DEFAULT_DISCOVERY_ADDR, test_port)),
         )
         .disable_dns_discovery()
         .build(NoopProvider::default());

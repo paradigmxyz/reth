@@ -15,7 +15,7 @@ use alloy_consensus::{
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{
     keccak256,
-    map::{AddressMap, B256Map, HashMap},
+    map::{AddressMap, B256Map, B256Set, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -106,6 +106,10 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     snap_account_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
     /// Storage proof returned to snap handler tests.
     snap_storage_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
+    /// State roots whose trie reverts aren't cached until a snap state range view reads them.
+    snap_uncached_roots: Arc<Mutex<B256Set>>,
+    /// State root of this snap state range view, if it is one.
+    snap_state_root: Option<B256>,
     tx: TxMock,
     prune_modes: Arc<PruneModes>,
     /// The earliest block whose history has not expired.
@@ -159,6 +163,8 @@ where
             snap_storage_range_requests: self.snap_storage_range_requests.clone(),
             snap_account_proof: self.snap_account_proof.clone(),
             snap_storage_proof: self.snap_storage_proof.clone(),
+            snap_uncached_roots: self.snap_uncached_roots.clone(),
+            snap_state_root: self.snap_state_root,
             tx: self.tx.clone(),
             prune_modes: self.prune_modes.clone(),
             earliest_block_number: self.earliest_block_number.clone(),
@@ -192,6 +198,8 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             snap_storage_range_requests: Default::default(),
             snap_account_proof: Default::default(),
             snap_storage_proof: Default::default(),
+            snap_uncached_roots: Default::default(),
+            snap_state_root: None,
             tx: Default::default(),
             prune_modes: Default::default(),
             earliest_block_number: Default::default(),
@@ -215,6 +223,11 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
     pub fn set_snap_account_range(&self, accounts: Vec<(B256, Account)>, end: RangeEnd) {
         self.snap_state_range_available.store(true, Ordering::Relaxed);
         *self.snap_account_range.lock() = Some((accounts, end));
+    }
+
+    /// Makes the trie reverts of `state_root` uncached until a snap state range view reads it.
+    pub fn set_snap_state_uncached(&self, state_root: B256) {
+        self.snap_uncached_roots.lock().insert(state_root);
     }
 
     /// Sets an account's storage root for snap handler tests.
@@ -268,6 +281,10 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
     fn ensure_snap_state_reads_succeed(&self) -> ProviderResult<()> {
         if self.snap_state_reads_fail.load(Ordering::Relaxed) {
             return Err(ProviderError::BestBlockNotFound)
+        }
+        // A read rewinds to the view's root, which caches its reverts.
+        if let Some(state_root) = self.snap_state_root {
+            self.snap_uncached_roots.lock().remove(&state_root);
         }
         Ok(())
     }
@@ -392,6 +409,8 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             snap_storage_range_requests: self.snap_storage_range_requests,
             snap_account_proof: self.snap_account_proof,
             snap_storage_proof: self.snap_storage_proof,
+            snap_uncached_roots: self.snap_uncached_roots,
+            snap_state_root: self.snap_state_root,
             tx: self.tx,
             prune_modes: self.prune_modes,
             earliest_block_number: self.earliest_block_number,
@@ -433,13 +452,13 @@ where
     T::Block: Clone,
     ChainSpec: Send + Sync + 'static,
 {
-    fn state_range_provider(&self, _state_root: B256) -> ProviderResult<Option<StateRangeView>> {
+    fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.snap_state_range_resolutions.fetch_add(1, Ordering::Relaxed);
         self.ensure_snap_state_reads_succeed()?;
         if !self.snap_state_range_available.load(Ordering::Relaxed) {
             return Ok(None)
         }
-        Ok(Some(Box::new(self.clone())))
+        Ok(Some(Box::new(Self { snap_state_root: Some(state_root), ..self.clone() })))
     }
 }
 
@@ -500,6 +519,10 @@ impl<T: NodePrimitives, ChainSpec> StateRangeProvider for MockEthProvider<T, Cha
     ) -> ProviderResult<Vec<Bytes>> {
         self.ensure_snap_state_reads_succeed()?;
         self.snap_storage_proof.lock().clone().ok_or(ProviderError::BestBlockNotFound)
+    }
+
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        Ok(self.snap_state_root.is_none_or(|root| !self.snap_uncached_roots.lock().contains(&root)))
     }
 }
 
