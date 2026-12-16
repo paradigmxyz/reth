@@ -19,15 +19,10 @@ pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
     unresolved_links: LinkedHashSet<String, RandomState>,
     /// Unresolved nodes of the tree
     unresolved_nodes: LinkedHashSet<String, RandomState>,
-    /// Link subtree labels already handed out for lookup since the link root last changed or was
-    /// last rechecked.
-    ///
-    /// Branches may list children that other branches already listed, and those can still be
-    /// queued or in flight, so they would be missing from the record cache and looked up again.
-    /// Clearing at every recheck keeps this to the labels looked up within one recheck interval.
+    /// Link labels handed out since the last root change or recheck, so labels shared by
+    /// several branches are looked up once.
     visited_links: HashSet<String>,
-    /// ENR subtree labels already handed out for lookup since the ENR root last changed or was
-    /// last rechecked.
+    /// ENR labels handed out since the last root change or recheck.
     visited_nodes: HashSet<String>,
 }
 
