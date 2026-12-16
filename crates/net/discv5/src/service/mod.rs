@@ -340,7 +340,7 @@ impl Service {
                     self.start_request(
                         now,
                         contact,
-                        RequestKind::Ping { callback, provoked_by: None },
+                        RequestKind::Ping { callback, provoked_by: None, incoming: false },
                     );
                 }
                 None => respond(callback, Err(RequestError::NotContactable)),
@@ -739,9 +739,9 @@ impl Service {
             ) => {
                 let Some(request) = self.take_request(now, id, true) else { return };
                 let recipient = canonical(SocketAddr::new(recipient_ip, recipient_port));
-                if let RequestKind::Ping { callback, provoked_by } = request.kind {
+                if let RequestKind::Ping { callback, incoming, .. } = request.kind {
                     respond(callback, Ok(Pong { enr_seq, recipient }));
-                    let origin = if provoked_by.is_some() { Origin::Provoked } else { Origin::Own };
+                    let origin = if incoming { Origin::Incoming } else { Origin::Own };
                     self.on_proven(now, key, origin);
                 }
                 self.on_vote(now, key, recipient);
@@ -934,7 +934,7 @@ impl Service {
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
             // A node that keeps handshaking gets one ping, not one per handshake.
-            self.start_proof_ping(now, contact, Some(key.1.ip()));
+            self.start_proof_ping(now, contact, Some(key.1.ip()), true);
         }
     }
 
@@ -978,20 +978,23 @@ impl Service {
             }
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
+            // It stays an incoming node if it contacted us, on this session or before the ping it
+            // answered.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
                 self.start_proof_ping(
                     now,
                     contact,
                     (origin != Origin::RecordRequest).then_some(key.1.ip()),
+                    origin == Origin::Incoming || peer.direction == ConnectionDirection::Incoming,
                 );
             }
             return
         }
         let enr = enr.clone();
-        // A node that made us send the ping it answered is incoming, whatever session that ping
-        // ended up on.
+        // A node that contacted us before we sent the ping it answered is incoming, whatever
+        // session that ping ended up on.
         let mut direction =
-            if origin == Origin::Provoked { ConnectionDirection::Incoming } else { peer.direction };
+            if origin == Origin::Incoming { ConnectionDirection::Incoming } else { peer.direction };
         let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
         // A ban is recorded before it clears the table, so a node banned while its response was on
@@ -1453,7 +1456,7 @@ impl Service {
             self.start_request(
                 now,
                 contact,
-                RequestKind::Ping { callback: None, provoked_by: None },
+                RequestKind::Ping { callback: None, provoked_by: None, incoming: false },
             );
         }
     }
@@ -1464,8 +1467,14 @@ impl Service {
     /// is also skipped if [`MAX_PROOF_PINGS`] of them are in flight, or
     /// [`MAX_PROOF_PINGS_PER_SUBNET`] for nodes of its subnet. Only the ping to a node whose
     /// record the application asked for is not provoked, because nothing asks for that record
-    /// again.
-    fn start_proof_ping(&mut self, now: Instant, contact: Contact, provoked_by: Option<IpAddr>) {
+    /// again. `incoming` is whether the node contacted us, see [`RequestKind::Ping`].
+    fn start_proof_ping(
+        &mut self,
+        now: Instant,
+        contact: Contact,
+        provoked_by: Option<IpAddr>,
+        incoming: bool,
+    ) {
         let mut asked = false;
         let mut provoked = 0;
         let mut in_subnet = 0;
@@ -1481,7 +1490,11 @@ impl Service {
                 (in_subnet < MAX_PROOF_PINGS_PER_SUBNET || is_local_network(ip))
         });
         if !asked && has_room {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, provoked_by });
+            self.start_request(
+                now,
+                contact,
+                RequestKind::Ping { callback: None, provoked_by, incoming },
+            );
         }
     }
 
@@ -1946,6 +1959,9 @@ enum RequestKind {
         /// its other socket. Such a ping counts against [`MAX_PROOF_PINGS`] and
         /// [`MAX_PROOF_PINGS_PER_SUBNET`].
         provoked_by: Option<IpAddr>,
+        /// Whether the node contacted us before we sent the ping. A node the ping proves then
+        /// enters the table as an incoming node, whatever session the ping ends up on.
+        incoming: bool,
     },
     FindNode {
         distances: Distances,
@@ -1996,14 +2012,14 @@ enum FindNodePurpose {
 /// Why a request was sent, which decides how the node that answers it is trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-    /// The node made us send it: a proof ping it provoked by contacting us or by answering from
-    /// its other socket. A node it proves enters the table as an incoming node.
-    Provoked,
+    /// A proof ping to a node that contacted us. A node it proves enters the table as an incoming
+    /// node.
+    Incoming,
     /// The application asked for the node's record. A proof ping that follows is sent whatever
     /// the caps, because nothing asks for that record again.
     RecordRequest,
-    /// Any other request: a lookup step, a record refresh, a table ping, or a ping or TALKREQ of
-    /// the application.
+    /// Any other request: a lookup step, a record refresh, a table ping, a proof ping to a node
+    /// that did not contact us, or a ping or TALKREQ of the application.
     Own,
 }
 
