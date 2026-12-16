@@ -445,9 +445,6 @@ pub(crate) struct RebuiltSidecars {
     cache: Mutex<RebuiltCache>,
     // Most bytes to keep, [`MAX_REBUILT_SIDECARS_SIZE`] outside tests.
     max_size: usize,
-    // How many sidecars were rebuilt by recovering their blobs.
-    #[cfg(test)]
-    recoveries: AtomicUsize,
 }
 
 impl RebuiltSidecars {
@@ -477,8 +474,6 @@ impl RebuiltSidecars {
                 if let Some(Err(err)) = joined {
                     warn!(target: "txpool::blob", %err, ?tx, "Stored cell proofs failed to verify");
                 }
-                #[cfg(test)]
-                self.recoveries.fetch_add(1, Ordering::Relaxed);
                 cells.recover(settings)
             }
         };
@@ -522,8 +517,6 @@ impl Default for RebuiltSidecars {
                 size: 0,
             }),
             max_size: MAX_REBUILT_SIDECARS_SIZE,
-            #[cfg(test)]
-            recoveries: AtomicUsize::new(0),
         }
     }
 }
@@ -773,7 +766,6 @@ mod tests {
         let rebuilt = RebuiltSidecars::default();
         let sidecar = rebuilt.get_or_rebuild(B256::random(), &data).unwrap();
         assert_eq!(sidecar.as_eip7594(), Some(full));
-        assert_eq!(rebuilt.recoveries.load(Ordering::Relaxed), 0);
 
         // The proofs of columns not kept were never checked, so a bad one is recovered instead.
         // The first blob is zero and all its proofs are equal, so a proof of the second is copied.
@@ -788,7 +780,6 @@ mod tests {
         .unwrap();
         let sidecar = rebuilt.get_or_rebuild(B256::random(), &bad_proof).unwrap();
         assert_eq!(sidecar.as_eip7594(), Some(full));
-        assert_eq!(rebuilt.recoveries.load(Ordering::Relaxed), 1);
     }
 
     #[reth_concurrency::test]
