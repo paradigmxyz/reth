@@ -1316,5 +1316,15 @@ mod tests {
             result,
             Err(MessageError::ExpectedStatusMessage(EthMessageID::GetBlockBodies))
         ));
+
+        // The id alone is enough: the body is never decoded once the id is rejected.
+        let result = ProtocolMessage::<EthNetworkPrimitives>::decode_status(
+            EthVersion::Eth68,
+            &mut &encoded[..1],
+        );
+        assert!(matches!(
+            result,
+            Err(MessageError::ExpectedStatusMessage(EthMessageID::GetBlockBodies))
+        ));
     }
 }
