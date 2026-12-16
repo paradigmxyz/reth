@@ -41,7 +41,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     iter,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -73,14 +73,32 @@ pub(crate) const MAX_SESSIONS: u32 = 1000;
 /// beyond it.
 pub(crate) const MAX_CHALLENGES: u32 = 1000;
 
+/// Maximum number of WHOAREYOU challenges sent to one subnet, see [`subnet`], per
+/// [`REQUEST_TIMEOUT`], the lifetime of a challenge, so that one host cannot fill the challenge
+/// table and evict the challenges of other nodes. Local network addresses are not limited, see
+/// [`is_local_network`].
+///
+/// The nodes of a subnet share the limit: while one of them uses it up, the others cannot start a
+/// session with the local node. Their established sessions and the sessions the local node starts
+/// need no challenge and keep working. A limit per address would not hold back a host with many
+/// addresses, e.g. an IPv6 prefix.
+pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
+
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of liveness pings in flight: pings that let a node that is not a connected
-/// member prove its endpoint, after it contacted us or answered from its other socket. Nodes
-/// beyond it are not pinged, so that a flood of handshakes leaves the request slots to lookups and
-/// table pings.
-pub(crate) const MAX_LIVENESS_PINGS: usize = 64;
+/// Maximum number of provoked proof pings in flight. A proof ping lets a node that is not a
+/// connected member prove its endpoint, and it is provoked if the node made us send it, by
+/// contacting us or by answering from its other socket. Nodes beyond the cap are not pinged, so
+/// that a flood of handshakes leaves the request slots to lookups and table pings.
+pub(crate) const MAX_PROOF_PINGS: usize = 64;
+
+/// Maximum number of provoked proof pings in flight for nodes of one subnet, see [`subnet`],
+/// so that one host with many node ids cannot use up [`MAX_PROOF_PINGS`]. The subnet is that of
+/// the address the node made us send the ping from, not of the socket the ping goes to, which in
+/// dual-stack mode is whatever its record claims. Local network addresses are not limited, see
+/// [`is_local_network`].
+pub(crate) const MAX_PROOF_PINGS_PER_SUBNET: usize = 2;
 
 /// Maximum number of requests waiting for the handshake with one node.
 pub(crate) const MAX_QUEUED_REQUESTS: usize = 16;
@@ -147,6 +165,9 @@ pub struct Service {
     sessions: LruMap<PeerKey, Peer>,
     /// WHOAREYOU challenges we sent, waiting for a handshake packet.
     challenges: LruMap<PeerKey, Challenge>,
+    /// End of the current window of each subnet and the number of challenges sent to it in that
+    /// window, see [`MAX_CHALLENGES_PER_SUBNET`].
+    challenge_windows: LruMap<IpAddr, (Instant, usize)>,
     /// Our requests in flight.
     requests: HashMap<RequestId, Request>,
     /// Request of the last packet sent for it, by destination socket and nonce, to match WHOAREYOU
@@ -218,6 +239,7 @@ impl Service {
             shared,
             sessions: LruMap::new(MAX_SESSIONS),
             challenges: LruMap::new(MAX_CHALLENGES),
+            challenge_windows: LruMap::new(MAX_CHALLENGES),
             requests: HashMap::new(),
             nonces: HashMap::new(),
             handshakes: HashMap::new(),
@@ -323,7 +345,7 @@ impl Service {
                     self.start_request(
                         now,
                         contact,
-                        RequestKind::Ping { callback, liveness: false },
+                        RequestKind::Ping { callback, provoked_by: None, incoming: false },
                     );
                 }
                 None => respond(callback, Err(RequestError::NotContactable)),
@@ -722,10 +744,11 @@ impl Service {
             ) => {
                 let Some(request) = self.take_request(now, id, true) else { return };
                 let recipient = canonical(SocketAddr::new(recipient_ip, recipient_port));
-                if let RequestKind::Ping { callback, .. } = request.kind {
+                if let RequestKind::Ping { callback, incoming, .. } = request.kind {
                     respond(callback, Ok(Pong { enr_seq, recipient }));
+                    let origin = if incoming { Origin::Incoming } else { Origin::Own };
+                    self.on_proven(now, key, origin);
                 }
-                self.on_proven(now, key, true);
                 self.on_vote(now, key, recipient);
                 let outdated = self
                     .sessions
@@ -774,7 +797,7 @@ impl Service {
                 {
                     respond(Some(callback), Ok(response.to_vec()));
                 }
-                self.on_proven(now, key, true);
+                self.on_proven(now, key, Origin::Own);
             }
             (_, message) => {
                 trace!(target: "net::discv5", src = %key.1, ?message, "ignoring mismatched response");
@@ -790,8 +813,11 @@ impl Service {
             return
         };
         let key = contact.key();
-        // Only the record the application asked for is not asked for again.
-        let liveness = !matches!(purpose, FindNodePurpose::RequestEnr(_));
+        let origin = if matches!(purpose, FindNodePurpose::RequestEnr(_)) {
+            Origin::RecordRequest
+        } else {
+            Origin::Own
+        };
         match purpose {
             FindNodePurpose::Query(query_id) => {
                 if let Some(query) = self.queries.get_mut(&query_id) {
@@ -815,7 +841,7 @@ impl Service {
                 }
             }
         }
-        self.on_proven(now, key, liveness);
+        self.on_proven(now, key, origin);
     }
 
     /// Answers FINDNODE with up to [`QUERY_RESULTS`] records in at most [`MAX_NODES_PACKETS`]
@@ -898,7 +924,7 @@ impl Service {
     fn on_established(&mut self, now: Instant, key: PeerKey) {
         let Some(peer) = self.sessions.peek(&key) else { return };
         let direction = peer.direction;
-        let liveness = (direction == ConnectionDirection::Incoming)
+        let unproven = (direction == ConnectionDirection::Incoming)
             .then(|| peer.enr.clone())
             .flatten()
             .filter(|enr| self.ip_mode.advertises(enr, key.1));
@@ -908,12 +934,12 @@ impl Service {
             votes.on_incoming_session(key.1.is_ipv4());
         }
         self.announce(key);
-        if let Some(enr) = liveness &&
+        if let Some(enr) = unproven &&
             !self.table_status(key.0).is_some_and(|status| status.is_connected()) &&
             let Some(contact) = Contact::from_enr(self.ip_mode, enr)
         {
             // A node that keeps handshaking gets one ping, not one per handshake.
-            self.start_proof_ping(now, contact, true);
+            self.start_proof_ping(now, contact, Some(key.1.ip()), true);
         }
     }
 
@@ -936,10 +962,11 @@ impl Service {
 
     /// Inserts or marks connected a node that answered our request, if its record advertises
     /// the socket it answered from and requests go to that socket. A node that answered from
-    /// another socket its record advertises is pinged on the socket requests go to instead.
-    /// Nothing to do for a node that is a connected member already. `liveness` is whether that
-    /// ping is a liveness ping: always, unless the application asked for the node's record.
-    fn on_proven(&mut self, now: Instant, key: PeerKey, liveness: bool) {
+    /// another socket its record advertises is pinged on the socket requests go to instead, unless
+    /// it is a member the table contacts on the socket it answered from, which is marked
+    /// connected. Nothing to do for a node that is a connected member already. `origin` is why the
+    /// answered request was sent.
+    fn on_proven(&mut self, now: Instant, key: PeerKey, origin: Origin) {
         if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
@@ -948,15 +975,31 @@ impl Service {
             return
         };
         if self.ip_mode.get_contactable_addr(enr) != Some(key.1) {
+            // A member the table contacts on this socket is alive, whatever socket a newer record
+            // of it prefers.
+            if self.set_table_state(key, ConnectionState::Connected) {
+                self.schedule_ping(now, key.0);
+                return
+            }
             // The node answered from its other advertised socket. The table holds a node only
             // once it answered from the socket requests go to, so it enters when it answers there.
+            // It stays an incoming node if it contacted us, on this session or before the ping it
+            // answered.
             if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
-                self.start_proof_ping(now, contact, liveness);
+                self.start_proof_ping(
+                    now,
+                    contact,
+                    (origin != Origin::RecordRequest).then_some(key.1.ip()),
+                    origin == Origin::Incoming || peer.direction == ConnectionDirection::Incoming,
+                );
             }
             return
         }
         let enr = enr.clone();
-        let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
+        // A node that contacted us before we sent the ping it answered is incoming, whatever
+        // session that ping ended up on.
+        let mut direction =
+            if origin == Origin::Incoming { ConnectionDirection::Incoming } else { peer.direction };
         let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
         // A ban is recorded before it clears the table, so a node banned while its response was on
@@ -978,6 +1021,12 @@ impl Service {
             );
             return
         }
+        // A member or pending node keeps its direction: answering a later request on a session we
+        // initiated does not turn a node that contacted us into one we found.
+        if let Entry::Present(_, status) | Entry::Pending(_, status) = kbuckets.entry(&k) {
+            direction = status.direction;
+        }
+        let status = NodeStatus { direction, state: ConnectionState::Connected };
         let result = kbuckets.insert_or_update(&k, enr, status, now);
         drop(kbuckets);
         trace!(target: "net::discv5", node_id = %key.0, ?result, "node proved its endpoint");
@@ -1014,11 +1063,13 @@ impl Service {
 
     /// Records the external address a PONG reports and updates the local ENR if it wins.
     fn on_vote(&mut self, now: Instant, key: PeerKey, recipient: SocketAddr) {
-        let Some(peer) = self.votes.as_ref().and_then(|_| self.sessions.peek(&key)) else { return };
-        // Only a connected member on a session we initiated votes. A node that contacted us chose
-        // its own identity and socket, and answering the liveness ping does not change that.
-        let trusted = peer.direction == ConnectionDirection::Outgoing &&
-            self.table_status(key.0).is_some_and(|status| status.is_connected());
+        // Only a connected member we found ourselves votes. A node that contacted us chose its own
+        // identity and socket, and answering the proof ping does not change that. The table says
+        // which it is, not the session: a node makes us initiate a new one by answering a request
+        // with a WHOAREYOU.
+        let trusted = self
+            .table_status(key.0)
+            .is_some_and(|status| status.is_connected() && !status.is_incoming());
         let Some(votes) = &mut self.votes else { return };
         let Some(winner) =
             votes.insert(now, key.0, recipient, trusted, self.ip_mode == IpMode::DualStack)
@@ -1117,13 +1168,28 @@ impl Service {
         self.announce(key);
     }
 
-    /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one.
+    /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one, unless
+    /// its subnet was sent [`MAX_CHALLENGES_PER_SUBNET`] in the current window.
     fn send_challenge(&mut self, now: Instant, key: PeerKey, nonce: &MessageNonce) {
         if let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) {
             let packet = challenge.packet;
             self.outbox.push(key.1, |buf| buf.extend_from_slice(&packet));
             trace!(target: "net::discv5", src = %key.1, "resent WHOAREYOU");
             return
+        }
+        let ip = key.1.ip();
+        if !is_local_network(ip) &&
+            let Some((window_end, sent)) =
+                self.challenge_windows.get_or_insert(subnet(ip), || (now + REQUEST_TIMEOUT, 0))
+        {
+            if *window_end <= now {
+                (*window_end, *sent) = (now + REQUEST_TIMEOUT, 0);
+            }
+            if *sent == MAX_CHALLENGES_PER_SUBNET {
+                trace!(target: "net::discv5", src = %key.1, "too many challenges for the subnet");
+                return
+            }
+            *sent += 1;
         }
         let enr = self.sessions.peek(&key).and_then(|peer| peer.enr.clone()).or_else(|| {
             let k = kbucket_key(key.0);
@@ -1251,19 +1317,7 @@ impl Service {
         self.fail_request(now, id, RequestError::Timeout);
         // The session stays: a lost packet does not mean the node lost the session, and if it
         // did, it answers our next message with a WHOAREYOU.
-        // A request to another socket than the one the table holds, e.g. the socket of a stale
-        // record a lookup returned, says nothing about the member or pending node.
-        let k = kbucket_key(key.0);
-        let mut kbuckets = self.shared.kbuckets.write();
-        let socket = match kbuckets.entry(&k) {
-            Entry::Present(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
-            Entry::Pending(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
-            _ => None,
-        };
-        if socket == Some(key.1) {
-            let result = kbuckets.update_node_status(&k, ConnectionState::Disconnected, None);
-            trace!(target: "net::discv5", node_id = %key.0, ?result, "marked node disconnected");
-        }
+        self.set_table_state(key, ConnectionState::Disconnected);
     }
 
     /// Removes a request. If it started a handshake, the requests waiting for it are sent again
@@ -1404,25 +1458,48 @@ impl Service {
             .and_then(|bucket| bucket.get(key))
             .map(|node| node.value.clone());
         if let Some(contact) = enr.and_then(|enr| Contact::from_enr(self.ip_mode, enr)) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness: false });
+            self.start_request(
+                now,
+                contact,
+                RequestKind::Ping { callback: None, provoked_by: None, incoming: false },
+            );
         }
     }
 
     /// Pings a node that is not a connected member so that it can prove the socket requests to
     /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well. A `liveness` ping is also skipped if [`MAX_LIVENESS_PINGS`] of them are in flight.
-    /// Only the ping to a node whose record the application asked for is not one, because nothing
-    /// asks for that record again.
-    fn start_proof_ping(&mut self, now: Instant, contact: Contact, liveness: bool) {
-        let mut liveness_pings = 0;
+    /// as well. `provoked_by` is the address of the node if it made us send the ping: such a ping
+    /// is also skipped if [`MAX_PROOF_PINGS`] of them are in flight, or
+    /// [`MAX_PROOF_PINGS_PER_SUBNET`] for nodes of its subnet. Only the ping to a node whose
+    /// record the application asked for is not provoked, because nothing asks for that record
+    /// again. `incoming` is whether the node contacted us, see [`RequestKind::Ping`].
+    fn start_proof_ping(
+        &mut self,
+        now: Instant,
+        contact: Contact,
+        provoked_by: Option<IpAddr>,
+        incoming: bool,
+    ) {
         let mut asked = false;
+        let mut provoked = 0;
+        let mut in_subnet = 0;
         for request in self.requests.values() {
             asked |= request.contact.key() == contact.key();
-            liveness_pings +=
-                usize::from(matches!(request.kind, RequestKind::Ping { liveness: true, .. }));
+            if let RequestKind::Ping { provoked_by: Some(other), .. } = request.kind {
+                provoked += 1;
+                in_subnet += usize::from(provoked_by.is_some_and(|ip| subnet(ip) == subnet(other)));
+            }
         }
-        if !asked && (!liveness || liveness_pings < MAX_LIVENESS_PINGS) {
-            self.start_request(now, contact, RequestKind::Ping { callback: None, liveness });
+        let has_room = provoked_by.is_none_or(|ip| {
+            provoked < MAX_PROOF_PINGS &&
+                (in_subnet < MAX_PROOF_PINGS_PER_SUBNET || is_local_network(ip))
+        });
+        if !asked && has_room {
+            self.start_request(
+                now,
+                contact,
+                RequestKind::Ping { callback: None, provoked_by, incoming },
+            );
         }
     }
 
@@ -1446,6 +1523,26 @@ impl Service {
             .get_bucket(&k)
             .and_then(|bucket| bucket.get(&k))
             .map(|n| n.status)
+    }
+
+    /// Sets the connection state of the member or pending node `key.0` if the table contacts it on
+    /// `key.1`, and returns whether it does. A request to another socket than the one the table
+    /// holds, e.g. the socket of a stale record a lookup returned, says nothing about the member
+    /// or pending node.
+    fn set_table_state(&self, key: PeerKey, state: ConnectionState) -> bool {
+        let k = kbucket_key(key.0);
+        let mut kbuckets = self.shared.kbuckets.write();
+        let socket = match kbuckets.entry(&k) {
+            Entry::Present(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            Entry::Pending(entry, _) => self.ip_mode.get_contactable_addr(entry.value()),
+            _ => None,
+        };
+        if socket != Some(key.1) {
+            return false
+        }
+        let result = kbuckets.update_node_status(&k, state, None);
+        trace!(target: "net::discv5", node_id = %key.0, ?state, ?result, "updated node state");
+        true
     }
 
     fn is_contact_banned(&self, contact: &Contact, now: Instant) -> bool {
@@ -1580,8 +1677,8 @@ impl Outbox {
 /// A command from the [`Discv5`](crate::Discv5) handle.
 #[derive(Debug)]
 pub enum Command {
-    /// Pings a node. Without a callback this is a liveness ping: a node that answers from the
-    /// socket its record advertises enters the routing table.
+    /// Pings a node. A node that answers from the socket its record advertises enters the
+    /// routing table, with or without a callback.
     Ping {
         /// The node.
         enr: Enr<SecretKey>,
@@ -1863,8 +1960,13 @@ impl Request {
 enum RequestKind {
     Ping {
         callback: Option<oneshot::Sender<Result<Pong, RequestError>>>,
-        /// Whether the ping counts against [`MAX_LIVENESS_PINGS`].
-        liveness: bool,
+        /// Address of the node if it made us send the ping, by contacting us or by answering from
+        /// its other socket. Such a ping counts against [`MAX_PROOF_PINGS`] and
+        /// [`MAX_PROOF_PINGS_PER_SUBNET`].
+        provoked_by: Option<IpAddr>,
+        /// Whether the node contacted us before we sent the ping. A node the ping proves then
+        /// enters the table as an incoming node, whatever session the ping ends up on.
+        incoming: bool,
     },
     FindNode {
         distances: Distances,
@@ -1912,6 +2014,20 @@ enum FindNodePurpose {
     RequestEnr(oneshot::Sender<Result<Enr<SecretKey>, RequestError>>),
 }
 
+/// Why a request was sent, which decides how the node that answers it is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A proof ping to a node that contacted us. A node it proves enters the table as an incoming
+    /// node.
+    Incoming,
+    /// The application asked for the node's record. A proof ping that follows is sent whatever
+    /// the caps, because nothing asks for that record again.
+    RecordRequest,
+    /// Any other request: a lookup step, a record refresh, a table ping, a proof ping to a node
+    /// that did not contact us, or a ping or TALKREQ of the application.
+    Own,
+}
+
 /// Returns the routing table key of a node id.
 pub(crate) const fn kbucket_key(node_id: NodeId) -> Key<NodeId> {
     Key::new_raw(node_id, node_id.raw())
@@ -1927,12 +2043,10 @@ pub(crate) const fn canonical(socket: SocketAddr) -> SocketAddr {
 /// [`MAX_NODES_PER_SUBNET_BUCKET`] other members of its bucket and fewer than
 /// [`MAX_NODES_PER_SUBNET_TABLE`] other members of the table share its subnet.
 ///
-/// A subnet is an IPv4 /24 or an IPv6 /48. Members count with the address the local node contacts
+/// Subnets are those of [`subnet`]. Members count with the address the local node contacts
 /// their record at, see [`IpMode::get_contactable_addr`], and are told apart by node id, so the
-/// node's own entry, whatever its record, never counts against it. Loopback, private and
-/// link-local IPv4 addresses and loopback, unique local and link-local IPv6 addresses are not
-/// restricted: only a node on the local network can prove such an address, and local devnets put
-/// all their nodes in one subnet.
+/// node's own entry, whatever its record, never counts against it. Addresses of the local network,
+/// see [`is_local_network`], are not restricted.
 ///
 /// Reads no clock and takes no lock: callers hold the table lock across the check and the
 /// mutation it guards.
@@ -1942,28 +2056,14 @@ pub(crate) fn subnet_has_room(
     key: &Key<NodeId>,
     ip: IpAddr,
 ) -> bool {
-    let local = match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    };
-    if local {
+    if is_local_network(ip) {
         return true
     }
     let in_subnet = |node: &&Node<NodeId, Enr<SecretKey>>| {
         node.key != *key &&
-            ip_mode.get_contactable_addr(&node.value).is_some_and(|other| {
-                match (ip, other.ip()) {
-                    (IpAddr::V4(ip), IpAddr::V4(other)) => {
-                        ip.octets().get(..IPV4_SUBNET_PREFIX_BYTES) ==
-                            other.octets().get(..IPV4_SUBNET_PREFIX_BYTES)
-                    }
-                    (IpAddr::V6(ip), IpAddr::V6(other)) => {
-                        ip.octets().get(..IPV6_SUBNET_PREFIX_BYTES) ==
-                            other.octets().get(..IPV6_SUBNET_PREFIX_BYTES)
-                    }
-                    _ => false,
-                }
-            })
+            ip_mode
+                .get_contactable_addr(&node.value)
+                .is_some_and(|other| subnet(other.ip()) == subnet(ip))
     };
     kbuckets.get_bucket(key).is_none_or(|bucket| {
         bucket.iter().filter(in_subnet).take(MAX_NODES_PER_SUBNET_BUCKET).count() <
@@ -1975,6 +2075,32 @@ pub(crate) fn subnet_has_room(
         .take(MAX_NODES_PER_SUBNET_TABLE)
         .count() <
         MAX_NODES_PER_SUBNET_TABLE
+}
+
+/// Returns `true` for an address of the local network, which the subnet limits do not restrict: a
+/// loopback, private or link-local IPv4 address or a loopback, unique local or link-local IPv6
+/// address. Only a node on the local network can use such an address, and local devnets put all
+/// their nodes in one subnet.
+const fn is_local_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// Returns the subnet of an address, its IPv4 /24 or IPv6 /48, as the address with the other bits
+/// zeroed.
+const fn subnet(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(ip) => {
+            let host_bits = u32::BITS - 8 * IPV4_SUBNET_PREFIX_BYTES as u32;
+            IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() >> host_bits << host_bits))
+        }
+        IpAddr::V6(ip) => {
+            let host_bits = u128::BITS - 8 * IPV6_SUBNET_PREFIX_BYTES as u32;
+            IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() >> host_bits << host_bits))
+        }
+    }
 }
 
 /// Returns the unexpired session for `key`, removing an expired one and updating the
