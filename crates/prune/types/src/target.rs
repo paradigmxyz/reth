@@ -67,22 +67,10 @@ pub struct PruneModes {
     #[cfg_attr(any(test, feature = "serde"), serde(skip_serializing_if = "Option::is_none"))]
     pub receipts: Option<PruneMode>,
     /// Account History pruning configuration.
-    #[cfg_attr(
-        any(test, feature = "serde"),
-        serde(
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_opt_prune_mode_with_min_blocks::<MINIMUM_UNWIND_SAFE_DISTANCE, _>"
-        )
-    )]
+    #[cfg_attr(any(test, feature = "serde"), serde(skip_serializing_if = "Option::is_none"))]
     pub account_history: Option<PruneMode>,
     /// Storage History pruning configuration.
-    #[cfg_attr(
-        any(test, feature = "serde"),
-        serde(
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_opt_prune_mode_with_min_blocks::<MINIMUM_UNWIND_SAFE_DISTANCE, _>"
-        )
-    )]
+    #[cfg_attr(any(test, feature = "serde"), serde(skip_serializing_if = "Option::is_none"))]
     pub storage_history: Option<PruneMode>,
     /// Bodies History pruning configuration.
     #[cfg_attr(any(test, feature = "serde"), serde(skip_serializing_if = "Option::is_none"))]
@@ -194,81 +182,10 @@ impl PruneModes {
     }
 }
 
-/// Deserializes [`Option<PruneMode>`] and validates that the value is not less than the const
-/// generic parameter `MIN_BLOCKS`. This parameter represents the number of blocks that needs to be
-/// left in database after the pruning.
-///
-/// 1. For [`PruneMode::Full`], it fails if `MIN_BLOCKS > 0`.
-/// 2. For [`PruneMode::Distance`], it fails if `distance < MIN_BLOCKS + 1`. `+ 1` is needed because
-///    `PruneMode::Distance(0)` means that we leave zero blocks from the latest, meaning we have one
-///    block in the database.
-#[cfg(any(test, feature = "serde"))]
-fn deserialize_opt_prune_mode_with_min_blocks<
-    'de,
-    const MIN_BLOCKS: u64,
-    D: serde::Deserializer<'de>,
->(
-    deserializer: D,
-) -> Result<Option<PruneMode>, D::Error> {
-    use serde::Deserialize;
-    let prune_mode = Option::<PruneMode>::deserialize(deserializer)?;
-    if let Some(prune_mode) = prune_mode.as_ref() {
-        serde_deserialize_validate::<MIN_BLOCKS, D>(prune_mode)?;
-    }
-    Ok(prune_mode)
-}
-
-#[cfg(any(test, feature = "serde"))]
-fn serde_deserialize_validate<'a, 'de, const MIN_BLOCKS: u64, D: serde::Deserializer<'de>>(
-    prune_mode: &'a PruneMode,
-) -> Result<(), D::Error> {
-    use alloc::format;
-    match prune_mode {
-        PruneMode::Full if MIN_BLOCKS > 0 => {
-            Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Str("full"),
-                // This message should have "expected" wording
-                &format!("prune mode that leaves at least {MIN_BLOCKS} blocks in the database")
-                    .as_str(),
-            ))
-        }
-        PruneMode::Distance(distance) if *distance < MIN_BLOCKS => {
-            Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Unsigned(*distance),
-                // This message should have "expected" wording
-                &format!("prune mode that leaves at least {MIN_BLOCKS} blocks in the database")
-                    .as_str(),
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use serde::Deserialize;
-
-    #[test]
-    fn test_deserialize_opt_prune_mode_with_min_blocks() {
-        #[derive(Debug, Deserialize, PartialEq, Eq)]
-        struct V(
-            #[serde(deserialize_with = "deserialize_opt_prune_mode_with_min_blocks::<10, _>")]
-            Option<PruneMode>,
-        );
-
-        assert!(serde_json::from_str::<V>(r#"{"distance": 10}"#).is_ok());
-        assert_matches!(
-            serde_json::from_str::<V>(r#"{"distance": 9}"#),
-            Err(err) if err.to_string() == "invalid value: integer `9`, expected prune mode that leaves at least 10 blocks in the database"
-        );
-
-        assert_matches!(
-            serde_json::from_str::<V>(r#""full""#),
-            Err(err) if err.to_string() == "invalid value: string \"full\", expected prune mode that leaves at least 10 blocks in the database"
-        );
-    }
 
     #[test]
     fn unwind_below_recorded_history_checkpoint() {

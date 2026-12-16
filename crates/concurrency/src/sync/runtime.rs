@@ -32,6 +32,23 @@ impl Runtime {
         Self { seed: Some(seed) }
     }
 
+    /// Arms a one-shot crash in the current simulation, shared by all threads and async tasks.
+    ///
+    /// The scheduler allows `steps` more task dispatches, then calls `terminate` before the
+    /// next dispatch. Zero fires at the next scheduling point, not inside this call. The caller
+    /// can park to let background work proceed. If execution ends first, the callback is discarded.
+    ///
+    /// The callback runs inside the scheduler and must terminate the worker process without
+    /// unwinding or using simulated primitives.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a simulation or if a crash is already armed.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub fn crash_after_steps(steps: u64, terminate: fn() -> !) {
+        deterministic::arm_crash(steps, terminate);
+    }
+
     /// Runs `work` and returns its result after simulation teardown completes.
     ///
     /// Generate Arbitrary and property-test inputs before calling `run`, then move

@@ -11,7 +11,7 @@ use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlaySta
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Map, BlockNumber, B256};
 // Shared with native database unwind and engine persistence; those callers are not simulated.
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use reth_lru::LruMap;
 use reth_metrics::{
     metrics::{Counter, Gauge},
@@ -32,6 +32,12 @@ use std::{
     sync::Arc,
 };
 use tracing::{debug, warn};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use parking_lot::Mutex;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
 
 #[cfg(test)]
 use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
@@ -161,14 +167,12 @@ where
     Ok(TrieUpdatesSorted::new(account_nodes, storage_tries))
 }
 
-/// Maximum number of ranges retained for anchors that peers choose.
-///
-/// A peer answered while its root is rebuilt retries about a slot later, and rebuilds of other
-/// roots finish meanwhile, so this keeps about twice as many as finish in that time.
+/// Maximum number of ranges retained for anchors that peers choose, since keys change with every
+/// persisted `Finish` and small ranges would otherwise pile up under [`MAX_BOUNDED_RANGE_NODES`].
 const MAX_BOUNDED_RANGES: u32 = 8;
 
-// Most trie nodes retained across bounded ranges, about 400 MB at the ~200 bytes a node took in
-// measurements. Ranges grow with the trie depth, so on mainnet this binds before the count.
+/// Most trie nodes retained across the ranges for anchors that peers choose, about 400 MB at the
+/// ~200 bytes a node took in measurements. On mainnet this binds before the count.
 const MAX_BOUNDED_RANGE_NODES: usize = 2_000_000;
 
 /// Thread-safe changeset cache.
@@ -448,16 +452,6 @@ impl ChangesetCache {
         Ok(accumulated_reverts)
     }
 
-    /// Returns the reverts of `range`, which ends at `finish`, if the bounded set holds them.
-    pub(crate) fn bounded_range(
-        &self,
-        range: &RangeInclusive<BlockNumber>,
-        finish: BlockNumHash,
-    ) -> Option<Arc<TrieUpdatesSorted>> {
-        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
-        self.bounded_ranges.lock().ranges.get(&key).cloned()
-    }
-
     /// Like [`Self::get_or_compute_range`] for a `range` ending at `finish`, but retains the
     /// reverts in the bounded set instead of the shared cache.
     pub(crate) fn get_or_compute_bounded_range<N, P>(
@@ -466,8 +460,52 @@ impl ChangesetCache {
         range: RangeInclusive<BlockNumber>,
         partial_state_trie: BlockNumHash,
         finish: BlockNumHash,
-        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+        finish_builder: impl Fn() -> OverlayBuilder<N>,
     ) -> ProviderResult<Arc<TrieUpdatesSorted>>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        if let Some(accumulated_reverts) = self.cached_bounded_range(
+            provider,
+            &range,
+            partial_state_trie,
+            finish,
+            u64::MAX,
+            &finish_builder,
+        )? {
+            return Ok(accumulated_reverts)
+        }
+        let accumulated_reverts = self.get_or_compute_range(
+            provider,
+            range.clone(),
+            partial_state_trie,
+            finish,
+            false,
+            finish_builder,
+        )?;
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
+        self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
+        Ok(accumulated_reverts)
+    }
+
+    /// Returns the reverts of `range` ending at `finish` from the bounded set or the engine's, or
+    /// extends a retained prefix by blocks the engine holds or at most `max_extension` others.
+    pub(crate) fn cached_bounded_range<N, P>(
+        &self,
+        provider: &P,
+        range: &RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        max_extension: u64,
+        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+    ) -> ProviderResult<Option<Arc<TrieUpdatesSorted>>>
     where
         N: NodePrimitives,
         P: DBProvider
@@ -480,58 +518,63 @@ impl ChangesetCache {
     {
         let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
         if let Some(accumulated_reverts) = self.bounded_ranges.lock().ranges.get(&key) {
-            return Ok(Arc::clone(accumulated_reverts))
+            return Ok(Some(Arc::clone(accumulated_reverts)))
+        }
+        let shared = self.inner.read().get(&key);
+        if let Some(accumulated_reverts) = shared {
+            self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
+            return Ok(Some(accumulated_reverts))
         }
         // Persistence moves `finish` past a retained range, so extend it by the newly persisted
         // blocks rather than rewinding every block of the range again.
-        let Some((older_key, older)) = self.bounded_prefix(provider, &range)? else {
-            let accumulated_reverts = self.get_or_compute_range(
-                provider,
-                range,
-                partial_state_trie,
-                finish,
-                false,
-                finish_builder,
-            )?;
-            self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
-            return Ok(accumulated_reverts)
+        let Some((older_key, older)) = self.bounded_prefix(provider, range)? else {
+            return Ok(None)
         };
-        let suffix = self.get_or_compute_range(
-            provider,
-            (older_key.end_block + 1)..=*range.end(),
-            partial_state_trie,
-            finish,
-            false,
-            finish_builder,
-        )?;
+        // The engine retains recently persisted blocks, so only a suffix it lacks is bounded.
+        let suffix_blocks = (older_key.end_block + 1)..=*range.end();
+        let suffix =
+            match self.get_cached_range(provider, suffix_blocks.clone(), finish.hash, false)? {
+                Some(suffix) => suffix,
+                None if *range.end() - older_key.end_block > max_extension => return Ok(None),
+                None => self.get_or_compute_range(
+                    provider,
+                    suffix_blocks,
+                    partial_state_trie,
+                    finish,
+                    false,
+                    finish_builder,
+                )?,
+            };
         // `merge_slice` gives precedence to earlier items, so pass the older range first.
         let accumulated_reverts = Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]));
         let mut bounded_ranges = self.bounded_ranges.lock();
         bounded_ranges.remove(&older_key);
         bounded_ranges.insert(key, Arc::clone(&accumulated_reverts));
-        Ok(accumulated_reverts)
+        Ok(Some(accumulated_reverts))
     }
 
     // Returns the longest retained range that starts with `range` and ends at a canonical block
-    // inside it, which persistence left behind.
+    // inside it. After a reorg, stale ranges can end at the same height, so each is checked.
     fn bounded_prefix<P: BlockNumReader>(
         &self,
         provider: &P,
         range: &RangeInclusive<BlockNumber>,
     ) -> ProviderResult<Option<(ChangesetRangeKey, Arc<TrieUpdatesSorted>)>> {
-        let Some((key, reverts)) = self
+        let mut candidates = self
             .bounded_ranges
             .lock()
             .ranges
             .iter()
             .filter(|(key, _)| key.start_block == *range.start() && key.end_block < *range.end())
-            .max_by_key(|(key, _)| key.end_block)
             .map(|(key, reverts)| (*key, Arc::clone(reverts)))
-        else {
-            return Ok(None)
-        };
-        Ok((provider.block_hash(key.end_block)? == Some(key.end_block_hash))
-            .then_some((key, reverts)))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(key.end_block));
+        for (key, reverts) in candidates {
+            if provider.block_hash(key.end_block)? == Some(key.end_block_hash) {
+                return Ok(Some((key, reverts)))
+            }
+        }
+        Ok(None)
     }
 
     /// Returns the trie reverts for `range` when the cache can serve them without computing.
@@ -705,11 +748,14 @@ impl BoundedRanges {
         Self { ranges: LruMap::new(MAX_BOUNDED_RANGES), nodes: 0, max_nodes }
     }
 
-    // Retains `reverts`, evicting the least recently used ranges until it fits. The newest range
-    // is always kept, so the requests waiting on its rebuild can be served from it.
+    // Retains `reverts`, evicting the least recently used ranges until it fits. A range over the
+    // whole budget isn't retained, so one peer-chosen root can't flush every other range.
     fn insert(&mut self, key: ChangesetRangeKey, reverts: Arc<TrieUpdatesSorted>) {
         self.remove(&key);
         let nodes = reverts.total_len();
+        if nodes > self.max_nodes {
+            return
+        }
         while self.nodes + nodes > self.max_nodes &&
             let Some((_, evicted)) = self.ranges.pop_oldest()
         {
@@ -1970,12 +2016,19 @@ mod tests {
         }
         let cache = manager.changeset_cache();
         let before = factory.provider().unwrap();
-        let (frontier, finish) = database_state_frontiers(&before).unwrap();
-        cache
-            .get_or_compute_bounded_range(&before, 1..=2, frontier, finish, || {
-                manager.overlay_builder(finish.hash)
-            })
-            .unwrap();
+        let (before_frontier, before_finish) = database_state_frontiers(&before).unwrap();
+        let compute_before = || {
+            cache
+                .get_or_compute_bounded_range(
+                    &before,
+                    1..=2,
+                    before_frontier,
+                    before_finish,
+                    || manager.overlay_builder(before_finish.hash),
+                )
+                .unwrap()
+        };
+        compute_before();
 
         let provider_rw = factory.provider_rw().unwrap();
         provider_rw.write_trie_updates_sorted(&block_2_updates).unwrap();
@@ -1999,6 +2052,13 @@ mod tests {
             cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             vec![ChangesetRangeKey::new(1, 3, finish.hash)]
         );
+        // The next request for the range is served from the bounded set as is.
+        let repeated = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&repeated, &extended));
 
         // A retained range ending at a block that is no longer canonical is not extended.
         let mut bounded_ranges = cache.bounded_ranges.lock();
@@ -2012,27 +2072,99 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt, cold);
 
-        // A builder pins the retained reverts, so its overlay computes none once they're evicted.
-        let snapshotted = manager.in_memory_state().snapshot_during(|| factory.provider().unwrap());
-        let builder = manager
-            .overlay_builder(blocks[0].recovered_block().hash())
-            .with_bounded_trie_revert_caching()
-            .with_retained_trie_reverts(&snapshotted)
-            .unwrap()
-            .expect("retained reverts must be pinned");
+        // After a reorg a stale range can end at the same height as a canonical one. Used last, it
+        // is checked first, and the canonical range behind it is still extended.
         *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
-        builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
-        assert!(cache.bounded_ranges.lock().ranges.is_empty());
-        assert!(manager
+        compute_before();
+        cache
+            .bounded_ranges
+            .lock()
+            .insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
+        let extended = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(extended, cold);
+        assert!(!cache
+            .bounded_ranges
+            .lock()
+            .ranges
+            .iter()
+            .any(|(key, _)| *key == ChangesetRangeKey::new(1, 2, before_finish.hash)));
+
+        // Pinning extends a retained prefix by at most `max_extension` blocks.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let pin = |max_extension| {
+            cache
+                .cached_bounded_range(&after, &(1..=3), frontier, finish, max_extension, || {
+                    manager.overlay_builder(finish.hash)
+                })
+                .unwrap()
+        };
+        assert_eq!(pin(0), None);
+        assert_eq!(pin(1), Some(cold.clone()));
+        // Blocks the engine retains extend it whatever their number.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        cache
+            .get_or_compute_range(&after, 3..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(pin(0), Some(cold));
+
+        // The engine's exact range is reused instead of extending a retained prefix.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let shared = cache
+            .get_or_compute_range(&after, 1..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        let reused = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&reused, &shared));
+        // It's pinned even when no prefix of it is retained.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        assert!(pin(0).is_some_and(|pinned| Arc::ptr_eq(&pinned, &shared)));
+
+        // An overlay built with bounded caching retains the reverts it computes there.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        manager
             .overlay_builder(blocks[0].recovered_block().hash())
             .with_bounded_trie_revert_caching()
-            .with_retained_trie_reverts(&snapshotted)
-            .unwrap()
-            .is_none());
+            .build_state_trie_overlay_at_frontiers(&after, frontier, finish, true)
+            .unwrap();
+        assert_eq!(
+            cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![ChangesetRangeKey::new(1, 3, finish.hash)]
+        );
+
+        // A builder pins cached reverts, so its overlay computes none once they're evicted.
+        let mut builder = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .with_bounded_trie_revert_caching();
+        assert!(builder.pin_cached_trie_reverts(&after).unwrap());
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        let pinned =
+            builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
+        assert!(cache.bounded_ranges.lock().ranges.is_empty());
+        let rewound = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .without_trie_revert_caching()
+            .build_state_trie_overlay_at_frontiers(&after, frontier, finish, true)
+            .unwrap();
+        assert!(!rewound.input().nodes.storage_tries_ref().is_empty());
+        assert_eq!(pinned.input().nodes, rewound.input().nodes);
     }
 
     // The bounded ranges evict the least recently used ones until the newest fits in the node
-    // budget, and always keep the newest.
+    // budget, and never retain one larger than the budget.
     #[test]
     fn bounded_ranges_evict_to_node_budget() {
         let reverts = |nodes: u8| {
@@ -2055,13 +2187,22 @@ mod tests {
         ranges.insert(key(2), reverts(1));
         assert_eq!(state(&ranges), (vec![2, 3], 5));
 
-        // A range over the budget evicts every other one and is still kept.
+        // A range over the budget isn't retained, so it evicts nothing.
         ranges.insert(key(4), reverts(12));
-        assert_eq!(state(&ranges), (vec![4], 12));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
 
         ranges.insert(key(4), reverts(2));
-        assert_eq!(state(&ranges), (vec![4], 2));
+        assert_eq!(state(&ranges), (vec![4, 2, 3], 7));
         ranges.remove(&key(4));
-        assert_eq!(state(&ranges), (vec![], 0));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
+
+        // Past the range limit the oldest range is evicted and its nodes uncounted.
+        for block in 0..=MAX_BOUNDED_RANGES as u64 {
+            ranges.insert(key(block), reverts(1));
+        }
+        assert_eq!(
+            state(&ranges),
+            ((1..=MAX_BOUNDED_RANGES as u64).rev().collect(), MAX_BOUNDED_RANGES as usize)
+        );
     }
 }

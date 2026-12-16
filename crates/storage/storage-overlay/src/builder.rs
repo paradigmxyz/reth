@@ -37,6 +37,10 @@ use reth_concurrency::sync::time::Instant;
 #[cfg(feature = "rayon")]
 use reth_concurrency::sync::rayon;
 
+/// Most blocks outside the engine's cache that pinning rewinds to extend a cached range, ~85ms at
+/// ~10ms a block, so a serving slot never rewinds for seconds; longer ones go to the lane.
+const MAX_PINNED_EXTENSION_BLOCKS: u64 = 8;
+
 /// Contains the trie and hashed-state data required to initialize an overlay state provider.
 #[derive(Debug, Clone)]
 pub struct StateTrieOverlay {
@@ -267,36 +271,6 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         self
     }
 
-    /// Pins the trie reverts this builder needs over `provider` from the bounded set of
-    /// [`Self::with_bounded_trie_revert_caching`], or returns `None` if the set doesn't hold them.
-    /// Overlays it then resolves over `provider` never compute reverts.
-    pub fn with_retained_trie_reverts<Provider>(
-        &self,
-        provider: &Snapshotted<Provider, N>,
-    ) -> ProviderResult<Option<Self>>
-    where
-        Provider: StageCheckpointReader
-            + BlockNumReader
-            + PruneCheckpointReader
-            + ChangeSetReader
-            + StorageChangeSetReader,
-    {
-        // Resolved against the blocks `provider` was opened with, as its overlays are, so the
-        // pinned reverts cover the range they revert.
-        let mut builder = self.pinned(provider.snapshot().clone());
-        let anchor_for_parent = builder.anchor_at_parent(&**provider)?;
-        if let AnchorForParent::RevertsRequired { finish, .. } = anchor_for_parent &&
-            let Some(revert_blocks) = builder.revert_blocks(&anchor_for_parent)?
-        {
-            let cache = builder.overlay_manager.changeset_cache();
-            let Some(reverts) = cache.bounded_range(&revert_blocks, finish) else {
-                return Ok(None)
-            };
-            builder.trie_revert_caching = TrieRevertCaching::Pinned(reverts);
-        }
-        Ok(Some(builder))
-    }
-
     /// Returns this builder resolving in-memory blocks against `snapshot`, the blocks tracked when
     /// the database transaction it reads was opened. A parent the builder looked up by hash is
     /// looked up again in `snapshot`.
@@ -353,7 +327,42 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         self
     }
 
+    /// Pins the bounded cache's reverts for this builder's parent over `provider`, so its overlay
+    /// rewinds nothing, or returns `false` if they aren't cached and only a rewind computes them.
+    pub(crate) fn pin_cached_trie_reverts<Provider>(
+        &mut self,
+        provider: &Provider,
+    ) -> ProviderResult<bool>
+    where
+        Provider: StageCheckpointReader
+            + PruneCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + DBProvider
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let (partial_state_trie, finish) = database_state_frontiers(provider)?;
+        let anchor_for_parent =
+            self.anchor_at_parent_with_frontiers(provider, partial_state_trie, finish)?;
+        let Some(revert_blocks) = self.revert_blocks(&anchor_for_parent)? else { return Ok(true) };
+        let Some(reverts) = self.overlay_manager.changeset_cache().cached_bounded_range(
+            provider,
+            &revert_blocks,
+            partial_state_trie,
+            finish,
+            MAX_PINNED_EXTENSION_BLOCKS,
+            || self.overlay_manager.overlay_builder_from(self.blocks.clone(), finish.hash),
+        )?
+        else {
+            return Ok(false)
+        };
+        self.trie_revert_caching = TrieRevertCaching::Pinned(reverts);
+        Ok(true)
+    }
+
     /// Returns the durable anchor to use for this builder's parent.
+    #[cfg(test)]
     fn anchor_at_parent<Provider>(&self, provider: &Provider) -> ProviderResult<AnchorForParent>
     where
         Provider: StageCheckpointReader
@@ -1271,25 +1280,6 @@ mod tests {
             .build_state_trie_overlay(&provider, false)
             .unwrap();
         assert_same_overlay(&overlay, &expected);
-    }
-
-    #[reth_concurrency::test]
-    fn retained_trie_reverts_resolve_against_the_providers_blocks() {
-        let (factory, blocks) = setup_frontiers(1, 3);
-        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
-        in_memory_state_writer
-            .update_chain(NewCanonicalChain::Commit { new: blocks[2..=4].to_vec() });
-        let provider = manager.in_memory_state().snapshot_during(|| factory.provider().unwrap());
-        // The engine removes persisted blocks after the provider opened.
-        let persisted = blocks[3].recovered_block().num_hash();
-        in_memory_state_writer.on_blocks_persisted(persisted, persisted, None);
-
-        // The provider's blocks still chain the parent down to the state trie tip, while the
-        // engine's no longer hold it, which would leave the anchor past the tip.
-        let builder = manager
-            .overlay_builder(blocks[3].recovered_block().hash())
-            .with_bounded_trie_revert_caching();
-        assert!(builder.with_retained_trie_reverts(&provider).unwrap().is_some());
     }
 
     #[reth_concurrency::test]

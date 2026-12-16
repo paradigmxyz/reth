@@ -833,11 +833,10 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
 
         // Update sender info with balance and nonce
-        self.all_transactions
-            .sender_info
-            .entry(tx.sender_id())
-            .or_default()
-            .update(on_chain_nonce, on_chain_balance);
+        let sender = tx.sender_id();
+        let info = self.all_transactions.sender_info.entry(sender);
+        let new_sender = matches!(info, hash_map::Entry::Vacant(_));
+        info.or_default().update(on_chain_nonce, on_chain_balance);
 
         match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
@@ -885,6 +884,11 @@ impl<T: TransactionOrdering> TxPool<T> {
                 Ok(res)
             }
             Err(err) => {
+                // A rejected transaction from a sender without pooled transactions must not leave
+                // its info behind, nothing else would remove it.
+                if new_sender {
+                    self.all_transactions.sender_info.remove(&sender);
+                }
                 // Update invalid transactions metric
                 self.metrics.invalid_transactions.increment(1);
                 match err {
@@ -4426,6 +4430,28 @@ mod tests {
         pool.add_transaction(stale, U256::from(1_000), 0, None).unwrap();
         assert_eq!(pool.pending_pool.len(), 1);
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn rejected_transaction_drops_info_of_new_sender() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let template = MockTransaction::eip1559();
+
+        // A zero fee cap is below the protocol minimum, so the insert fails.
+        let rejected = f.validated(template.clone().with_nonce(0).with_max_fee(0).rng_hash());
+        let sender = rejected.sender_id();
+        let err = pool.add_transaction(rejected, U256::from(1_000), 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(0)));
+        assert!(pool.all_transactions.sender_info.is_empty());
+
+        // A sender with pooled transactions keeps its info.
+        let pooled = f.validated(template.clone().with_nonce(0).rng_hash());
+        pool.add_transaction(pooled, U256::from(1_000), 0, None).unwrap();
+        let rejected = f.validated(template.with_nonce(1).with_max_fee(0).rng_hash());
+        let err = pool.add_transaction(rejected, U256::from(1_000), 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(0)));
+        assert!(pool.all_transactions.sender_info.contains_key(&sender));
     }
 
     #[reth_concurrency::test]
