@@ -1,7 +1,10 @@
 //! Loads a pending block from database. Helper trait for `eth_` transaction, call and trace RPC
 //! methods.
 
-use super::{LoadBlock, LoadPendingBlock, LoadState, LoadTransaction, SpawnBlocking, Trace};
+use super::{
+    pending_block::{resolve_pending_block, ResolvedPending},
+    LoadBlock, LoadPendingBlock, LoadState, LoadTransaction, SpawnBlocking, Trace,
+};
 use crate::{helpers::estimate::EstimateCall, FromEvmError, FullEthApiTypes, RpcBlock};
 use alloy_consensus::{transaction::Transaction, BlockHeader};
 use alloy_eip7928::BlockAccessIndex;
@@ -37,7 +40,7 @@ use reth_rpc_eth_types::{
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError, SimulatedState},
     utils::CallManyBudget,
-    EthApiError, PendingBlockEnvOrigin, RpcInvalidTransactionError, StateCacheDb,
+    EthApiError, RpcInvalidTransactionError, StateCacheDb,
 };
 use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider, StateProviderFactory};
 use reth_tasks::cancel::is_cancelled;
@@ -120,21 +123,13 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 .map_err(|_| EthApiError::InternalEthError)?;
 
             let not_found = || EthApiError::other(EthSimulateError::BlockNotFound { block });
-            // A pool-built block is only available through its execution output.
-            let (mut parent, local_pending) = if block.is_pending() {
-                if self.pending_block_kind().is_none() {
-                    return Err(not_found().into())
-                }
-                let pending = self.pending_block_env_and_cfg()?;
-                match pending.origin {
-                    PendingBlockEnvOrigin::ActualPending(block, _) => {
-                        (block.clone_sealed_header(), None)
+            let is_pending = block.is_pending();
+            let (mut parent, local_pending) = if is_pending {
+                match resolve_pending_block(self).await?.ok_or_else(not_found)? {
+                    ResolvedPending::Provider(pending) => {
+                        (pending.block.clone_sealed_header(), None)
                     }
-                    PendingBlockEnvOrigin::DerivedFromLatest(parent) => {
-                        let pending = self
-                            .build_pool_pending_block(parent, pending.evm_env)
-                            .await?
-                            .ok_or_else(not_found)?;
+                    ResolvedPending::Pool(pending) => {
                         (pending.block().clone_sealed_header(), Some(pending.executed_block))
                     }
                 }
@@ -153,12 +148,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     Some(executed) => {
                         provider.state_with_block_appended(parent.parent_hash(), executed)
                     }
-                    None if block.is_pending() => provider.state_by_block_hash(parent.hash()),
+                    None if is_pending => provider.state_by_block_hash(parent.hash()),
                     None => provider.state_by_block_id(parent.hash().into()),
                 }
                 .map_err(|err| match err {
                     ProviderError::StateForHashNotFound(hash)
-                        if block.is_pending() && hash == parent.hash() =>
+                        if is_pending && hash == parent.hash() =>
                     {
                         EthApiError::other(EthSimulateError::BlockNotFound { block: hash.into() })
                     }

@@ -621,9 +621,15 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     #[cfg(not(all(feature = "fuzz", dst)))]
+    use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_chain_state::NewCanonicalChain;
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use reth_chainspec::DEV;
     #[cfg(not(all(feature = "fuzz", dst)))]
     use reth_provider::test_utils::create_test_provider_factory_with_in_memory_state_writer;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use std::time::Instant;
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
@@ -3005,6 +3011,20 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn simulate_pins_pending_state() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        // Hold the only blocking thread until the parent is selected and the update is applied.
+        async fn while_queued<F: Future>(request: F, update: impl FnOnce()) -> F::Output {
+            let (release, gate) = reth_concurrency::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || gate.recv_timeout(TIMEOUT));
+            let mut request = std::pin::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            update();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            request.await
+        }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -3015,51 +3035,63 @@ mod tests {
                 create_test_provider_factory_with_in_memory_state_writer(DEV.clone());
             init_genesis(&factory).unwrap();
             let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
-            let timeout = Duration::from_secs(10);
+            let parent = DEV.sealed_genesis_header();
             let simulate = || async {
-                // Return BLOCKHASH(1), the simulated block's parent.
+                // Read BLOCKHASH(1) and the genesis hash written to EIP-2935 storage by block 1.
                 let contract = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
                 let payload = serde_json::from_value(serde_json::json!({
                     "blockStateCalls": [{
                         "stateOverrides": { (contract): { "code": "0x60014060005260206000f3" } },
-                        "calls": [{ "to": contract }]
+                        "calls": [
+                            { "to": contract },
+                            { "to": HISTORY_STORAGE_ADDRESS, "input": B256::ZERO }
+                        ]
                     }]
                 }))
                 .unwrap();
                 let request = EthApiServer::simulate_v1(&api, payload, Some(BlockId::pending()));
-                tokio::time::timeout(timeout, request).await.unwrap()
+                tokio::time::timeout(TIMEOUT, request).await.unwrap().map(|blocks| {
+                    let hash = blocks[0].inner.header.parent_hash;
+                    assert_eq!(B256::from_slice(&blocks[0].calls[0].return_data), hash);
+                    assert_eq!(B256::from_slice(&blocks[0].calls[1].return_data), parent.hash());
+                    hash
+                })
             };
 
-            let local = simulate().await.unwrap();
-            assert_eq!(
-                B256::from_slice(&local[0].calls[0].return_data),
-                local[0].inner.header.parent_hash
-            );
-
-            let parent = DEV.sealed_genesis_header();
             let a = api.build_block(&parent).unwrap();
             let b = api.build_block(&parent).unwrap();
-            let hash = a.recovered_block.hash();
-            assert_ne!(hash, b.recovered_block.hash());
-            writer.set_pending_block(a);
-            let stable = simulate().await.unwrap();
-            assert_eq!(stable[0].inner.header.parent_hash, hash);
-            assert_eq!(B256::from_slice(&stable[0].calls[0].return_data), hash);
+            let hash_a = a.recovered_block.hash();
+            let hash_b = b.recovered_block.hash();
+            assert_ne!(hash_a, hash_b);
 
-            // Replace the selected parent while its state lookup is queued.
-            let (release, gate) = reth_concurrency::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || gate.recv_timeout(timeout));
-            let mut request = std::pin::pin!(simulate());
-            assert!(futures::poll!(&mut request).is_pending());
-            writer.set_pending_block(b);
-            release.send(()).unwrap();
-            blocker.await.unwrap().unwrap();
+            // Keep the pool block cached until selection, then evict it as A arrives.
+            let local = simulate().await.unwrap();
+            assert_ne!(local, hash_a);
+            api.pending_block().try_lock().unwrap().as_mut().unwrap().expires_at =
+                Instant::now() + TIMEOUT;
+            let pinned = while_queued(simulate(), || {
+                *api.pending_block().try_lock().unwrap() = None;
+                writer.set_pending_block(a);
+            })
+            .await;
+            assert_eq!(pinned.unwrap(), local);
+            assert_eq!(simulate().await.unwrap(), hash_a);
+
+            // A is still tracked but no longer pending when B replaces it.
+            let replaced = while_queued(simulate(), || writer.set_pending_block(b.clone())).await;
             assert_eq!(
-                request.await.unwrap_err(),
+                replaced.unwrap_err(),
                 jsonrpsee::types::ErrorObjectOwned::from(EthApiError::other(
-                    EthSimulateError::BlockNotFound { block: hash.into() }
+                    EthSimulateError::BlockNotFound { block: hash_a.into() }
                 ))
             );
+
+            // B remains available by hash after becoming canonical.
+            let promoted = while_queued(simulate(), || {
+                writer.update_chain(NewCanonicalChain::Commit { new: vec![b] });
+            })
+            .await;
+            assert_eq!(promoted.unwrap(), hash_b);
         });
     }
 }

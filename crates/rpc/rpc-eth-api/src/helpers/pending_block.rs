@@ -187,16 +187,10 @@ pub trait LoadPendingBlock:
         Self: SpawnBlocking,
     {
         async move {
-            if self.pending_block_kind().is_none() {
-                return Ok(None);
-            }
-            let pending = self.pending_block_env_and_cfg()?;
-            let parent = match pending.origin {
-                PendingBlockEnvOrigin::ActualPending(..) => return Ok(None),
-                PendingBlockEnvOrigin::DerivedFromLatest(parent) => parent,
-            };
-
-            self.build_pool_pending_block(parent, pending.evm_env).await
+            Ok(match resolve_pending_block(self).await? {
+                Some(ResolvedPending::Pool(block)) => Some(block),
+                Some(ResolvedPending::Provider(_)) | None => None,
+            })
         }
     }
 
@@ -264,21 +258,10 @@ pub trait LoadPendingBlock:
             TransactionPool<Transaction: PoolTransaction<Consensus = ProviderTx<Self::Provider>>>,
     {
         async move {
-            if self.pending_block_kind().is_none() {
-                return Ok(None);
-            }
-
-            let pending = self.pending_block_env_and_cfg()?;
-
-            Ok(match pending.origin {
-                PendingBlockEnvOrigin::ActualPending(block, receipts) => {
-                    Some(BlockAndReceipts { block, receipts })
-                }
-                PendingBlockEnvOrigin::DerivedFromLatest(parent) => self
-                    .build_pool_pending_block(parent, pending.evm_env)
-                    .await?
-                    .map(PendingBlock::into_block_and_receipts),
-            })
+            Ok(resolve_pending_block(self).await?.map(|pending| match pending {
+                ResolvedPending::Provider(block) => block,
+                ResolvedPending::Pool(block) => block.into_block_and_receipts(),
+            }))
         }
     }
 
@@ -499,6 +482,31 @@ pub trait LoadPendingBlock:
             ),
         ))
     }
+}
+
+/// Only a pool-built block needs to carry its execution output to open its state.
+pub(super) enum ResolvedPending<N: NodePrimitives> {
+    Provider(BlockAndReceipts<N>),
+    Pool(PendingBlock<N>),
+}
+
+/// Selects the provider block or builds on the same parent used to derive the pending environment.
+pub(super) async fn resolve_pending_block<Api: LoadPendingBlock + SpawnBlocking>(
+    api: &Api,
+) -> Result<Option<ResolvedPending<Api::Primitives>>, Api::Error> {
+    if api.pending_block_kind().is_none() {
+        return Ok(None)
+    }
+
+    let pending = api.pending_block_env_and_cfg()?;
+    Ok(match pending.origin {
+        PendingBlockEnvOrigin::ActualPending(block, receipts) => {
+            Some(ResolvedPending::Provider(BlockAndReceipts { block, receipts }))
+        }
+        PendingBlockEnvOrigin::DerivedFromLatest(parent) => {
+            api.build_pool_pending_block(parent, pending.evm_env).await?.map(ResolvedPending::Pool)
+        }
+    })
 }
 
 /// Local pending state selected for a state RPC.
