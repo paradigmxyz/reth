@@ -695,7 +695,20 @@ impl EthMessageID {
             Self::BlockRangeUpdate => version >= EthVersion::Eth69,
             Self::GetBlockAccessLists | Self::BlockAccessLists => version >= EthVersion::Eth71,
             Self::GetCells | Self::Cells => version >= EthVersion::Eth72,
-            _ => true,
+            Self::Status |
+            Self::NewBlockHashes |
+            Self::Transactions |
+            Self::GetBlockHeaders |
+            Self::BlockHeaders |
+            Self::GetBlockBodies |
+            Self::BlockBodies |
+            Self::NewBlock |
+            Self::NewPooledTransactionHashes |
+            Self::GetPooledTransactions |
+            Self::PooledTransactions |
+            Self::GetReceipts |
+            Self::Receipts |
+            Self::Other(_) => true,
         }
     }
 }
