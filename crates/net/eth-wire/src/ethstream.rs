@@ -1114,12 +1114,15 @@ mod tests {
             request_id: 1,
             message: GetBlockBodies::default(),
         });
-        PassthroughCodec::default().framed(outgoing).send(encode(msg).freeze()).await.unwrap();
+        // keep the client open until the handshake ends, so unread data doesn't reset the socket.
+        let mut client = PassthroughCodec::default().framed(outgoing);
+        client.send(encode(msg).freeze()).await.unwrap();
 
         assert!(matches!(
             handle.await.unwrap(),
             Err(EthStreamError::EthHandshakeError(EthHandshakeError::NonStatusMessageInHandshake))
         ));
+        drop(client);
     }
 
     /// Encodes `msg` with its message id, as [`EthStreamInner::decode_message`] receives it.
