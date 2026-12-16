@@ -278,7 +278,12 @@ mod tests {
         eip4844::{env_settings::EnvKzgSettings, Blob},
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
     };
-    use reth_transaction_pool::{test_utils::blob_tx_without_blobs, EthPooledTransaction};
+    use reth_transaction_pool::{
+        test_utils::{
+            blob_tx_without_blobs, blob_tx_without_blobs_with_settings, custom_kzg_settings,
+        },
+        EthPooledTransaction,
+    };
 
     #[reth_concurrency::test]
     fn body_and_cells_are_verified() {
@@ -472,5 +477,20 @@ mod tests {
         assert_eq!(unverified.bytes(), size);
         // The stored reply holds no spare capacity.
         assert_eq!(unverified.replies[0].cells.capacity(), unverified.replies[0].cells.len());
+    }
+
+    #[reth_concurrency::test]
+    fn peer_fault_is_checked_with_the_given_kzg_settings() {
+        let settings = custom_kzg_settings();
+        // Its proofs only pass `settings`, as the second blob isn't zero.
+        let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
+        let body_sender = PeerId::random();
+        let mut unverified = UnverifiedBlobTx::default();
+        unverified.body(body_sender, tx, usize::MAX, usize::MAX).unwrap();
+        unverified.cells(body_sender, kept, cells.matching_cells(kept).unwrap()).unwrap();
+        unverified.cells(PeerId::random(), dropped, vec![Cell::repeat_byte(1); 2]).unwrap();
+        // The body's sender's own cells pass, so it isn't at fault for another peer's.
+        assert_eq!(unverified.verify(kept, settings.get()).unwrap_err(), None);
     }
 }
