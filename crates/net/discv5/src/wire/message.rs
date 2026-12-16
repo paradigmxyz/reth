@@ -576,7 +576,7 @@ pub(crate) mod tests {
 
     /// Returns the encoding of `record` with a flipped bit in its last entry, which invalidates
     /// the signature.
-    fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
+    pub(crate) fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
         let mut encoded = alloy_rlp::encode(record);
         let last = encoded.len() - 1;
         encoded[last] ^= 1;

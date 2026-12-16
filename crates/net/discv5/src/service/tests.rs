@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     config::{ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION},
-    wire::{MASKING_IV_SIZE, MAX_PACKET_SIZE, STATIC_HEADER_SIZE},
+    wire::{message::tests::tampered, MASKING_IV_SIZE, MAX_PACKET_SIZE, STATIC_HEADER_SIZE},
 };
 use alloy_primitives::Bytes;
 use proptest::prelude::*;
@@ -601,15 +601,6 @@ fn assert_subnet_limits(node: &TestNode) {
         assert!(in_bucket.values().all(|n| *n <= MAX_NODES_PER_SUBNET_BUCKET), "{in_bucket:?}");
     }
     assert!(table.values().all(|n| *n <= MAX_NODES_PER_SUBNET_TABLE), "{table:?}");
-}
-
-/// Returns the encoding of `record` with a flipped bit in its last entry, the UDP port, which
-/// invalidates the signature.
-fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
-    let mut encoded = alloy_rlp::encode(record);
-    let last = encoded.len() - 1;
-    encoded[last] ^= 1;
-    encoded
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
