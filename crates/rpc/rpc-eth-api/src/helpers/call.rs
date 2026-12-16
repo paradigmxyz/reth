@@ -69,6 +69,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// `eth_simulateV1` executes an arbitrary number of transactions on top of the requested state.
     /// The transactions are packed into individual blocks. Overrides can be provided.
     ///
+    /// Holds a tracing permit until the simulation ends, so a caller that already holds one must
+    /// use [`simulate_v1_with_permit`](Self::simulate_v1_with_permit) instead.
+    ///
     /// See also: <https://github.com/ethereum/go-ethereum/pull/27720>
     fn simulate_v1(
         &self,
