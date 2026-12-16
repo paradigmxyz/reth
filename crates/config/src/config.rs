@@ -709,7 +709,7 @@ where
 
 #[cfg(all(test, feature = "serde"))]
 mod tests {
-    use super::{Config, EXTENSION};
+    use super::{Config, PeersConfig, EXTENSION};
     use crate::PruneConfig;
     use alloy_primitives::Address;
     use reth_network_peers::TrustedPeer;
@@ -1364,7 +1364,7 @@ connect_trusted_nodes_only = true
     #[test]
     fn test_partial_peers_table_keeps_defaults() {
         let conf: Config = toml::from_str("[peers.connection_info]\nmax_outbound = 10").unwrap();
-        let defaults = reth_network_types::PeersConfig::default();
+        let defaults = PeersConfig::default();
         assert_eq!(
             conf.peers.incoming_ip_throttle_duration,
             defaults.incoming_ip_throttle_duration
