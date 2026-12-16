@@ -787,7 +787,7 @@ where
         &self,
         kind: impl FnOnce() -> FilterKind<RpcTransaction<Eth::NetworkTypes>>,
     ) -> RpcResult<FilterId> {
-        let last_poll_block_number = self.provider().best_block_number().to_rpc_result()?;
+        let head = self.provider().best_block_number().to_rpc_result()?;
         let subscription_id = self.id_provider.next_id();
 
         let id = match subscription_id {
@@ -800,14 +800,11 @@ where
         {
             return Err(EthFilterError::TooManyFilters(max).into())
         }
-        filters.insert(
-            id.clone(),
-            ActiveFilter {
-                block: last_poll_block_number,
-                last_poll_timestamp: Instant::now(),
-                kind: kind(),
-            },
-        );
+        let kind = kind();
+        // A block filter only returns blocks added after it was installed.
+        let block = if matches!(kind, FilterKind::Block) { head + 1 } else { head };
+        filters
+            .insert(id.clone(), ActiveFilter { block, last_poll_timestamp: Instant::now(), kind });
         Ok(id)
     }
 
@@ -4039,7 +4036,8 @@ mod tests {
         let block_filter = eth_filter.new_block_filter().await.unwrap();
         let pending_filter = eth_filter.new_pending_transaction_filter(None).await.unwrap();
 
-        // The first poll advances the filters past the head.
+        // The first poll advances the pending filter past the head; a block filter already starts
+        // past it.
         eth_filter.filter_changes(block_filter.clone()).await.unwrap();
         eth_filter.filter_changes(pending_filter.clone()).await.unwrap();
 
@@ -4065,6 +4063,28 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn test_block_filter_skips_the_install_head() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=1);
+        let eth_filter = EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let hash = |number| provider.header_by_number(number).unwrap().unwrap().hash_slow();
+
+        // The head existed before the filter was installed, so the first poll has no changes.
+        let id = eth_filter.new_block_filter().await.unwrap();
+        assert_eq!(eth_filter.filter_changes(id.clone()).await.unwrap(), FilterChanges::Empty);
+
+        add_blocks_with_log(&provider, 2..=3);
+        assert_eq!(
+            eth_filter.filter_changes(id).await.unwrap(),
+            FilterChanges::Hashes(vec![hash(2), hash(3)])
+        );
+    }
+
+    #[reth_concurrency::test]
     async fn test_filter_poll_without_new_block_keeps_filter_alive() {
         let provider = MockEthProvider::default();
         provider.add_header(FixedBytes::random(), alloy_consensus::Header::default());
@@ -4081,8 +4101,8 @@ mod tests {
         ];
 
         for id in &ids {
-            // The first poll advances the filter past the head, so the second one sees no new
-            // block.
+            // Neither poll sees a new block: a block filter starts past the head it was installed
+            // at, and the first poll advances the pending filter past it.
             eth_filter.filter_changes(id.clone()).await.unwrap();
             // Unless the second poll refreshes it, the filter is stale at `now + ttl / 2`.
             active_filters.inner.lock().await.get_mut(id).unwrap().last_poll_timestamp -= ttl;
