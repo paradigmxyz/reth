@@ -367,6 +367,10 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
         .storage_multiproof(hashed_address, keys.iter().copied())?;
         Ok(multiproof.subtree.into_nodes_sorted().into_iter().map(|(_, bytes)| bytes).collect())
     }
+
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        self.provider.pin_cached_trie_reverts()
+    }
 }
 
 /// Returns the newest persisted block hash with `state_root` in the supplied canonical range.
@@ -4170,8 +4174,13 @@ mod tests {
         // Resolving the anchor root must revert the later account and storage changes; state B
         // must not leak into the response.
         let provider = BlockchainProvider::new(factory)?;
-        let state =
+        let mut state =
             provider.state_range_provider(anchor_root)?.expect("retained root must resolve");
+        // Only the anchor, below Finish, needs reverts, which no read has cached yet.
+        assert!(!state.pin_cached_trie_reverts()?);
+        let mut tip =
+            provider.state_range_provider(state_b_root)?.expect("Finish root must resolve");
+        assert!(tip.pin_cached_trie_reverts()?);
         let range = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
         assert_eq!(range.items, vec![(hashed_address, account_a)]);
 
@@ -4179,6 +4188,13 @@ mod tests {
             .storage_range(hashed_address, B256::ZERO, B256::repeat_byte(0xff), 10_000)?
             .expect("account must have storage");
         assert_eq!(storage_range.items, vec![(hashed_slot, value_a)]);
+
+        // The read cached the anchor's reverts, so a new view pins them and reads the same state.
+        let mut state =
+            provider.state_range_provider(anchor_root)?.expect("retained root must resolve");
+        assert!(state.pin_cached_trie_reverts()?);
+        let pinned = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
+        assert_eq!(pinned.items, range.items);
 
         Ok(())
     }
