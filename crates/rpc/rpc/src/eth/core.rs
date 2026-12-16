@@ -2737,6 +2737,47 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn eth_hash_params_require_hex_prefix() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        let digits = "1000000000000000000000000000000000000000000000000000000000000001";
+        for (method, rest) in [
+            ("eth_getBlockByHash", vec![serde_json::json!(false)]),
+            ("eth_getBlockTransactionCountByHash", vec![]),
+            ("eth_getUncleCountByBlockHash", vec![]),
+            ("eth_getUncleByBlockHashAndIndex", vec![serde_json::json!("0x0")]),
+            ("eth_getRawTransactionByHash", vec![]),
+            ("eth_getTransactionByHash", vec![]),
+            ("eth_getRawTransactionByBlockHashAndIndex", vec![serde_json::json!("0x0")]),
+            ("eth_getTransactionByBlockHashAndIndex", vec![serde_json::json!("0x0")]),
+            ("eth_getTransactionReceipt", vec![]),
+            ("eth_getHeaderByHash", vec![]),
+            ("eth_getBlockAccessListByBlockHash", vec![]),
+        ] {
+            for (hash, valid) in [(format!("0x{digits}"), true), (digits.to_string(), false)] {
+                let params =
+                    std::iter::once(hash.into()).chain(rest.iter().cloned()).collect::<Vec<_>>();
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if valid {
+                    assert_ne!(response["error"]["code"], -32602, "{method}: {response}");
+                } else {
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": -32602,
+                            "message": "hex string without 0x prefix at line 1 column 66",
+                        }),
+                        "{method}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn simulate_roots_include_system_changes_in_filler_blocks() {
         let overridden = Address::repeat_byte(0xbb);
         // Slots the simulation never writes, so the storage trie has reusable branch nodes too.

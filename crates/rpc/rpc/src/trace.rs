@@ -29,7 +29,7 @@ use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
-    BoundedCallMany, FromEthApiError, RpcNodeCore,
+    BoundedCallMany, FromEthApiError, PrefixedB256, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides,
@@ -811,7 +811,7 @@ where
     /// Handler for `trace_replayTransaction`
     async fn replay_transaction(
         &self,
-        transaction: B256,
+        PrefixedB256(transaction): PrefixedB256,
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<TraceResultsWithTransactionHash>> {
         let _permit = self.acquire_trace_permit().await;
@@ -840,7 +840,7 @@ where
     /// Handler for `trace_get`
     async fn trace_get(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
         indices: Vec<TraceAddressIndex>,
     ) -> RpcResult<Option<LocalizedTransactionTrace>> {
         let _permit = self.acquire_trace_permit().await;
@@ -852,7 +852,7 @@ where
     /// Handler for `trace_transaction`
     async fn trace_transaction(
         &self,
-        hash: B256,
+        PrefixedB256(hash): PrefixedB256,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>> {
         let _permit = self.acquire_trace_permit().await;
         Self::trace_transaction(self, hash).await.map_err(Into::into)
@@ -861,7 +861,7 @@ where
     /// Handler for `trace_transactionOpcodeGas`
     async fn trace_transaction_opcode_gas(
         &self,
-        tx_hash: B256,
+        PrefixedB256(tx_hash): PrefixedB256,
     ) -> RpcResult<Option<TransactionOpcodeGas>> {
         let _permit = self.acquire_trace_permit().await;
         Self::trace_transaction_opcode_gas(self, tx_hash).await.map_err(Into::into)
@@ -942,6 +942,7 @@ mod tests {
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
+            NoopProvider,
         },
         BlockWriter, StageCheckpointWriter,
     };
@@ -1789,5 +1790,47 @@ mod tests {
         );
         trace(gas_limit).await.unwrap();
         trace(0).await.unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_hash_params_require_hex_prefix() {
+        let eth_api = EthApiBuilder::new(
+            NoopProvider::default(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .build();
+        let module =
+            TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default()).into_rpc();
+        let digits = "1000000000000000000000000000000000000000000000000000000000000001";
+        for (method, rest) in [
+            ("trace_replayTransaction", vec![serde_json::json!(["trace"])]),
+            ("trace_get", vec![serde_json::json!([])]),
+            ("trace_transaction", vec![]),
+            ("trace_transactionOpcodeGas", vec![]),
+        ] {
+            for (hash, valid) in [(format!("0x{digits}"), true), (digits.to_string(), false)] {
+                let params =
+                    std::iter::once(hash.into()).chain(rest.iter().cloned()).collect::<Vec<_>>();
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if valid {
+                    assert_ne!(response["error"]["code"], -32602, "{method}: {response}");
+                } else {
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": -32602,
+                            "message": "hex string without 0x prefix at line 1 column 66",
+                        }),
+                        "{method}"
+                    );
+                }
+            }
+        }
     }
 }

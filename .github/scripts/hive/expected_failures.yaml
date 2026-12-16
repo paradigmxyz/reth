@@ -1,6 +1,5 @@
 # tracked by https://github.com/paradigmxyz/reth/issues/13879
 rpc-compat:
-  - debug_getRawTransaction/get-invalid-hash (reth)
   - debug_getRawReceipts/get-block-n (reth)
   - debug_getRawReceipts/get-block-hash (reth)
   - eth_getTransactionReceipt/get-legacy-contract (reth)
