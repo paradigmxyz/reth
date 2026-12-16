@@ -190,6 +190,18 @@ impl TestNode {
         self.service.shared.local_enr.write().set_udp_socket(socket, &self.key).unwrap();
         self.addr = socket;
     }
+
+    /// Returns the plaintext of a message packet from `from` on a session this node holds.
+    fn plaintext(&self, from: SocketAddr, datagram: &[u8]) -> Vec<u8> {
+        let mut buf = datagram.to_vec();
+        let packet = decode_packet(&self.service.local_mask, &mut buf).unwrap();
+        let PacketKind::Message { src_id } = packet.kind else { panic!("not a message packet") };
+        let peer = self.service.sessions.peek(&(src_id, canonical(from))).unwrap();
+        peer.session
+            .decrypt_in_place(&packet.nonce, packet.authenticated_data, packet.ciphertext)
+            .unwrap()
+            .to_vec()
+    }
 }
 
 /// What a packet in the network log carried.
@@ -211,7 +223,9 @@ impl Description {
             Message::Ping { .. } => ("PING", None),
             Message::Pong { .. } => ("PONG", None),
             Message::FindNode { .. } => ("FINDNODE", None),
-            Message::Nodes { total, records, .. } => ("NODES", Some((*total, records.len()))),
+            Message::Nodes { total, records, .. } => {
+                ("NODES", Some((*total, records.clone().into_decoded().len())))
+            }
             Message::TalkReq { .. } => ("TALKREQ", None),
             Message::TalkResp { .. } => ("TALKRESP", None),
         };
@@ -587,6 +601,15 @@ fn assert_subnet_limits(node: &TestNode) {
         assert!(in_bucket.values().all(|n| *n <= MAX_NODES_PER_SUBNET_BUCKET), "{in_bucket:?}");
     }
     assert!(table.values().all(|n| *n <= MAX_NODES_PER_SUBNET_TABLE), "{table:?}");
+}
+
+/// Returns the encoding of `record` with a flipped bit in its last entry, the UDP port, which
+/// invalidates the signature.
+fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
+    let mut encoded = alloy_rlp::encode(record);
+    let last = encoded.len() - 1;
+    encoded[last] ^= 1;
+    encoded
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1261,7 +1284,7 @@ fn unsolicited_nodes_are_ignored() {
     let message = Message::Nodes {
         request_id: RequestId::random(),
         total: 1,
-        records: Cow::Borrowed(&records),
+        records: Records::Decoded(Cow::Borrowed(&records)),
     };
     net.nodes[1].service.send_message(net.now, key, &message);
     net.run();
@@ -1284,6 +1307,94 @@ fn unsolicited_nodes_are_ignored() {
     net.nodes[1].service.send_message(net.now, key, &message);
     net.run();
     assert_eq!(net.nodes[0].service.requests.len(), 1);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn unmatched_nodes_are_dropped_undecoded() {
+    let mut net = Net::new(3);
+    net.connect(0, 1);
+    // A FINDNODE to node 2 and a PING to node 1 stay in flight.
+    net.unreachable.extend([net.nodes[0].addr, net.nodes[2].addr]);
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[2].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(Distances::new([0]).unwrap(), FindNodePurpose::Refresh),
+    );
+    let mut ping = net.ping(0, 1);
+    net.unreachable.remove(&net.nodes[0].addr);
+    let in_flight = net.nodes[0].service.requests.keys().copied().collect::<Vec<_>>();
+    assert_eq!(in_flight.len(), 2);
+
+    // Decoding the records would drop the first one for its signature.
+    let record = net.nodes[2].enr();
+    let list = [tampered(&record), alloy_rlp::encode(&record)].concat();
+    let key = session_key(&net, 0);
+    // Node 1 answers no request, the request to node 2 and its PING.
+    for request_id in iter::once(RequestId::random()).chain(in_flight) {
+        let message = Message::Nodes { request_id, total: 1, records: Records::Encoded(&list) };
+        net.nodes[1].service.send_message(net.now, key, &message);
+        net.run();
+        // Node 0 decodes the message with its records left as they arrived.
+        let sent = net.log.last().unwrap();
+        let plaintext = net.nodes[0].plaintext(sent.from, &sent.bytes);
+        assert_eq!(Message::decode(&plaintext).unwrap(), message);
+    }
+
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+    let requests = &net.nodes[0].service.requests;
+    assert_eq!(requests.len(), 2);
+    assert!(requests.values().all(|request| match &request.kind {
+        RequestKind::FindNode { responses, records, .. } => *responses == 0 && records.is_empty(),
+        _ => true,
+    }));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn solicited_nodes_skip_invalid_records() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // Hold node 1's own response back.
+    net.unreachable.insert(net.nodes[0].addr);
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(Distances::new([256]).unwrap(), FindNodePurpose::Refresh),
+    );
+    net.run();
+    net.unreachable.clear();
+    let request_id = *net.nodes[0].service.requests.keys().next().unwrap();
+
+    let [first, bad, second, third] = [30003, 30004, 30005, 30006].map(|port| {
+        let key = key_at_distance(net.nodes[1].id(), 256);
+        record_at(&key, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    });
+    let list = [alloy_rlp::encode(&first), tampered(&bad), alloy_rlp::encode(&second)].concat();
+    let key = session_key(&net, 0);
+    let message = Message::Nodes { request_id, total: 3, records: Records::Encoded(&list) };
+    net.nodes[1].service.send_message(net.now, key, &message);
+    net.run();
+    let accepted = |net: &Net| match &net.nodes[0].service.requests[&request_id].kind {
+        RequestKind::FindNode { responses, total, records, .. } => {
+            (*responses, *total, records.clone())
+        }
+        _ => panic!("expected FINDNODE"),
+    };
+    assert_eq!(accepted(&net), (1, 3, vec![first.clone(), second.clone()]));
+
+    // A record received before is not taken twice.
+    let resent = [second.clone(), third.clone()];
+    net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 3, &resent));
+    net.run();
+    assert_eq!(accepted(&net), (2, 3, vec![first, second, third]));
+
+    // The last of the three messages completes the request.
+    net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 3, &[]));
+    net.run();
+    assert!(net.nodes[0].service.requests.is_empty());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

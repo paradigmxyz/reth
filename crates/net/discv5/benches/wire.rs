@@ -9,7 +9,8 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use reth_discv5::{
     wire::{
         decode_packet, encode_handshake_packet, encode_message_packet, encode_whoareyou_packet,
-        ChallengeData, HeaderMask, Message, PacketKind, RequestId, Session, MAX_MESSAGE_SIZE,
+        ChallengeData, HeaderMask, Message, PacketKind, Records, RequestId, Session,
+        MAX_MESSAGE_SIZE,
     },
     Enr, NodeId,
 };
@@ -84,8 +85,8 @@ fn handshake(a: &Node, b: &Node) -> (Session, Session, ChallengeData, [u8; 64], 
     (initiator, recipient, challenge, id_signature, ephemeral_pubkey)
 }
 
-/// Decodes, decrypts and decodes the message of `datagram`, copying it into `buf` first since
-/// decoding works in place.
+/// Decodes, decrypts and decodes the message of `datagram`, the records of NODES included,
+/// copying it into `buf` first since decoding works in place.
 fn receive(mask: &HeaderMask, session: &Session, datagram: &[u8], buf: &mut [u8]) -> usize {
     let buf = &mut buf[..datagram.len()];
     buf.copy_from_slice(datagram);
@@ -94,7 +95,7 @@ fn receive(mask: &HeaderMask, session: &Session, datagram: &[u8], buf: &mut [u8]
         .decrypt_in_place(&packet.nonce, packet.authenticated_data, packet.ciphertext)
         .unwrap();
     match Message::decode(plaintext).unwrap() {
-        Message::Nodes { records, .. } => records.len(),
+        Message::Nodes { records, .. } => records.into_decoded().len(),
         _ => 0,
     }
 }
@@ -130,7 +131,7 @@ fn wire(c: &mut Criterion) {
             Message::Nodes {
                 request_id: RequestId::random(),
                 total: 1,
-                records: Cow::Borrowed(&records[..*count]),
+                records: Records::Decoded(Cow::Borrowed(&records[..*count])),
             }
             .encoded_len() <=
                 MAX_MESSAGE_SIZE
@@ -139,7 +140,7 @@ fn wire(c: &mut Criterion) {
     let nodes = Message::Nodes {
         request_id: RequestId::random(),
         total: 1,
-        records: Cow::Borrowed(&records[..count]),
+        records: Records::Decoded(Cow::Borrowed(&records[..count])),
     };
     out.clear();
     encode_message_packet(&mut out, &b.mask, &a.id, &mut a_session, &nodes).unwrap();
