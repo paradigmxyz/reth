@@ -162,12 +162,12 @@ impl DiskFileBlobStore {
 
         let mut missing = missing_hashes(versioned_hashes, &result);
         for tx in self.inner.cell_txs_matching(&missing, true) {
-            // Sidecars sharing a blob are read and rebuilt only while it is missing.
-            if self.inner.cell_sidecars.read().get(&tx).is_some_and(|cells| {
+            // Sidecars sharing a blob are read and rebuilt only while it is missing. One promoted
+            // to its full sidecar since the listing has left the index and is read as stored.
+            if self.inner.cell_sidecars.read().get(&tx).is_none_or(|cells| {
                 cells.versioned_hashes.iter().any(|hash| missing.contains(hash))
-            }) && let Some((_, StoredSidecar::Cells(cells))) =
-                self.inner.read_many_decoded(vec![tx]).pop() &&
-                let Some(blob_sidecar) = self.inner.rebuilt.get_or_rebuild(tx, &cells) &&
+            }) && let Some((_, stored)) = self.inner.read_many_decoded(vec![tx]).pop() &&
+                let Some(blob_sidecar) = self.inner.full_sidecar(tx, stored) &&
                 let Some(blob_sidecar) = blob_sidecar.as_eip7594()
             {
                 for (hash_idx, match_result) in
