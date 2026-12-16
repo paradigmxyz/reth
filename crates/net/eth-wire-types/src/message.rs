@@ -294,6 +294,10 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for ProtocolBroadcastMes
 /// requests/responses.
 ///
 /// The `eth/71` draft extends eth/70 with block access list request/response messages.
+///
+/// The `eth/72` (EIP-8070) adds a cell mask to transaction announcements and cell requests.
+///
+/// The `eth/73` (EIP-8408) adds indexed cell requests and responses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
