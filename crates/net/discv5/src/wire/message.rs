@@ -113,9 +113,13 @@ impl<'a> Message<'a> {
                 let enr_seq = u64::decode(&mut payload)?;
                 let recipient_ip = decode_ip(&mut payload)?;
                 let recipient_port = u16::decode(&mut payload)?;
-                // No packet is sent from port zero, so no PING was received from it.
+                // No packet is sent from port zero or from the unspecified address, so no PING was
+                // received from either.
                 if recipient_port == 0 {
                     return Err(MessageError::ZeroRecipientPort)
+                }
+                if recipient_ip.to_canonical().is_unspecified() {
+                    return Err(MessageError::UnspecifiedRecipientIp)
                 }
                 Self::Pong { request_id, enr_seq, recipient_ip, recipient_port }
             }
@@ -378,6 +382,9 @@ pub enum MessageError {
     /// The PONG recipient port is zero.
     #[error("recipient port is zero")]
     ZeroRecipientPort,
+    /// The PONG recipient IP is the unspecified address.
+    #[error("recipient ip is unspecified")]
+    UnspecifiedRecipientIp,
     /// A FINDNODE distance is above 256.
     #[error("invalid distance {0}")]
     InvalidDistance(u64),
@@ -453,6 +460,7 @@ pub(crate) mod tests {
             any::<[u8; 4]>().prop_map(|ip| Ipv4Addr::from(ip).into()),
             any::<[u8; 16]>().prop_map(|ip| Ipv6Addr::from(ip).into()),
         ]
+        .prop_filter("unspecified address", |ip: &IpAddr| !ip.to_canonical().is_unspecified())
     }
 
     /// Strategy for messages whose byte strings are borrowed from `bytes`.
@@ -640,6 +648,26 @@ pub(crate) mod tests {
             recipient_port: 0,
         };
         assert_eq!(Message::decode(&encode(&message)), Err(MessageError::ZeroRecipientPort));
+    }
+
+    #[test]
+    fn pong_rejects_unspecified_ip() {
+        for recipient_ip in [
+            IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            IpAddr::from(Ipv6Addr::UNSPECIFIED),
+            IpAddr::from(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+        ] {
+            let message = Message::Pong {
+                request_id: RequestId::default(),
+                enr_seq: 1,
+                recipient_ip,
+                recipient_port: 30303,
+            };
+            assert_eq!(
+                Message::decode(&encode(&message)),
+                Err(MessageError::UnspecifiedRecipientIp)
+            );
+        }
     }
 
     #[test]

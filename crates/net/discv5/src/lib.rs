@@ -257,7 +257,8 @@ impl Discv5 {
     /// Binds the sockets of `discv5_config`, starts the node and returns its handle and the
     /// receiver of its [`Event`]s.
     ///
-    /// Adds the configured boot nodes and spawns the periodic lookups that populate the table.
+    /// Adds the configured boot nodes and spawns the periodic lookups that populate the table. A
+    /// periodic lookup that finds the table empty adds the boot nodes again.
     pub async fn start(
         sk: &SecretKey,
         mut discv5_config: Config,
@@ -297,6 +298,7 @@ impl Discv5 {
                 shared,
                 fork_key,
                 discovered_peer_filter,
+                bootstrap_nodes,
                 metrics: Discv5Metrics::default(),
                 local_port,
             }),
@@ -305,7 +307,7 @@ impl Discv5 {
         //
         // 3. add boot nodes
         //
-        discv5.bootstrap(bootstrap_nodes)?;
+        discv5.bootstrap()?;
 
         //
         // 4. start bg kbuckets maintenance
@@ -542,23 +544,30 @@ impl Discv5 {
     /// answers after the request timeout, and waiting for that would stall node startup. A boot
     /// node that answers enters the table like any node that answered a request.
     ///
+    /// Runs at startup and again whenever a periodic lookup finds the table empty. Returns the
+    /// first error other than a full subnet after trying every boot node.
+    ///
     /// Must be called inside a runtime, because it may spawn a task to drive the ENR requests.
-    fn bootstrap(&self, bootstrap_nodes: HashSet<BootNode>) -> Result<(), Error> {
+    fn bootstrap(&self) -> Result<(), Error> {
+        let bootstrap_nodes = &self.inner.bootstrap_nodes;
         trace!(target: "net::discv5",
             ?bootstrap_nodes,
             "adding bootstrap nodes .."
         );
 
+        let mut result = Ok(());
         let mut enr_requests = vec![];
+        // Every boot node is tried, so that one that cannot be added, e.g. a banned one, does not
+        // keep the others out.
         for node in bootstrap_nodes {
             match node {
                 BootNode::Enr(node) => {
                     let node_id = node.node_id();
-                    match self.add_node(node) {
-                        Err(err @ Error::SubnetLimit) => {
-                            debug!(target: "net::discv5", %node_id, %err, "failed adding boot node")
+                    if let Err(err) = self.add_node(node.clone()) {
+                        debug!(target: "net::discv5", %node_id, %err, "failed adding boot node");
+                        if !matches!(err, Error::SubnetLimit) {
+                            result = result.and(Err(err));
                         }
-                        result => result?,
                     }
                 }
                 BootNode::Enode(enode) => {
@@ -571,7 +580,7 @@ impl Discv5 {
                         callback,
                     };
                     match self.inner.commands.try_send(command) {
-                        Ok(()) => enr_requests.push((enode, rx)),
+                        Ok(()) => enr_requests.push((*enode, rx)),
                         Err(err) => {
                             debug!(target: "net::discv5", ?enode, %err, "failed adding boot node")
                         }
@@ -602,7 +611,7 @@ impl Discv5 {
             );
         }
 
-        Ok(())
+        result
     }
 
     /// Backgrounds regular look up queries, in order to keep kbuckets populated.
@@ -675,7 +684,16 @@ impl Discv5 {
     async fn lookup(&self, target: NodeId) {
         let metrics = &self.inner.metrics.discovered_peers;
         metrics.set_total_sessions(self.active_sessions());
-        metrics.set_total_kbucket_peers(self.inner.shared.kbuckets.read().iter_ref().count());
+        let kbucket_peers = self.inner.shared.kbuckets.read().iter_ref().count();
+        metrics.set_total_kbucket_peers(kbucket_peers);
+
+        // No boot node answered so far, or bans removed every member. A lookup has no node to
+        // start from then, now or later, so the boot nodes are added again.
+        if kbucket_peers == 0 &&
+            let Err(err) = self.bootstrap()
+        {
+            debug!(target: "net::discv5", %err, "failed adding boot nodes to the empty table");
+        }
 
         match self.find_node(target).await {
             Err(err) => trace!(target: "net::discv5",
@@ -718,6 +736,8 @@ struct Inner {
     fork_key: Option<&'static [u8]>,
     /// Filter applied to a discovered peers before passing it up to app.
     discovered_peer_filter: MustNotIncludeKeys,
+    /// Boot nodes, added again by a lookup that finds the table empty.
+    bootstrap_nodes: HashSet<BootNode>,
     /// Metrics for the node and filtered discovered peers.
     metrics: Discv5Metrics,
     /// The UDP port the node listens on, the IPv6 one if it listens on both families.
@@ -887,6 +907,7 @@ mod test {
                 shared: start_service_shared(),
                 fork_key,
                 discovered_peer_filter: MustNotIncludeKeys::default(),
+                bootstrap_nodes: HashSet::new(),
                 metrics: Discv5Metrics::default(),
                 local_port: 30303,
             }),
@@ -1161,15 +1182,62 @@ mod test {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bootstrap_skips_boot_nodes_of_full_subnets() {
-        let discv5 = discv5_noop(None);
+        let mut discv5 = discv5_noop(None);
         let boot_nodes = full_subnet_records(&discv5).into_iter().map(BootNode::Enr).collect();
-        discv5.bootstrap(boot_nodes).unwrap();
+        Arc::get_mut(&mut discv5.inner).unwrap().bootstrap_nodes = boot_nodes;
+        discv5.bootstrap().unwrap();
         assert_eq!(discv5.table_entries_id().len(), MAX_NODES_PER_SUBNET_BUCKET);
 
         // Other errors still abort startup.
         let no_socket = Enr::builder().tcp4(30303).build(&SecretKey::new(&mut rng())).unwrap();
         let boot_nodes = HashSet::from([BootNode::Enr(no_socket)]);
-        assert!(matches!(discv5.bootstrap(boot_nodes), Err(Error::NotContactable)));
+        Arc::get_mut(&mut discv5.inner).unwrap().bootstrap_nodes = boot_nodes;
+        assert!(matches!(discv5.bootstrap(), Err(Error::NotContactable)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn bootstrap_tries_every_boot_node() {
+        let mut discv5 = discv5_noop(None);
+        let mut records = (0..=MAX_NODES_PER_BUCKET as u16)
+            .map(|i| {
+                Enr::builder()
+                    .ip4(Ipv4Addr::LOCALHOST)
+                    .udp4(40000 + i)
+                    .build(&SecretKey::new(&mut rng()))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let banned = records.pop().unwrap();
+        discv5.inner.shared.bans.write().ban_node(banned.node_id(), Instant::now(), None);
+        let members = records.iter().map(Enr::node_id).collect::<HashSet<_>>();
+        let boot_nodes = records.into_iter().chain([banned]).map(BootNode::Enr).collect();
+        Arc::get_mut(&mut discv5.inner).unwrap().bootstrap_nodes = boot_nodes;
+
+        assert!(matches!(discv5.bootstrap(), Err(Error::Banned)));
+        assert_eq!(discv5.table_entries_id().into_iter().collect::<HashSet<_>>(), members);
+        assert_eq!(members.len(), MAX_NODES_PER_BUCKET);
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn lookup_adds_boot_nodes_to_an_empty_table() {
+        let mut discv5 = discv5_noop(None);
+        let boot_node = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(40000)
+            .build(&SecretKey::new(&mut rng()))
+            .unwrap();
+        let boot_nodes = HashSet::from([BootNode::Enr(boot_node.clone())]);
+        Arc::get_mut(&mut discv5.inner).unwrap().bootstrap_nodes = boot_nodes;
+        discv5.bootstrap().unwrap();
+        assert_eq!(discv5.table_entries_id(), [boot_node.node_id()]);
+
+        // The ban removes the node and is over at once.
+        discv5.ban_ip_with(Ipv4Addr::LOCALHOST.into(), Some(Duration::ZERO));
+        assert!(discv5.table_entries_id().is_empty());
+
+        discv5.lookup(NodeId::random()).await;
+        assert_eq!(discv5.table_entries_id(), [boot_node.node_id()]);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
