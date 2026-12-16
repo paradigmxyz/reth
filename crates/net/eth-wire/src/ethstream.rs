@@ -111,8 +111,11 @@ where
 /// valid transactions.
 const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
 
-/// The most transactions accepted in one `Transactions` broadcast, 1.5x the soft limit of
+/// The most list items accepted in one `Transactions` broadcast, 1.5x the soft limit of
 /// [`SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE`] entries.
+///
+/// Every transaction is one item, except that a typed transaction sent without its string header
+/// counts as two, the type byte and the payload list.
 const MAX_TRANSACTIONS_BROADCAST_ITEMS: usize =
     SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE * 3 / 2;
 
