@@ -4,9 +4,9 @@ use crate::testsuite::{Action, Environment};
 use alloy_rpc_types_eth::Block;
 use eyre::Result;
 use futures_util::future::BoxFuture;
+use reth_concurrency::_async::time::{sleep, timeout};
 use reth_node_api::EngineTypes;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
 use tracing::debug;
 
 /// Action to select which node should be active for subsequent single-node operations.

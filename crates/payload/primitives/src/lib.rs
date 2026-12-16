@@ -124,6 +124,20 @@ pub fn validate_payload_timestamp(
     }
 
     let is_prague = chain_spec.is_prague_active_at_timestamp(timestamp);
+    if version.is_v3() && is_prague && kind != MessageValidationKind::PayloadAttributes {
+        // From the Engine API spec:
+        // <https://github.com/ethereum/execution-apis/blob/32fae20be73cdecc8881559682f533ec371e17d3/src/engine/prague.md#update-the-methods-of-previous-forks>
+        //
+        // For `engine_newPayloadV3` and `engine_getPayloadV3`:
+        //
+        // 1. Client software **MUST** return `-38005: Unsupported fork` error if the `timestamp` of
+        //    payload is greater than or equal to the Prague activation timestamp.
+        //
+        // `engine_forkchoiceUpdatedV3` takes Prague payload attributes, so it is not subject to
+        // this rule.
+        return Err(EngineObjectValidationError::UnsupportedFork)
+    }
+
     if version.is_v4() && !is_prague {
         // From the Engine API spec:
         // <https://github.com/ethereum/execution-apis/blob/7907424db935b93c2fe6a3c0faab943adebe8557/src/engine/prague.md#specification-1>
@@ -791,6 +805,44 @@ mod tests {
             EngineApiMessageVersion::V4,
             osaka_activation,
             MessageValidationKind::Payload,
+        );
+        assert_matches!(res, Ok(()));
+    }
+
+    #[test]
+    fn validate_prague_v3_restrictions() {
+        // Prague activates at timestamp 1000
+        let prague_activation = 1000;
+        let chain_spec = ChainSpecBuilder::mainnet()
+            .with_fork(EthereumHardfork::Cancun, ForkCondition::Timestamp(0))
+            .with_fork(EthereumHardfork::Prague, ForkCondition::Timestamp(prague_activation))
+            .build();
+
+        // `engine_newPayloadV3` and `engine_getPayloadV3` reject a Prague timestamp
+        for kind in [MessageValidationKind::Payload, MessageValidationKind::GetPayload] {
+            let res = validate_payload_timestamp(
+                &chain_spec,
+                EngineApiMessageVersion::V3,
+                prague_activation,
+                kind,
+            );
+            assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
+
+            let res = validate_payload_timestamp(
+                &chain_spec,
+                EngineApiMessageVersion::V3,
+                prague_activation - 1,
+                kind,
+            );
+            assert_matches!(res, Ok(()));
+        }
+
+        // `engine_forkchoiceUpdatedV3` takes Prague payload attributes
+        let res = validate_payload_timestamp(
+            &chain_spec,
+            EngineApiMessageVersion::V3,
+            prague_activation,
+            MessageValidationKind::PayloadAttributes,
         );
         assert_matches!(res, Ok(()));
     }

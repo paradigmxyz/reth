@@ -146,7 +146,7 @@ fn storage_input(slot: u64, value: u64) -> Bytes {
     (slot, value).abi_encode_params().into()
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_fresh_node_snap_syncs_to_the_head() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (server, client) = serving_and_syncing(EthereumHardfork::Amsterdam).await?;
@@ -172,7 +172,7 @@ async fn a_fresh_node_snap_syncs_to_the_head() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_chain_before_amsterdam_syncs_with_the_staged_pipeline() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (server, client) = serving_and_syncing(EthereumHardfork::Prague).await?;
@@ -188,7 +188,7 @@ async fn a_chain_before_amsterdam_syncs_with_the_staged_pipeline() -> eyre::Resu
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let runtime = Runtime::test();
@@ -254,7 +254,7 @@ async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_completed_snap_sync_survives_restart() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let runtime = Runtime::test();
@@ -282,7 +282,7 @@ async fn a_completed_snap_sync_survives_restart() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn partial_storage_resumes_after_restart() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
@@ -352,7 +352,7 @@ async fn partial_storage_resumes_after_restart() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn an_expired_pivot_advances_with_bals_without_restarting() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam)
@@ -469,7 +469,7 @@ async fn an_expired_pivot_advances_with_bals_without_restarting() -> eyre::Resul
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_download_resumes_when_its_only_peer_returns() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (mut server, _) =
@@ -521,7 +521,7 @@ async fn a_download_resumes_when_its_only_peer_returns() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_reorged_pivot_repairs_orphaned_storage() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let runtime = Runtime::test();
@@ -655,7 +655,7 @@ async fn a_reorged_pivot_repairs_orphaned_storage() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn a_fresh_node_executes_blocks_after_an_optimistic_snap_pivot() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let runtime = Runtime::test();
@@ -715,7 +715,7 @@ async fn a_fresh_node_executes_blocks_after_an_optimistic_snap_pivot() -> eyre::
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn contracts_sharing_a_range_resume_their_storage_alone() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;

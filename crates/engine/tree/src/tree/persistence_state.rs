@@ -20,9 +20,9 @@
 //! The [`PersistenceState`] tracks ongoing persistence operations and coordinates
 //! between the main execution thread and background persistence workers.
 
-use crate::persistence::PersistenceResult;
+use crate::{persistence::PersistenceResult, FastInstant as Instant};
 use alloy_eips::BlockNumHash;
-use reth_concurrency::sync::{channel::Receiver, time::FastInstant as Instant};
+use reth_concurrency::sync::channel::Receiver;
 use tracing::trace;
 
 /// The state of the persistence task.

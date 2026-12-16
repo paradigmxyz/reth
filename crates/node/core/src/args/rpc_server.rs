@@ -75,6 +75,7 @@ pub struct DefaultRpcServerArgs {
     http_decompression_algorithms: Option<Vec<String>>,
     http_api: Option<RpcModuleSelection>,
     http_corsdomain: Option<String>,
+    http_vhosts: Option<String>,
     ws: bool,
     ws_addr: IpAddr,
     ws_port: u16,
@@ -101,6 +102,8 @@ pub struct DefaultRpcServerArgs {
     rpc_max_blocks_per_filter: ZeroAsNoneU64,
     rpc_max_logs_per_response: ZeroAsNoneU64,
     rpc_max_active_filters: ZeroAsNoneU64,
+    rpc_max_filter_addresses: ZeroAsNoneU64,
+    rpc_max_filter_topics: ZeroAsNoneU64,
     rpc_gas_cap: u64,
     rpc_evm_memory_limit: u64,
     rpc_tx_fee_cap: u128,
@@ -173,6 +176,12 @@ impl DefaultRpcServerArgs {
     /// Set the default HTTP CORS domain
     pub fn with_http_corsdomain(mut self, v: Option<String>) -> Self {
         self.http_corsdomain = v;
+        self
+    }
+
+    /// Set the default allowed HTTP `Host` names
+    pub fn with_http_vhosts(mut self, v: Option<String>) -> Self {
+        self.http_vhosts = v;
         self
     }
 
@@ -332,6 +341,18 @@ impl DefaultRpcServerArgs {
         self
     }
 
+    /// Set the default max addresses per log filter.
+    pub const fn with_rpc_max_filter_addresses(mut self, v: ZeroAsNoneU64) -> Self {
+        self.rpc_max_filter_addresses = v;
+        self
+    }
+
+    /// Set the default max alternatives per log filter topic position.
+    pub const fn with_rpc_max_filter_topics(mut self, v: ZeroAsNoneU64) -> Self {
+        self.rpc_max_filter_topics = v;
+        self
+    }
+
     /// Set the default gas cap
     pub const fn with_rpc_gas_cap(mut self, v: u64) -> Self {
         self.rpc_gas_cap = v;
@@ -428,6 +449,7 @@ impl Default for DefaultRpcServerArgs {
             http_decompression_algorithms: None,
             http_api: None,
             http_corsdomain: None,
+            http_vhosts: None,
             ws: false,
             ws_addr: Ipv4Addr::LOCALHOST.into(),
             ws_port: constants::DEFAULT_WS_RPC_PORT,
@@ -454,6 +476,8 @@ impl Default for DefaultRpcServerArgs {
             rpc_max_blocks_per_filter: constants::DEFAULT_MAX_BLOCKS_PER_FILTER.into(),
             rpc_max_logs_per_response: (constants::DEFAULT_MAX_LOGS_PER_RESPONSE as u64).into(),
             rpc_max_active_filters: (constants::DEFAULT_MAX_ACTIVE_FILTERS as u64).into(),
+            rpc_max_filter_addresses: (constants::DEFAULT_MAX_LOG_FILTER_VALUES as u64).into(),
+            rpc_max_filter_topics: (constants::DEFAULT_MAX_LOG_FILTER_VALUES as u64).into(),
             rpc_gas_cap: constants::gas_oracle::RPC_DEFAULT_GAS_CAP,
             rpc_evm_memory_limit: 100 * 1024 * 1024,
             rpc_tx_fee_cap: constants::DEFAULT_TX_FEE_CAP_WEI,
@@ -539,6 +563,18 @@ pub struct RpcServerArgs {
     #[arg(long = "http.corsdomain", default_value = Resettable::from(DefaultRpcServerArgs::get_global().http_corsdomain.as_ref().map(|v| v.to_string().into())))]
     pub http_corsdomain: Option<String>,
 
+    /// Comma-separated list of `Host` names the HTTP server accepts requests for. Use `*` to
+    /// accept any host.
+    ///
+    /// IP addresses are always accepted. By default, a server on a loopback address accepts only
+    /// `localhost`, and a server on any other address accepts any host. Set this when clients or
+    /// a reverse proxy reach a loopback server under another name, such as
+    /// `host.docker.internal`. The list replaces the default on any address. Names are matched
+    /// without the port. Entries other than a host with an optional port, such as URLs or `*`
+    /// inside a list, fail startup.
+    #[arg(long = "http.vhosts", value_name = "HOSTS", default_value = Resettable::from(DefaultRpcServerArgs::get_global().http_vhosts.as_ref().map(|v| v.to_string().into())))]
+    pub http_vhosts: Option<String>,
+
     /// Enable the WS-RPC server
     #[arg(long, default_value_t = DefaultRpcServerArgs::get_global().ws)]
     pub ws: bool,
@@ -555,7 +591,8 @@ pub struct RpcServerArgs {
     /// `[::1]` at any port. Use `*` to allow any origin.
     ///
     /// When HTTP and `WebSocket` share a listener, either `--http.corsdomain` or `--ws.origins`
-    /// sets the allowed origins for both. If both flags are set, their values must match.
+    /// sets the allowed origins for both. If both flags are set, they must allow the same set of
+    /// origins.
     #[arg(id = "ws.origins", long = "ws.origins", alias = "ws.corsdomain", default_value = Resettable::from(DefaultRpcServerArgs::get_global().ws_allowed_origins.as_ref().map(|v| v.to_string().into())))]
     pub ws_allowed_origins: Option<String>,
 
@@ -715,6 +752,16 @@ pub struct RpcServerArgs {
     /// no limit)
     #[arg(long = "rpc.max-active-filters", alias = "rpc-max-active-filters", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_active_filters)]
     pub rpc_max_active_filters: ZeroAsNoneU64,
+
+    /// Maximum number of distinct addresses in a log query, installed filter, or log
+    /// subscription. (0 = no limit)
+    #[arg(long = "rpc.max-filter-addresses", alias = "rpc-max-filter-addresses", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_filter_addresses)]
+    pub rpc_max_filter_addresses: ZeroAsNoneU64,
+
+    /// Maximum number of distinct alternatives per topic position in a log query, installed
+    /// filter, or log subscription. (0 = no limit)
+    #[arg(long = "rpc.max-filter-topics", alias = "rpc-max-filter-topics", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_filter_topics)]
+    pub rpc_max_filter_topics: ZeroAsNoneU64,
 
     /// Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.
     ///
@@ -1056,6 +1103,7 @@ impl Default for RpcServerArgs {
             http_decompression_algorithms,
             http_api,
             http_corsdomain,
+            http_vhosts,
             ws,
             ws_addr,
             ws_port,
@@ -1082,6 +1130,8 @@ impl Default for RpcServerArgs {
             rpc_max_blocks_per_filter,
             rpc_max_logs_per_response,
             rpc_max_active_filters,
+            rpc_max_filter_addresses,
+            rpc_max_filter_topics,
             rpc_gas_cap,
             rpc_evm_memory_limit,
             rpc_tx_fee_cap,
@@ -1106,6 +1156,7 @@ impl Default for RpcServerArgs {
             http_decompression_algorithms,
             http_api,
             http_corsdomain,
+            http_vhosts,
             ws,
             ws_addr,
             ws_port,
@@ -1133,6 +1184,8 @@ impl Default for RpcServerArgs {
             rpc_max_blocks_per_filter,
             rpc_max_logs_per_response,
             rpc_max_active_filters,
+            rpc_max_filter_addresses,
+            rpc_max_filter_topics,
             rpc_gas_cap,
             rpc_evm_memory_limit,
             rpc_tx_fee_cap,
@@ -1468,6 +1521,7 @@ mod tests {
             http_decompression_algorithms: None,
             http_api: Some(RpcModuleSelection::try_from_selection(["eth", "admin"]).unwrap()),
             http_corsdomain: Some("*".to_string()),
+            http_vhosts: Some("rpc.example.com".to_string()),
             ws: true,
             ws_addr: "127.0.0.1".parse().unwrap(),
             ws_port: 8546,
@@ -1500,6 +1554,8 @@ mod tests {
             rpc_max_blocks_per_filter: 1000u64.into(),
             rpc_max_logs_per_response: 10000u64.into(),
             rpc_max_active_filters: 500u64.into(),
+            rpc_max_filter_addresses: 600u64.into(),
+            rpc_max_filter_topics: 700u64.into(),
             rpc_gas_cap: 50_000_000,
             rpc_evm_memory_limit: 256,
             rpc_tx_fee_cap: 2_000_000_000_000_000_000u128,
@@ -1545,6 +1601,8 @@ mod tests {
             "eth,admin",
             "--http.corsdomain",
             "*",
+            "--http.vhosts",
+            "rpc.example.com",
             "--ws",
             "--ws.addr",
             "127.0.0.1",
@@ -1588,6 +1646,10 @@ mod tests {
             "10000",
             "--rpc.max-active-filters",
             "500",
+            "--rpc.max-filter-addresses",
+            "600",
+            "--rpc.max-filter-topics",
+            "700",
             "--rpc.gascap",
             "50000000",
             "--rpc.evm-memory-limit",

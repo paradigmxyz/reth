@@ -39,7 +39,7 @@ use jsonrpsee_types::{
     response::SubscriptionPayloadError, ErrorCode, ErrorObjectOwned, Id, SubscriptionId,
     SubscriptionPayload, SubscriptionResponse,
 };
-use parking_lot::Mutex;
+use reth_concurrency::sync::parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -448,7 +448,7 @@ impl SubscriptionSink {
     /// Completes when the subscription has been closed.
     pub async fn closed(&self) {
         // Both are cancel-safe thus ok to use select here.
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = self.inner.closed() => (),
             _ = self.unsubscribe.unsubscribed() => (),
         }
@@ -484,8 +484,8 @@ impl Drop for SubscriptionSink {
     }
 }
 
-/// This wraps [`tokio::sync::Semaphore`] and is used to limit the number of subscriptions per
-/// connection.
+/// This wraps [`tokio::sync::Semaphore`] and is used to limit the number of
+/// subscriptions per connection.
 #[derive(Debug, Clone)]
 pub struct BoundedSubscriptions {
     guard: Arc<Semaphore>,
@@ -571,7 +571,7 @@ pub(crate) fn sub_err_to_json(
     .expect("Serialize infallible; qed")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::server::{MethodCallback, Methods, RpcModule};

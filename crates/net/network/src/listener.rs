@@ -103,12 +103,12 @@ impl Stream for TcpListenerStream {
 mod tests {
     use super::*;
     use std::{
+        future::poll_fn,
         net::{Ipv4Addr, SocketAddrV4},
         pin::pin,
     };
-    use tokio::macros::support::poll_fn;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_incoming_listener() {
         let listener =
             ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
@@ -116,7 +116,7 @@ mod tests {
                 .unwrap();
         let local_addr = listener.local_address();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let mut listener = pin!(listener);
             match poll_fn(|cx| listener.as_mut().poll(cx)).await {
                 ListenerEvent::Incoming { .. } => {}

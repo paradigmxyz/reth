@@ -47,7 +47,7 @@ const SETTLEMENT: U256 = U256::from_limbs([1_000_000_000, 0, 0, 0]);
 /// applies on top of the EVM result, so they agree with the committed state, both when the replay
 /// executes the transactions before the target and when it positions the state with the block's
 /// BAL.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn replays_include_block_executor_settlement() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

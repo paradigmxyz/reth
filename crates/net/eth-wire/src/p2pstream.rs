@@ -4,7 +4,7 @@ use crate::{
     errors::{P2PHandshakeError, P2PStreamError},
     pinger::{Pinger, PingerEvent},
     protocol::ProtocolIngressLimits,
-    DisconnectReason, HelloMessage, HelloMessageWithProtocols,
+    DisconnectReason, HelloMessage, HelloMessageWithProtocols, ProtocolVersion,
 };
 use alloy_primitives::{
     bytes::{Buf, BufMut, Bytes, BytesMut},
@@ -14,6 +14,7 @@ use alloy_rlp::{Decodable, Encodable, Error as RlpError, EMPTY_LIST_CODE};
 use futures::{Sink, SinkExt, StreamExt};
 use pin_project::pin_project;
 use reth_codecs::add_arbitrary_tests;
+use reth_concurrency::sync::time::Instant;
 use reth_metrics::metrics::counter;
 use reth_primitives_traits::GotExpected;
 use std::{
@@ -22,7 +23,7 @@ use std::{
     io,
     pin::Pin,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_stream::Stream;
 use tracing::{debug, trace};
@@ -134,15 +135,24 @@ where
         mut self,
         hello: HelloMessageWithProtocols,
     ) -> Result<(P2PStream<S>, HelloMessage), P2PStreamError> {
+        // This stream always compresses messages with snappy, which needs `p2p` version 5
+        // (EIP-706), so a lower local version fails here instead of being blamed on the peer.
+        if hello.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PStreamError::HandshakeError(
+                P2PHandshakeError::UnsupportedLocalProtocolVersion(hello.protocol_version),
+            ))
+        }
+
         trace!(?hello, "sending p2p hello to peer");
 
         // send our hello message with the Sink
         self.inner.send(alloy_rlp::encode(P2PMessage::Hello(hello.message())).into()).await?;
 
-        let first_message_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.inner.next())
-            .await
-            .or(Err(P2PStreamError::HandshakeError(P2PHandshakeError::Timeout)))?
-            .ok_or(P2PStreamError::HandshakeError(P2PHandshakeError::NoResponse))??;
+        let first_message_bytes =
+            reth_concurrency::_async::time::timeout(HANDSHAKE_TIMEOUT, self.inner.next())
+                .await
+                .or(Err(P2PStreamError::HandshakeError(P2PHandshakeError::Timeout)))?
+                .ok_or(P2PStreamError::HandshakeError(P2PHandshakeError::NoResponse))??;
 
         // Check that the uncompressed message length does not exceed the max payload size.
         // Note: The first message (Hello/Disconnect) is not snappy compressed. We will check the
@@ -192,7 +202,9 @@ where
             "validating incoming p2p hello from peer"
         );
 
-        if (hello.protocol_version as u8) != their_hello.protocol_version as u8 {
+        // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
+        // forward compatibility, but this stream cannot mimic a peer below version 5.
+        if their_hello.protocol_version < ProtocolVersion::V5 {
             // send a disconnect message notifying the peer of the protocol version mismatch
             self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
@@ -417,6 +429,16 @@ impl<S> P2PStream<S> {
             *current = configured;
         } else {
             self.inbound_protocol_limits.push(configured);
+        }
+    }
+
+    /// Rejects `eth` frames larger than `max_message_size` before they are decompressed, instead of
+    /// after, when the `eth` codec checks the same limit.
+    pub fn set_eth_max_message_size(&mut self, max_message_size: usize) {
+        // Frames always hold the id byte, so a zero limit still rejects every non-empty payload.
+        if let Ok(eth) = self.shared_capabilities.eth().cloned() {
+            let limits = ProtocolIngressLimits::new(max_message_size.max(1));
+            self.set_protocol_ingress_limits(&eth, limits);
         }
     }
 
@@ -651,6 +673,17 @@ where
                 continue
             }
 
+            // Hello and the unassigned reserved ids are rejected whatever their payload, so reject
+            // them before allocating and decompressing a payload of the peer-advertised size.
+            if id == P2PMessageID::Hello as u8 {
+                return Poll::Ready(Some(Err(P2PStreamError::HandshakeError(
+                    P2PHandshakeError::HelloNotInHandshake,
+                ))))
+            }
+            if id > MAX_P2P_MESSAGE_ID && id <= MAX_RESERVED_MESSAGE_ID {
+                return Poll::Ready(Some(Err(P2PStreamError::UnknownReservedMessageId(id))))
+            }
+
             if id > MAX_RESERVED_MESSAGE_ID && this.shared_capabilities.find_by_offset(id).is_none()
             {
                 return Poll::Ready(Some(Err(P2PStreamError::UnknownSubprotocolMessageId(id))))
@@ -704,13 +737,6 @@ where
             })?;
 
             match id {
-                _ if id == P2PMessageID::Hello as u8 => {
-                    // we have received a hello message outside of the handshake, so we will return
-                    // an error
-                    return Poll::Ready(Some(Err(P2PStreamError::HandshakeError(
-                        P2PHandshakeError::HelloNotInHandshake,
-                    ))))
-                }
                 _ if id == P2PMessageID::Disconnect as u8 => {
                     // At this point, the `decompress_buf` contains the snappy decompressed
                     // disconnect message.
@@ -723,10 +749,6 @@ where
                         );
                     })?;
                     return Poll::Ready(Some(Err(P2PStreamError::Disconnected(reason))))
-                }
-                _ if id > MAX_P2P_MESSAGE_ID && id <= MAX_RESERVED_MESSAGE_ID => {
-                    // we have received an unknown reserved message
-                    return Poll::Ready(Some(Err(P2PStreamError::UnknownReservedMessageId(id))))
                 }
                 _ => {
                     // we have received a message that is outside the `p2p` reserved message space,
@@ -1061,14 +1083,32 @@ fn compress_frame(
     Ok(Bytes::copy_from_slice(&scratch[..compressed_size + 1]))
 }
 
+/// Returns the largest `RLPx` frame body that carries a `p2p` message whose uncompressed payload
+/// is at most `max_payload_size`: the message id followed by the worst-case snappy encoding of the
+/// payload.
+///
+/// Returns [`usize::MAX`] if snappy cannot compress a payload of `max_payload_size` bytes, which
+/// leaves the limit to the `RLPx` frame header.
+pub fn max_frame_size_for_payload(max_payload_size: usize) -> usize {
+    match snap::raw::max_compress_len(max_payload_size) {
+        // Snappy reports inputs too large to compress with a zero length.
+        0 => usize::MAX,
+        len => len + 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         capability::SharedCapability, protocol::Protocol, test_utils::eth_hello, Capability,
-        EthVersion, ProtocolVersion,
+        EthVersion,
     };
+    use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
+    use rand::Rng;
+    use reth_network_peers::PeerId;
+    use test_case::test_case;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::codec::Decoder;
 
@@ -1174,7 +1214,33 @@ mod tests {
         BytesMut::from(message.as_ref())
     }
 
-    #[tokio::test]
+    // Encodes the `eth_hello` hello with a raw `p2p` version.
+    fn eth_hello_with_version(version: u8) -> Bytes {
+        let hello = eth_hello().0.message();
+        let mut out = BytesMut::new();
+        (P2PMessageID::Hello as u8).encode(&mut out);
+        RawHello {
+            protocol_version: version,
+            client_version: hello.client_version,
+            capabilities: hello.capabilities,
+            port: hello.port,
+            id: hello.id,
+        }
+        .encode(&mut out);
+        out.freeze()
+    }
+
+    // A hello with a raw `p2p` version, as `ProtocolVersion` stops at 5.
+    #[derive(RlpEncodable)]
+    struct RawHello {
+        protocol_version: u8,
+        client_version: String,
+        capabilities: Vec<Capability>,
+        port: u16,
+        id: PeerId,
+    }
+
+    #[reth_concurrency::test]
     async fn rejects_ping_pong_with_oversized_payload_before_decompression() {
         const SIXTEEN_MIB_SNAPPY_HEADER: [u8; 4] = [0x80, 0x80, 0x80, 0x08];
 
@@ -1205,7 +1271,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_oversized_disconnect_before_decompression() {
         // A snappy header advertising a 16 MiB payload, with no compressed body behind it.
         let frame =
@@ -1221,7 +1287,26 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn rejects_hello_and_reserved_ids_before_decompression() {
+        // Truncated snappy headers, so rejection can't depend on the payload. 0x00 is the raw
+        // Hello id; an RLP-encoded Hello (0x80) is rejected earlier as an unknown subprotocol.
+        let mut stream =
+            stream_with_incoming(BytesMut::from([P2PMessageID::Hello as u8, 0x80].as_slice()));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            P2PStreamError::HandshakeError(P2PHandshakeError::HelloNotInHandshake)
+        ));
+
+        let mut stream =
+            stream_with_incoming(BytesMut::from([MAX_RESERVED_MESSAGE_ID, 0x80].as_slice()));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            P2PStreamError::UnknownReservedMessageId(MAX_RESERVED_MESSAGE_ID)
+        ));
+    }
+
+    #[reth_concurrency::test]
     async fn rejects_ping_pong_with_non_list_payload() {
         for message_id in [P2PMessageID::Ping, P2PMessageID::Pong] {
             let frame = compressed_p2p_message(message_id, &[alloy_rlp::EMPTY_STRING_CODE]);
@@ -1238,7 +1323,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn accepts_ping_with_empty_list_payload() {
         let mut stream = stream_with_incoming(BytesMut::from(SNAPPY_PING_MESSAGE));
         let waker = noop_waker_ref();
@@ -1249,7 +1334,7 @@ mod tests {
         assert_eq!(stream.outgoing_messages.front().unwrap().as_ref(), SNAPPY_PONG_MESSAGE);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn ping_token_bucket_limits_bursts_and_refills() {
         let now = Instant::now();
         let mut bucket = PingTokenBucket::new(now);
@@ -1276,7 +1361,7 @@ mod tests {
         assert!(bucket.try_take(full_refill + Duration::from_secs(1)));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn accepts_ping_burst_at_token_bucket_capacity() {
         let mut stream = stream_with_incoming_pings(usize::from(PING_TOKEN_BUCKET_CAPACITY));
         let waker = noop_waker_ref();
@@ -1286,7 +1371,7 @@ mod tests {
         assert_eq!(stream.outgoing_messages.len(), usize::from(PING_TOKEN_BUCKET_CAPACITY));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_ping_burst_over_token_bucket_capacity() {
         let mut stream = stream_with_incoming_pings(usize::from(PING_TOKEN_BUCKET_CAPACITY) + 1);
         let waker = noop_waker_ref();
@@ -1299,7 +1384,7 @@ mod tests {
         assert_eq!(stream.outgoing_messages.len(), usize::from(PING_TOKEN_BUCKET_CAPACITY));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_subprotocol_frame_before_decompression_when_declared_size_exceeds_limit() {
         let cap = Capability::new_static("test", 1);
         let shared_capabilities =
@@ -1333,7 +1418,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn zero_message_protocol_does_not_replace_neighboring_frame_limit() {
         let zero = Capability::new_static("aaa", 1);
         let limited = Capability::new_static("bbb", 1);
@@ -1367,7 +1452,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn poll_ready_drains_full_subprotocol_queue_without_flushing_inner() {
         let mut stream =
             P2PStream::new(FlushCountingTransport::default(), eth_shared_capabilities());
@@ -1391,7 +1476,7 @@ mod tests {
         assert_eq!(stream.inner().flushes, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn poll_ready_flushes_queued_control_messages() {
         let mut stream =
             P2PStream::new(FlushCountingTransport::default(), eth_shared_capabilities());
@@ -1406,7 +1491,7 @@ mod tests {
         assert_eq!(stream.inner().flushes, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_can_disconnect() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1414,7 +1499,7 @@ mod tests {
 
         let expected_disconnect = DisconnectReason::UselessPeer;
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
@@ -1444,7 +1529,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_can_disconnect_weird_disconnect_encoding() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1452,7 +1537,7 @@ mod tests {
 
         let expected_disconnect = DisconnectReason::SubprotocolSpecific;
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
@@ -1489,14 +1574,14 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_handshake_passthrough() {
         // create a p2p stream and server, then confirm that the two are authed
         // create tcpstream
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
@@ -1543,7 +1628,7 @@ mod tests {
         vec![0u8; MAX_PAYLOAD_SIZE + 4 * 1024 * 1024]
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn max_payload_size_bounds_both_directions() {
         let message = oversized_eth_message();
         let mut encoder = snap::raw::Encoder::new();
@@ -1570,14 +1655,14 @@ mod tests {
         Pin::new(&mut raised_stream).start_send(Bytes::from(message)).unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn handshake_carries_max_payload_size_into_the_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let message = oversized_eth_message();
         let expected = message.clone();
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (server_hello, _) = eth_hello();
@@ -1602,59 +1687,72 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn test_handshake_disconnect() {
-        // create a p2p stream and server, then confirm that the two are authed
-        // create tcpstream
+    #[test_case(5 => Ok(ProtocolVersion::V5); "same version")]
+    #[test_case(6 => Ok(ProtocolVersion::V5); "higher peer version")]
+    #[test_case(
+        4 => Err(GotExpected { got: ProtocolVersion::V4, expected: ProtocolVersion::V5 });
+        "lower peer version"
+    )]
+    fn test_handshake_protocol_version(
+        peer_version: u8,
+    ) -> Result<ProtocolVersion, GotExpected<ProtocolVersion>> {
+        reth_concurrency::Runtime::new().run_async(move || async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local_addr = listener.local_addr().unwrap();
+
+            let handle = reth_concurrency::_async::spawn(async move {
+                let (incoming, _) = listener.accept().await.unwrap();
+                let stream = crate::PassthroughCodec::default().framed(incoming);
+                UnauthedP2PStream::new(stream).handshake(eth_hello().0).await
+            });
+
+            let outgoing = TcpStream::connect(local_addr).await.unwrap();
+            let mut sink = crate::PassthroughCodec::default().framed(outgoing);
+
+            sink.send(eth_hello_with_version(peer_version)).await.unwrap();
+
+            // The peer gets the local hello, then a disconnect if the versions are incompatible.
+            let response = sink.next().await.unwrap().unwrap();
+            assert!(matches!(P2PMessage::decode(&mut &response[..]), Ok(P2PMessage::Hello(_))));
+            let result = match handle.await.unwrap() {
+                Ok((_, hello)) => Ok(hello.protocol_version),
+                Err(P2PStreamError::MismatchedProtocolVersion(err)) => Err(err),
+                Err(err) => panic!("expected mismatched protocol version error, got {err:?}"),
+            };
+            if result.is_err() {
+                let disconnect =
+                    P2PMessage::Disconnect(DisconnectReason::IncompatibleP2PProtocolVersion);
+                assert_eq!(sink.next().await.unwrap().unwrap(), alloy_rlp::encode(disconnect));
+            }
+            result
+        })
+    }
+
+    #[reth_concurrency::test]
+    async fn test_handshake_local_protocol_version() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
 
-        let handle = tokio::spawn(async move {
-            // roughly based off of the design of tokio::net::TcpListener
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
-
-            let (server_hello, _) = eth_hello();
-
-            let unauthed_stream = UnauthedP2PStream::new(stream);
-            match unauthed_stream.handshake(server_hello.clone()).await {
-                Ok((_, hello)) => {
-                    panic!("expected handshake to fail, instead got a successful Hello: {hello:?}")
-                }
-                Err(P2PStreamError::MismatchedProtocolVersion(GotExpected { got, expected })) => {
-                    assert_ne!(expected, got);
-                    assert_eq!(expected, server_hello.protocol_version);
-                }
-                Err(other_err) => {
-                    panic!("expected mismatched protocol version error, got {other_err:?}")
-                }
-            }
+            let (mut hello, _) = eth_hello();
+            hello.protocol_version = ProtocolVersion::V4;
+            UnauthedP2PStream::new(stream).handshake(hello).await
         });
 
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
-        let sink = crate::PassthroughCodec::default().framed(outgoing);
+        let mut sink = crate::PassthroughCodec::default().framed(outgoing);
 
-        let (mut client_hello, _) = eth_hello();
-
-        // modify the hello to include an incompatible p2p protocol version
-        client_hello.protocol_version = ProtocolVersion::V4;
-
-        let unauthed_stream = UnauthedP2PStream::new(sink);
-        match unauthed_stream.handshake(client_hello.clone()).await {
-            Ok((_, hello)) => {
-                panic!("expected handshake to fail, instead got a successful Hello: {hello:?}")
-            }
-            Err(P2PStreamError::MismatchedProtocolVersion(GotExpected { got, expected })) => {
-                assert_ne!(expected, got);
-                assert_eq!(expected, client_hello.protocol_version);
-            }
-            Err(other_err) => {
-                panic!("expected mismatched protocol version error, got {other_err:?}")
-            }
-        }
-
-        // make sure the server receives the message and asserts before ending the test
-        handle.await.unwrap();
+        // A local v4 hello fails before anything is sent, so the peer only sees the stream close.
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            P2PStreamError::HandshakeError(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                ProtocolVersion::V4
+            ))
+        ));
+        assert!(sink.next().await.is_none());
     }
 
     #[test]
@@ -1677,5 +1775,17 @@ mod tests {
         let pong = P2PMessage::decode(&mut &snappy_pong[..]).unwrap();
         assert!(matches!(pong, P2PMessage::Pong));
         assert_eq!(alloy_rlp::encode(pong), &snappy_pong[..]);
+    }
+
+    #[test]
+    fn max_frame_size_for_payload_fits_incompressible_payload() {
+        let mut payload = vec![0u8; MAX_PAYLOAD_SIZE];
+        rand::rng().fill(&mut payload[..]);
+        let frame = compress_frame(&mut snap::raw::Encoder::new(), &mut Vec::new(), 0x10, &payload)
+            .unwrap();
+        assert!(frame.len() > MAX_PAYLOAD_SIZE);
+        assert!(frame.len() <= max_frame_size_for_payload(MAX_PAYLOAD_SIZE));
+
+        assert_eq!(max_frame_size_for_payload(usize::MAX), usize::MAX);
     }
 }

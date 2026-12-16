@@ -7,11 +7,7 @@ use reth_db_api::{
 use reth_execution_errors::StateRootError;
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, StorageSettingsCache};
 use reth_storage_errors::provider::ProviderError;
-use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot, StateRootProgress,
-    TrieInputSorted,
-};
+use reth_trie::{updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot};
 use std::{collections::HashSet, ops::RangeInclusive};
 use tracing::{debug, instrument};
 
@@ -35,20 +31,6 @@ pub trait DatabaseStateRoot<'a, TX>: Sized {
     ) -> Result<Self, StateRootError>;
 
     /// Computes the state root of the trie with the changed account and storage prefixes and
-    /// existing trie nodes.
-    ///
-    /// # Returns
-    ///
-    /// The updated state root.
-    fn incremental_root(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<B256, StateRootError>;
-
-    /// Computes the state root of the trie with the changed account and storage prefixes and
     /// existing trie nodes collecting updates in the process.
     ///
     /// Ignores the threshold.
@@ -62,78 +44,6 @@ pub trait DatabaseStateRoot<'a, TX>: Sized {
                  + StorageSettingsCache
                  + DBProvider<Tx = TX>),
         range: RangeInclusive<BlockNumber>,
-    ) -> Result<(B256, TrieUpdates), StateRootError>;
-
-    /// Computes the state root of the trie with the changed account and storage prefixes and
-    /// existing trie nodes collecting updates in the process.
-    ///
-    /// # Returns
-    ///
-    /// The intermediate progress of state root computation.
-    fn incremental_root_with_progress(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<StateRootProgress, StateRootError>;
-
-    /// Calculate the state root for this [`HashedPostStateSorted`].
-    /// Internally, this method retrieves prefixsets and uses them
-    /// to calculate incremental state root.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use alloy_primitives::U256;
-    /// use reth_db::test_utils::create_test_rw_db;
-    /// use reth_db_api::database::Database;
-    /// use reth_primitives_traits::Account;
-    /// use reth_trie::{updates::TrieUpdates, HashedPostState, StateRoot};
-    /// use reth_trie_db::{DatabaseStateRoot, LegacyKeyAdapter};
-    ///
-    /// # reth_concurrency::sync::Runtime::new().run(|| {
-    /// // Initialize the database
-    /// let db = create_test_rw_db();
-    ///
-    /// // Initialize hashed post state
-    /// let mut hashed_state = HashedPostState::default();
-    /// hashed_state.accounts.insert(
-    ///     [0x11; 32].into(),
-    ///     Some(Account { nonce: 1, balance: U256::from(10), ..Default::default() }),
-    /// );
-    ///
-    /// // Calculate the state root
-    /// let tx = db.tx().expect("failed to create transaction");
-    /// let state_root = <StateRoot<
-    ///     reth_trie_db::DatabaseTrieCursorFactory<_, LegacyKeyAdapter>,
-    ///     reth_trie_db::DatabaseHashedCursorFactory<_>,
-    /// > as DatabaseStateRoot<_>>::overlay_root(&tx, &hashed_state.into_sorted());
-    /// # });
-    /// ```
-    ///
-    /// # Returns
-    ///
-    /// The state root for this [`HashedPostStateSorted`].
-    fn overlay_root(tx: &'a TX, post_state: &HashedPostStateSorted)
-        -> Result<B256, StateRootError>;
-
-    /// Calculates the state root for this [`HashedPostStateSorted`] and returns it alongside trie
-    /// updates. See [`Self::overlay_root`] for more info.
-    fn overlay_root_with_updates(
-        tx: &'a TX,
-        post_state: &HashedPostStateSorted,
-    ) -> Result<(B256, TrieUpdates), StateRootError>;
-
-    /// Calculates the state root for provided [`HashedPostStateSorted`] using cached intermediate
-    /// nodes.
-    fn overlay_root_from_nodes(tx: &'a TX, input: TrieInputSorted) -> Result<B256, StateRootError>;
-
-    /// Calculates the state root and trie updates for provided [`HashedPostStateSorted`] using
-    /// cached intermediate nodes.
-    fn overlay_root_from_nodes_with_updates(
-        tx: &'a TX,
-        input: TrieInputSorted,
     ) -> Result<(B256, TrieUpdates), StateRootError>;
 }
 
@@ -167,17 +77,6 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
         Ok(Self::from_tx(provider.tx_ref()).with_prefix_sets(loaded_prefix_sets))
     }
 
-    fn incremental_root(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<B256, StateRootError> {
-        debug!(target: "trie::loader", ?range, "incremental state root");
-        Self::incremental_root_calculator(provider, range)?.root()
-    }
-
     fn incremental_root_with_updates(
         provider: &'a (impl ChangeSetReader
                  + StorageChangeSetReader
@@ -187,76 +86,6 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
     ) -> Result<(B256, TrieUpdates), StateRootError> {
         debug!(target: "trie::loader", ?range, "incremental state root");
         Self::incremental_root_calculator(provider, range)?.root_with_updates()
-    }
-
-    fn incremental_root_with_progress(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<StateRootProgress, StateRootError> {
-        debug!(target: "trie::loader", ?range, "incremental state root with progress");
-        Self::incremental_root_calculator(provider, range)?.root_with_progress()
-    }
-
-    fn overlay_root(
-        tx: &'a TX,
-        post_state: &HashedPostStateSorted,
-    ) -> Result<B256, StateRootError> {
-        let prefix_sets = post_state.construct_prefix_sets().freeze();
-        StateRoot::new(
-            DatabaseTrieCursorFactory::<_, A>::new(tx),
-            HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), post_state),
-        )
-        .with_prefix_sets(prefix_sets)
-        .root()
-    }
-
-    fn overlay_root_with_updates(
-        tx: &'a TX,
-        post_state: &HashedPostStateSorted,
-    ) -> Result<(B256, TrieUpdates), StateRootError> {
-        let prefix_sets = post_state.construct_prefix_sets().freeze();
-        StateRoot::new(
-            DatabaseTrieCursorFactory::<_, A>::new(tx),
-            HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), post_state),
-        )
-        .with_prefix_sets(prefix_sets)
-        .root_with_updates()
-    }
-
-    fn overlay_root_from_nodes(tx: &'a TX, input: TrieInputSorted) -> Result<B256, StateRootError> {
-        StateRoot::new(
-            InMemoryTrieCursorFactory::new(
-                DatabaseTrieCursorFactory::<_, A>::new(tx),
-                input.nodes.as_ref(),
-            ),
-            HashedPostStateCursorFactory::new(
-                DatabaseHashedCursorFactory::new(tx),
-                input.state.as_ref(),
-            ),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root()
-    }
-
-    fn overlay_root_from_nodes_with_updates(
-        tx: &'a TX,
-        input: TrieInputSorted,
-    ) -> Result<(B256, TrieUpdates), StateRootError> {
-        StateRoot::new(
-            InMemoryTrieCursorFactory::new(
-                DatabaseTrieCursorFactory::<_, A>::new(tx),
-                input.nodes.as_ref(),
-            ),
-            HashedPostStateCursorFactory::new(
-                DatabaseHashedCursorFactory::new(tx),
-                input.state.as_ref(),
-            ),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root_with_updates()
     }
 }
 
@@ -344,7 +173,8 @@ mod tests {
     };
     use reth_storage_api::StorageSettingsCache;
     use reth_trie::{
-        HashedPostState, HashedPostStateSorted, HashedStorage, KeccakKeyHasher, StateRoot,
+        hashed_cursor::HashedPostStateCursorFactory, HashedPostState, HashedPostStateSorted,
+        HashedStorage, KeccakKeyHasher, StateRoot,
     };
     use reth_trie_common::bundle_state::BundleState;
 
@@ -354,11 +184,15 @@ mod tests {
         sorted: &HashedPostStateSorted,
     ) -> Result<B256, StateRootError> {
         crate::with_adapter!(provider, |A| {
-            type S<'a, TX> = StateRoot<
-                crate::DatabaseTrieCursorFactory<&'a TX, A>,
-                crate::DatabaseHashedCursorFactory<&'a TX>,
-            >;
-            S::overlay_root(tx, sorted)
+            StateRoot::new(
+                crate::DatabaseTrieCursorFactory::<_, A>::new(tx),
+                HashedPostStateCursorFactory::new(
+                    crate::DatabaseHashedCursorFactory::new(tx),
+                    sorted,
+                ),
+            )
+            .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+            .root()
         })
     }
 
@@ -420,7 +254,8 @@ mod tests {
     }
 
     /// Verifies `from_reverts` keeps first occurrence per key and preserves ordering guarantees.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_keeps_first_occurrence_and_ordering() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -497,7 +332,8 @@ mod tests {
     }
 
     /// Empty block range returns empty state.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_empty_range() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -520,7 +356,8 @@ mod tests {
         assert!(sorted.storages.is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_with_hashed_state() {
         let factory = create_test_provider_factory();
 
@@ -627,7 +464,8 @@ mod tests {
         assert!(storage.storage_slots.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_legacy_keccak_hashes_all_keys() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();

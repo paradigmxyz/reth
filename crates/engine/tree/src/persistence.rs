@@ -1,9 +1,8 @@
-use crate::metrics::PersistenceMetrics;
+use crate::{metrics::PersistenceMetrics, FastInstant as Instant};
 use alloy_eips::BlockNumHash;
 use reth_concurrency::sync::{
     channel::{mpsc, Sender},
     thread::JoinHandle,
-    time::FastInstant as Instant,
 };
 use reth_errors::ProviderError;
 use reth_ethereum_primitives::EthPrimitives;

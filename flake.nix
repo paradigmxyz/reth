@@ -1,7 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/25.11";
-    nixpkgs-llvm22.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/26.11";
     utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
 
@@ -15,7 +14,6 @@
     {
       self,
       nixpkgs,
-      nixpkgs-llvm22,
       utils,
       crane,
       fenix,
@@ -25,7 +23,6 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        llvm22Pkgs = import nixpkgs-llvm22 { inherit system; };
 
         # A useful helper for folding a list of `prevSet -> newSet` functions
         # into an attribute set.
@@ -47,7 +44,7 @@
 
         craneLib = (crane.mkLib pkgs).overrideToolchain rustStable;
 
-        llvm22 = llvm22Pkgs.llvmPackages_22;
+        llvm23 = pkgs.llvmPackages_23;
 
         nativeBuildInputs = [
           pkgs.cmake
@@ -71,20 +68,20 @@
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
         };
 
-        withLlvm22 = prev: {
+        withLlvm23 = prev: {
           nativeBuildInputs = prev.nativeBuildInputs or [] ++ [
-            llvm22.llvm.dev
+            llvm23.llvm.dev
           ];
           buildInputs = prev.buildInputs or [] ++ [
-            llvm22.llvm.lib
+            llvm23.llvm.lib
           ];
-          LLVM_SYS_221_PREFIX = "${llvm22.llvm.dev}";
+          LLVM_SYS_231_PREFIX = "${llvm23.llvm.dev}";
         };
 
-        withLlvm22DevShell = prev: (withLlvm22 prev) // {
+        withLlvm23DevShell = prev: (withLlvm23 prev) // {
           packages = prev.packages or [] ++ [
-            llvm22.llvm.dev
-            llvm22.llvm.lib
+            llvm23.llvm.dev
+            llvm23.llvm.lib
           ];
         };
 
@@ -128,10 +125,10 @@
 
           reth = mkReth ([
             withClang
-            withLlvm22
+            withLlvm23
             withMaxPerf
             withVergenBypass
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             withMold
           ]);
 
@@ -141,8 +138,8 @@
         devShell = let
           overrides = [
             withClang
-            withLlvm22DevShell
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+            withLlvm23DevShell
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             withMold
           ];
         in craneLib.devShell (composeAttrOverrides {

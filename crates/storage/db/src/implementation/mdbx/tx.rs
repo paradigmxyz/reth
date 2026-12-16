@@ -113,10 +113,13 @@ impl<K: TransactionKind> Tx<K> {
             .cursor_with_dbi(self.get_dbi::<T>()?)
             .map_err(|e| DatabaseError::InitCursor(e.into()))?;
 
+        // Only write cursors record operation metrics. A read-only cursor skips the table's shared
+        // metrics handle, whose reference count every reading thread would otherwise bump.
         Ok(Cursor::new_with_metrics(
             inner,
             self.metrics_handler
                 .as_ref()
+                .filter(|_| !K::IS_READ_ONLY)
                 .zip(T::TABLE)
                 .map(|(h, table)| h.env_metrics.table_operation_metrics(table)),
             #[cfg(target_os = "linux")]
@@ -507,13 +510,14 @@ impl DbTxMut for Tx<RW> {
 #[cfg(test)]
 mod tests {
     use crate::{mdbx::DatabaseArguments, tables, DatabaseEnv, DatabaseEnvKind};
+    use reth_concurrency::sync::thread::sleep;
     use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};
     use reth_libmdbx::MaxReadTransactionDuration;
     use reth_storage_errors::db::DatabaseError;
-    use std::{sync::atomic::Ordering, thread::sleep, time::Duration};
+    use std::{sync::atomic::Ordering, time::Duration};
     use tempfile::tempdir;
 
-    #[test]
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_disabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -529,7 +533,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
+        // Metrics use a host clock even when the transaction monitor uses virtual time.
+        metrics_handler.long_transaction_deadline = metrics_handler.start;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
@@ -541,7 +546,7 @@ mod tests {
         assert!(!tx.metrics_handler.unwrap().backtrace_recorded.load(Ordering::Relaxed));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_enabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -554,7 +559,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
+        // Metrics use a host clock even when the transaction monitor uses virtual time.
+        metrics_handler.long_transaction_deadline = metrics_handler.start;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
