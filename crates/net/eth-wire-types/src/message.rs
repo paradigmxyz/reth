@@ -89,6 +89,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
         } else {
             StatusMessage::Eth69(StatusEth69::decode(buf)?)
         };
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
 
         Ok(status)
     }
@@ -236,6 +239,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 ))
             }
         };
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
         Ok(Self { message_type, message })
     }
 }
@@ -1271,6 +1277,17 @@ mod tests {
         .unwrap();
 
         assert!(matches!(decoded, StatusMessage::Legacy(s) if s == status));
+
+        // A byte after the message is rejected.
+        let mut appended = encoded;
+        appended.push(0x80);
+        assert!(matches!(
+            ProtocolMessage::<EthNetworkPrimitives>::decode_status(
+                EthVersion::Eth68,
+                &mut appended.as_slice()
+            ),
+            Err(MessageError::RlpError(Error::UnexpectedLength))
+        ));
     }
 
     #[test]
