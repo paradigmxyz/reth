@@ -173,18 +173,24 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
             return Ok(None)
         }
 
-        // The canonical chain in memory when the transaction opened holds the newest blocks.
-        let in_memory_block = provider
-            .head_block()
+        // Both sources use the same window from this snapshot's canonical head.
+        let in_memory_head = provider.head_block();
+        let head = in_memory_head.map_or(finish.block_number, |block| block.number());
+        let oldest = head.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
+        let in_memory_block = in_memory_head
             .into_iter()
             .flat_map(|head| head.chain())
+            .take_while(|block| block.number() >= oldest)
             .find(|state| state.state_root() == state_root)
             .map(|state| state.hash());
         let block_hash = match in_memory_block {
             Some(block_hash) => block_hash,
             None => {
-                let Some(block_hash) =
-                    retained_block_hash::<N>(database_provider, finish.block_number, state_root)?
+                let Some(block_hash) = retained_block_hash::<N>(
+                    database_provider,
+                    oldest..=finish.block_number.min(head),
+                    state_root,
+                )?
                 else {
                     return Ok(None)
                 };
@@ -235,10 +241,9 @@ struct HistoricalStateRangeView<N: ProviderNodeTypes> {
 }
 
 impl<N: ProviderNodeTypes> StateRangeProviderFactory for BlockchainProvider<N> {
-    /// Resolves a retained canonical state root into a pinned range view, preferring a still
-    /// in-memory block over the persisted-history fallback. Resolves nothing while a snap attempt
-    /// is unverified, since no root describes its partially downloaded state, or while the
-    /// `Execution` checkpoint is ahead of `Finish`.
+    /// Resolves a state root from the most recent canonical blocks into a pinned range view,
+    /// preferring an in-memory block over the persisted-history fallback. Resolves nothing while
+    /// a snap attempt is unverified or while the `Execution` checkpoint is ahead of `Finish`.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.state_range_view(self.consistent_provider()?, state_root)
     }
@@ -368,16 +373,13 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
     }
 }
 
-/// Returns the hash of the canonical block with `state_root` among those retained up to `finish`,
-/// as seen by `provider`.
+/// Returns the newest persisted block hash with `state_root` in the supplied canonical range.
 fn retained_block_hash<N: ProviderNodeTypes>(
     provider: &StateRangeDbProvider<N>,
-    finish: BlockNumber,
+    range: RangeInclusive<BlockNumber>,
     state_root: B256,
 ) -> ProviderResult<Option<B256>> {
-    let oldest = finish.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
-
-    for number in (oldest..=finish).rev() {
+    for number in range.rev() {
         let Some(header) = provider.sealed_header(number)? else { continue };
         if header.state_root() == state_root {
             return Ok(Some(header.hash()))
