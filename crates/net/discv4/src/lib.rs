@@ -2391,10 +2391,12 @@ impl ReceiveCache {
     }
 
     /// Increases the counter for the given IP address and returns the new count.
+    ///
+    /// The count stops one past the limit, so dropped packets don't extend the lockout.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
         // `get_or_insert` returns `None` only for a map without capacity, which counts nothing.
         self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |ctn| {
-            *ctn = ctn.saturating_add(1);
+            *ctn = (*ctn + 1).min(MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 1);
             *ctn
         })
     }
@@ -2998,7 +3000,7 @@ mod tests {
 
         // a packet from the busy IP makes it the most recently seen one, so further distinct IPs
         // drop the counters of the oldest IPs and not the counter of the busy IP
-        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 1;
         assert_eq!(cache.inc_ip(busy), busy_count);
         for i in limit..limit + 2 {
             assert_eq!(cache.inc_ip(ip(i)), 1);
