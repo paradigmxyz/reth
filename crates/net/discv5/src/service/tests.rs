@@ -1399,6 +1399,50 @@ fn solicited_nodes_skip_invalid_records() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn nodes_for_a_full_request_are_counted() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // Hold node 1's own response back.
+    net.unreachable.insert(net.nodes[0].addr);
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(Distances::new([256]).unwrap(), FindNodePurpose::Refresh),
+    );
+    net.run();
+    net.unreachable.clear();
+    let request_id = *net.nodes[0].service.requests.keys().next().unwrap();
+
+    let records = (0..=QUERY_RESULTS as u16)
+        .map(|i| {
+            let key = key_at_distance(net.nodes[1].id(), 256);
+            record_at(&key, SocketAddr::from((Ipv4Addr::LOCALHOST, 30003 + i)))
+        })
+        .collect::<Vec<_>>();
+    let (wanted, surplus) = records.split_at(QUERY_RESULTS);
+    let key = session_key(&net, 0);
+    // Two messages fill the request, the third arrives when it is full.
+    for chunk in wanted.chunks(QUERY_RESULTS / 2).chain(iter::once(surplus)) {
+        net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 4, chunk));
+        net.run();
+    }
+    let RequestKind::FindNode { responses, total, records, .. } =
+        &net.nodes[0].service.requests[&request_id].kind
+    else {
+        panic!("expected FINDNODE")
+    };
+    assert_eq!((*responses, *total), (3, 4));
+    assert_eq!(records, wanted);
+
+    // It still counts towards `total`: the fourth message completes the request.
+    net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 4, &[]));
+    net.run();
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn uncontactable_nodes_are_never_contacted() {
     let mut net = Net::new(3);
     net.connect(0, 1);

@@ -770,26 +770,28 @@ impl Service {
                     *total = claimed.clamp(1, MAX_NODES_PACKETS);
                 }
                 // Only a message that answers our FINDNODE gets here, so that no other NODES
-                // message costs the signature checks of decoding its records.
-                let received = received.into_decoded();
-                let bans = self.shared.bans.read();
-                for record in received.iter() {
-                    if records.len() < QUERY_RESULTS &&
-                        is_valid_record(
-                            &self.local_id,
-                            self.ip_mode,
-                            &bans,
-                            now,
-                            &key.0,
-                            distances,
-                            record,
-                        ) &&
-                        !records.iter().any(|known| known.node_id() == record.node_id())
-                    {
-                        records.push(record.clone());
+                // message costs the signature checks of decoding its records, and neither does
+                // one that arrives when the request is full.
+                if records.len() < QUERY_RESULTS {
+                    let received = received.into_decoded();
+                    let bans = self.shared.bans.read();
+                    for record in received.iter() {
+                        if records.len() < QUERY_RESULTS &&
+                            is_valid_record(
+                                &self.local_id,
+                                self.ip_mode,
+                                &bans,
+                                now,
+                                &key.0,
+                                distances,
+                                record,
+                            ) &&
+                            !records.iter().any(|known| known.node_id() == record.node_id())
+                        {
+                            records.push(record.clone());
+                        }
                     }
                 }
-                drop(bans);
                 if *responses >= *total {
                     self.complete_findnode(now, id);
                 }
