@@ -2301,6 +2301,13 @@ impl RpcServerHandle {
         Ok(())
     }
 
+    /// Waits until the servers have stopped and their connections have finished.
+    pub async fn stopped(self) {
+        for handle in [self.http, self.ws, self.ipc].into_iter().flatten() {
+            handle.stopped().await;
+        }
+    }
+
     /// Returns the endpoint of the launched IPC server, if any
     pub fn ipc_endpoint(&self) -> Option<String> {
         self.ipc_endpoint.clone()
