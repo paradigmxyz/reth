@@ -42,6 +42,15 @@ const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
 /// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
 const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
 
+/// Most blobs to join from cells at once, ~3 s of work, enough to recover a 21-blob block.
+const MAX_REBUILT_BLOBS: u32 = 384;
+
+/// Refill of one blob to join, so the budget refills about once per 12 s slot.
+const REBUILT_BLOB_REFILL: Duration = Duration::from_millis(31);
+
+/// Joined blobs that recovering one blob costs, ~143 ms against ~8 ms.
+const RECOVERED_BLOB_COST: usize = 18;
+
 /// Blob cell availability stored for a transaction.
 ///
 /// Bit `i` corresponds to cell index `i`. The two words are stored least-significant first: index
@@ -461,18 +470,31 @@ impl RebuiltSidecars {
             return None
         }
         let settings = EnvKzgSettings::Default.get();
+        let blobs = cells.commitments().len();
         // Joining kept data columns is far cheaper than recovering the blobs. Only the kept
         // cells' proofs were checked when stored, so the joined sidecar's proofs are checked too.
-        let joined = BlobCellMask::DATA_COLUMNS.is_subset_of(cells.mask()).then(|| {
+        let joined = if BlobCellMask::DATA_COLUMNS.is_subset_of(cells.mask()) {
+            // Any read can make a rebuild run, so rebuilds share one budget. Past it the blobs
+            // are left missing, as if they weren't held.
+            if !self.cache.lock().spend(Instant::now(), blobs) {
+                return None
+            }
             let hashes = cells.versioned_hashes().collect::<Vec<_>>();
-            cells::to_full_sidecar(cells, settings)
-                .and_then(|sidecar| sidecar.validate(&hashes, settings).map(|()| sidecar))
-        });
+            Some(
+                cells::to_full_sidecar(cells, settings)
+                    .and_then(|sidecar| sidecar.validate(&hashes, settings).map(|()| sidecar)),
+            )
+        } else {
+            None
+        };
         let rebuilt = match joined {
             Some(Ok(sidecar)) => Ok(sidecar),
             joined => {
                 if let Some(Err(err)) = joined {
                     warn!(target: "txpool::blob", %err, ?tx, "Stored cell proofs failed to verify");
+                }
+                if !self.cache.lock().spend(Instant::now(), blobs * RECOVERED_BLOB_COST) {
+                    return None
                 }
                 cells.recover(settings)
             }
@@ -515,17 +537,35 @@ impl Default for RebuiltSidecars {
             cache: Mutex::new(RebuiltCache {
                 sidecars: LruMap::with_hasher(u32::MAX, Default::default()),
                 size: 0,
+                full_at: Instant::now(),
             }),
             max_size: MAX_REBUILT_SIDECARS_SIZE,
         }
     }
 }
 
-// The rebuilt sidecars, least recently used first out, and their total size.
+// The rebuilt sidecars, least recently used first out, their total size, and when the rebuild
+// budget is full again.
 #[derive(Debug)]
 struct RebuiltCache {
     sidecars: LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, FbBuildHasher<32>>,
     size: usize,
+    full_at: Instant,
+}
+
+impl RebuiltCache {
+    // Spends `blobs` of the rebuild budget at `now`, or returns `false` if none is left. It
+    // refills like the budget of `ComputedCache`.
+    fn spend(&mut self, now: Instant, blobs: usize) -> bool {
+        if self.full_at.saturating_duration_since(now) >
+            REBUILT_BLOB_REFILL * (MAX_REBUILT_BLOBS - 1)
+        {
+            return false
+        }
+        self.full_at =
+            self.full_at.max(now) + REBUILT_BLOB_REFILL * u32::try_from(blobs).unwrap_or(u32::MAX);
+        true
+    }
 }
 
 /// Every cell of the full sidecars whose parity cells were requested, so serving them to several
@@ -780,6 +820,30 @@ mod tests {
         .unwrap();
         let sidecar = rebuilt.get_or_rebuild(B256::random(), &bad_proof).unwrap();
         assert_eq!(sidecar.as_eip7594(), Some(full));
+    }
+
+    #[reth_concurrency::test]
+    fn rebuilt_sidecars_share_one_budget() {
+        let (full, _) = fixture();
+        let half = subset(BlobCellMask::from_bits(u128::MAX / 3));
+        let data = subset(BlobCellMask::DATA_COLUMNS);
+        let blobs = full.blobs.len();
+        // A recovery costs more of the budget than a join of the same blobs.
+        for (cells, cost) in [(&half, blobs * RECOVERED_BLOB_COST), (&data, blobs)] {
+            let rebuilt = RebuiltSidecars::default();
+            assert!(rebuilt.cache.lock().spend(Instant::now(), MAX_REBUILT_BLOBS as usize - cost));
+            let full_at = rebuilt.cache.lock().full_at;
+            let sidecar = rebuilt.get_or_rebuild(B256::random(), cells).unwrap();
+            assert_eq!(sidecar.as_eip7594(), Some(full));
+            let spent = rebuilt.cache.lock().full_at - full_at;
+            assert_eq!(spent, REBUILT_BLOB_REFILL * cost as u32);
+        }
+
+        // Past the budget, nothing is rebuilt.
+        let rebuilt = RebuiltSidecars::default();
+        assert!(rebuilt.cache.lock().spend(Instant::now(), 2 * MAX_REBUILT_BLOBS as usize));
+        assert_eq!(rebuilt.get_or_rebuild(B256::random(), &data), None);
+        assert_eq!(rebuilt.get_or_rebuild(B256::random(), &half), None);
     }
 
     #[reth_concurrency::test]
