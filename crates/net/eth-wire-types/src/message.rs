@@ -78,21 +78,14 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
         version: EthVersion,
         buf: &mut &[u8],
     ) -> Result<StatusMessage, MessageError> {
-        let message_type = EthMessageID::decode(buf)?;
-
+        // Check the id first, so other messages are rejected without decoding their body.
+        let message_type = EthMessageID::decode(&mut &buf[..])?;
         if message_type != EthMessageID::Status {
             return Err(MessageError::ExpectedStatusMessage(message_type))
         }
-
-        let status = if version < EthVersion::Eth69 {
-            StatusMessage::Legacy(Status::decode(buf)?)
-        } else {
-            StatusMessage::Eth69(StatusEth69::decode(buf)?)
+        let EthMessage::Status(status) = Self::decode_message(version, buf)?.message else {
+            return Err(MessageError::ExpectedStatusMessage(message_type))
         };
-        if !buf.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength.into())
-        }
-
         Ok(status)
     }
 
