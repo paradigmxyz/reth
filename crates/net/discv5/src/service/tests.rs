@@ -451,9 +451,9 @@ fn record_at(key: &SecretKey, socket: SocketAddr) -> Enr<SecretKey> {
     builder.build(key).unwrap()
 }
 
-/// Puts [`MAX_LIVENESS_PINGS`] liveness pings to sockets nobody listens on in flight on `node`.
-fn fill_liveness_pings(net: &mut Net, node: usize) {
-    for port in 40000..40000 + MAX_LIVENESS_PINGS as u16 {
+/// Puts [`MAX_PROOF_PINGS`] provoked proof pings to sockets nobody listens on in flight on `node`.
+fn fill_proof_pings(net: &mut Net, node: usize) {
+    for port in 40000..40000 + MAX_PROOF_PINGS as u16 {
         let enr = record_at(
             &SecretKey::new(&mut rand::rng()),
             SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -462,16 +462,58 @@ fn fill_liveness_pings(net: &mut Net, node: usize) {
         net.nodes[node].service.start_request(
             net.now,
             contact,
-            RequestKind::Ping { callback: None, liveness: true },
+            RequestKind::Ping {
+                callback: None,
+                provoked_by: Some(Ipv4Addr::LOCALHOST.into()),
+                incoming: true,
+            },
         );
     }
     net.run();
 }
 
+/// Returns a net of dual-stack node 0 and one node on each of the IPv4 addresses `ips`, each of
+/// which contacted node 0. Their records prefer an IPv6 socket nobody listens on, each in another
+/// subnet, so that the proof pings of node 0 stay in flight.
+fn net_with_unanswered_proof_pings(ips: &[[u8; 4]]) -> Net {
+    let mut nodes = vec![TestNode::dual_stack(30001)];
+    for (i, ip) in ips.iter().enumerate() {
+        let key = SecretKey::new(&mut rand::rng());
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::from(*ip))
+            .udp4(30303)
+            .ip6(Ipv6Addr::new(0x2001, 0xdb8, i as u16, 0, 0, 0, 0, 1))
+            .udp6(30303)
+            .build(&key)
+            .unwrap();
+        nodes.push(TestNode::with_enr(key, enr, v4(*ip), false));
+    }
+    let mut net = Net::with_nodes(nodes);
+    for i in 1..=ips.len() {
+        let _ = net.ping(i, 0).try_recv().unwrap().unwrap();
+    }
+    net
+}
+
+/// Returns the addresses of the nodes that provoked the proof pings `node` has in flight, sorted.
+fn provoked_proof_pings(node: &TestNode) -> Vec<IpAddr> {
+    let mut provoked = node
+        .service
+        .requests
+        .values()
+        .filter_map(|request| match request.kind {
+            RequestKind::Ping { provoked_by, .. } => provoked_by,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    provoked.sort();
+    provoked
+}
+
 /// Returns a net of two dual-stack nodes, node 1's id and its IPv4 and IPv6 sockets. Node 0 holds a
-/// session with node 1 on IPv4 whose record prefers IPv6, but node 1 is not a member of its table,
-/// and node 0 has [`MAX_LIVENESS_PINGS`] liveness pings in flight.
-fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr, SocketAddr) {
+/// session it initiated with node 1 on IPv4 whose record prefers IPv6, but node 1 is not a member
+/// of its table.
+fn dual_stack_net_with_unproven_node() -> (Net, NodeId, SocketAddr, SocketAddr) {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
     let (v4, v6) = (net.nodes[1].addr, net.nodes[1].addr6.unwrap());
@@ -491,8 +533,14 @@ fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr,
     assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[1].enr());
     net.advance(REQUEST_TIMEOUT);
     net.unreachable.remove(&v6);
+    (net, id, v4, v6)
+}
 
-    fill_liveness_pings(&mut net, 0);
+/// Like [`dual_stack_net_with_unproven_node`], and node 0 has [`MAX_PROOF_PINGS`] proof pings in
+/// flight.
+fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr, SocketAddr) {
+    let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node();
+    fill_proof_pings(&mut net, 0);
     (net, id, v4, v6)
 }
 
@@ -1331,9 +1379,9 @@ fn incoming_node_is_pinged_despite_a_request_to_its_old_socket() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn liveness_pings_are_capped() {
+fn proof_pings_are_capped() {
     let mut net = Net::new(3);
-    fill_liveness_pings(&mut net, 0);
+    fill_proof_pings(&mut net, 0);
 
     // The pings in flight use up the cap, so the node that contacts us is not pinged.
     let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
@@ -1345,6 +1393,30 @@ fn liveness_pings_are_capped() {
     let _ = net.ping(2, 0).try_recv().unwrap().unwrap();
     assert_eq!(net.labels(0, 2), ["WHOAREYOU", "PONG", "PING"]);
     assert!(net.nodes[0].table_status(net.nodes[2].id()).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn proof_pings_are_limited_per_subnet() {
+    let net =
+        net_with_unanswered_proof_pings(&[[8, 8, 8, 1], [8, 8, 8, 2], [8, 8, 8, 3], [8, 8, 9, 1]]);
+
+    // The pings go to IPv6 sockets of different subnets, but count for the subnet the nodes
+    // contacted us from.
+    assert_eq!(
+        provoked_proof_pings(&net.nodes[0]),
+        [IpAddr::from([8, 8, 8, 1]), IpAddr::from([8, 8, 8, 2]), IpAddr::from([8, 8, 9, 1]),]
+    );
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn proof_pings_of_the_local_network_are_not_limited_per_subnet() {
+    let net = net_with_unanswered_proof_pings(&[[10, 0, 0, 1], [10, 0, 0, 2], [10, 0, 0, 3]]);
+    assert_eq!(
+        provoked_proof_pings(&net.nodes[0]),
+        [IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]), IpAddr::from([10, 0, 0, 3])]
+    );
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1373,13 +1445,13 @@ fn dual_stack_node_is_proven_on_the_socket_requests_go_to() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
+fn dual_stack_node_is_proven_despite_a_full_proof_ping_cap() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[1].id();
     let v6 = net.nodes[1].addr6.unwrap();
     // Node 1 holds node 0 already, so it does not ping node 0 back.
     net.nodes[1].insert_connected(net.nodes[0].enr());
-    fill_liveness_pings(&mut net, 0);
+    fill_proof_pings(&mut net, 0);
     let (callback, mut record) = oneshot::channel();
     let command = Command::RequestEnr {
         node_id: id,
@@ -1398,17 +1470,21 @@ fn dual_stack_node_is_proven_despite_a_full_liveness_cap() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-fn dual_stack_proof_ping_after_a_liveness_ping_is_capped() {
+fn dual_stack_proof_ping_after_a_proof_ping_is_capped() {
     let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node_and_full_cap();
     assert_eq!(net.nodes[0].table_status(id), None);
 
-    // The liveness ping is answered from the other socket with the cap used up.
+    // The proof ping is answered from the other socket with the cap used up.
     let contact =
         Contact::from_enr(net.nodes[0].service.ip_mode, record_at(&net.nodes[1].key, v4)).unwrap();
     net.nodes[0].service.start_request(
         net.now,
         contact,
-        RequestKind::Ping { callback: None, liveness: true },
+        RequestKind::Ping {
+            callback: None,
+            provoked_by: Some(Ipv4Addr::LOCALHOST.into()),
+            incoming: true,
+        },
     );
     net.run();
     assert_eq!(net.nodes[0].table_status(id), None);
@@ -1431,6 +1507,67 @@ fn dual_stack_proof_ping_after_a_record_refresh_is_capped() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_member_answering_on_its_table_socket_is_connected_again() {
+    let (mut net, id, v4, _) = dual_stack_net_with_unproven_node_and_full_cap();
+    // The table holds an older record of node 1 with only its IPv4 socket, and lost a ping to it.
+    let old = record_at(&net.nodes[1].key, v4);
+    assert_eq!(
+        net.nodes[0].insert(old.clone(), ConnectionState::Disconnected),
+        InsertResult::Inserted
+    );
+
+    // Node 1 answers where the table sends its requests, so it is connected again without the
+    // proof ping to the socket its newer record prefers, which the full cap drops.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+    assert_eq!(net.nodes[0].table_record(id), Some(old));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_node_answering_our_request_on_its_other_socket_is_outgoing() {
+    let (mut net, id, v4, v6) = dual_stack_net_with_unproven_node();
+    assert_eq!(net.nodes[0].table_status(id), None);
+
+    // Node 0 pings the IPv4 socket of an older record of node 1 on the session it initiated.
+    let (callback, mut pong) = oneshot::channel();
+    let enr = record_at(&net.nodes[1].key, v4);
+    net.command(0, Command::Ping { enr, callback: Some(callback) });
+    let _ = pong.try_recv().unwrap().unwrap();
+
+    // Node 1 answered the ping to its preferred socket too. It never contacted node 0, so it is
+    // not an incoming node.
+    let status = net.nodes[0].table_status(id).unwrap();
+    assert!(status.is_connected() && !status.is_incoming());
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_proof_ping_after_a_proof_ping_keeps_the_node_incoming() {
+    let (mut net, id, v4, _) = dual_stack_net_with_unproven_node();
+
+    // A proof ping to a node that contacted node 0 is answered from the other socket, on a
+    // session node 0 initiated.
+    let contact =
+        Contact::from_enr(net.nodes[0].service.ip_mode, record_at(&net.nodes[1].key, v4)).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::Ping {
+            callback: None,
+            provoked_by: Some(Ipv4Addr::LOCALHOST.into()),
+            incoming: true,
+        },
+    );
+    net.run();
+    let status = net.nodes[0].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
     let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
     let id = net.nodes[0].id();
@@ -1441,9 +1578,43 @@ fn dual_stack_incoming_node_is_pinged_on_the_socket_requests_go_to() {
     net.command(0, Command::Ping { enr: v4_only, callback: Some(callback) });
     assert_eq!(pong.try_recv().unwrap().unwrap().recipient, net.nodes[0].addr);
     // Node 1 learned node 0's record from the handshake and pings its preferred IPv6 socket.
-    assert!(net.nodes[1].table_status(id).unwrap().is_connected());
+    // It is an incoming node although node 1 initiated the session on that socket.
+    let status = net.nodes[1].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
     let v6 = net.nodes[0].addr6.unwrap();
     assert!(net.nodes[1].service.sessions.peek(&(id, v6)).is_some());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_incoming_node_stays_incoming_after_a_record_request() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[0].id();
+    let (v4, v6) = (net.nodes[0].addr, net.nodes[0].addr6.unwrap());
+    // Node 0 contacts node 1 on IPv4, and node 1's proof ping to its preferred socket is lost.
+    net.unreachable.insert(v6);
+    let key = net.nodes[1].key;
+    let v4_only = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30002).build(&key).unwrap();
+    let (callback, mut pong) = oneshot::channel();
+    net.command(0, Command::Ping { enr: v4_only, callback: Some(callback) });
+    let _ = pong.try_recv().unwrap().unwrap();
+    net.advance(REQUEST_TIMEOUT);
+    net.unreachable.remove(&v6);
+    assert_eq!(net.nodes[1].table_status(id), None);
+
+    // The application of node 1 asks for node 0's record on the session node 0 initiated. The
+    // ping that follows proves node 0, which is still an incoming node.
+    let (callback, mut record) = oneshot::channel();
+    let command = Command::RequestEnr {
+        node_id: id,
+        public_key: net.nodes[0].enr().public_key(),
+        socket: v4,
+        callback,
+    };
+    net.command(1, command);
+    assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[0].enr());
+    let status = net.nodes[1].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1502,14 +1673,14 @@ fn node_banned_while_its_response_is_on_the_way_is_not_inserted() {
 
     // Without a ban a proven node enters the table.
     remove(&net);
-    net.nodes[0].service.on_proven(net.now, key, false);
+    net.nodes[0].service.on_proven(net.now, key, Origin::Own);
     assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
 
     // The ban is recorded before it clears the table, so a response past the ingress check
     // finds the ban when it takes the table lock.
     remove(&net);
     net.nodes[0].service.shared.bans.write().ban_ip(key.1.ip(), net.now, None);
-    net.nodes[0].service.on_proven(net.now, key, false);
+    net.nodes[0].service.on_proven(net.now, key, Origin::Own);
     assert_eq!(net.nodes[0].table_status(peer), None);
 }
 
@@ -2032,6 +2203,64 @@ fn nodes_that_contacted_us_do_not_vote() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn nodes_that_contacted_us_do_not_vote_on_a_session_we_initiated() {
+    // Node 0 advertises port 40000 but receives on 30001.
+    let key = SecretKey::new(&mut rand::rng());
+    let enr = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(40000).build(&key).unwrap();
+    let mut nodes =
+        vec![TestNode::with_enr(key, enr, SocketAddr::from((Ipv4Addr::LOCALHOST, 30001)), true)];
+    nodes.extend((0..ip_vote::MIN_VOTES).map(|i| TestNode::new(30002 + i as u16)));
+    let mut net = Net::with_nodes(nodes);
+    // The other nodes reach node 0 on the socket it receives on, not the one its record advertises.
+    let reachable = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(30001).build(&key).unwrap();
+    for i in 1..net.nodes.len() {
+        let (callback, mut pong) = oneshot::channel();
+        net.command(i, Command::Ping { enr: reachable.clone(), callback: Some(callback) });
+        let _ = pong.try_recv().unwrap().unwrap();
+        let status = net.nodes[0].table_status(net.nodes[i].id()).unwrap();
+        assert!(status.is_connected() && status.is_incoming());
+
+        // The node forgets its session, so it answers the next ping with a WHOAREYOU and node 0
+        // initiates a new one.
+        let (local, peer) = (session_key(&net, 0), kbucket_key(net.nodes[i].id()));
+        net.nodes[i].service.sessions.remove(&local);
+        net.nodes[0].service.ping_member(net.now, &peer);
+        net.run();
+        let session = net.nodes[0].service.sessions.peek(&session_key(&net, i)).unwrap();
+        assert_eq!(session.direction, ConnectionDirection::Outgoing);
+    }
+    assert_eq!(net.nodes[0].enr().udp4_socket().map(|socket| socket.port()), Some(40000));
+    let events = net.nodes[0].take_events();
+    assert!(!events.iter().any(|event| matches!(event, Event::SocketUpdated(_))));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn incoming_member_stays_incoming_when_proven_on_a_session_we_initiated() {
+    let mut net = Net::new(2);
+    let id = net.nodes[1].id();
+    let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+    assert!(net.nodes[0].table_status(id).unwrap().is_incoming());
+
+    // Node 1 stops answering and node 0 marks it disconnected.
+    net.unreachable.insert(net.nodes[1].addr);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    net.advance(REQUEST_TIMEOUT);
+    assert!(!net.nodes[0].table_status(id).unwrap().is_connected());
+
+    // It answers again, but forgot the session, so node 0 initiates a new one.
+    net.unreachable.clear();
+    let local = session_key(&net, 0);
+    net.nodes[1].service.sessions.remove(&local);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    let status = net.nodes[0].table_status(id).unwrap();
+    assert!(status.is_connected() && status.is_incoming());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn sessions_expire() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -2065,6 +2294,30 @@ fn challenges_and_sessions_are_bounded() {
     assert_eq!(node.service.challenges.len(), MAX_CHALLENGES as usize);
     assert!(node.service.sessions.is_empty());
     assert!(node.take_events().is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn challenges_are_limited_per_subnet() {
+    let mut node = TestNode::new(30001);
+    let now = Instant::now();
+    let mask = HeaderMask::new(&node.id());
+    // Sends a random packet from `src` and returns the number of packets node answers with.
+    let mut contact = |src: SocketAddr, now: Instant| {
+        let mut packet = Vec::new();
+        encode_random_packet(&mut packet, &mask, &NodeId::random());
+        node.service.on_datagram(now, src, &mut packet);
+        let answers = node.service.outbox().len();
+        node.service.clear_outbox();
+        answers
+    };
+    for i in 0..MAX_CHALLENGES_PER_SUBNET as u8 {
+        assert_eq!(contact(v4([8, 8, 8, i]), now), 1);
+    }
+    assert_eq!(contact(v4([8, 8, 8, 200]), now), 0);
+    assert_eq!(contact(v4([8, 8, 9, 1]), now), 1);
+    // The next window starts over.
+    assert_eq!(contact(v4([8, 8, 8, 200]), now + REQUEST_TIMEOUT), 1);
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
