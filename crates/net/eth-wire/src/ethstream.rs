@@ -17,7 +17,10 @@ use alloy_rlp::{Decodable, Header};
 use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
 use reth_concurrency::_async::time::timeout;
-use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
+use reth_eth_wire_types::{
+    EthMessageID, NetworkPrimitives, RawCapabilityMessage,
+    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
+};
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::BlockBody;
 use std::{
@@ -108,6 +111,11 @@ where
 /// valid transactions.
 const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
 
+/// The most transactions accepted in one `Transactions` broadcast, 1.5x the soft limit of
+/// [`SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE`] entries.
+const MAX_TRANSACTIONS_BROADCAST_ITEMS: usize =
+    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE * 3 / 2;
+
 /// Contains eth protocol specific logic for processing messages
 #[derive(Debug)]
 pub struct EthStreamInner<N> {
@@ -173,6 +181,8 @@ where
     /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
     /// [`EthStreamError::ResponseExceedsMemoryBudget`].
     /// A `NewBlock` over the same budget returns [`EthStreamError::NewBlockExceedsMemoryBudget`].
+    /// A `Transactions` broadcast over the transaction count limit returns
+    /// [`EthStreamError::TransactionsExceedCountLimit`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
@@ -192,6 +202,13 @@ where
                 .unwrap_or(false)
         {
             return Err(EthStreamError::NewBlockExceedsMemoryBudget)
+        }
+
+        if bytes.first() == Some(&EthMessageID::Transactions.to_u8()) &&
+            list_exceeds_items(&mut &bytes[1..], MAX_TRANSACTIONS_BROADCAST_ITEMS)
+                .unwrap_or(false)
+        {
+            return Err(EthStreamError::TransactionsExceedCountLimit)
         }
 
         let msg = match ProtocolMessage::decode_message_with_tx_memory_budget(
@@ -592,7 +609,10 @@ pub(crate) fn list_exceeds_items(buf: &mut &[u8], max_items: usize) -> alloy_rlp
 
 #[cfg(test)]
 mod tests {
-    use super::{EthStreamInner, UnauthedEthStream, RESPONSE_MEMORY_BUDGET_MULTIPLIER};
+    use super::{
+        EthStreamInner, UnauthedEthStream, MAX_TRANSACTIONS_BROADCAST_ITEMS,
+        RESPONSE_MEMORY_BUDGET_MULTIPLIER,
+    };
     use crate::{
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
@@ -603,7 +623,7 @@ mod tests {
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
         HelloMessageWithProtocols, NetworkPrimitives, NewBlock, PassthroughCodec, ProtocolMessage,
-        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage,
+        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage, Transactions,
     };
     use alloy_chains::NamedChain;
     use alloy_consensus::{Block, BlockBody};
@@ -1343,6 +1363,24 @@ mod tests {
             assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
             offset += header.length();
         }
+    }
+
+    #[test]
+    fn transactions_exceeding_count_limit_are_rejected() {
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth69);
+        let transactions =
+            |txs| encode(EthMessage::Transactions(Transactions(vec![tx.clone(); txs])));
+
+        assert!(eth.decode_message(transactions(MAX_TRANSACTIONS_BROADCAST_ITEMS)).is_ok());
+        let err =
+            eth.decode_message(transactions(MAX_TRANSACTIONS_BROADCAST_ITEMS + 1)).unwrap_err();
+        assert!(matches!(err, EthStreamError::TransactionsExceedCountLimit));
+        assert!(err.is_protocol_breach());
     }
 
     #[test]
