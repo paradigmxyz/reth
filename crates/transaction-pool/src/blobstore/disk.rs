@@ -161,11 +161,12 @@ impl DiskFileBlobStore {
         }
 
         let mut missing = missing_hashes(versioned_hashes, &result);
-        let cell_txs = self.inner.cell_txs_matching(&missing, true);
-        for (tx, stored) in self.inner.read_many_decoded(cell_txs) {
-            // Sidecars sharing a blob are rebuilt only while it is missing.
-            if let StoredSidecar::Cells(cells) = stored &&
-                cells.versioned_hashes().any(|hash| missing.contains(&hash)) &&
+        for tx in self.inner.cell_txs_matching(&missing, true) {
+            // Sidecars sharing a blob are read and rebuilt only while it is missing.
+            if self.inner.cell_sidecars.read().get(&tx).is_some_and(|cells| {
+                cells.versioned_hashes.iter().any(|hash| missing.contains(hash))
+            }) && let Some((_, StoredSidecar::Cells(cells))) =
+                self.inner.read_many_decoded(vec![tx]).pop() &&
                 let Some(blob_sidecar) = self.inner.rebuilt.get_or_rebuild(tx, &cells) &&
                 let Some(blob_sidecar) = blob_sidecar.as_eip7594()
             {
@@ -1975,6 +1976,34 @@ mod tests {
 
         assert!(store.get_by_versioned_hashes_v3(&[hash]).unwrap()[0].is_some());
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[reth_concurrency::test]
+    fn disk_get_blobs_v3_reads_one_copy_of_a_shared_blob() {
+        let (store, _dir) = tmp_store();
+        let (_, all) = fixture();
+        let hashes = all.versioned_hashes().collect::<Vec<_>>();
+        let copies = [B256::random(), B256::random(), B256::random()];
+        for tx in copies {
+            store.insert_cells(tx, all.clone()).unwrap();
+        }
+        let file_size = fs::metadata(store.inner.blob_disk_file(copies[0])).unwrap().len();
+        // Bytes read by this thread, from the kernel's per-thread I/O accounting.
+        let bytes_read = || {
+            let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        let before = bytes_read();
+        assert!(store.get_by_versioned_hashes_v3(&hashes).unwrap().iter().all(Option::is_some));
+        // The first copy read covers both blobs, so the others stay unread.
+        let read = bytes_read() - before;
+        assert!(read < 2 * file_size, "read {read} bytes, one copy is {file_size}");
     }
 
     #[test]
