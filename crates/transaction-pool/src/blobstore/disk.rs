@@ -162,6 +162,9 @@ impl DiskFileBlobStore {
 
         let mut missing = missing_hashes(versioned_hashes, &result);
         for tx in self.inner.cell_txs_matching(&missing, true) {
+            if missing.is_empty() {
+                break
+            }
             // Sidecars sharing a blob are read and rebuilt only while it is missing. One promoted
             // to its full sidecar since the listing has left the index and is read as stored.
             if self.inner.cell_sidecars.read().get(&tx).is_none_or(|cells| {
