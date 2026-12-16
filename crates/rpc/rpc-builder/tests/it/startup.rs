@@ -2,7 +2,8 @@
 #![cfg(not(all(feature = "fuzz", dst)))]
 
 use crate::utils::{
-    launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
+    launch_http, launch_http_ws, launch_http_ws_same_port, launch_ws, test_address,
+    test_rpc_builder,
 };
 use alloy_rpc_types_engine::Claims;
 use http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
@@ -96,6 +97,23 @@ async fn test_launch_same_port() {
     let ws_addr = handle.ws_local_addr().unwrap();
     let http_addr = handle.http_local_addr().unwrap();
     assert_eq!(ws_addr, http_addr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopped_resolves_after_stop() {
+    for handle in [
+        launch_http_ws(vec![RethRpcModule::Admin]).await,
+        launch_http_ws_same_port(vec![RethRpcModule::Admin]).await,
+    ] {
+        let addrs = [handle.http_local_addr().unwrap(), handle.ws_local_addr().unwrap()];
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, handle.clone().stopped()).await.is_err());
+        handle.clone().stop().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle.stopped()).await.unwrap();
+        for addr in addrs {
+            assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "{addr}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
