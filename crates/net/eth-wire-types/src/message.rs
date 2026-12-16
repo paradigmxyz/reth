@@ -89,6 +89,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
         } else {
             StatusMessage::Eth69(StatusEth69::decode(buf)?)
         };
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
 
         Ok(status)
     }
@@ -236,6 +239,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 ))
             }
         };
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
         Ok(Self { message_type, message })
     }
 }
