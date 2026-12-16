@@ -420,6 +420,10 @@ impl BlobStore for InMemoryBlobStore {
     fn set_kzg_settings(&self, settings: EnvKzgSettings) {
         self.inner.rebuilt.set_kzg_settings(settings)
     }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
+    }
 }
 
 /// Removes the given blob from the store and returns the size of the blob that was removed.
@@ -720,9 +724,11 @@ mod tests {
         let store = InMemoryBlobStore::default();
         let tx = B256::random();
         store.insert_cells(tx, half).unwrap();
-        let validator = OkValidator::<EthPooledTransaction>::default().with_kzg_settings(settings);
+        let validator =
+            OkValidator::<EthPooledTransaction>::default().with_kzg_settings(settings.clone());
         let _pool =
             Pool::new(validator, CoinbaseTipOrdering::default(), store.clone(), Default::default());
+        assert_eq!(store.kzg_settings(), settings);
         assert_eq!(
             store.get(tx).unwrap().unwrap(),
             Arc::new(BlobTransactionSidecarVariant::Eip7594(full))

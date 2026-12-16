@@ -210,7 +210,7 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
             return Ok(())
         }
         let sidecar = data
-            .recover(EnvKzgSettings::Default.get())
+            .recover(self.kzg_settings().get())
             .map_err(|err| BlobStoreError::Other(Box::new(err)))?;
         self.insert(tx, BlobTransactionSidecarVariant::Eip7594(sidecar).into())
     }
@@ -359,8 +359,13 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     fn blobs_len(&self) -> usize;
 
     /// Sets the KZG settings blobs are rebuilt from cells with, called when the pool is created.
-    /// The default [`Self::insert_cells`] ignores them, so a store using them must override both.
+    /// A store that keeps them must also return them from [`Self::kzg_settings`].
     fn set_kzg_settings(&self, _settings: EnvKzgSettings) {}
+
+    /// Returns the KZG settings the default [`Self::insert_cells`] rebuilds blobs with.
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        EnvKzgSettings::Default
+    }
 }
 
 /// Error variants that can occur when interacting with a blob store.
@@ -502,6 +507,11 @@ impl RebuiltSidecars {
     /// Sets the KZG settings later rebuilds use.
     pub(crate) fn set_kzg_settings(&self, settings: EnvKzgSettings) {
         self.cache.lock().kzg_settings = settings;
+    }
+
+    /// Returns the KZG settings rebuilds use.
+    pub(crate) fn kzg_settings(&self) -> EnvKzgSettings {
+        self.cache.lock().kzg_settings.clone()
     }
 }
 

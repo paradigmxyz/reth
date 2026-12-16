@@ -597,6 +597,10 @@ impl BlobStore for DiskFileBlobStore {
     fn set_kzg_settings(&self, settings: EnvKzgSettings) {
         self.inner.rebuilt.set_kzg_settings(settings)
     }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
+    }
 }
 
 struct DiskFileBlobStoreInner {
