@@ -174,10 +174,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         }
     }
 
-    /// Returns the _next_ idle peer that's ready to accept a request,
-    /// prioritizing those with the lowest timeout/latency and those that recently responded with
-    /// adequate data. Additionally, if full blocks are required this prioritizes peers that have
-    /// full history available
+    /// Returns the best idle peer for the request.
+    ///
+    /// Prefers a usable last response, then better history coverage for the request, then a
+    /// lower timeout. If all eligible peers are flagged, the one flagged longest ago wins.
     fn next_best_peer(&self, requirement: BestPeerRequirements) -> Option<PeerId> {
         // filter out peers that aren't idle or don't meet the requirement
         let mut idle = self
@@ -1072,8 +1072,8 @@ mod tests {
         let b = B512::random();
 
         // Swap roles on the same keys to exercise both traversal orders.
-        for (full, pruned) in [(a, b), (b, a)] {
-            for (peer_id, earliest, timeout) in [(full, 0, 3000), (pruned, 100, 2000)] {
+        for (full, fast) in [(a, b), (b, a)] {
+            for (peer_id, earliest, timeout) in [(full, 0, 3000), (fast, 100, 2000)] {
                 fetcher.new_active_peer(NewPeerInfo {
                     peer_id,
                     best_hash: B256::ZERO,
@@ -1092,8 +1092,12 @@ mod tests {
             assert_eq!(fetcher.next_best_peer(BestPeerRequirements::FullBlock), Some(full));
             assert_eq!(
                 fetcher.next_best_peer(BestPeerRequirements::FullBlockRange(120..=130)),
-                Some(pruned)
+                Some(fast)
             );
+
+            // With full history on both peers, the lower timeout also wins for FullBlock.
+            fetcher.peers[&fast].range_info.as_ref().unwrap().update(0, 500, B256::ZERO);
+            assert_eq!(fetcher.next_best_peer(BestPeerRequirements::FullBlock), Some(fast));
         }
     }
 
