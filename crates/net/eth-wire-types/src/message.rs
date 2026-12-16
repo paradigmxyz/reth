@@ -1277,6 +1277,17 @@ mod tests {
         .unwrap();
 
         assert!(matches!(decoded, StatusMessage::Legacy(s) if s == status));
+
+        // A byte after the message is rejected.
+        let mut appended = encoded;
+        appended.push(0x80);
+        assert!(matches!(
+            ProtocolMessage::<EthNetworkPrimitives>::decode_status(
+                EthVersion::Eth68,
+                &mut appended.as_slice()
+            ),
+            Err(MessageError::RlpError(Error::UnexpectedLength))
+        ));
     }
 
     #[test]
