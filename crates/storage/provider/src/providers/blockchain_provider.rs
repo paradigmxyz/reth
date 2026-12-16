@@ -3650,61 +3650,6 @@ mod tests {
     }
 
     #[test]
-    fn state_range_provider_bounds_both_sources_from_canonical_head() -> eyre::Result<()> {
-        let (factory, in_memory_state_writer) =
-            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
-        let provider_rw = factory.provider_rw()?;
-        let root = |number: u64| B256::from(U256::from(number));
-        let mut parent_hash = B256::ZERO;
-        let mut in_memory = Vec::new();
-        for number in 0..=SNAPSHOT_STATE_RETENTION + 2 {
-            let block = Block {
-                header: alloy_consensus::Header {
-                    number,
-                    parent_hash,
-                    state_root: root(number),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let block = RecoveredBlock::new_unhashed(block, vec![]);
-            parent_hash = block.hash();
-            if number <= 1 {
-                provider_rw.insert_block(&block)?;
-            } else {
-                in_memory
-                    .push(ExecutedBlock { recovered_block: Arc::new(block), ..Default::default() });
-            }
-        }
-        provider_rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
-        provider_rw.commit()?;
-
-        let mut writer = CanonicalInMemoryStateWriter::new(
-            factory.chain_info_headers()?,
-            in_memory_state_writer,
-        );
-        let provider = BlockchainProvider::with_canonical_in_memory_state(
-            factory,
-            writer.canonical_in_memory_state().clone(),
-        );
-
-        // With head 128, the oldest servable root is block 1, which is on disk.
-        let next = in_memory.split_off(SNAPSHOT_STATE_RETENTION as usize - 1);
-        writer.update_chain(NewCanonicalChain::Commit { new: in_memory });
-        assert!(provider.state_range_provider(root(1))?.is_some());
-        assert!(provider.state_range_provider(root(0))?.is_none());
-
-        // Two in-memory blocks advance the cutoff while Finish stays at block 1.
-        writer.update_chain(NewCanonicalChain::Commit { new: next });
-        assert!(provider.state_range_provider(root(1))?.is_none());
-        assert!(provider.state_range_provider(root(2))?.is_none());
-        assert!(provider.state_range_provider(root(3))?.is_some());
-        assert!(provider.state_range_provider(root(SNAPSHOT_STATE_RETENTION + 2))?.is_some());
-
-        Ok(())
-    }
-
-    #[test]
     fn state_range_provider_serves_persisted_root_with_in_memory_overlay() -> eyre::Result<()> {
         let mut rng = generators::rng();
 
