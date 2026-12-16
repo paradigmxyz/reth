@@ -77,6 +77,11 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// [`REQUEST_TIMEOUT`], the lifetime of a challenge, so that one host cannot fill the challenge
 /// table and evict the challenges of other nodes. Local network addresses are not limited, see
 /// [`is_local_network`].
+///
+/// The nodes of a subnet share the limit: while one of them uses it up, the others cannot start a
+/// session with the local node. Their established sessions and the sessions the local node starts
+/// need no challenge and keep working. A limit per address would not hold back a host with many
+/// addresses, e.g. an IPv6 prefix.
 pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
 
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
