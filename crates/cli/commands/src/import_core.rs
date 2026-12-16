@@ -12,10 +12,7 @@ use reth_downloaders::{
     headers::reverse_headers::ReverseHeadersDownloaderBuilder,
 };
 use reth_evm::ConfigureEvm;
-use reth_network_p2p::{
-    bodies::downloader::BodyDownloader,
-    headers::downloader::{HeaderDownloader, SyncTarget},
-};
+use reth_network_p2p::{bodies::downloader::BodyDownloader, headers::downloader::HeaderDownloader};
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
@@ -195,6 +192,11 @@ where
                         .get_stage_checkpoint(StageId::MerkleExecute)?
                         .unwrap_or_default()
                         .block_number;
+                    if executed.saturating_add(1) < tip.number {
+                        let provider = provider_factory.provider_rw()?;
+                        provider.begin_staged_import(executed + 1)?;
+                        provider.commit()?;
+                    }
                     // Merkle checks the last root in its range. Start at the executed tip if it
                     // still needs verification, then advance one block per pass through Merkle.
                     for block in executed.max(verified.saturating_add(1))..tip.number {
@@ -210,6 +212,7 @@ where
             reth_concurrency::_async::select! {
                 res = run => res?,
                 _ = tokio::signal::ctrl_c() => {
+                    provider_factory.recover_staged_import()?;
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
@@ -225,8 +228,9 @@ where
 
             match result {
                 Ok(ControlFlow::Unwind { target, bad_block }) => {
-                    // An invalid block was encountered; stop at last valid block
-                    let bad = bad_block.block.number;
+                    // An invalid block was encountered; stop at last valid block. The file reader
+                    // drops blocks that don't attach, so a detached head is not expected here.
+                    let bad = bad_block.map(|block| block.block.number);
                     warn!(
                         target: "reth::import",
                         bad_block = bad,
@@ -234,7 +238,7 @@ where
                         "Invalid block encountered during import; stopping at last valid block"
                     );
                     stopped_on_invalid_block = true;
-                    bad_block_number = Some(bad);
+                    bad_block_number = bad;
                     last_valid_block_number = Some(target);
                     break;
                 }
@@ -313,7 +317,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
     let mut rejected = None::<Box<BlockWithParent>>;
     loop {
         match pipeline.run_loop().await? {
-            ControlFlow::Unwind { target, bad_block }
+            ControlFlow::Unwind { target, bad_block: Some(bad_block) }
                 if (chunk_parent..bad_block.block.number).contains(&target) &&
                     rejected
                         .as_ref()
@@ -334,7 +338,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
                 // After replay, report the retained parent as the chunk's final height.
                 return Ok(rejected.map_or(done, |bad_block| ControlFlow::Unwind {
                     target: bad_block.block.number - 1,
-                    bad_block,
+                    bad_block: Some(bad_block),
                 }))
             }
         }
@@ -377,7 +381,7 @@ where
     // TODO: The pipeline should correctly configure the downloader on its own.
     // Find the possibility to remove unnecessary pre-configuration.
     header_downloader.update_local_head(local_head);
-    header_downloader.update_sync_target(SyncTarget::Tip(file_client.tip().unwrap()));
+    header_downloader.update_sync_target(file_client.tip().unwrap());
 
     let mut body_downloader = BodiesDownloaderBuilder::new(config.stages.bodies)
         .build(file_client.clone(), consensus.clone(), provider_factory.clone())

@@ -9,9 +9,9 @@ use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, EitherWriter, MetadataProvider,
+    MetadataWriter, PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader,
+    StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -326,9 +326,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
                 ControlFlow::Continue { block_number } => self.progress.update(block_number),
                 ControlFlow::Unwind { target, bad_block } => {
-                    self.unwind(target, Some(bad_block.block.number))?;
+                    self.unwind(target, bad_block.as_ref().map(|block| block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
+            }
+
+            // Publish only after Execution has committed its checkpoint and staged rows together.
+            if last_stage.is_none() && stage_id == StageId::Execution {
+                self.provider_factory.recover_staged_import()?;
             }
 
             previous_stage = Some(
@@ -364,7 +369,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// CAUTION: This method locks the static file producer Mutex, hence can block the thread if the
     /// lock is occupied.
     pub fn move_to_static_files(&self) -> RethResult<()> {
-        if self.provider_factory.cached_storage_settings().is_v2() {
+        if self.provider_factory.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(self.provider_factory.provider()?.tx_ref())?
+                .is_some()
+        {
             return Ok(())
         }
 
@@ -394,6 +402,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.provider_factory.recover_staged_import()?;
         self.resume_unwind()?;
         self.unwind_stages(PipelineUnwind {
             target: to,
@@ -728,7 +737,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 .max(self.provider_factory.static_file_provider().genesis_block_number());
 
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
-            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: local_head }))
+            // A head that does not attach shows a fork, not an invalid local head.
+            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: None }))
         } else if let StageError::Block { block, error } = err {
             match error {
                 BlockErrorKind::Validation(validation_error) => {
@@ -771,7 +781,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // otherwise, we restart the execution loop from the beginning.
             Ok(Some(ControlFlow::Unwind {
                 target: prev_checkpoint.unwrap_or_default().block_number,
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if let StageError::MissingStaticFileData { block, segment } = err {
             error!(
@@ -784,7 +794,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             Ok(Some(ControlFlow::Unwind {
                 target: block.block.number.saturating_sub(1),
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if err.is_fatal() {
             error!(target: "sync::pipeline", stage = %stage_id, "Stage encountered a fatal error: {err}");
@@ -1446,10 +1456,7 @@ mod tests {
 
             let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
-            assert_eq!(
-                flow,
-                Some(ControlFlow::Unwind { target: genesis, bad_block: block(genesis + 1) })
-            );
+            assert_eq!(flow, Some(ControlFlow::Unwind { target: genesis, bad_block: None }));
         }
     }
 

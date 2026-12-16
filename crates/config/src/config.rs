@@ -1,7 +1,7 @@
 //! Configuration files.
 use reth_network_peers::TrustedPeer;
 use reth_network_types::{PeersConfig, SessionsConfig};
-use reth_prune_types::{PruneMode, PruneModes, MINIMUM_UNWIND_SAFE_DISTANCE};
+use reth_prune_types::{PruneMode, PruneModes, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE};
 use reth_stages_types::ExecutionStageThresholds;
 use reth_static_file_types::{
     blocks_per_file_for_prune_distance, StaticFileMap, StaticFileSegment,
@@ -645,6 +645,47 @@ impl PruneConfig {
             self.segments.receipts_log_filter = receipts_log_filter;
         }
     }
+
+    /// Returns the minimum pruning distance that replaces the minimum of every segment, or
+    /// [`None`] if it is the default and each segment keeps its own minimum.
+    pub fn minimum_pruning_distance_override(&self) -> Option<u64> {
+        (self.minimum_pruning_distance != MINIMUM_UNWIND_SAFE_DISTANCE)
+            .then_some(self.minimum_pruning_distance)
+    }
+
+    /// Validates the pruning configuration.
+    ///
+    /// Returns an error if a segment's prune distance is below the minimum the pruner accepts.
+    pub fn validate(&self) -> eyre::Result<()> {
+        let PruneModes {
+            sender_recovery,
+            transaction_lookup,
+            receipts,
+            account_history,
+            storage_history,
+            bodies_history,
+            receipts_log_filter: _,
+        } = self.segments;
+        for (segment, mode) in [
+            (PruneSegment::SenderRecovery, sender_recovery),
+            (PruneSegment::TransactionLookup, transaction_lookup),
+            (PruneSegment::Receipts, receipts),
+            (PruneSegment::AccountHistory, account_history),
+            (PruneSegment::StorageHistory, storage_history),
+            (PruneSegment::Bodies, bodies_history),
+        ] {
+            if let Some(PruneMode::Distance(distance)) = mode {
+                let minimum = self
+                    .minimum_pruning_distance_override()
+                    .unwrap_or_else(|| segment.min_blocks());
+                eyre::ensure!(
+                    distance >= minimum,
+                    "{segment} prune distance {distance} is below the minimum pruning distance {minimum}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Helper type to support older versions of Duration deserialization.
@@ -1188,6 +1229,119 @@ receipts = { distance = 16384 }
         assert_eq!(config1.segments.account_history, Some(PruneMode::Distance(2000)));
         assert_eq!(config1.segments.storage_history, Some(PruneMode::Before(5000)));
         assert_eq!(config1.segments.receipts_log_filter, original_filter);
+    }
+
+    #[test]
+    fn test_prune_config_validate() {
+        let config = |minimum_pruning_distance, segments| PruneConfig {
+            minimum_pruning_distance,
+            segments,
+            ..Default::default()
+        };
+        let default_minimum = MINIMUM_UNWIND_SAFE_DISTANCE;
+
+        for segments in [
+            PruneModes {
+                receipts: Some(PruneMode::Distance(64)),
+                account_history: Some(PruneMode::Distance(default_minimum)),
+                storage_history: Some(PruneMode::Distance(default_minimum)),
+                bodies_history: Some(PruneMode::Distance(64)),
+                ..Default::default()
+            },
+            PruneModes {
+                sender_recovery: Some(PruneMode::Distance(0)),
+                transaction_lookup: Some(PruneMode::Distance(0)),
+                ..PruneModes::all()
+            },
+            PruneModes {
+                account_history: Some(PruneMode::Before(1)),
+                storage_history: Some(PruneMode::Before(1)),
+                ..Default::default()
+            },
+        ] {
+            config(default_minimum, segments).validate().unwrap();
+        }
+
+        for (segments, error) in [
+            (
+                PruneModes { receipts: Some(PruneMode::Distance(63)), ..Default::default() },
+                "Receipts prune distance 63 is below the minimum pruning distance 64",
+            ),
+            (
+                PruneModes { bodies_history: Some(PruneMode::Distance(63)), ..Default::default() },
+                "Bodies prune distance 63 is below the minimum pruning distance 64",
+            ),
+            (
+                PruneModes { account_history: Some(PruneMode::Distance(64)), ..Default::default() },
+                "AccountHistory prune distance 64 is below the minimum pruning distance 10064",
+            ),
+            (
+                PruneModes {
+                    storage_history: Some(PruneMode::Distance(default_minimum - 1)),
+                    ..Default::default()
+                },
+                "StorageHistory prune distance 10063 is below the minimum pruning distance 10064",
+            ),
+        ] {
+            assert_eq!(
+                config(default_minimum, segments).validate().unwrap_err().to_string(),
+                error
+            );
+        }
+
+        // A configured minimum replaces the minimum of every segment.
+        let segments = PruneModes {
+            receipts: Some(PruneMode::Distance(10)),
+            account_history: Some(PruneMode::Distance(10)),
+            storage_history: Some(PruneMode::Distance(10)),
+            ..Default::default()
+        };
+        config(10, segments.clone()).validate().unwrap();
+        assert_eq!(
+            config(11, segments).validate().unwrap_err().to_string(),
+            "Receipts prune distance 10 is below the minimum pruning distance 11"
+        );
+        for (segment, segments) in [
+            (
+                "SenderRecovery",
+                PruneModes { sender_recovery: Some(PruneMode::Distance(0)), ..Default::default() },
+            ),
+            (
+                "TransactionLookup",
+                PruneModes {
+                    transaction_lookup: Some(PruneMode::Distance(0)),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                config(1, segments).validate().unwrap_err().to_string(),
+                format!("{segment} prune distance 0 is below the minimum pruning distance 1")
+            );
+        }
+    }
+
+    #[test]
+    fn test_prune_config_roundtrip_with_minimum_pruning_distance() {
+        with_tempdir("prune-minimum-distance-test", |config_path| {
+            let config = Config {
+                prune: PruneConfig {
+                    minimum_pruning_distance: 64,
+                    segments: PruneModes {
+                        account_history: Some(PruneMode::Distance(64)),
+                        storage_history: Some(PruneMode::Full),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.save(config_path).unwrap();
+
+            let loaded = Config::from_path(config_path).unwrap();
+            assert_eq!(loaded, config);
+            loaded.prune.validate().unwrap();
+        })
     }
 
     #[test]

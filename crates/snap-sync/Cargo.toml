@@ -61,6 +61,7 @@ reth-stages-api.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-downloaders/fuzz",
     "reth-tasks/fuzz",
     "reth-trie-common/fuzz",

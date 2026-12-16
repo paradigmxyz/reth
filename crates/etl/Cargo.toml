@@ -19,4 +19,4 @@ reth-concurrency = { workspace = true, features = ["std"] }
 alloy-primitives = { workspace = true, features = ["getrandom"] }
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = ["reth-concurrency/fuzz", "reth-db-api/fuzz"]

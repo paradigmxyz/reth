@@ -17,6 +17,7 @@ reth-chain-state.workspace = true
 reth-db-api.workspace = true
 reth-errors.workspace = true
 reth-ethereum-primitives.workspace = true
+reth-lru.workspace = true
 reth-metrics.workspace = true
 reth-primitives-traits = { workspace = true, features = ["std"] }
 reth-prune-types.workspace = true
@@ -54,6 +55,7 @@ alloy-consensus.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
     "reth-tasks?/fuzz",

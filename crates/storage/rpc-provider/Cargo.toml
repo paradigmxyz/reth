@@ -47,6 +47,7 @@ tracing.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-chain-state/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",

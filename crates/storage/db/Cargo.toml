@@ -47,6 +47,9 @@ strum = { workspace = true, features = ["derive"], optional = true }
 libc.workspace = true
 
 [dev-dependencies]
+# reth
+reth-concurrency = { workspace = true, features = ["std"] }
+
 # reth libs with arbitrary
 reth-primitives-traits = { workspace = true, features = ["reth-codec"] }
 reth-prune-types.workspace = true
@@ -63,7 +66,7 @@ proptest.workspace = true
 assert_matches.workspace = true
 
 [features]
-fuzz = ["reth-libmdbx?/fuzz"]
+fuzz = ["reth-libmdbx?/fuzz", "reth-concurrency/fuzz", "reth-db-api/fuzz"]
 default = ["mdbx"]
 mdbx = [
     "dep:reth-libmdbx",

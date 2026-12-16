@@ -1,4 +1,4 @@
-//! Private virtual-time driver around Shuttle's fixed scheduler.
+//! Private virtual-time driver around Shuttle's scheduler.
 
 #![allow(
     clippy::disallowed_types,
@@ -8,7 +8,7 @@
 
 use crate::sync::{thread::ThreadCompletion, time::Instant};
 use shuttle::{
-    scheduler::{RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
+    scheduler::{RandomScheduler, RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
     thread, Config, FailurePersistence, MaxSteps, Runner,
 };
@@ -154,6 +154,7 @@ struct Clock {
     next_timer: u64,
     driver: Option<thread::Thread>,
     stopped: bool,
+    crash: Option<(u64, fn() -> !)>,
     threads: Vec<Arc<ThreadCompletion>>,
     // Notifications may yield, so concurrent explicit advance batches must each hold a freeze.
     waking_timers: usize,
@@ -204,7 +205,7 @@ struct DriverState {
 }
 
 struct ClockScheduler {
-    scheduler: RoundRobinScheduler,
+    scheduler: Box<dyn Scheduler>,
     clock: Rc<RefCell<Clock>>,
 }
 
@@ -219,12 +220,21 @@ impl Scheduler for ClockScheduler {
         current: Option<TaskId>,
         yielding: bool,
     ) -> Option<TaskId> {
+        let mut clock = self.clock.borrow_mut();
+        if let Some((remaining, terminate)) = &mut clock.crash {
+            if *remaining == 0 {
+                let terminate = *terminate;
+                drop(clock);
+                terminate();
+            }
+            *remaining -= 1;
+        }
+
         // Shuttle includes spuriously wakeable parked tasks in its candidates.
         // Blocking executor waits wake only through their registered notifications.
         let runnable: Vec<_> = tasks.iter().copied().filter(|task| task.runnable()).collect();
         assert!(!runnable.is_empty(), "simulated workload deadlocked without a pending timer");
         let tasks = &runnable;
-        let mut clock = self.clock.borrow_mut();
         if clock.waking_timers == 0 &&
             tasks.len() == 1 &&
             clock
@@ -256,7 +266,7 @@ pub(crate) fn now() -> i128 {
     with_clock(|clock| clock.now)
 }
 
-pub(crate) fn run<F, T>(work: F) -> T
+pub(crate) fn run<F, T>(seed: Option<u64>, work: F) -> T
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -270,11 +280,17 @@ where
     let work = Mutex::new(Some(work));
     let result = Arc::new(Mutex::new(None));
     let output = result.clone();
-    let scheduler = ClockScheduler { scheduler: RoundRobinScheduler::new(1), clock };
+    let scheduler = ClockScheduler {
+        scheduler: match seed {
+            Some(seed) => Box::new(RandomScheduler::new_from_seed(seed, 1)),
+            None => Box::new(RoundRobinScheduler::new(1)),
+        },
+        clock,
+    };
     let mut config = Config::default();
     config.stack_size = DEFAULT_STACK_SIZE;
-    // Fixed round-robin executions can be replayed by rerunning the workload; do not clone and
-    // print Shuttle's entire retained schedule on failure. Shuttle still records every step.
+    // Replay with the same workload and scheduler seed rather than cloning and
+    // printing Shuttle's entire retained schedule on failure. Shuttle still records every step.
     config.failure_persistence = FailurePersistence::None;
     // Runtime workloads are not bounded-size Shuttle tests.
     config.max_steps = MaxSteps::None;
@@ -307,6 +323,13 @@ where
     });
     drop(reset);
     result.lock().expect("output holder is not poisoned").take().expect("execution completed")
+}
+
+pub(super) fn arm_crash(steps: u64, terminate: fn() -> !) {
+    with_clock(|clock| {
+        assert!(clock.crash.is_none(), "a crash is already scheduled");
+        clock.crash = Some((steps, terminate));
+    });
 }
 
 fn with_clock<T>(f: impl FnOnce(&mut Clock) -> T) -> T {
@@ -427,9 +450,8 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
 }
 
 /// Reports whether this host thread has an active reth deterministic execution.
-#[cfg(feature = "async")]
 pub(crate) fn is_running() -> bool {
-    CLOCK.with(|slot| slot.borrow().is_some())
+    CLOCK.try_with(|slot| slot.borrow().is_some()).unwrap_or(false)
 }
 
 #[cfg(feature = "async")]
