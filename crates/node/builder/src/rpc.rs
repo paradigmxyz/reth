@@ -1314,6 +1314,15 @@ where
         on_rpc_started: Box<dyn OnRpcStarted<N, EthB::EthApi>>,
         handles: RethRpcServerHandles,
     ) -> eyre::Result<()> {
+        let rpc = handles.rpc.clone();
+        node.task_executor().spawn_with_graceful_shutdown_signal(|shutdown| async move {
+            // Holding the guard makes the graceful shutdown wait for in-flight calls to finish.
+            let _guard = shutdown.await;
+            if rpc.clone().stop().is_ok() {
+                rpc.stopped().await;
+            }
+        });
+
         let ctx = RpcContext { node: node.clone(), config, registry, modules, auth_module };
 
         on_rpc_started.on_rpc_started(ctx, handles)?;
