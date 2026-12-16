@@ -7936,6 +7936,7 @@ dependencies = [
 name = "reth-concurrency"
 version = "2.12.1"
 dependencies = [
+ "alloy-primitives",
  "crossbeam-channel",
  "dashmap",
  "either",
