@@ -801,16 +801,10 @@ where
             return Err(EthFilterError::TooManyFilters(max).into())
         }
         let kind = kind();
-        filters.insert(
-            id.clone(),
-            ActiveFilter {
-                // A block filter returns the blocks added after it was installed, so the head it
-                // was installed at is not a change.
-                block: if matches!(kind, FilterKind::Block) { head + 1 } else { head },
-                last_poll_timestamp: Instant::now(),
-                kind,
-            },
-        );
+        // A block filter only returns blocks added after it was installed.
+        let block = if matches!(kind, FilterKind::Block) { head + 1 } else { head };
+        filters
+            .insert(id.clone(), ActiveFilter { block, last_poll_timestamp: Instant::now(), kind });
         Ok(id)
     }
 
