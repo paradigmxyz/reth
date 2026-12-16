@@ -732,6 +732,7 @@ where
         // request waits behind at most one request of every other peer.
         // A request moves to the queue only with a reserved slot, or into an empty queue, so the
         // network admits new requests only while the channel and the queue have room together.
+        let mut more_in_channel = false;
         loop {
             let slot = this
                 .requests_tx
@@ -739,6 +740,8 @@ where
                 .and_then(WeakSender::upgrade)
                 .and_then(|tx| tx.try_reserve_owned().ok());
             if slot.is_none() && !this.queued_requests.is_empty() {
+                // The channel isn't polled, so no waker is registered for the requests left in it.
+                more_in_channel = true;
                 break
             }
             let Poll::Ready(Some(incoming)) = this.incoming_requests.poll_next_unpin(cx) else {
@@ -806,7 +809,7 @@ where
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
         // stream is fully drained and import futures pending
-        if maybe_more_incoming_requests {
+        if maybe_more_incoming_requests || more_in_channel {
             // make sure we're woken up again
             cx.waker().wake_by_ref();
         }
@@ -1448,7 +1451,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             Arc,
         },
-        task::Waker,
+        task::{Wake, Waker},
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -3012,6 +3015,42 @@ mod tests {
             }))
             .unwrap()
             .into()
+    }
+
+    #[reth_concurrency::test]
+    async fn handler_wakes_itself_while_requests_wait_in_a_full_channel() {
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
+        let request = |response| IncomingEthRequest::GetReceipts {
+            peer_id: PeerId::repeat_byte(1),
+            request: GetReceipts(vec![hash]),
+            response,
+        };
+        let (incoming_tx, incoming_rx) = mpsc::channel(1);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx)
+            .with_requests_sender(&incoming_tx);
+        // A request was queued without a slot, and the network has filled the channel since.
+        let (response, mut queued) = oneshot::channel();
+        handler
+            .queued_requests
+            .push_back((PeerId::repeat_byte(1), VecDeque::from([request(response)])));
+        let (response, mut waiting) = oneshot::channel();
+        incoming_tx.try_send(request(response)).unwrap();
+
+        let waker = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(&Waker::from(waker.clone())));
+
+        assert!(queued.try_recv().is_ok());
+        assert!(waiting.try_recv().is_err());
+        assert_eq!(waker.0.load(Ordering::Relaxed), 1);
     }
 
     #[reth_concurrency::test]
