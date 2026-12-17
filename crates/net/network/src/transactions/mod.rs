@@ -325,6 +325,8 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
 ///
 /// - **`Transactions`**: Full transaction broadcasts (rejects blob transactions)
 /// - **`NewPooledTransactionHashes`**: Hash announcements
+/// - **`GetCells` / `Cells`** (eth/72): Blob cells for transactions whose bodies eth/72 peers send
+///   without blobs
 ///
 /// ### Peer Tracking
 ///
@@ -343,6 +345,8 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
 /// ### Transaction Fetching
 ///
 /// For announced transactions: filters known → queues unknown → fetches → imports
+///
+/// On eth/72, blob transactions are imported once their cells are fetched and checked.
 ///
 /// ### Propagation Rules
 ///

@@ -36,6 +36,7 @@
 //!         ├─→ Queues unknown hashes for fetching
 //!         ├─→ Sends GetPooledTransactions request
 //!         ├─→ Receives PooledTransactions response
+//!         ├─→ eth/72 blob transactions: fetches and checks their cells (GetCells)
 //!         └─→ Queues fetched transactions for import
 //!             ↓
 //! pool.add_external_transactions() [Origin: External]
