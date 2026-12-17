@@ -105,7 +105,7 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
         // first scan all cached full sidecars
-        for blob_sidecar in self.inner.cached_sidecars() {
+        for (_, blob_sidecar) in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -199,12 +199,14 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
 
-        for blob_sidecar in self.inner.cached_sidecars() {
+        for (tx, blob_sidecar) in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                {
+                for (hash_idx, match_result) in self.inner.computed.match_versioned_hashes(
+                    tx,
+                    blob_sidecar,
+                    versioned_hashes,
+                    cell_mask,
+                )? {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
                         missing_count -= 1;
@@ -237,14 +239,16 @@ impl DiskFileBlobStore {
 
         if !missing_tx_hashes.is_empty() {
             let blobs_from_disk = self.inner.read_many_decoded(missing_tx_hashes);
-            for (_, stored) in blobs_from_disk {
+            for (tx, stored) in blobs_from_disk {
                 if let StoredSidecar::Full(blob_sidecar) = stored &&
                     let Some(blob_sidecar) = blob_sidecar.as_eip7594()
                 {
-                    for (hash_idx, match_result) in blob_sidecar
-                        .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                        .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                    {
+                    for (hash_idx, match_result) in self.inner.computed.match_versioned_hashes(
+                        tx,
+                        blob_sidecar,
+                        versioned_hashes,
+                        cell_mask,
+                    )? {
                         if result[hash_idx].is_none() {
                             result[hash_idx] = Some(match_result);
                         }
@@ -270,7 +274,10 @@ impl DiskFileBlobStore {
 }
 
 impl BlobStore for DiskFileBlobStore {
-    fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+    fn insert(&self, tx: B256, mut data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+        if let Some(cells) = data.take_computed_cells() {
+            self.inner.computed.insert(tx, cells);
+        }
         self.inner.insert_one(tx, data.into_sidecar())
     }
 
@@ -278,7 +285,15 @@ impl BlobStore for DiskFileBlobStore {
         if txs.is_empty() {
             return Ok(())
         }
-        let txs = txs.into_iter().map(|(tx, data)| (tx, data.into_sidecar())).collect();
+        let txs = txs
+            .into_iter()
+            .map(|(tx, mut data)| {
+                if let Some(cells) = data.take_computed_cells() {
+                    self.inner.computed.insert(tx, cells);
+                }
+                (tx, data.into_sidecar())
+            })
+            .collect();
         self.inner.insert_many(txs)
     }
 
@@ -429,7 +444,7 @@ impl BlobStore for DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
 
         // first scan all cached full sidecars
-        for blob_sidecar in self.inner.cached_sidecars() {
+        for (_, blob_sidecar) in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip4844() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -517,7 +532,7 @@ impl BlobStore for DiskFileBlobStore {
 
     fn has_versioned_hashes(&self, versioned_hashes: &[B256]) -> Result<Vec<bool>, BlobStoreError> {
         let mut result = vec![false; versioned_hashes.len()];
-        for blob_sidecar in self.inner.cached_sidecars() {
+        for (_, blob_sidecar) in self.inner.cached_sidecars() {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -1106,8 +1121,8 @@ impl DiskFileBlobStoreInner {
     ///
     /// Matching versioned hashes hashes every commitment and copies matched blobs, which must not
     /// block blob imports and pooled transaction serving.
-    fn cached_sidecars(&self) -> Vec<Arc<BlobTransactionSidecarVariant>> {
-        self.blob_cache.lock().iter().map(|(_, sidecar)| Arc::clone(sidecar)).collect()
+    fn cached_sidecars(&self) -> Vec<(TxHash, Arc<BlobTransactionSidecarVariant>)> {
+        self.blob_cache.lock().iter().map(|(tx, sidecar)| (*tx, Arc::clone(sidecar))).collect()
     }
 }
 
@@ -1704,6 +1719,23 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs.len(), 2);
         assert!(cells_and_proofs.blob_cells.iter().all(Option::is_some));
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
+
+        // Parity columns are served from the cells kept by validation, as alloy computes them.
+        let (full, all) = fixture();
+        let cell_mask = BlobCellMask::from_bits(1 | 1 << 100 | 1 << 127);
+        let tx = B256::random();
+        let mut pooled =
+            PooledBlobSidecar::from(BlobTransactionSidecarVariant::Eip7594(full.clone()));
+        pooled.set_computed_cells(all.cells().to_vec());
+        store.insert(tx, pooled).unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
+        let mut request = full.versioned_hashes().collect::<Vec<_>>();
+        request.reverse();
+        let mut expected = vec![None; request.len()];
+        for (idx, found) in full.match_versioned_hashes_cells(&request, cell_mask).unwrap() {
+            expected[idx] = Some(found);
+        }
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
     }
 
     #[reth_concurrency::test]

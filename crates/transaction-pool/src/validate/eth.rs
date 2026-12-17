@@ -889,12 +889,27 @@ where
                         }
                     }
 
-                    // validate the blob
-                    if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
-                        self.validation_metrics.invalid_4844.increment(1);
-                        return Err(InvalidPoolTransactionError::Eip4844(
-                            Eip4844PoolTransactionError::InvalidEip4844Blob(err),
-                        ))
+                    // Validate the blob. A full EIP-7594 sidecar computes every cell to check its
+                    // proofs, and they are kept so the store does not compute them again.
+                    let settings = self.kzg_settings.get();
+                    let validated = match sidecar.as_eip7594() {
+                        Some(full) => full
+                            .validate_and_compute_cells(
+                                transaction.blob_versioned_hashes().unwrap_or_default(),
+                                settings,
+                            )
+                            .map(Some),
+                        None => transaction.validate_blob(&sidecar, settings).map(|()| None),
+                    };
+                    match validated {
+                        Ok(Some(cells)) => sidecar.set_computed_cells(cells),
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.validation_metrics.invalid_4844.increment(1);
+                            return Err(InvalidPoolTransactionError::Eip4844(
+                                Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                            ))
+                        }
                     }
                     // Every blob is now present, including those rebuilt from fetched cells.
                     sidecar.availability().set_full();
@@ -2639,13 +2654,15 @@ mod tests {
         // Cells that can rebuild the blob, from the data columns, any other half or every column,
         // become the full sidecar.
         for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
-            let sidecar =
+            let mut sidecar =
                 validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
                     .unwrap()
                     .unwrap();
             assert_eq!(sidecar.cells(), None);
             assert_eq!(sidecar.as_eip7594(), Some(&full));
             assert!(sidecar.availability().is_full());
+            // The cells computed to check the proofs are kept for the store.
+            assert_eq!(sidecar.take_computed_cells().as_deref(), Some(all.cells()));
         }
 
         // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
