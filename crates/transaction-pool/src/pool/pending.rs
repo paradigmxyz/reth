@@ -7,7 +7,7 @@ use crate::{
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
 use imbl::OrdMap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::{
     cmp::Ordering,
     collections::{btree_set, hash_map::Entry, BTreeSet},
@@ -140,7 +140,6 @@ impl<T: TransactionOrdering> PendingPool<T> {
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
             pricing: fees.map(|(pending, target)| (Arc::clone(&self.ordering), pending, target)),
-            check_all_fees: fees.is_some_and(|(pending, target)| pending != target),
             skip_blobs: false,
             allow_updates_out_of_order: false,
         };
@@ -161,9 +160,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         base_fee_per_blob_gas: u64,
     ) -> BestTransactions<T> {
         let fees = PendingFees { base_fee, blob_fee: u128::from(base_fee_per_blob_gas) };
-        let mut best = self.best_with_pricing(Some((fees, fees)));
-        best.check_all_fees = true;
-        best
+        self.best_with_pricing(Some((fees, fees)))
     }
 
     /// Same as `best` but also includes the given unlocked transactions.
@@ -320,23 +317,15 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
-    /// Refresh pending and eviction priorities after a blob-fee-only change.
-    pub(crate) fn reprice_blob_frames(
-        &mut self,
-        blob_frames: &FxHashSet<TransactionId>,
-        fees: PendingFees,
-    ) {
-        for id in blob_frames {
-            let Some(tx) = self.by_id.get(id) else { continue };
-            let priority = self.ordering.priority_with_blob_fee(
-                &tx.transaction.transaction,
-                fees.base_fee,
-                fees.blob_fee,
-            );
-            if priority == tx.priority {
-                continue;
-            }
-
+    /// Refresh the pending and eviction priorities of a transaction that stayed pending.
+    pub(crate) fn reprice(&mut self, id: &TransactionId, fees: PendingFees) {
+        let Some(tx) = self.by_id.get(id) else { return };
+        let priority = self.ordering.priority_with_blob_fee(
+            &tx.transaction.transaction,
+            fees.base_fee,
+            fees.blob_fee,
+        );
+        if priority != tx.priority {
             let mut updated = tx.clone();
             updated.priority = priority;
             self.update_independents_and_highest_nonces(&updated);
@@ -395,7 +384,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         }
     }
 
-    /// Adds a new transactions to the pending queue.
+    /// Adds a new transaction to the pending queue using the execution base fee.
     ///
     /// # Panics
     ///
@@ -408,6 +397,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         self.add_transaction_with_fees(tx, PendingFees { base_fee, blob_fee: 0 });
     }
 
+    /// Adds a new transaction to the pending queue using both execution and blob fees.
     pub(crate) fn add_transaction_with_fees(
         &mut self,
         tx: Arc<ValidPoolTransaction<T::Transaction>>,

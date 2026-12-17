@@ -50,8 +50,6 @@ pub struct BestTransactions<T: TransactionOrdering> {
     pub(crate) last_priority: Option<Priority<T::PriorityValue>>,
     /// Ordering, snapshot fees, and target fees for a payload iterator.
     pub(crate) pricing: Option<(Arc<T>, PendingFees, PendingFees)>,
-    /// When payload fees differ, ordinary transactions also need a new fee-cap check.
-    pub(crate) check_all_fees: bool,
     /// Flag to control whether to skip blob transactions (EIP4844).
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
@@ -90,9 +88,6 @@ impl<T: TransactionOrdering> BestTransactions<T> {
 
     fn covers_payload_fees(&self, tx: &ValidPoolTransaction<T::Transaction>) -> bool {
         let Some((_, _, fees)) = &self.pricing else { return true };
-        if !self.check_all_fees && blob_frame(&tx.transaction).is_none() {
-            return true;
-        }
         // Only transactions that carry blobs have a blob-fee requirement.
         let covers_blob_fee = !tx.is_blob_transaction() ||
             tx.max_fee_per_blob_gas().is_none_or(|cap| cap >= fees.blob_fee);
