@@ -31,7 +31,8 @@ use reth_prune_types::{PruneCheckpoint, PruneSegment};
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, FastStateBackend, FastStateProviderFactory,
+    BlockBodyIndicesProvider, FastArchiveBackend, FastArchiveProviderFactory, FastStateBackend,
+    FastStateProviderFactory,
     NodePrimitivesProvider, RangeEnd, RangeResponse, RangeResult, StateRangeProvider,
     StateRangeProviderFactory, StateRangeView, StorageChangeSetReader, StorageRangeResult,
     StorageSettingsCache,
@@ -781,6 +782,12 @@ impl<N: NodeTypesWithDB> ChainSpecProvider for BlockchainProvider<N> {
 impl<N: NodeTypesWithDB> FastStateProviderFactory for BlockchainProvider<N> {
     fn fast_state_backend(&self) -> Option<Arc<dyn FastStateBackend>> {
         self.database.fast_state()
+    }
+}
+
+impl<N: NodeTypesWithDB> FastArchiveProviderFactory for BlockchainProvider<N> {
+    fn fast_archive_backend(&self) -> Option<Arc<dyn FastArchiveBackend>> {
+        self.database.fast_archive()
     }
 }
 

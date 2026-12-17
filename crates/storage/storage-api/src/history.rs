@@ -1,8 +1,12 @@
 use alloy_primitives::{Address, BlockNumber, B256};
 use auto_impl::auto_impl;
+#[cfg(feature = "db-api")]
 use core::ops::{RangeBounds, RangeInclusive};
+#[cfg(feature = "db-api")]
 use reth_db_api::models::BlockNumberAddress;
+#[cfg(feature = "db-api")]
 use reth_db_models::AccountBeforeTx;
+#[cfg(feature = "db-api")]
 use reth_primitives_traits::StorageEntry;
 use reth_storage_errors::provider::ProviderResult;
 
@@ -41,6 +45,7 @@ pub trait HistoryReader: Send {
 }
 
 /// History Writer
+#[cfg(feature = "db-api")]
 #[auto_impl(&, Arc, Box)]
 pub trait HistoryWriter: Send {
     /// Unwind and clear account history indices.

@@ -36,8 +36,8 @@ use reth_stages_types::{PipelineTarget, StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
     BlockBodyIndicesProvider, ChainStateBlockReader, ChainStateBlockWriter, DBProvider,
-    FastStateBackend, FastStateProviderFactory, NodePrimitivesProvider, StorageSettings,
-    StorageSettingsCache,
+    FastArchiveBackend, FastArchiveProviderFactory, FastStateBackend, FastStateProviderFactory,
+    NodePrimitivesProvider, StorageSettings, StorageSettingsCache,
 };
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::OverlayManager;
@@ -108,6 +108,9 @@ pub struct ProviderFactory<N: NodeTypesWithDB> {
     /// Optional direct on-disk fast state backend (e.g. `EvmdbRadixStateProvider` under
     /// `--storage.v3`) that bypasses `DbTx`/`DbDupCursorRO` and Reth codecs.
     fast_state: Arc<RwLock<Option<Arc<dyn FastStateBackend>>>>,
+    /// Optional direct on-disk hybrid archive backend (e.g. `EvmdbArchiveProvider` under
+    /// `--storage.v3-history`) serving static files and history indices.
+    fast_archive: Arc<RwLock<Option<Arc<dyn FastArchiveBackend>>>>,
 }
 
 impl<N: NodeTypesForProvider> ProviderFactory<NodeTypesWithDBAdapter<N, DatabaseEnv>> {
@@ -190,6 +193,7 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             database_provider_metrics,
             read_only_sync: None,
             fast_state: Arc::new(RwLock::new(None)),
+            fast_archive: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -370,11 +374,34 @@ impl<N: NodeTypesWithDB> ProviderFactory<N> {
     pub fn fast_state(&self) -> Option<Arc<dyn FastStateBackend>> {
         self.fast_state.read().clone()
     }
+
+    /// Attaches a direct [`FastArchiveBackend`] (such as `EvmdbArchiveProvider`) so
+    /// `--storage.v3-history` static file and history lookups route directly to `evmdb-archive`.
+    pub fn with_fast_archive(self, fast_archive: Arc<dyn FastArchiveBackend>) -> Self {
+        *self.fast_archive.write() = Some(fast_archive);
+        self
+    }
+
+    /// Sets or clears the attached [`FastArchiveBackend`].
+    pub fn set_fast_archive(&self, fast_archive: Option<Arc<dyn FastArchiveBackend>>) {
+        *self.fast_archive.write() = fast_archive;
+    }
+
+    /// Returns the attached [`FastArchiveBackend`], if any.
+    pub fn fast_archive(&self) -> Option<Arc<dyn FastArchiveBackend>> {
+        self.fast_archive.read().clone()
+    }
 }
 
 impl<N: NodeTypesWithDB> FastStateProviderFactory for ProviderFactory<N> {
     fn fast_state_backend(&self) -> Option<Arc<dyn FastStateBackend>> {
         self.fast_state()
+    }
+}
+
+impl<N: NodeTypesWithDB> FastArchiveProviderFactory for ProviderFactory<N> {
+    fn fast_archive_backend(&self) -> Option<Arc<dyn FastArchiveBackend>> {
+        self.fast_archive()
     }
 }
 
@@ -459,7 +486,8 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
         )
         .with_staged_import_read_cache()
         .with_minimum_pruning_distance(self.minimum_pruning_distance)
-        .with_fast_state(self.fast_state()))
+        .with_fast_state(self.fast_state())
+        .with_fast_archive(self.fast_archive()))
     }
 
     /// Returns a provider with a created `DbTxMut` inside, which allows fetching and updating
@@ -484,7 +512,8 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             )
             .with_reader_txn_tracker(self.db.clone())
             .with_minimum_pruning_distance(self.minimum_pruning_distance)
-            .with_fast_state(self.fast_state()),
+            .with_fast_state(self.fast_state())
+            .with_fast_archive(self.fast_archive()),
         ))
     }
 
@@ -513,7 +542,8 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
         )
         .with_reader_txn_tracker(self.db.clone())
         .with_minimum_pruning_distance(self.minimum_pruning_distance)
-        .with_fast_state(self.fast_state()))
+        .with_fast_state(self.fast_state())
+        .with_fast_archive(self.fast_archive()))
     }
 
     /// State provider for latest block
@@ -1088,6 +1118,7 @@ where
             database_provider_metrics: _,
             read_only_sync,
             fast_state,
+            fast_archive,
         } = self;
         f.debug_struct("ProviderFactory")
             .field("db", &db)
@@ -1106,6 +1137,7 @@ where
                 &read_only_sync.as_ref().map(|s| s.last_synced_txnid.load(Ordering::Relaxed)),
             )
             .field("fast_state", &fast_state.read().is_some())
+            .field("fast_archive", &fast_archive.read().is_some())
             .finish()
     }
 }
@@ -1127,6 +1159,7 @@ impl<N: NodeTypesWithDB> Clone for ProviderFactory<N> {
             database_provider_metrics: self.database_provider_metrics.clone(),
             read_only_sync: self.read_only_sync.clone(),
             fast_state: self.fast_state.clone(),
+            fast_archive: self.fast_archive.clone(),
         }
     }
 }

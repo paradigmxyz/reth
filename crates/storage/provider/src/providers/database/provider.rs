@@ -70,7 +70,8 @@ use reth_prune_types::{
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    metadata::keys, BlockBodyIndicesProvider, BlockBodyReader, FastStateBackend, HistoryInfo,
+    metadata::keys, BlockBodyIndicesProvider, BlockBodyReader, FastArchiveBackend,
+    FastStateBackend, HistoryInfo,
     HistoryReader, MetadataProvider, MetadataWriter, NodePrimitivesProvider, StateProvider,
     StateWriteConfig, StorageChangeSetReader, StoragePath, StorageSettingsCache,
     WriteStateInput,
@@ -238,6 +239,9 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     /// Optional direct on-disk fast state backend (e.g. `EvmdbRadixStateProvider`) that
     /// bypasses `DbTxMut`/`DbDupCursorRW` writes under `--storage.v3`.
     fast_state: Option<Arc<dyn FastStateBackend>>,
+    /// Optional direct on-disk hybrid archive backend (e.g. `EvmdbArchiveProvider`) that serves
+    /// static files and history indices under `--storage.v3-history`.
+    fast_archive: Option<Arc<dyn FastArchiveBackend>>,
 }
 
 impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
@@ -256,6 +260,8 @@ impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
             .field("commit_order", &self.commit_order)
             .field("minimum_pruning_distance", &self.minimum_pruning_distance)
             .field("reader_txn_tracker", &"<reader txn tracker>")
+            .field("fast_state", &self.fast_state.is_some())
+            .field("fast_archive", &self.fast_archive.is_some())
             .finish()
     }
 }
@@ -281,6 +287,17 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
     /// Returns the attached [`FastStateBackend`], if any.
     pub const fn fast_state(&self) -> Option<&Arc<dyn FastStateBackend>> {
         self.fast_state.as_ref()
+    }
+
+    /// Attaches an optional [`FastArchiveBackend`] for direct `--storage.v3-history` archive reads.
+    pub fn with_fast_archive(mut self, fast_archive: Option<Arc<dyn FastArchiveBackend>>) -> Self {
+        self.fast_archive = fast_archive;
+        self
+    }
+
+    /// Returns the attached [`FastArchiveBackend`], if any.
+    pub const fn fast_archive(&self) -> Option<&Arc<dyn FastArchiveBackend>> {
+        self.fast_archive.as_ref()
     }
 
     /// Enable snapshot-local routing for an immutable read transaction.
@@ -430,6 +447,7 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             metrics,
             reader_txn_tracker: None,
             fast_state: None,
+            fast_archive: None,
         }
     }
 
@@ -1129,6 +1147,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             metrics,
             reader_txn_tracker: None,
             fast_state: None,
+            fast_archive: None,
         }
     }
 
@@ -1739,6 +1758,22 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return Ok(archive
+                .storage_changesets(block_number)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(address, key, bytes)| {
+                    let (value, _) = <StorageValue as reth_codecs::Compact>::from_compact(
+                        &bytes,
+                        bytes.len(),
+                    );
+                    (BlockNumberAddress((block_number, address)), StorageEntry { key, value })
+                })
+                .collect())
+        }
         if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.storage_changeset(block_number)
         } else {
@@ -1761,6 +1796,15 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return Ok(archive.storage_changeset(block_number, address, storage_key)?.map(|bytes| {
+                let (value, _) =
+                    <StorageValue as reth_codecs::Compact>::from_compact(&bytes, bytes.len());
+                StorageEntry { key: storage_key, value }
+            }))
+        }
         if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.get_storage_before_block(block_number, address, storage_key)
         } else {
@@ -1825,6 +1869,21 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<AccountBeforeTx>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return Ok(archive
+                .account_changesets(block_number)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(address, bytes)| {
+                    let info = (!bytes.is_empty()).then(|| {
+                        <Account as reth_codecs::Compact>::from_compact(&bytes, bytes.len()).0
+                    });
+                    AccountBeforeTx { address, info }
+                })
+                .collect())
+        }
         if self.changesets_in_static_files(block_number)? {
             let static_changesets =
                 self.static_file_provider.account_block_changeset(block_number)?;
@@ -1847,6 +1906,16 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         block_number: BlockNumber,
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return Ok(archive.account_changeset(block_number, address)?.map(|bytes| {
+                let info = (!bytes.is_empty()).then(|| {
+                    <Account as reth_codecs::Compact>::from_compact(&bytes, bytes.len()).0
+                });
+                AccountBeforeTx { address, info }
+            }))
+        }
         if self.changesets_in_static_files(block_number)? {
             Ok(self.static_file_provider.get_account_before_block(block_number, address)?)
         } else {
@@ -1944,6 +2013,16 @@ impl<TX: DbTx + 'static, N: NodeTypes> HistoryReader for DatabaseProvider<TX, N>
         lowest_available_block_number: Option<BlockNumber>,
     ) -> ProviderResult<HistoryInfo> {
         let visible_tip = self.best_block_number()?;
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive.account_history_block_after(
+                address,
+                block_number,
+                lowest_available_block_number,
+                visible_tip,
+            )
+        }
         let mut reader = EitherReader::new_accounts_history(self, self.history_rocksdb_snapshot())?;
         reader
             .account_history_info(address, block_number, lowest_available_block_number, visible_tip)
@@ -1958,6 +2037,17 @@ impl<TX: DbTx + 'static, N: NodeTypes> HistoryReader for DatabaseProvider<TX, N>
         lowest_available_block_number: Option<BlockNumber>,
     ) -> ProviderResult<HistoryInfo> {
         let visible_tip = self.best_block_number()?;
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive.storage_history_block_after(
+                address,
+                storage_key,
+                block_number,
+                lowest_available_block_number,
+                visible_tip,
+            )
+        }
         let mut reader = EitherReader::new_storages_history(self, self.history_rocksdb_snapshot())?;
         reader
             .storage_history_info(
@@ -2028,6 +2118,17 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> HeaderProvider for DatabasePro
     }
 
     fn header_by_number(&self, num: BlockNumber) -> ProviderResult<Option<Self::Header>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive
+                .header_bytes(num)?
+                .map(|bytes| {
+                    <Self::Header as reth_db_api::table::Decompress>::decompress(&bytes)
+                        .map_err(ProviderError::other)
+                })
+                .transpose()
+        }
         self.static_file_provider.header_by_number(num)
     }
 
@@ -2042,6 +2143,19 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> HeaderProvider for DatabasePro
         &self,
         number: BlockNumber,
     ) -> ProviderResult<Option<SealedHeader<Self::Header>>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return match (archive.header_bytes(number)?, archive.header_hash(number)?) {
+                (Some(bytes), Some(hash)) => {
+                    let header =
+                        <Self::Header as reth_db_api::table::Decompress>::decompress(&bytes)
+                            .map_err(ProviderError::other)?;
+                    Ok(Some(SealedHeader::new(header, hash)))
+                }
+                _ => Ok(None),
+            }
+        }
         self.static_file_provider.sealed_header(number)
     }
 
@@ -2061,6 +2175,11 @@ impl<TX: DbTx + 'static, N: NodeTypes> reth_storage_api::DurableBlockReader
 
 impl<TX: DbTx + 'static, N: NodeTypes> BlockHashReader for DatabaseProvider<TX, N> {
     fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive.header_hash(number)
+        }
         self.static_file_provider.block_hash(number)
     }
 
@@ -2322,6 +2441,11 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> TransactionsProvider for Datab
     type Transaction = TxTy<N>;
 
     fn transaction_id(&self, tx_hash: TxHash) -> ProviderResult<Option<TxNumber>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive.tx_hash_to_number(tx_hash)
+        }
         self.with_rocksdb_snapshot(|rocksdb_ref| {
             let mut reader = EitherReader::new_transaction_hash_numbers(self, rocksdb_ref)?;
             reader.get_transaction_hash_number(tx_hash)
@@ -2329,6 +2453,17 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> TransactionsProvider for Datab
     }
 
     fn transaction_by_id(&self, id: TxNumber) -> ProviderResult<Option<Self::Transaction>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive
+                .transaction_bytes(id)?
+                .map(|bytes| {
+                    <Self::Transaction as reth_db_api::table::Decompress>::decompress(&bytes)
+                        .map_err(ProviderError::other)
+                })
+                .transpose()
+        }
         self.static_file_provider.transaction_by_id(id)
     }
 
@@ -2336,6 +2471,17 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> TransactionsProvider for Datab
         &self,
         id: TxNumber,
     ) -> ProviderResult<Option<Self::Transaction>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive
+                .transaction_bytes(id)?
+                .map(|bytes| {
+                    <Self::Transaction as reth_db_api::table::Decompress>::decompress(&bytes)
+                        .map_err(ProviderError::other)
+                })
+                .transpose()
+        }
         self.static_file_provider.transaction_by_id_unhashed(id)
     }
 
@@ -2423,6 +2569,11 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> TransactionsProvider for Datab
     }
 
     fn transaction_sender(&self, id: TxNumber) -> ProviderResult<Option<Address>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive.sender(id)
+        }
         if EitherWriterDestination::senders(self).is_static_file() {
             self.static_file_provider.transaction_sender(id)
         } else {
@@ -2472,6 +2623,17 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> ReceiptProvider for DatabasePr
     type Receipt = ReceiptTy<N>;
 
     fn receipt(&self, id: TxNumber) -> ProviderResult<Option<Self::Receipt>> {
+        if self.cached_storage_settings().uses_evmdb_archive() &&
+            let Some(archive) = self.fast_archive.as_ref()
+        {
+            return archive
+                .receipt_bytes(id)?
+                .map(|bytes| {
+                    <Self::Receipt as reth_db_api::table::Decompress>::decompress(&bytes)
+                        .map_err(ProviderError::other)
+                })
+                .transpose()
+        }
         self.static_file_provider.get_with_static_file_or_database(
             StaticFileSegment::Receipts,
             id,

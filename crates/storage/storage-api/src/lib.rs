@@ -67,9 +67,7 @@ pub use database_provider::*;
 
 pub mod noop;
 
-#[cfg(feature = "db-api")]
 mod history;
-#[cfg(feature = "db-api")]
 pub use history::*;
 
 #[cfg(feature = "db-api")]
@@ -118,3 +116,6 @@ pub use evm::*;
 
 mod fast_state;
 pub use fast_state::*;
+
+mod fast_archive;
+pub use fast_archive::*;

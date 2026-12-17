@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Storage configuration settings for this node.
 ///
 /// Controls whether this node uses v3 storage layout (v2 + `evmdb` state/trie backend),
+/// v3 history layout (`evmdb-archive` hybrid archive for static files + history indices),
 /// v2 storage layout (static files + `RocksDB` routing), or v1/legacy layout (everything in MDBX).
 ///
 /// These should be set during `init_genesis` or `init_db` depending on whether we want dictate
@@ -30,6 +31,11 @@ pub struct StorageSettings {
     /// Defaults to `false` for backwards compatibility with persisted v1/v2 metadata.
     #[serde(default)]
     pub storage_v3: bool,
+    /// Whether this node uses `evmdb-archive` hybrid storage for static files and history indices.
+    ///
+    /// Defaults to `false` for backwards compatibility with persisted v1/v2/v3 metadata.
+    #[serde(default)]
+    pub storage_v3_history: bool,
 }
 
 impl StorageSettings {
@@ -42,7 +48,22 @@ impl StorageSettings {
     ///
     /// Use this when the `--storage.v3` CLI flag is set.
     pub const fn v3() -> Self {
-        Self { storage_v2: true, storage_v3: true }
+        Self { storage_v2: true, storage_v3: true, storage_v3_history: false }
+    }
+
+    /// Creates `StorageSettings` for v3 hybrid archive nodes (`evmdb-archive` for static files
+    /// and history indices on top of v2 layout).
+    ///
+    /// Use this when the `--storage.v3-history` CLI flag is set standalone.
+    pub const fn v3_history() -> Self {
+        Self { storage_v2: true, storage_v3: false, storage_v3_history: true }
+    }
+
+    /// Enables `evmdb-archive` hybrid archive storage on top of these settings.
+    pub const fn with_v3_history(mut self) -> Self {
+        self.storage_v2 = true;
+        self.storage_v3_history = true;
+        self
     }
 
     /// Creates `StorageSettings` for v2 nodes with all storage features enabled:
@@ -53,14 +74,14 @@ impl StorageSettings {
     ///
     /// Use this when the `--storage.v2` CLI flag is set.
     pub const fn v2() -> Self {
-        Self { storage_v2: true, storage_v3: false }
+        Self { storage_v2: true, storage_v3: false, storage_v3_history: false }
     }
 
     /// Creates `StorageSettings` for v1/legacy nodes.
     ///
     /// This keeps all data in MDBX, matching the original storage layout.
     pub const fn v1() -> Self {
-        Self { storage_v2: false, storage_v3: false }
+        Self { storage_v2: false, storage_v3: false, storage_v3_history: false }
     }
 
     /// Returns `true` if this node uses v2 storage layout (including v3, which builds on v2).
@@ -73,9 +94,19 @@ impl StorageSettings {
         self.storage_v3
     }
 
+    /// Returns `true` if this node uses v3 hybrid archive storage (`--storage.v3-history`).
+    pub const fn is_v3_history(&self) -> bool {
+        self.storage_v3_history
+    }
+
     /// Returns `true` if this node uses `evmdb` as its state/trie storage backend.
     pub const fn uses_evmdb(&self) -> bool {
         self.storage_v3
+    }
+
+    /// Returns `true` if this node uses `evmdb-archive` for static files and history indices.
+    pub const fn uses_evmdb_archive(&self) -> bool {
+        self.storage_v3_history
     }
 
     /// Returns `true` if this node skips MDBX trie tables because trie state lives in `evmdb`.
@@ -153,6 +184,9 @@ mod tests {
         assert!(!v2.is_v3());
         assert!(!v2.uses_evmdb());
         assert!(!v2.skips_trie_tables());
+        assert!(!v2.storage_v3_history);
+        assert!(!v2.is_v3_history());
+        assert!(!v2.uses_evmdb_archive());
 
         let v1: StorageSettings = serde_json::from_str(r#"{"storage_v2":false}"#).unwrap();
         assert_eq!(v1, StorageSettings::v1());
@@ -161,6 +195,15 @@ mod tests {
         assert!(!v1.is_v3());
         assert!(!v1.uses_evmdb());
         assert!(!v1.skips_trie_tables());
+        assert!(!v1.storage_v3_history);
+        assert!(!v1.is_v3_history());
+        assert!(!v1.uses_evmdb_archive());
+
+        let legacy_v3: StorageSettings =
+            serde_json::from_str(r#"{"storage_v2":true,"storage_v3":true}"#).unwrap();
+        assert_eq!(legacy_v3, StorageSettings::v3());
+        assert!(!legacy_v3.storage_v3_history);
+        assert!(!legacy_v3.uses_evmdb_archive());
     }
 
     #[test]
@@ -170,9 +213,41 @@ mod tests {
         assert!(v3.is_v3());
         assert!(v3.uses_evmdb());
         assert!(v3.skips_trie_tables());
+        assert!(!v3.is_v3_history());
+        assert!(!v3.uses_evmdb_archive());
 
         let serialized = serde_json::to_string(&v3).unwrap();
         let deserialized: StorageSettings = serde_json::from_str(&serialized).unwrap();
         assert_eq!(deserialized, v3);
+    }
+
+    #[test]
+    fn test_storage_settings_v3_history_serde_roundtrip() {
+        let v3_hist = StorageSettings::v3_history();
+        assert!(v3_hist.is_v2());
+        assert!(!v3_hist.is_v3());
+        assert!(!v3_hist.uses_evmdb());
+        assert!(v3_hist.is_v3_history());
+        assert!(v3_hist.uses_evmdb_archive());
+        assert!(v3_hist.receipts_in_static_files());
+        assert!(v3_hist.transaction_senders_in_static_files());
+        assert!(v3_hist.storages_history_in_rocksdb());
+        assert!(v3_hist.transaction_hash_numbers_in_rocksdb());
+        assert!(v3_hist.account_history_in_rocksdb());
+
+        let serialized = serde_json::to_string(&v3_hist).unwrap();
+        let deserialized: StorageSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, v3_hist);
+
+        let combined = StorageSettings::v3().with_v3_history();
+        assert!(combined.is_v2());
+        assert!(combined.is_v3());
+        assert!(combined.uses_evmdb());
+        assert!(combined.is_v3_history());
+        assert!(combined.uses_evmdb_archive());
+
+        let serialized = serde_json::to_string(&combined).unwrap();
+        let deserialized: StorageSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, combined);
     }
 }
