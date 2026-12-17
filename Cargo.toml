@@ -115,12 +115,6 @@ members = [
     "crates/storage/errors/",
     "crates/storage/evmdb/",
     "crates/storage/evmdb-archive/",
-    "crates/storage/evmdb-archive/core/archive-engine/",
-    "crates/storage/evmdb-archive/core/archive-index/",
-    "crates/storage/evmdb-archive/core/archive-io/",
-    "crates/storage/evmdb-archive/core/archive-manifest/",
-    "crates/storage/evmdb-archive/core/archive-primitives/",
-    "crates/storage/evmdb-archive/core/archive-static/",
     "crates/storage/libmdbx-rs/",
     "crates/storage/libmdbx-rs/mdbx-sys/",
     "crates/storage/nippy-jar/",
@@ -389,12 +383,12 @@ reth-ethereum = { path = "crates/ethereum/reth" }
 reth-etl = { path = "crates/etl" }
 reth-evmdb = { path = "crates/storage/evmdb" }
 reth-evmdb-archive = { path = "crates/storage/evmdb-archive" }
-archive-primitives = { path = "crates/storage/evmdb-archive/core/archive-primitives" }
-archive-io = { path = "crates/storage/evmdb-archive/core/archive-io" }
-archive-manifest = { path = "crates/storage/evmdb-archive/core/archive-manifest" }
-archive-static = { path = "crates/storage/evmdb-archive/core/archive-static" }
-archive-index = { path = "crates/storage/evmdb-archive/core/archive-index" }
-archive-engine = { path = "crates/storage/evmdb-archive/core/archive-engine" }
+archive-primitives = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-io = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-manifest = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-static = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-index = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
+archive-engine = { git = "https://github.com/gakonst/evmdb", rev = "821ede99b329085dbf5b7eb2b06db1734c297a9c" }
 evmdb-disk = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
 evmdb-radix = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
 evmdb-trie = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
