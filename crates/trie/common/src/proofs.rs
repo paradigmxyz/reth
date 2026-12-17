@@ -13,6 +13,7 @@ use alloy_trie::{
     proof::{verify_proof, ProofNodes, ProofVerificationError},
     TrieMask, EMPTY_ROOT_HASH,
 };
+#[cfg(test)]
 use itertools::Itertools;
 use reth_primitives_traits::Account;
 
@@ -301,13 +302,21 @@ impl StorageMultiProof {
     pub fn storage_proof(&self, slot: B256) -> Result<StorageProof, alloy_rlp::Error> {
         let nibbles = Nibbles::unpack(keccak256(slot));
 
-        // Retrieve the storage proof.
-        let proof = self
-            .subtree
-            .matching_nodes_iter(&nibbles)
-            .sorted_by(|a, b| a.0.cmp(b.0))
-            .map(|(_, node)| node.clone())
-            .collect::<Vec<_>>();
+        let subtree_len = self.subtree.len();
+        if subtree_len == 0 {
+            return Ok(StorageProof { key: slot, nibbles, value: U256::ZERO, proof: Vec::new() });
+        }
+
+        // For small subtrees (<= 384 entries), scan entries once and bucket matches directly by
+        // unique prefix length (`0..=64`), eliminating `sorted_by`'s temporary heap allocation and
+        // comparison sort; for larger subtrees, O(65) direct prefix lookups avoid scanning all
+        // O(N) nodes and already emit the proof in strictly ascending path order.
+        const DIRECT_PROBE_THRESHOLD: usize = 384;
+        let proof = if subtree_len <= DIRECT_PROBE_THRESHOLD {
+            self.collect_proof_scan(&nibbles)
+        } else {
+            self.collect_proof_direct(&nibbles)
+        };
 
         // Inspect the last node in the proof. If it's a leaf node with matching suffix,
         // then the node contains the encoded slot value.
@@ -322,6 +331,77 @@ impl StorageMultiProof {
         };
 
         Ok(StorageProof { key: slot, nibbles, value, proof })
+    }
+
+    fn collect_proof_scan(&self, nibbles: &Nibbles) -> Vec<Bytes> {
+        let mut iter = self.subtree.matching_nodes_iter(nibbles);
+        let Some((first_path, first_node)) = iter.next() else {
+            return Vec::new();
+        };
+        let Some((second_path, second_node)) = iter.next() else {
+            return alloc::vec![first_node.clone()];
+        };
+
+        // Every matching key is a prefix of the 64-nibble keccak path `nibbles`, so distinct
+        // matching keys have unique lengths in `0..=64` and `path_a < path_b` iff
+        // `path_a.len() < path_b.len()`. Direct length-bucketing orders all matches in O(1)
+        // without allocating a temporary `Vec` or running a comparison sort.
+        let mut by_len: [Option<&Bytes>; 65] = [None; 65];
+        let mut count = 0usize;
+        let mut min_len = 65usize;
+        let mut max_len = 0usize;
+        for (path, node) in [(first_path, first_node), (second_path, second_node)] {
+            let len = path.len();
+            if let Some(slot) = by_len.get_mut(len) {
+                if slot.is_none() {
+                    count += 1;
+                    min_len = min_len.min(len);
+                    max_len = max_len.max(len);
+                }
+                *slot = Some(node);
+            }
+        }
+        for (path, node) in iter {
+            let len = path.len();
+            if let Some(slot) = by_len.get_mut(len) {
+                if slot.is_none() {
+                    count += 1;
+                    min_len = min_len.min(len);
+                    max_len = max_len.max(len);
+                }
+                *slot = Some(node);
+            }
+        }
+        let mut proof = Vec::with_capacity(count);
+        if count > 0 {
+            for node in by_len[min_len..=max_len].iter().flatten() {
+                proof.push((*node).clone());
+            }
+        }
+        proof
+    }
+
+    #[inline(never)]
+    fn collect_proof_direct(&self, nibbles: &Nibbles) -> Vec<Bytes> {
+        // `nibbles` is an unpacked 32-byte keccak hash (`len == 64`), so at most 65 prefix
+        // lengths (`0..=64`) can exist in `self.subtree`. Collecting `&Bytes` on the stack first
+        // lets us allocate the returned `Vec<Bytes>` with exact capacity (`len == capacity`),
+        // guaranteeing zero spare capacity, zero reallocations, and zero allocation when empty.
+        let mut matched: [Option<&Bytes>; 65] = [None; 65];
+        let mut count = 0usize;
+        for len in 0..=nibbles.len().min(64) {
+            if let Some(node) = self.subtree.get(&nibbles.slice(..len)) &&
+                let Some(slot) = matched.get_mut(count)
+            {
+                *slot = Some(node);
+                count += 1;
+            }
+        }
+        let mut proof = Vec::with_capacity(count);
+        for node in matched[..count].iter().flatten() {
+            proof.push((*node).clone());
+        }
+        proof
     }
 }
 
@@ -1390,6 +1470,142 @@ mod tests {
         assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::InputTooShort);
         targets.swap(0, 1);
         assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::UnexpectedString);
+    }
+
+    #[test]
+    fn storage_proof_small_and_large_subtree_equivalence_and_exact_capacity() {
+        let target_slot = B256::with_last_byte(0x42);
+        let target_nibbles = Nibbles::unpack(keccak256(target_slot));
+        let expected_val = U256::from(987_654_321u64);
+
+        let dummy_branch = Bytes::from(alloy_rlp::encode(TrieNode::Branch(
+            alloy_trie::nodes::BranchNode::new(vec![], TrieMask::default()),
+        )));
+
+        // Empty subtree fast path
+        let empty_mp = StorageMultiProof {
+            root: EMPTY_ROOT_HASH,
+            subtree: ProofNodes::default(),
+            branch_node_masks: BranchNodeMasksMap::default(),
+        };
+        let empty_sp = empty_mp.storage_proof(target_slot).unwrap();
+        assert!(empty_sp.proof.is_empty());
+        assert_eq!(empty_sp.proof.capacity(), 0);
+        assert_eq!(empty_sp.value, U256::ZERO);
+        assert_eq!(empty_sp.key, target_slot);
+        assert_eq!(empty_sp.nibbles, target_nibbles);
+
+        // Sweep depths 0, 2, 8, 24, and full 64-nibble leaf across threshold with clustered
+        // shared-prefix decoys (sharing 1, 2, 4, and 8 nibbles with the target).
+        for leaf_depth in [0usize, 2, 8, 24, 64] {
+            let leaf_node = TrieNode::Leaf(alloy_trie::nodes::LeafNode::new(
+                target_nibbles.slice(leaf_depth..),
+                alloy_rlp::encode(expected_val),
+            ));
+            let leaf_bytes = Bytes::from(alloy_rlp::encode(leaf_node));
+
+            for extra_nodes in [0usize, 1, 8, 64, 384, 385, 512, 1024] {
+                let mut map = alloy_primitives::map::HashMap::<Nibbles, Bytes>::default();
+                for depth in 0..leaf_depth {
+                    map.insert(target_nibbles.slice(..depth), dummy_branch.clone());
+                }
+                map.insert(target_nibbles.slice(..leaf_depth), leaf_bytes.clone());
+                for i in 0..extra_nodes {
+                    let h = keccak256((i as u64).to_le_bytes());
+                    let nib = Nibbles::unpack(h);
+                    // Half clustered decoys sharing 1, 2, 4, or 8 prefix nibbles with target
+                    let shared = match i % 8 {
+                        0 => 1,
+                        1 => 2,
+                        2 => 4,
+                        3 => 8,
+                        _ => 0,
+                    };
+                    if shared > 0 {
+                        let mut buf = [0u8; 64];
+                        for (k, slot) in buf.iter_mut().enumerate().take(shared) {
+                            *slot = target_nibbles.get(k).unwrap_or(0);
+                        }
+                        // Diverge immediately at position `shared`
+                        buf[shared] = target_nibbles.get(shared).unwrap_or(0) ^ 0x1;
+                        let total_len = (shared + 2 + (i % 6)).min(64);
+                        for (k, slot) in buf.iter_mut().enumerate().take(total_len).skip(shared + 1)
+                        {
+                            *slot = nib.get(k).unwrap_or(0);
+                        }
+                        let p = Nibbles::from_nibbles_unchecked(&buf[..total_len]);
+                        map.entry(p).or_insert_with(|| dummy_branch.clone());
+                    } else {
+                        let p = nib.slice(..2 + (i % 10));
+                        if !target_nibbles.starts_with(&p) {
+                            map.entry(p).or_insert_with(|| dummy_branch.clone());
+                        }
+                    }
+                }
+                let mp = StorageMultiProof {
+                    root: EMPTY_ROOT_HASH,
+                    subtree: ProofNodes::from_iter(map),
+                    branch_node_masks: BranchNodeMasksMap::default(),
+                };
+                let sp = mp.storage_proof(target_slot).unwrap();
+                let expected_proof: Vec<Bytes> = mp
+                    .subtree
+                    .matching_nodes_iter(&target_nibbles)
+                    .sorted_by(|a, b| a.0.cmp(b.0))
+                    .map(|(_, node)| node.clone())
+                    .collect();
+                assert_eq!(
+                    sp.proof, expected_proof,
+                    "proof mismatch at depth={leaf_depth} extra_nodes={extra_nodes}"
+                );
+                assert_eq!(
+                    sp.proof.capacity(),
+                    sp.proof.len(),
+                    "spare capacity leaked on hit at depth={leaf_depth} extra_nodes={extra_nodes}"
+                );
+                assert_eq!(sp.value, expected_val);
+                assert_eq!(sp.key, target_slot);
+                assert_eq!(sp.nibbles, target_nibbles);
+
+                // Missing slot (root-only match) returns identical proof with exact capacity
+                let missing_slot = B256::with_last_byte(0x99);
+                let missing_nibs = Nibbles::unpack(keccak256(missing_slot));
+                let sp_miss = mp.storage_proof(missing_slot).unwrap();
+                let expected_miss: Vec<Bytes> = mp
+                    .subtree
+                    .matching_nodes_iter(&missing_nibs)
+                    .sorted_by(|a, b| a.0.cmp(b.0))
+                    .map(|(_, node)| node.clone())
+                    .collect();
+                assert_eq!(sp_miss.proof, expected_miss);
+                assert_eq!(
+                    sp_miss.proof.capacity(),
+                    sp_miss.proof.len(),
+                    "spare capacity leaked on miss at depth={leaf_depth} extra_nodes={extra_nodes}"
+                );
+                assert_eq!(sp_miss.value, U256::ZERO);
+            }
+        }
+
+        // Large subtree with zero matching prefixes (even root absent) allocates 0 bytes
+        let mut no_root_map = alloy_primitives::map::HashMap::<Nibbles, Bytes>::default();
+        for i in 0..512usize {
+            let mut h = keccak256((i as u64).to_le_bytes());
+            h.0[0] ^= 0xf0;
+            if target_nibbles.starts_with(&Nibbles::unpack(h).slice(..4)) {
+                h.0[0] ^= 0x10;
+            }
+            no_root_map.insert(Nibbles::unpack(h).slice(..2 + (i % 10)), dummy_branch.clone());
+        }
+        let no_root_mp = StorageMultiProof {
+            root: EMPTY_ROOT_HASH,
+            subtree: ProofNodes::from_iter(no_root_map),
+            branch_node_masks: BranchNodeMasksMap::default(),
+        };
+        let sp_none = no_root_mp.storage_proof(target_slot).unwrap();
+        assert!(sp_none.proof.is_empty());
+        assert_eq!(sp_none.proof.capacity(), 0);
+        assert_eq!(sp_none.value, U256::ZERO);
     }
 
     fn decode_proof_nodes(nodes: ProofNodes) -> Vec<ProofTrieNode> {
