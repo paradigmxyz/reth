@@ -2,7 +2,7 @@
 
 use super::{cursor::Cursor, utils::*, TableDbis};
 use crate::{
-    metrics::{DatabaseEnvMetrics, Operation, TransactionMode, TransactionOutcome},
+    metrics::{DatabaseEnvMetrics, Instant, Operation, TransactionMode, TransactionOutcome},
     DatabaseError, Tables,
 };
 use reth_db_api::{
@@ -10,7 +10,6 @@ use reth_db_api::{
     transaction::{DbTx, DbTxMut},
 };
 use reth_libmdbx::{ffi::MDBX_dbi, CommitLatency, Transaction, TransactionKind, WriteFlags, RW};
-use reth_primitives_traits::FastInstant as Instant;
 use reth_storage_errors::db::{DatabaseWriteError, DatabaseWriteOperation};
 use std::{
     backtrace::Backtrace,
@@ -201,7 +200,7 @@ struct MetricsHandler<K: TransactionKind> {
     txn_id: u64,
     /// The time when transaction has started.
     ///
-    /// This is a TSC-backed [`reth_primitives_traits::FastInstant`] rather than
+    /// Outside simulation this is a TSC-backed [`reth_primitives_traits::FastInstant`] rather than
     /// [`std::time::Instant`] because
     /// [`MetricsHandler::log_backtrace_on_long_read_transaction`] reads it on every database
     /// operation.
@@ -533,8 +532,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        // Metrics use a host clock even when the transaction monitor uses virtual time.
-        metrics_handler.long_transaction_deadline = metrics_handler.start;
+        // Check the backtrace deadline on the same clock as the transaction timeout.
+        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
@@ -559,8 +558,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        // Metrics use a host clock even when the transaction monitor uses virtual time.
-        metrics_handler.long_transaction_deadline = metrics_handler.start;
+        // Check the backtrace deadline on the same clock as the transaction timeout.
+        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
