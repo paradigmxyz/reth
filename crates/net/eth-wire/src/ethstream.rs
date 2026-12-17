@@ -1097,6 +1097,34 @@ mod tests {
         handle.await.unwrap();
     }
 
+    #[reth_concurrency::test]
+    async fn non_status_message_in_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let handle = reth_concurrency::_async::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let fork_filter = ForkFilter::new(Head::default(), B256::ZERO, 0, Vec::new());
+            UnauthedEthStream::new(PassthroughCodec::default().framed(incoming))
+                .handshake::<EthNetworkPrimitives>(UnifiedStatus::default(), fork_filter)
+                .await
+        });
+
+        let outgoing = TcpStream::connect(local_addr).await.unwrap();
+        let msg = EthMessage::GetBlockBodies(RequestPair {
+            request_id: 1,
+            message: GetBlockBodies::default(),
+        });
+        // keep the client open until the handshake ends, so unread data doesn't reset the socket.
+        let mut client = PassthroughCodec::default().framed(outgoing);
+        client.send(encode(msg).freeze()).await.unwrap();
+
+        assert!(matches!(
+            handle.await.unwrap(),
+            Err(EthStreamError::EthHandshakeError(EthHandshakeError::NonStatusMessageInHandshake))
+        ));
+        drop(client);
+    }
+
     /// Encodes `msg` with its message id, as [`EthStreamInner::decode_message`] receives it.
     fn encode(msg: EthMessage<EthNetworkPrimitives>) -> BytesMut {
         alloy_rlp::encode(ProtocolMessage::from(msg)).as_slice().into()

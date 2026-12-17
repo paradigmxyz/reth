@@ -186,6 +186,7 @@ not (
     test(=ethstream::tests::ethstream_over_p2p) or
     test(=ethstream::tests::fail_handshake_on_high_td_bitlen) or
     test(=ethstream::tests::handshake_should_timeout) or
+    test(=ethstream::tests::non_status_message_in_handshake) or
     test(=ethstream::tests::pass_handshake_on_low_td_bitlen) or
     test(=ethstream::tests::status_message_after_handshake_triggers_disconnect) or
     test(=multiplex::tests::eth_satellite) or

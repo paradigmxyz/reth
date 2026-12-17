@@ -36,7 +36,8 @@ const MAX_DISTANCE: u64 = 256;
 
 /// A discv5 protocol message.
 ///
-/// Decoding borrows byte strings from the plaintext and allocates only for the records of NODES.
+/// Decoding borrows byte strings and the record list of NODES from the plaintext and does not
+/// allocate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     /// PING request, checks whether the recipient is alive.
@@ -70,8 +71,8 @@ pub enum Message<'a> {
         request_id: RequestId,
         /// Total number of NODES messages sent in response to the request.
         total: u8,
-        /// Node records. Decoding skips records that fail to decode or verify.
-        records: Cow<'a, [Enr<SecretKey>]>,
+        /// Node records, left undecoded by [`Message::decode`].
+        records: Records<'a>,
     },
     /// TALKREQ application-level request.
     TalkReq {
@@ -95,7 +96,8 @@ impl<'a> Message<'a> {
     /// Decodes a message plaintext: the message type byte followed by exactly one RLP list.
     ///
     /// Rejects unknown message types, non-canonical RLP, missing, extra or trailing data and
-    /// out-of-range fields.
+    /// out-of-range fields. The records of NODES are checked for their framing only, see
+    /// [`Records::Encoded`].
     pub fn decode(plaintext: &'a [u8]) -> Result<Self, MessageError> {
         let (&message_type, mut buf) = plaintext.split_first().ok_or(MessageError::Empty)?;
         if !(PING..=TALKRESP).contains(&message_type) {
@@ -131,11 +133,15 @@ impl<'a> Message<'a> {
                 }
                 Self::FindNode { request_id, distances }
             }
-            NODES => Self::Nodes {
-                request_id,
-                total: u8::decode(&mut payload)?,
-                records: Cow::Owned(decode_records(&mut payload)?),
-            },
+            NODES => {
+                let total = u8::decode(&mut payload)?;
+                let list = Header::decode_bytes(&mut payload, true)?;
+                let mut items = list;
+                while !items.is_empty() {
+                    split_item(&mut items)?;
+                }
+                Self::Nodes { request_id, total, records: Records::Encoded(list) }
+            }
             TALKREQ => Self::TalkReq {
                 request_id,
                 protocol: Header::decode_bytes(&mut payload, false)?,
@@ -186,10 +192,14 @@ impl<'a> Message<'a> {
             }
             Self::Nodes { total, records, .. } => {
                 total.encode(out);
-                let payload_length = records.iter().map(Encodable::length).sum();
-                Header { list: true, payload_length }.encode(out);
-                for record in records.iter() {
-                    record.encode(out);
+                Header { list: true, payload_length: records.payload_length() }.encode(out);
+                match records {
+                    Records::Decoded(records) => {
+                        for record in records.iter() {
+                            record.encode(out);
+                        }
+                    }
+                    Records::Encoded(list) => out.extend_from_slice(list),
                 }
             }
             Self::TalkReq { protocol, request, .. } => {
@@ -236,7 +246,7 @@ impl<'a> Message<'a> {
                 alloy_rlp::length_of_length(payload_length) + payload_length
             }
             Self::Nodes { total, records, .. } => {
-                let payload_length: usize = records.iter().map(Encodable::length).sum();
+                let payload_length = records.payload_length();
                 total.length() + alloy_rlp::length_of_length(payload_length) + payload_length
             }
             Self::TalkReq { protocol, request, .. } => protocol.length() + request.length(),
@@ -358,6 +368,55 @@ impl fmt::Debug for Distances {
     }
 }
 
+/// The node records of a NODES message.
+///
+/// Decoding a record verifies its signature, so [`Message::decode`] leaves the records of a
+/// received message encoded, and [`Records::into_decoded`] decodes them once the message is known
+/// to answer a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Records<'a> {
+    /// Decoded records, those of a message to send.
+    Decoded(Cow<'a, [Enr<SecretKey>]>),
+    /// Payload of the RLP list of records of a received message.
+    ///
+    /// [`Message::decode`] checks everything about a NODES message but its records: the request
+    /// id, `total`, the RLP header of the record list and of every item in it, and that nothing
+    /// trails the list. Whether an item is a record with a valid signature is left to
+    /// [`Records::into_decoded`].
+    Encoded(&'a [u8]),
+}
+
+impl<'a> Records<'a> {
+    /// Returns the decoded records, skipping the items of an encoded list that fail to decode as
+    /// a record or to verify.
+    ///
+    /// Costs up to one signature check per item of an encoded list.
+    pub fn into_decoded(self) -> Cow<'a, [Enr<SecretKey>]> {
+        match self {
+            Self::Decoded(records) => records,
+            Self::Encoded(mut list) => {
+                let mut records = Vec::new();
+                while !list.is_empty() {
+                    // Fails only for a list that `Message::decode` rejects.
+                    let Ok(item) = split_item(&mut list) else { break };
+                    if let Ok(record) = alloy_rlp::decode_exact(item) {
+                        records.push(record);
+                    }
+                }
+                Cow::Owned(records)
+            }
+        }
+    }
+
+    /// Returns the payload length of the RLP list of records.
+    fn payload_length(&self) -> usize {
+        match self {
+            Self::Decoded(records) => records.iter().map(Encodable::length).sum(),
+            Self::Encoded(list) => list.len(),
+        }
+    }
+}
+
 /// Errors of message decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MessageError {
@@ -402,22 +461,14 @@ fn decode_ip(buf: &mut &[u8]) -> Result<IpAddr, MessageError> {
     }
 }
 
-/// Decodes the RLP list of node records, skipping well-formed RLP items that are not valid
-/// records.
-fn decode_records(buf: &mut &[u8]) -> Result<Vec<Enr<SecretKey>>, MessageError> {
-    let mut list = Header::decode_bytes(buf, true)?;
-    let mut records = Vec::new();
-    while !list.is_empty() {
-        let item = list;
-        let header = Header::decode(&mut list)?;
-        let item_len = item.len() - list.len() + header.payload_length;
-        // `Header::decode` checked that the payload fits the remaining list.
-        list = &list[header.payload_length..];
-        if let Ok(record) = alloy_rlp::decode_exact(&item[..item_len]) {
-            records.push(record);
-        }
-    }
-    Ok(records)
+/// Splits the first RLP item, header included, off `list`.
+fn split_item<'a>(list: &mut &'a [u8]) -> Result<&'a [u8], alloy_rlp::Error> {
+    let item = *list;
+    let header = Header::decode(list)?;
+    let item_len = item.len() - list.len() + header.payload_length;
+    // `Header::decode` checked that the payload fits the remaining list.
+    *list = &list[header.payload_length..];
+    Ok(&item[..item_len])
 }
 
 #[cfg(test)]
@@ -490,7 +541,7 @@ pub(crate) mod tests {
                 .prop_map(|(request_id, total, records)| Message::Nodes {
                     request_id,
                     total,
-                    records: Cow::Owned(records),
+                    records: Records::Decoded(Cow::Owned(records)),
                 }),
             (arb_request_id(), slice.clone(), slice.clone()).prop_map(
                 |(request_id, protocol, request)| Message::TalkReq {
@@ -510,6 +561,28 @@ pub(crate) mod tests {
         out
     }
 
+    /// Returns the message with the records of NODES decoded, as the message that was encoded
+    /// holds them.
+    pub(crate) fn with_decoded_records(message: Message<'_>) -> Message<'_> {
+        match message {
+            Message::Nodes { request_id, total, records } => Message::Nodes {
+                request_id,
+                total,
+                records: Records::Decoded(records.into_decoded()),
+            },
+            message => message,
+        }
+    }
+
+    /// Returns the encoding of `record` with a flipped bit in its last entry, which invalidates
+    /// the signature.
+    fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
+        let mut encoded = alloy_rlp::encode(record);
+        let last = encoded.len() - 1;
+        encoded[last] ^= 1;
+        encoded
+    }
+
     static TALK_BYTES: [u8; 200] = [0x42; 200];
 
     proptest! {
@@ -517,7 +590,11 @@ pub(crate) mod tests {
         fn message_round_trip(message in arb_message(&TALK_BYTES)) {
             let encoded = encode(&message);
             prop_assert_eq!(encoded.len(), message.encoded_len());
-            prop_assert_eq!(Message::decode(&encoded).unwrap(), message);
+            let decoded = Message::decode(&encoded).unwrap();
+            // The undecoded records of NODES are encoded as they arrived.
+            prop_assert_eq!(decoded.encoded_len(), encoded.len());
+            prop_assert_eq!(&encode(&decoded), &encoded);
+            prop_assert_eq!(with_decoded_records(decoded), message);
         }
 
         #[test]
@@ -708,10 +785,7 @@ pub(crate) mod tests {
     #[test]
     fn nodes_skips_invalid_records() {
         let valid = RECORDS[0].clone();
-        let mut tampered = alloy_rlp::encode(&RECORDS[1]);
-        // Flip a byte of the udp port, the last entry, invalidating the signature.
-        let last = tampered.len() - 1;
-        tampered[last] ^= 1;
+        let tampered = tampered(&RECORDS[1]);
         let items: [&[u8]; 4] = [&tampered, &hex!("c0"), &hex!("8180"), &alloy_rlp::encode(&valid)];
 
         let mut encoded = vec![NODES];
@@ -725,11 +799,11 @@ pub(crate) mod tests {
             encoded.extend_from_slice(item);
         }
         assert_eq!(
-            Message::decode(&encoded).unwrap(),
+            with_decoded_records(Message::decode(&encoded).unwrap()),
             Message::Nodes {
                 request_id: RequestId::default(),
                 total: 2,
-                records: Cow::Owned(vec![valid]),
+                records: Records::Decoded(Cow::Owned(vec![valid])),
             }
         );
 
@@ -739,6 +813,61 @@ pub(crate) mod tests {
             Message::decode(&encoded),
             Err(MessageError::Rlp(alloy_rlp::Error::InputTooShort))
         );
+    }
+
+    #[test]
+    fn nodes_records_stay_encoded() {
+        // Decoding the records would drop the tampered one and verify the other.
+        let list = [tampered(&RECORDS[0]), alloy_rlp::encode(&RECORDS[1])].concat();
+        let message = Message::Nodes {
+            request_id: RequestId::random(),
+            total: 1,
+            records: Records::Encoded(&list),
+        };
+        let encoded = encode(&message);
+        assert_eq!(encoded.len(), message.encoded_len());
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+
+        let Message::Nodes { records, .. } = message else { unreachable!() };
+        assert_eq!(records.into_decoded(), vec![RECORDS[1].clone()]);
+    }
+
+    #[test]
+    fn nodes_framing_is_checked_without_decoding_records() {
+        let nodes = |fields: &[u8]| {
+            let mut encoded = vec![NODES];
+            Header { list: true, payload_length: fields.len() }.encode(&mut encoded);
+            encoded.extend_from_slice(fields);
+            encoded
+        };
+        // Request id, `total` 1 and a record list of two items that are not records.
+        assert_eq!(
+            Message::decode(&nodes(&hex!("8001c2c080"))).unwrap(),
+            Message::Nodes {
+                request_id: RequestId::default(),
+                total: 1,
+                records: Records::Encoded(&hex!("c080")),
+            }
+        );
+        // The record list is a byte string.
+        assert_eq!(
+            Message::decode(&nodes(&hex!("800182c080"))),
+            Err(MessageError::Rlp(alloy_rlp::Error::UnexpectedString))
+        );
+        // The second item is a non-canonical single byte.
+        assert_eq!(
+            Message::decode(&nodes(&hex!("8001c3c08105"))),
+            Err(MessageError::Rlp(alloy_rlp::Error::NonCanonicalSingleByte))
+        );
+        // A byte trails the record list.
+        assert_eq!(
+            Message::decode(&nodes(&hex!("8001c2c08080"))),
+            Err(MessageError::TrailingBytes)
+        );
+
+        // A hand-built list that `Message::decode` rejects ends at its malformed item.
+        let list = [alloy_rlp::encode(&RECORDS[0]), hex!("c201").to_vec()].concat();
+        assert_eq!(Records::Encoded(&list).into_decoded(), vec![RECORDS[0].clone()]);
     }
 
     #[test]
