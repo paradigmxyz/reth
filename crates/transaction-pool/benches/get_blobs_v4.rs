@@ -11,7 +11,9 @@ use alloy_eips::{
 };
 use alloy_primitives::B256;
 use criterion::{criterion_group, criterion_main, Criterion};
-use reth_transaction_pool::blobstore::{BlobStore, DiskFileBlobStore, DiskFileBlobStoreConfig};
+use reth_transaction_pool::blobstore::{
+    BlobStore, DiskFileBlobStore, DiskFileBlobStoreConfig, PooledBlobSidecar,
+};
 
 // Blobs per tx of the block, 21 in all.
 const TX_BLOBS: [usize; 4] = [6, 6, 6, 3];
@@ -55,19 +57,29 @@ fn get_blobs_v4(c: &mut Criterion) {
     for (mask_name, mask) in
         [("custody8", custody()), ("data", BlobCellMask::DATA_COLUMNS), ("all", BlobCellMask::ALL)]
     {
-        // Full sidecars held in the in-memory cache, and only on disk.
+        // Full sidecars held in the in-memory cache, and only on disk, inserted as validation
+        // passes them with their cells, or without, as a miss.
         for (store_name, cached) in [("full_cached", 100), ("full_disk", 0)] {
-            let dir = tempfile::tempdir().unwrap();
-            let config = DiskFileBlobStoreConfig::default().with_max_cached_entries(cached);
-            let store = DiskFileBlobStore::open(dir.path(), config).unwrap();
-            for (tx, sidecar) in &block {
-                store
-                    .insert(*tx, BlobTransactionSidecarVariant::Eip7594(sidecar.clone()).into())
-                    .unwrap();
+            for seeded in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = DiskFileBlobStoreConfig::default().with_max_cached_entries(cached);
+                let store = DiskFileBlobStore::open(dir.path(), config).unwrap();
+                for (tx, sidecar) in &block {
+                    let pooled = if seeded {
+                        PooledBlobSidecar::with_computed_cells(
+                            sidecar.clone(),
+                            sidecar.compute_cells().unwrap(),
+                        )
+                    } else {
+                        BlobTransactionSidecarVariant::Eip7594(sidecar.clone()).into()
+                    };
+                    store.insert(*tx, pooled).unwrap();
+                }
+                let kind = if seeded { "seeded" } else { "miss" };
+                group.bench_function(format!("{store_name}_{kind}/{mask_name}"), |b| {
+                    b.iter(|| store.get_by_versioned_hashes_v4(&hashes, mask).unwrap())
+                });
             }
-            group.bench_function(format!("{store_name}/{mask_name}"), |b| {
-                b.iter(|| store.get_by_versioned_hashes_v4(&hashes, mask).unwrap())
-            });
         }
 
         // Cells kept by a node with the custody columns, and with every data column.

@@ -169,6 +169,15 @@ impl PooledBlobSidecar {
         self.cells = None;
     }
 
+    /// Creates a full sidecar with every cell its validation computed, as the validator passes it
+    /// to the blob store.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_computed_cells(sidecar: BlobTransactionSidecarEip7594, cells: Vec<Cell>) -> Self {
+        let mut pooled = Self::from(BlobTransactionSidecarVariant::Eip7594(sidecar));
+        pooled.set_computed_cells(cells);
+        pooled
+    }
+
     // Keeps every cell of the full sidecar, as computed by its validation.
     pub(crate) fn set_computed_cells(&mut self, cells: Vec<Cell>) {
         self.computed_cells = Some(cells.into());
