@@ -343,7 +343,11 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
                         EthVersion::Eth72
                     }
             }
-            _ => true,
+            Self::GetBlockHeaders { .. } |
+            Self::GetBlockBodies { .. } |
+            Self::GetPooledTransactions { .. } |
+            Self::GetNodeData { .. } |
+            Self::GetSnap { .. } => true,
         }
     }
 
