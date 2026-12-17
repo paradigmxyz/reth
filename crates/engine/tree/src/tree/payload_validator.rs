@@ -1905,6 +1905,17 @@ pub trait EngineValidator<
     /// This may also be called when a forkchoice update reaffirms the existing head.
     fn on_canonical_head_changed(&self, _hash: B256, _state: &EngineApiTreeState<N>) {}
 
+    /// Notifies the validator's [`StateRootStrategy`] that `block_hash` at `block_number` has been
+    /// committed as the new canonical head.
+    fn on_canonical_commit(&self, _block_hash: B256, _block_number: u64) {}
+
+    /// Notifies the validator's [`StateRootStrategy`] that the canonical chain has reorganized
+    /// back to `ancestor_hash`.
+    fn on_reorg(&self, _ancestor_hash: B256) {}
+
+    /// Notifies the validator's [`StateRootStrategy`] that `block_number` has been finalized.
+    fn on_finalized(&self, _block_number: u64) {}
+
     /// Prepares the resources loaned to a payload builder job.
     ///
     /// `timestamp` is taken from the payload attributes.
@@ -1986,6 +1997,18 @@ where
             LazyHashedPostState::ready(block.hashed_state),
             block.trie_updates,
         ))
+    }
+
+    fn on_canonical_commit(&self, block_hash: B256, block_number: u64) {
+        self.state_root_strategy.on_canonical_commit(block_hash, block_number);
+    }
+
+    fn on_reorg(&self, ancestor_hash: B256) {
+        self.state_root_strategy.on_reorg(ancestor_hash);
+    }
+
+    fn on_finalized(&self, block_number: u64) {
+        self.state_root_strategy.on_finalized(block_number);
     }
 
     fn on_canonical_head_changed(&self, hash: B256, state: &EngineApiTreeState<N>) {

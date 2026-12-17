@@ -3772,6 +3772,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "evmdb-disk"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-io",
+ "tempodb-pages",
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "evmdb-trie"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+]
+
+[[package]]
 name = "example-beacon-api-sidecar-fetcher"
 version = "0.1.0"
 dependencies = [
@@ -7829,6 +7849,7 @@ dependencies = [
  "reth-ethereum-primitives",
  "reth-etl",
  "reth-evm",
+ "reth-evmdb",
  "reth-exex",
  "reth-fs-util",
  "reth-net-nat",
@@ -8093,6 +8114,7 @@ dependencies = [
  "reth-trie-common",
  "roaring",
  "serde",
+ "serde_json",
  "test-fuzz",
  "tracing",
 ]
@@ -8890,6 +8912,44 @@ dependencies = [
  "reth-testing-utils",
  "reth-trie-common",
  "secp256k1 0.33.1",
+]
+
+[[package]]
+name = "reth-evmdb"
+version = "2.12.1"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "evm2",
+ "evmdb-disk",
+ "evmdb-trie",
+ "metrics",
+ "parking_lot",
+ "reth-concurrency",
+ "reth-db",
+ "reth-db-api",
+ "reth-engine-tree",
+ "reth-errors",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-evm-ethereum",
+ "reth-execution-types",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-stages-types",
+ "reth-static-file-types",
+ "reth-storage-api",
+ "reth-trie",
+ "reth-trie-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tempodb-primitives",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -12216,6 +12276,35 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tempodb-io"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-pages"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-primitives"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+
+[[package]]
+name = "tempodb-r3"
+version = "0.1.0"
+source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
+dependencies = [
+ "tempodb-primitives",
 ]
 
 [[package]]

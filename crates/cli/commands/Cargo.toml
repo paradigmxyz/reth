@@ -29,6 +29,7 @@ reth-era.workspace = true
 reth-era-downloader.workspace = true
 reth-era-utils.workspace = true
 reth-etl.workspace = true
+reth-evmdb.workspace = true
 reth-evm.workspace = true
 reth-exex.workspace = true
 reth-fs-util.workspace = true
@@ -41,7 +42,7 @@ reth-node-builder.workspace = true
 reth-node-core.workspace = true
 reth-node-events.workspace = true
 reth-node-metrics.workspace = true
-reth-ethereum-primitives = { workspace = true, optional = true }
+reth-ethereum-primitives = { workspace = true, features = ["reth-codec"] }
 reth-provider.workspace = true
 reth-prune.workspace = true
 reth-prune-types.workspace = true
@@ -104,6 +105,7 @@ proptest-arbitrary-interop = { workspace = true, optional = true }
 
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
+reth-trie = { workspace = true, features = ["test-utils"] }
 reth-ethereum-cli.workspace = true
 reth-node-ethereum.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
