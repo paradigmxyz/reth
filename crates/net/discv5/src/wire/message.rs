@@ -576,7 +576,7 @@ pub(crate) mod tests {
 
     /// Returns the encoding of `record` with a flipped bit in its last entry, which invalidates
     /// the signature.
-    fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
+    pub(crate) fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
         let mut encoded = alloy_rlp::encode(record);
         let last = encoded.len() - 1;
         encoded[last] ^= 1;
@@ -606,7 +606,7 @@ pub(crate) mod tests {
 
         #[test]
         fn decode_arbitrary_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..1300)) {
-            let _ = Message::decode(&bytes);
+            let _ = Message::decode(&bytes).map(with_decoded_records);
         }
 
         #[test]
@@ -619,10 +619,10 @@ pub(crate) mod tests {
             let mut encoded = encode(&message);
             let i = index.index(encoded.len());
             encoded[i] ^= 1 << bit;
-            let _ = Message::decode(&encoded);
-            let _ = Message::decode(&encoded[..cut.index(encoded.len())]);
+            let _ = Message::decode(&encoded).map(with_decoded_records);
+            let _ = Message::decode(&encoded[..cut.index(encoded.len())]).map(with_decoded_records);
             encoded.push(0x80);
-            let _ = Message::decode(&encoded);
+            let _ = Message::decode(&encoded).map(with_decoded_records);
         }
     }
 

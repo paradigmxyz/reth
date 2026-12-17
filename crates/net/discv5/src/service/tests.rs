@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     config::{ListenConfig, DEFAULT_AUTO_NAT_LISTEN_DURATION},
-    wire::{MASKING_IV_SIZE, MAX_PACKET_SIZE, STATIC_HEADER_SIZE},
+    wire::{message::tests::tampered, MASKING_IV_SIZE, MAX_PACKET_SIZE, STATIC_HEADER_SIZE},
 };
 use alloy_primitives::Bytes;
 use proptest::prelude::*;
@@ -558,6 +558,27 @@ fn dual_stack_net_with_unproven_node_and_full_cap() -> (Net, NodeId, SocketAddr,
     (net, id, v4, v6)
 }
 
+/// Returns a net of two dual-stack nodes, node 1's id, the record of node 1 that node 0's table
+/// holds as a connected member, and node 1's IPv4 and IPv6 sockets. That record has only the IPv4
+/// socket. Node 1's own record is newer and prefers its IPv6 socket.
+fn dual_stack_net_with_outdated_member() -> (Net, NodeId, Enr<SecretKey>, SocketAddr, SocketAddr) {
+    let net = Net::with_nodes(vec![TestNode::dual_stack(30001), TestNode::dual_stack(30002)]);
+    let id = net.nodes[1].id();
+    let (v4, v6) = (net.nodes[1].addr, net.nodes[1].addr6.unwrap());
+    // Node 1 holds node 0 already, so it does not ping node 0 back.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+
+    let key = net.nodes[1].key;
+    let old = record_at(&key, v4);
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    assert!(old.seq() < net.nodes[1].enr().seq());
+    assert_eq!(
+        net.nodes[0].insert(old.clone(), ConnectionState::Connected),
+        InsertResult::Inserted
+    );
+    (net, id, old, v4, v6)
+}
+
 /// Returns a node on `socket` whose node id is at log2 `distance` from `local`.
 fn node_at(local: NodeId, distance: u64, socket: SocketAddr) -> TestNode {
     let key = key_at_distance(local, distance);
@@ -601,15 +622,6 @@ fn assert_subnet_limits(node: &TestNode) {
         assert!(in_bucket.values().all(|n| *n <= MAX_NODES_PER_SUBNET_BUCKET), "{in_bucket:?}");
     }
     assert!(table.values().all(|n| *n <= MAX_NODES_PER_SUBNET_TABLE), "{table:?}");
-}
-
-/// Returns the encoding of `record` with a flipped bit in its last entry, the UDP port, which
-/// invalidates the signature.
-fn tampered(record: &Enr<SecretKey>) -> Vec<u8> {
-    let mut encoded = alloy_rlp::encode(record);
-    let last = encoded.len() - 1;
-    encoded[last] ^= 1;
-    encoded
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1399,6 +1411,50 @@ fn solicited_nodes_skip_invalid_records() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn nodes_for_a_full_request_are_counted() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    // Hold node 1's own response back.
+    net.unreachable.insert(net.nodes[0].addr);
+    let contact = Contact::from_enr(IpMode::Ip4, net.nodes[1].enr()).unwrap();
+    net.nodes[0].service.start_request(
+        net.now,
+        contact,
+        RequestKind::find_node(Distances::new([256]).unwrap(), FindNodePurpose::Refresh),
+    );
+    net.run();
+    net.unreachable.clear();
+    let request_id = *net.nodes[0].service.requests.keys().next().unwrap();
+
+    let records = (0..=QUERY_RESULTS as u16)
+        .map(|i| {
+            let key = key_at_distance(net.nodes[1].id(), 256);
+            record_at(&key, SocketAddr::from((Ipv4Addr::LOCALHOST, 30003 + i)))
+        })
+        .collect::<Vec<_>>();
+    let (wanted, surplus) = records.split_at(QUERY_RESULTS);
+    let key = session_key(&net, 0);
+    // Two messages fill the request, the third arrives when it is full.
+    for chunk in wanted.chunks(QUERY_RESULTS / 2).chain(iter::once(surplus)) {
+        net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 4, chunk));
+        net.run();
+    }
+    let RequestKind::FindNode { responses, total, records, .. } =
+        &net.nodes[0].service.requests[&request_id].kind
+    else {
+        panic!("expected FINDNODE")
+    };
+    assert_eq!((*responses, *total), (3, 4));
+    assert_eq!(records, wanted);
+
+    // It still counts towards `total`: the fourth message completes the request.
+    net.nodes[1].service.send_message(net.now, key, &nodes_message(request_id, 4, &[]));
+    net.run();
+    assert!(net.nodes[0].service.requests.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn uncontactable_nodes_are_never_contacted() {
     let mut net = Net::new(3);
     net.connect(0, 1);
@@ -1619,16 +1675,23 @@ fn dual_stack_proof_ping_after_a_record_refresh_is_capped() {
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn dual_stack_member_answering_on_its_table_socket_is_connected_again() {
-    let (mut net, id, v4, _) = dual_stack_net_with_unproven_node_and_full_cap();
-    // The table holds an older record of node 1 with only its IPv4 socket, and lost a ping to it.
-    let old = record_at(&net.nodes[1].key, v4);
-    assert_eq!(
-        net.nodes[0].insert(old.clone(), ConnectionState::Disconnected),
-        InsertResult::Inserted
+    let (mut net, id, old, _, v6) = dual_stack_net_with_outdated_member();
+    // The IPv4 session now holds the newer record of node 1, but the ping to the IPv6 socket it
+    // prefers is lost.
+    net.unreachable.insert(v6);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    net.advance(REQUEST_TIMEOUT);
+    fill_proof_pings(&mut net, 0);
+    let _ = net.nodes[0].service.shared.kbuckets.write().update_node_status(
+        &kbucket_key(id),
+        ConnectionState::Disconnected,
+        None,
     );
 
     // Node 1 answers where the table sends its requests, so it is connected again without the
     // proof ping to the socket its newer record prefers, which the full cap drops.
+    net.unreachable.remove(&v6);
     net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
     net.run();
     assert!(net.nodes[0].table_status(id).unwrap().is_connected());
@@ -1726,6 +1789,110 @@ fn dual_stack_incoming_node_stays_incoming_after_a_record_request() {
     assert_eq!(record.try_recv().unwrap().unwrap(), net.nodes[0].enr());
     let status = net.nodes[1].table_status(id).unwrap();
     assert!(status.is_connected() && status.is_incoming());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_member_moves_to_the_socket_its_newer_record_prefers() {
+    let (mut net, id, _, _, v6) = dual_stack_net_with_outdated_member();
+
+    // Node 1 answers on IPv4 and reports its newer record. Node 0 fetches it and pings the IPv6
+    // socket it prefers, where node 1 answers too.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert_eq!(net.nodes[0].table_record(id), Some(net.nodes[1].enr()));
+    let status = net.nodes[0].table_status(id).unwrap();
+    assert!(status.is_connected() && !status.is_incoming());
+    assert!(net.nodes[0].service.sessions.peek(&(id, v6)).is_some());
+
+    // Requests of the table go to the new socket now.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert_eq!(net.log.last().unwrap().from, v6);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_disconnected_member_moves_after_answering_on_its_table_socket() {
+    let (mut net, id, old, _, v6) = dual_stack_net_with_outdated_member();
+
+    // The IPv4 session now holds the newer record, but the ping to the socket it prefers is lost.
+    net.unreachable.insert(v6);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    net.advance(REQUEST_TIMEOUT);
+    assert_eq!(net.nodes[0].table_record(id), Some(old));
+
+    // The member is disconnected, and answers on the socket the table contacts it on again.
+    let _ = net.nodes[0].service.shared.kbuckets.write().update_node_status(
+        &kbucket_key(id),
+        ConnectionState::Disconnected,
+        None,
+    );
+    net.unreachable.remove(&v6);
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+    assert_eq!(net.nodes[0].table_record(id), Some(net.nodes[1].enr()));
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_member_keeps_its_record_while_its_preferred_socket_is_silent() {
+    let (mut net, id, old, _, v6) = dual_stack_net_with_outdated_member();
+    net.unreachable.insert(v6);
+
+    // Each answered request costs one ping to the silent socket, and the lost ping neither
+    // disconnects the member nor changes its record.
+    for pings in 1..=2 {
+        net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+        net.run();
+        assert_eq!(net.log.iter().filter(|sent| sent.to == v6).count(), pings);
+        net.advance(REQUEST_TIMEOUT);
+        assert_eq!(net.log.iter().filter(|sent| sent.to == v6).count(), pings);
+        assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+        assert_eq!(net.nodes[0].table_record(id), Some(old.clone()));
+    }
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_older_record_does_not_replace_the_table_record() {
+    let (mut net, id, old, v4, v6) = dual_stack_net_with_outdated_member();
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    let current = net.nodes[1].enr();
+    assert_eq!(net.nodes[0].table_record(id), Some(current.clone()));
+
+    // Node 0 loses its IPv4 session and pings the older record, as it would after a lookup
+    // returned it. Nothing else can move the member now.
+    net.nodes[0].service.sessions.remove(&(id, v4));
+    net.unreachable.insert(v6);
+    let (callback, mut pong) = oneshot::channel();
+    net.command(0, Command::Ping { enr: old, callback: Some(callback) });
+    let _ = pong.try_recv().unwrap().unwrap();
+    assert_eq!(net.nodes[0].table_record(id), Some(current));
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn dual_stack_member_with_a_record_of_the_same_seq_is_not_pinged_on_its_other_socket() {
+    let (mut net, id, _, v6) = dual_stack_net_with_unproven_node();
+    // The IPv4 session of node 0 holds node 1's full record, which has the same seq.
+    let old = record_at(&net.nodes[1].key, net.nodes[1].addr);
+    assert_eq!(old.seq(), net.nodes[1].enr().seq());
+    assert_eq!(
+        net.nodes[0].insert(old.clone(), ConnectionState::Disconnected),
+        InsertResult::Inserted
+    );
+    let before = net.log.iter().filter(|sent| sent.to == v6).count();
+
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert!(net.nodes[0].table_status(id).unwrap().is_connected());
+    assert_eq!(net.nodes[0].table_record(id), Some(old));
+    assert_eq!(net.log.iter().filter(|sent| sent.to == v6).count(), before);
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1892,6 +2059,31 @@ fn record_refresh_is_requested_once_per_node() {
     assert_eq!(refreshes(&net), 3);
     assert_eq!(net.nodes[1].table_record(net.nodes[0].id()), Some(net.nodes[0].enr()));
     assert!(net.nodes[1].service.refreshing.is_empty());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn member_record_from_a_handshake_replaces_the_table_record() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let b = net.nodes[1].id();
+    let old = net.nodes[1].enr();
+    let key = net.nodes[1].key;
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+
+    // Node 1 lost its session. Node 0 challenges its ping with the old seq, so the handshake
+    // carries the newer record, which reaches the session of node 0 only.
+    let session = session_key(&net, 0);
+    net.nodes[1].service.sessions.remove(&session);
+    let _ = net.ping(1, 0).try_recv().unwrap().unwrap();
+    assert!(!net.labels(0, 1).contains(&"FINDNODE"));
+    assert_eq!(net.nodes[0].table_record(b), Some(old));
+
+    // The next request node 1 answers on that session replaces the table's record.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(b));
+    net.run();
+    assert!(net.nodes[0].table_status(b).unwrap().is_connected());
+    assert_eq!(net.nodes[0].table_record(b), Some(net.nodes[1].enr()));
 }
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -2633,6 +2825,41 @@ fn disconnected_member_proven_in_full_subnet_is_removed() {
     net.nodes[1].move_to(v4([8, 8, 8, 1]));
     let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
     assert!(net.nodes[0].table_status(member).is_none());
+    assert_subnet_limits(&net.nodes[0]);
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn member_moving_to_its_preferred_socket_in_a_full_subnet_is_removed() {
+    let mut net = Net::with_nodes(vec![TestNode::dual_stack(30001)]);
+    let local = net.nodes[0].id();
+    let key = key_at_distance(local, 256);
+    let (ip4, ip6) = (Ipv4Addr::new(8, 8, 9, 1), Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1));
+    let enr = Enr::builder().ip4(ip4).udp4(30303).ip6(ip6).udp6(30303).build(&key).unwrap();
+    let listen_config =
+        ListenConfig::DualStack { ipv4: ip4, ipv4_port: 30303, ipv6: ip6, ipv6_port: 30303 };
+    let (socket4, socket6) = (SocketAddr::from((ip4, 30303)), SocketAddr::from((ip6, 30303)));
+    net.nodes.push(TestNode::build(key, enr, socket4, Some(socket6), listen_config, false));
+    let id = net.nodes[1].id();
+    // Node 1 holds node 0 already, so it does not ping node 0 back.
+    net.nodes[1].insert_connected(net.nodes[0].enr());
+    let old = record_at(&key, socket4);
+    net.nodes[1].service.shared.local_enr.write().insert("x", &[1u8], &key).unwrap();
+    assert!(old.seq() < net.nodes[1].enr().seq());
+
+    // Node 0's table holds the older record, and the bucket's share of node 1's IPv6 subnet is
+    // taken by two other members.
+    assert_eq!(net.nodes[0].insert(old, ConnectionState::Connected), InsertResult::Inserted);
+    for ip in ["2001:db8:1::2", "2001:db8:1::3"] {
+        let enr = record_at(&key_at_distance(local, 256), v6(ip));
+        assert_eq!(net.nodes[0].insert(enr, ConnectionState::Connected), InsertResult::Inserted);
+    }
+
+    // Node 1 proved the socket its newer record prefers, but the bucket's share of that subnet is
+    // taken, so it is removed like any member whose new record moved it into a full subnet.
+    net.nodes[0].service.ping_member(net.now, &kbucket_key(id));
+    net.run();
+    assert!(net.nodes[0].table_status(id).is_none());
     assert_subnet_limits(&net.nodes[0]);
 }
 
