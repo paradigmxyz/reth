@@ -1533,21 +1533,16 @@ mod tests {
 
     #[test]
     fn decode_with_memory_budget_charges_inline_size() {
-        // A legacy transaction with a one byte signature and no payload, 13 bytes on the wire.
-        let tx = TransactionSigned::decode(
-            &mut [0xcc, 0x80, 0x80, 0x83, 0x0f, 0x42, 0x40, 0x80, 0x80, 0x80, 0x1b, 0x01, 0x01]
-                .as_slice(),
-        )
-        .unwrap();
-        assert!(tx.size() < size_of::<TransactionSigned>());
+        // An empty `Vec` reports no memory, below its inline size, like types that only count the
+        // active variant.
+        let tx = Vec::<u64>::new();
+        assert!(tx.size() < size_of::<Vec<u64>>());
 
-        let budget = 4 * size_of::<TransactionSigned>() + 1;
+        let budget = 4 * size_of::<Vec<u64>>() + 1;
         let encoded = encoded(&Transactions(vec![tx; 16]));
-        let decoded = Transactions::<TransactionSigned>::decode_with_memory_budget(
-            &mut encoded.as_slice(),
-            budget,
-        )
-        .unwrap();
-        assert_eq!(decoded.0.len(), budget / size_of::<TransactionSigned>());
+        let decoded =
+            Transactions::<Vec<u64>>::decode_with_memory_budget(&mut encoded.as_slice(), budget)
+                .unwrap();
+        assert_eq!(decoded.0.len(), budget / size_of::<Vec<u64>>());
     }
 }
