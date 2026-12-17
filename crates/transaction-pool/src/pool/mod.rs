@@ -625,11 +625,10 @@ where
         let outcome = {
             let mut pool = self.pool.write();
             let previous = pool.block_info();
-            // Reorgs and gaps may omit dependencies; a changed gas limit affects every frame.
+            // Reorgs and gaps may omit dependencies.
             let full_revalidation = update_kind == PoolUpdateKind::Reorg ||
                 previous.last_seen_block_number.checked_add(1) != Some(new_tip.number()) ||
-                new_tip.parent_hash() != previous.last_seen_block_hash ||
-                previous.block_gas_limit != block_info.block_gas_limit;
+                new_tip.parent_hash() != previous.last_seen_block_hash;
             let affected = pool.frame_transactions_for_update(
                 &dependencies,
                 state,
@@ -2746,8 +2745,8 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn canonical_frame_update_revalidates_reorgs_gaps_and_gas_limit_changes() {
-        for mode in 0..4 {
+    fn canonical_frame_update_revalidates_reorgs_and_gaps() {
+        for mode in 0..6 {
             let pool = PoolInner::new(
                 FrameRevalidationValidator::default(),
                 CoinbaseTipOrdering::default(),
@@ -2782,6 +2781,8 @@ mod tests {
             block.header.number = if mode == 1 { 2 } else { 1 };
             if mode == 3 {
                 block.header.gas_limit -= 1;
+            } else if mode == 4 {
+                block.header.gas_limit += 1;
             }
             let next = reth_primitives_traits::SealedBlock::seal_slow(block);
             pool.on_canonical_state_change(CanonicalStateUpdate {
@@ -2792,8 +2793,12 @@ mod tests {
                 mined_transactions: vec![],
                 update_kind: if mode == 0 { PoolUpdateKind::Reorg } else { PoolUpdateKind::Commit },
             });
-            assert!(pool.get(tx.hash()).is_none(), "mode {mode}");
-            assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1, "mode {mode}");
+            assert_eq!(pool.get(tx.hash()).is_none(), mode < 3, "mode {mode}");
+            assert_eq!(
+                pool.frame_revalidation.lock().snapshot().len(),
+                usize::from(mode < 3),
+                "mode {mode}"
+            );
         }
     }
 
@@ -2834,8 +2839,46 @@ mod tests {
             .unwrap();
         }
         let retained = pool.get(unaffected.hash()).unwrap();
+        let gas_limit = 50_000;
+        let mut gas_checks = Vec::new();
+        for (sender, execution, state, keep) in
+            [(3, gas_limit - 1, 0, false), (4, 0, gas_limit + 1, false), (5, 0, gas_limit, true)]
+        {
+            let template =
+                frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(sender), 0);
+            let mut frame = template.frame_transaction().unwrap().clone();
+            frame.frames[0].limits.execution = execution;
+            frame.frames[0].limits.state = state;
+            let mut transaction = EthPooledTransaction::new(
+                Recovered::new_unchecked(
+                    TransactionSigned::Eip8141(frame.seal_slow()),
+                    template.sender(),
+                ),
+                0,
+            );
+            transaction.set_frame_validation(template.frame_validation().unwrap().clone()).unwrap();
+            assert!(transaction.is_blob_transaction());
+            assert!(transaction.gas_limit() > gas_limit);
+            let hash = *transaction.hash();
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(transaction, tip.hash())],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+            pool.blob_store
+                .insert(
+                    hash,
+                    BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::default())
+                        .into(),
+                )
+                .unwrap();
+            gas_checks.push((pool.get(&hash).unwrap(), keep));
+        }
         block.header.parent_hash = tip.hash();
         block.header.number = 1;
+        block.header.gas_limit = gas_limit;
         let next = reth_primitives_traits::SealedBlock::seal_slow(block);
         pool.on_canonical_state_change(CanonicalStateUpdate {
             new_tip: &next,
@@ -2847,6 +2890,15 @@ mod tests {
         });
         assert!(pool.get(affected.hash()).is_none());
         assert!(Arc::ptr_eq(&pool.get(unaffected.hash()).unwrap(), &retained));
+        for (transaction, keep) in gas_checks {
+            let pooled = pool.get(transaction.hash());
+            assert_eq!(pooled.is_some(), keep);
+            if let Some(pooled) = pooled {
+                assert!(Arc::ptr_eq(&pooled, &transaction));
+            }
+            assert_eq!(pool.blob_store.get(*transaction.hash()).unwrap().is_some(), keep);
+        }
+        assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
         pool.validator
             .outcomes
             .lock()

@@ -823,6 +823,24 @@ impl<T: TransactionOrdering> TxPool<T> {
         // Update removed transactions metric
         self.metrics.removed_transactions.increment(removed_txs_count);
 
+        // Gas limits are not observable during verification.
+        let discarded = if block_info.block_gas_limit < self.all_transactions.block_gas_limit {
+            let oversized = self
+                .all_transactions
+                .frame_reservations
+                .hashes()
+                .filter(|hash| {
+                    self.all_transactions.by_hash.get(hash).is_some_and(|tx| {
+                        let (execution, state) = tx.transaction.gas_reservations();
+                        execution.max(state) > block_info.block_gas_limit
+                    })
+                })
+                .collect();
+            self.remove_transactions(oversized)
+        } else {
+            Vec::new()
+        };
+
         // Update fees internally first without triggering subpool updates based on fee movements
         // This must happen before we update the changed so that all account updates use the new fee
         // values, this way all changed accounts remain unaffected by the fee updates that are
@@ -832,6 +850,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         // Now update accounts with the new fees already set
         let mut outcome = self.update_accounts(changed_senders);
+        outcome.discarded.extend(discarded);
 
         // Apply subpool updates based on fee changes
         // This will record any additional promotions based on fee movements
