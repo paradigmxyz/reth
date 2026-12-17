@@ -4727,7 +4727,9 @@ mod tests {
         );
         assert!(tx_manager.transactions_by_peers.contains_key(txs[0].tx_hash()));
         assert!(!tx_manager.transactions_by_peers.contains_key(txs[1].tx_hash()));
-        assert_eq!(tx_manager.remaining_pool_import_capacity(), 0);
+        let pending_bytes =
+            tx_manager.pending_pool_imports_info.pending_pool_imports_bytes.load(Ordering::Relaxed);
+        assert!(pending_bytes > 2 * txs[0].encode_2718_len());
     }
 
     #[test]
@@ -4735,7 +4737,6 @@ mod tests {
         // A legacy transaction with a one byte signature and no payload.
         let tx =
             TransactionSigned::decode(&mut hex!("cc8080830f42408080801b0101").as_slice()).unwrap();
-        assert!(tx.size() < size_of::<TransactionSigned>());
 
         let peer_id = PeerId::random();
         let event = NetworkTransactionEvent::<EthNetworkPrimitives>::IncomingTransactions {

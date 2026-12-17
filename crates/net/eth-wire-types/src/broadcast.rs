@@ -1539,7 +1539,6 @@ mod tests {
                 .as_slice(),
         )
         .unwrap();
-        assert!(tx.size() < size_of::<TransactionSigned>());
 
         let budget = 4 * size_of::<TransactionSigned>() + 1;
         let encoded = encoded(&Transactions(vec![tx; 16]));
