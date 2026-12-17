@@ -16,20 +16,21 @@ class ReplayTests(unittest.TestCase):
     def test_only_failures_replay_in_the_original_mode(self):
         cases = {"passed": {}, "known": {}, "unexpected": {}}
         results = [{"name": name, "error": "", "pass": name == "passed"} for name in cases]
-        expected = {"eels/consume-enginex": ["known"], "ef-test-runner/blocktest": ["known"]}
+        expected = {"eels/consume-enginex": ["known"], "ef-test-runner/blocktest": ["known"],
+                    "ef-test-runner/reorgtest": ["known"]}
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict("os.environ", clear=True):
             root = Path("fixtures")
             root.mkdir()
             (root / "fixture-paths").write_text(json.dumps(dict.fromkeys(cases, "mixed.json")))
             (root / "mixed.json").write_text(json.dumps(cases))
-            for mode in ("blocktest", "enginetest", "enginetest-sequential"):
+            for mode in ("blocktest", "enginetest", "enginetest-sequential", "reorgtest", "reorgtest-sequential"):
                 with self.subTest(mode=mode), patch("subprocess.run") as runner:
                     log = io.StringIO()
                     replayed = []
 
                     def run(args, **kwargs):
                         self.assertEqual(args[1], mode.removesuffix("-sequential"))
-                        self.assertEqual("--bal-sequential" in args, mode == "enginetest-sequential")
+                        self.assertEqual("--bal-sequential" in args, mode.endswith("-sequential"))
                         self.assertIs(kwargs["stderr"], log)
                         [name] = json.loads(args[-1].read_bytes())
                         replayed.append(name)

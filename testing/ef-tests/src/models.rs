@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
+pub(crate) mod reorg;
+
 /// The definition of a blockchain test.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +87,26 @@ impl EngineTest {
     }
 }
 
+/// A reorg fixture with labelled payloads and an ordered script of Engine API and RPC steps.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReorgTest {
+    pub genesis_block_header: Header,
+    pub pre: State,
+    pub network: ForkSpec,
+    #[serde(default)]
+    pub config: FixtureConfig,
+    pub blocks: BTreeMap<String, reorg::ReorgBlock>,
+    pub steps: Vec<reorg::Step>,
+}
+
+impl ReorgTest {
+    /// Builds the fixture's genesis, fork schedule and execution configuration.
+    pub(crate) fn chain_spec(&self) -> Result<ChainSpec, FixtureConfigError> {
+        fixture_chain_spec(&self.genesis_block_header, &self.pre, self.network, &self.config)
+    }
+}
+
 /// One `engine_newPayload` call of an [`EngineTest`].
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,13 +114,14 @@ pub struct EngineNewPayload {
     /// The call's parameters, sent to the client as they are.
     pub params: Vec<serde_json::Value>,
     /// The version of `engine_newPayload` to call.
-    pub new_payload_version: String,
+    pub new_payload_version: U64,
     /// The version of `engine_forkchoiceUpdated` to call once the payload is accepted.
-    pub forkchoice_updated_version: String,
+    pub forkchoice_updated_version: U64,
     /// The expected validation error, if the payload is invalid.
     pub validation_error: Option<String>,
     /// The expected JSON-RPC error code, if the call must fail.
-    pub error_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_error_code")]
+    pub error_code: Option<i64>,
 }
 
 /// Execution configuration embedded in a fixture.
@@ -699,6 +722,21 @@ pub struct AccessListItem {
 /// Access list.
 pub type AccessList = Vec<AccessListItem>;
 
+/// Accepts the signed JSON-RPC code as either a JSON integer or a decimal fixture string.
+fn deserialize_error_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(|value| match value {
+            serde_json::Value::String(value) => value.parse().map_err(serde::de::Error::custom),
+            serde_json::Value::Number(value) => value
+                .as_i64()
+                .ok_or_else(|| serde::de::Error::custom("errorCode must be a signed integer")),
+            _ => Err(serde::de::Error::custom("errorCode must be a signed integer")),
+        })
+        .transpose()
+}
+
 // Fixture quantities need their own decoder because BlobParams' serde form uses JSON numbers.
 fn deserialize_blob_update_fraction<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -811,6 +849,7 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         StateProvider,
     };
+    use serde_json::json;
 
     #[test]
     fn amsterdam_uses_bpo2_blob_params_on_any_genesis() {
@@ -1115,5 +1154,43 @@ mod tests {
 
         let res = serde_json::from_str::<Vec<Transaction>>(test);
         assert!(res.is_ok(), "Failed to deserialize transaction with error: {res:?}");
+    }
+
+    #[test]
+    fn engine_fixture_versions_and_error_codes_share_decoders() {
+        for version in [json!(1), json!("1"), json!("0x1")] {
+            let payload = json!({"params": [], "newPayloadVersion": version, "forkchoiceUpdatedVersion": version});
+            let engine: EngineNewPayload = serde_json::from_value(payload.clone()).unwrap();
+            let reorg: reorg::PayloadRequest = serde_json::from_value(payload).unwrap();
+            assert_eq!(engine.new_payload_version, U64::from(1));
+            assert_eq!(engine.new_payload_version, reorg.new_payload_version);
+            assert_eq!(engine.forkchoice_updated_version, U64::from(1));
+        }
+        for (code, expected) in [
+            (json!(null), None),
+            (json!(-38002), Some(-38002)),
+            (json!("-38002"), Some(-38002)),
+            (json!(i64::MIN), Some(i64::MIN)),
+            (json!(i64::MAX), Some(i64::MAX)),
+        ] {
+            let engine: EngineNewPayload = serde_json::from_value(json!({"params": [], "newPayloadVersion": "1", "forkchoiceUpdatedVersion": "1", "errorCode": code})).unwrap();
+            let reorg: reorg::Outcome =
+                serde_json::from_value(json!({"id": "rpc-error", "errorCode": code})).unwrap();
+            assert_eq!(engine.error_code, expected);
+            assert_eq!(reorg.error_code, expected);
+        }
+    }
+
+    #[test]
+    fn fixture_rpc_error_codes_reject_non_integer_and_overflow_values() {
+        for code in [json!(true), json!(1.5), json!(u64::MAX)] {
+            let engine = serde_json::from_value::<EngineNewPayload>(json!({"params": [], "newPayloadVersion": "1", "forkchoiceUpdatedVersion": "1", "errorCode": code})).unwrap_err();
+            let reorg = serde_json::from_value::<reorg::Outcome>(
+                json!({"id": "rpc-error", "errorCode": code}),
+            )
+            .unwrap_err();
+            assert_eq!(engine.to_string(), "errorCode must be a signed integer");
+            assert_eq!(reorg.to_string(), engine.to_string());
+        }
     }
 }

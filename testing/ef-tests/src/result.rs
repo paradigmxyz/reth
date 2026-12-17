@@ -141,7 +141,7 @@ pub struct FixtureResult {
     /// The hash of the client's head block once the fixture ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_block_hash: Option<B256>,
-    /// The status of the last `engine_newPayload` call, for engine tests.
+    /// The status of the last `engine_newPayload` call, for Engine API fixtures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_payload_status: Option<String>,
     /// Why the fixture failed, empty if it passed.
@@ -155,7 +155,8 @@ pub struct FixtureResult {
 /// check the reason against the fixture's expected exception.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rejection {
-    /// The block's position in the fixture's `blocks`, or the payload's in `engineNewPayloads`.
+    /// The block's position in `blocks`, the payload's in `engineNewPayloads`, or the executed
+    /// reorg script step number (starting at one, including selected branches).
     pub index: usize,
     /// The rejected block's hash, when the client computed one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +191,29 @@ impl FixtureResult {
     pub fn with_rejections(mut self, rejections: Vec<Rejection>) -> Self {
         self.rejections = rejections;
         self
+    }
+
+    /// Records a newPayload response, including rejected payloads the fixture expected.
+    pub(crate) fn record_new_payload(&mut self, index: usize, response: &serde_json::Value) {
+        self.last_payload_status = response["status"].as_str().map(str::to_owned);
+        if matches!(self.last_payload_status.as_deref(), Some("INVALID" | "INVALID_BLOCK_HASH")) {
+            self.rejections.push(Rejection {
+                index,
+                hash: None,
+                error: response["validationError"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+
+    /// Records a client JSON-RPC rejection, after dispatch and transport failures were excluded.
+    pub(crate) fn record_new_payload_error(
+        &mut self,
+        index: usize,
+        code: i64,
+        error: impl std::fmt::Display,
+    ) {
+        self.last_payload_status = Some(format!("error {code}"));
+        self.rejections.push(Rejection { index, hash: None, error: error.to_string() });
     }
 }
 
