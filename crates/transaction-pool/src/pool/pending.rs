@@ -298,21 +298,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let mut highest: Option<TransactionId> = None;
         while let Some((id, mut tx)) = transactions_iter.next() {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if !satisfies_base_fee(&tx.transaction.transaction, fees.base_fee, fees.blob_fee) {
-                // Add this tx to the removed collection since it no longer satisfies the base fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
-                    }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
-                }
-            } else {
+            if satisfies_base_fee(&tx.transaction.transaction, fees.base_fee, fees.blob_fee) {
                 // Re-insert the transaction with new priority.
                 tx.priority = self.ordering.priority_with_blob_fee(
                     &tx.transaction.transaction,
@@ -327,6 +313,20 @@ impl<T: TransactionOrdering> PendingPool<T> {
                 }
                 highest = Some(id);
                 self.by_id.insert(id, tx);
+            } else {
+                // Add this tx to the removed collection since it no longer satisfies the base fee
+                // condition. Decrease the total pool size.
+                removed.push(Arc::clone(&tx.transaction));
+
+                // Remove all dependent transactions. Draining the rest of the sender here is what
+                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
+                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
+                    if next_id.sender != id.sender {
+                        break 'this
+                    }
+                    removed.push(Arc::clone(&next_tx.transaction));
+                    transactions_iter.next();
+                }
             }
         }
         self.flush_highest_nonce(&mut highest, None);
