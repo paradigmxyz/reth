@@ -174,15 +174,13 @@ impl PartialEq for InMemoryBlobStoreInner {
 }
 
 impl BlobStore for InMemoryBlobStore {
-    fn insert(&self, tx: B256, mut data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-        if let Some(cells) = data.take_computed_cells() {
-            self.inner.computed.insert(tx, cells);
-        }
+    fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+        let data = self.inner.computed.insert_pooled(tx, data);
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = self.inner.remove_cells(&mut cells, &tx);
         self.inner.size_tracker.sub_size(sub);
-        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data.into_sidecar()));
+        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data));
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
     }
@@ -191,16 +189,17 @@ impl BlobStore for InMemoryBlobStore {
         if txs.is_empty() {
             return Ok(())
         }
+        let txs = txs
+            .into_iter()
+            .map(|(tx, data)| (tx, self.inner.computed.insert_pooled(tx, data)))
+            .collect::<Vec<_>>();
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let mut total_add = 0;
         let mut total_sub = 0;
-        for (tx, mut data) in txs {
-            if let Some(computed) = data.take_computed_cells() {
-                self.inner.computed.insert(tx, computed);
-            }
+        for (tx, data) in txs {
             total_sub += self.inner.remove_cells(&mut cells, &tx);
-            let add = insert_size(&mut store, tx, data.into_sidecar());
+            let add = insert_size(&mut store, tx, data);
             total_add += add;
         }
         self.inner.size_tracker.sub_size(total_sub);
@@ -568,9 +567,7 @@ mod tests {
         assert!(!store.inner.computed.cache.lock().cells.contains(&plain));
 
         let tx = B256::random();
-        let mut pooled =
-            PooledBlobSidecar::from(BlobTransactionSidecarVariant::Eip7594(full.clone()));
-        pooled.set_computed_cells(all.cells().to_vec());
+        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
         store.insert(tx, pooled).unwrap();
         assert!(store.inner.computed.cache.lock().cells.contains(&tx));
         assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);

@@ -667,21 +667,13 @@ impl ComputedCells {
                 .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                 .collect())
         };
-        let matches = sidecar
-            .versioned_hashes()
-            .enumerate()
-            .flat_map(|(blob, hash)| {
-                versioned_hashes
-                    .iter()
-                    .enumerate()
-                    .filter(move |(_, requested)| **requested == hash)
-                    .map(move |(idx, _)| (idx, blob))
-            })
-            .collect::<Vec<_>>();
+        let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
         // A blob without all of its cells or proofs is skipped, as alloy does.
-        Ok(matches
-            .into_iter()
-            .filter_map(|(idx, blob)| {
+        Ok(versioned_hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, requested)| {
+                let blob = hashes.iter().position(|hash| hash == requested)?;
                 let range = blob * CELLS_PER_EXT_BLOB..(blob + 1) * CELLS_PER_EXT_BLOB;
                 let cells = cells.get(range.clone())?;
                 let proofs = sidecar.cell_proofs.get(range)?;
@@ -694,7 +686,19 @@ impl ComputedCells {
             .collect())
     }
 
-    /// Caches every cell of `tx`, such as those computed when its sidecar was validated.
+    /// Caches the cells validation computed for `tx`, if any, and returns the sidecar to store.
+    pub(crate) fn insert_pooled(
+        &self,
+        tx: TxHash,
+        mut pooled: PooledBlobSidecar,
+    ) -> BlobTransactionSidecarVariant {
+        if let Some(cells) = pooled.take_computed_cells() {
+            self.insert(tx, cells);
+        }
+        pooled.into_sidecar()
+    }
+
+    /// Caches every cell of `tx`.
     pub(crate) fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
         let cache = &mut *self.cache.lock();
         // A concurrent request may have computed them first. Empty cells add no size, so caching

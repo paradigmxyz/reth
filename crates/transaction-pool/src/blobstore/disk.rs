@@ -274,11 +274,8 @@ impl DiskFileBlobStore {
 }
 
 impl BlobStore for DiskFileBlobStore {
-    fn insert(&self, tx: B256, mut data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-        if let Some(cells) = data.take_computed_cells() {
-            self.inner.computed.insert(tx, cells);
-        }
-        self.inner.insert_one(tx, data.into_sidecar())
+    fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+        self.inner.insert_one(tx, self.inner.computed.insert_pooled(tx, data))
     }
 
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
@@ -287,12 +284,7 @@ impl BlobStore for DiskFileBlobStore {
         }
         let txs = txs
             .into_iter()
-            .map(|(tx, mut data)| {
-                if let Some(cells) = data.take_computed_cells() {
-                    self.inner.computed.insert(tx, cells);
-                }
-                (tx, data.into_sidecar())
-            })
+            .map(|(tx, data)| (tx, self.inner.computed.insert_pooled(tx, data)))
             .collect();
         self.inner.insert_many(txs)
     }
@@ -1736,9 +1728,7 @@ mod tests {
         assert!(!store.inner.computed.cache.lock().cells.contains(&plain));
 
         let tx = B256::random();
-        let mut pooled =
-            PooledBlobSidecar::from(BlobTransactionSidecarVariant::Eip7594(full.clone()));
-        pooled.set_computed_cells(all.cells().to_vec());
+        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
         store.insert(tx, pooled).unwrap();
         assert!(store.inner.computed.cache.lock().cells.contains(&tx));
         assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
