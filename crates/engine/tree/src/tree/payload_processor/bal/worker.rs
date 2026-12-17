@@ -1,5 +1,4 @@
 use super::BalExecutionError;
-use alloy_consensus::Transaction;
 use alloy_eip7928::BlockAccessIndex;
 use alloy_primitives::{Address, B256, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, AnyError};
@@ -27,17 +26,6 @@ pub(super) enum BalWorkerError {
         #[source]
         source: AnyError,
     },
-    /// EVM transaction execution failed.
-    #[error("BAL worker EVM execution failed for transaction {tx_index}: {source}")]
-    Execution {
-        /// Index of the transaction that failed.
-        tx_index: usize,
-        /// Gas limit of the transaction that failed.
-        tx_gas_limit: u64,
-        /// The underlying execution error.
-        #[source]
-        source: BlockExecutionError,
-    },
 }
 
 impl From<BalWorkerError> for BalExecutionError {
@@ -47,30 +35,28 @@ impl From<BalWorkerError> for BalExecutionError {
             BalWorkerError::Transaction { source, .. } => {
                 Self::Execution(BlockValidationError::Other(source).into())
             }
-            BalWorkerError::Execution { source, .. } => Self::Execution(source),
         }
     }
 }
 
-pub(super) struct BalWorkerOutput<R> {
+pub(super) struct BalWorkerOutput<R, Tx> {
     pub(super) index: usize,
-    pub(super) signer: Address,
-    pub(super) tx_gas_limit: u64,
-    pub(super) result: R,
+    pub(super) transaction: Tx,
+    pub(super) result: Result<R, BlockExecutionError>,
 }
 
 type WorkerExecutorResult<'a, Cfg> =
     <BlockExecutorFor<'a, Cfg> as BlockExecutor>::TransactionResultWithState;
 
-type WorkerResultSender<'a, Cfg> =
-    Sender<Result<BalWorkerOutput<WorkerExecutorResult<'a, Cfg>>, BalWorkerError>>;
+type WorkerResultSender<'a, Cfg, Tx> =
+    Sender<Result<BalWorkerOutput<WorkerExecutorResult<'a, Cfg>, Tx>, BalWorkerError>>;
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
     scope: &Scope<'scope>,
     tx_rx: Receiver<(usize, Result<Tx, Err>)>,
     abort_rx: Receiver<()>,
-    result_tx: WorkerResultSender<'scope, Evm>,
+    result_tx: WorkerResultSender<'scope, Evm, Tx::Recovered>,
     evm_config: &'scope Evm,
     make_db: &'scope MakeDb,
     received_bal: Arc<<BlockExecutorFor<'scope, Evm> as BlockExecutor>::BlockAccessList>,
@@ -78,7 +64,7 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
     ctx: ExecutionCtxFor<'scope, Evm>,
 ) where
     Evm: ConfigureEvm + 'scope,
-    Tx: ExecutableTxFor<Evm> + Send + 'scope,
+    Tx: ExecutableTxFor<Evm, Recovered: Send + 'scope> + Send + 'scope,
     Err: core::error::Error + Send + Sync + 'static,
     DB: Database + Send + 'scope,
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'scope,
@@ -116,21 +102,14 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
                             continue;
                         }
                     };
-                    let signer = *tx.signer();
-                    let tx_gas_limit = tx.tx().gas_limit();
-
+                    let (tx_env, transaction) = tx.into_parts();
                     executor
                         .set_block_access_index(BlockAccessIndex::from_tx_index(tx_index as u64));
-                    let message = match executor.execute_transaction_without_commit(tx) {
-                        Ok(result) => {
-                            Ok(BalWorkerOutput { index: tx_index, signer, tx_gas_limit, result })
-                        }
-                        Err(source) => {
-                            Err(BalWorkerError::Execution { tx_index, tx_gas_limit, source })
-                        }
-                    };
-                    let failed = message.is_err();
-                    if result_tx.send(message).is_err() {
+                    let result =
+                        executor.execute_transaction_without_commit((tx_env, &transaction));
+                    let failed = result.is_err();
+                    let output = BalWorkerOutput { index: tx_index, transaction, result };
+                    if result_tx.send(Ok(output)).is_err() {
                         break 'worker;
                     }
                     if failed {

@@ -399,6 +399,13 @@ impl<'a> BlockExecutor for SettlingExecutor<'a> {
         self.inner.validate_transaction_gas_limit(gas_limit)
     }
 
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas(transaction)
+    }
+
     fn execute_transaction_without_commit(
         &mut self,
         transaction: impl ExecutorTx<Self>,

@@ -32,25 +32,26 @@ impl From<OrderedWorkerOutputError> for BalExecutionError {
 /// state and performs no canonical commit work.
 ///
 /// Behavior:
-/// - each yielded item has the next transaction index, `Ok` and indexed transaction errors alike: a
-///   recovery or execution error is a per-transaction result, deferred to its slot so the consumer
-///   observes it in block order
+/// - recovered transactions carry their execution result (success or failure); recovery errors have
+///   only an index. Both are deferred to their transaction slot
 /// - non-indexed worker errors are forwarded immediately and exhaust the iterator
 /// - closed channels before `total` outputs yield `Err` and exhaust the iterator
 /// - out-of-bounds and duplicate indices panic because they violate the internal worker/dispatcher
 ///   index invariant
-pub(super) fn ordered_worker_outputs<R>(
-    result_rx: &Receiver<Result<BalWorkerOutput<R>, BalWorkerError>>,
+pub(super) fn ordered_worker_outputs<R, Tx>(
+    result_rx: &Receiver<WorkerResult<R, Tx>>,
     total: usize,
-) -> impl Iterator<Item = Result<BalWorkerOutput<R>, OrderedWorkerOutputError>> + '_ {
+) -> impl Iterator<Item = Result<BalWorkerOutput<R, Tx>, OrderedWorkerOutputError>> + '_ {
     OrderedWorkerOutputs::new(result_rx, total)
 }
 
-struct OrderedWorkerOutputs<'a, R> {
-    result_rx: &'a Receiver<Result<BalWorkerOutput<R>, BalWorkerError>>,
+type WorkerResult<R, Tx> = Result<BalWorkerOutput<R, Tx>, BalWorkerError>;
+
+struct OrderedWorkerOutputs<'a, R, Tx> {
+    result_rx: &'a Receiver<WorkerResult<R, Tx>>,
     /// Slot per transaction: an out-of-order output (or its indexed transaction error) is parked
     /// here until every earlier transaction has been yielded.
-    pending: Vec<Option<Result<BalWorkerOutput<R>, BalWorkerError>>>,
+    pending: Vec<Option<WorkerResult<R, Tx>>>,
     /// Next transaction index to yield.
     next: usize,
     /// Total number of transactions in the block.
@@ -59,11 +60,8 @@ struct OrderedWorkerOutputs<'a, R> {
     failed: bool,
 }
 
-impl<'a, R> OrderedWorkerOutputs<'a, R> {
-    fn new(
-        result_rx: &'a Receiver<Result<BalWorkerOutput<R>, BalWorkerError>>,
-        total: usize,
-    ) -> Self {
+impl<'a, R, Tx> OrderedWorkerOutputs<'a, R, Tx> {
+    fn new(result_rx: &'a Receiver<WorkerResult<R, Tx>>, total: usize) -> Self {
         Self {
             result_rx,
             pending: (0..total).map(|_| None).collect(),
@@ -74,8 +72,8 @@ impl<'a, R> OrderedWorkerOutputs<'a, R> {
     }
 }
 
-impl<R> Iterator for OrderedWorkerOutputs<'_, R> {
-    type Item = Result<BalWorkerOutput<R>, OrderedWorkerOutputError>;
+impl<R, Tx> Iterator for OrderedWorkerOutputs<'_, R, Tx> {
+    type Item = Result<BalWorkerOutput<R, Tx>, OrderedWorkerOutputError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.next >= self.total {
@@ -96,7 +94,6 @@ impl<R> Iterator for OrderedWorkerOutputs<'_, R> {
                     // block position, not worker completion order. Errors without an index
                     // cannot be attributed to a transaction and end the iteration.
                     let tx_index = match &err {
-                        BalWorkerError::Execution { tx_index, .. } |
                         BalWorkerError::Transaction { tx_index, .. } => *tx_index,
                         BalWorkerError::Setup(_) => {
                             self.failed = true;
@@ -130,15 +127,14 @@ impl<R> Iterator for OrderedWorkerOutputs<'_, R> {
 mod tests {
     use super::*;
     use crate::tree::payload_processor::bal::BalExecutionError;
-    use alloy_primitives::Address;
     use reth_concurrency::sync::channel;
 
-    fn output(index: usize, result: u64) -> BalWorkerOutput<u64> {
-        BalWorkerOutput { index, signer: Address::ZERO, tx_gas_limit: 21_000, result }
+    fn output(index: usize, result: u64) -> BalWorkerOutput<u64, u64> {
+        BalWorkerOutput { index, transaction: 21_000, result: Ok(result) }
     }
 
-    fn expect_err_contains<R>(
-        result: Result<BalWorkerOutput<R>, OrderedWorkerOutputError>,
+    fn expect_err_contains<R, Tx>(
+        result: Result<BalWorkerOutput<R, Tx>, OrderedWorkerOutputError>,
         text: &str,
     ) {
         let Err(err) = result else {
@@ -156,7 +152,7 @@ mod tests {
         drop(tx);
 
         let results = ordered_worker_outputs(&rx, 3)
-            .map(|output| output.expect("ordered output").result)
+            .map(|output| output.expect("ordered output").result.unwrap())
             .collect::<Vec<_>>();
 
         assert_eq!(results, vec![0, 10, 20]);
@@ -171,7 +167,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let mut outputs = ordered_worker_outputs::<u64>(&rx, 1);
+        let mut outputs = ordered_worker_outputs::<u64, u64>(&rx, 1);
 
         expect_err_contains(outputs.next().expect("first item"), "worker failed");
         assert!(outputs.next().is_none());
@@ -180,10 +176,10 @@ mod tests {
     #[reth_concurrency::test]
     fn orders_recovery_and_execution_errors_by_transaction_index() {
         let (tx, rx) = channel::unbounded();
-        tx.send(Err(BalWorkerError::Execution {
-            tx_index: 2,
-            tx_gas_limit: 42,
-            source: reth_evm::BlockExecutionError::msg("bal miss"),
+        tx.send(Ok(BalWorkerOutput {
+            index: 2,
+            transaction: 42,
+            result: Err(reth_evm::BlockExecutionError::msg("bal miss")),
         }))
         .unwrap();
         tx.send(Err(BalWorkerError::Transaction {
@@ -195,9 +191,11 @@ mod tests {
         drop(tx);
 
         let mut outputs = ordered_worker_outputs(&rx, 3);
-        assert_eq!(outputs.next().unwrap().unwrap().result, 0);
+        assert_eq!(outputs.next().unwrap().unwrap().result.unwrap(), 0);
         expect_err_contains(outputs.next().unwrap(), "transaction 1: sig fail");
-        expect_err_contains(outputs.next().unwrap(), "transaction 2: bal miss");
+        let output = outputs.next().unwrap().unwrap();
+        assert_eq!(output.index, 2);
+        assert_eq!(output.result.unwrap_err().to_string(), "bal miss");
         assert!(outputs.next().is_none());
     }
 
@@ -206,7 +204,7 @@ mod tests {
         let (tx, rx) = channel::unbounded();
         drop(tx);
 
-        let mut outputs = ordered_worker_outputs::<u64>(&rx, 1);
+        let mut outputs = ordered_worker_outputs::<u64, u64>(&rx, 1);
 
         expect_err_contains(outputs.next().expect("first item"), "waiting for ordered outputs");
         assert!(outputs.next().is_none());
@@ -245,7 +243,7 @@ mod tests {
 
         let mut outputs = ordered_worker_outputs(&rx, 2);
 
-        assert_eq!(outputs.next().expect("first item").expect("first output").result, 0);
+        assert_eq!(outputs.next().expect("first item").expect("first output").result.unwrap(), 0);
         let _ = outputs.next();
     }
 }

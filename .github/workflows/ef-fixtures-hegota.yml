@@ -1,0 +1,21 @@
+name: EF Hegota fixtures
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  fixtures:
+    name: Hegota fixtures
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ef-fixtures.yml
+    with:
+      fixtures_name: Hegota
+      fixtures_tag: tests-hegota-devnet@v0.1.0
+      fixtures_asset: fixtures_hegota-devnet.tar.gz
+      fixtures_fork: Bogota

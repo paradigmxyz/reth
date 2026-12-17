@@ -104,7 +104,7 @@ use crate::{
         metrics::PrewarmReuseStats,
         payload_processor::{
             reuse::{PrewarmResults, ReuseMiss},
-            PayloadProcessor,
+            IteratorPayloadHandle, PayloadProcessor,
         },
         txpool_prewarm,
         types::{InsertPayloadResult, ValidationOutput},
@@ -118,7 +118,7 @@ use alloy_eip7928::{
     bal::{Bal, DecodedBal},
     BlockAccessList,
 };
-use alloy_eips::{eip1898::BlockWithParent, eip2718::Typed2718, eip4895::Withdrawal, NumHash};
+use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal, NumHash};
 use alloy_primitives::{map::B256Set, B256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use reth_concurrency::sync::{
@@ -150,7 +150,8 @@ use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
     BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
-    EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
+    EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, RecoveredTx,
+    SpecFor, TxEnvFor, WithTxEnv,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
 use reth_execution_types::DecodedEvmBal;
@@ -619,20 +620,8 @@ where
 
         let witness_request = self.witness_requests.as_ref().and_then(|r| r.pending(&input.hash()));
         let mut witness = None;
-        let has_frame_transactions = match &input {
-            BlockOrPayload::Payload(payload) => payload.has_eip8141_transactions(),
-            BlockOrPayload::Block(block) => {
-                block.body().transactions().iter().any(Typed2718::is_eip8141)
-            }
-        };
-        // The BAL commit loop receives only aggregate gas limits, so it cannot replay a
-        // frame transaction's separate execution and state reservations.
-        let sequential_reason = if has_frame_transactions {
-            Some("frame-transactions")
-        } else {
-            ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()))
-                .or_else(|| witness_request.is_some().then_some("witness"))
-        };
+        let sequential_reason = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()))
+            .or_else(|| witness_request.is_some().then_some("witness"));
         let parallel_bal_execution = sequential_reason.is_none();
 
         // Prepare the state-root job before execution so it can provide streaming hooks.
@@ -1252,14 +1241,14 @@ where
         &self,
         env: ExecutionEnv<Evm>,
         input: &BlockOrPayload<T>,
-        handle: &PayloadHandle<Tx, Err, N::Receipt, EvmTypesFor<Evm>>,
+        handle: &PayloadHandle<WithTxEnv<TxEnvFor<Evm>, Tx>, Err, N::Receipt, EvmTypesFor<Evm>>,
         make_state_provider: &MakeStateProvider,
     ) -> Result<
         (BlockExecutionOutput<N::Receipt>, Vec<Address>, ReceiptRootReceiver, Option<ExecutedBal>),
         InsertBlockErrorKind,
     >
     where
-        Tx: ExecutableTxFor<Evm> + Send,
+        Tx: RecoveredTx<N::SignedTx> + Send + Sync,
         Err: core::error::Error + Send + Sync + 'static,
         MakeStateProvider: Fn(bool) -> ProviderResult<EvmStateProviderBox> + Sync,
         Evm: ConfigureEngineEvm<T::ExecutionData, Primitives = N>,
@@ -1537,15 +1526,7 @@ where
         hint_stream: Option<StateRootHintStream>,
         hashed_update_stream: Option<StateRootUpdateStream>,
         parallel_bal_execution: bool,
-    ) -> Result<
-        PayloadHandle<
-            impl ExecutableTxFor<Evm> + use<N, P, Evm, V, T>,
-            impl core::error::Error + Send + Sync + 'static + use<N, P, Evm, V, T>,
-            N::Receipt,
-            EvmTypesFor<Evm>,
-        >,
-        InsertBlockErrorKind,
-    > {
+    ) -> Result<IteratorPayloadHandle<Evm, T>, InsertBlockErrorKind> {
         let start = Instant::now();
         let handle = self.payload_processor.spawn_with_state_root_streams(
             env,
