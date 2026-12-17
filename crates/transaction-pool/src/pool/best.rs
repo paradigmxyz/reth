@@ -1,7 +1,10 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
     identifier::{SenderId, TransactionId},
-    pool::pending::PendingTransaction,
+    pool::{
+        pending::{DependentTx, PendingTransaction},
+        priority_index::ChunkedRevCursor,
+    },
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
 use alloy_consensus::Transaction;
@@ -9,7 +12,7 @@ use alloy_primitives::map::AddressSet;
 use core::fmt;
 use imbl::OrdMap;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -93,14 +96,33 @@ impl<T: TransactionOrdering> Iterator for BestTransactionsWithFees<T> {
 /// transaction with the current on chain nonce.
 #[derive(Debug)]
 pub struct BestTransactions<T: TransactionOrdering> {
-    /// Contains a copy of _all_ transactions of the pending pool at the point in time this
-    /// iterator was created.
-    pub(crate) all: OrdMap<TransactionId, PendingTransaction<T>>,
-    /// Transactions that can be executed right away: these have the expected nonce.
+    /// Snapshot of all dependent transactions (`nonce > sender.independent.nonce`).
     ///
-    /// Once an `independent` transaction with the nonce `N` is returned, it unlocks `N+1`, which
-    /// then can be moved from the `all` set to the `independent` set.
-    pub(crate) independent: BTreeSet<PendingTransaction<T>>,
+    /// Empty for single-tx-per-sender pools and read-only during iteration (no path-copying on
+    /// pop).
+    pub(crate) dependents: OrdMap<TransactionId, DependentTx<T>>,
+    /// Base fee at snapshot creation, used to shift capped dependent priorities on unlock.
+    snapshot_base_fee: u64,
+    /// Transactions added after snapshot creation (live broadcast arrivals or unlocked
+    /// transactions), keyed by [`TransactionId`].
+    pub(crate) overlay_by_id: FxHashMap<TransactionId, PendingTransaction<T>>,
+    /// Descending cursor over snapshot non-local independent transactions.
+    pub(crate) non_local_cursor: ChunkedRevCursor<T>,
+    /// Descending cursor over snapshot local independent transactions.
+    pub(crate) local_cursor: ChunkedRevCursor<T>,
+    /// Unlocked descendants and live-arrived independent transactions ready to yield.
+    pub(crate) live_independent: BTreeSet<PendingTransaction<T>>,
+    /// Lazily populated map of still-unyielded snapshot independent transactions `(sender ->
+    /// nonce)`, built only if a live arrival or unlocked transaction needs an ancestor check.
+    remaining_snapshot_indep: Option<FxHashMap<SenderId, u64>>,
+    /// Dependent transaction IDs already popped from `dependents`, tracked only when live updates
+    /// or overlay transactions may query `has_unyielded_ancestor`.
+    yielded_dependents: FxHashSet<TransactionId>,
+    /// Snapshot head transaction IDs superseded by a live replacement before their cursor entry
+    /// was popped.
+    superseded_snapshot: FxHashSet<TransactionId>,
+    /// Remaining unyielded transaction count for `size_hint`.
+    remaining: usize,
     /// There might be the case where a yielded transactions is invalid, this will track it.
     pub(crate) invalid: FxHashSet<SenderId>,
     /// Used to receive any new pending transactions that have been added to the pool after this
@@ -117,9 +139,102 @@ pub struct BestTransactions<T: TransactionOrdering> {
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
     pub(crate) allow_updates_out_of_order: bool,
+    /// Whether any live transaction has been received via `new_transaction_receiver`.
+    had_live_updates: bool,
 }
 
 impl<T: TransactionOrdering> BestTransactions<T> {
+    /// Creates a new [`BestTransactions`] snapshot iterator.
+    pub(crate) fn new(
+        dependents: OrdMap<TransactionId, DependentTx<T>>,
+        snapshot_base_fee: u64,
+        non_local_cursor: ChunkedRevCursor<T>,
+        local_cursor: ChunkedRevCursor<T>,
+        remaining: usize,
+        new_transaction_receiver: Receiver<PendingTransaction<T>>,
+    ) -> Self {
+        Self {
+            dependents,
+            snapshot_base_fee,
+            overlay_by_id: Default::default(),
+            non_local_cursor,
+            local_cursor,
+            live_independent: Default::default(),
+            remaining_snapshot_indep: None,
+            yielded_dependents: Default::default(),
+            superseded_snapshot: Default::default(),
+            remaining,
+            invalid: Default::default(),
+            new_transaction_receiver: Some(new_transaction_receiver),
+            last_priority: None,
+            skip_blobs: false,
+            allow_updates_out_of_order: false,
+            had_live_updates: false,
+        }
+    }
+
+    /// Inserts an unlocked transaction into this iterator (used by
+    /// `PendingPool::best_with_unlocked_and_attributes`).
+    pub(crate) fn insert_unlocked(&mut self, tx: PendingTransaction<T>) {
+        let tx_id = *tx.transaction.id();
+        let existed = self.evict_existing(&tx_id, tx.clone());
+        if !existed {
+            self.remaining += 1;
+        }
+        if !self.has_unyielded_ancestor(&tx_id) {
+            self.live_independent.insert(tx);
+        }
+    }
+
+    /// Inserts `tx` into `overlay_by_id` and evicts any prior unyielded entry for `tx_id` from
+    /// `live_independent` or the snapshot cursors/dependents. Returns whether `tx_id` was already
+    /// unyielded in this iterator.
+    fn evict_existing(&mut self, tx_id: &TransactionId, tx: PendingTransaction<T>) -> bool {
+        if let Some(prev) = self.overlay_by_id.insert(*tx_id, tx) {
+            self.live_independent.remove(&prev);
+            return true
+        }
+        if self.evict_snapshot_head(tx_id) {
+            return true
+        }
+        if !self.yielded_dependents.contains(tx_id) &&
+            let Some(dep) = self.dependents.get(tx_id)
+        {
+            self.live_independent.remove(&dep.effective_tx(self.snapshot_base_fee));
+            self.yielded_dependents.insert(*tx_id);
+            return true
+        }
+        false
+    }
+
+    /// Marks an unpopped snapshot head for `tx_id` as superseded so `pop_best` skips it.
+    fn evict_snapshot_head(&mut self, tx_id: &TransactionId) -> bool {
+        if self.non_local_cursor.is_empty() && self.local_cursor.is_empty() {
+            return false
+        }
+        let map = self.remaining_snapshot_indep();
+        if map.get(&tx_id.sender) == Some(&tx_id.nonce) {
+            map.remove(&tx_id.sender);
+            self.superseded_snapshot.insert(*tx_id);
+            return true
+        }
+        false
+    }
+
+    /// Lazily populates and returns the map of unpopped, non-superseded snapshot heads.
+    fn remaining_snapshot_indep(&mut self) -> &mut FxHashMap<SenderId, u64> {
+        self.remaining_snapshot_indep.get_or_insert_with(|| {
+            let mut map = FxHashMap::default();
+            self.non_local_cursor.for_each_remaining(|tx| {
+                map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+            });
+            self.local_cursor.for_each_remaining(|tx| {
+                map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+            });
+            map
+        })
+    }
+
     /// Mark the transaction and its descendants as invalid.
     pub(crate) fn mark_invalid(
         &mut self,
@@ -129,12 +244,45 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         self.invalid.insert(tx.sender_id());
     }
 
-    /// Returns the ancestor the given transaction, the transaction with `nonce - 1`.
-    ///
-    /// Note: for a transaction with nonce higher than the current on chain nonce this will always
-    /// return an ancestor since all transactions in this pool are gapless.
-    pub(crate) fn ancestor(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
-        self.all.get(&id.unchecked_ancestor()?)
+    /// Returns whether the immediate ancestor (`nonce - 1`) of `id` is still unyielded in this
+    /// iterator.
+    fn has_unyielded_ancestor(&mut self, id: &TransactionId) -> bool {
+        let Some(anc) = id.unchecked_ancestor() else { return false };
+
+        if !self.overlay_by_id.is_empty() && self.overlay_by_id.contains_key(&anc) {
+            return true
+        }
+        if !self.yielded_dependents.is_empty() && self.yielded_dependents.contains(&anc) {
+            return false
+        }
+        if !self.dependents.is_empty() && self.dependents.contains_key(&anc) {
+            return true
+        }
+        (!self.non_local_cursor.is_empty() || !self.local_cursor.is_empty()) &&
+            self.remaining_snapshot_indep().get(&anc.sender) == Some(&anc.nonce)
+    }
+
+    #[cfg(test)]
+    fn independent_len(&self) -> usize {
+        self.non_local_cursor.remaining_len() +
+            self.local_cursor.remaining_len() +
+            self.live_independent.len() -
+            self.superseded_snapshot.len()
+    }
+
+    #[cfg(test)]
+    fn contains_id(&self, id: &TransactionId) -> bool {
+        self.overlay_by_id.contains_key(id) ||
+            (self.dependents.contains_key(id) && !self.yielded_dependents.contains(id)) ||
+            ((self.non_local_cursor.contains_id(id) || self.local_cursor.contains_id(id)) &&
+                !self.superseded_snapshot.contains(id))
+    }
+
+    #[cfg(test)]
+    fn contains_independent(&self, tx: &PendingTransaction<T>) -> bool {
+        self.live_independent.contains(tx) ||
+            ((self.non_local_cursor.contains_tx(tx) || self.local_cursor.contains_tx(tx)) &&
+                !self.superseded_snapshot.contains(tx.transaction.id()))
     }
 
     /// Non-blocking read on the new pending transactions subscription channel
@@ -169,36 +317,117 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         }
     }
 
-    /// Removes the currently best independent transaction from the independent set and the total
-    /// set.
+    /// Removes the currently best independent transaction from the iterator.
     fn pop_best(&mut self) -> Option<PendingTransaction<T>> {
-        self.independent.pop_last().inspect(|best| {
-            self.all.remove(best.transaction.id());
-        })
+        // Fast path: only non-local snapshot transactions remain.
+        if self.local_cursor.is_empty() &&
+            self.live_independent.is_empty() &&
+            self.superseded_snapshot.is_empty()
+        {
+            let best = self.non_local_cursor.pop()?;
+            if let Some(map) = &mut self.remaining_snapshot_indep {
+                map.remove(&best.transaction.sender_id());
+            }
+            self.remaining = self.remaining.saturating_sub(1);
+            return Some(best)
+        }
+
+        let is_better = |cand: (&Priority<T::PriorityValue>, u64),
+                         cur: (&Priority<T::PriorityValue>, u64)| {
+            cand.0.cmp(cur.0).then_with(|| cur.1.cmp(&cand.1)) == std::cmp::Ordering::Greater
+        };
+
+        loop {
+            let (mut best_src, mut best_key) =
+                self.non_local_cursor.peek_key().map_or((None, None), |key| (Some(0u8), Some(key)));
+            if let Some(key) = self.local_cursor.peek_key() &&
+                best_key.is_none_or(|b| is_better(key, b))
+            {
+                best_src = Some(1);
+                best_key = Some(key);
+            }
+            if let Some(tx) = self.live_independent.last() &&
+                best_key.is_none_or(|b| is_better((&tx.priority, tx.submission_id), b))
+            {
+                best_src = Some(2);
+            }
+
+            let best = match best_src? {
+                0 => {
+                    let tx = self.non_local_cursor.pop().expect("peeked");
+                    if !self.superseded_snapshot.is_empty() &&
+                        self.superseded_snapshot.remove(tx.transaction.id())
+                    {
+                        continue
+                    }
+                    if let Some(map) = &mut self.remaining_snapshot_indep {
+                        map.remove(&tx.transaction.sender_id());
+                    }
+                    tx
+                }
+                1 => {
+                    let tx = self.local_cursor.pop().expect("peeked");
+                    if !self.superseded_snapshot.is_empty() &&
+                        self.superseded_snapshot.remove(tx.transaction.id())
+                    {
+                        continue
+                    }
+                    if let Some(map) = &mut self.remaining_snapshot_indep {
+                        map.remove(&tx.transaction.sender_id());
+                    }
+                    tx
+                }
+                2 => {
+                    let tx = self.live_independent.pop_last().expect("peeked");
+                    let tx_id = *tx.transaction.id();
+                    if !self.overlay_by_id.is_empty() {
+                        self.overlay_by_id.remove(&tx_id);
+                    }
+                    if self.new_transaction_receiver.is_some() || self.had_live_updates {
+                        self.yielded_dependents.insert(tx_id);
+                    }
+                    tx
+                }
+                _ => unreachable!(),
+            };
+
+            self.remaining = self.remaining.saturating_sub(1);
+            return Some(best)
+        }
     }
 
     /// Checks for new transactions that have come into the `PendingPool` after this iterator was
     /// created and inserts them
     fn add_new_transactions(&mut self) {
+        if self.new_transaction_receiver.is_none() {
+            return
+        }
         for _ in 0..MAX_NEW_TRANSACTIONS_PER_BATCH {
             if let Some(pending_tx) = self.try_recv() {
-                //  same logic as PendingPool::add_transaction/PendingPool::best_with_unlocked
-
+                // same logic as PendingPool::add_transaction/PendingPool::best_with_unlocked
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
+                        self.had_live_updates = true;
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        let existed = self.evict_existing(&tx_id, tx.clone());
+                        if !existed {
+                            self.remaining += 1;
                         }
-                        self.all.insert(tx_id, tx);
+                        if !self.has_unyielded_ancestor(&tx_id) {
+                            self.live_independent.insert(tx);
+                        }
                     }
                     IncomingTransaction::Stash(tx) => {
+                        self.had_live_updates = true;
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        let existed = self.evict_existing(&tx_id, tx);
+                        if !existed {
+                            self.remaining += 1;
+                        }
                     }
                 }
             } else {
-                break;
+                break
             }
         }
     }
@@ -225,8 +454,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             }
 
             // Insert transactions that just got unlocked.
-            if let Some(unlocked) = self.all.get(&best.unlocks()) {
-                self.independent.insert(unlocked.clone());
+            if !self.overlay_by_id.is_empty() || !self.dependents.is_empty() {
+                let unlocks = best.unlocks();
+                let unlocked = self.overlay_by_id.get(&unlocks).cloned().or_else(|| {
+                    (!self.yielded_dependents.contains(&unlocks))
+                        .then(|| {
+                            self.dependents
+                                .get(&unlocks)
+                                .map(|dep| dep.effective_tx(self.snapshot_base_fee))
+                        })
+                        .flatten()
+                });
+                if let Some(unlocked) = unlocked {
+                    self.live_independent.insert(unlocked);
+                }
             }
 
             if self.skip_blobs && best.transaction.is_eip4844() {
@@ -306,7 +547,7 @@ impl<T: TransactionOrdering> Iterator for BestTransactions<T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.new_transaction_receiver.is_none().then_some(self.all.len()))
+        (0, self.new_transaction_receiver.is_none().then_some(self.remaining))
     }
 }
 
@@ -489,6 +730,9 @@ mod tests {
         test_utils::{MockOrdering, MockTransaction, MockTransactionFactory},
         BestTransactions, Priority,
     };
+    use alloy_primitives::Address;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
 
     #[reth_concurrency::test]
     fn test_best_iter() {
@@ -505,12 +749,12 @@ mod tests {
         }
 
         let mut best = pool.best();
-        assert_eq!(best.all.len(), num_tx as usize);
-        assert_eq!(best.independent.len(), 1);
+        assert_eq!(best.remaining, num_tx as usize);
+        assert_eq!(best.independent_len(), 1);
 
         // check tx are returned in order
         for nonce in 0..num_tx {
-            assert_eq!(best.independent.len(), 1);
+            assert_eq!(best.independent_len(), 1);
             let tx = best.next().unwrap();
             assert_eq!(tx.nonce(), nonce);
         }
@@ -617,9 +861,9 @@ mod tests {
         let mut best = pool.best();
 
         // mark the first tx as invalid
-        let invalid = best.independent.iter().next().unwrap();
+        let invalid = best.non_local_cursor.peek().unwrap().transaction.clone();
         best.mark_invalid(
-            &invalid.transaction.clone(),
+            &invalid,
             InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
         );
 
@@ -850,13 +1094,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to the 'all' map
-        assert_eq!(best.all.len(), 6);
-        assert!(best.all.contains_key(valid_new_tx.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 6);
+        assert!(best.contains_id(valid_new_tx.id()));
 
-        // Verify that the new transaction has been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(best.independent.contains(&pending_tx));
+        // Verify that the new transaction has been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(best.contains_independent(&pending_tx));
     }
 
     #[reth_concurrency::test]
@@ -897,13 +1141,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to the 'all' map
-        assert_eq!(best.all.len(), 6);
-        assert!(best.all.contains_key(valid_new_tx1.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 6);
+        assert!(best.contains_id(valid_new_tx1.id()));
 
-        // Verify that the new transaction has been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(best.independent.contains(&pending_tx1));
+        // Verify that the new transaction has been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(best.contains_independent(&pending_tx1));
 
         // Attempt to add a new transaction with a different nonce (not a duplicate)
         let base_tx2 = base_tx1.with_nonce(6);
@@ -920,13 +1164,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to 'all'
-        assert_eq!(best.all.len(), 7);
-        assert!(best.all.contains_key(valid_new_tx2.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 7);
+        assert!(best.contains_id(valid_new_tx2.id()));
 
-        // Verify that the new transaction has not been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(!best.independent.contains(&pending_tx2));
+        // Verify that the new transaction has not been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(!best.contains_independent(&pending_tx2));
     }
 
     #[reth_concurrency::test]
@@ -1255,5 +1499,502 @@ mod tests {
             "expected a full blob block (5+1 blobs across senders)"
         );
         assert_eq!(included_txs, 2, "expected one 5-blob tx and one 1-blob tx in the block");
+    }
+
+    #[test]
+    fn test_live_replacement_does_not_double_yield_dependent() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let sender = Address::with_last_byte(0x01);
+
+        let a0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(2)
+                .clone(),
+        );
+        let a1 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(5)
+                .clone(),
+        );
+        pool.add_transaction(a0.clone(), 0);
+        pool.add_transaction(a1.clone(), 0);
+
+        let mut best = pool.best();
+        assert_eq!(best.next().unwrap().hash(), a0.hash());
+        assert_eq!(best.next().unwrap().hash(), a1.hash());
+
+        // Replace `a0` in the pool with a fee-bumped tx whose tip (3) <= last yielded tip (5).
+        pool.remove_transaction(a0.id());
+        let a0_rep = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(3)
+                .clone(),
+        );
+        pool.add_transaction(a0_rep.clone(), 0);
+
+        assert_eq!(best.next().unwrap().hash(), a0_rep.hash());
+        best.no_updates();
+        let (_, upper) = best.size_hint();
+        let rest: Vec<_> = best.collect();
+        assert!(rest.is_empty(), "already-yielded a1 must not be yielded twice: {rest:?}");
+        assert!(upper.unwrap() >= rest.len());
+    }
+
+    #[test]
+    fn test_live_stashed_replacement_blocks_superseded_head_and_child() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let sender_a = Address::with_last_byte(0x01);
+        let sender_b = Address::with_last_byte(0x02);
+
+        let b0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_b)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(3)
+                .clone(),
+        );
+        let a0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(2)
+                .clone(),
+        );
+        pool.add_transaction(b0.clone(), 0);
+        pool.add_transaction(a0.clone(), 0);
+
+        let mut best = pool.best();
+        assert_eq!(best.next().unwrap().hash(), b0.hash());
+
+        // Replace `a0` with higher tip (5 > last_priority 3) so the live iterator stashes it.
+        pool.remove_transaction(a0.id());
+        let a0_rep = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(5)
+                .clone(),
+        );
+        pool.add_transaction(a0_rep, 0);
+
+        // Superseded snapshot `a0` is evicted and stashed `a0_rep` is not yielded.
+        assert!(best.next().is_none());
+
+        // A child `a1` at tip 1 stays blocked behind stashed `a0_rep` (no nonce gap).
+        let a1 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(1)
+                .clone(),
+        );
+        pool.add_transaction(a1, 0);
+
+        assert!(best.next().is_none(), "a1 must remain blocked behind stashed replacement a0_rep");
+    }
+
+    /// Reference model of `BestTransactions` using explicit `BTreeMap` + `BTreeSet` matching
+    /// pre-refactor `all`/`independent` semantics.
+    struct RefBest<T: TransactionOrdering> {
+        all: BTreeMap<TransactionId, PendingTransaction<T>>,
+        independent: BTreeSet<PendingTransaction<T>>,
+        invalid: FxHashSet<SenderId>,
+        rx: Option<Receiver<PendingTransaction<T>>>,
+        last_priority: Option<Priority<T::PriorityValue>>,
+        skip_blobs: bool,
+        allow_out_of_order: bool,
+    }
+
+    impl<T: TransactionOrdering> RefBest<T> {
+        fn new(pool: &PendingPool<T>) -> Self {
+            let mut all = BTreeMap::new();
+            let mut independent = BTreeSet::new();
+            for tx in pool.all() {
+                let pending = pool.get(tx.id()).unwrap().clone();
+                all.insert(*tx.id(), pending);
+            }
+            for (id, tx) in &all {
+                let has_anc = id.unchecked_ancestor().is_some_and(|anc| all.contains_key(&anc));
+                if !has_anc {
+                    independent.insert(tx.clone());
+                }
+            }
+            Self {
+                all,
+                independent,
+                invalid: FxHashSet::default(),
+                rx: Some(pool.new_transaction_receiver()),
+                last_priority: None,
+                skip_blobs: false,
+                allow_out_of_order: false,
+            }
+        }
+
+        fn add_new(&mut self) {
+            if self.rx.is_none() {
+                return
+            }
+            for _ in 0..MAX_NEW_TRANSACTIONS_PER_BATCH {
+                let Some(rx) = self.rx.as_mut() else { break };
+                match rx.try_recv() {
+                    Ok(tx) => {
+                        let tx_id = *tx.transaction.id();
+                        let stash = !self.allow_out_of_order &&
+                            self.last_priority.as_ref().is_some_and(|lp| &tx.priority > lp);
+                        if let Some(prev) = self.all.insert(tx_id, tx.clone()) {
+                            self.independent.remove(&prev);
+                        }
+                        if !stash &&
+                            !tx_id
+                                .unchecked_ancestor()
+                                .is_some_and(|anc| self.all.contains_key(&anc))
+                        {
+                            self.independent.insert(tx);
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn next(&mut self) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
+            loop {
+                self.add_new();
+                let best = self.independent.pop_last()?;
+                self.all.remove(best.transaction.id());
+                if self.invalid.contains(&best.transaction.sender_id()) {
+                    continue
+                }
+                if let Some(unlocked) = self.all.get(&best.unlocks()).cloned() {
+                    self.independent.insert(unlocked);
+                }
+                if self.skip_blobs && best.transaction.is_eip4844() {
+                    self.invalid.insert(best.transaction.sender_id());
+                } else {
+                    if self.rx.is_some() {
+                        self.last_priority = Some(best.priority.clone());
+                    }
+                    return Some(best.transaction)
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum LiveBestOp {
+        Next,
+        AddOrReplace { sender: u8, nonce: u64, tip: u128, is_blob: bool },
+        MarkInvalid(u8),
+        NoUpdates,
+        SkipBlobs,
+        AllowOutOfOrder,
+    }
+
+    fn live_best_op_strategy() -> impl Strategy<Value = LiveBestOp> {
+        prop_oneof![
+            5 => Just(LiveBestOp::Next),
+            4 => (0u8..4, 0u64..3, 1u128..15, any::<bool>()).prop_map(
+                |(sender, nonce, tip, is_blob)| LiveBestOp::AddOrReplace {
+                    sender,
+                    nonce,
+                    tip,
+                    is_blob,
+                }
+            ),
+            1 => (0u8..4).prop_map(LiveBestOp::MarkInvalid),
+            1 => Just(LiveBestOp::NoUpdates),
+            1 => Just(LiveBestOp::SkipBlobs),
+            1 => Just(LiveBestOp::AllowOutOfOrder),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_live_best_transactions_matches_reference(
+            init in prop::collection::vec((0u8..4, 0u64..3, 1u128..15, any::<bool>()), 1..10),
+            ops in prop::collection::vec(live_best_op_strategy(), 1..40),
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = PendingPool::new(MockOrdering::default());
+            let addrs: Vec<_> = (1u8..=4).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            let mut sender_next_nonce = [0u64; 4];
+            for (sender, _nonce, tip, is_blob) in init {
+                let s = sender as usize;
+                let nonce = sender_next_nonce[s];
+                sender_next_nonce[s] += 1;
+                let tx = if is_blob {
+                    f.validated_arc(
+                        MockTransaction::eip4844()
+                            .set_sender(addrs[s])
+                            .set_nonce(nonce)
+                            .set_max_fee(100)
+                            .set_priority_fee(tip)
+                            .clone(),
+                    )
+                } else {
+                    f.validated_arc(
+                        MockTransaction::eip1559()
+                            .set_sender(addrs[s])
+                            .set_nonce(nonce)
+                            .set_max_fee(100)
+                            .set_priority_fee(tip)
+                            .clone(),
+                    )
+                };
+                pool.add_transaction(tx, 0);
+            }
+
+            let mut best = pool.best();
+            let mut reference = RefBest::new(&pool);
+
+            for op in ops {
+                match op {
+                    LiveBestOp::Next => {
+                        let got = best.next().map(|tx| *tx.hash());
+                        let expected = reference.next().map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                    LiveBestOp::AddOrReplace { sender, nonce, tip, is_blob } => {
+                        let s = sender as usize;
+                        // Either replace an existing pooled nonce or append the next consecutive
+                        // nonce for this sender (maintaining PendingPool's gapless invariant).
+                        let target_nonce = if sender_next_nonce[s] == 0 {
+                            0
+                        } else {
+                            nonce % (sender_next_nonce[s] + 1)
+                        };
+                        let id = TransactionId::new(sender_ids[s], target_nonce);
+                        if target_nonce < sender_next_nonce[s] {
+                            pool.remove_transaction(&id);
+                        } else {
+                            sender_next_nonce[s] += 1;
+                        }
+                        let tx = if is_blob {
+                            f.validated_arc(
+                                MockTransaction::eip4844()
+                                    .set_sender(addrs[s])
+                                    .set_nonce(target_nonce)
+                                    .set_max_fee(100)
+                                    .set_priority_fee(tip)
+                                    .clone(),
+                            )
+                        } else {
+                            f.validated_arc(
+                                MockTransaction::eip1559()
+                                    .set_sender(addrs[s])
+                                    .set_nonce(target_nonce)
+                                    .set_max_fee(100)
+                                    .set_priority_fee(tip)
+                                    .clone(),
+                            )
+                        };
+                        pool.add_transaction(tx, 0);
+                    }
+                    LiveBestOp::MarkInvalid(sender) => {
+                        let dummy = f.validated_arc(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(0)
+                                .clone(),
+                        );
+                        best.mark_invalid(&dummy, InvalidPoolTransactionError::Underpriced);
+                        reference.invalid.insert(sender_ids[sender as usize]);
+                    }
+                    LiveBestOp::NoUpdates => {
+                        best.no_updates();
+                        reference.rx = None;
+                        reference.last_priority = None;
+                    }
+                    LiveBestOp::SkipBlobs => {
+                        best.skip_blobs();
+                        reference.skip_blobs = true;
+                    }
+                    LiveBestOp::AllowOutOfOrder => {
+                        best.allow_updates_out_of_order();
+                        reference.allow_out_of_order = true;
+                    }
+                }
+            }
+
+            // Drain remaining items and verify `size_hint` upper bound after `no_updates`.
+            best.no_updates();
+            reference.rx = None;
+            reference.last_priority = None;
+            let (_, upper) = best.size_hint();
+            let exp_upper = reference.all.len();
+            let got_rest: Vec<_> = best.map(|tx| *tx.hash()).collect();
+            let mut exp_rest = Vec::new();
+            while let Some(tx) = reference.next() {
+                exp_rest.push(*tx.hash());
+            }
+            prop_assert_eq!(&got_rest, &exp_rest);
+            prop_assert_eq!(upper, Some(exp_upper));
+            prop_assert!(upper.unwrap() >= got_rest.len());
+        }
+    }
+
+    #[test]
+    fn test_live_replacement_replaces_independent_and_preserves_size_hint() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx0 = MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_tx0 = Arc::new(f.validated(tx0));
+        let sender = valid_tx0.sender();
+        pool.add_transaction(valid_tx0.clone(), 0);
+
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        let tx0_rep = MockTransaction::eip1559()
+            .with_sender(sender)
+            .with_nonce(0)
+            .with_priority_fee(20)
+            .with_max_fee(20);
+        let valid_tx0_rep = Arc::new(f.validated(tx0_rep));
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: valid_tx0_rep.clone(),
+                priority: Priority::Value(20),
+            })
+            .unwrap();
+
+        let yielded = best.next().expect("replacement tx0 should be yielded");
+        assert_eq!(yielded.hash(), valid_tx0_rep.hash());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(0)));
+        assert!(best.next().is_none());
+
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+        assert_eq!(best.next().unwrap().hash(), valid_tx0.hash());
+
+        let tx2_old = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(5)
+                    .with_max_fee(5),
+            ),
+        );
+        let tx1 = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(1)
+                    .with_priority_fee(15)
+                    .with_max_fee(15),
+            ),
+        );
+        let tx2_new = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(2)
+                    .with_priority_fee(6)
+                    .with_max_fee(6),
+            ),
+        );
+
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 2,
+                transaction: tx2_old,
+                priority: Priority::Value(5),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 3,
+                transaction: tx1.clone(),
+                priority: Priority::Value(15),
+            })
+            .unwrap();
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 4,
+                transaction: tx2_new.clone(),
+                priority: Priority::Value(6),
+            })
+            .unwrap();
+
+        assert_eq!(best.next().unwrap().hash(), tx1.hash());
+        best.no_updates();
+        let (_, upper) = best.size_hint();
+        let rest: Vec<_> = best.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].hash(), tx2_new.hash());
+        assert_eq!(upper, Some(1));
+    }
+
+    #[test]
+    fn test_live_stashed_replacement_removes_superseded_independent() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx_high =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(100).with_max_fee(100);
+        let tx_low =
+            MockTransaction::eip1559().with_nonce(0).with_priority_fee(10).with_max_fee(10);
+        let valid_high = Arc::new(f.validated(tx_high));
+        let valid_low = Arc::new(f.validated(tx_low));
+        let low_sender = valid_low.sender();
+        pool.add_transaction(valid_high.clone(), 0);
+        pool.add_transaction(valid_low, 0);
+
+        let mut best = pool.best();
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(16);
+        best.new_transaction_receiver = Some(tx_receiver);
+
+        assert_eq!(best.next().unwrap().hash(), valid_high.hash());
+
+        let tx_low_rep = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(low_sender)
+                    .with_nonce(0)
+                    .with_priority_fee(200)
+                    .with_max_fee(200),
+            ),
+        );
+        tx_sender
+            .send(PendingTransaction {
+                submission_id: 1,
+                transaction: tx_low_rep,
+                priority: Priority::Value(200),
+            })
+            .unwrap();
+
+        assert!(best.next().is_none());
+        best.no_updates();
+        assert_eq!(best.size_hint(), (0, Some(1)));
     }
 }
