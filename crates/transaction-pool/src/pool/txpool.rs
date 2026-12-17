@@ -398,6 +398,7 @@ impl<T: TransactionOrdering> TxPool<T> {
                 }
             }
         }
+        self.blob_pool.set_pending_fees(self.all_transactions.pending_fees);
     }
 
     /// Updates the tracked basefee
@@ -2868,6 +2869,35 @@ mod tests {
         }
     }
 
+    fn validated_blob_frame(
+        sender: u8,
+        execution_fee_cap: u64,
+        blob_fee: u128,
+    ) -> ValidPoolTransaction<EthPooledTransaction> {
+        let mut frame = validated_frame(
+            Address::repeat_byte(sender),
+            SenderId::from(u64::from(sender)),
+            0,
+            execution_fee_cap,
+            5,
+        );
+        let mut inner = frame.transaction.frame_transaction().unwrap().clone();
+        inner.blob_versioned_hashes.push(B256::repeat_byte(1));
+        inner.fees.max_fee = U256::from(execution_fee_cap) * U256::from(inner.gas_limit()) +
+            U256::from(alloy_eips::eip4844::DATA_GAS_PER_BLOB) * U256::from(blob_fee);
+        inner.fees.max_priority_fee_per_gas = U256::from(20);
+        let metadata = frame.transaction.frame_validation().unwrap().clone();
+        frame.transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(inner.seal_slow()),
+                frame.sender(),
+            ),
+            0,
+        );
+        frame.transaction.set_frame_validation(metadata).unwrap();
+        frame
+    }
+
     fn frame_selection_pool(
     ) -> (TxPool<CoinbaseTipOrdering<EthPooledTransaction>>, Vec<TxHash>, FrameValidationContext)
     {
@@ -2997,21 +3027,7 @@ mod tests {
             u128::from(base_fee + 2),
         );
         let competitor_hash = *competitor.hash();
-        let mut frame = validated_frame(Address::repeat_byte(2), SenderId::from(2), 0, base_fee, 5);
-        let mut inner = frame.transaction.frame_transaction().unwrap().clone();
-        inner.blob_versioned_hashes.push(B256::repeat_byte(1));
-        inner.fees.max_fee = U256::from(base_fee + 1) * U256::from(inner.gas_limit()) +
-            U256::from(2 * alloy_eips::eip4844::DATA_GAS_PER_BLOB);
-        inner.fees.max_priority_fee_per_gas = U256::from(20);
-        let metadata = frame.transaction.frame_validation().unwrap().clone();
-        frame.transaction = EthPooledTransaction::new(
-            alloy_consensus::transaction::Recovered::new_unchecked(
-                TransactionSigned::Eip8141(inner.seal_slow()),
-                frame.sender(),
-            ),
-            0,
-        );
-        frame.transaction.set_frame_validation(metadata).unwrap();
+        let frame = validated_blob_frame(2, base_fee + 1, 2);
         let frame_id = *frame.id();
         let frame_hash = *frame.hash();
 
@@ -3067,6 +3083,38 @@ mod tests {
             assert_eq!(*tx.hash(), expected_hash);
             assert_eq!(priority, Priority::Value(U256::from(expected_tip)));
         }
+        pool.assert_invariants();
+    }
+
+    #[reth_concurrency::test]
+    fn parked_blob_eviction_uses_the_budget_after_the_blob_charge() {
+        let config = PoolConfig {
+            blob_limit: SubPoolLimit { max_txs: 1, max_size: usize::MAX },
+            ..Default::default()
+        };
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), config);
+        let mut info =
+            BlockInfo { pending_basefee: 100, pending_blob_fee: Some(500), ..pool.block_info() };
+        pool.set_block_info(info);
+
+        // Each frame looks affordable at the gross fee cap. After paying for its blob at the
+        // higher price, the first frame has less left for execution.
+        let worse = validated_blob_frame(1, 16, 1_000);
+        let better = validated_blob_frame(2, 64, 1_000);
+        let worse_hash = *worse.hash();
+        let better_id = *better.id();
+        for tx in [worse, better] {
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+        }
+        assert_eq!(pool.pending_pool.len(), 2);
+
+        info.pending_blob_fee = Some(1_000);
+        pool.set_block_info(info);
+        assert_eq!(pool.blob_pool.len(), 2);
+        let removed = pool.discard_worst();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(*removed[0].hash(), worse_hash);
+        assert!(pool.blob_pool.contains(&better_id));
         pool.assert_invariants();
     }
 
@@ -5936,6 +5984,38 @@ mod tests {
             pool.best_transactions().map(|x| x.id().nonce).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+    }
+
+    #[reth_concurrency::test]
+    fn payload_keeps_live_arrival_with_same_priority_and_submission_id() {
+        let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        let mut factory = MockTransactionFactory::default();
+        let mut transaction = |sender, cap| {
+            factory.validated(
+                MockTransaction::eip1559()
+                    .with_sender(Address::repeat_byte(sender))
+                    .with_max_fee(cap)
+                    .with_priority_fee(5),
+            )
+        };
+        let unlocked = transaction(1, 95);
+        let first = transaction(2, 105);
+        let colliding = transaction(3, 105);
+        let mut expected = [*unlocked.hash(), *first.hash(), *colliding.hash()];
+        pool.add_transaction(unlocked, U256::MAX, 0, None).unwrap();
+        assert_eq!(pool.basefee_pool.len(), 1);
+
+        // The unlocked transaction has synthetic ID 1. Both arrivals are priced at the payload's
+        // base fee, so the second arrival ties the unlocked transaction on both fee and ID.
+        let best = pool.best_transactions_with_attributes(BestTransactionsAttributes::base_fee(90));
+        for tx in [first, colliding] {
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+        }
+        let mut actual = best.map(|tx| *tx.hash()).collect::<Vec<_>>();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[reth_concurrency::test]

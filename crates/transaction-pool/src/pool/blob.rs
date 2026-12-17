@@ -1,11 +1,13 @@
 use super::txpool::PendingFees;
 use crate::{
     identifier::{SenderId, TransactionId},
-    ordering::satisfies_base_fee,
+    ordering::{blob_frame, frame_execution_fee_cap, satisfies_base_fee},
     pool::size::SizeTracker,
     traits::BestTransactionsAttributes,
     PoolTransaction, SubPoolLimit, ValidPoolTransaction,
 };
+use alloy_consensus::Transaction;
+use alloy_primitives::U256;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -198,19 +200,21 @@ impl<T: PoolTransaction> BlobTransactions<T> {
 
     /// Resorts the transactions in the pool based on the pool's current [`PendingFees`].
     pub(crate) fn reprioritize(&mut self) {
-        // mem::take to modify without allocating, then collect to rebuild the BTreeSet
-        self.all = std::mem::take(&mut self.all)
-            .into_iter()
-            .map(|mut tx| {
+        self.all = self
+            .by_id
+            .values_mut()
+            .map(|tx| {
                 tx.update_priority(&self.pending_fees);
-                tx
+                tx.clone()
             })
             .collect();
+    }
 
-        // we need to update `by_id` as well because removal from `all` can only happen if the
-        // `BlobTransaction`s in each struct are consistent
-        for tx in self.by_id.values_mut() {
-            tx.update_priority(&self.pending_fees);
+    /// Reprices parked transactions whenever the fees used for eviction change.
+    pub(crate) fn set_pending_fees(&mut self, fees: PendingFees) {
+        if self.pending_fees != fees {
+            self.pending_fees = fees;
+            self.reprioritize();
         }
     }
 
@@ -232,9 +236,7 @@ impl<T: PoolTransaction> BlobTransactions<T> {
             .map(|id| self.remove_transaction(&id).expect("transaction exists"))
             .collect();
 
-        // Update pending fees and reprioritize
-        self.pending_fees = *pending_fees;
-        self.reprioritize();
+        self.set_pending_fees(*pending_fees);
 
         removed
     }
@@ -303,24 +305,36 @@ impl<T: PoolTransaction> BlobTransaction<T> {
         submission_id: u64,
         pending_fees: &PendingFees,
     ) -> Self {
-        let priority = blob_tx_priority(
-            transaction.max_fee_per_blob_gas().unwrap_or_default(),
-            pending_fees.blob_fee,
-            transaction.max_fee_per_gas(),
-            pending_fees.base_fee as u128,
-        );
+        let priority = Self::priority(&transaction, pending_fees);
         let ord = BlobOrd { priority, submission_id };
         Self { transaction, ord }
     }
 
     /// Updates the priority for the transaction based on the current pending fees.
     pub(crate) fn update_priority(&mut self, pending_fees: &PendingFees) {
-        self.ord.priority = blob_tx_priority(
-            self.transaction.max_fee_per_blob_gas().unwrap_or_default(),
+        self.ord.priority = Self::priority(&self.transaction, pending_fees);
+    }
+
+    fn priority(transaction: &ValidPoolTransaction<T>, pending_fees: &PendingFees) -> i64 {
+        let (blob_fee_cap, execution_fee_cap) = if let Some(frame) =
+            blob_frame(&transaction.transaction)
+        {
+            let blob_gas = frame.blob_gas_used().unwrap_or_default().max(1);
+            // The entire budget is an upper bound on what the frame can spend on blobs.
+            let blob_fee_cap = (frame.fees.max_fee / U256::from(blob_gas)).saturating_to();
+            let execution_fee_cap = frame_execution_fee_cap(frame, pending_fees.blob_fee)
+                .unwrap_or_default()
+                .saturating_to();
+            (blob_fee_cap, execution_fee_cap)
+        } else {
+            (transaction.max_fee_per_blob_gas().unwrap_or_default(), transaction.max_fee_per_gas())
+        };
+        blob_tx_priority(
+            blob_fee_cap,
             pending_fees.blob_fee,
-            self.transaction.max_fee_per_gas(),
-            pending_fees.base_fee as u128,
-        );
+            execution_fee_cap,
+            u128::from(pending_fees.base_fee),
+        )
     }
 }
 

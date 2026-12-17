@@ -102,8 +102,7 @@ where
         blob_fee: u128,
     ) -> Priority<Self::PriorityValue> {
         if let Some(frame) = blob_frame(transaction) {
-            frame_execution_budget(frame, blob_fee)
-                .map(|budget| budget / U256::from(frame.gas_limit().max(1)))
+            frame_execution_fee_cap(frame, blob_fee)
                 .and_then(|cap| cap.checked_sub(U256::from(base_fee)))
                 .map(|tip| tip.min(frame.fees.max_priority_fee_per_gas))
                 .into()
@@ -143,6 +142,11 @@ pub(crate) fn satisfies_base_fee(
     } else {
         transaction.max_fee_per_gas() >= u128::from(base_fee)
     }
+}
+
+/// Returns the execution fee cap after reserving the blob charge from the shared budget.
+pub(crate) fn frame_execution_fee_cap(frame: &TxEip8141, blob_fee: u128) -> Option<U256> {
+    Some(frame_execution_budget(frame, blob_fee)? / U256::from(frame.gas_limit().max(1)))
 }
 
 /// The shared budget pays for blobs before execution gas.
