@@ -18,6 +18,7 @@ mod get;
 mod list;
 mod migrate_v2;
 pub mod migrate_v3;
+pub mod migrate_v3_history;
 mod prune_checkpoints;
 mod repair_trie;
 mod settings;
@@ -85,6 +86,9 @@ pub enum Subcommands {
     /// Migrate storage layout from v2 (MDBX) to v3 (evmdb)
     #[command(name = "migrate-v3")]
     MigrateV3(migrate_v3::Command),
+    /// Migrate v2 static files and history indices to v3 hybrid archive (evmdb-archive)
+    #[command(name = "migrate-v3-history")]
+    MigrateV3History(migrate_v3_history::Command),
 }
 
 impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C> {
@@ -259,6 +263,9 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
                 command
                     .execute::<N>(&data_dir, self.env.chain.as_ref(), self.env.db.database_args())
                     .await?;
+            }
+            Subcommands::MigrateV3History(command) => {
+                command.execute::<N>(&data_dir).await?;
             }
         }
 

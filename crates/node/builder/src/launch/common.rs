@@ -564,6 +564,21 @@ where
         .with_minimum_pruning_distance(prune_config.minimum_pruning_distance)
         .with_bal_store(bal_store);
 
+        let factory = if self.node_config().storage_settings().uses_evmdb_archive() ||
+            factory.cached_storage_settings().uses_evmdb_archive()
+        {
+            let archive_dir = self.data_dir().evmdb_archive();
+            info!(
+                target: "reth::cli",
+                path = ?archive_dir,
+                "Opening evmdb-archive backend (--storage.v3-history)"
+            );
+            let archive = reth_evmdb_archive::EvmdbArchiveProvider::open_default(&archive_dir)?;
+            factory.with_fast_archive(Arc::new(archive))
+        } else {
+            factory
+        };
+
         recover(&factory)?;
 
         // Check consistency between the database and static files, returning

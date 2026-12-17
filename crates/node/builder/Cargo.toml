@@ -38,6 +38,7 @@ reth-node-events.workspace = true
 reth-node-metrics.workspace = true
 reth-payload-builder.workspace = true
 reth-primitives-traits.workspace = true
+reth-evmdb-archive.workspace = true
 reth-provider.workspace = true
 reth-prune.workspace = true
 reth-rpc.workspace = true

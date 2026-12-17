@@ -54,6 +54,12 @@ pub enum SetCommand {
         #[clap(action(ArgAction::Set))]
         value: bool,
     },
+    /// Enable or disable v3 hybrid archive storage (`evmdb-archive`) for static files and history
+    /// indices
+    V3History {
+        #[clap(action(ArgAction::Set))]
+        value: bool,
+    },
 }
 
 impl Command {
@@ -93,8 +99,11 @@ impl Command {
             println!("No storage settings found, creating new settings.");
         }
 
-        let mut settings @ StorageSettings { storage_v2: _, storage_v3: _ } =
-            settings.unwrap_or_else(StorageSettings::v1);
+        let mut settings @ StorageSettings {
+            storage_v2: _,
+            storage_v3: _,
+            storage_v3_history: _,
+        } = settings.unwrap_or_else(StorageSettings::v1);
 
         // Update the setting based on the key
         match cmd {
@@ -116,6 +125,17 @@ impl Command {
                     settings.storage_v2 = true;
                 }
                 println!("Set storage_v3 = {}", value);
+            }
+            SetCommand::V3History { value } => {
+                if settings.storage_v3_history == value {
+                    println!("storage_v3_history is already set to {}", value);
+                    return Ok(());
+                }
+                settings.storage_v3_history = value;
+                if value {
+                    settings.storage_v2 = true;
+                }
+                println!("Set storage_v3_history = {}", value);
             }
         }
 

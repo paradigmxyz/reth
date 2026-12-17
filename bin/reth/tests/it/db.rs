@@ -264,7 +264,7 @@ fn db_checkpoints_and_settings_before_static_file_repair() {
         );
         assert_eq!(
             run("db", &["settings", "get"]),
-            format!("Current storage settings:\nStorageSettings {{\n    storage_v2: {storage_v2},\n    storage_v3: false,\n}}\n")
+            format!("Current storage settings:\nStorageSettings {{\n    storage_v2: {storage_v2},\n    storage_v3: false,\n    storage_v3_history: false,\n}}\n")
         );
         assert_eq!(fs::metadata(path).unwrap().len(), len);
     }

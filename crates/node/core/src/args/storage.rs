@@ -14,6 +14,7 @@ static STORAGE_DEFAULTS: OnceLock<DefaultStorageValues> = OnceLock::new();
 pub struct DefaultStorageValues {
     v2: bool,
     v3: bool,
+    v3_history: bool,
 }
 
 impl DefaultStorageValues {
@@ -38,11 +39,17 @@ impl DefaultStorageValues {
         self.v3 = v;
         self
     }
+
+    /// Set the default V3 hybrid archive storage flag
+    pub const fn with_v3_history(mut self, v: bool) -> Self {
+        self.v3_history = v;
+        self
+    }
 }
 
 impl Default for DefaultStorageValues {
     fn default() -> Self {
-        Self { v2: true, v3: false }
+        Self { v2: true, v3: false, v3_history: false }
     }
 }
 
@@ -83,17 +90,36 @@ pub struct StorageArgs {
         default_missing_value = "true",
     )]
     pub v3: bool,
+
+    /// Enable V3 hybrid archive storage (`evmdb-archive`) for static files and history indices
+    /// for new databases.
+    ///
+    /// Can be enabled standalone (on top of v2 layout) or combined with `--storage.v3`.
+    /// Existing databases always use the settings persisted in their metadata regardless of this
+    /// flag.
+    #[arg(
+        long = "storage.v3-history",
+        default_value_t = DefaultStorageValues::get_global().v3_history,
+        num_args = 0..=1,
+        default_missing_value = "true",
+    )]
+    pub v3_history: bool,
 }
 
 impl StorageArgs {
     /// Converts CLI storage arguments into [`StorageSettings`].
     pub const fn storage_settings(&self) -> StorageSettings {
-        if self.v3 {
+        let base = if self.v3 {
             StorageSettings::v3()
-        } else if self.v2 {
+        } else if self.v2 || self.v3_history {
             StorageSettings::v2()
         } else {
             StorageSettings::v1()
+        };
+        if self.v3_history {
+            base.with_v3_history()
+        } else {
+            base
         }
     }
 }
@@ -101,7 +127,7 @@ impl StorageArgs {
 impl Default for StorageArgs {
     fn default() -> Self {
         let defaults = DefaultStorageValues::get_global();
-        Self { v2: defaults.v2, v3: defaults.v3 }
+        Self { v2: defaults.v2, v3: defaults.v3, v3_history: defaults.v3_history }
     }
 }
 
@@ -167,6 +193,43 @@ mod tests {
     fn test_storage_v3_explicit_false() {
         let args = CommandParser::<StorageArgs>::parse_from(["reth", "--storage.v3=false"]).args;
         assert!(!args.v3);
+        assert!(!args.v3_history);
         assert_eq!(args.storage_settings(), StorageSettings::v2());
+    }
+
+    #[test]
+    fn test_storage_v3_history_standalone() {
+        let args =
+            CommandParser::<StorageArgs>::parse_from(["reth", "--storage.v3-history"]).args;
+        assert!(args.v3_history);
+        assert!(!args.v3);
+        assert_eq!(args.storage_settings(), StorageSettings::v3_history());
+        assert!(args.storage_settings().uses_evmdb_archive());
+        assert!(!args.storage_settings().uses_evmdb());
+
+        let args =
+            CommandParser::<StorageArgs>::parse_from(["reth", "--storage.v3-history=true"]).args;
+        assert!(args.v3_history);
+        assert_eq!(args.storage_settings(), StorageSettings::v3_history());
+
+        let args =
+            CommandParser::<StorageArgs>::parse_from(["reth", "--storage.v3-history=false"]).args;
+        assert!(!args.v3_history);
+        assert_eq!(args.storage_settings(), StorageSettings::v2());
+    }
+
+    #[test]
+    fn test_storage_v3_and_v3_history_combined() {
+        let args = CommandParser::<StorageArgs>::parse_from([
+            "reth",
+            "--storage.v3",
+            "--storage.v3-history",
+        ])
+        .args;
+        assert!(args.v3);
+        assert!(args.v3_history);
+        assert_eq!(args.storage_settings(), StorageSettings::v3().with_v3_history());
+        assert!(args.storage_settings().uses_evmdb());
+        assert!(args.storage_settings().uses_evmdb_archive());
     }
 }
