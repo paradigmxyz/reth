@@ -432,12 +432,19 @@ where
     }
 
     // Commits up to `ranges_per_check` account ranges, handing the state off once none remain.
+    // Each range's successor is fetched while its storage and code download, within the pass so
+    // the pivot stays the same.
     async fn download_ranges(&mut self, write: SnapWrite) -> Result<Step, SnapSyncError> {
-        for _ in 0..self.ranges_per_check {
+        let mut prefetched = None;
+        for remaining in (0..self.ranges_per_check).rev() {
             if self.cancel.is_cancelled() {
                 return Ok(Step::Stop)
             }
-            let range = match self.accounts.next().await? {
+            let step = match prefetched.take() {
+                Some(next) => Some(next.await?),
+                None => self.accounts.next().await?,
+            };
+            let range = match step {
                 Some(AccountRangeStep::Verified(range)) => range,
                 Some(AccountRangeStep::Unavailable { origin, peer_id }) => {
                     debug!(target: "sync::snap", ?peer_id, %origin, "Peer does not serve the pivot state");
@@ -445,11 +452,13 @@ where
                 }
                 None => return self.hand_off(write).await,
             };
+            let next = if remaining > 0 { self.accounts.prefetch(&range)? } else { None };
             if let Some(step) = self.download_storage_and_code(&range).await? {
                 return Ok(step)
             }
             let coverage = self.accounts.commit(range, Default::default(), Vec::new()).await?;
             self.metrics.set_account_progress(coverage.next());
+            prefetched = next;
         }
         Ok(Step::Continue)
     }
@@ -639,6 +648,7 @@ mod tests {
     };
     use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+    use reth_concurrency::_async::time::Instant;
     use reth_eth_wire_types::{
         snap::{AccountRangeMessage, BlockAccessListsMessage},
         BlockAccessLists,
@@ -659,6 +669,7 @@ mod tests {
         cell::RefCell,
         collections::{HashMap, VecDeque},
         sync::Arc,
+        time::Duration,
     };
 
     type Factory = ProviderFactory<MockNodeTypesWithDB>;
@@ -1305,6 +1316,45 @@ mod tests {
 
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
         assert_eq!(client.storage_requests().len(), 1);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn next_account_range_is_requested_before_the_current_ones_storage() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let slots = vec![(key(1), U256::from(11))];
+        let mut accounts = accounts();
+        accounts[0].1.storage_root = storage_root_of(&slots);
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        // Responses go out in request order, so the second range is served before the first
+        // range's storage only if it was requested first.
+        let client = Arc::new(
+            ScriptedSnapClient::new([
+                account_range(1, &accounts, 0..1, &[key(1)]),
+                account_range(2, &accounts, 1..3, &[key(2), FAR]),
+                storage_ranges(1, &[&slots], &slots, &[]),
+            ])
+            .with_delay(DELAY),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy());
+        let start = Instant::now();
+
+        let outcome = bootstrap.run().await.unwrap();
+
+        // The second range arrives during the first range's storage request, so the download
+        // takes two round trips instead of three.
+        assert_eq!(start.elapsed(), 2 * DELAY);
+        let SnapBootstrapOutcome::TrieRebuild { write, .. } = outcome else {
+            panic!("the state is complete: {outcome:?}")
+        };
+        assert_eq!(client.origins().len(), 2);
+        assert_eq!(client.storage_requests().len(), 1);
+        let provider = factory.database_provider_ro().unwrap();
+        assert!(provider.account_coverage(write).unwrap().unwrap().is_complete());
+        assert_eq!(stored_slots(&provider, key(1)), slots);
     }
 
     #[reth_concurrency::test]
