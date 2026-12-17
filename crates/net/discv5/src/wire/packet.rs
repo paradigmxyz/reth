@@ -1115,7 +1115,8 @@ mod tests {
         Session::from_keys(&[3; 16], &[3; 16])
     }
 
-    /// Decodes a datagram addressed to the second node of [`SESSION_KEYS`] as far as it goes.
+    /// Decodes a datagram addressed to the second node of [`SESSION_KEYS`] as far as it goes, the
+    /// records of NODES included.
     fn decode_fully(mut datagram: Vec<u8>) {
         let mask = &SESSION_KEYS.1.mask;
         if let Ok(packet) = decode_packet(mask, &mut datagram) &&
@@ -1125,7 +1126,7 @@ mod tests {
                 packet.ciphertext,
             )
         {
-            let _ = Message::decode(plaintext);
+            let _ = Message::decode(plaintext).map(with_decoded_records);
         }
     }
 

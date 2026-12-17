@@ -10,7 +10,7 @@
 //! complete packet to a reusable buffer.
 
 mod crypto;
-mod message;
+pub(crate) mod message;
 mod packet;
 
 pub use crypto::{
