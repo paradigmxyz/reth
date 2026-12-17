@@ -13,7 +13,7 @@ use reth_codecs_derive::add_arbitrary_tests;
 /// unsupported fields are stripped out.
 #[derive(Clone, Debug, PartialEq, Eq, Copy)]
 pub struct UnifiedStatus {
-    /// The eth protocol version (eth/66 to eth/72).
+    /// The eth protocol version.
     pub version: EthVersion,
     /// The chain ID identifying the peer’s network.
     pub chain: Chain,
