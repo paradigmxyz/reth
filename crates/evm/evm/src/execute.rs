@@ -25,7 +25,13 @@ use reth_storage_api::StateProvider;
 use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPostState};
 
 #[cfg(feature = "std")]
-use evm2::evm::{CacheDB, Db};
+use alloy_eips::BlockNumHash;
+#[cfg(feature = "std")]
+use evm2::{
+    constants::BLOCK_HASH_HISTORY,
+    evm::{CacheDB, Db},
+    interpreter::Word,
+};
 #[cfg(feature = "std")]
 use reth_execution_types::BundleSource;
 #[cfg(feature = "std")]
@@ -1077,6 +1083,17 @@ impl<Evm, DB: Database> BasicBlockExecutor<Evm, DB> {
             block_access_list: None,
         }
     }
+
+    fn commit_block(&mut self, block: BlockNumHash, state: BundleState) {
+        self.batch_database.commit_source(&BundleSource(&state));
+        self.batch_state.extend(state);
+
+        // The backing state may predate the batch. Keep the hashes the next block can read.
+        if let Some(expired) = block.number.checked_sub(BLOCK_HASH_HISTORY) {
+            self.batch_database.cache.block_hashes.remove(&Word::from(expired));
+        }
+        self.batch_database.insert_block_hash(&Word::from(block.number), &block.hash);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1162,10 +1179,7 @@ where
         let (output, block_access_list) =
             Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
         self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
+        self.commit_block(block.num_hash(), output.state);
 
         Ok(output.result)
     }
@@ -1185,10 +1199,7 @@ where
             Some(Box::new(state_hook)),
         )?;
         self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
+        self.commit_block(block.num_hash(), output.state);
 
         Ok(output.result)
     }
@@ -1671,6 +1682,9 @@ mod tests {
     use alloy_eips::eip2930::AccessListItem;
     use alloy_primitives::{Bytes, TxKind, U256};
 
+    #[cfg(feature = "std")]
+    use evm2::evm::EmptyDB;
+
     #[test]
     fn traced_inspector_forwards_inspector_config() {
         struct NoSteps;
@@ -1741,5 +1755,23 @@ mod tests {
         assert_parts(&Either::<_, Recovered<TxLegacy>>::Left(recovered.clone()));
         assert_parts(&Either::<Recovered<TxLegacy>, _>::Right(recovered.clone()));
         assert_parts(&WithTxEnv { tx_env: (), tx: Arc::new(recovered) });
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn batch_evicts_expired_block_hashes() {
+        let mut executor = BasicBlockExecutor::new((), EmptyDB::default());
+        for number in 0..=BLOCK_HASH_HISTORY {
+            let block = BlockNumHash::new(number, B256::from(U256::from(number)));
+            executor.commit_block(block, BundleState::default());
+        }
+
+        // BLOCKHASH itself returns zero for expired blocks even if the cache keeps them.
+        let hashes = &executor.batch_database.cache.block_hashes;
+        assert!(!hashes.contains_key(&U256::ZERO));
+        for number in 1..=BLOCK_HASH_HISTORY {
+            let key = U256::from(number);
+            assert_eq!(hashes[&key], B256::from(key));
+        }
     }
 }
