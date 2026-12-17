@@ -72,7 +72,7 @@ where
             // HTTP/1.0 has no chunked encoding, so the client couldn't tell an aborted stream
             // from a complete response.
             if parts.version < hyper::Version::HTTP_11 {
-                rp = rp.buffer().await;
+                rp = rp.buffer().await.into();
             }
 
             // If the response is empty it means that it was a notification or empty batch.

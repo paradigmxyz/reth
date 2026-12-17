@@ -254,9 +254,9 @@ impl PendingSubscriptionSink {
     /// the return value is simply ignored because no further notification are propagated
     /// once reject has been called.
     pub async fn reject(self, err: impl Into<ErrorObjectOwned>) {
-        let err = MethodResponse::subscription_error(self.id, err.into());
+        let err = MethodResponse::subscription_error(self.id, err.into()).buffer().await;
         _ = self.inner.send(err.to_json()).await;
-        _ = self.subscribe.send(err);
+        _ = self.subscribe.send(err.into());
     }
 
     /// Attempt to accept the subscription and respond the subscription method call.
@@ -299,7 +299,9 @@ impl PendingSubscriptionSink {
             self.id,
             ResponsePayload::success_borrowed(&sink.uniq_sub.sub_id),
             sink.inner.max_response_size() as usize,
-        );
+        )
+        .buffer()
+        .await;
         let success = response.is_success();
 
         // TODO: #1052
@@ -309,7 +311,7 @@ impl PendingSubscriptionSink {
         // The same message is sent twice here because one is sent directly to the transport layer
         // and the other one is sent internally to accept the subscription.
         sink.inner.send(response.to_json()).await.map_err(|_| PendingSubscriptionAcceptError)?;
-        self.subscribe.send(response).map_err(|_| PendingSubscriptionAcceptError)?;
+        self.subscribe.send(response.into()).map_err(|_| PendingSubscriptionAcceptError)?;
 
         if success {
             Ok(sink)
@@ -660,7 +662,9 @@ mod tests {
         let Some(MethodCallback::Unsubscription(unsubscribe)) = methods.method("unsub") else {
             panic!("`unsub` is an unsubscription");
         };
-        unsubscribe(Id::Number(id), Params::new(Some(&params)), conn_id, usize::MAX).into_json()
+        unsubscribe(Id::Number(id), Params::new(Some(&params)), conn_id, usize::MAX)
+            .try_into_json()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -672,7 +676,7 @@ mod tests {
         let (pending, response) = harness.subscribe(1, conn_id, &tx);
         let first = pending.accept().await.unwrap();
         let ack = r#"{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}"#;
-        assert_eq!(response.await.into_json(), ack);
+        assert_eq!(response.await.try_into_json().unwrap(), ack);
         assert_eq!(rx.recv().await.unwrap(), ack);
 
         // The provider hands out the id again: the second call fails with exactly one error.
@@ -680,7 +684,7 @@ mod tests {
         assert!(matches!(pending.accept().await, Err(PendingSubscriptionAcceptError)));
         let error =
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error"}}"#;
-        assert_eq!(response.await.into_json(), error);
+        assert_eq!(response.await.try_into_json().unwrap(), error);
         assert_eq!(rx.recv().await.unwrap(), error);
         assert!(rx.try_recv().is_err());
 
