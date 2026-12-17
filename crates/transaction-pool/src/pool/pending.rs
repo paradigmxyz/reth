@@ -3,11 +3,7 @@
 use crate::{
     identifier::{SenderId, TransactionId},
     ordering::satisfies_base_fee,
-    pool::{
-        best::{BestTransactions, BestTransactionsWithFees},
-        size::SizeTracker,
-        txpool::PendingFees,
-    },
+    pool::{best::BestTransactions, size::SizeTracker, txpool::PendingFees},
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
 use imbl::OrdMap;
@@ -133,22 +129,27 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// which case the transaction's subgraph is also automatically marked invalid, See (1.).
     /// Invalid transactions are skipped.
     pub fn best(&self) -> BestTransactions<T> {
-        BestTransactions {
+        self.best_with_pricing(None)
+    }
+
+    fn best_with_pricing(&self, fees: Option<(PendingFees, PendingFees)>) -> BestTransactions<T> {
+        let mut best = BestTransactions {
             all: self.by_id.clone(),
-            independent: self.independent_transactions.values().cloned().collect(),
+            independent: BTreeSet::new(),
             invalid: Default::default(),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
-            frame_ordering: None,
+            pricing: fees.map(|(pending, target)| (Arc::clone(&self.ordering), pending, target)),
+            check_all_fees: fees.is_some_and(|(pending, target)| pending != target),
             skip_blobs: false,
             allow_updates_out_of_order: false,
-        }
-    }
-
-    /// Prices live blob frame arrivals using the same fees as the initial snapshot.
-    fn best_with_live_fees(&self, fees: PendingFees) -> BestTransactions<T> {
-        let mut best = self.best();
-        best.frame_ordering = Some((Arc::clone(&self.ordering), fees));
+        };
+        best.independent = self
+            .independent_transactions
+            .values()
+            .cloned()
+            .map(|tx| best.price_ready(tx))
+            .collect();
         best
     }
 
@@ -158,9 +159,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &self,
         base_fee: u64,
         base_fee_per_blob_gas: u64,
-    ) -> BestTransactionsWithFees<T> {
+    ) -> BestTransactions<T> {
         let fees = PendingFees { base_fee, blob_fee: u128::from(base_fee_per_blob_gas) };
-        BestTransactionsWithFees { best: self.best_with_live_fees(fees), fees, check_all: true }
+        let mut best = self.best_with_pricing(Some((fees, fees)));
+        best.check_all_fees = true;
+        best
     }
 
     /// Same as `best` but also includes the given unlocked transactions.
@@ -177,22 +180,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &self,
         unlocked: Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
         fees: PendingFees,
-        blob_frames: Option<&FxHashSet<TransactionId>>,
-    ) -> BestTransactionsWithFees<T> {
-        let mut best = self.best_with_live_fees(fees);
-        for id in blob_frames.into_iter().flatten() {
-            if let Some(tx) = best.all.get_mut(id) {
-                let was_independent = best.independent.remove(tx);
-                tx.priority = self.ordering.priority_with_blob_fee(
-                    &tx.transaction.transaction,
-                    fees.base_fee,
-                    fees.blob_fee,
-                );
-                if was_independent {
-                    best.independent.insert(tx.clone());
-                }
-            }
-        }
+        pending_fees: PendingFees,
+    ) -> BestTransactions<T> {
+        let mut best = self.best_with_pricing(Some((pending_fees, fees)));
 
         for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
@@ -206,7 +196,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             best.all.insert(tx_id, transaction);
         }
 
-        BestTransactionsWithFees { best, fees, check_all: blob_frames.is_some() }
+        best
     }
 
     /// Returns an iterator over all transactions in the pool
@@ -300,11 +290,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
             if satisfies_base_fee(&tx.transaction.transaction, fees.base_fee, fees.blob_fee) {
                 // Re-insert the transaction with new priority.
-                tx.priority = self.ordering.priority_with_blob_fee(
-                    &tx.transaction.transaction,
-                    fees.base_fee,
-                    fees.blob_fee,
-                );
+                tx.reprice(&self.ordering, fees);
 
                 self.size_of += tx.transaction.size();
                 if highest.is_none() {
@@ -334,7 +320,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
-    /// Refresh pending and eviction priorities for blob frames after either base fee changes.
+    /// Refresh pending and eviction priorities after a blob-fee-only change.
     pub(crate) fn reprice_blob_frames(
         &mut self,
         blob_frames: &FxHashSet<TransactionId>,
@@ -353,20 +339,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
             let mut updated = tx.clone();
             updated.priority = priority;
-            if let Some(independent) = self.independent_transactions.get_mut(&id.sender) &&
-                independent.transaction.id() == id
-            {
-                *independent = updated.clone();
-            }
-            if let Some(highest) = self.highest_nonces.get_mut(&id.sender) &&
-                highest.transaction.id() == id
-            {
-                if let Some(index) = &mut self.highest_nonces_by_priority {
-                    index.remove(highest, &self.local_transactions_config);
-                    index.insert(updated.clone(), &self.local_transactions_config);
-                }
-                *highest = updated.clone();
-            }
+            self.update_independents_and_highest_nonces(&updated);
             self.by_id.insert(*id, updated);
         }
     }
@@ -391,12 +364,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
         }
     }
 
-    /// Updates the independent transaction and highest nonces set, assuming the given transaction
-    /// is being _added_ to the pool.
+    /// Updates the sender's lowest and highest entries after insertion or repricing.
     fn update_independents_and_highest_nonces(&mut self, tx: &PendingTransaction<T>) {
         match self.highest_nonces.entry(tx.transaction.sender_id()) {
             Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() < tx.transaction.nonce() {
+                if entry.get().transaction.nonce() <= tx.transaction.nonce() {
                     if let Some(index) = &mut self.highest_nonces_by_priority {
                         index.remove(entry.get(), &self.local_transactions_config);
                         index.insert(tx.clone(), &self.local_transactions_config);
@@ -413,7 +385,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         }
         match self.independent_transactions.entry(tx.transaction.sender_id()) {
             Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() > tx.transaction.nonce() {
+                if entry.get().transaction.nonce() >= tx.transaction.nonce() {
                     *entry.get_mut() = tx.clone();
                 }
             }
@@ -843,6 +815,14 @@ pub struct PendingTransaction<T: TransactionOrdering> {
 }
 
 impl<T: TransactionOrdering> PendingTransaction<T> {
+    pub(crate) fn reprice(&mut self, ordering: &T, fees: PendingFees) {
+        self.priority = ordering.priority_with_blob_fee(
+            &self.transaction.transaction,
+            fees.base_fee,
+            fees.blob_fee,
+        );
+    }
+
     /// The next transaction of the sender: `nonce + 1`
     pub fn unlocks(&self) -> TransactionId {
         self.transaction.transaction_id.descendant()
