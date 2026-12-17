@@ -219,6 +219,10 @@ where
             )?;
         }
 
+        if node_config.storage_settings().uses_evmdb_archive() {
+            crate::db::migrate_v3_history::maybe_auto_migrate_v2_to_v3_history(&data_dir)?;
+        }
+
         tracing::info!(target: "reth::cli", path = ?db_path, "Opening database");
         let database = init_db(db_path.clone(), self.db.database_args())?
             .with_metrics_if(self.db.metrics_enabled());

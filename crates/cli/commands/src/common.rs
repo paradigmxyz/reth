@@ -181,6 +181,20 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
             debug!(target: "reth::cli", chain=%self.chain.chain(), genesis=?self.chain.genesis_hash(), "Initializing genesis");
             init_genesis_with_settings(&provider_factory, self.storage_settings())?;
         }
+        let uses_archive = self.storage_settings().uses_evmdb_archive() ||
+            reth_provider::StorageSettingsCache::cached_storage_settings(&provider_factory)
+                .uses_evmdb_archive();
+        if uses_archive &&
+            (access.is_read_write() ||
+                data_dir
+                    .evmdb_archive()
+                    .join(reth_evmdb_archive::ARCHIVE_MANIFEST_FILENAME)
+                    .exists())
+        {
+            let archive =
+                reth_evmdb_archive::EvmdbArchiveProvider::open_default(data_dir.evmdb_archive())?;
+            provider_factory.set_fast_archive(Some(Arc::new(archive)));
+        }
 
         Ok(Environment { config, provider_factory, data_dir })
     }

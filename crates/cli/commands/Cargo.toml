@@ -30,6 +30,7 @@ reth-era-downloader.workspace = true
 reth-era-utils.workspace = true
 reth-etl.workspace = true
 reth-evmdb.workspace = true
+reth-evmdb-archive.workspace = true
 reth-evm.workspace = true
 reth-exex.workspace = true
 reth-fs-util.workspace = true

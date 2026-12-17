@@ -295,6 +295,14 @@ impl<D> ChainPath<D> {
         self.data_dir().join("evmdb")
     }
 
+    /// Returns the path to the `evmdb-archive` hybrid archive directory for this chain
+    /// (`--storage.v3-history`).
+    ///
+    /// `<DIR>/<CHAIN_ID>/evmdb-archive`
+    pub fn evmdb_archive(&self) -> PathBuf {
+        self.data_dir().join("evmdb-archive")
+    }
+
     /// Returns the path to the static files directory for this chain.
     ///
     /// `<DIR>/<CHAIN_ID>/static_files`
