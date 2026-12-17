@@ -709,22 +709,7 @@ where
             }
         }
 
-        ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
-            .inspect_err(|err| {
-                if matches!(
-                    err,
-                    InvalidPoolTransactionError::IntrinsicGasTooLow |
-                        InvalidPoolTransactionError::Consensus(
-                            InvalidTransactionError::GasTooLow
-                        )
-                ) {
-                    self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
-                } else {
-                    self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
-                }
-            })?;
-
-        // light blob tx pre-checks
+        // Reject malformed blob counts before a fork-dependent gas error can mask them.
         if transaction.is_blob_transaction() {
             // Cancun fork is required for blob txs, including blob-carrying frames.
             if !self.fork_tracker.is_cancun_activated() {
@@ -751,6 +736,21 @@ where
                 ))
             }
         }
+
+        ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
+            .inspect_err(|err| {
+                if matches!(
+                    err,
+                    InvalidPoolTransactionError::IntrinsicGasTooLow |
+                        InvalidPoolTransactionError::Consensus(
+                            InvalidTransactionError::GasTooLow
+                        )
+                ) {
+                    self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
+                } else {
+                    self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
+                }
+            })?;
 
         // Transaction gas limit validation (EIP-7825 for Osaka+)
         let tx_gas_limit_cap =
@@ -2292,7 +2292,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn eip8141_blob_count_obeys_active_limit() {
+    fn blob_count_obeys_active_limit() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
             .set_bogota(true)
@@ -2311,6 +2311,33 @@ mod tests {
                 Eip4844PoolTransactionError::TooManyEip4844Blobs { have: 2, permitted: 1 }
             ))
         ));
+
+        // 15k gas fits Amsterdam but not Osaka. Only a valid blob count qualifies for fork skew.
+        validator.transaction_validation_gas_rules.store(EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::OSAKA),
+        });
+        for count in 0..=2 {
+            let tx = TxEip4844 {
+                chain_id: validator.chain_id(),
+                gas_limit: 15_000,
+                max_fee_per_gas: 1,
+                max_fee_per_blob_gas: 1,
+                blob_versioned_hashes: vec![B256::repeat_byte(1); count],
+                ..Default::default()
+            };
+            let signed = tx.into_signed(Signature::test_signature());
+            let pooled = EthPooledTransaction::new(
+                alloy_consensus::transaction::Recovered::new_unchecked(signed.into(), sender),
+                0,
+            );
+            let error =
+                validator.validate_stateless(TransactionOrigin::External, &pooled).unwrap_err();
+            assert_eq!(
+                PoolError::new(*pooled.hash(), error).is_bad_transaction(),
+                count != 1,
+                "blob count {count}"
+            );
+        }
     }
 
     #[reth_concurrency::test]
