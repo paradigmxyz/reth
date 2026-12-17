@@ -17,7 +17,7 @@ use reth_metrics::{
     metrics::{Counter, Gauge},
     Metrics,
 };
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
@@ -35,9 +35,11 @@ use tracing::{debug, warn};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
 
 #[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::sync::parking_lot::Mutex;
+use reth_concurrency::sync::{parking_lot::Mutex, time::Instant};
 
 #[cfg(test)]
 use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
