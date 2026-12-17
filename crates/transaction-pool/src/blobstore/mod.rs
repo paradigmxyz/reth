@@ -656,6 +656,11 @@ impl ComputedCells {
         versioned_hashes: &[B256],
         cell_mask: BlobCellMask,
     ) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
+        let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+        // The stores ask every sidecar they hold, and reading the cache would promote them all.
+        if !versioned_hashes.iter().any(|requested| hashes.contains(requested)) {
+            return Ok(Vec::new())
+        }
         let cached = if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             None
         } else {
@@ -667,7 +672,6 @@ impl ComputedCells {
                 .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                 .collect())
         };
-        let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
         // A blob without all of its cells or proofs is skipped, as alloy does.
         Ok(versioned_hashes
             .iter()
@@ -952,6 +956,26 @@ mod tests {
         let parity = BlobCellMask::from_bits(1 << 100);
         let found = computed.match_versioned_hashes(tx, &short, &hashes, parity).unwrap();
         assert_eq!(found.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[reth_concurrency::test]
+    fn computed_cells_unmatched_sidecars_keep_eviction_order() {
+        let (full, all) = fixture();
+        let computed =
+            ComputedCells { max_size: 2 * size_of_val(all.cells()), ..Default::default() };
+        let (oldest, newer, newest) = (B256::random(), B256::random(), B256::random());
+        computed.insert(oldest, all.cells().into());
+        computed.insert(newer, all.cells().into());
+        // A request matching none of its blobs leaves the oldest entry first to be evicted.
+        let parity = BlobCellMask::from_bits(1 << 100);
+        assert!(computed
+            .match_versioned_hashes(oldest, full, &[B256::ZERO], parity)
+            .unwrap()
+            .is_empty());
+        computed.insert(newest, all.cells().into());
+        let cache = computed.cache.lock();
+        assert!(!cache.cells.contains(&oldest));
+        assert!(cache.cells.contains(&newer));
     }
 
     #[reth_concurrency::test]
