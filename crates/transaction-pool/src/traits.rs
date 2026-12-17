@@ -2015,12 +2015,6 @@ impl PoolTransaction for EthPooledTransaction {
         self.attach_blob_sidecar(sidecar);
         true
     }
-
-    fn admission_size(&self) -> usize {
-        self.size().saturating_add(self.blob_sidecar().map_or(0, |sidecar| {
-            sidecar.sidecar().size().saturating_add(sidecar.cells().map_or(0, |cells| cells.size()))
-        }))
-    }
 }
 
 impl<T: Typed2718> Typed2718 for EthPooledTransaction<T> {
@@ -2032,7 +2026,7 @@ impl<T: Typed2718> Typed2718 for EthPooledTransaction<T> {
 impl<T: InMemorySize> InMemorySize for EthPooledTransaction<T> {
     #[inline]
     fn size(&self) -> usize {
-        self.in_memory_size +
+        let size = self.in_memory_size +
             self.frame_validation.as_ref().map_or(0, |metadata| {
                 // Admission metadata can exceed the wire payload for code/storage-heavy prefixes.
                 // Include its allocation in pool pressure accounting without changing encoded
@@ -2045,7 +2039,14 @@ impl<T: InMemorySize> InMemorySize for EthPooledTransaction<T> {
                         std::mem::size_of::<(Address, U256)>() +
                     metadata.dependencies.signers.capacity() *
                         std::mem::size_of::<crate::validate::FrameSignerDependency>()
-            })
+            });
+
+        match &self.blob_sidecar {
+            EthBlobTransactionSidecar::Present(sidecar) => size
+                .saturating_add(sidecar.sidecar().size())
+                .saturating_add(sidecar.cells().map_or(0, |cells| cells.size())),
+            _ => size,
+        }
     }
 }
 
@@ -2817,14 +2818,14 @@ mod tests {
         ));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), BlobCellMask::from_bits(0));
         assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
-        assert_eq!(pooled.admission_size(), pooled.size() + cells.without_blobs().size());
+        assert_eq!(pooled.size(), pooled.in_memory_size + cells.without_blobs().size());
 
         assert!(pooled.set_blob_sidecar(PooledBlobSidecar::from_cells(cells.clone())));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), cells.mask());
         assert_eq!(pooled.blob_sidecar().and_then(PooledBlobSidecar::cells), Some(&cells));
         assert_eq!(
-            pooled.admission_size(),
-            pooled.size() + cells.without_blobs().size() + cells.size()
+            pooled.size(),
+            pooled.in_memory_size + cells.without_blobs().size() + cells.size()
         );
 
         // Both sizes follow the attached sidecar, however the transaction was built.
@@ -2847,7 +2848,7 @@ mod tests {
                 assert!(pooled.set_blob_sidecar(sidecar.clone()));
                 assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
                 assert_eq!(pooled.encoded_length_eth72(), Some(without_blobs.encode_2718_len()));
-                assert_eq!(pooled.admission_size(), pooled.size() + retained);
+                assert_eq!(pooled.size(), pooled.in_memory_size + retained);
             }
         }
 
@@ -2858,11 +2859,11 @@ mod tests {
             vec![Bytes48::default(); 2],
         ));
         assert!(pooled.set_blob_sidecar(legacy.clone().into()));
-        assert_eq!(pooled.admission_size(), pooled.size() + legacy.size());
+        assert_eq!(pooled.size(), pooled.in_memory_size + legacy.size());
         assert_eq!(pooled.encoded_length(), blob_tx(legacy).encode_2718_len());
         assert_eq!(pooled.encoded_length_eth72(), None);
         drop(pooled.take_blob());
-        assert_eq!(pooled.admission_size(), pooled.size());
+        assert_eq!(pooled.size(), pooled.in_memory_size);
 
         // Blobs without commitments still count, so pending imports are charged for them.
         let malformed = blob_tx(
