@@ -624,14 +624,22 @@ impl ComputedCells {
         };
         let cells = match cached {
             Some(cells) => cells,
-            None => self.compute(tx, sidecar)?,
+            None => {
+                let cells: Arc<[Cell]> = sidecar
+                    .compute_cells()
+                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                    .into();
+                self.insert(tx, Arc::clone(&cells));
+                cells
+            }
         };
         Ok(cell_mask.matching_cells_from_computed_cells(&cells))
     }
 
     /// Returns the cells and proofs of the blobs of `sidecar` matching `versioned_hashes`, by
-    /// index in `versioned_hashes`. Parity cells are computed outside the budget unless cached, so
-    /// only trusted callers such as the engine API use this.
+    /// index in `versioned_hashes`. Parity cells come from the cached cells of `tx`. Without them
+    /// only the matched blobs are computed, outside the budget and uncached, so only trusted
+    /// callers such as the engine API use this.
     pub(crate) fn match_versioned_hashes(
         &self,
         tx: TxHash,
@@ -639,6 +647,17 @@ impl ComputedCells {
         versioned_hashes: &[B256],
         cell_mask: BlobCellMask,
     ) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
+        let cached = if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
+            None
+        } else {
+            self.cache.lock().cells.get(&tx).cloned()
+        };
+        let Some(cells) = cached else {
+            return Ok(sidecar
+                .match_versioned_hashes_cells(versioned_hashes, cell_mask)
+                .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                .collect())
+        };
         let matches = sidecar
             .versioned_hashes()
             .enumerate()
@@ -650,17 +669,6 @@ impl ComputedCells {
                     .map(move |(idx, _)| (idx, blob))
             })
             .collect::<Vec<_>>();
-        if matches.is_empty() || cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
-            return Ok(sidecar
-                .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                .collect())
-        }
-        let cached = self.cache.lock().cells.get(&tx).cloned();
-        let cells = match cached {
-            Some(cells) => cells,
-            None => self.compute(tx, sidecar)?,
-        };
         // A blob without all of its cells or proofs is skipped, as alloy does.
         Ok(matches
             .into_iter()
@@ -677,7 +685,7 @@ impl ComputedCells {
             .collect())
     }
 
-    /// Caches every cell of `tx`, as computed when its sidecar was validated.
+    /// Caches every cell of `tx`, such as those computed when its sidecar was validated.
     pub(crate) fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
         let cache = &mut *self.cache.lock();
         // A concurrent request may have computed them first. Empty cells add no size, so caching
@@ -691,18 +699,6 @@ impl ComputedCells {
                 cache.size -= size_of_val(&*evicted);
             }
         }
-    }
-
-    // Computes every cell of `tx` outside the lock and caches them.
-    fn compute(
-        &self,
-        tx: TxHash,
-        sidecar: &BlobTransactionSidecarEip7594,
-    ) -> Result<Arc<[Cell]>, BlobStoreError> {
-        let cells: Arc<[Cell]> =
-            sidecar.compute_cells().map_err(|err| BlobStoreError::Other(Box::new(err)))?.into();
-        self.insert(tx, Arc::clone(&cells));
-        Ok(cells)
     }
 
     /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
