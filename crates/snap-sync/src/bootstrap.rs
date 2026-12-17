@@ -11,7 +11,6 @@ use crate::{
     DEFAULT_SCAN_CHUNK,
 };
 use alloy_eips::BlockNumHash;
-use futures::future::{ready, select, Either, Ready};
 use reth_db_api::transaction::DbTxMut;
 use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
 use reth_primitives_traits::AlloyBlockHeader;
@@ -20,11 +19,7 @@ use reth_storage_api::{
     MetadataWriter, StageCheckpointWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::{
-    fmt,
-    future::Future,
-    pin::{pin, Pin},
-};
+use std::{fmt, future::Future};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -458,8 +453,7 @@ where
                 None => return self.hand_off(write).await,
             };
             let next = if remaining > 0 { self.accounts.prefetch(&range)? } else { None };
-            let (step, next) = self.download_storage_and_code_overlapping(&range, next).await;
-            if let Some(step) = step? {
+            if let Some(step) = self.download_storage_and_code(&range).await? {
                 return Ok(step)
             }
             let coverage = self.accounts.commit(range, Default::default(), Vec::new()).await?;
@@ -467,22 +461,6 @@ where
             prefetched = next;
         }
         Ok(Step::Continue)
-    }
-
-    // Persists the storage and code `range` needs while `next` fetches the following range.
-    // Returns `next` still running, or its output once done.
-    async fn download_storage_and_code_overlapping<Fut: Future>(
-        &mut self,
-        range: &VerifiedRange,
-        next: Option<Fut>,
-    ) -> (Result<Option<Step>, SnapSyncError>, Option<Either<Pin<Box<Fut>>, Ready<Fut::Output>>>)
-    {
-        let Some(next) = next else { return (self.download_storage_and_code(range).await, None) };
-        let work = pin!(self.download_storage_and_code(range));
-        match select(work, Box::pin(next)).await {
-            Either::Left((step, next)) => (step, Some(Either::Left(next))),
-            Either::Right((output, work)) => (work.await, Some(Either::Right(ready(output)))),
-        }
     }
 
     // Persists the storage and code `range` needs. `Some` ends the pass. Both commit as they
