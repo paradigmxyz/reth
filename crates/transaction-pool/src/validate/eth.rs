@@ -1853,7 +1853,10 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
                 let gas = calculate_gas(&adjacent);
                 let (tx_cap, execution_cap) = adjacent.version.tx_gas_caps();
                 if gas_limit <= tx_cap &&
-                    gas.intrinsic_gas.max(gas.floor_gas) <= gas_limit.min(execution_cap)
+                    gas.intrinsic_gas.max(gas.floor_gas) <= gas_limit.min(execution_cap) &&
+                    transaction
+                        .ensure_max_init_code_size(adjacent.version.max_initcode_size)
+                        .is_ok()
                 {
                     return Err(InvalidTransactionError::GasTooLow.into())
                 }
@@ -1895,7 +1898,7 @@ mod tests {
         eip7825::MAX_TX_GAS_LIMIT_OSAKA,
         eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
     };
-    use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, B256, U256};
+    use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, TxKind, B256, U256};
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
@@ -2400,6 +2403,24 @@ mod tests {
         for (limit, bad) in [(MAX_TX_GAS_LIMIT_OSAKA, false), (MAX_TX_GAS_LIMIT_OSAKA + 1, true)] {
             access_list.gas_limit = limit;
             let tx = pooled_eip1559_tx(access_list.clone(), sender);
+            let error = ensure_intrinsic_gas(&tx, &rules).unwrap_err();
+            assert_eq!(PoolError::new(*tx.hash(), error).is_bad_transaction(), bad);
+        }
+
+        // Both sizes fit Osaka's gas floor, but only creation is subject to its initcode limit.
+        let max = evm2::Version::base(evm2::SpecId::OSAKA).max_initcode_size;
+        for (to, len, bad) in [
+            (TxKind::Create, max, false),
+            (TxKind::Create, max + 1, true),
+            (calldata.to, max + 1, false),
+        ] {
+            let tx = alloy_consensus::TxEip1559 {
+                to,
+                input: vec![0; len].into(),
+                gas_limit: 1_000_000,
+                ..calldata.clone()
+            };
+            let tx = pooled_eip1559_tx(tx, sender);
             let error = ensure_intrinsic_gas(&tx, &rules).unwrap_err();
             assert_eq!(PoolError::new(*tx.hash(), error).is_bad_transaction(), bad);
         }
