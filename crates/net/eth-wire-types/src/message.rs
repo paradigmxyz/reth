@@ -290,14 +290,17 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for ProtocolBroadcastMes
 /// The `eth/69` announces the historical block range served by the node. Removes total difficulty
 /// information. And removes the Bloom field from receipts transferred over the protocol.
 ///
-/// The `eth/70` (EIP-7975) keeps the eth/69 status format and introduces partial receipts.
-/// requests/responses.
+/// The `eth/70` ([EIP-7975](https://eips.ethereum.org/EIPS/eip-7975)) keeps the eth/69 status
+/// format and introduces partial receipt requests/responses.
 ///
-/// The `eth/71` draft extends eth/70 with block access list request/response messages.
+/// The `eth/71` ([EIP-8159](https://eips.ethereum.org/EIPS/eip-8159)) draft extends eth/70 with
+/// block access list request/response messages.
 ///
-/// The `eth/72` (EIP-8070) adds a cell mask to transaction announcements and cell requests.
+/// The `eth/72` ([EIP-8070](https://eips.ethereum.org/EIPS/eip-8070)) adds a cell mask to
+/// transaction announcements and cell requests.
 ///
-/// The `eth/73` (EIP-8408) adds indexed cell requests and responses.
+/// The `eth/73` ([EIP-8408](https://eips.ethereum.org/EIPS/eip-8408)) adds indexed cell requests
+/// and responses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
