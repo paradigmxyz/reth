@@ -210,7 +210,7 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
             return Ok(())
         }
         let sidecar = data
-            .recover(EnvKzgSettings::Default.get())
+            .recover(self.kzg_settings().get())
             .map_err(|err| BlobStoreError::Other(Box::new(err)))?;
         self.insert(tx, BlobTransactionSidecarVariant::Eip7594(sidecar).into())
     }
@@ -357,6 +357,15 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
 
     /// How many blobs are in the blob store.
     fn blobs_len(&self) -> usize;
+
+    /// Sets the KZG settings blobs are rebuilt from cells with, called when the pool is created.
+    /// A store that keeps them must also return them from [`Self::kzg_settings`].
+    fn set_kzg_settings(&self, _settings: EnvKzgSettings) {}
+
+    /// Returns the KZG settings the default [`Self::insert_cells`] rebuilds blobs with.
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        EnvKzgSettings::Default
+    }
 }
 
 /// Error variants that can occur when interacting with a blob store.
@@ -454,13 +463,17 @@ impl RebuiltSidecars {
         tx: TxHash,
         cells: &BlobTransactionCellSidecar,
     ) -> Option<Arc<BlobTransactionSidecarVariant>> {
-        if let Some(sidecar) = self.cache.lock().sidecars.get(&tx) {
-            return Some(Arc::clone(sidecar))
-        }
+        let settings = {
+            let cache = &mut *self.cache.lock();
+            if let Some(sidecar) = cache.sidecars.get(&tx) {
+                return Some(Arc::clone(sidecar))
+            }
+            cache.kzg_settings.clone()
+        };
         if !cells.is_recoverable() {
             return None
         }
-        let settings = EnvKzgSettings::Default.get();
+        let settings = settings.get();
         // Joining kept data columns is far cheaper than recovering the blobs. Only the kept
         // cells' proofs were checked when stored, so the joined sidecar's proofs are checked too.
         let joined = BlobCellMask::DATA_COLUMNS.is_subset_of(cells.mask()).then(|| {
@@ -507,6 +520,16 @@ impl RebuiltSidecars {
             cache.size -= evicted.size();
         }
     }
+
+    /// Sets the KZG settings later rebuilds use.
+    pub(crate) fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.cache.lock().kzg_settings = settings;
+    }
+
+    /// Returns the KZG settings rebuilds use.
+    pub(crate) fn kzg_settings(&self) -> EnvKzgSettings {
+        self.cache.lock().kzg_settings.clone()
+    }
 }
 
 impl Default for RebuiltSidecars {
@@ -515,17 +538,20 @@ impl Default for RebuiltSidecars {
             cache: Mutex::new(RebuiltCache {
                 sidecars: LruMap::with_hasher(u32::MAX, Default::default()),
                 size: 0,
+                kzg_settings: EnvKzgSettings::Default,
             }),
             max_size: MAX_REBUILT_SIDECARS_SIZE,
         }
     }
 }
 
-// The rebuilt sidecars, least recently used first out, and their total size.
+// The rebuilt sidecars, least recently used first out, their total size, and the KZG settings
+// they're rebuilt with.
 #[derive(Debug)]
 struct RebuiltCache {
     sidecars: LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, FbBuildHasher<32>>,
     size: usize,
+    kzg_settings: EnvKzgSettings,
 }
 
 /// Every cell of the full sidecars whose parity cells were requested, so serving them to several

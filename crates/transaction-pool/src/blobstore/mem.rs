@@ -4,7 +4,7 @@ use crate::blobstore::{
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::B256Map, B256};
@@ -416,6 +416,14 @@ impl BlobStore for InMemoryBlobStore {
     fn blobs_len(&self) -> usize {
         self.inner.size_tracker.blobs_len()
     }
+
+    fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.inner.rebuilt.set_kzg_settings(settings)
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
+    }
 }
 
 /// Removes the given blob from the store and returns the size of the blob that was removed.
@@ -441,7 +449,11 @@ fn insert_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::cells::tests::{fixture, subset};
+    use crate::{
+        blobstore::cells::tests::{fixture, subset},
+        test_utils::{custom_kzg_settings, OkValidator},
+        CoinbaseTipOrdering, EthPooledTransaction, Pool,
+    };
     use alloy_consensus::BlobTransactionSidecar;
     use alloy_eips::{
         eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
@@ -689,5 +701,37 @@ mod tests {
         assert_eq!(store.get_cell_sidecar(tx).unwrap().map(|cells| cells.mask()), Some(new_mask));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
+    }
+
+    #[reth_concurrency::test]
+    fn pool_rebuilds_blobs_with_validator_kzg_settings() {
+        let settings = custom_kzg_settings();
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(vec![blob], settings.get())
+                .unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings.get()).unwrap();
+        // Every other column, so the blobs and proofs must be rebuilt.
+        let mask = BlobCellMask::from_bits(u128::MAX / 3);
+        let half = BlobTransactionCellSidecar::new(
+            all.commitments().to_vec(),
+            all.proofs().to_vec(),
+            all.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+        let store = InMemoryBlobStore::default();
+        let tx = B256::random();
+        store.insert_cells(tx, half).unwrap();
+        let validator =
+            OkValidator::<EthPooledTransaction>::default().with_kzg_settings(settings.clone());
+        let _pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), store.clone(), Default::default());
+        assert_eq!(store.kzg_settings(), settings);
+        assert_eq!(
+            store.get(tx).unwrap().unwrap(),
+            Arc::new(BlobTransactionSidecarVariant::Eip7594(full))
+        );
     }
 }
