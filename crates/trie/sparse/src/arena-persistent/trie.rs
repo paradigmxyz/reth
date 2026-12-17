@@ -23,26 +23,13 @@ use tracing::{instrument, trace};
 
 impl SparseTrie for PersistentArenaParallelSparseTrie {
     #[instrument(level = "trace", target = TRACE_TARGET, skip_all)]
-    fn set_root(
-        &mut self,
-        nodes: &mut [ProofTrieNode],
-        retain_updates: bool,
-    ) -> SparseTrieResult<()> {
+    fn set_root(&mut self, root: ProofTrieNode, retain_updates: bool) -> SparseTrieResult<()> {
         debug_assert!(
             matches!(self.upper_arena[self.root], ArenaSparseNode::EmptyRoot { .. }),
             "set_root called on a trie that already has revealed nodes"
         );
-
-        let nodes = sort_proof_nodes(nodes);
-        assert!(
-            !nodes.is_empty() && nodes[0].path.is_empty(),
-            "calculator root batch must contain the root at the empty path"
-        );
-        validate_extension_child(&nodes[0], nodes.get(1))?;
-        let extension_child = take_extension_child(nodes, 0);
-        let root = mem::replace(&mut nodes[0], ProofTrieNode::empty());
-        self.upper_arena[self.root] =
-            Self::node_from_proof(&mut self.upper_arena, root, extension_child);
+        assert!(root.path.is_empty(), "root node must be at the empty path");
+        self.upper_arena[self.root] = Self::node_from_proof(&mut self.upper_arena, root, None);
         self.set_updates(retain_updates);
         Ok(())
     }

@@ -1525,7 +1525,7 @@ mod tests {
             RlpNode::word_rlp(&B256::ZERO),
         ));
         let root = ProofTrieNode { path: Nibbles::new(), node: root, masks: None };
-        trie.set_root(&mut [root.clone()], false).unwrap();
+        trie.set_root(root.clone(), false).unwrap();
         let error = trie
             .reveal_nodes(&mut [
                 root,
@@ -1542,7 +1542,7 @@ mod tests {
         assert!(trie.buffers.updates.is_none());
 
         trie.clear();
-        trie.set_root(&mut [ProofTrieNode::empty()], true).unwrap();
+        trie.set_root(ProofTrieNode::empty(), true).unwrap();
         assert_eq!(trie.root(epoch(1)), EMPTY_ROOT_HASH);
         assert!(trie.buffers.updates.is_some());
     }
@@ -1769,7 +1769,7 @@ mod tests {
                     min_leaves_for_prune: 3,
                 },
             );
-            apst.set_root(&mut [harness.root_node()], true).expect("set_root should succeed");
+            apst.set_root(harness.root_node(), true).expect("set_root should succeed");
 
             harness.assert_changes(&mut apst, changeset1.clone());
 
@@ -1822,7 +1822,7 @@ mod tests {
                 min_leaves_for_prune: 0,
             },
         );
-        trie.set_root(&mut [ProofTrieNode::empty()], true).unwrap();
+        trie.set_root(ProofTrieNode::empty(), true).unwrap();
         apply_leaf_edits(
             &mut trie,
             &[
@@ -1976,7 +1976,7 @@ mod tests {
         let harness = TrieTestHarness::new(storage);
         for cutoff in [TrieNodeEpoch::UNMODIFIED, epoch(2)] {
             let mut trie = PersistentArenaParallelSparseTrie::default();
-            trie.set_root(&mut [harness.root_node()], false).unwrap();
+            trie.set_root(harness.root_node(), false).unwrap();
             let (mut proof, _) = harness.proof_v2(&mut [ProofV2Target::new(lone)]);
             trie.reveal_nodes(&mut proof).unwrap();
             // Revealed proof nodes retain their old epoch until an edit dirties them.
@@ -2426,7 +2426,7 @@ mod tests {
                     min_revealed_nodes,
                     ..Default::default()
                 });
-            original.set_root(&mut [harness.root_node()], true).unwrap();
+            original.set_root(harness.root_node(), true).unwrap();
             let mut targets =
                 harness.storage().keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
             let (mut upper_nodes, _) = harness.proof_v2(&mut targets);
@@ -2543,7 +2543,7 @@ mod tests {
         root_nodes.retain(|node| node.path == extension.key);
         assert_eq!(root_nodes.len(), 1);
         let mut source = PersistentArenaParallelSparseTrie::default();
-        source.set_root(&mut [root_proof.clone()], true).unwrap();
+        source.set_root(root_proof.clone(), true).unwrap();
         assert_eq!(source.upper_arena.len(), 1);
         assert!(has_blinded_branch(&source.upper_arena, source.root));
         assert_eq!(source.root(epoch(9)), harness.original_root());
@@ -2662,7 +2662,7 @@ mod tests {
             (SHARED_PREFIX_KEY, U256::from(2)),
         ]));
         let mut source = PersistentArenaParallelSparseTrie::default();
-        source.set_root(&mut [harness.root_node()], true).unwrap();
+        source.set_root(harness.root_node(), true).unwrap();
         assert!(has_blinded_branch(&source.upper_arena, source.root));
         assert_eq!(source.root(epoch(0)), harness.original_root());
         let mut dirty = source.snapshot();
@@ -2793,7 +2793,7 @@ mod tests {
                     min_leaves_for_prune,
                     ..Default::default()
                 });
-            trie.set_root(&mut [TrieTestHarness::new(storage.clone()).root_node()], false).unwrap();
+            trie.set_root(TrieTestHarness::new(storage.clone()).root_node(), false).unwrap();
             let mut previous = None;
             for round in 1..=64 {
                 // Always snapshot the small survivor before revealing the larger working set,
@@ -2930,7 +2930,7 @@ mod tests {
                     min_leaves_for_prune,
                     ..Default::default()
                 });
-            trie.set_root(&mut [harness.root_node()], false).unwrap();
+            trie.set_root(harness.root_node(), false).unwrap();
             let mut targets = storage.keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
             let (mut proof, _) = harness.proof_v2(&mut targets);
             trie.reveal_nodes(&mut proof).unwrap();
@@ -2976,7 +2976,7 @@ mod tests {
                 .collect::<BTreeMap<_, _>>();
             let harness = TrieTestHarness::new(storage.clone());
             let mut trie = PersistentArenaParallelSparseTrie::default();
-            trie.set_root(&mut [harness.root_node()], false).unwrap();
+            trie.set_root(harness.root_node(), false).unwrap();
             let mut targets = storage.keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
             let (mut proof, _) = harness.proof_v2(&mut targets);
             trie.reveal_nodes(&mut proof).unwrap();
