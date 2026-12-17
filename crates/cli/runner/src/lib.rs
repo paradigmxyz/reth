@@ -20,7 +20,7 @@ use std::{
     pin::{pin, Pin},
     time::Duration,
 };
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 use tracing::info;
@@ -110,7 +110,7 @@ impl CliRunner {
         // Executes the command until it finished or ctrl-c was fired
         let command_res = self.runtime.handle().block_on(run_to_completion_or_panic(
             task_manager_handle,
-            run_until_ctrl_c_if(self.config.handle_signals, command),
+            run_until_signal(&self.config, &self.runtime, command),
         ));
 
         if let Err(err) = &command_res {
@@ -170,7 +170,7 @@ impl CliRunner {
         // Wait for the command to complete or ctrl-c
         let command_res = self.runtime.handle().block_on(run_to_completion_or_panic(
             task_manager_handle,
-            run_until_ctrl_c_if(self.config.handle_signals, async move {
+            run_until_signal(&self.config, &self.runtime, async move {
                 command_handle.await.expect("Failed to join blocking task")
             }),
         ));
@@ -267,6 +267,12 @@ pub struct CliRunnerConfig {
     /// command must handle these signals itself, for example to stop components that depend on
     /// the spawned tasks before their graceful shutdown starts.
     pub handle_signals: bool,
+    /// Whether the runner, on the first `SIGINT` or `SIGTERM`, asks the command to stop through
+    /// [`Runtime::on_shutdown_request`](reth_tasks::Runtime::on_shutdown_request) and waits up to
+    /// [`CliRunnerConfig::graceful_shutdown_timeout`] for it, instead of dropping it at once.
+    ///
+    /// Disabled by default. A second signal drops the command.
+    pub request_shutdown: bool,
 }
 
 impl Default for CliRunnerConfig {
@@ -278,7 +284,11 @@ impl Default for CliRunnerConfig {
 impl CliRunnerConfig {
     /// Creates a new config with default values.
     pub const fn new() -> Self {
-        Self { graceful_shutdown_timeout: DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, handle_signals: true }
+        Self {
+            graceful_shutdown_timeout: DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+            handle_signals: true,
+            request_shutdown: false,
+        }
     }
 
     /// Sets the graceful shutdown timeout.
@@ -292,6 +302,14 @@ impl CliRunnerConfig {
     /// See [`CliRunnerConfig::handle_signals`].
     pub const fn with_signal_handling(mut self, handle_signals: bool) -> Self {
         self.handle_signals = handle_signals;
+        self
+    }
+
+    /// Sets whether the runner asks the command to stop on a signal before dropping it.
+    ///
+    /// See [`CliRunnerConfig::request_shutdown`].
+    pub const fn with_shutdown_request(mut self, request_shutdown: bool) -> Self {
+        self.request_shutdown = request_shutdown;
         self
     }
 }
@@ -320,17 +338,45 @@ where
 }
 
 /// Runs the future to completion, and with `handle_signals` stops early on the signals
-/// [`run_until_ctrl_c`] handles.
-async fn run_until_ctrl_c_if<F, E>(handle_signals: bool, fut: F) -> Result<(), E>
+/// [`run_until_ctrl_c`] handles: at once, or with `request_shutdown` after asking the command to
+/// stop and waiting for it.
+async fn run_until_signal<F, E>(
+    config: &CliRunnerConfig,
+    runtime: &reth_tasks::Runtime,
+    fut: F,
+) -> Result<(), E>
 where
     F: Future<Output = Result<(), E>>,
     E: Send + Sync + 'static + From<std::io::Error>,
 {
-    if handle_signals {
-        run_until_ctrl_c(fut).await
-    } else {
-        fut.await
+    if !config.handle_signals {
+        return fut.await
     }
+    if !config.request_shutdown {
+        return run_until_ctrl_c(fut).await
+    }
+
+    let mut fut = pin!(fut);
+    let mut finished = false;
+    run_until_ctrl_c(async {
+        let res = fut.as_mut().await;
+        finished = true;
+        res
+    })
+    .await?;
+    if finished {
+        return Ok(())
+    }
+
+    runtime.request_shutdown();
+    let timeout = config.graceful_shutdown_timeout;
+    run_until_ctrl_c(async {
+        reth_concurrency::_async::time::timeout(timeout, fut).await.unwrap_or_else(|_| {
+            warn!(target: "reth::cli", ?timeout, "command did not stop after the shutdown request");
+            Ok(())
+        })
+    })
+    .await
 }
 
 /// Runs the future to completion or until:
@@ -467,6 +513,27 @@ mod tests {
             });
         res.unwrap();
         assert!(ran_after_signal, "runner stopped the command on SIGTERM");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_stops_on_shutdown_request_before_tasks() {
+        let runner = CliRunner::try_default_runtime()
+            .unwrap()
+            .with_config(CliRunnerConfig::new().with_shutdown_request(true));
+        let mut stopped_with_tasks_running = false;
+        let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = runner
+            .run_command_until_exit(|ctx| async {
+                let runtime = ctx.task_executor;
+                let task = runtime.spawn_task(std::future::pending());
+                // SAFETY: the runner installed its SIGTERM handler before polling this command.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                runtime.on_shutdown_request().await;
+                stopped_with_tasks_running = !task.is_finished();
+                Ok(())
+            });
+        res.unwrap();
+        assert!(stopped_with_tasks_running, "tasks stopped before the command");
     }
 
     #[test]
