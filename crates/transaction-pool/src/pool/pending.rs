@@ -53,6 +53,8 @@ pub struct PendingPool<T: TransactionOrdering> {
     /// Independent transactions that can be included directly and don't require other
     /// transactions.
     independent_transactions: FxHashMap<SenderId, PendingTransaction<T>>,
+    /// EIP-4844 transactions indexed by `(max_fee_per_blob_gas, id)` for fast `update_blob_fee`.
+    pending_blobs: BTreeSet<(Option<u128>, TransactionId)>,
     /// Keeps track of the size of this pool.
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
@@ -82,6 +84,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             independent_transactions: Default::default(),
             highest_nonces: Default::default(),
             highest_nonces_by_priority: Default::default(),
+            pending_blobs: Default::default(),
             size_of: Default::default(),
             new_transaction_notifier,
             local_transactions_config: Default::default(),
@@ -108,6 +111,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         self.independent_transactions.clear();
         self.highest_nonces.clear();
         self.highest_nonces_by_priority = None;
+        self.pending_blobs.clear();
         self.size_of.reset();
         std::mem::take(&mut self.by_id)
     }
@@ -202,48 +206,39 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let priced_out = |tx: &PendingTransaction<T>| {
-            tx.transaction.is_eip4844() && tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
-        };
-        // The blob fee does not order the pool, so the pool only changes if a transaction no
-        // longer satisfies the fee.
-        if !self.by_id.values().any(priced_out) {
+        if !self.pending_blobs.first().is_some_and(|&(fee, _)| fee < Some(blob_fee)) {
             return Vec::new()
         }
 
-        // Create a collection for removed transactions.
+        let mut priced_out = Vec::new();
+        while let Some(&(fee, id)) = self.pending_blobs.first() {
+            if fee >= Some(blob_fee) {
+                break
+            }
+            self.pending_blobs.pop_first();
+            priced_out.push(id);
+        }
+
+        // Sort by transaction ID so lower nonces are removed first and downstream pools receive
+        // them in nonce order.
+        priced_out.sort_unstable();
+
         let mut removed = Vec::new();
-
-        // Drain and iterate over all transactions.
-        let mut transactions_iter = self.clear_transactions().into_iter().peekable();
-        let mut highest: Option<TransactionId> = None;
-        while let Some((id, tx)) = transactions_iter.next() {
-            self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if priced_out(&tx) {
-                // Add this tx to the removed collection since it no longer satisfies the blob fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
-                    }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
+        for id in priced_out {
+            if !self.by_id.contains_key(&id) {
+                continue
+            }
+            let descendants = self
+                .by_id
+                .range((Included(id), Included(TransactionId::new(id.sender, u64::MAX))))
+                .map(|(&tx_id, _)| tx_id)
+                .collect::<Vec<_>>();
+            for tx_id in descendants {
+                if let Some(tx) = self.remove_transaction(&tx_id) {
+                    removed.push(tx);
                 }
-            } else {
-                self.size_of += tx.transaction.size();
-                if highest.is_none() {
-                    // first kept transaction of this sender, hence the independent one
-                    self.independent_transactions.insert(id.sender, tx.clone());
-                }
-                highest = Some(id);
-                self.by_id.insert(id, tx);
             }
         }
-        self.flush_highest_nonce(&mut highest, None);
 
         removed
     }
@@ -292,6 +287,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
                     // first kept transaction of this sender, hence the independent one
                     self.independent_transactions.insert(id.sender, tx.clone());
                 }
+                if tx.transaction.is_eip4844() {
+                    self.pending_blobs.insert((tx.transaction.max_fee_per_blob_gas(), id));
+                }
                 highest = Some(id);
                 self.by_id.insert(id, tx);
             }
@@ -301,7 +299,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
-    /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
+    /// Writes the transaction tracked by the `update_base_fee` rebuild loop to
     /// `highest_nonces` if the loop has moved on to `next_sender`.
     ///
     /// The pool is drained in ascending `(sender, nonce)` order, so the highest kept nonce of a
@@ -385,6 +383,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
             let _ = self.new_transaction_notifier.send(tx.clone());
         }
 
+        if tx.transaction.is_eip4844() {
+            self.pending_blobs.insert((tx.transaction.max_fee_per_blob_gas(), tx_id));
+        }
         self.by_id.insert(tx_id, tx);
     }
 
@@ -412,6 +413,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
         }
 
         let tx = self.by_id.remove(id)?;
+        if tx.transaction.is_eip4844() {
+            self.pending_blobs.remove(&(tx.transaction.max_fee_per_blob_gas(), *id));
+        }
         self.size_of -= tx.transaction.size();
 
         match self.highest_nonces.entry(id.sender) {
@@ -749,6 +753,16 @@ impl<T: TransactionOrdering> PendingPool<T> {
             self.by_id.values().map(|tx| tx.transaction.size()).sum::<usize>(),
             "size_of does not match the size of all transactions"
         );
+        let expected_blobs = self
+            .by_id
+            .iter()
+            .filter(|(_, tx)| tx.transaction.is_eip4844())
+            .map(|(&id, tx)| (tx.transaction.max_fee_per_blob_gas(), id))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            self.pending_blobs, expected_blobs,
+            "pending_blobs index out of sync with by_id"
+        );
     }
 }
 
@@ -897,6 +911,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        pool::blob::BlobTransactions,
         test_utils::{
             MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet, MockValidTx,
         },
@@ -904,7 +919,8 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::Address;
-    use std::collections::HashSet;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, HashSet};
 
     #[reth_concurrency::test]
     fn test_enforce_basefee() {
@@ -1718,5 +1734,273 @@ mod tests {
         let _ = pool.remove_transaction(&id0);
         assert!(!pool.highest_nonces.contains_key(&sender_id));
         pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_update_blob_fee_evicts_priced_out_blobs_and_descendants() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        let sender_a = Address::with_last_byte(0x01);
+        let sender_b = Address::with_last_byte(0x02);
+        let sender_c = Address::with_last_byte(0x03);
+
+        // Sender A: non-blob nonce 0, priced-out blob nonce 1, non-blob descendant nonce 2.
+        pool.add_transaction(
+            f.validated_arc(
+                MockTransaction::eip1559()
+                    .set_sender(sender_a)
+                    .set_nonce(0)
+                    .set_max_fee(100)
+                    .clone(),
+            ),
+            0,
+        );
+        pool.add_transaction(
+            f.validated_arc(
+                MockTransaction::eip4844()
+                    .set_sender(sender_a)
+                    .set_nonce(1)
+                    .set_max_fee(100)
+                    .clone()
+                    .with_blob_fee(50),
+            ),
+            0,
+        );
+        pool.add_transaction(
+            f.validated_arc(
+                MockTransaction::eip1559()
+                    .set_sender(sender_a)
+                    .set_nonce(2)
+                    .set_max_fee(100)
+                    .clone(),
+            ),
+            0,
+        );
+        // Sender B: blob above new fee stays.
+        pool.add_transaction(
+            f.validated_arc(
+                MockTransaction::eip4844()
+                    .set_sender(sender_b)
+                    .set_nonce(0)
+                    .set_max_fee(100)
+                    .clone()
+                    .with_blob_fee(200),
+            ),
+            0,
+        );
+        // Sender C: non-blob tx stays.
+        pool.add_transaction(
+            f.validated_arc(
+                MockTransaction::eip1559()
+                    .set_sender(sender_c)
+                    .set_nonce(0)
+                    .set_max_fee(100)
+                    .clone(),
+            ),
+            0,
+        );
+        pool.assert_invariants();
+
+        // No-op when blob fee <= all blobs.
+        assert!(pool.update_blob_fee(50).is_empty());
+        assert_eq!(pool.len(), 5);
+        pool.assert_invariants();
+
+        // Raising blob fee to 100 removes sender A nonces 1 and 2, keeping nonce 0 and B/C.
+        let removed = pool.update_blob_fee(100);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(pool.len(), 3);
+        let removed_nonces: Vec<_> = removed.iter().map(|tx| (tx.sender(), tx.nonce())).collect();
+        assert!(removed_nonces.contains(&(sender_a, 1)));
+        assert!(removed_nonces.contains(&(sender_a, 2)));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_update_blob_fee_returns_same_sender_txs_in_nonce_order() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let sender = Address::with_last_byte(0x01);
+
+        let tx0 = f.validated_arc(
+            MockTransaction::eip4844()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .clone()
+                .with_blob_fee(100),
+        );
+        let tx1 = f.validated_arc(
+            MockTransaction::eip4844()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .clone()
+                .with_blob_fee(99),
+        );
+        pool.add_transaction(tx0.clone(), 0);
+        pool.add_transaction(tx1.clone(), 0);
+
+        let removed = pool.update_blob_fee(101);
+        let removed_ids: Vec<_> = removed.iter().map(|tx| *tx.id()).collect();
+        assert_eq!(removed_ids, vec![*tx0.id(), *tx1.id()]);
+        assert!(pool.is_empty());
+        pool.assert_invariants();
+    }
+
+    #[derive(Debug, Clone)]
+    enum PendingBlobOp {
+        AddEip1559 { sender: u8, nonce: u64, max_fee: u128, tip: u128 },
+        AddBlob { sender: u8, nonce: u64, max_fee: u128, tip: u128, blob_fee: u128 },
+        Remove { sender: u8, nonce: u64 },
+        UpdateBlobFee { blob_fee: u128, truncate_cap: usize },
+    }
+
+    fn pending_blob_op_strategy() -> impl Strategy<Value = PendingBlobOp> {
+        prop_oneof![
+            2 => (0u8..5, 0u64..4, 100u128..200, 1u128..50).prop_map(
+                |(sender, nonce, max_fee, tip)| PendingBlobOp::AddEip1559 {
+                    sender,
+                    nonce,
+                    max_fee,
+                    tip: tip.min(max_fee),
+                }
+            ),
+            4 => (0u8..5, 0u64..4, 100u128..200, 1u128..5, 10u128..120).prop_map(
+                |(sender, nonce, max_fee, tip, blob_fee)| PendingBlobOp::AddBlob {
+                    sender,
+                    nonce,
+                    max_fee,
+                    tip: tip.min(max_fee),
+                    blob_fee,
+                }
+            ),
+            2 => (0u8..5, 0u64..4).prop_map(|(sender, nonce)| PendingBlobOp::Remove { sender, nonce }),
+            3 => (0u128..130, 1usize..=3).prop_map(|(blob_fee, truncate_cap)| {
+                PendingBlobOp::UpdateBlobFee { blob_fee, truncate_cap }
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_update_blob_fee_matches_scan_reference(
+            ops in prop::collection::vec(pending_blob_op_strategy(), 1..60)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = PendingPool::new(MockOrdering::default());
+            let mut ref_by_id = BTreeMap::new();
+            let addrs: Vec<_> = (1u8..=5).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    PendingBlobOp::AddEip1559 { sender, nonce, max_fee, tip } => {
+                        let tx = f.validated_arc(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone(),
+                        );
+                        if !pool.contains(tx.id()) {
+                            pool.add_transaction(tx.clone(), 0);
+                            ref_by_id.insert(*tx.id(), tx);
+                        }
+                    }
+                    PendingBlobOp::AddBlob { sender, nonce, max_fee, tip, blob_fee } => {
+                        let tx = f.validated_arc(
+                            MockTransaction::eip4844()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone()
+                                .with_blob_fee(blob_fee),
+                        );
+                        if !pool.contains(tx.id()) {
+                            pool.add_transaction(tx.clone(), 0);
+                            ref_by_id.insert(*tx.id(), tx);
+                        }
+                    }
+                    PendingBlobOp::Remove { sender, nonce } => {
+                        let id = TransactionId::new(sender_ids[sender as usize], nonce);
+                        let got = pool.remove_transaction(&id).map(|tx| *tx.hash());
+                        let expected = ref_by_id.remove(&id).map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                    PendingBlobOp::UpdateBlobFee { blob_fee, truncate_cap } => {
+                        let removed = pool.update_blob_fee(blob_fee);
+                        let got_ids: Vec<_> =
+                            removed.iter().map(|tx| (*tx.id(), *tx.hash())).collect();
+
+                        // Reference scan in `by_id` order matching `PendingPool::update_blob_fee`
+                        // before the blob index.
+                        let mut expected_txs = Vec::new();
+                        let mut to_remove = Vec::new();
+                        let mut skip_sender: Option<SenderId> = None;
+                        for (&id, tx) in &ref_by_id {
+                            if skip_sender == Some(id.sender) {
+                                to_remove.push(id);
+                                continue;
+                            }
+                            if tx.is_eip4844() && tx.max_fee_per_blob_gas() < Some(blob_fee) {
+                                skip_sender = Some(id.sender);
+                                to_remove.push(id);
+                            }
+                        }
+                        for id in to_remove {
+                            if let Some(tx) = ref_by_id.remove(&id) {
+                                expected_txs.push(tx);
+                            }
+                        }
+                        let expected_ids: Vec<_> =
+                            expected_txs.iter().map(|tx| (*tx.id(), *tx.hash())).collect();
+                        prop_assert_eq!(got_ids, expected_ids);
+
+                        // Also verify downstream `BlobTransactions` routing and tight truncation
+                        // produce identical evicted and surviving blob hashes.
+                        let mut actual_blobs = BlobTransactions::<MockTransaction>::default();
+                        let mut expected_blobs = BlobTransactions::<MockTransaction>::default();
+                        for tx in &removed {
+                            if tx.is_eip4844() {
+                                actual_blobs.add_transaction(tx.clone());
+                            }
+                        }
+                        for tx in &expected_txs {
+                            if tx.is_eip4844() {
+                                expected_blobs.add_transaction(tx.clone());
+                            }
+                        }
+                        let limit = SubPoolLimit { max_txs: truncate_cap, max_size: usize::MAX };
+                        let got_evicted: Vec<_> = actual_blobs
+                            .truncate_pool(limit)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let exp_evicted: Vec<_> = expected_blobs
+                            .truncate_pool(limit)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        prop_assert_eq!(got_evicted, exp_evicted);
+                        let got_surviving: Vec<_> = actual_blobs
+                            .all()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let exp_surviving: Vec<_> = expected_blobs
+                            .all()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        prop_assert_eq!(got_surviving, exp_surviving);
+                    }
+                }
+                prop_assert_eq!(pool.len(), ref_by_id.len());
+                pool.assert_invariants();
+            }
+        }
     }
 }
