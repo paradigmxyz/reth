@@ -174,14 +174,10 @@ where
 
         let mut blocks = Vec::with_capacity(block_count as usize);
         for block_number in start_block..start_block + block_count {
-            // Only batch execution needs the stored block hash for subsequent blocks.
-            let id = block_number.into();
-            let block = if block_count == 1 {
-                self.provider().recovered_block(id, TransactionVariant::WithHash)?
-            } else {
-                self.provider().sealed_block_with_senders(id, TransactionVariant::WithHash)?
-            };
-            let Some(block) = block else {
+            let Some(block) = self
+                .provider()
+                .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
+            else {
                 if block_number == start_block {
                     return Ok(None)
                 }
@@ -190,14 +186,13 @@ where
             blocks.push(block);
         }
 
-        let executor = self.evm_config().executor(db);
-        let outcome = match blocks.as_slice() {
-            [block] if !cancel.is_cancelled() => executor
-                .execute(block)
-                .map(|output| ExecutionOutcome::single(block.number(), output)),
-            _ => executor.execute_batch(blocks.iter().take_while(|_| !cancel.is_cancelled())),
-        }
-        .map_err(|err| EthApiError::Internal(RethError::Other(err.into())))?;
+        // stop between blocks once the request is dropped
+        let blocks = blocks.iter().take_while(|_| !cancel.is_cancelled());
+        let outcome = self.evm_config().executor(db).execute_batch(blocks).map_err(
+            |e: reth_evm::execute::BlockExecutionError| {
+                EthApiError::Internal(reth_errors::RethError::Other(e.into()))
+            },
+        )?;
         if cancel.is_cancelled() {
             return Err(EthApiError::InternalEthError)
         }
