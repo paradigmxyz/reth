@@ -651,7 +651,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     ///
     /// Errors that count as bad transactions are:
     ///
-    /// - intrinsic gas too low
+    /// - intrinsic gas too low, excluding recognized fork-dependent rejections.
     /// - exceeds gas limit
     /// - gas uint overflow
     /// - exceeds max init code size
@@ -2792,7 +2792,10 @@ mod tests {
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
-        error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
+        error::{
+            Eip4844PoolTransactionError, Eip8141PoolTransactionError, InvalidPoolTransactionError,
+            PoolError,
+        },
         identifier::SenderIdentifiers,
         test_utils::{
             blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
@@ -3847,6 +3850,34 @@ mod tests {
         tx_manager.on_bad_import(err);
 
         assert!(tx_manager.bad_imports.contains(&hash));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn fork_rejections_do_not_penalize_or_cache_imports() {
+        let (mut manager, mut network) = new_tx_manager().await;
+        manager.network.update_sync_state(SyncState::Idle);
+        let peer = PeerId::repeat_byte(1);
+        for (id, (error, bad)) in (1u8..).zip([
+            (Eip8141PoolTransactionError::NotActivated.into(), false),
+            (InvalidTransactionError::GasTooLow.into(), false),
+            (InvalidPoolTransactionError::IntrinsicGasTooLow, true),
+            (InvalidTransactionError::TxTypeNotSupported.into(), true),
+        ]) {
+            let hash = B256::repeat_byte(id);
+            manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer]);
+            manager.on_bad_import(PoolError::new(hash, error));
+            assert_eq!(manager.bad_imports.contains(&hash), bad);
+            assert!(!manager.transactions_by_peers.contains_key(&hash));
+            if bad {
+                assert!(matches!(
+                    network.try_recv_handle_message(),
+                    Ok(NetworkHandleMessage::ReputationChange(
+                        penalized, ReputationChangeKind::BadTransactions
+                    )) if penalized == peer
+                ));
+            }
+            assert!(matches!(network.try_recv_handle_message(), Err(TryRecvError::Empty)));
+        }
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]

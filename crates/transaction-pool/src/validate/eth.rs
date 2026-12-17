@@ -555,7 +555,7 @@ where
             }
             // Reject EIP-8141 transactions until Bogotá activates.
             EIP8141_TX_TYPE_ID if !self.fork_tracker.is_bogota_activated() => {
-                return Err(InvalidTransactionError::TxTypeNotSupported.into())
+                return Err(Eip8141PoolTransactionError::NotActivated.into())
             }
             // Accept known transaction types when their respective fork is active
             LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP4844_TX_TYPE_ID |
@@ -711,7 +711,13 @@ where
 
         ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
             .inspect_err(|err| {
-                if matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow) {
+                if matches!(
+                    err,
+                    InvalidPoolTransactionError::IntrinsicGasTooLow |
+                        InvalidPoolTransactionError::Consensus(
+                            InvalidTransactionError::GasTooLow
+                        )
+                ) {
                     self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
                 } else {
                     self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
@@ -1812,21 +1818,47 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
         transaction.access_list().map(|l| l.storage_keys_count()).unwrap_or_default() as u64;
     let authorization_list_len = transaction.authorization_count().unwrap_or_default();
 
-    let gas = gas_rules.calculate(
-        transaction.sender(),
-        transaction.kind(),
-        transaction.value(),
-        transaction.input(),
-        access_list_accounts,
-        access_list_storage_keys,
-        authorization_list_len,
-    );
+    let calculate_gas = |rules: &EvmTransactionValidationGasRules| {
+        rules.calculate(
+            transaction.sender(),
+            transaction.kind(),
+            transaction.value(),
+            transaction.input(),
+            access_list_accounts,
+            access_list_storage_keys,
+            authorization_list_len,
+        )
+    };
+    let gas = calculate_gas(gas_rules);
 
     let gas_limit = transaction.gas_limit();
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
     if gas_limit < gas.intrinsic_gas || gas_limit < gas.floor_gas {
+        // Peers may relay across Amsterdam, whose intrinsic base and calldata floor both change.
+        // Restrict the alternate rules to canonical schedules, preserving custom-chain validation.
+        for (current, adjacent) in [
+            (evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM),
+            (evm2::SpecId::AMSTERDAM, evm2::SpecId::OSAKA),
+            (evm2::SpecId::BOGOTA, evm2::SpecId::OSAKA),
+        ] {
+            let version = evm2::Version::base(current);
+            if gas_rules.version.features == version.features &&
+                gas_rules.version.gas_params == version.gas_params &&
+                gas_rules.version.tx_gas_limit_cap == version.tx_gas_limit_cap
+            {
+                let adjacent =
+                    EvmTransactionValidationGasRules { version: evm2::Version::new(adjacent) };
+                let gas = calculate_gas(&adjacent);
+                let cap = adjacent.regular_gas_cap();
+                if gas_limit >= gas.intrinsic_gas.max(gas.floor_gas) &&
+                    (cap == 0 || gas.intrinsic_gas.max(gas.floor_gas) <= cap)
+                {
+                    return Err(InvalidTransactionError::GasTooLow.into())
+                }
+            }
+        }
         Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
     } else if regular_gas_cap > 0 && gas.intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
         // `GasTooHigh` is not a bad transaction, so peers that still relay these, such as nodes
@@ -1842,7 +1874,7 @@ mod tests {
     use super::*;
     use crate::{
         blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
-        error::PoolErrorKind,
+        error::{PoolError, PoolErrorKind},
         test_utils::TransactionBuilder,
         traits::PoolTransaction,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
@@ -2125,10 +2157,20 @@ mod tests {
     fn eip8141_external_transactions_require_public_validation() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
-            .set_bogota(true)
+            .set_bogota(false)
             .build(InMemoryBlobStore::default());
         let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(0x41));
 
+        for origin in [TransactionOrigin::Local, TransactionOrigin::External] {
+            let error = validator.validate_stateless(origin, &transaction).unwrap_err();
+            assert!(matches!(
+                error,
+                InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::NotActivated)
+            ));
+            assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+        validator.fork_tracker.bogota.store(true, std::sync::atomic::Ordering::Relaxed);
+        validator.validate_stateless(TransactionOrigin::Local, &transaction).unwrap();
         assert!(matches!(
             validator.validate_stateless(TransactionOrigin::External, &transaction),
             Err(InvalidPoolTransactionError::Eip8141(
@@ -2305,6 +2347,53 @@ mod tests {
         assert!(
             ensure_intrinsic_gas(&eip1559_tx(recipient, sender, 1, 21_000), &amsterdam()).is_ok()
         );
+    }
+
+    #[test]
+    fn intrinsic_gas_fork_rejections_are_not_bad() {
+        let sender = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let mut calldata = alloy_consensus::TxEip1559 {
+            chain_id: 1,
+            gas_limit: 61_000,
+            max_fee_per_gas: 1,
+            to: recipient.into(),
+            input: vec![1; 1_000].into(),
+            ..Default::default()
+        };
+        for (spec, transaction) in [
+            (evm2::SpecId::OSAKA, eip1559_tx(sender, sender, 1, 15_000)),
+            (evm2::SpecId::AMSTERDAM, pooled_eip1559_tx(calldata.clone(), sender)),
+            (evm2::SpecId::BOGOTA, pooled_eip1559_tx(calldata.clone(), sender)),
+        ] {
+            let rules = EvmTransactionValidationGasRules { version: evm2::Version::new(spec) };
+            let error = ensure_intrinsic_gas(&transaction, &rules).unwrap_err();
+            assert!(matches!(
+                error,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::GasTooLow)
+            ));
+            assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        calldata.gas_limit = 20_999;
+        let transaction = pooled_eip1559_tx(calldata, sender);
+        for spec in [evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM, evm2::SpecId::BOGOTA] {
+            let rules = EvmTransactionValidationGasRules { version: evm2::Version::new(spec) };
+            let error = ensure_intrinsic_gas(&transaction, &rules).unwrap_err();
+            assert!(matches!(error, InvalidPoolTransactionError::IntrinsicGasTooLow));
+            assert!(PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        let mut custom = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        custom.gas_params.set(evm2::version::GasId::TxBaseStipend, 30_000);
+        let transaction = eip1559_tx(recipient, sender, 0, 21_000);
+        let error = ensure_intrinsic_gas(
+            &transaction,
+            &EvmTransactionValidationGasRules { version: custom },
+        )
+        .unwrap_err();
+        assert!(matches!(error, InvalidPoolTransactionError::IntrinsicGasTooLow));
+        assert!(PoolError::new(*transaction.hash(), error).is_bad_transaction());
     }
 
     /// EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
