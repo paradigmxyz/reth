@@ -9,7 +9,10 @@
 
 use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlayStateProvider};
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{map::B256Map, BlockNumber, B256};
+use alloy_primitives::{
+    map::{B256Map, HashMap},
+    BlockNumber, B256,
+};
 // Shared with native database unwind and engine persistence; those callers are not simulated.
 use parking_lot::RwLock;
 use reth_lru::LruMap;
@@ -26,11 +29,7 @@ use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::trie_cursor::{InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory};
 use reth_trie_common::updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted};
 use reth_trie_db::{DatabaseTrieCursorFactory, TrieTableAdapter};
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::RangeInclusive,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 use tracing::{debug, warn};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -838,7 +837,11 @@ impl ChangesetCacheInner {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     fn new() -> Self {
-        Self { entries: HashMap::new(), range_starts: BTreeMap::new(), metrics: Default::default() }
+        Self {
+            entries: HashMap::default(),
+            range_starts: BTreeMap::new(),
+            metrics: Default::default(),
+        }
     }
 
     fn get(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
