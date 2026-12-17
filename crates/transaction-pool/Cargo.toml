@@ -59,6 +59,7 @@ rand = { workspace = true, optional = true }
 paste = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 proptest-arbitrary-interop = { workspace = true, optional = true }
+blst = { workspace = true, optional = true }
 
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
@@ -102,11 +103,13 @@ serde = [
     "reth-storage-api/serde",
     "reth-transaction-pool/serde",
     "evm2/serde",
+    "blst?/serde",
 ]
 test-utils = [
     "rand",
     "paste",
     "serde",
+    "dep:blst",
     "reth-chain-state/test-utils",
     "reth-chainspec/test-utils",
     "reth-provider/test-utils",

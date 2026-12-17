@@ -68,8 +68,9 @@ use alloy_eips::{
     eip2718::{Decodable2718, Encodable2718, WithEncoded},
     eip2930::AccessList,
     eip4844::{
-        env_settings::KzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1,
-        BlobTransactionValidationError, BYTES_PER_BLOB,
+        env_settings::{EnvKzgSettings, KzgSettings},
+        BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, BlobTransactionValidationError,
+        BYTES_PER_BLOB,
     },
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
@@ -796,6 +797,12 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// [`TransactionValidator::max_tx_input_bytes`].
     fn max_tx_input_bytes(&self) -> usize {
         DEFAULT_MAX_TX_INPUT_BYTES
+    }
+
+    /// Returns the KZG settings the pool checks blob proofs with, see
+    /// [`TransactionValidator::kzg_settings`].
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        EnvKzgSettings::Default
     }
 
     /// Adds the `cells` of a sampled blob transaction to the cells stored for it, and marks them
