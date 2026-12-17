@@ -2,14 +2,16 @@
 
 use crate::{
     identifier::{SenderId, TransactionId},
+    ordering::satisfies_base_fee,
     pool::{
         best::{BestTransactions, BestTransactionsWithFees},
         size::SizeTracker,
+        txpool::PendingFees,
     },
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
 use imbl::OrdMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cmp::Ordering,
     collections::{btree_set, hash_map::Entry, BTreeSet},
@@ -32,7 +34,7 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 pub struct PendingPool<T: TransactionOrdering> {
     /// How to order transactions.
-    ordering: T,
+    ordering: Arc<T>,
     /// Keeps track of transactions inserted in the pool.
     ///
     /// This way we can determine when transactions were submitted to the pool.
@@ -76,7 +78,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
     pub fn with_buffer(ordering: T, buffer_capacity: usize) -> Self {
         let (new_transaction_notifier, _) = broadcast::channel(buffer_capacity);
         Self {
-            ordering,
+            ordering: Arc::new(ordering),
             submission_id: 0,
             by_id: Default::default(),
             independent_transactions: Default::default(),
@@ -137,18 +139,28 @@ impl<T: TransactionOrdering> PendingPool<T> {
             invalid: Default::default(),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
+            frame_ordering: None,
             skip_blobs: false,
             allow_updates_out_of_order: false,
         }
     }
 
+    /// Prices live blob frame arrivals using the same fees as the initial snapshot.
+    fn best_with_live_fees(&self, fees: PendingFees) -> BestTransactions<T> {
+        let mut best = self.best();
+        best.frame_ordering = Some((Arc::clone(&self.ordering), fees));
+        best
+    }
+
     /// Same as `best` but only returns transactions that satisfy the given basefee and blobfee.
+    #[cfg(test)]
     pub(crate) fn best_with_basefee_and_blobfee(
         &self,
         base_fee: u64,
         base_fee_per_blob_gas: u64,
     ) -> BestTransactionsWithFees<T> {
-        BestTransactionsWithFees { best: self.best(), base_fee, base_fee_per_blob_gas }
+        let fees = PendingFees { base_fee, blob_fee: u128::from(base_fee_per_blob_gas) };
+        BestTransactionsWithFees { best: self.best_with_live_fees(fees), fees, check_all: true }
     }
 
     /// Same as `best` but also includes the given unlocked transactions.
@@ -164,13 +176,28 @@ impl<T: TransactionOrdering> PendingPool<T> {
     pub(crate) fn best_with_unlocked_and_attributes(
         &self,
         unlocked: Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
-        base_fee: u64,
-        base_fee_per_blob_gas: u64,
+        fees: PendingFees,
+        blob_frames: Option<&FxHashSet<TransactionId>>,
     ) -> BestTransactionsWithFees<T> {
-        let mut best = self.best();
+        let mut best = self.best_with_live_fees(fees);
+        for id in blob_frames.into_iter().flatten() {
+            if let Some(tx) = best.all.get_mut(id) {
+                let was_independent = best.independent.remove(tx);
+                tx.priority = self.ordering.priority_with_blob_fee(
+                    &tx.transaction.transaction,
+                    fees.base_fee,
+                    fees.blob_fee,
+                );
+                if was_independent {
+                    best.independent.insert(tx.clone());
+                }
+            }
+        }
+
         for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
-            let priority = self.ordering.priority(&tx.transaction, base_fee);
+            let priority =
+                self.ordering.priority_with_blob_fee(&tx.transaction, fees.base_fee, fees.blob_fee);
             let tx_id = *tx.id();
             let transaction = PendingTransaction { submission_id, transaction: tx, priority };
             if best.ancestor(&tx_id).is_none() {
@@ -179,7 +206,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             best.all.insert(tx_id, transaction);
         }
 
-        BestTransactionsWithFees { best, base_fee, base_fee_per_blob_gas }
+        BestTransactionsWithFees { best, fees, check_all: blob_frames.is_some() }
     }
 
     /// Returns an iterator over all transactions in the pool
@@ -260,7 +287,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
     pub(crate) fn update_base_fee(
         &mut self,
         base_fee: u64,
+        blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        let fees = PendingFees { base_fee, blob_fee };
         // Create a collection for removed transactions.
         let mut removed = Vec::new();
 
@@ -269,7 +298,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let mut highest: Option<TransactionId> = None;
         while let Some((id, mut tx)) = transactions_iter.next() {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.max_fee_per_gas() < base_fee as u128 {
+            if !satisfies_base_fee(&tx.transaction.transaction, fees.base_fee, fees.blob_fee) {
                 // Add this tx to the removed collection since it no longer satisfies the base fee
                 // condition. Decrease the total pool size.
                 removed.push(Arc::clone(&tx.transaction));
@@ -285,7 +314,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
                 }
             } else {
                 // Re-insert the transaction with new priority.
-                tx.priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
+                tx.priority = self.ordering.priority_with_blob_fee(
+                    &tx.transaction.transaction,
+                    fees.base_fee,
+                    fees.blob_fee,
+                );
 
                 self.size_of += tx.transaction.size();
                 if highest.is_none() {
@@ -299,6 +332,43 @@ impl<T: TransactionOrdering> PendingPool<T> {
         self.flush_highest_nonce(&mut highest, None);
 
         removed
+    }
+
+    /// Refresh pending and eviction priorities for blob frames after either base fee changes.
+    pub(crate) fn reprice_blob_frames(
+        &mut self,
+        blob_frames: &FxHashSet<TransactionId>,
+        fees: PendingFees,
+    ) {
+        for id in blob_frames {
+            let Some(tx) = self.by_id.get(id) else { continue };
+            let priority = self.ordering.priority_with_blob_fee(
+                &tx.transaction.transaction,
+                fees.base_fee,
+                fees.blob_fee,
+            );
+            if priority == tx.priority {
+                continue;
+            }
+
+            let mut updated = tx.clone();
+            updated.priority = priority;
+            if let Some(independent) = self.independent_transactions.get_mut(&id.sender) &&
+                independent.transaction.id() == id
+            {
+                *independent = updated.clone();
+            }
+            if let Some(highest) = self.highest_nonces.get_mut(&id.sender) &&
+                highest.transaction.id() == id
+            {
+                if let Some(index) = &mut self.highest_nonces_by_priority {
+                    index.remove(highest, &self.local_transactions_config);
+                    index.insert(updated.clone(), &self.local_transactions_config);
+                }
+                *highest = updated.clone();
+            }
+            self.by_id.insert(*id, updated);
+        }
     }
 
     /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
@@ -363,6 +433,14 @@ impl<T: TransactionOrdering> PendingPool<T> {
         tx: Arc<ValidPoolTransaction<T::Transaction>>,
         base_fee: u64,
     ) {
+        self.add_transaction_with_fees(tx, PendingFees { base_fee, blob_fee: 0 });
+    }
+
+    pub(crate) fn add_transaction_with_fees(
+        &mut self,
+        tx: Arc<ValidPoolTransaction<T::Transaction>>,
+        fees: PendingFees,
+    ) {
         debug_assert!(
             !self.contains(tx.id()),
             "transaction already included {:?}",
@@ -375,7 +453,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let tx_id = *tx.id();
 
         let submission_id = self.next_id();
-        let priority = self.ordering.priority(&tx.transaction, base_fee);
+        let priority =
+            self.ordering.priority_with_blob_fee(&tx.transaction, fees.base_fee, fees.blob_fee);
         let tx = PendingTransaction { submission_id, transaction: tx, priority };
 
         self.update_independents_and_highest_nonces(&tx);
@@ -916,10 +995,10 @@ mod tests {
         assert!(pool.contains(tx.id()));
         assert_eq!(pool.len(), 1);
 
-        let removed = pool.update_base_fee(0);
+        let removed = pool.update_base_fee(0, 0);
         assert!(removed.is_empty());
 
-        let removed = pool.update_base_fee((tx.max_fee_per_gas() + 1) as u64);
+        let removed = pool.update_base_fee((tx.max_fee_per_gas() + 1) as u64, 0);
         assert_eq!(removed.len(), 1);
         assert!(pool.is_empty());
     }
@@ -942,14 +1021,14 @@ mod tests {
         assert_eq!(pool.independent_transactions.len(), 1);
         assert_eq!(pool.highest_nonces.len(), 1);
 
-        let removed = pool.update_base_fee(0);
+        let removed = pool.update_base_fee(0, 0);
         assert!(removed.is_empty());
 
         // two dependent tx in the pool with decreasing fee
 
         {
             let mut pool2 = pool.clone();
-            let removed = pool2.update_base_fee((descendant_tx.max_fee_per_gas() + 1) as u64);
+            let removed = pool2.update_base_fee((descendant_tx.max_fee_per_gas() + 1) as u64, 0);
             assert_eq!(removed.len(), 1);
             assert_eq!(pool2.len(), 1);
             // descendant got popped
@@ -958,7 +1037,7 @@ mod tests {
         }
 
         // remove root transaction via fee
-        let removed = pool.update_base_fee((root_tx.max_fee_per_gas() + 1) as u64);
+        let removed = pool.update_base_fee((root_tx.max_fee_per_gas() + 1) as u64, 0);
         assert_eq!(removed.len(), 2);
         assert!(pool.is_empty());
         pool.assert_invariants();
@@ -982,7 +1061,7 @@ mod tests {
             pool.add_transaction(tx.clone(), 0);
         }
 
-        let removed = pool.update_base_fee((a1.max_fee_per_gas() + 1) as u64);
+        let removed = pool.update_base_fee((a1.max_fee_per_gas() + 1) as u64, 0);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].hash(), a1.hash());
 
@@ -1339,7 +1418,7 @@ mod tests {
         for tx in [&g0, &h0] {
             pool.add_transaction(tx.clone(), 0);
         }
-        let removed = pool.update_base_fee(20);
+        let removed = pool.update_base_fee(20, 0);
         pool.assert_invariants();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].id(), h0.id());
@@ -1529,7 +1608,7 @@ mod tests {
         assert_eq!(best.next().unwrap().hash(), tx1.hash());
 
         // Update the base fee to a value higher than tx1's fee, causing it to be removed
-        let removed = pool.update_base_fee((tx1.max_fee_per_gas() + 1) as u64);
+        let removed = pool.update_base_fee((tx1.max_fee_per_gas() + 1) as u64, 0);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].hash(), tx1.hash());
 

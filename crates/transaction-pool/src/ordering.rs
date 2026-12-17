@@ -1,4 +1,5 @@
 use crate::traits::PoolTransaction;
+use alloy_consensus::{Transaction, TxEip8141};
 use alloy_primitives::U256;
 use std::{cmp::Ordering, fmt::Debug, marker::PhantomData};
 
@@ -56,6 +57,16 @@ pub trait TransactionOrdering: Debug + Send + Sync + 'static {
         transaction: &Self::Transaction,
         base_fee: u64,
     ) -> Priority<Self::PriorityValue>;
+
+    /// Returns the priority score at the given execution and blob base fees.
+    fn priority_with_blob_fee(
+        &self,
+        transaction: &Self::Transaction,
+        base_fee: u64,
+        _blob_fee: u128,
+    ) -> Priority<Self::PriorityValue> {
+        self.priority(transaction, base_fee)
+    }
 }
 
 /// Default ordering for the pool.
@@ -83,6 +94,23 @@ where
     ) -> Priority<Self::PriorityValue> {
         transaction.effective_tip_per_gas_u256(base_fee).into()
     }
+
+    fn priority_with_blob_fee(
+        &self,
+        transaction: &Self::Transaction,
+        base_fee: u64,
+        blob_fee: u128,
+    ) -> Priority<Self::PriorityValue> {
+        if let Some(frame) = blob_frame(transaction) {
+            frame_execution_budget(frame, blob_fee)
+                .map(|budget| budget / U256::from(frame.gas_limit().max(1)))
+                .and_then(|cap| cap.checked_sub(U256::from(base_fee)))
+                .map(|tip| tip.min(frame.fees.max_priority_fee_per_gas))
+                .into()
+        } else {
+            self.priority(transaction, base_fee)
+        }
+    }
 }
 
 impl<T> Default for CoinbaseTipOrdering<T> {
@@ -95,6 +123,32 @@ impl<T> Clone for CoinbaseTipOrdering<T> {
     fn clone(&self) -> Self {
         Self::default()
     }
+}
+
+/// Returns the frame transaction if it pays for blobs from its shared fee budget.
+pub(crate) fn blob_frame(transaction: &impl Transaction) -> Option<&TxEip8141> {
+    transaction.frame_transaction().filter(|frame| !frame.blob_versioned_hashes.is_empty())
+}
+
+/// Returns whether the fee cap covers execution after accounting for any shared blob charge.
+pub(crate) fn satisfies_base_fee(
+    transaction: &impl Transaction,
+    base_fee: u64,
+    blob_fee: u128,
+) -> bool {
+    if let Some(frame) = blob_frame(transaction) {
+        frame_execution_budget(frame, blob_fee).is_some_and(|budget| {
+            budget >= U256::from(frame.gas_limit().max(1)) * U256::from(base_fee)
+        })
+    } else {
+        transaction.max_fee_per_gas() >= u128::from(base_fee)
+    }
+}
+
+/// The shared budget pays for blobs before execution gas.
+fn frame_execution_budget(frame: &TxEip8141, blob_fee: u128) -> Option<U256> {
+    let blob_charge = U256::from(frame.blob_gas_used().unwrap_or_default()) * U256::from(blob_fee);
+    frame.fees.max_fee.checked_sub(blob_charge)
 }
 
 /// Full-width replacement check when either transaction is a frame transaction.

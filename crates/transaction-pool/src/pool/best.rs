@@ -1,7 +1,8 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
     identifier::{SenderId, TransactionId},
-    pool::pending::PendingTransaction,
+    ordering::{blob_frame, satisfies_base_fee},
+    pool::{pending::PendingTransaction, txpool::PendingFees},
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
 use alloy_consensus::Transaction;
@@ -24,12 +25,11 @@ const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
 ///
 /// This is a wrapper around [`BestTransactions`] that also enforces a specific basefee.
 ///
-/// This iterator guarantees that all transactions it returns satisfy both the base fee and blob
-/// fee!
+/// When the requested fees differ from the pool's, this also rechecks ordinary transactions.
 pub(crate) struct BestTransactionsWithFees<T: TransactionOrdering> {
     pub(crate) best: BestTransactions<T>,
-    pub(crate) base_fee: u64,
-    pub(crate) base_fee_per_blob_gas: u64,
+    pub(crate) fees: PendingFees,
+    pub(crate) check_all: bool,
 }
 
 impl<T: TransactionOrdering> crate::traits::BestTransactions for BestTransactionsWithFees<T> {
@@ -61,14 +61,19 @@ impl<T: TransactionOrdering> Iterator for BestTransactionsWithFees<T> {
         // find the next transaction that satisfies the base fee
         loop {
             let best = Iterator::next(&mut self.best)?;
+            if !self.check_all && blob_frame(&best.transaction).is_none() {
+                return Some(best);
+            }
             // If both the base fee and blob fee (for actual blob transactions) are satisfied,
             // return the transaction. Some non-blob transaction types carry a blob-fee field for
             // encoding compatibility, but that field must not subject them to the blob fee gate.
             let blob_fee_satisfied = !best.transaction.is_blob_transaction() ||
                 best.transaction
                     .max_fee_per_blob_gas()
-                    .is_none_or(|fee| fee >= self.base_fee_per_blob_gas as u128);
-            if best.transaction.max_fee_per_gas() >= self.base_fee as u128 && blob_fee_satisfied {
+                    .is_none_or(|fee| fee >= self.fees.blob_fee);
+            if blob_fee_satisfied &&
+                satisfies_base_fee(&best.transaction, self.fees.base_fee, self.fees.blob_fee)
+            {
                 return Some(best);
             }
             crate::traits::BestTransactions::mark_invalid(
@@ -114,6 +119,8 @@ pub struct BestTransactions<T: TransactionOrdering> {
     ///
     /// This is required if new pending transactions are fed in while it yields new values.
     pub(crate) last_priority: Option<Priority<T::PriorityValue>>,
+    /// Prices live arrivals against the payload's fixed fees if a payload requested this iterator.
+    pub(crate) frame_ordering: Option<(Arc<T>, PendingFees)>,
     /// Flag to control whether to skip blob transactions (EIP4844).
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
@@ -142,7 +149,16 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     fn try_recv(&mut self) -> Option<IncomingTransaction<T>> {
         loop {
             match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(tx) => {
+                Ok(mut tx) => {
+                    if let Some((ordering, fees)) = &self.frame_ordering &&
+                        blob_frame(&tx.transaction.transaction).is_some()
+                    {
+                        tx.priority = ordering.priority_with_blob_fee(
+                            &tx.transaction.transaction,
+                            fees.base_fee,
+                            fees.blob_fee,
+                        );
+                    }
                     if !self.allow_updates_out_of_order &&
                         let Some(last_priority) = &self.last_priority &&
                         &tx.priority > last_priority

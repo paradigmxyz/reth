@@ -8,6 +8,7 @@ use crate::{
     },
     identifier::{SenderId, TransactionId},
     metrics::{AllTransactionsMetrics, TxPoolMetrics},
+    ordering::{blob_frame, satisfies_base_fee},
     pool::{
         best::BestTransactions,
         blob::BlobTransactions,
@@ -39,7 +40,7 @@ use alloy_primitives::{
 };
 use evm2::{ethereum::eip8141::FrameGas, EvmFeatures};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
@@ -403,7 +404,12 @@ impl<T: TransactionOrdering> TxPool<T> {
     ///
     /// Depending on the change in direction of the basefee, this will promote or demote
     /// transactions from the basefee pool.
-    fn update_basefee<F>(&mut self, mut pending_basefee: u64, mut on_promoted: F) -> Ordering
+    fn update_basefee<F>(
+        &mut self,
+        mut pending_basefee: u64,
+        blob_fee: u128,
+        mut on_promoted: F,
+    ) -> Ordering
     where
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
@@ -415,8 +421,9 @@ impl<T: TransactionOrdering> TxPool<T> {
             }
             Ordering::Greater => {
                 // increased base fee: recheck pending pool and remove all that are no longer valid
-                let removed =
-                    self.pending_pool.update_base_fee(self.all_transactions.pending_fees.base_fee);
+                let removed = self
+                    .pending_pool
+                    .update_base_fee(self.all_transactions.pending_fees.base_fee, blob_fee);
                 for tx in removed {
                     let to = {
                         let tx =
@@ -458,7 +465,10 @@ impl<T: TransactionOrdering> TxPool<T> {
                     match subpool {
                         SubPool::Queued => self.queued_pool.add_transaction(tx),
                         SubPool::Pending => {
-                            self.pending_pool.add_transaction(tx, current_base_fee);
+                            self.pending_pool.add_transaction_with_fees(
+                                tx,
+                                PendingFees { base_fee: current_base_fee, blob_fee },
+                            );
                         }
                         SubPool::Blob => {
                             self.blob_pool.add_transaction(tx);
@@ -484,14 +494,27 @@ impl<T: TransactionOrdering> TxPool<T> {
     pub fn set_block_info(&mut self, info: BlockInfo) -> UpdateOutcome<T::Transaction> {
         let mut outcome = UpdateOutcome::default();
 
-        // first update the subpools based on the new values, collecting promoted transactions
-        let basefee_ordering = self.update_basefee(info.pending_basefee, |tx| {
-            outcome.promoted.push(tx.clone());
-        });
-        if let Some(blob_fee) = info.pending_blob_fee {
-            self.update_blob_fee(blob_fee, basefee_ordering, |tx| {
+        let previous = self.all_transactions.pending_fees;
+        let blob_fee = info.pending_blob_fee.unwrap_or(previous.blob_fee);
+        if !self.all_transactions.blob_frames.is_empty() &&
+            (info.pending_basefee != previous.base_fee || blob_fee != previous.blob_fee)
+        {
+            // Shared budgets can change the fee state of an entire nonce chain.
+            self.update_pending_fees_only(info.pending_basefee, info.pending_blob_fee);
+            outcome = self.update_accounts(FxHashMap::default());
+            self.apply_fee_updates(previous.base_fee, previous.blob_fee, &mut outcome);
+        } else {
+            if info.pending_basefee != previous.base_fee || blob_fee != previous.blob_fee {
+                self.all_transactions.last_full_update_fees = None;
+            }
+            let basefee_ordering = self.update_basefee(info.pending_basefee, blob_fee, |tx| {
                 outcome.promoted.push(tx.clone());
-            })
+            });
+            if let Some(blob_fee) = info.pending_blob_fee {
+                self.update_blob_fee(blob_fee, basefee_ordering, |tx| {
+                    outcome.promoted.push(tx.clone());
+                });
+            }
         }
         // then update tracked values
         self.all_transactions.set_block_info(info);
@@ -516,76 +539,32 @@ impl<T: TransactionOrdering> TxPool<T> {
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn crate::traits::BestTransactions<Item = Arc<ValidPoolTransaction<T::Transaction>>>>
     {
-        // First we need to check if the given base fee is different than what's currently being
-        // tracked
-        match best_transactions_attributes.basefee.cmp(&self.all_transactions.pending_fees.base_fee)
-        {
-            Ordering::Equal => {
-                // for EIP-4844 transactions we also need to check if the blob fee is now lower than
-                // what's currently being tracked, if so we need to include transactions from the
-                // blob pool that are valid with the lower blob fee
-                let new_blob_fee = best_transactions_attributes.blob_fee.unwrap_or_default();
-                match new_blob_fee.cmp(&(self.all_transactions.pending_fees.blob_fee as u64)) {
-                    Ordering::Less => {
-                        // it's possible that this swing unlocked more blob transactions
-                        let unlocked =
-                            self.blob_pool.satisfy_attributes(best_transactions_attributes);
-                        Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                            unlocked,
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                    Ordering::Equal => Box::new(self.pending_pool.best()),
-                    Ordering::Greater => {
-                        // no additional transactions unlocked
-                        Box::new(self.pending_pool.best_with_basefee_and_blobfee(
-                            best_transactions_attributes.basefee,
-                            best_transactions_attributes.blob_fee.unwrap_or_default(),
-                        ))
-                    }
-                }
-            }
-            Ordering::Greater => {
-                // base fee increased, we need to check how the blob fee moved
-                let new_blob_fee = best_transactions_attributes.blob_fee.unwrap_or_default();
-                match new_blob_fee.cmp(&(self.all_transactions.pending_fees.blob_fee as u64)) {
-                    Ordering::Less => {
-                        // it's possible that this swing unlocked more blob transactions
-                        let unlocked =
-                            self.blob_pool.satisfy_attributes(best_transactions_attributes);
-                        Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                            unlocked,
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                    Ordering::Equal | Ordering::Greater => {
-                        // no additional transactions unlocked
-                        Box::new(self.pending_pool.best_with_basefee_and_blobfee(
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                }
-            }
-            Ordering::Less => {
-                // base fee decreased, we need to move transactions from the basefee + blob pool to
-                // the pending pool that might be unlocked by the lower base fee
-                let mut unlocked = self
-                    .basefee_pool
-                    .satisfy_base_fee_transactions(best_transactions_attributes.basefee);
-
-                // also include blob pool transactions that are now unlocked
-                unlocked.extend(self.blob_pool.satisfy_attributes(best_transactions_attributes));
-
-                Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                    unlocked,
-                    best_transactions_attributes.basefee,
-                    best_transactions_attributes.blob_fee.unwrap_or_default(),
-                ))
-            }
+        let fees = PendingFees {
+            base_fee: best_transactions_attributes.basefee,
+            blob_fee: u128::from(best_transactions_attributes.blob_fee.unwrap_or_default()),
+        };
+        let pending_fees = self.all_transactions.pending_fees;
+        if fees == pending_fees {
+            return Box::new(self.pending_pool.best_with_unlocked_and_attributes(
+                Vec::new(),
+                fees,
+                None,
+            ));
         }
+
+        let mut unlocked = if fees.base_fee < pending_fees.base_fee {
+            self.basefee_pool.satisfy_base_fee_transactions(fees.base_fee)
+        } else {
+            Vec::new()
+        };
+        if fees.base_fee < pending_fees.base_fee || fees.blob_fee < pending_fees.blob_fee {
+            unlocked.extend(self.blob_pool.satisfy_attributes(best_transactions_attributes));
+        }
+        Box::new(self.pending_pool.best_with_unlocked_and_attributes(
+            unlocked,
+            fees,
+            Some(&self.all_transactions.blob_frames),
+        ))
     }
 
     /// Returns all transactions from the pending sub-pool
@@ -752,13 +731,19 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.all_transactions.pending_fees.base_fee = prev_base_fee;
         self.all_transactions.pending_fees.blob_fee = prev_blob_fee;
 
-        let base_fee_ordering = self.update_basefee(new_base_fee, |tx| {
+        let base_fee_ordering = self.update_basefee(new_base_fee, new_blob_fee, |tx| {
             outcome.promoted.push(tx.clone());
         });
 
         self.update_blob_fee(new_blob_fee, base_fee_ordering, |tx| {
             outcome.promoted.push(tx.clone());
         });
+        if base_fee_ordering != Ordering::Greater {
+            self.pending_pool.reprice_blob_frames(
+                &self.all_transactions.blob_frames,
+                self.all_transactions.pending_fees,
+            );
+        }
     }
 
     /// Updates the transactions for the changed senders.
@@ -1369,7 +1354,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         match pool {
             SubPool::Queued => self.queued_pool.add_transaction(tx),
             SubPool::Pending => {
-                self.pending_pool.add_transaction(tx, self.all_transactions.pending_fees.base_fee);
+                self.pending_pool.add_transaction_with_fees(tx, self.all_transactions.pending_fees);
             }
             SubPool::BaseFee => {
                 self.basefee_pool.add_transaction(tx);
@@ -1589,6 +1574,8 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     sender_ids: AddressMap<SmallVec<[SenderId; 1]>>,
     /// Indexed state reservations for publicly validated frame transactions.
     frame_reservations: FrameReservations,
+    /// Transactions whose pending priority depends on the blob base fee.
+    blob_frames: FxHashSet<TransactionId>,
     /// The current block number the pool keeps track of.
     last_seen_block_number: u64,
     /// The current block hash the pool keeps track of.
@@ -1599,10 +1586,9 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// [`Self::update`].
     ///
     /// The all-transactions pass calls [`Self::update_txs`] over every entry in [`Self::txs`].
-    /// This field is initialized to the default fees because an empty pool trivially reflects
-    /// them. It is not necessarily the immediately preceding fee value: partial sender updates
-    /// and fee changes do not modify it.
-    last_full_update_fees: PendingFees,
+    /// An empty pool starts at the default fees. A standalone fee update that skips the full pass
+    /// invalidates this snapshot so transactions inserted afterward are checked if fees return.
+    last_full_update_fees: Option<PendingFees>,
     /// Configured price bump settings for replacements
     price_bumps: PriceBumpConfig,
     /// How to handle [`TransactionOrigin::Local`](crate::TransactionOrigin) transactions.
@@ -1743,12 +1729,12 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let mut updates = std::mem::take(&mut self.update_buffer);
         let pending_fees = self.pending_fees;
 
-        let update_all = self.last_full_update_fees != self.pending_fees ||
+        let update_all = self.last_full_update_fees != Some(pending_fees) ||
             self.should_update_all_senders(changed_accounts.len());
 
         if update_all {
             Self::update_txs(pending_fees, changed_accounts, &mut updates, self.txs.iter_mut());
-            self.last_full_update_fees = self.pending_fees;
+            self.last_full_update_fees = Some(pending_fees);
         } else {
             // Fee eligibility is unchanged, while nonce gaps, ancestors, and cumulative cost are
             // sender-local; only transactions from changed accounts can require updates.
@@ -1934,14 +1920,14 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
     /// Rechecks the transaction's dynamic fee conditions.
     fn update_tx_fees(pending_fees: PendingFees, tx: &mut PoolInternalTransaction<T>) {
-        match tx.transaction.max_fee_per_gas().cmp(&(pending_fees.base_fee as u128)) {
-            Ordering::Greater | Ordering::Equal => {
-                tx.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-            Ordering::Less => {
-                tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-        }
+        tx.state.set(
+            TxState::ENOUGH_FEE_CAP_BLOCK,
+            satisfies_base_fee(
+                &tx.transaction.transaction,
+                pending_fees.base_fee,
+                pending_fees.blob_fee,
+            ),
+        );
 
         if tx.transaction.is_blob_transaction() {
             match tx.transaction.max_fee_per_blob_gas() {
@@ -2025,6 +2011,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let internal = self.txs.remove(&tx.transaction_id)?;
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
+        if blob_frame(&internal.transaction.transaction).is_some() {
+            self.blob_frames.remove(internal.transaction.id());
+        }
         // decrement the counter for the sender.
         self.tx_decr(tx.sender_id(), tx.sender());
         Some((tx, internal.subpool))
@@ -2042,6 +2031,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.frame_reservations.remove(tx.hash());
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
+        if blob_frame(&internal.transaction.transaction).is_some() {
+            self.blob_frames.remove(internal.transaction.id());
+        }
         // decrement the counter for the sender.
         self.tx_decr(tx.sender_id(), tx.sender());
         Some((tx, internal.subpool))
@@ -2090,6 +2082,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         // decrement the counter for the sender.
         self.tx_decr(internal.transaction.sender_id(), internal.transaction.sender());
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
+        if blob_frame(&internal.transaction.transaction).is_some() {
+            self.blob_frames.remove(internal.transaction.id());
+        }
 
         let result =
             self.by_hash.remove(internal.transaction.hash()).map(|tx| (tx, internal.subpool));
@@ -2344,7 +2339,15 @@ impl<T: PoolTransaction> AllTransactions<T> {
         if fee_cap < self.minimal_protocol_basefee as u128 {
             return Err(InsertErr::FeeCapBelowMinimumProtocolFeeCap { transaction, fee_cap })
         }
-        if fee_cap >= self.pending_fees.base_fee as u128 {
+        let has_blob_frame = blob_frame(&transaction.transaction).is_some();
+        if fee_cap >= u128::from(self.pending_fees.base_fee) &&
+            (!has_blob_frame ||
+                satisfies_base_fee(
+                    &transaction.transaction,
+                    self.pending_fees.base_fee,
+                    self.pending_fees.blob_fee,
+                ))
+        {
             state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
         }
 
@@ -2471,6 +2474,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
                 let replaced = entry.insert(pool_tx);
                 self.tx_type_counts.dec(replaced.transaction.transaction.ty());
+                if blob_frame(&replaced.transaction.transaction).is_some() {
+                    self.blob_frames.remove(replaced.transaction.id());
+                }
                 self.by_hash.remove(replaced.transaction.hash());
                 self.by_hash.insert(new_hash, new_transaction);
 
@@ -2479,6 +2485,10 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 // also remove the hash
                 replaced_tx = Some((replaced.transaction, replaced.subpool));
             }
+        }
+
+        if has_blob_frame {
+            self.blob_frames.insert(*transaction.id());
         }
 
         if let Some(auths) = &transaction.authority_ids {
@@ -2621,11 +2631,12 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             tx_counter: Default::default(),
             sender_ids: Default::default(),
             frame_reservations: Default::default(),
+            blob_frames: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
             pending_fees: Default::default(),
             // an empty pool trivially reflects the initial fees
-            last_full_update_fees: Default::default(),
+            last_full_update_fees: Some(PendingFees::default()),
             price_bumps: Default::default(),
             local_transactions_config: Default::default(),
             auths: Default::default(),
@@ -2975,6 +2986,74 @@ mod tests {
             ),
             vec![hash]
         );
+    }
+
+    #[reth_concurrency::test]
+    fn blob_frame_priority_tracks_the_shared_fee_budget() {
+        let base_fee = 100;
+        let competitor =
+            validated_frame(Address::repeat_byte(1), SenderId::from(1), 0, base_fee, 5);
+        let competitor_hash = *competitor.hash();
+        let mut frame = validated_frame(Address::repeat_byte(2), SenderId::from(2), 0, base_fee, 5);
+        let mut inner = frame.transaction.frame_transaction().unwrap().clone();
+        inner.blob_versioned_hashes.push(B256::repeat_byte(1));
+        inner.fees.max_fee = U256::from(base_fee) * U256::from(inner.gas_limit()) +
+            U256::from(2 * alloy_eips::eip4844::DATA_GAS_PER_BLOB);
+        inner.fees.max_priority_fee_per_gas = U256::from(10);
+        let metadata = frame.transaction.frame_validation().unwrap().clone();
+        frame.transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(inner.seal_slow()),
+                frame.sender(),
+            ),
+            0,
+        );
+        frame.transaction.set_frame_validation(metadata).unwrap();
+        let frame_id = *frame.id();
+        let frame_hash = *frame.hash();
+
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), PoolConfig::default());
+        let mut info =
+            BlockInfo { pending_basefee: base_fee, pending_blob_fee: Some(3), ..pool.block_info() };
+        pool.set_block_info(info);
+        pool.update_accounts(FxHashMap::default());
+        info.pending_blob_fee = Some(1);
+        pool.set_block_info(info);
+        pool.add_transaction(competitor, U256::from(5), 0, None).unwrap();
+        pool.add_transaction(frame, U256::from(5), 0, None).unwrap();
+
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), frame_hash);
+        let payload_order = |pool: &TxPool<_>, blob_fee| {
+            pool.best_transactions_with_attributes(BestTransactionsAttributes::new(
+                base_fee,
+                Some(blob_fee),
+            ))
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(payload_order(&pool, 2), vec![competitor_hash, frame_hash]);
+        assert_eq!(payload_order(&pool, 3), vec![competitor_hash]);
+
+        info.pending_blob_fee = Some(3);
+        pool.set_block_info(info);
+        assert_eq!(pool.all().get(&frame_id).unwrap().subpool, SubPool::Blob);
+        assert_eq!(payload_order(&pool, 1), vec![frame_hash, competitor_hash]);
+
+        info.pending_blob_fee = Some(1);
+        let outcome = pool.on_canonical_state_change(
+            info,
+            Vec::new(),
+            FxHashMap::default(),
+            PoolUpdateKind::Commit,
+        );
+        assert_eq!(outcome.promoted.len(), 1);
+        assert_eq!(*outcome.promoted[0].hash(), frame_hash);
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), frame_hash);
+
+        info.pending_blob_fee = Some(2);
+        pool.set_block_info(info);
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), competitor_hash);
+        pool.assert_invariants();
     }
 
     #[reth_concurrency::test]
@@ -4424,8 +4503,7 @@ mod tests {
 
         let mut changed_sender_updates = changed_senders_only.update(&changed);
         // Force the reference pool through the all-transactions path with the same pending fees.
-        full_update.last_full_update_fees.base_fee =
-            full_update.last_full_update_fees.base_fee.saturating_add(1);
+        full_update.last_full_update_fees = None;
         let mut full_updates = full_update.update(&changed);
 
         let update_key = |update: &PoolUpdate| {
@@ -4494,7 +4572,7 @@ mod tests {
 
         pool.update(&Default::default());
 
-        assert_eq!(pool.last_full_update_fees, pool.pending_fees);
+        assert_eq!(pool.last_full_update_fees, Some(pool.pending_fees));
     }
 
     #[reth_concurrency::test]
@@ -4645,7 +4723,11 @@ mod tests {
 
         assert_eq!(pool.pending_pool.len(), 1);
 
-        pool.update_basefee((tx.max_fee_per_gas() + 1) as u64, |_| {});
+        pool.update_basefee(
+            (tx.max_fee_per_gas() + 1) as u64,
+            pool.all_transactions.pending_fees.blob_fee,
+            |_| {},
+        );
 
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
@@ -4783,7 +4865,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 1);
 
         // Raise base fee beyond the transaction's cap so it gets parked in BaseFee pool.
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
 
@@ -4912,7 +4994,7 @@ mod tests {
 
         // Raise base fee beyond the transaction's cap so it gets parked in Blob pool.
         let high_base_fee = 600;
-        pool.update_basefee(high_base_fee, |_| {});
+        pool.update_basefee(high_base_fee, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.blob_pool.len(), 1);
 
@@ -4954,7 +5036,7 @@ mod tests {
         pool.add_transaction(validated, U256::from(1_000_000), 0, None).unwrap();
 
         // Raise the base fee beyond the transaction's cap so it gets parked in the blob pool.
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert_eq!(pool.blob_pool.len(), 1);
 
         let queued = pool.queued_transactions();
@@ -5336,7 +5418,7 @@ mod tests {
 
         // set the base fee of the pool
         let pool_base_fee = 100;
-        pool.update_basefee(pool_base_fee, |_| {});
+        pool.update_basefee(pool_base_fee, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         // 2 txs, that should put the pool over the size limit but not max txs
         let a_txs = MockTransactionSet::dependent(a_sender, 0, 3, TxType::Eip1559)
@@ -6188,7 +6270,7 @@ mod tests {
             .inc_limit();
 
         // Set high basefee so transaction goes to BaseFee pool initially
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         let validated = f.validated(non_4844_tx);
         let tx_id = *validated.id();
@@ -6204,7 +6286,7 @@ mod tests {
 
         // Decrease basefee - transaction should be promoted to Pending
         // This is where PR #18215 bug would manifest: blob fee bit incorrectly removed
-        pool.update_basefee(400, |_| {});
+        pool.update_basefee(400, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         // After basefee decrease: should be promoted to Pending with blob fee bit preserved
         let tx_meta = pool.all_transactions.txs.get(&tx_id).unwrap();
