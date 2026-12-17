@@ -1,19 +1,19 @@
 //! Blocking execution primitives selected at compile time.
 //!
 //! The default backend uses native threads, Crossbeam channels, and Rayon. With
-//! `fuzz`, run callers inside `Runtime::run`: stackful Shuttle tasks execute on
-//! one OS thread in fixed round-robin order. Only primitives from this crate may
+//! both `fuzz` and `--cfg dst`, run callers inside `Runtime::run`: stackful Shuttle tasks execute
+//! on one OS thread in round-robin order by default. Only primitives from this crate may
 //! block simulated tasks; native blocking or OS I/O is outside the simulation.
 
-#[cfg(not(feature = "fuzz"))]
-pub use reth_primitives_traits::sync::{LazyLock, OnceLock};
+#[cfg(not(feature = "std"))]
+pub use once_cell::sync::{Lazy as LazyLock, OnceCell as OnceLock};
 
-#[cfg(all(feature = "std", not(feature = "fuzz")))]
+#[cfg(all(feature = "std", not(all(feature = "fuzz", dst))))]
 pub use std::{sync::*, thread_local};
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use shuttle::thread_local;
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use shuttle_sync::sync::{
     atomic, Arc, Barrier, BarrierWaitResult, LockResult, Once, OnceState, PoisonError, RwLock,
     RwLockReadGuard, RwLockWriteGuard, TryLockError, TryLockResult, Weak,
@@ -21,6 +21,8 @@ pub use shuttle_sync::sync::{
 
 #[cfg(feature = "std")]
 pub mod channel;
+#[cfg(feature = "std")]
+pub mod dashmap;
 #[cfg(feature = "std")]
 pub mod iter;
 #[cfg(feature = "std")]
@@ -33,25 +35,25 @@ pub mod thread;
 #[cfg(feature = "std")]
 pub mod time;
 
-#[cfg(feature = "fuzz")]
-mod deterministic;
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) mod deterministic;
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 mod condvar;
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use condvar::{Condvar, WaitTimeoutResult};
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 mod mutex;
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use mutex::{Mutex, MutexGuard};
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use channel::mpsc;
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 mod once;
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", dst))]
 pub use once::{LazyLock, OnceLock};
 
 #[cfg(feature = "std")]
@@ -66,16 +68,16 @@ pub mod rayon {
     pub use crate::sync::pool::*;
     /// Parallel iterator extension traits for the selected compute backend.
     pub mod prelude {
-        #[cfg(feature = "fuzz")]
+        #[cfg(all(feature = "fuzz", dst))]
         pub use crate::sync::iter::*;
-        #[cfg(not(feature = "fuzz"))]
+        #[cfg(not(all(feature = "fuzz", dst)))]
         pub use ::rayon::prelude::*;
     }
     /// Slice sorting operations for the selected compute backend.
     pub mod slice {
-        #[cfg(feature = "fuzz")]
+        #[cfg(all(feature = "fuzz", dst))]
         pub use crate::sync::iter::ParallelSliceMut;
-        #[cfg(not(feature = "fuzz"))]
+        #[cfg(not(all(feature = "fuzz", dst)))]
         pub use ::rayon::slice::*;
     }
     /// Parallel iterator types for the selected compute backend.
@@ -84,23 +86,26 @@ pub mod rayon {
     }
 }
 
-/// Native non-poisoning locks, or their Shuttle equivalents under `fuzz`.
+/// Native non-poisoning locks, or their Shuttle equivalents under `fuzz` plus `--cfg dst`.
 ///
 /// Shuttle's `RwLock` currently queues readers behind pending writers even when an
 /// upgradable reader prevents that writer from acquiring the lock. Native `parking_lot`
 /// admits readers in that situation, so simulations of this pattern are unsupported.
 #[cfg(feature = "std")]
 pub mod parking_lot {
-    #[cfg(not(feature = "fuzz"))]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     pub use ::parking_lot::*;
-    #[cfg(feature = "fuzz")]
+    #[cfg(all(feature = "fuzz", dst))]
     pub use shuttle_parking_lot::*;
+
+    #[cfg(all(feature = "fuzz", dst))]
+    pub use super::Once;
 }
 
 /// Whether these primitives require an active simulated runtime.
 ///
-/// Crates with backend-specific integration must select the same `fuzz` feature.
-pub const IS_SIMULATED: bool = cfg!(feature = "fuzz");
+/// Crates with backend-specific integration must select the same `fuzz` feature and `dst` cfg.
+pub const IS_SIMULATED: bool = cfg!(all(feature = "fuzz", dst));
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
@@ -110,6 +115,32 @@ mod tests {
         any::Any,
         panic::{catch_unwind, AssertUnwindSafe},
     };
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn seeded_runtime_replays_thread_interleavings() {
+        let run = |seed| {
+            Runtime::with_seed(seed).run(|| {
+                let order = Mutex::new(Vec::new());
+                thread::scope(|scope| {
+                    for id in 0..4 {
+                        let order = &order;
+                        scope.spawn(move || {
+                            for _ in 0..8 {
+                                order.lock().unwrap().push(id);
+                                thread::yield_now();
+                            }
+                        });
+                    }
+                });
+                order.into_inner().unwrap()
+            })
+        };
+
+        let first = run(0);
+        assert_eq!(first, run(0));
+        assert_ne!(first, run(1));
+    }
 
     #[test]
     fn lazy_lock_initializes_once_for_racing_threads() {
@@ -224,13 +255,56 @@ mod tests {
         });
     }
 
-    #[cfg(not(feature = "fuzz"))]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn native_lazy_lock_is_the_standard_type() {
         let standard = std::sync::LazyLock::new(|| 42);
         let selected: LazyLock<usize, _> = standard;
         let round_trip: std::sync::LazyLock<usize, _> = selected;
         assert_eq!(*std::sync::LazyLock::force(&round_trip), 42);
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn crash_after_steps_counts_dispatches() {
+        const OFFSET: &str = "RETH_TEST_CRASH_OFFSET";
+        if let Ok(offset) = std::env::var(OFFSET) {
+            Runtime::new().run(move || {
+                // Let the clock driver park so only this task can be dispatched.
+                time::sleep(time::Duration::from_millis(1));
+                std::thread_local! {
+                    static PROGRESS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+                }
+                Runtime::crash_after_steps(offset.parse().unwrap(), || {
+                    std::process::exit(PROGRESS.get())
+                });
+                for step in 1..=5 {
+                    PROGRESS.set(step);
+                    thread::yield_now();
+                }
+                panic!("crash callback did not run");
+            });
+            return;
+        }
+
+        for steps in [0, 3] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync::tests::crash_after_steps_counts_dispatches"])
+                .env(OFFSET, steps.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(steps + 1));
+        }
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    #[should_panic(expected = "a crash is already scheduled")]
+    fn cannot_arm_two_crashes() {
+        Runtime::new().run(|| {
+            Runtime::crash_after_steps(1, || unreachable!());
+            Runtime::crash_after_steps(2, || unreachable!());
+        });
     }
 
     struct DropCounter(Arc<atomic::AtomicUsize>);

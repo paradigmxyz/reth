@@ -1,17 +1,23 @@
-use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
-use alloy_primitives::{address, bytes, Address, U256};
+use alloy_eips::{
+    eip4895::{Withdrawal, Withdrawals, GWEI_TO_WEI},
+    eip7825::MAX_TX_GAS_LIMIT_OSAKA,
+};
+use alloy_primitives::{address, b256, bytes, Address, B256, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
     state::{AccountOverride, StateOverride, StateOverridesBuilder},
     BlockOverrides, TransactionRequest, TransactionTrait as _,
 };
-use reth_chainspec::EthereumHardfork;
+use reth_chainspec::{EthereumHardfork, ForkCondition};
 use reth_e2e_test_utils::{test_chain_spec_builder, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
 use std::sync::Arc;
 
-#[tokio::test]
+/// Versioned hash for the blob calls in these tests.
+const BLOB_HASH: B256 = b256!("0x0100000000000000000000000000000000000000000000000000000000000001");
+
+#[reth_concurrency::test]
 async fn test_simulate_v1_transfer_logs_across_amsterdam() -> eyre::Result<()> {
     let chain_spec =
         Arc::new(test_chain_spec_builder().osaka_activated().with_amsterdam_at(24).build());
@@ -71,7 +77,7 @@ async fn test_simulate_v1_transfer_logs_across_amsterdam() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_block_access_list_hash_across_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let chain_spec =
@@ -117,7 +123,7 @@ async fn test_simulate_v1_block_access_list_hash_across_amsterdam() -> eyre::Res
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_no_fields_call_defaults_to_remaining_block_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -190,18 +196,18 @@ async fn assert_validation_uses_remaining_gas(fork: EthereumHardfork) -> eyre::R
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_osaka() -> eyre::Result<()> {
     assert_validation_uses_remaining_gas(EthereumHardfork::Osaka).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_amsterdam() -> eyre::Result<()>
 {
     assert_validation_uses_remaining_gas(EthereumHardfork::Amsterdam).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_state_gas_amsterdam(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -239,7 +245,7 @@ async fn test_simulate_v1_validation_omitted_gas_uses_remaining_state_gas_amster
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_execution_gas_cap_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -282,7 +288,7 @@ async fn test_simulate_v1_execution_gas_cap_amsterdam() -> eyre::Result<()> {
 }
 
 /// The EIP-8037 total transaction gas cap of `2^32 - 1` applies in neither simulate mode.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_total_gas_cap_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -330,7 +336,7 @@ async fn test_simulate_v1_total_gas_cap_amsterdam() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_blockhash_reads_prior_simulated_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -368,7 +374,145 @@ async fn test_simulate_v1_blockhash_reads_prior_simulated_block() -> eyre::Resul
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
+async fn test_simulate_v1_applies_withdrawals_override() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    // The first simulated block moves to Shanghai on top of the pre-Shanghai genesis.
+    let shanghai_time = 100;
+    let chain_spec = Arc::new(
+        test_chain_spec_builder()
+            .paris_activated()
+            .with_fork(EthereumHardfork::Shanghai, ForkCondition::Timestamp(shanghai_time))
+            .build(),
+    );
+    let (node, _) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let recipient = address!("0x00000000000000000000000000000000000000aa");
+    let withdrawals = Withdrawals::new(vec![Withdrawal {
+        index: 0,
+        validator_index: 1,
+        address: recipient,
+        amount: 3,
+    }]);
+    // Returns `BALANCE(recipient)`.
+    let balance_of = Address::with_last_byte(0xc3);
+    let payload = SimulatePayload::default()
+        .extend(SimBlock::default().with_block_overrides(BlockOverrides {
+            time: Some(shanghai_time),
+            withdrawals: Some(withdrawals.clone()),
+            ..Default::default()
+        }))
+        .extend(
+            SimBlock::default()
+                .with_state_overrides(StateOverride::from_iter([(
+                    balance_of,
+                    AccountOverride::default().with_code(bytes!(
+                        "0x7300000000000000000000000000000000000000aa315f5260205ff3"
+                    )),
+                )]))
+                .call(TransactionRequest::default().to(balance_of)),
+        );
+
+    let result: Vec<SimulatedBlock> =
+        provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
+
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].inner.withdrawals, Some(withdrawals));
+    assert_eq!(result[1].inner.withdrawals, Some(Withdrawals::default()));
+    // Withdrawal amounts are in gwei.
+    assert_eq!(U256::from_be_slice(&result[1].calls[0].return_data), U256::from(3 * GWEI_TO_WEI));
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn test_simulate_v1_withdrawals_limit() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Shanghai).build_single().await?;
+    let provider = node.rpc_provider();
+
+    for count in [16, 17] {
+        let withdrawals = Withdrawals::new(
+            (0..count)
+                .map(|index| Withdrawal {
+                    index,
+                    validator_index: index,
+                    address: Address::with_last_byte(0xaa),
+                    amount: 1,
+                })
+                .collect(),
+        );
+        let mut payload = SimulatePayload::<TransactionRequest>::default().extend(
+            SimBlock::default().with_block_overrides(BlockOverrides {
+                withdrawals: Some(withdrawals.clone()),
+                ..Default::default()
+            }),
+        );
+        for validation in [false, true] {
+            payload.validation = validation;
+            let result = provider
+                .raw_request::<_, Vec<SimulatedBlock>>(
+                    "eth_simulateV1".into(),
+                    (&payload, "latest"),
+                )
+                .await;
+            if count == 16 {
+                assert_eq!(result?[0].inner.withdrawals.as_ref(), Some(&withdrawals));
+            } else {
+                let err = result.unwrap_err();
+                let err = err.as_error_resp().expect("expected JSON-RPC error response");
+                assert_eq!(err.code, -32602);
+                assert_eq!(err.message, "withdrawals count 17 exceeds limit 16");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// `eth_simulateV1` uses base fee overrides that a block can hold and rejects larger ones.
+#[reth_concurrency::test]
+async fn test_simulate_v1_base_fee_override_bounds() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    // Returns the base fee.
+    let base_fee = Address::with_last_byte(0x42);
+    let block = |fee: U256| {
+        SimBlock::default()
+            .with_state_overrides(StateOverride::from_iter([(
+                base_fee,
+                AccountOverride::default().with_code(bytes!("485f5260205ff3")),
+            )]))
+            .with_block_overrides(BlockOverrides { base_fee: Some(fee), ..Default::default() })
+            .call(TransactionRequest::default().to(base_fee))
+    };
+
+    let max = U256::from(u64::MAX);
+    let payload = SimulatePayload::default().extend(block(max));
+    let result: Vec<SimulatedBlock> =
+        provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
+    assert_eq!(result[0].inner.header.base_fee_per_gas, Some(u64::MAX));
+    assert!(result[0].calls[0].status);
+    assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), max);
+
+    let mut payload = SimulatePayload::default().extend(block(max + U256::ONE));
+    for validation in [false, true] {
+        payload.validation = validation;
+        let err = provider
+            .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
+            .await
+            .unwrap_err();
+        let err = err.as_error_resp().expect("expected JSON-RPC error response");
+        assert_eq!(err.code, -32602);
+        assert_eq!(err.message, "baseFeePerGas override exceeds u64::MAX");
+    }
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -394,7 +538,7 @@ async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -427,6 +571,12 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
             tx().max_fee_per_gas(1),
             -38012,
             "max fee per gas less than block base fee",
+        ),
+        (
+            "default blob fee too low",
+            TransactionRequest { blob_versioned_hashes: Some(vec![BLOB_HASH]), ..tx() },
+            -32003,
+            "max fee per blob gas less than block blob gas fee",
         ),
         (
             "insufficient funds",
@@ -465,7 +615,7 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
 /// EIP-4844.
 ///
 /// Reproduces <https://github.com/paradigmxyz/reth/issues/21809>
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_with_max_fee_per_blob_gas_only() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -513,7 +663,44 @@ async fn test_simulate_v1_with_max_fee_per_blob_gas_only() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+/// Tests that `eth_simulateV1` defaults a missing `maxFeePerBlobGas` to 0 for a blob call.
+///
+/// Reproduces <https://github.com/paradigmxyz/reth/issues/28631>
+#[reth_concurrency::test]
+async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let from = address!("0xc000000000000000000000000000000000000000");
+    let to = address!("0xc100000000000000000000000000000000000000");
+    let tx = TransactionRequest {
+        blob_versioned_hashes: Some(vec![BLOB_HASH]),
+        ..TransactionRequest::default().from(from).to(to)
+    };
+    let state_overrides = StateOverride::from_iter([
+        (from, AccountOverride::default().with_balance(U256::from(u64::MAX))),
+        // ORIGIN BALANCE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+        (to, AccountOverride::default().with_code(bytes!("0x32315f5260205ff3"))),
+    ]);
+    let block = SimBlock::default().with_state_overrides(state_overrides).call(tx);
+    let payload = SimulatePayload::default().with_full_transactions().extend(block);
+
+    let result: Vec<SimulatedBlock> =
+        provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
+
+    assert!(result[0].calls[0].status);
+    let tx = &result[0].inner.transactions.as_transactions().unwrap()[0];
+    assert!(tx.inner.is_eip4844());
+    assert_eq!(tx.max_fee_per_blob_gas(), Some(0));
+    // No blob fee is charged.
+    assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), U256::from(u64::MAX));
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn test_simulate_v1_too_many_blocks_error() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -536,7 +723,7 @@ async fn test_simulate_v1_too_many_blocks_error() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_sender_at_max_nonce_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

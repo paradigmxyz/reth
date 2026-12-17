@@ -15,12 +15,19 @@ use alloy_consensus::{
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{
     keccak256,
-    map::{AddressMap, B256Map, HashMap},
+    map::{AddressMap, B256Map, B256Set, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotifications, CanonStateSubscriptions, ExecutedBlock};
 use reth_chainspec::{ChainInfo, EthChainSpec};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc,
+};
 use reth_db::transaction::DbTx;
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
@@ -42,19 +49,16 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ConsistentViewError, ProviderError, ProviderResult};
 use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, StorageMultiProof,
+    StorageProof,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
     ops::{RangeBounds, RangeInclusive},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 /// A mock implementation for Provider interfaces.
 #[derive(Debug)]
@@ -102,9 +106,20 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     snap_account_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
     /// Storage proof returned to snap handler tests.
     snap_storage_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
+    /// State roots whose trie reverts aren't cached until a snap state range view reads them.
+    snap_uncached_roots: Arc<Mutex<B256Set>>,
+    /// State root of this snap state range view, if it is one.
+    snap_state_root: Option<B256>,
     tx: TxMock,
     prune_modes: Arc<PruneModes>,
+    /// The earliest block whose history has not expired.
+    earliest_block_number: Arc<AtomicU64>,
+    /// Pauses the next state lookup by block hash, see [`Self::pause_next_state_lookup`].
+    state_lookup_gate: Arc<Mutex<Option<StateLookupGate>>>,
 }
+
+/// Signals that a paused state lookup started, and blocks it until resumed.
+type StateLookupGate = (oneshot::Sender<()>, mpsc::Receiver<()>);
 
 /// Optional mock account entries paired with why the range ended.
 type MockAccountRange = Option<(Vec<(B256, Account)>, RangeEnd)>;
@@ -148,8 +163,12 @@ where
             snap_storage_range_requests: self.snap_storage_range_requests.clone(),
             snap_account_proof: self.snap_account_proof.clone(),
             snap_storage_proof: self.snap_storage_proof.clone(),
+            snap_uncached_roots: self.snap_uncached_roots.clone(),
+            snap_state_root: self.snap_state_root,
             tx: self.tx.clone(),
             prune_modes: self.prune_modes.clone(),
+            earliest_block_number: self.earliest_block_number.clone(),
+            state_lookup_gate: self.state_lookup_gate.clone(),
         }
     }
 }
@@ -179,8 +198,12 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             snap_storage_range_requests: Default::default(),
             snap_account_proof: Default::default(),
             snap_storage_proof: Default::default(),
+            snap_uncached_roots: Default::default(),
+            snap_state_root: None,
             tx: Default::default(),
             prune_modes: Default::default(),
+            earliest_block_number: Default::default(),
+            state_lookup_gate: Default::default(),
         }
     }
 }
@@ -200,6 +223,11 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
     pub fn set_snap_account_range(&self, accounts: Vec<(B256, Account)>, end: RangeEnd) {
         self.snap_state_range_available.store(true, Ordering::Relaxed);
         *self.snap_account_range.lock() = Some((accounts, end));
+    }
+
+    /// Makes the trie reverts of `state_root` uncached until a snap state range view reads it.
+    pub fn set_snap_state_uncached(&self, state_root: B256) {
+        self.snap_uncached_roots.lock().insert(state_root);
     }
 
     /// Sets an account's storage root for snap handler tests.
@@ -253,6 +281,10 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
     fn ensure_snap_state_reads_succeed(&self) -> ProviderResult<()> {
         if self.snap_state_reads_fail.load(Ordering::Relaxed) {
             return Err(ProviderError::BestBlockNotFound)
+        }
+        // A read rewinds to the view's root, which caches its reverts.
+        if let Some(state_root) = self.snap_state_root {
+            self.snap_uncached_roots.lock().remove(&state_root);
         }
         Ok(())
     }
@@ -338,6 +370,21 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.state_roots.lock().push(state_root);
     }
 
+    /// Sets the earliest block whose history has not expired.
+    pub fn set_earliest_block_number(&self, number: BlockNumber) {
+        self.earliest_block_number.store(number, Ordering::Relaxed);
+    }
+
+    /// Pauses the next `history_by_block_hash` call on the thread that makes it.
+    ///
+    /// Returns a receiver that resolves once that call has started, and a sender that resumes it.
+    pub fn pause_next_state_lookup(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (started, started_rx) = oneshot::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *self.state_lookup_gate.lock() = Some((started, resume_rx));
+        (started_rx, resume)
+    }
+
     /// Set chain spec.
     pub fn with_chain_spec<C>(self, chain_spec: C) -> MockEthProvider<T, C> {
         MockEthProvider {
@@ -362,8 +409,12 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             snap_storage_range_requests: self.snap_storage_range_requests,
             snap_account_proof: self.snap_account_proof,
             snap_storage_proof: self.snap_storage_proof,
+            snap_uncached_roots: self.snap_uncached_roots,
+            snap_state_root: self.snap_state_root,
             tx: self.tx,
             prune_modes: self.prune_modes,
+            earliest_block_number: self.earliest_block_number,
+            state_lookup_gate: self.state_lookup_gate,
         }
     }
 
@@ -401,13 +452,13 @@ where
     T::Block: Clone,
     ChainSpec: Send + Sync + 'static,
 {
-    fn state_range_provider(&self, _state_root: B256) -> ProviderResult<Option<StateRangeView>> {
+    fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.snap_state_range_resolutions.fetch_add(1, Ordering::Relaxed);
         self.ensure_snap_state_reads_succeed()?;
         if !self.snap_state_range_available.load(Ordering::Relaxed) {
             return Ok(None)
         }
-        Ok(Some(Box::new(self.clone())))
+        Ok(Some(Box::new(Self { snap_state_root: Some(state_root), ..self.clone() })))
     }
 }
 
@@ -468,6 +519,10 @@ impl<T: NodePrimitives, ChainSpec> StateRangeProvider for MockEthProvider<T, Cha
     ) -> ProviderResult<Vec<Bytes>> {
         self.ensure_snap_state_reads_succeed()?;
         self.snap_storage_proof.lock().clone().ok_or(ProviderError::BestBlockNotFound)
+    }
+
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        Ok(self.snap_state_root.is_none_or(|root| !self.snap_uncached_roots.lock().contains(&root)))
     }
 }
 
@@ -912,6 +967,10 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync + 'static> BlockNumReader
         self.best_block_number()
     }
 
+    fn earliest_block_number(&self) -> ProviderResult<BlockNumber> {
+        Ok(self.earliest_block_number.load(Ordering::Relaxed))
+    }
+
     fn block_number(&self, hash: B256) -> ProviderResult<Option<alloy_primitives::BlockNumber>> {
         let lock = self.headers.lock();
         Ok(lock.get(&hash).map(|header| header.number()))
@@ -1101,21 +1160,9 @@ where
         Ok(self.state_roots.lock().pop().unwrap_or_default())
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        Ok(self.state_roots.lock().pop().unwrap_or_default())
-    }
-
     fn state_root_with_updates(
         &self,
         _state: HashedPostState,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        let state_root = self.state_roots.lock().pop().unwrap_or_default();
-        Ok((state_root, Default::default()))
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         let state_root = self.state_roots.lock().pop().unwrap_or_default();
         Ok((state_root, Default::default()))
@@ -1159,21 +1206,8 @@ where
     T: NodePrimitives,
     ChainSpec: Send + Sync,
 {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         Ok(AccountProof::new(address))
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Ok(MultiProof::default())
     }
 
     fn multiproof_v2(
@@ -1186,7 +1220,6 @@ where
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
@@ -1299,6 +1332,11 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> StateProviderFactory
     }
 
     fn history_by_block_hash(&self, _block: BlockHash) -> ProviderResult<StateProviderBox> {
+        let gate = self.state_lookup_gate.lock().take();
+        if let Some((started, resume)) = gate {
+            let _ = started.send(());
+            let _ = resume.recv();
+        }
         Ok(Box::new(self.clone()))
     }
 
@@ -1418,7 +1456,8 @@ mod tests {
     use alloy_primitives::BlockHash;
     use reth_ethereum_primitives::Receipt;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 
@@ -1449,7 +1488,8 @@ mod tests {
         assert_eq!(empty_range, Vec::<Vec<Receipt>>::new());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts_multiple_blocks() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 

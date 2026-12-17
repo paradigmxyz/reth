@@ -16,9 +16,13 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
 use core::fmt;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::RwLock;
-use reth_chain_state::InMemoryState;
+use reth_chain_state::{ChainInfoHeaders, InMemoryState};
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    parking_lot::RwLock,
+    Mutex,
+};
 use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
 use reth_db_api::{database::Database, models::StoredBlockBodyIndices};
 use reth_errors::{RethError, RethResult};
@@ -39,10 +43,7 @@ use reth_storage_overlay::OverlayManager;
 use std::{
     ops::{RangeBounds, RangeInclusive},
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::Arc,
 };
 use tracing::{info, instrument, trace, warn};
 
@@ -113,11 +114,27 @@ impl<N: NodeTypesForProvider> ProviderFactory<NodeTypesWithDBAdapter<N, Database
 }
 
 impl<N: ProviderNodeTypes> ProviderFactory<N> {
+    /// Finishes an interrupted strict chunk using the execution checkpoint committed with its rows.
+    pub fn recover_staged_import(&self) -> ProviderResult<()> {
+        let provider = self.database_provider_ro()?;
+        if crate::EitherWriter::staged_import_start(provider.tx_ref())?.is_some() {
+            if self.static_file_provider().is_read_only() {
+                return Err(ProviderError::ReadOnlyStaticFileAccess)
+            }
+            self.static_file_provider().check_file_consistency(&provider)?;
+            drop(provider);
+            let provider = self.database_provider_rw()?;
+            provider.publish_staged_import()?;
+            provider.commit()?;
+        }
+        Ok(())
+    }
+
     /// Create new database provider factory.
     ///
     /// `overlay_manager` carries the in-memory state that [`Self::in_memory_state`] returns. A
-    /// default manager has an empty in-memory state of its own, which fits storage whose blocks
-    /// are all on disk.
+    /// default manager has a read-only in-memory state, which never has blocks: that fits storage
+    /// whose blocks are all on disk.
     ///
     /// The storage backends used by the produced factory MAY be inconsistent.
     /// It is recommended to call [`Self::check_consistency`] after
@@ -249,7 +266,7 @@ impl<N: NodeTypesWithDB> ProviderFactory<N> {
     {
         let factory = self.clone();
         let db_path = self.db.path();
-        reth_tasks::spawn_os_thread("ro-sync", move || {
+        reth_tasks::spawn_thread("ro-sync", move || {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut watcher = RecommendedWatcher::new(
                 move |res| {
@@ -410,6 +427,7 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             self.db.path(),
             self.database_provider_metrics.clone(),
         )
+        .with_staged_import_read_cache()
         .with_minimum_pruning_distance(self.minimum_pruning_distance))
     }
 
@@ -507,6 +525,7 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
     /// consistency. I.e. this MAY result in writes to the static files.
     #[instrument(err, skip(self))]
     pub fn check_consistency(&self) -> ProviderResult<(Option<u64>, Option<u64>)> {
+        self.recover_staged_import()?;
         let provider_ro = self
             .database_provider_ro()?
             // Healing can run long-lived read transactions (e.g., iterating changesets
@@ -589,6 +608,41 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
     ) -> ProviderResult<StaticFileProvider<N::Primitives>> {
         self.sync_providers_if_needed()?;
         Ok(self.static_file_provider.clone())
+    }
+
+    /// Returns the latest, safe and finalized headers stored in the database. The safe header is
+    /// the finalized one if no safe block is stored.
+    ///
+    /// These are the headers a canonical in-memory state over this factory starts from.
+    ///
+    /// Returns [`ProviderError::HeaderNotFound`] if the header of the latest block is not stored,
+    /// which is the case for a database without a genesis block.
+    pub fn chain_info_headers(&self) -> ProviderResult<ChainInfoHeaders<HeaderTy<N>>> {
+        let provider = self.provider()?;
+        let best = provider.chain_info()?;
+        let latest = provider
+            .header_by_number(best.best_number)?
+            .ok_or_else(|| ProviderError::HeaderNotFound(best.best_number.into()))?;
+        let finalized_header = provider
+            .last_finalized_block_number()?
+            .map(|num| provider.sealed_header(num))
+            .transpose()?
+            .flatten();
+        let safe_header = provider
+            .last_safe_block_number()?
+            .or_else(|| {
+                // for the purpose of this we can also use the finalized block if we don't have the
+                // safe block
+                provider.last_finalized_block_number().ok().flatten()
+            })
+            .map(|num| provider.sealed_header(num))
+            .transpose()?
+            .flatten();
+        Ok(ChainInfoHeaders {
+            canonical_head: SealedHeader::new(latest, best.best_hash),
+            safe: safe_header,
+            finalized: finalized_header,
+        })
     }
 }
 
@@ -710,9 +764,7 @@ impl<N: ProviderNodeTypes> BlockNumReader for ProviderFactory<N> {
     }
 
     fn earliest_block_number(&self) -> ProviderResult<BlockNumber> {
-        // earliest history height tracks the lowest block number that has __not__ been expired, in
-        // other words, the first/earliest available block.
-        Ok(self.caught_up_static_file_provider()?.earliest_history_height())
+        self.provider()?.earliest_block_number()
     }
 
     fn block_number(&self, hash: B256) -> ProviderResult<Option<BlockNumber>> {
@@ -1058,18 +1110,20 @@ mod tests {
     use reth_ethereum_primitives::Receipt;
     use reth_primitives_traits::SignerRecoverable;
     use reth_prune_types::{PruneMode, PruneModes};
-    use reth_storage_api::MetadataWriter;
+    use reth_storage_api::{metadata::keys, MetadataWriter};
     use reth_storage_errors::provider::ProviderError;
     use reth_testing_utils::generators::{self, random_block, random_header, BlockParams};
     use std::{ops::RangeInclusive, sync::Arc};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn common_history_provider() {
         let factory = create_test_provider_factory();
         let _ = factory.latest();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn default_chain_info() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -1079,7 +1133,8 @@ mod tests {
         assert_eq!(chain_info.best_hash, B256::ZERO);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn provider_flow() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -1089,7 +1144,8 @@ mod tests {
         provider.block_hash(0).unwrap();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn provider_factory_with_database_path() {
         let chain_spec = ChainSpecBuilder::mainnet().build();
         let (_static_dir, static_dir_path) = create_test_static_files_dir();
@@ -1244,7 +1300,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn header_sync_gap_lookup() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -1275,7 +1332,8 @@ mod tests {
         assert_eq!(local_head, head);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchored_static_files_resume_after_the_pivot() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1289,7 +1347,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchored_static_files_expire_history_below_the_pivot() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1308,7 +1367,8 @@ mod tests {
         assert_eq!(static_files.earliest_history_height(), 10);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchoring_static_files_requires_storage_v2() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
@@ -1321,7 +1381,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn rejected_unwind_below_the_anchor_leaves_the_database_untouched() {
         for segment in StaticFileSegment::iter().filter(|segment| !segment.is_headers()) {
             let factory = create_test_provider_factory();
@@ -1358,7 +1419,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_sync_the_database_cannot_continue_is_refused() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1400,7 +1462,8 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().ensure_sync_mode(false).is_ok());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn the_legacy_layout_refuses_snap_until_execution_passes_genesis() {
         // Databases from before stored settings fall back to the legacy layout.
         let factory = create_test_provider_factory_with_genesis_block_number(5);
@@ -1436,7 +1499,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_database_without_an_execution_checkpoint_needs_the_snap_layout() {
         // Startup checks run after genesis, so a missing checkpoint counts as nothing executed.
         let factory = create_test_provider_factory();
@@ -1449,7 +1513,8 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().ensure_sync_mode(true).is_ok());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn receipt_availability_preserves_prune_checkpoints() {
         let moved = PruneCheckpoint {
             block_number: Some(7),
@@ -1494,7 +1559,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn receipt_availability_requires_body_indices() {
         let stored = PruneCheckpoint {
             block_number: Some(7),
@@ -1578,5 +1644,122 @@ mod tests {
             writer.commit().unwrap();
         }
         factory
+    }
+
+    #[test]
+    fn legacy_and_verified_bodies_checkpoints_after_reopen() -> eyre::Result<()> {
+        let mut factory = create_test_provider_factory();
+        factory.static_file_provider =
+            StaticFileProviderBuilder::read_write(factory.db.path().join("files"))
+                .with_blocks_per_file(2)
+                .build()?;
+        let provider = factory.provider_rw()?;
+        let mut rng = generators::rng();
+        for number in 0..=5 {
+            let tx_count = Some(u8::from(matches!(number, 1 | 3)));
+            let block =
+                random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() });
+            provider.insert_block(&block.try_recover()?)?;
+        }
+        // The fixture imports blocks without executing transactions or writing receipts.
+        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::default())?;
+        let legacy = PruneCheckpoint {
+            block_number: Some(5),
+            tx_number: Some(1),
+            prune_mode: PruneMode::Before(3),
+        };
+        provider.save_prune_checkpoint(PruneSegment::Bodies, legacy)?;
+        provider.commit()?;
+
+        let segment = StaticFileSegment::Transactions;
+        let files = factory.static_file_provider();
+        files.initialize_index()?;
+        assert_eq!(factory.earliest_block_number()?, 0);
+        assert_eq!(factory.block(3.into())?.unwrap().body.transactions.len(), 1);
+        let checkpoints = || factory.get_prune_checkpoints_for_availability();
+        let available = PruneCheckpoint { block_number: None, tx_number: None, ..legacy };
+        assert_eq!(checkpoints()?, [(PruneSegment::Bodies, available)]);
+        assert_eq!(factory.get_prune_checkpoint(PruneSegment::Bodies)?, Some(legacy));
+
+        let provider = factory.provider_rw()?;
+        for ambiguous in [
+            PruneCheckpoint { tx_number: Some(0), ..legacy },
+            PruneCheckpoint { prune_mode: PruneMode::Before(6), ..legacy },
+            PruneCheckpoint { block_number: Some(3), ..legacy },
+        ] {
+            assert_eq!(
+                files.snapshot_bodies_checkpoint(provider.tx_ref(), ambiguous, 0, 5)?,
+                ambiguous
+            );
+        }
+        // A verified source boundary inside a physically retained jar still expires its bodies.
+        provider.write_metadata(keys::VERIFIED_SNAPSHOT_BODIES, Vec::new())?;
+        assert_eq!(files.snapshot_bodies_checkpoint(provider.tx_ref(), legacy, 0, 5)?, legacy);
+        let pruned = PruneCheckpoint { tx_number: Some(1), ..PruneCheckpoint::pruned_through(3) };
+        provider.save_prune_checkpoint(PruneSegment::Bodies, pruned)?;
+        provider.commit()?;
+        assert_eq!(factory.earliest_block_number()?, 4);
+        assert!(factory.block(factory.earliest_block_number()?.into())?.is_some());
+        assert_matches!(
+            factory.block(3.into()),
+            Err(ProviderError::BlockExpired { requested: 3, earliest_available: 4 })
+        );
+        assert_eq!(checkpoints()?, [(PruneSegment::Bodies, pruned)]);
+
+        // The older jar contains transaction zero; the entire suffix after the gap is empty.
+        files.delete_jar(segment, 2)?;
+        assert_eq!(files.get_highest_static_file_tx(segment), Some(0));
+        assert_eq!(files.check_consistency(&factory.provider()?)?, None);
+        assert_eq!(factory.block(5.into())?.unwrap().body.transactions.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unverified_bodies_checkpoint_follows_the_transaction_files() -> eyre::Result<()> {
+        let mut factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        factory.static_file_provider =
+            StaticFileProviderBuilder::read_write(factory.db.path().join("files"))
+                .with_blocks_per_file(2)
+                .build()?;
+        let provider = factory.provider_rw()?;
+        let mut rng = generators::rng();
+        for number in 0..=6 {
+            let tx_count = Some(u8::from(matches!(number, 1 | 3 | 6)));
+            let block =
+                random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() });
+            provider.insert_block(&block.try_recover()?)?;
+        }
+        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::default())?;
+        // An older download recorded its tip 5 as pruned, and the chain has since advanced.
+        let legacy = PruneCheckpoint {
+            block_number: Some(5),
+            tx_number: Some(1),
+            prune_mode: PruneMode::Before(3),
+        };
+        provider.save_prune_checkpoint(PruneSegment::Bodies, legacy)?;
+        provider.commit()?;
+
+        let files = factory.static_file_provider();
+        files.initialize_index()?;
+        let checkpoints = || factory.get_prune_checkpoints_for_availability();
+        let available = PruneCheckpoint { block_number: None, tx_number: None, ..legacy };
+        assert_eq!(checkpoints()?, [(PruneSegment::Bodies, available)]);
+        assert_eq!(factory.earliest_block_number()?, 0);
+        assert_eq!(factory.block(3.into())?.unwrap().body.transactions.len(), 1);
+
+        // A file before a gap stays readable.
+        files.delete_jar(StaticFileSegment::Transactions, 2)?;
+        assert_eq!(factory.earliest_block_number()?, 0);
+        assert_eq!(factory.block(1.into())?.unwrap().body.transactions.len(), 1);
+
+        // Snap sync stores no body indices at its pivot, which stays unavailable.
+        let provider = factory.provider_rw()?;
+        provider.tx_ref().delete::<tables::BlockBodyIndices>(6, None)?;
+        let pivot = PruneCheckpoint { tx_number: Some(2), ..PruneCheckpoint::pruned_through(6) };
+        provider.save_prune_checkpoint(PruneSegment::Bodies, pivot)?;
+        provider.commit()?;
+        assert_eq!(checkpoints()?, [(PruneSegment::Bodies, pivot)]);
+        Ok(())
     }
 }

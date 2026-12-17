@@ -21,6 +21,7 @@ use reth_rpc_server_types::constants::{
     DEFAULT_PROOF_PERMITS,
 };
 use reth_tasks::{pool::BlockingTaskPool, Runtime};
+use reth_transaction_pool::BatchTxLimits;
 use std::{sync::Arc, time::Duration};
 
 /// A helper to build the `EthApi` handler instance.
@@ -34,6 +35,7 @@ pub struct EthApiBuilder<N: RpcNodeCore, Rpc, NextEnv = ()> {
     gas_cap: GasCap,
     max_simulate_blocks: u64,
     max_trace_bytes: Option<usize>,
+    max_response_size: Option<usize>,
     compute_state_root_for_eth_simulate: bool,
     eth_proof_window: u64,
     fee_history_cache_config: FeeHistoryCacheConfig,
@@ -47,6 +49,7 @@ pub struct EthApiBuilder<N: RpcNodeCore, Rpc, NextEnv = ()> {
     task_spawner: Option<Runtime>,
     next_env: NextEnv,
     max_batch_size: usize,
+    tx_admission_limits: BatchTxLimits,
     max_blocking_io_requests: usize,
     pending_block_kind: PendingBlockKind,
     raw_tx_forwarder: ForwardConfig,
@@ -91,6 +94,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -103,6 +107,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
             task_spawner,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -117,6 +122,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -129,6 +135,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
             task_spawner,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -156,6 +163,7 @@ where
             gas_cap: GasCap::default(),
             max_simulate_blocks: DEFAULT_MAX_SIMULATE_BLOCKS,
             max_trace_bytes: None,
+            max_response_size: None,
             compute_state_root_for_eth_simulate: false,
             eth_proof_window: DEFAULT_ETH_PROOF_WINDOW,
             blocking_task_pool: None,
@@ -166,12 +174,13 @@ where
             eth_state_cache_config: Default::default(),
             next_env: Default::default(),
             max_batch_size: 1,
+            tx_admission_limits: BatchTxLimits::default(),
             max_blocking_io_requests: DEFAULT_MAX_BLOCKING_IO_REQUEST,
             pending_block_kind: PendingBlockKind::Full,
             raw_tx_forwarder: ForwardConfig::default(),
             sender_recovery_cache: None,
             send_raw_transaction_sync_timeout: Duration::from_secs(30),
-            evm_memory_limit: (1 << 32) - 1,
+            evm_memory_limit: 100 * 1024 * 1024,
             force_blob_sidecar_upcasting: false,
         }
     }
@@ -198,6 +207,7 @@ where
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -210,6 +220,7 @@ where
             gas_oracle_config,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -224,6 +235,7 @@ where
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -236,6 +248,7 @@ where
             gas_oracle_config,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -257,6 +270,7 @@ where
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -269,6 +283,7 @@ where
             gas_oracle_config,
             next_env: _,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -283,6 +298,7 @@ where
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             fee_history_cache_config,
@@ -295,6 +311,7 @@ where
             gas_oracle_config,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -352,6 +369,13 @@ where
         self
     }
 
+    /// Sets the RPC server's response size limit in bytes, which bounds the struct logs of a
+    /// debug trace response. `None` is unlimited.
+    pub const fn max_response_size(mut self, max_response_size: Option<usize>) -> Self {
+        self.max_response_size = max_response_size;
+        self
+    }
+
     /// Sets whether to compute state roots for `eth_simulateV1`.
     pub const fn compute_state_root_for_eth_simulate(mut self, enabled: bool) -> Self {
         self.compute_state_root_for_eth_simulate = enabled;
@@ -388,6 +412,12 @@ where
     /// Sets the max batch size for batching transaction insertions.
     pub const fn max_batch_size(mut self, max_batch_size: usize) -> Self {
         self.max_batch_size = max_batch_size;
+        self
+    }
+
+    /// Sets aggregate limits for queued and processing RPC transactions.
+    pub const fn tx_admission_limits(mut self, limits: BatchTxLimits) -> Self {
+        self.tx_admission_limits = limits;
         self
     }
 
@@ -549,6 +579,7 @@ where
             gas_cap,
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             blocking_task_pool,
@@ -557,6 +588,7 @@ where
             task_spawner,
             next_env,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             pending_block_kind,
             raw_tx_forwarder,
@@ -595,12 +627,14 @@ where
             sender_recovery_cache,
             proof_permits,
             max_batch_size,
+            tx_admission_limits,
             max_blocking_io_requests,
             cache_computed_bals: eth_state_cache_config.cache_computed_bals ||
                 eth_state_cache_config.prewarm_bals.is_some(),
             gas_cap: gas_cap.into(),
             max_simulate_blocks,
             max_trace_bytes,
+            max_response_size,
             compute_state_root_for_eth_simulate,
             eth_proof_window,
             pending_block_kind,
@@ -651,7 +685,7 @@ where
         self
     }
 
-    /// Sets the maximum memory the EVM can allocate per RPC request.
+    /// Sets the maximum memory the EVM can allocate per call frame in an RPC request.
     pub const fn evm_memory_limit(mut self, memory_limit: u64) -> Self {
         self.evm_memory_limit = memory_limit;
         self

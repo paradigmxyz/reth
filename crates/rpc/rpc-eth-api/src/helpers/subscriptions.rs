@@ -2,9 +2,10 @@
 
 use crate::{EthApiTypes, RpcConvert, RpcLog, RpcNodeCore, RpcReceipt};
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
+use alloy_primitives::map::B256Set;
 use alloy_rpc_types_eth::{pubsub::TransactionReceiptsParams, Filter};
 use futures::StreamExt;
-use reth_chain_state::CanonStateSubscriptions;
+use reth_chain_state::{CanonStateNotificationStream, CanonStateSubscriptions};
 use reth_primitives_traits::TransactionMeta;
 use reth_rpc_convert::{transaction::ConvertReceiptInput, RpcHeader};
 use reth_rpc_eth_types::logs_utils;
@@ -13,6 +14,8 @@ use tracing::error;
 /// Provides streams subscriptions for `eth_subscribe`.
 ///
 /// Override the default methods to inject additional data sources (e.g. flashblocks).
+/// Register upstream listeners before returning the stream so they can receive events
+/// immediately after acknowledgement, even before the first poll.
 pub trait EthSubscriptions:
     RpcNodeCore + EthApiTypes<RpcConvert: RpcConvert<Primitives = Self::Primitives>>
 {
@@ -22,7 +25,7 @@ pub trait EthSubscriptions:
         filter: Filter,
     ) -> impl futures::Stream<Item = RpcLog<Self::NetworkTypes>> + Send + Unpin {
         let converter = self.converter();
-        self.provider().canonical_state_stream().flat_map(move |canon_state| {
+        self.rpc_canonical_state_stream().flat_map(move |canon_state| {
             let reverted_chains = canon_state.reverted();
             let committed_chain = canon_state.committed();
             let reverted = reverted_chains.iter().flat_map(|chain| {
@@ -61,7 +64,7 @@ pub trait EthSubscriptions:
         &self,
     ) -> impl futures::Stream<Item = RpcHeader<Self::NetworkTypes>> + Send + Unpin {
         let converter = self.converter();
-        self.provider().canonical_state_stream().flat_map(move |new_chain| {
+        self.rpc_canonical_state_stream().flat_map(move |new_chain| {
             let headers = new_chain
                 .committed()
                 .blocks_iter()
@@ -87,7 +90,12 @@ pub trait EthSubscriptions:
         filter: TransactionReceiptsParams,
     ) -> impl futures::Stream<Item = Vec<RpcReceipt<Self::NetworkTypes>>> + Send + Unpin {
         let converter = self.converter();
-        self.provider().canonical_state_stream().flat_map(move |new_chain| {
+        // A set keeps per-block matching linear in the block transactions, not the filter size.
+        let hashes = filter
+            .transaction_hashes
+            .filter(|hashes| !hashes.is_empty())
+            .map(|hashes| hashes.into_iter().collect::<B256Set>());
+        self.rpc_canonical_state_stream().flat_map(move |new_chain| {
             let results: Vec<_> = new_chain
                 .committed()
                 .blocks_and_receipts()
@@ -113,10 +121,8 @@ pub trait EthSubscriptions:
                             gas_used = cumulative_gas_used;
                             next_log_index += receipt.logs().len();
 
-                            let matches = match &filter.transaction_hashes {
-                                Some(hashes) if !hashes.is_empty() => hashes.contains(tx.tx_hash()),
-                                _ => true,
-                            };
+                            let matches =
+                                hashes.as_ref().is_none_or(|hashes| hashes.contains(tx.tx_hash()));
 
                             matches.then(|| ConvertReceiptInput {
                                 tx,
@@ -140,7 +146,7 @@ pub trait EthSubscriptions:
                         return None;
                     }
 
-                    match converter.convert_receipts_with_block(inputs, block.sealed_block()) {
+                    match converter.convert_receipts_with_block(inputs, block) {
                         Ok(rpc_receipts) => Some(rpc_receipts),
                         Err(err) => {
                             error!(target = "rpc", %err, "Failed to convert receipts");
@@ -152,5 +158,14 @@ pub trait EthSubscriptions:
 
             futures::stream::iter(results)
         })
+    }
+
+    /// Returns the canonical state stream for pubsub.
+    ///
+    /// Implementations can share an upstream listener across subscriptions. The listener must be
+    /// attached before this method returns so it can receive updates before the first poll. A type
+    /// that wraps another implementation forwards to it to keep its shared listener.
+    fn rpc_canonical_state_stream(&self) -> CanonStateNotificationStream<Self::Primitives> {
+        self.provider().canonical_state_stream()
     }
 }

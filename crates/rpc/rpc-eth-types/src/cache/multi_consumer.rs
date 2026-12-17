@@ -3,6 +3,7 @@
 
 use super::metrics::CacheMetrics;
 use alloy_primitives::map::DefaultHashBuilder;
+use reth_concurrency::_async::time::Instant;
 use reth_lru::LruMap;
 use reth_primitives_traits::InMemorySize;
 use std::{
@@ -11,7 +12,6 @@ use std::{
     hash::{BuildHasher, Hash},
     time::Duration,
 };
-use tokio::time::Instant;
 
 /// A multi-consumer LRU cache bounded by entry count and estimated payload size.
 ///
@@ -220,10 +220,8 @@ struct CachedValue<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[derive(Debug, PartialEq, Eq)]
     struct Weighted(usize);
@@ -243,7 +241,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn count_and_byte_limits_evict_oldest_entries() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(3, 10, "test");
         for key in 0..3 {
@@ -262,7 +260,7 @@ mod tests {
         assert_eq!(cache.memory_usage, 10);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replacement_removal_and_oversized_values() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(cache.insert(0, Weighted(6)));
@@ -286,7 +284,7 @@ mod tests {
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn idle_eviction_preserves_hits_and_queued_consumers() {
         let mut cache = MultiConsumerLruCache::<_, _, _>::new(3, 10, "test");
         let timeout = Duration::from_secs(10);
@@ -295,15 +293,15 @@ mod tests {
         }
         assert!(cache.queue(1, 42));
         assert!(!cache.queue(1, 43));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.get(&0).is_some());
         assert!(cache.contains_key(&1));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 3);
         assert_eq!(cache.remove(&1), Some(vec![42, 43]));
         assert!(cache.contains_key(&0));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), Duration::ZERO);
         assert_eq!(cache.memory_usage, 3);
         cache.evict_expired(Instant::now(), timeout);
@@ -328,7 +326,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gauges_only_republished_after_cache_changes() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(!cache.update_cached_metrics());
@@ -342,7 +340,7 @@ mod tests {
         assert!(cache.update_cached_metrics());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn batched_timestamps_preserve_idle_eviction_order() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(4, 12, "test");
         let start = Instant::now();
@@ -350,24 +348,24 @@ mod tests {
         for key in 0..3 {
             assert!(cache.insert_at(key, Weighted(3), start));
         }
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         let now = Instant::now();
         assert!(cache.get_at(&0, now).is_some());
 
         // Insertions and later hits in a batch share its timestamp even if the clock advances.
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.insert_at(3, Weighted(3), now));
         assert!(cache.get_at(&2, now).is_some());
         cache.evict_expired(Instant::now(), timeout);
         assert!(!cache.contains_key(&1));
         assert_eq!(cache.memory_usage, 9);
 
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn idle_eviction_is_bounded_and_preserves_renewed_entries() {
         let mut cache = MultiConsumerLruCache::<_, _, _>::new(12, 36, "test");
         let start = Instant::now();

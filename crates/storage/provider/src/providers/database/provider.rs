@@ -2,6 +2,7 @@ use super::SaveBlocksInput;
 use crate::{
     changeset_walker::changeset_block_range,
     changesets_utils::StorageRevertsIter,
+    either_writer::{STRICT_IMPORT_RECEIPTS, STRICT_IMPORT_START},
     providers::{
         database::{chain::ChainStorage, metrics, DatabaseProviderMetrics},
         rocksdb::{
@@ -36,10 +37,11 @@ use alloy_primitives::{
     Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256,
 };
 use itertools::Itertools;
-use parking_lot::RwLock;
-use rayon::slice::ParallelSliceMut;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::RwLock, rayon::prelude::ParallelSliceMut, OnceLock};
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO, DbDupCursorRW},
     database::{Database, ReaderTxnTracker},
@@ -54,13 +56,13 @@ use reth_db_api::{
     BlockNumberList,
 };
 use reth_execution_types::{
-    BlockExecutionOutput, BlockExecutionResult, Chain, ExecutionOutcome,
-    RecoveredBlockAndExecutionOutput,
+    BlockExecutionOutput, BlockExecutionResult, ExecutionOutcome, RecoveredBlockAndExecutionOutput,
 };
 use reth_node_types::{BlockTy, BodyTy, HeaderTy, NodeTypes, ReceiptTy, TxTy};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
 use reth_primitives_traits::{
-    Account, Block as _, BlockBody as _, Bytecode, FastInstant as Instant, RecoveredBlock,
-    SealedHeader, StorageEntry,
+    Account, Block as _, BlockBody as _, Bytecode, RecoveredBlock, SealedHeader, StorageEntry,
 };
 use reth_prune_types::{
     PruneCheckpoint, PruneMode, PruneModes, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -68,8 +70,8 @@ use reth_prune_types::{
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, BlockBodyReader, HistoryInfo, HistoryReader, MetadataProvider,
-    MetadataWriter, NodePrimitivesProvider, StateProvider, StateWriteConfig,
+    metadata::keys, BlockBodyIndicesProvider, BlockBodyReader, HistoryInfo, HistoryReader,
+    MetadataProvider, MetadataWriter, NodePrimitivesProvider, StateProvider, StateWriteConfig,
     StorageChangeSetReader, StoragePath, StorageSettingsCache, WriteStateInput,
 };
 use reth_storage_errors::provider::{ProviderResult, StaticFileWriterError};
@@ -87,7 +89,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut, Range, RangeBounds, RangeInclusive},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tracing::{debug, instrument, trace};
 
@@ -212,6 +214,10 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     /// `RocksDB` versions its cached iterators were created on for that long; see
     /// [`Self::history_rocksdb_snapshot`].
     rocksdb_history_snapshot: OnceLock<Option<OwnedRocksReadSnapshot>>,
+    /// Cache the staging boundary only for a read transaction opened by the factory.
+    cache_staged_import_start: bool,
+    /// First staged block visible to this read snapshot, or `None` for ordinary reads.
+    staged_import_start: OnceLock<Option<BlockNumber>>,
     /// Manager for state trie overlays and cached changesets.
     overlay_manager: OverlayManager<N::Primitives>,
     /// Task runtime for spawning parallel I/O work.
@@ -262,6 +268,12 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
         self
     }
 
+    /// Enable snapshot-local routing for an immutable read transaction.
+    pub(super) const fn with_staged_import_read_cache(mut self) -> Self {
+        self.cache_staged_import_start = true;
+        self
+    }
+
     /// Attaches reader tracking so unwind commits can wait on active readers.
     pub(crate) fn with_reader_txn_tracker<T>(mut self, reader_txn_tracker: T) -> Self
     where
@@ -270,31 +282,28 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
         self.reader_txn_tracker = Some(Arc::new(reader_txn_tracker));
         self
     }
-
-    /// Returns the manager of the in-memory blocks the engine tree holds.
-    pub(crate) const fn overlay_manager(&self) -> &OverlayManager<N::Primitives> {
-        &self.overlay_manager
-    }
 }
 
 impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
     /// Commits unwind writes in MDBX -> `RocksDB` -> static-file order.
     ///
     /// This keeps MDBX as the first durable step so an interrupted unwind can be recovered by
-    /// truncating static files from checkpoints on the next startup.
+    /// truncating static files from checkpoints on the next startup. The MDBX commit is synced in
+    /// every sync mode, so power loss can't roll it back above the truncated static files.
     ///
     /// This waits after the MDBX commit so readers holding older MDBX-visible views cannot overlap
-    /// later cross-store unwind steps.
+    /// later cross-store unwind steps. If the wait fails because MDBX stopped answering queries,
+    /// the later steps are skipped and the same startup recovery applies.
     ///
     /// Historical `storage_v2` reads ignore `RocksDB` history entries above their MDBX-visible tip,
     /// so no additional post-`RocksDB` wait is needed before static-file commit.
     fn commit_unwind(self) -> ProviderResult<()> {
         let storage_v2 = self.cached_storage_settings().storage_v2;
         let reader_txn_tracker = self.reader_txn_tracker.clone();
-        self.tx.commit()?;
+        self.tx.commit_durable()?;
 
         if let Some(reader_txn_tracker) = reader_txn_tracker.as_ref() {
-            reader_txn_tracker.wait_for_pre_commit_readers();
+            reader_txn_tracker.wait_for_pre_commit_readers()?;
         }
 
         if storage_v2 {
@@ -398,6 +407,8 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             runtime,
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
+            cache_staged_import_start: false,
+            staged_import_start: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
             commit_order,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -476,6 +487,57 @@ impl<TX, N: NodeTypes> AsRef<Self> for DatabaseProvider<TX, N> {
 }
 
 impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
+    /// Marks the start of temporary MDBX outputs before a strict chunk's first execution.
+    pub fn begin_staged_import(&self, first: BlockNumber) -> ProviderResult<()> {
+        if EitherWriter::receipts_destination(self).is_static_file() {
+            self.write_metadata(STRICT_IMPORT_RECEIPTS, Vec::new())?;
+        }
+        self.write_metadata(STRICT_IMPORT_START, first.to_be_bytes().to_vec())
+    }
+
+    /// Moves committed strict-import outputs to their configured jars. A jar already published by
+    /// an interrupted commit skips those blocks. The caller commits the static files before MDBX.
+    pub(super) fn publish_staged_import(&self) -> ProviderResult<()> {
+        let Some(start) = EitherWriter::staged_import_start(&self.tx)? else { return Ok(()) };
+        let tip = self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number;
+        let sf = &self.static_file_provider;
+        let remaining = |segment| {
+            start.max(
+                sf.get_highest_static_file_block(segment).map_or(start, |n| n.saturating_add(1)),
+            )..=tip
+        };
+        if self.tx.delete::<tables::Metadata>(STRICT_IMPORT_RECEIPTS.into(), None)? {
+            let receipt_tip = sf.get_highest_static_file_block(StaticFileSegment::Receipts);
+            for block in start..=tip {
+                let indices = self
+                    .block_body_indices(block)?
+                    .ok_or(ProviderError::BlockBodyIndicesNotFound(block))?;
+                let entries =
+                    self.take::<tables::Receipts<ReceiptTy<N>>>(indices.tx_num_range())?;
+                if receipt_tip.is_none_or(|height| height < block) {
+                    let mut writer = sf.get_writer(block, StaticFileSegment::Receipts)?;
+                    writer.increment_block(block)?;
+                    writer.append_receipts(entries.into_iter().map(Ok))?;
+                }
+            }
+        }
+        if self.cached_storage_settings().is_v2() {
+            let accounts = StaticFileSegment::AccountChangeSets;
+            for block in remaining(accounts) {
+                sf.get_writer(block, accounts)?
+                    .append_account_changeset(self.account_block_changeset(block)?, block)?;
+            }
+            let storage = StaticFileSegment::StorageChangeSets;
+            for block in remaining(storage) {
+                sf.get_writer(block, storage)?
+                    .append_storage_changeset(self.storage_block_changeset(block)?, block)?;
+            }
+            self.remove::<tables::AccountChangeSets>(start..=tip)?;
+            self.remove::<tables::StorageChangeSets>(BlockNumberAddressRange::from(start..=tip))?;
+        }
+        self.delete_metadata(STRICT_IMPORT_START)
+    }
+
     /// Executes a closure with a `RocksDB` batch, automatically registering it for commit.
     ///
     /// This helper encapsulates all the cfg-gated `RocksDB` batch handling.
@@ -1043,6 +1105,8 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             runtime,
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
+            cache_staged_import_start: false,
+            staged_import_start: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
             commit_order: CommitOrder::Normal,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -1086,10 +1150,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
         BF: FnOnce(H, BodyTy<N>, Vec<Address>) -> ProviderResult<Option<B>>,
     {
         let Some(block_number) = self.convert_hash_or_number(id)? else { return Ok(None) };
-        let earliest_available = self.static_file_provider.earliest_history_height();
-        if block_number < earliest_available {
-            return Err(ProviderError::BlockExpired { requested: block_number, earliest_available })
-        }
+        self.ensure_body_available(block_number)?;
         let Some(header) = header_by_number(block_number)? else { return Ok(None) };
 
         // Get the block body
@@ -1161,15 +1222,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             return Ok(Vec::new())
         }
 
-        // like the single block lookups, reject ranges that reach into expired history instead
-        // of assembling blocks whose bodies are no longer available
-        let earliest_available = self.static_file_provider.earliest_history_height();
-        if *range.start() < earliest_available {
-            return Err(ProviderError::BlockExpired {
-                requested: *range.start(),
-                earliest_available,
-            })
-        }
+        self.ensure_body_available(*range.start())?;
 
         let len = range.end().saturating_sub(*range.start()) as usize + 1;
         let mut blocks = Vec::with_capacity(len);
@@ -1376,6 +1429,24 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             },
         )
     }
+
+    /// The snapshot Bodies checkpoint can expire a block whose state and receipts still exist.
+    fn ensure_body_available(&self, requested: BlockNumber) -> ProviderResult<()> {
+        let checkpoint = self.get_prune_checkpoint(PruneSegment::Bodies)?;
+        // Reconciling an older download's checkpoint only lowers it, so later blocks skip that.
+        if requested >= self.static_file_provider.earliest_history_height() &&
+            checkpoint
+                .and_then(|checkpoint| checkpoint.block_number)
+                .is_none_or(|pruned| pruned < requested)
+        {
+            return Ok(())
+        }
+        let earliest_available = self.earliest_body_block(checkpoint)?;
+        if requested < earliest_available {
+            return Err(ProviderError::BlockExpired { requested, earliest_available })
+        }
+        Ok(())
+    }
 }
 
 impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
@@ -1530,6 +1601,30 @@ impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
             _ => Ok(()),
         }
     }
+
+    fn staged_import_start(&self) -> ProviderResult<Option<BlockNumber>> {
+        if !self.cache_staged_import_start {
+            return EitherWriter::staged_import_start(&self.tx)
+        }
+        if let Some(start) = self.staged_import_start.get() {
+            return Ok(*start)
+        }
+        let start = EitherWriter::staged_import_start(&self.tx)?;
+        Ok(*self.staged_import_start.get_or_init(|| start))
+    }
+
+    fn changesets_in_static_files(&self, block: BlockNumber) -> ProviderResult<bool> {
+        Ok(self.cached_storage_settings().is_v2() &&
+            self.staged_import_start()?.is_none_or(|start| block < start))
+    }
+
+    /// Mixed ranges read the published prefix and staged suffix through the per-block reader.
+    fn staged_changeset_tip(&self) -> ProviderResult<Option<BlockNumber>> {
+        if !self.cached_storage_settings().is_v2() || self.staged_import_start()?.is_none() {
+            return Ok(None)
+        }
+        Ok(Some(self.get_stage_checkpoint(StageId::Execution)?.unwrap_or_default().block_number))
+    }
 }
 
 impl<TX: DbTx, N: NodeTypes> AccountReader for DatabaseProvider<TX, N> {
@@ -1627,7 +1722,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
-        if self.cached_storage_settings().storage_v2 {
+        if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.storage_changeset(block_number)
         } else {
             let range = block_number..=block_number;
@@ -1649,7 +1744,7 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
-        if self.cached_storage_settings().storage_v2 {
+        if self.changesets_in_static_files(block_number)? {
             self.static_file_provider.get_storage_before_block(block_number, address, storage_key)
         } else {
             Ok(self
@@ -1664,17 +1759,35 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
         &self,
         range: impl RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
+        let mut changesets = Vec::new();
+        self.for_each_storage_changeset(range, |block_address, entry| {
+            changesets.push((block_address, entry))
+        })?;
+        Ok(changesets)
+    }
+
+    fn for_each_storage_changeset(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut f: impl FnMut(BlockNumberAddress, StorageEntry),
+    ) -> ProviderResult<()> {
+        if let Some(tip) = self.staged_changeset_tip()? {
+            for block in changeset_block_range(range, tip) {
+                for (key, change) in self.storage_changeset(block)? {
+                    f(key, change);
+                }
+            }
+            return Ok(())
+        }
         if self.cached_storage_settings().storage_v2 {
-            self.static_file_provider.storage_changesets_range(range)
+            self.static_file_provider.for_each_storage_changeset(range, f)
         } else {
-            self.tx
-                .cursor_dup_read::<tables::StorageChangeSets>()?
-                .walk_range(BlockNumberAddressRange::from(range))?
-                .map(|r| {
-                    let (bna, entry) = r?;
-                    Ok((bna, entry))
-                })
-                .collect()
+            let mut cursor = self.tx.cursor_dup_read::<tables::StorageChangeSets>()?;
+            for entry in cursor.walk_range(BlockNumberAddressRange::from(range))? {
+                let (block_address, storage_entry) = entry?;
+                f(block_address, storage_entry);
+            }
+            Ok(())
         }
     }
 
@@ -1695,7 +1808,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<AccountBeforeTx>> {
-        if self.cached_storage_settings().storage_v2 {
+        if self.changesets_in_static_files(block_number)? {
             let static_changesets =
                 self.static_file_provider.account_block_changeset(block_number)?;
             Ok(static_changesets)
@@ -1717,7 +1830,7 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         block_number: BlockNumber,
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
-        if self.cached_storage_settings().storage_v2 {
+        if self.changesets_in_static_files(block_number)? {
             Ok(self.static_file_provider.get_account_before_block(block_number, address)?)
         } else {
             self.tx
@@ -1733,18 +1846,39 @@ impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
         &self,
         range: impl core::ops::RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(BlockNumber, AccountBeforeTx)>> {
+        let mut changesets = Vec::new();
+        self.for_each_account_changeset(range, |block_number, changeset| {
+            changesets.push((block_number, changeset))
+        })?;
+        Ok(changesets)
+    }
+
+    fn for_each_account_changeset(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut f: impl FnMut(BlockNumber, AccountBeforeTx),
+    ) -> ProviderResult<()> {
+        if let Some(tip) = self.staged_changeset_tip()? {
+            for block in changeset_block_range(range, tip) {
+                for change in self.account_block_changeset(block)? {
+                    f(block, change);
+                }
+            }
+            return Ok(())
+        }
         if self.cached_storage_settings().storage_v2 {
-            self.static_file_provider.account_changesets_range(range)
+            self.static_file_provider.for_each_account_changeset(range, f)
         } else {
             let range = changeset_block_range(range, BlockNumber::MAX);
             if range.is_empty() {
-                return Ok(Vec::new())
+                return Ok(())
             }
-            self.tx
-                .cursor_read::<tables::AccountChangeSets>()?
-                .walk_range(range)?
-                .map(|r| r.map_err(Into::into))
-                .collect()
+            let mut cursor = self.tx.cursor_read::<tables::AccountChangeSets>()?;
+            for entry in cursor.walk_range(range)? {
+                let (block_number, changeset) = entry?;
+                f(block_number, changeset);
+            }
+            Ok(())
         }
     }
 
@@ -1922,6 +2056,52 @@ impl<TX: DbTx + 'static, N: NodeTypes> BlockHashReader for DatabaseProvider<TX, 
     }
 }
 
+impl<TX: DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
+    /// Only a checkpoint the downloader verified against the restored files bounds reads. Older
+    /// downloads could record their tip as pruned with its bodies retained, so without that
+    /// marker a checkpoint inside the transaction files is reported where the files start.
+    /// The original pruning progress is kept for writes.
+    fn bodies_checkpoint_for_reads(
+        &self,
+        mut checkpoint: PruneCheckpoint,
+    ) -> ProviderResult<PruneCheckpoint> {
+        let first = self.static_file_provider.earliest_history_height();
+        // Snap sync has no body indices at its pivot, which stays unavailable.
+        if let Some(block) = checkpoint.block_number &&
+            block >= first &&
+            self.tx.get::<tables::Metadata>(keys::VERIFIED_SNAPSHOT_BODIES.to_owned())?.is_none() &&
+            self.tx.get::<tables::BlockBodyIndices>(block)?.is_some()
+        {
+            checkpoint.block_number = first.checked_sub(1);
+            checkpoint.tx_number = self
+                .tx
+                .get::<tables::BlockBodyIndices>(first)?
+                .and_then(|indices| indices.first_tx_num().checked_sub(1));
+        }
+        Ok(checkpoint)
+    }
+
+    /// Returns the first block with an available body, given the stored Bodies checkpoint.
+    fn earliest_body_block(
+        &self,
+        checkpoint: Option<PruneCheckpoint>,
+    ) -> ProviderResult<BlockNumber> {
+        let first_file_block = self.static_file_provider.earliest_history_height();
+        // A download keeps body indices at the pruned tip and anchors its transaction file
+        // there for the next append. Snap sync has no body indices at its pivot.
+        let earliest = if let Some(checkpoint) = checkpoint &&
+            let Some(pruned) = self.bodies_checkpoint_for_reads(checkpoint)?.block_number &&
+            pruned >= first_file_block &&
+            self.tx.get::<tables::BlockBodyIndices>(pruned)?.is_some()
+        {
+            pruned.saturating_add(1)
+        } else {
+            first_file_block
+        };
+        Ok(earliest)
+    }
+}
+
 impl<TX: DbTx + 'static, N: NodeTypes> BlockNumReader for DatabaseProvider<TX, N> {
     fn chain_info(&self) -> ProviderResult<ChainInfo> {
         let best_number = self.best_block_number()?;
@@ -1940,6 +2120,10 @@ impl<TX: DbTx + 'static, N: NodeTypes> BlockNumReader for DatabaseProvider<TX, N
 
     fn last_block_number(&self) -> ProviderResult<BlockNumber> {
         self.static_file_provider.last_block_number()
+    }
+
+    fn earliest_block_number(&self) -> ProviderResult<BlockNumber> {
+        self.earliest_body_block(self.get_prune_checkpoint(PruneSegment::Bodies)?)
     }
 
     fn block_number(&self, hash: B256) -> ProviderResult<Option<BlockNumber>> {
@@ -1971,10 +2155,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> BlockReader for DatabaseProvid
     /// Returns an error if the requested block is below the earliest available history.
     fn block(&self, id: BlockHashOrNumber) -> ProviderResult<Option<Self::Block>> {
         if let Some(number) = self.convert_hash_or_number(id)? {
-            let earliest_available = self.static_file_provider.earliest_history_height();
-            if number < earliest_available {
-                return Err(ProviderError::BlockExpired { requested: number, earliest_available })
-            }
+            self.ensure_body_available(number)?;
 
             let Some(header) = self.header_by_number(number)? else { return Ok(None) };
 
@@ -2553,36 +2734,6 @@ impl<TX: DbTx + 'static, N: NodeTypes> StorageReader for DatabaseProvider<TX, N>
         }
     }
 
-    fn changed_storages_with_range(
-        &self,
-        range: RangeInclusive<BlockNumber>,
-    ) -> ProviderResult<BTreeMap<Address, BTreeSet<B256>>> {
-        if self.cached_storage_settings().storage_v2 {
-            self.storage_changesets_range(range)?.into_iter().try_fold(
-                BTreeMap::new(),
-                |mut accounts: BTreeMap<Address, BTreeSet<B256>>, entry| {
-                    let (BlockNumberAddress((_, address)), storage_entry) = entry;
-                    accounts.entry(address).or_default().insert(storage_entry.key);
-                    Ok(accounts)
-                },
-            )
-        } else {
-            self.tx
-                .cursor_read::<tables::StorageChangeSets>()?
-                .walk_range(BlockNumberAddress::range(range))?
-                // fold all storages and save its old state so we can remove it from HashedStorage
-                // it is needed as it is dup table.
-                .try_fold(
-                    BTreeMap::new(),
-                    |mut accounts: BTreeMap<Address, BTreeSet<B256>>, entry| {
-                        let (BlockNumberAddress((_, address)), storage_entry) = entry?;
-                        accounts.entry(address).or_default().insert(storage_entry.key);
-                        Ok(accounts)
-                    },
-                )
-        }
-    }
-
     fn changed_storages_and_blocks_with_range(
         &self,
         range: RangeInclusive<BlockNumber>,
@@ -2752,8 +2903,10 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
         config: StateWriteConfig,
     ) -> ProviderResult<()> {
         // Write storage changes
-        if config.write_storage_changesets {
+        if config.write_storage_changesets && !reverts.storage.is_empty() {
             tracing::trace!("Writing storage changes");
+            let mut storage_changesets_writer =
+                EitherWriter::new_storage_changesets(self, first_block)?;
             let mut storages_cursor =
                 self.tx_ref().cursor_dup_write::<tables::PlainStorageState>()?;
             for (block_index, mut storage_changes) in reverts.storage.into_iter().enumerate() {
@@ -2797,26 +2950,24 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
                     }
                 }
 
-                let mut storage_changesets_writer =
-                    EitherWriter::new_storage_changesets(self, block_number)?;
                 storage_changesets_writer.append_storage_changeset(block_number, changeset)?;
             }
         }
 
-        if !config.write_account_changesets {
+        if !config.write_account_changesets || reverts.accounts.is_empty() {
             return Ok(());
         }
 
         // Write account changes
         tracing::trace!(?first_block, "Writing account changes");
+        let mut account_changesets_writer =
+            EitherWriter::new_account_changesets(self, first_block)?;
         for (block_index, account_block_reverts) in reverts.accounts.into_iter().enumerate() {
             let block_number = first_block + block_index as BlockNumber;
             let changeset = account_block_reverts
                 .into_iter()
                 .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
                 .collect::<Vec<_>>();
-            let mut account_changesets_writer =
-                EitherWriter::new_account_changesets(self, block_number)?;
 
             account_changesets_writer.append_account_changeset(block_number, changeset)?;
         }
@@ -3654,29 +3805,6 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HistoryWriter for DatabaseProvi
 impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> BlockExecutionWriter
     for DatabaseProvider<TX, N>
 {
-    fn take_block_and_execution_above(
-        &self,
-        block: BlockNumber,
-    ) -> ProviderResult<Chain<Self::Primitives>> {
-        let range = block + 1..=self.last_block_number()?;
-
-        self.unwind_trie_state_from(block + 1)?;
-
-        // get execution res
-        let execution_state = self.take_state_above(block, *range.end())?;
-
-        let blocks = self.recovered_block_range(range)?;
-
-        // remove block bodies it is needed for both get block range and get block execution results
-        // that is why it is deleted afterwards.
-        self.remove_blocks_above(block)?;
-
-        // Update pipeline progress
-        self.update_pipeline_stages_after_unwind(block)?;
-
-        Ok(Chain::new(blocks, execution_state, BTreeMap::new()))
-    }
-
     fn remove_block_and_execution_above(
         &self,
         block: BlockNumber,
@@ -4003,6 +4131,11 @@ impl<TX: DbTx + 'static, N: NodeTypes> PruneCheckpointReader for DatabaseProvide
         &self,
     ) -> ProviderResult<Vec<(PruneSegment, PruneCheckpoint)>> {
         let mut checkpoints = self.get_prune_checkpoints()?;
+        if let Some((_, bodies)) =
+            checkpoints.iter_mut().find(|(segment, _)| *segment == PruneSegment::Bodies)
+        {
+            *bodies = self.bodies_checkpoint_for_reads(*bodies)?;
+        }
         if !EitherWriter::receipts_destination(self).is_static_file() ||
             !checkpoints.iter().any(|(segment, checkpoint)| {
                 matches!(segment, PruneSegment::Receipts | PruneSegment::ContractLogs) &&
@@ -4212,7 +4345,12 @@ impl<TX: Send, N: NodeTypes> StoragePath for DatabaseProvider<TX, N> {
 mod tests {
     use super::*;
     use crate::{
-        test_utils::{blocks::BlockchainTestData, create_test_provider_factory},
+        providers::StaticFileProviderBuilder,
+        test_utils::{
+            blocks::BlockchainTestData, create_test_provider_factory,
+            create_test_provider_factory_with_chain_spec_and_db_args,
+            create_test_provider_factory_with_in_memory_state_writer,
+        },
         BlockWriter,
     };
     use alloy_consensus::Header;
@@ -4222,10 +4360,9 @@ mod tests {
         U256,
     };
     use evm2::evm::AccountInfo;
-    use reth_chain_state::{
-        test_utils::{test_canonical_in_memory_state_writer, TestBlockBuilder},
-        ExecutedBlock,
-    };
+    use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
+    use reth_chainspec::MAINNET;
+    use reth_db::mdbx::{DatabaseArguments, SyncMode};
     use reth_db_api::models::{SnapAttempt, StorageSettings};
     use reth_ethereum_primitives::Receipt;
     use reth_execution_types::{AccountRevertInit, BlockExecutionOutput, BlockExecutionResult};
@@ -4233,8 +4370,9 @@ mod tests {
     use reth_storage_api::{DatabaseProviderFactory, DurableBlockReader, MetadataWriter};
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use reth_trie::{
-        bundle_state::BundleState, HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData,
-        StoredNibbles, StoredNibblesSubKey,
+        bundle_state::{BundleState, RevertToSlot},
+        HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData, StoredNibbles,
+        StoredNibblesSubKey,
     };
     use std::{sync::mpsc, time::Duration};
 
@@ -4258,7 +4396,8 @@ mod tests {
         )
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn snap_attempt_guards_finish_checkpoint_writers() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -4347,7 +4486,8 @@ mod tests {
         assert_eq!(factory.last_durable_block_num_hash().unwrap(), BlockNumHash::new(1, hash(1)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn snap_attempt_guards_partial_state_trie_advances() {
         for abandoned in [false, true] {
             let factory = create_test_provider_factory();
@@ -4401,7 +4541,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_receipts_by_block_range_empty_range() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -4413,7 +4554,12 @@ mod tests {
         assert_eq!(result, Vec::<Vec<reth_ethereum_primitives::Receipt>>::new());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        ignore = "MDBX blocks the commit on a native lock that simulated threads cannot release"
+    )]
     fn unwind_commit_waits_for_pre_commit_readers() {
         let factory = create_test_provider_factory();
 
@@ -4438,7 +4584,35 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn unwind_commit_syncs_non_durable_db() {
+        let factory = create_test_provider_factory_with_chain_spec_and_db_args(
+            MAINNET.clone(),
+            DatabaseArguments::test().with_sync_mode(Some(SyncMode::SafeNoSync)),
+        );
+        let info = || factory.db_ref().db().info().unwrap();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw.write_metadata("unwind-sync-test", vec![1]).unwrap();
+        provider_rw.commit().unwrap();
+        assert!(
+            info().last_steady_txnid() < Some(info().last_txnid() as u64),
+            "safe-no-sync commits must not be steady"
+        );
+
+        let provider_rw = factory.unwind_provider_rw().unwrap();
+        provider_rw.write_metadata("unwind-sync-test", vec![2]).unwrap();
+        provider_rw.commit().unwrap();
+        assert_eq!(
+            info().last_steady_txnid(),
+            Some(info().last_txnid() as u64),
+            "the unwind commit must be steady"
+        );
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_receipts_by_block_range_nonexistent_blocks() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -4666,7 +4840,8 @@ mod tests {
         assert!(provider.receipts_by_block(1.into()).unwrap().is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_write_trie_updates_sorted() {
         use reth_trie::{
             updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
@@ -5143,16 +5318,15 @@ mod tests {
 
     #[test]
     fn unwind_restores_trie_nodes_masked_above_the_frontier() {
-        let factory = create_test_provider_factory();
+        let (factory, mut in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
         let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
         let provider = factory.provider_rw().unwrap();
         for block in &blocks {
             provider.insert_block(block.recovered_block()).unwrap();
         }
-        let mut canonical_in_memory_state_writer =
-            test_canonical_in_memory_state_writer(factory.in_memory_state().clone());
         for block in &blocks[6..] {
-            canonical_in_memory_state_writer.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         provider
             .save_stage_checkpoint(
@@ -5189,7 +5363,8 @@ mod tests {
 
     #[test]
     fn remove_block_and_execution_above_returns_persistence_frontiers() {
-        let factory = create_test_provider_factory();
+        let (factory, mut in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
         let mut test_block_builder = TestBlockBuilder::eth().with_state();
 
         let genesis = test_block_builder.get_executed_blocks(0..1).next().unwrap();
@@ -5199,10 +5374,8 @@ mod tests {
         save_genesis(&provider_rw, &genesis).unwrap();
         provider_rw.commit().unwrap();
 
-        let mut canonical_in_memory_state_writer =
-            test_canonical_in_memory_state_writer(factory.in_memory_state().clone());
         for block in &blocks[2..] {
-            canonical_in_memory_state_writer.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
 
         let provider_rw = factory.provider_rw().unwrap();
@@ -5364,7 +5537,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_unwind_storage_hashing_with_hashed_state() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v2();
@@ -5575,7 +5749,8 @@ mod tests {
         assert!(storage_cs_after.is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_unwind_storage_hashing_legacy() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v1();
@@ -5619,7 +5794,8 @@ mod tests {
         assert_eq!(entry.value, old_value);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_write_state_hashed() {
         use reth_trie::{HashedPostState, KeccakKeyHasher};
 
@@ -5997,7 +6173,8 @@ mod tests {
         run_save_blocks_and_verify(StorageMode::V2);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_write_and_remove_state_roundtrip_v2() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v2();
@@ -6147,7 +6324,8 @@ mod tests {
         assert_eq!(mdbx_account_cs, 0, "v2: MDBX AccountChangeSets should remain empty");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_unwind_storage_history_indices_v2() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -6197,7 +6375,8 @@ mod tests {
         assert!(!all_blocks.contains(&10), "block 10 should be unwound");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_chain_state_block_numbers_are_read_by_exact_key() {
         for (finalized, safe) in
             [(None, None), (None, Some(100)), (Some(90), None), (Some(90), Some(100))]
@@ -6221,7 +6400,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn take_state_outcome_stops_at_execution_tip() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
@@ -6254,5 +6434,67 @@ mod tests {
         assert_eq!(outcome.first_block(), 2);
         assert_eq!(outcome.len(), 1);
         assert_eq!(tx.get::<tables::PlainAccountState>(Address::ZERO).unwrap(), None);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn changeset_routing_follows_the_transaction_snapshot() -> ProviderResult<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let before = factory.provider()?;
+        assert!(before.changesets_in_static_files(2)?);
+
+        let writer = factory.database_provider_rw()?;
+        assert!(writer.changesets_in_static_files(2)?);
+        writer.begin_staged_import(2)?;
+        assert!(!writer.changesets_in_static_files(2)?);
+        writer.commit()?;
+
+        let staged = factory.provider()?;
+        assert!(staged.changesets_in_static_files(1)?);
+        assert!(!staged.changesets_in_static_files(2)?);
+        assert!(before.changesets_in_static_files(2)?);
+        Ok(())
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn changeset_writers_roll_over_within_a_batch() -> ProviderResult<()> {
+        let mut factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        factory.static_file_provider =
+            StaticFileProviderBuilder::read_write(factory.db_ref().path().join("changesets"))
+                .with_blocks_per_file(2)
+                .build()?;
+        let provider = factory.database_provider_rw()?;
+        let reverts = PlainStateReverts {
+            accounts: (0..4).map(|i| vec![(Address::with_last_byte(i), None)]).collect(),
+            storage: (0..4)
+                .map(|i| {
+                    vec![PlainStorageRevert {
+                        address: Address::with_last_byte(i),
+                        storage_revert: vec![(U256::ZERO, RevertToSlot::Some(U256::from(i)))],
+                        ..Default::default()
+                    }]
+                })
+                .collect(),
+        };
+        provider.write_state_reverts(reverts, 0, StateWriteConfig::default())?;
+        provider.commit()?;
+
+        let reader = factory.provider()?;
+        for i in 0..4 {
+            let block = u64::from(i);
+            let address = Address::with_last_byte(i);
+            assert_eq!(
+                reader.account_block_changeset(block)?,
+                vec![AccountBeforeTx { address, info: None }]
+            );
+            assert_eq!(
+                reader.get_storage_before_block(block, address, B256::ZERO)?,
+                Some(StorageEntry { key: B256::ZERO, value: U256::from(i) })
+            );
+        }
+        Ok(())
     }
 }

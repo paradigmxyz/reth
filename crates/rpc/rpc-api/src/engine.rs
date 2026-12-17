@@ -19,9 +19,10 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     state::StateOverride, BlockOverrides, EIP1186AccountProofResponse, Filter, Index, SyncStatus,
 };
-use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, RpcModule};
 use reth_engine_primitives::EngineTypes;
+use reth_rpc_eth_api::{BoundedProofTargets, BoundedStorageKeys};
+use serde::{Deserialize, Serialize};
 
 /// Helper trait for the engine api server.
 ///
@@ -85,6 +86,40 @@ pub trait EngineApi<Engine: EngineTypes> {
         parent_beacon_block_root: B256,
         execution_requests: RequestsOrHash,
     ) -> RpcResult<PayloadStatus>;
+
+    /// Validates a V4 payload and returns an RLP witness when it is freshly executed.
+    /// Already-known payloads and non-VALID statuses may omit the witness.
+    /// The default leaves this extension unsupported for existing server implementations.
+    #[method(name = "newPayloadWithWitnessV4")]
+    async fn new_payload_with_witness_v4(
+        &self,
+        payload: ExecutionPayloadV3,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        execution_requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
+        Err(jsonrpsee::types::ErrorObjectOwned::from(
+            jsonrpsee::types::error::ErrorCode::MethodNotFound,
+        ))
+    }
+
+    /// Validates a V5 payload and returns an RLP witness when it is freshly executed.
+    /// Already-known payloads and non-VALID statuses may omit the witness.
+    /// The default leaves this extension unsupported for existing server implementations.
+    #[method(name = "newPayloadWithWitnessV5")]
+    async fn new_payload_with_witness_v5(
+        &self,
+        payload: ExecutionPayloadV4,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        execution_requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
+        Err(jsonrpsee::types::ErrorObjectOwned::from(
+            jsonrpsee::types::error::ErrorCode::MethodNotFound,
+        ))
+    }
 
     /// Post Bogota payload handler stub.
     ///
@@ -462,7 +497,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -470,7 +505,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 
@@ -495,4 +530,16 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
     /// Returns the EIP-7928 block access list bytes for a block by number.
     #[method(name = "getBlockAccessListRaw")]
     async fn block_access_list_raw(&self, block: BlockId) -> RpcResult<Option<Bytes>>;
+}
+
+/// Payload status with the optional Geth-compatible hex-encoded RLP execution witness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayloadStatusWithRlpWitness {
+    /// Ordinary Engine API payload status fields.
+    #[serde(flatten)]
+    pub payload_status: PayloadStatus,
+    /// RLP `[headers, codes, state, keys]`, available for freshly executed valid payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Bytes>,
 }

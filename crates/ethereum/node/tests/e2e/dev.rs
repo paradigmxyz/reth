@@ -11,7 +11,7 @@ use reth_provider::{BlockIdReader, BlockNumReader, CanonStateSubscriptions};
 use reth_rpc_eth_api::{helpers::EthTransactions, EthApiServer};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_run_dev_node() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -39,7 +39,7 @@ async fn can_run_dev_node() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_run_dev_node_custom_attributes() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -75,7 +75,7 @@ async fn can_run_dev_node_custom_attributes() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_run_dev_node_with_block_time() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

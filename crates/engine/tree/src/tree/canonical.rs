@@ -1,6 +1,9 @@
 //! Canonical chain updates of the engine API tree handler.
 
-use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
+use crate::{
+    tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches},
+    FastInstant as Instant,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
@@ -9,9 +12,7 @@ use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::ProviderResult;
 use reth_evm::{debug_unreachable, ConfigureEvm};
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{
-    FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedHeader,
-};
+use reth_primitives_traits::{NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{
     BalProvider, BlockExecutionOutput, BlockExecutionResult, BlockReader, ChangeSetReader,
     DatabaseProviderFactory, ProviderError, PruneCheckpointReader, StageCheckpointReader,
@@ -244,14 +245,11 @@ where
 
         // Load the canonical ancestor's block
         let executed_block = self.canonical_block_by_hash(new_head_hash)?;
-        // Perform the reorg to properly handle the unwind
+        // Perform the reorg to properly handle the unwind, which also makes the canonical ancestor
+        // the canonical head.
         self.canonical_in_memory_state_writer
             .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
-
-        // CRITICAL: Update the canonical head after the reorg
-        // This ensures get_canonical_head() returns the correct block
-        self.canonical_in_memory_state_writer.set_canonical_head(canonical_header.clone());
 
         debug!(
             target: "engine::tree",
@@ -271,7 +269,8 @@ where
         // Load the block into memory if it's not already present
         self.ensure_block_in_memory(canonical_header.number(), canonical_header.hash())?;
 
-        // Update the canonical head header
+        // Update the canonical head header, which loading the block did, but a block that was
+        // already in memory did not.
         self.canonical_in_memory_state_writer.set_canonical_head(canonical_header.clone());
 
         Ok(())
@@ -435,10 +434,9 @@ where
         }
 
         // update the tracked in-memory state with the new chain, which also tracks the blocks of a
-        // reorg that are missing from it.
+        // reorg that are missing from it, and makes the tip the canonical head in the same update.
         self.canonical_in_memory_state_writer.update_chain(chain_update);
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
-        self.canonical_in_memory_state_writer.set_canonical_head(tip.clone());
         self.payload_validator.on_canonical_head_changed(tip.hash(), &self.state);
 
         // Update metrics based on new tip

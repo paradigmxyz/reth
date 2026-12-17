@@ -34,9 +34,13 @@ sha2.workspace = true
 sha2.features = ["std"]
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 tempfile.workspace = true
 test-case.workspace = true
 futures.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

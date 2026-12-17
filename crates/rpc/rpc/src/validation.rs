@@ -152,7 +152,7 @@ where
         let (mut tx, rx) = oneshot::channel();
 
         self.task_spawner.spawn_blocking_task(async move {
-            let result = tokio::select! {
+            let result = reth_concurrency::_async::select! {
                 biased;
                 _ = tx.closed() => return,
                 result = validation => result.map_err(ErrorObject::from),
@@ -459,7 +459,7 @@ where
             return self.payload_validator.ensure_well_formed_payload(payload).map_err(Into::into)
         };
 
-        let block = self.payload_validator.convert_payload_to_block(payload)?;
+        let block = Arc::unwrap_or_clone(self.payload_validator.convert_payload_to_block(payload)?);
         let recovered = match cache.recover_signers(block.body().transactions()) {
             Ok(senders) => Ok(RecoveredBlock::new_sealed(block, senders)),
             Err(_) => Err(SealedBlockRecoveryError::new(block)),
@@ -1052,7 +1052,7 @@ mod tests {
         fn convert_payload_to_block(
             &self,
             _payload: ExecutionData,
-        ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+        ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
             unimplemented!()
         }
     }
@@ -1066,7 +1066,7 @@ mod tests {
         fn convert_payload_to_block(
             &self,
             _payload: ExecutionData,
-        ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+        ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
             panic!("the specialized recovery method must be used without a cache")
         }
 
@@ -1078,7 +1078,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn recover_payload_without_cache_uses_validator_override() {
         let api = ValidationApi::new(
             MockEthProvider::default(),
@@ -1148,7 +1149,7 @@ mod tests {
         (provider, block, message)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execution_invalid_submission_is_invalid_params() {
         let (provider, parent_block, mut message) = payment_free_submission();
         let transaction = reth_ethereum_primitives::TransactionSigned::new_unhashed(
@@ -1185,7 +1186,7 @@ mod tests {
         assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn consensus_invalid_submission_is_invalid_params() {
         let (provider, block, mut message) = payment_free_submission();
         // The mock provider hands out the recomputed state root from this list, so the block's
@@ -1215,7 +1216,7 @@ mod tests {
         assert_eq!(error.code(), jsonrpsee::types::error::INTERNAL_ERROR_CODE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_payment_check_runs_for_a_nonzero_bid() {
         let (provider, block, message) = payment_free_submission();
         let registered_gas_limit = block.gas_limit();
@@ -1228,7 +1229,7 @@ mod tests {
         assert!(matches!(err, ValidationApiError::ProposerPayment), "unexpected error: {err}");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_zero_value_bid_skips_the_payment_check() {
         let (provider, block, mut message) = payment_free_submission();
         let registered_gas_limit = block.gas_limit();
@@ -1244,7 +1245,8 @@ mod tests {
     /// balance-delta branch already lets one through whenever the fee recipient's balance does
     /// not fall -- but a fee recipient that merely sends a transaction of its own in the same
     /// block ends it poorer, drops through to the last-transaction fallback and is rejected.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_zero_value_bid_is_accepted_when_the_fee_recipient_spends() {
         let (provider, block, mut message) = payment_free_submission();
         message.value = U256::ZERO;
@@ -1288,7 +1290,7 @@ mod tests {
         update
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_reads_stop_growing_at_the_gas_budget() {
         let api = test_validation_api(MockEthProvider::default());
         let head = B256::repeat_byte(0x11);
@@ -1306,7 +1308,7 @@ mod tests {
         assert!(!cache.reads.accounts.contains_key(&Address::repeat_byte(3)));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_reads_of_a_replaced_cache_are_not_merged() {
         let api = test_validation_api(MockEthProvider::default());
         let (head, other) = (B256::repeat_byte(0x11), B256::repeat_byte(0x22));
@@ -1329,7 +1331,7 @@ mod tests {
         assert!(cache.reads.accounts.contains_key(&Address::repeat_byte(4)));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_replacing_cached_reads_keeps_the_gas_of_the_copy() {
         let api = test_validation_api(MockEthProvider::default());
         let (head, other) = (B256::repeat_byte(0x11), B256::repeat_byte(0x22));
@@ -1352,7 +1354,7 @@ mod tests {
         assert_eq!(api.cached_reads(head).await.gas, 90);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_reads_replacement_respects_the_gas_budget() {
         let api = test_validation_api(MockEthProvider::default());
         let (head, other) = (B256::repeat_byte(0x11), B256::repeat_byte(0x22));
@@ -1371,7 +1373,7 @@ mod tests {
         assert_eq!(cache.reads.accounts.len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_cached_reads_of_an_uncached_head_are_merged() {
         let api = test_validation_api(MockEthProvider::default());
         let head = B256::repeat_byte(0x11);

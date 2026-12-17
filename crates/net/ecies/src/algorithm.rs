@@ -6,15 +6,16 @@ use crate::{
     util::{hmac_sha256, sha256},
     ECIESError,
 };
-use aes::{cipher::StreamCipher, Aes128, Aes256};
+use aes::{
+    cipher::{KeyIvInit, StreamCipher},
+    Aes128, Aes256,
+};
 use alloy_primitives::{
-    bytes::{BufMut, Bytes, BytesMut},
+    bytes::{Buf, BufMut, Bytes, BytesMut},
     Keccak256, B128, B256, B512 as PeerId,
 };
 use alloy_rlp::{Encodable, Rlp, RlpEncodable, RlpMaxEncodedLen};
-use byteorder::{BigEndian, ByteOrder, ReadBytesExt};
 use ctr::Ctr64BE;
-use digest::crypto_common::KeyIvInit;
 use rand::{rng, Rng};
 use reth_network_peers::{id2pk, pk2id};
 use secp256k1::{
@@ -73,6 +74,7 @@ pub struct ECIES {
     remote_init_msg: Option<Bytes>,
 
     body_size: Option<usize>,
+    frame_size_width: FrameSizeWidth,
 }
 
 impl core::fmt::Debug for ECIES {
@@ -92,6 +94,7 @@ impl core::fmt::Debug for ECIES {
             .field("init_msg", &self.init_msg)
             .field("remote_init_msg", &self.remote_init_msg)
             .field("body_size", &self.body_size)
+            .field("frame_size_width", &self.frame_size_width)
             .finish()
     }
 }
@@ -302,6 +305,7 @@ impl ECIES {
             remote_id: Some(remote_id),
 
             body_size: None,
+            frame_size_width: FrameSizeWidth::default(),
             egress_aes: None,
             ingress_aes: None,
             egress_mac: None,
@@ -344,6 +348,7 @@ impl ECIES {
             remote_id: None,
 
             body_size: None,
+            frame_size_width: FrameSizeWidth::default(),
             egress_aes: None,
             ingress_aes: None,
             egress_mac: None,
@@ -620,6 +625,16 @@ impl ECIES {
         self.egress_mac.as_mut().unwrap().update(self.init_msg.as_ref().unwrap());
     }
 
+    /// Returns the width of the `frame-size` field in frame headers.
+    pub(crate) const fn frame_size_width(&self) -> FrameSizeWidth {
+        self.frame_size_width
+    }
+
+    /// Sets the width of the `frame-size` field in frame headers.
+    pub(crate) const fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.frame_size_width = width;
+    }
+
     #[cfg(test)]
     fn create_header(&mut self, size: usize) -> BytesMut {
         let mut out = BytesMut::new();
@@ -627,12 +642,21 @@ impl ECIES {
         out
     }
 
+    /// Writes an encrypted frame header for a body of `size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the handshake is incomplete or `size` exceeds what the `frame-size` field can
+    /// describe.
     pub fn write_header(&mut self, out: &mut BytesMut, size: usize) {
-        let mut buf = [0u8; 8];
-        BigEndian::write_uint(&mut buf, size as u64, 3);
+        assert!(
+            size <= self.frame_size_width.max_frame_size(),
+            "frame size exceeds the frame-size header field"
+        );
+        let width = self.frame_size_width.byte_len();
         let mut header = [0u8; 16];
-        header[..3].copy_from_slice(&buf[..3]);
-        header[3..6].copy_from_slice(&[194, 128, 128]);
+        header.as_mut_slice().put_uint(size as u64, width);
+        header[width..width + 3].copy_from_slice(&[194, 128, 128]);
 
         self.egress_aes.as_mut().unwrap().apply_keystream(&mut header);
         self.egress_mac.as_mut().unwrap().update_header(&header);
@@ -664,11 +688,8 @@ impl ECIES {
         }
 
         self.ingress_aes.as_mut().unwrap().apply_keystream(header);
-        if header.len() < 3 {
-            return Err(ECIESErrorImpl::InvalidHeader.into())
-        }
-
-        let body_size = usize::try_from((&header[..]).read_uint::<BigEndian>(3)?)?;
+        let width = self.frame_size_width.byte_len();
+        let body_size = usize::try_from(header.as_slice().get_uint(width))?;
 
         self.body_size = Some(body_size);
 
@@ -732,6 +753,36 @@ impl ECIES {
     #[inline]
     const fn align_16(num: usize) -> usize {
         (num + (16 - 1)) & !(16 - 1)
+    }
+}
+
+/// Width of the `frame-size` field in the 16-byte `RLPx` frame header.
+///
+/// Both peers of a connection must use the same width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameSizeWidth {
+    /// The 3-byte field of devp2p, which describes frame bodies up to `16 MiB - 1`.
+    #[default]
+    Standard = 3,
+    /// A 4-byte field, which describes frame bodies up to `4 GiB - 32`. Standard devp2p peers
+    /// cannot parse these frames.
+    Wide = 4,
+}
+
+impl FrameSizeWidth {
+    /// Returns the width of the field in bytes.
+    const fn byte_len(self) -> usize {
+        self as usize
+    }
+
+    /// Returns the largest frame body the field can describe.
+    pub(crate) const fn max_frame_size(self) -> usize {
+        match self {
+            Self::Standard => (1 << 24) - 1,
+            // Leaves room for the padding and MAC, so that the length of the encrypted body does
+            // not overflow on 32-bit targets.
+            Self::Wide => u32::MAX as usize - 31,
+        }
     }
 }
 
@@ -824,6 +875,10 @@ mod tests {
         let mut b = client_ecies.create_body(&client_to_server_data);
         let ret = server_ecies.read_body(&mut b).unwrap();
         assert_eq!(ret, client_to_server_data);
+
+        let mut header = server_ecies.create_header(0x01_0203);
+        assert_eq!(client_ecies.read_header(&mut header).unwrap(), 0x01_0203);
+        assert_eq!(&header[..3], &[1, 2, 3]);
     }
 
     fn eip8_test_server_key() -> SecretKey {
@@ -968,5 +1023,29 @@ mod tests {
                 &mut dest,
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "frame size exceeds the frame-size header field")]
+    fn write_header_rejects_oversized_frames() {
+        let mut client = eip8_test_client();
+        let mut server = eip8_test_server();
+        server.read_auth(&mut client.create_auth()).unwrap();
+        client.read_ack(&mut server.create_ack()).unwrap();
+        client.create_header(FrameSizeWidth::Standard.max_frame_size() + 1);
+    }
+
+    #[test]
+    fn wide_frame_size_describes_frames_over_16_mib() {
+        let mut client = eip8_test_client();
+        let mut server = eip8_test_server();
+        client.set_frame_size_width(FrameSizeWidth::Wide);
+        server.set_frame_size_width(FrameSizeWidth::Wide);
+        server.read_auth(&mut client.create_auth()).unwrap();
+        client.read_ack(&mut server.create_ack()).unwrap();
+
+        let mut header = client.create_header(0x0102_0304);
+        assert_eq!(server.read_header(&mut header).unwrap(), 0x0102_0304);
+        assert_eq!(&header[..7], &[1, 2, 3, 4, 194, 128, 128]);
     }
 }

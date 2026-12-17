@@ -23,9 +23,9 @@ use alloy_rpc_types::engine::ClientVersionV1;
 use alloy_rpc_types_engine::ExecutionData;
 use futures::{Stream, StreamExt};
 use jsonrpsee::RpcModule;
-use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotification, CanonStateSubscriptions};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks};
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_node_api::{
     AddOnsContext, BlockTy, EngineApiValidator, EngineTypes, FullNodeComponents, FullNodeTypes,
     NodeAddOns, NodeTypes, PayloadTypes, PayloadValidator, PrimitivesTy, TreeConfig,
@@ -58,6 +58,7 @@ use reth_rpc_eth_types::{
 };
 use reth_tokio_util::EventSender;
 use reth_tracing::tracing::{debug, info};
+use reth_transaction_pool::BatchTxLimits;
 use std::{
     fmt::{self, Debug},
     future::Future,
@@ -558,7 +559,7 @@ pub struct RpcAddOns<
     /// auth / Engine API server, giving access to the raw HTTP request.
     auth_http_middleware: AuthHttpMiddleware,
     /// Optional custom tokio runtime for the RPC server.
-    tokio_runtime: Option<tokio::runtime::Handle>,
+    tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
 }
 
 impl<Node, EthB, PVB, EB, EVB, RpcMiddleware, AuthHttpMiddleware> Debug
@@ -868,7 +869,10 @@ where
     /// Sets the tokio runtime for the RPC servers.
     ///
     /// Caution: This runtime must not be created from within asynchronous context.
-    pub fn with_tokio_runtime(self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Self {
             hooks,
             eth_api_builder,
@@ -1176,7 +1180,17 @@ where
             .prewarm_bals
             .map(|count| (count, node.provider().canonical_state_stream()));
 
-        let eth_config = config.rpc.eth_config().max_batch_size(config.txpool.max_batch_size());
+        // RPC admission follows the pending sub-pool limits, so raising pool capacity for
+        // throughput also raises how much submitted work can be in flight.
+        let pending_limit = config.txpool.pool_config().pending_limit;
+        let eth_config = config
+            .rpc
+            .eth_config()
+            .max_batch_size(config.txpool.max_batch_size())
+            .tx_admission_limits(BatchTxLimits {
+                max_transactions: pending_limit.max_txs,
+                max_size_bytes: pending_limit.max_size,
+            });
         let ctx = EthApiCtx {
             components: &node,
             config: eth_config,
@@ -1410,12 +1424,14 @@ impl<'a, N: FullNodeComponents<Types: NodeTypes<ChainSpec: Hardforks + EthereumH
         .gas_cap(self.config.rpc_gas_cap.into())
         .max_simulate_blocks(self.config.rpc_max_simulate_blocks)
         .max_trace_bytes(self.config.rpc_max_trace_bytes)
+        .max_response_size(self.config.max_response_size)
         .compute_state_root_for_eth_simulate(self.config.compute_state_root_for_eth_simulate)
         .eth_proof_window(self.config.eth_proof_window)
         .fee_history_cache_config(self.config.fee_history_cache)
         .proof_permits(self.config.proof_permits)
         .gas_oracle_config(self.config.gas_oracle)
         .max_batch_size(self.config.max_batch_size)
+        .tx_admission_limits(self.config.tx_admission_limits)
         .max_blocking_io_requests(self.config.max_blocking_io_requests)
         .pending_block_kind(self.config.pending_block_kind)
         .raw_tx_forwarder(self.config.raw_tx_forwarder)
@@ -1583,6 +1599,10 @@ where
             ctx.node.task_executor().clone(),
         );
 
+        if let Some(requests) = ctx.beacon_engine_handle.witness_requests() {
+            validator = validator.with_witness_requests(requests.clone());
+        }
+
         if txpool_prewarming {
             validator = validator
                 .with_txpool_prewarming(txpool_prewarm::Source::new(ctx.node.pool().clone()));
@@ -1749,7 +1769,7 @@ async fn prewarm_new_block_bals_task<EthApi: GetBlockAccessList, N: NodePrimitiv
     .map(|number| number + 1);
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             // Observe new blocks (including native BAL activation) between startup replays.
             biased;
             Some(event) = events.next() => {
@@ -1793,7 +1813,7 @@ mod tests {
     use reth_rpc_eth_types::EthStateCacheConfig;
     use reth_transaction_pool::noop::NoopTransactionPool;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn bal_prewarming_startup_range_and_native_stop() {
         for (count, native, native_event) in [
             (0, false, false),

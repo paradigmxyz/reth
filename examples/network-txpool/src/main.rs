@@ -19,7 +19,7 @@ use reth_ethereum::{
     tasks::Runtime,
 };
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     // This block provider implementation is used for testing purposes.
     // NOTE: This also means that we don't have access to the blockchain and are not able to serve
@@ -56,9 +56,9 @@ async fn main() -> eyre::Result<()> {
     let _txs_handle = txpool.handle();
 
     // spawn the network task
-    tokio::task::spawn(network);
+    reth_concurrency::_async::task::spawn(network);
     // spawn the pool task
-    tokio::task::spawn(txpool);
+    reth_concurrency::_async::task::spawn(txpool);
 
     // listen for new transactions
     let mut txs = pool.pending_transactions_listener_for(TransactionListenerKind::All);

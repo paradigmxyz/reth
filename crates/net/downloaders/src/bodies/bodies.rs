@@ -178,21 +178,15 @@ where
 
     /// Clear all download related data.
     ///
-    /// Should be invoked upon encountering fatal error.
+    /// Used when a download fails or the stage unwinds.
     fn clear(&mut self) {
         self.download_range = RangeInclusive::new(1, 0);
         self.latest_queued_block_number.take();
+        // The request queue also resets the shared download gauges.
         self.in_progress_queue.clear();
         self.queued_bodies = Vec::new();
         self.buffered_responses = BinaryHeap::new();
         self.buffered_blocks_size_bytes = 0;
-
-        // reset metrics
-        self.metrics.in_flight_requests.set(0.);
-        self.metrics.buffered_responses.set(0.);
-        self.metrics.buffered_blocks.set(0.);
-        self.metrics.buffered_blocks_size_bytes.set(0.);
-        self.metrics.queued_blocks.set(0.);
     }
 
     /// Queues bodies and sets the latest queued block number
@@ -347,6 +341,10 @@ where
         self.clear();
         self.download_range = range;
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.clear();
     }
 }
 
@@ -621,7 +619,7 @@ mod tests {
 
     // Check that the blocks are emitted in order of block number, not in order of
     // first-downloaded
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn streams_bodies_in_order() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -650,7 +648,7 @@ mod tests {
 
     // Check that the number of times requested equals to the number of headers divided by request
     // limit.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn requests_correct_number_of_times() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -687,7 +685,7 @@ mod tests {
 
     // Check that bodies are returned in correct order
     // after resetting the download range multiple times.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn streams_bodies_in_order_after_range_reset() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -724,7 +722,7 @@ mod tests {
 
     // Check that the downloader picks up the new range and downloads bodies after previous range
     // was completed.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_download_new_range_after_termination() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -761,7 +759,7 @@ mod tests {
     }
 
     // Check that the downloader continues after the size limit is reached.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_download_after_exceeding_limit() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -793,7 +791,7 @@ mod tests {
     }
 
     // Check that the downloader can tolerate a few completely empty responses
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_tolerate_empty_responses() {
         // Generate some random blocks
         let factory = create_test_provider_factory();

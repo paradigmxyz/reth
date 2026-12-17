@@ -20,6 +20,7 @@ mod debug;
 mod engine;
 mod hardhat;
 mod mev;
+mod mev_bundle;
 mod miner;
 mod net;
 mod otterscan;
@@ -32,11 +33,14 @@ mod txpool;
 mod validation;
 mod web3;
 
+pub use engine::PayloadStatusWithRlpWitness;
+pub use mev_bundle::BoundedMevSendBundle;
 pub use reth::RethJitAction;
 pub use testing::{
     TestingBuildBlockRequestV1, TestingBuildBlockResponseV1, TESTING_BUILD_BLOCK_V1,
     TESTING_COMMIT_BLOCK_V1,
 };
+pub use trace::TraceAddressIndex;
 
 /// re-export of all server traits
 pub use servers::*;

@@ -45,7 +45,7 @@ use crate::{
             IntoSubscriptionCloseResponse, PendingSubscriptionSink, Subscribers,
             SubscriptionCloseResponse, SubscriptionKey, SubscriptionPermit, SubscriptionState,
         },
-        MethodResponse, ResponsePayload, ResponseSizeHint, LOG_TARGET,
+        MethodResponse, ResponsePayload, ResponseSizeHint, ResponseStream, LOG_TARGET,
     },
 };
 use futures_util::{future::BoxFuture, FutureExt};
@@ -283,12 +283,11 @@ impl Methods {
                 };
                 let res = (cb)(id, params, MethodSink::new(tx.clone()), conn_state).await;
 
-                // This message is not used because it's used for metrics so we discard in other to
-                // not read once this is used for subscriptions.
-                //
-                // The same information is part of `res` above.
-                let _ =
-                    rx.recv().await.expect("Every call must at least produce one response; qed");
+                // Accept and reject also queue the response on the sink. Dropping a pending
+                // subscription returns an internal error only through the callback.
+                if res.is_subscription() {
+                    rx.recv().await;
+                }
 
                 res
             }
@@ -297,7 +296,7 @@ impl Methods {
             }
         };
 
-        let rp = response.into_json();
+        let rp = response.buffer().await.into_json();
         tracing::trace!(target: LOG_TARGET, "[Methods::inner_call] Method: {}, response: {}", method, rp);
 
         (rp, rx)
@@ -503,6 +502,45 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         )
     }
 
+    /// Register a new asynchronous RPC method whose result is sent in parts while it is produced.
+    ///
+    /// The callback returns a [`ResponseStream`] whose producer the transport polls while it sends
+    /// the response. The first 1 MiB of the result is buffered, so a smaller result is answered as
+    /// a whole. After that, HTTP sends each part as soon as it is produced. WebSocket, IPC,
+    /// in-process calls and batch entries wait for the whole result, see
+    /// [`MethodResponse::buffer`].
+    ///
+    /// The response size limit applies to the whole result. A result that fails or exceeds the
+    /// limit within its first 1 MiB is answered with a JSON-RPC error. Once HTTP has sent a part,
+    /// it aborts the response instead.
+    pub fn register_streaming_method<Fun, Fut>(
+        &mut self,
+        method_name: &'static str,
+        callback: Fun,
+    ) -> Result<&mut MethodCallback, RegisterMethodError>
+    where
+        Fut: Future<Output = Result<ResponseStream, ErrorObjectOwned>> + Send,
+        Fun: (Fn(Params<'static>, Arc<Context>) -> Fut) + Clone + Send + Sync + 'static,
+    {
+        let ctx = self.ctx.clone();
+        self.methods.verify_and_insert(
+            method_name,
+            MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
+                let ctx = ctx.clone();
+                let callback = callback.clone();
+                let params = params.into_owned();
+
+                let future = async move {
+                    match callback(params, ctx).await {
+                        Ok(stream) => MethodResponse::stream(id, stream, max_response_size).await,
+                        Err(err) => MethodResponse::bounded_error(id, err, max_response_size),
+                    }
+                };
+                future.boxed()
+            })),
+        )
+    }
+
     /// Register a new **blocking** synchronous RPC method, which computes the response with the
     /// given callback. Unlike the regular [`register_method`](RpcModule::register_method), this
     /// method runs on tokio's blocking thread pool, so it can block its thread and perform
@@ -528,7 +566,7 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                 let error_id = id.clone();
                 let params = params.into_owned();
 
-                tokio::task::spawn_blocking(move || {
+                reth_concurrency::_async::task::spawn_blocking(move || {
                     let rp = callback(params, ctx).into_response();
                     MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
                 })
@@ -695,7 +733,7 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                     // This runs until the subscription callback has completed.
                     let sub_fut = callback(params.into_owned(), sink, ctx.clone());
 
-                    tokio::spawn(async move {
+                    reth_concurrency::_async::spawn(async move {
                         // This will wait for the subscription future to be resolved
                         let response = match futures_util::future::try_join(
                             sub_fut.map(|f| Ok(f)),
@@ -767,12 +805,12 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
     ///             // the return value will be "ignored" as it's not
     ///             // allowed to send out any further notifications on
     ///             // on the subscription.
-    ///             tokio::spawn(pending.reject(ErrorObjectOwned::from(e)));
+    ///             reth_concurrency::_async::spawn(pending.reject(ErrorObjectOwned::from(e)));
     ///             return;
     ///         }
     ///     };
     ///
-    ///     tokio::spawn(async move {
+    ///     reth_concurrency::_async::spawn(async move {
     ///         // Mark the subscription is accepted after the params has been parsed successful.
     ///         // This is actually responds the underlying RPC method call and may fail if the
     ///         // connection is closed.

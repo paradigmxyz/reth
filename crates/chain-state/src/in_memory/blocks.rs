@@ -2,9 +2,10 @@ use super::{canonical::InMemoryStateBlockCounts, BlockState, ExecutedBlock, NewC
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
-    map::{B256Map, B256Set},
+    map::{B256Map, B256Set, FbBuildHasher},
     BlockNumber, B256,
 };
+use imbl::{shared_ptr::DefaultSharedPtr, GenericHashMap};
 use reth_primitives_traits::NodePrimitives;
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
@@ -82,6 +83,15 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
             count: numbers.len(),
             earliest: numbers.first_key_value().map(|(number, _)| *number),
             latest: numbers.last_key_value().map(|(number, _)| *number),
+        }
+    }
+
+    /// Returns a snapshot of the tracked blocks of both sections and of the canonical head.
+    pub(super) fn snapshot(&self) -> InMemoryStateSnapshot<N> {
+        InMemoryStateSnapshot {
+            canonical: self.canonical.blocks.clone(),
+            non_canonical: self.non_canonical.blocks.clone(),
+            canonical_head: self.canonical.head().cloned(),
         }
     }
 
@@ -212,8 +222,8 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
         // Only the link of the oldest block can be stale: as a non-canonical block it links to a
         // non-canonical parent.
         self.relink_queue.extend(canonical.numbers.first_key_value().map(|(_, hash)| *hash));
-        for state in canonical.blocks.into_values() {
-            self.non_canonical.insert(state);
+        for state in canonical.blocks.values() {
+            self.non_canonical.insert(Arc::clone(state));
         }
         self.pending_hash = None;
         self.relink();
@@ -420,7 +430,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
 #[derive(Debug, Default)]
 pub(super) struct InMemoryCanonicalBlocks<N: NodePrimitives> {
     /// Canonical blocks by hash.
-    blocks: B256Map<Arc<BlockState<N>>>,
+    blocks: BlockStateMap<N>,
     /// Canonical block hashes by number.
     numbers: BTreeMap<BlockNumber, B256>,
 }
@@ -523,7 +533,7 @@ impl<N: NodePrimitives> InMemoryCanonicalBlocks<N> {
 #[derive(Debug, Default)]
 pub(super) struct InMemoryNonCanonicalBlocks<N: NodePrimitives> {
     /// Non-canonical blocks by hash.
-    blocks: B256Map<Arc<BlockState<N>>>,
+    blocks: BlockStateMap<N>,
     /// Non-canonical block hashes by number. Forks can put several blocks at the same height.
     numbers: BTreeMap<BlockNumber, B256Set>,
     /// Non-canonical block hashes by parent hash. The parent can be non-canonical, canonical or
@@ -542,8 +552,8 @@ impl<N: NodePrimitives> InMemoryNonCanonicalBlocks<N> {
         let hash = state.hash();
         self.numbers.entry(state.number()).or_default().insert(hash);
         self.children.entry(state.parent_hash()).or_default().insert(hash);
-        let replaced = self.blocks.insert(hash, state);
-        debug_assert!(replaced.is_none(), "block {hash} is already non-canonical");
+        debug_assert!(!self.blocks.contains_key(&hash), "block {hash} is already non-canonical");
+        self.blocks.insert(hash, state);
     }
 
     /// Removes the non-canonical block with the given hash from the blocks and the indexes, and
@@ -639,6 +649,43 @@ fn remove_indexed(hashes: Option<&mut B256Set>, hash: &B256) -> bool {
     let removed = hashes.remove(hash);
     debug_assert!(removed, "non-canonical block {hash} is not indexed");
     hashes.is_empty()
+}
+
+/// Block states by hash, in a persistent map, so that a snapshot shares its nodes with the map it
+/// was taken from.
+pub(super) type BlockStateMap<N> =
+    GenericHashMap<B256, Arc<BlockState<N>>, FbBuildHasher<32>, DefaultSharedPtr>;
+
+/// The executed in-memory blocks an [`InMemoryState`](super::InMemoryState) tracked at one
+/// moment, taken with [`InMemoryState::snapshot_during`](super::InMemoryState::snapshot_during).
+///
+/// Each state it holds keeps its parent links, so the chain of every block it holds stays
+/// complete whatever the writer removes afterwards. It never changes.
+#[derive(Debug, Clone)]
+pub struct InMemoryStateSnapshot<N: NodePrimitives> {
+    /// The canonical blocks by hash.
+    canonical: BlockStateMap<N>,
+    /// The blocks that were not canonical, by hash.
+    non_canonical: BlockStateMap<N>,
+    /// The highest canonical block.
+    canonical_head: Option<Arc<BlockState<N>>>,
+}
+
+impl<N: NodePrimitives> InMemoryStateSnapshot<N> {
+    /// Returns the state of the block with the given hash, canonical or not.
+    pub fn state_by_hash(&self, hash: B256) -> Option<Arc<BlockState<N>>> {
+        self.canonical.get(&hash).or_else(|| self.non_canonical.get(&hash)).cloned()
+    }
+
+    /// Returns the state of the canonical block with the given hash.
+    pub fn canonical_state_by_hash(&self, hash: B256) -> Option<Arc<BlockState<N>>> {
+        self.canonical.get(&hash).cloned()
+    }
+
+    /// Returns the state of the highest canonical block, if a canonical block was tracked.
+    pub const fn canonical_head(&self) -> Option<&Arc<BlockState<N>>> {
+        self.canonical_head.as_ref()
+    }
 }
 
 #[cfg(test)]

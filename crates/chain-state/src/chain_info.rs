@@ -1,16 +1,14 @@
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::BlockNumber;
-use parking_lot::RwLock;
 use reth_chainspec::ChainInfo;
-use reth_primitives_traits::{NodePrimitives, SealedHeader};
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    parking_lot::RwLock,
     time::Instant,
 };
+use reth_primitives_traits::{NodePrimitives, SealedHeader};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 /// Tracks the chain info: canonical head, safe block, finalized block.

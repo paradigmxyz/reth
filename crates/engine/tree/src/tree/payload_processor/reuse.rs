@@ -25,7 +25,6 @@ use alloy_primitives::{
     map::{B256Map, DefaultHashBuilder, Entry},
     Address, B256, KECCAK256_EMPTY, U256,
 };
-use dashmap::DashMap;
 use derive_where::derive_where;
 use evm2::{
     bytecode::Bytecode,
@@ -36,15 +35,12 @@ use evm2::{
     utils::WordExt,
     EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeSet, TxResultWithState, Version,
 };
-use parking_lot::{Mutex, RwLock};
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicUsize, Ordering},
+    dashmap::DashMap,
+    parking_lot::{Mutex, RwLock},
 };
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// Balances above this are compared exactly, so that applying balance changes cannot overflow.
 const MAX_REBASED_BALANCE: U256 = U256::from_limbs([u64::MAX, u64::MAX, 0, 0]);

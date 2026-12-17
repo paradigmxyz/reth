@@ -1,24 +1,32 @@
 //! Entrypoint for payload processing.
 
-use crate::tree::{
-    payload_processor::{
-        prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
-        reuse::{cfg_reuses_prewarm_results, PrewarmResults},
+use crate::{
+    tree::{
+        payload_processor::{
+            prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
+            reuse::{cfg_reuses_prewarm_results, PrewarmResults},
+        },
+        CacheCheckout, CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource,
+        ExecutionCache, ExecutionEnv, PayloadExecutionCache, SavedCache, TreeConfig,
     },
-    CacheCheckout, CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource,
-    ExecutionCache, ExecutionEnv, PayloadExecutionCache, SavedCache, TreeConfig,
+    FastInstant as Instant,
 };
 use alloy_eips::eip1898::BlockWithParent;
 use alloy_primitives::B256;
-use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
 use prewarm::PrewarmMetrics;
-use rayon::prelude::*;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    channel,
+    channel::{mpsc, Receiver, Sender},
+    rayon::prelude::*,
+    OnceLock,
+};
 use reth_evm::{
     precompile_cache::PrecompileCacheMap, ConfigureEvm, ConvertTx, EvmEnv, EvmTypesFor,
     ExecutableTxFor, ExecutableTxIterator, ExecutableTxParts, ExecutableTxTuple, SpecFor, TxEnvFor,
     WithTxEnv,
 };
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory, HistoryReader,
     PruneCheckpointReader, StageCheckpointReader, StorageChangeSetReader, StorageSettingsCache,
@@ -34,14 +42,7 @@ pub use reth_trie_parallel::{
         StateRootUpdateStream,
     },
 };
-use std::{
-    num::NonZeroUsize,
-    ops::Not,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        mpsc, Arc, OnceLock,
-    },
-};
+use std::{num::NonZeroUsize, ops::Not, sync::Arc};
 use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 
 pub mod bal;
@@ -75,8 +76,8 @@ type IteratorExecuteTxReceiver<Evm, I> = ExecuteTxReceiver<
 
 type RecoveredTx<TxEnv, Recovered> = WithTxEnv<TxEnv, Recovered>;
 type IndexedTxResult<Tx, Err> = (usize, Result<Tx, Err>);
-type IndexedTxReceiver<Tx, Err> = CrossbeamReceiver<IndexedTxResult<Tx, Err>>;
-type IndexedTxSender<Tx, Err> = CrossbeamSender<IndexedTxResult<Tx, Err>>;
+type IndexedTxReceiver<Tx, Err> = Receiver<IndexedTxResult<Tx, Err>>;
+type IndexedTxSender<Tx, Err> = Sender<IndexedTxResult<Tx, Err>>;
 type PrewarmTxReceiver<TxEnv, Recovered> = mpsc::Receiver<(usize, RecoveredTx<TxEnv, Recovered>)>;
 type ExecuteTxReceiver<TxEnv, Recovered, Err> =
     IndexedTxReceiver<RecoveredTx<TxEnv, Recovered>, Err>;
@@ -232,7 +233,7 @@ where
             transaction_count >= SMALL_BLOCK_TX_THRESHOLD
     }
 
-    /// Transaction count threshold below which sequential conversion is used.
+    /// Conversion cost, in typical transactions, below which transactions are converted serially.
     ///
     /// For blocks with fewer than this many transactions, the rayon parallel iterator overhead
     /// (work-stealing setup, channel-based reorder) exceeds the cost of sequential conversion.
@@ -273,12 +274,13 @@ where
     ) -> (Option<IteratorPrewarmTxReceiver<Evm, I>>, IteratorExecuteTxReceiver<Evm, I>) {
         let (prewarm_tx, prewarm_rx) =
             prewarm_transactions.then(|| mpsc::sync_channel(transaction_count)).unzip();
-        let (execute_tx, execute_rx) = crossbeam_channel::bounded(transaction_count);
+        let (execute_tx, execute_rx) = channel::bounded(transaction_count);
         let parent_span = Span::current();
+        let conversion_cost = transactions.conversion_cost().unwrap_or(transaction_count);
 
         if transaction_count == 0 {
             // Empty block — nothing to do.
-        } else if transaction_count < Self::SMALL_BLOCK_TX_THRESHOLD {
+        } else if conversion_cost < Self::SMALL_BLOCK_TX_THRESHOLD {
             // Sequential path for small blocks — avoids rayon work-stealing setup and
             // channel-based reorder overhead when it costs more than sequential conversion.
             debug!(
@@ -340,8 +342,15 @@ where
                 } else {
                     // To avoid a ~1ms stall waiting for rayon to schedule index 0, the first
                     // few transactions are recovered sequentially and sent immediately before
-                    // entering the parallel iterator for the remainder.
-                    let prefetch = Self::PARALLEL_PREFETCH_COUNT.min(transaction_count);
+                    // entering the parallel iterator for the remainder. Costly transactions skip
+                    // this head, since converting them serially delays execution more.
+                    let prefetch = if conversion_cost.saturating_sub(transaction_count) >=
+                        Self::SMALL_BLOCK_TX_THRESHOLD
+                    {
+                        0
+                    } else {
+                        Self::PARALLEL_PREFETCH_COUNT.min(transaction_count)
+                    };
                     let mut iter = transactions.into_iter();
 
                     // Convert the first few transactions sequentially so execution can
@@ -693,7 +702,7 @@ pub struct CacheTaskHandle<R, H: evm2::EvmTypes> {
     /// The shared cache the task operates with.
     saved_cache: Option<SavedCache>,
     /// Channel to the spawned prewarm task if any
-    to_prewarm_task: Option<std::sync::mpsc::Sender<PrewarmTaskEvent<R>>>,
+    to_prewarm_task: Option<mpsc::Sender<PrewarmTaskEvent<R>>>,
     /// Shared counter tracking the next transaction index to be executed by the main execution
     /// loop. Prewarm workers skip transactions below this index.
     executed_tx_index: Arc<AtomicUsize>,
@@ -760,13 +769,15 @@ mod tests {
         test_runner::{Config, TestRunner},
     };
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::{channel::RecvTimeoutError, Mutex};
+    use reth_evm::WithConversionCost;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_cache::CachedStatus;
     use reth_trie_common::bundle_state::BundleState;
     use std::{
         collections::HashSet,
         process::Command,
-        sync::{atomic::Ordering, Arc, Mutex},
+        sync::{atomic::Ordering, Arc},
     };
     use tracing_subscriber::{
         filter::LevelFilter, layer::SubscriberExt, registry::LookupSpan, Registry,
@@ -824,6 +835,32 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn costly_small_block_converts_in_parallel() {
+        let count = 10;
+        let processor = test_processor();
+        let in_pool = Arc::new(Mutex::new(vec![false; count]));
+        let converted = in_pool.clone();
+        let (_, receiver) = processor.spawn_tx_iterator(
+            WithConversionCost::new(
+                ((0..count).collect::<Vec<_>>(), move |idx: usize| {
+                    converted.lock().unwrap()[idx] =
+                        reth_concurrency::sync::rayon::current_thread_index().is_some();
+                    Ok::<_, std::io::Error>(converted_tx())
+                }),
+                count * 1000,
+            ),
+            count,
+            false,
+            false,
+        );
+        for idx in 0..count {
+            assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap().0, idx);
+        }
+        // Costly transactions skip the serial head, so all of them convert on the CPU pool.
+        assert!(in_pool.lock().unwrap().iter().all(|&in_pool| in_pool));
+    }
+
+    #[reth_concurrency::test]
     fn transaction_conversion_stops_on_error() {
         for (count, bal, fail_at) in
             [(10, false, 0), (10, true, 0), (200, false, 0), (200, false, 4), (200, false, 20)]
@@ -845,7 +882,7 @@ mod tests {
             loop {
                 match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
                     Ok(tx) => results.push(tx),
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Disconnected) => break,
                     Err(err) => panic!("conversion did not terminate: {err}"),
                 }
             }
@@ -892,8 +929,8 @@ mod tests {
             let processor = test_processor();
             let calls = Arc::new(super::AtomicUsize::new(0));
             let converted = calls.clone();
-            let (started_tx, started_rx) = crossbeam_channel::unbounded();
-            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+            let (started_tx, started_rx) = channel::unbounded();
+            let (release_tx, release_rx) = channel::bounded::<()>(0);
             let (_, receiver) = processor.spawn_tx_iterator(
                 ((0..count).collect::<Vec<_>>(), move |idx| {
                     converted.fetch_add(1, Ordering::Relaxed);
@@ -926,7 +963,7 @@ mod tests {
             loop {
                 match started_rx.recv_timeout(std::time::Duration::from_secs(10)) {
                     Ok(()) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Disconnected) => break,
                     Err(err) => panic!("conversion did not terminate: {err}"),
                 }
             }
@@ -1297,7 +1334,7 @@ mod tests {
                     assert!(tx.is_ok());
                     indices.push(idx);
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => break,
                 Err(err) => panic!("conversion did not terminate: {err}"),
             }
         }
