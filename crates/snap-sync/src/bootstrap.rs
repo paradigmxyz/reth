@@ -648,6 +648,7 @@ mod tests {
     };
     use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+    use reth_concurrency::_async::time::Instant;
     use reth_eth_wire_types::{
         snap::{AccountRangeMessage, BlockAccessListsMessage},
         BlockAccessLists,
@@ -668,6 +669,7 @@ mod tests {
         cell::RefCell,
         collections::{HashMap, VecDeque},
         sync::Arc,
+        time::Duration,
     };
 
     type Factory = ProviderFactory<MockNodeTypesWithDB>;
@@ -1316,8 +1318,9 @@ mod tests {
         assert_eq!(client.storage_requests().len(), 1);
     }
 
-    #[reth_concurrency::test]
+    #[reth_concurrency::test(start_paused = true)]
     async fn next_account_range_is_requested_before_the_current_ones_storage() {
+        const DELAY: Duration = Duration::from_millis(100);
         let slots = vec![(key(1), U256::from(11))];
         let mut accounts = accounts();
         accounts[0].1.storage_root = storage_root_of(&slots);
@@ -1325,18 +1328,25 @@ mod tests {
         insert_chain(&factory, 3, state_root(&accounts));
         // Responses go out in request order, so the second range is served before the first
         // range's storage only if it was requested first.
-        let (client, mut bootstrap) = scripted(
-            &factory,
-            [
+        let client = Arc::new(
+            ScriptedSnapClient::new([
                 account_range(1, &accounts, 0..1, &[key(1)]),
                 account_range(2, &accounts, 1..3, &[key(2), FAR]),
                 storage_ranges(1, &[&slots], &slots, &[]),
-            ],
-            [3],
+            ])
+            .with_delay(DELAY),
         );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy());
+        let start = Instant::now();
 
         let outcome = bootstrap.run().await.unwrap();
 
+        // The second range arrives during the first range's storage request, so the download
+        // takes two round trips instead of three.
+        assert_eq!(start.elapsed(), 2 * DELAY);
         let SnapBootstrapOutcome::TrieRebuild { write, .. } = outcome else {
             panic!("the state is complete: {outcome:?}")
         };
