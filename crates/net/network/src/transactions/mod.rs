@@ -3835,29 +3835,11 @@ mod tests {
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_non_blob_sidecar_error_still_cached_as_bad_import() {
-        let (mut tx_manager, _network) = new_tx_manager().await;
-        let peer_id = PeerId::repeat_byte(1);
-        let hash = B256::from_slice(&[2; 32]);
-
-        tx_manager.network.update_sync_state(SyncState::Idle);
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id]);
-
-        let err = PoolError::new(
-            hash,
-            InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::NoEip4844Blobs),
-        );
-
-        tx_manager.on_bad_import(err);
-
-        assert!(tx_manager.bad_imports.contains(&hash));
-    }
-
-    #[reth_concurrency::test(flavor = "multi_thread")]
-    async fn fork_rejections_do_not_penalize_or_cache_imports() {
         let (mut manager, mut network) = new_tx_manager().await;
         manager.network.update_sync_state(SyncState::Idle);
         let peer = PeerId::repeat_byte(1);
         for (id, (error, bad)) in (1u8..).zip([
+            (Eip4844PoolTransactionError::NoEip4844Blobs.into(), true),
             (Eip8141PoolTransactionError::NotActivated.into(), false),
             (InvalidTransactionError::GasTooLow.into(), false),
             (InvalidPoolTransactionError::IntrinsicGasTooLow, true),

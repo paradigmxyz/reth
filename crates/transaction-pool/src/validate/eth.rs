@@ -553,10 +553,6 @@ where
             EIP7702_TX_TYPE_ID if !self.eip7702 => {
                 return Err(InvalidTransactionError::Eip7702Disabled.into())
             }
-            // Reject EIP-8141 transactions until Bogotá activates.
-            EIP8141_TX_TYPE_ID if !self.fork_tracker.is_bogota_activated() => {
-                return Err(Eip8141PoolTransactionError::NotActivated.into())
-            }
             // Accept known transaction types when their respective fork is active
             LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP4844_TX_TYPE_ID |
             EIP7702_TX_TYPE_ID | EIP8141_TX_TYPE_ID => {}
@@ -572,6 +568,10 @@ where
             transaction
                 .validate_eip8141_structure()
                 .map_err(Eip8141PoolTransactionError::InvalidTransaction)?;
+
+            if !self.fork_tracker.is_bogota_activated() {
+                return Err(Eip8141PoolTransactionError::NotActivated.into())
+            }
 
             // Generic validators fail closed without the node's prefix executor. Explicitly
             // local/private transactions retain their non-propagating devnet behavior.
@@ -1846,14 +1846,14 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
             let version = evm2::Version::base(current);
             if gas_rules.version.features == version.features &&
                 gas_rules.version.gas_params == version.gas_params &&
-                gas_rules.version.tx_gas_limit_cap == version.tx_gas_limit_cap
+                gas_rules.version.tx_gas_caps() == version.tx_gas_caps()
             {
                 let adjacent =
                     EvmTransactionValidationGasRules { version: evm2::Version::new(adjacent) };
                 let gas = calculate_gas(&adjacent);
-                let cap = adjacent.regular_gas_cap();
-                if gas_limit >= gas.intrinsic_gas.max(gas.floor_gas) &&
-                    (cap == 0 || gas.intrinsic_gas.max(gas.floor_gas) <= cap)
+                let (tx_cap, execution_cap) = adjacent.version.tx_gas_caps();
+                if gas_limit <= tx_cap &&
+                    gas.intrinsic_gas.max(gas.floor_gas) <= gas_limit.min(execution_cap)
                 {
                     return Err(InvalidTransactionError::GasTooLow.into())
                 }
@@ -1877,7 +1877,7 @@ mod tests {
         error::{PoolError, PoolErrorKind},
         test_utils::TransactionBuilder,
         traits::PoolTransaction,
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool, TxEip8141ValidationError,
     };
     use alloy_consensus::{
         Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar, TxEip8141,
@@ -1887,8 +1887,12 @@ mod tests {
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
         eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB,
+            MAX_BLOBS_PER_TX_FUSAKA,
+        },
         eip7702::Authorization,
+        eip7825::MAX_TX_GAS_LIMIT_OSAKA,
         eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
     };
     use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, B256, U256};
@@ -2169,6 +2173,18 @@ mod tests {
             ));
             assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
         }
+        let count = MAX_BLOBS_PER_TX_FUSAKA as usize + 1;
+        let malformed = eip8141_tx_with_blobs(validator.chain_id(), transaction.sender(), count);
+        let error =
+            validator.validate_stateless(TransactionOrigin::External, &malformed).unwrap_err();
+        assert!(matches!(
+            error,
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::InvalidTransaction(
+                TxEip8141ValidationError::BlobCount(n)
+            )) if n == count
+        ));
+        assert!(PoolError::new(*malformed.hash(), error).is_bad_transaction());
+
         validator.fork_tracker.bogota.store(true, std::sync::atomic::Ordering::Relaxed);
         validator.validate_stateless(TransactionOrigin::Local, &transaction).unwrap();
         assert!(matches!(
@@ -2373,6 +2389,19 @@ mod tests {
                 InvalidPoolTransactionError::Consensus(InvalidTransactionError::GasTooLow)
             ));
             assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        // An access list can fit Osaka's intrinsic cost but exceed Amsterdam's execution cap.
+        let mut access_list = calldata.clone();
+        access_list.access_list = AccessList(vec![AccessListItem::default(); 4_011]);
+        let rules = EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::AMSTERDAM),
+        };
+        for (limit, bad) in [(MAX_TX_GAS_LIMIT_OSAKA, false), (MAX_TX_GAS_LIMIT_OSAKA + 1, true)] {
+            access_list.gas_limit = limit;
+            let tx = pooled_eip1559_tx(access_list.clone(), sender);
+            let error = ensure_intrinsic_gas(&tx, &rules).unwrap_err();
+            assert_eq!(PoolError::new(*tx.hash(), error).is_bad_transaction(), bad);
         }
 
         calldata.gas_limit = 20_999;
