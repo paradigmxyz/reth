@@ -143,3 +143,7 @@ arbitrary = [
 name = "saturated_pool"
 harness = false
 required-features = ["test-utils"]
+
+[[bench]]
+name = "get_blobs_v4"
+harness = false
