@@ -1,0 +1,50 @@
+[package]
+name = "reth-evmdb-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Hybrid static-file and history-index archive backend for reth (--storage.v3-history)."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Zero-external-dependency archive engine crates
+archive-engine.workspace = true
+archive-index.workspace = true
+archive-io.workspace = true
+archive-manifest.workspace = true
+archive-primitives.workspace = true
+archive-static.workspace = true
+
+# reth
+reth-codecs.workspace = true
+reth-db = { workspace = true, features = ["mdbx"] }
+reth-db-api.workspace = true
+reth-db-models = { workspace = true, features = ["reth-codec"] }
+reth-primitives-traits = { workspace = true, features = ["reth-codec"] }
+reth-provider.workspace = true
+reth-static-file-types = { workspace = true, features = ["std"] }
+reth-storage-api = { workspace = true, features = ["std", "db-api"] }
+reth-storage-errors.workspace = true
+
+# ethereum
+alloy-consensus.workspace = true
+alloy-primitives.workspace = true
+
+# misc
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+reth-ethereum-primitives = { workspace = true, features = ["reth-codec"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-stages-types.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+tempfile.workspace = true
