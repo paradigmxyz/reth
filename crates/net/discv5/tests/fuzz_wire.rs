@@ -4,7 +4,7 @@
 
 use alloy_primitives::hex;
 use reth_discv5::{
-    wire::{decode_packet, HeaderMask, Message, PacketError},
+    wire::{decode_packet, HeaderMask, Message, PacketError, Records},
     NodeId,
 };
 use test_fuzz::test_fuzz;
@@ -23,7 +23,8 @@ fn fuzz_decode_packet(local_id: [u8; 32], datagram: Vec<u8>) {
 
 /// Decodes `plaintext` as a message.
 ///
-/// Must never panic, and a decoded message must survive an encode/decode round trip.
+/// Must never panic, and a decoded message must survive an encode/decode round trip. So must the
+/// records of NODES, which the message holds undecoded, once they are decoded.
 #[test_fuzz]
 fn fuzz_decode_message(plaintext: Vec<u8>) {
     if let Ok(message) = Message::decode(&plaintext) {
@@ -31,6 +32,20 @@ fn fuzz_decode_message(plaintext: Vec<u8>) {
         message.encode(&mut encoded);
         assert_eq!(encoded.len(), message.encoded_len());
         assert_eq!(Message::decode(&encoded).unwrap(), message);
+
+        // The round trip above copied the record list of NODES as it arrived.
+        if let Message::Nodes { request_id, total, records } = message {
+            let records = records.into_decoded();
+            let message =
+                Message::Nodes { request_id, total, records: Records::Decoded(records.clone()) };
+            encoded.clear();
+            message.encode(&mut encoded);
+            assert_eq!(encoded.len(), message.encoded_len());
+            let Ok(Message::Nodes { records: reencoded, .. }) = Message::decode(&encoded) else {
+                panic!("decoded records do not encode as NODES")
+            };
+            assert_eq!(reencoded.into_decoded(), records);
+        }
     }
 }
 
@@ -71,4 +86,22 @@ fn message_seeds() {
         assert!(Message::decode(plaintext).is_ok(), "invalid seed {}", hex::encode(plaintext));
         fuzz_decode_message(plaintext.to_vec());
     }
+
+    // NODES with the example record of the ENR specification and a copy of it with a broken
+    // signature: the record decoder accepts the first and rejects the second.
+    let record = hex!(
+        "f884b8407098ad865b00a582051940cb9cf36836572411a47278783077011599"
+        "ed5cd16b76f2635f4e234738f30813a89eb9137e3e3df5266e3a1f11df72ecf1"
+        "145ccb9c01826964827634826970847f00000189736563703235366b31a103ca"
+        "634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f3258cd313883"
+        "75647082765f"
+    );
+    let mut tampered = record;
+    tampered[record.len() - 1] ^= 1;
+    let plaintext = [&hex!("04f901118001f9010c")[..], &record, &tampered].concat();
+    let Ok(Message::Nodes { records, .. }) = Message::decode(&plaintext) else {
+        panic!("invalid seed {}", hex::encode(&plaintext))
+    };
+    assert_eq!(records.into_decoded().len(), 1);
+    fuzz_decode_message(plaintext);
 }
