@@ -176,7 +176,7 @@ where
         for block_number in start_block..start_block + block_count {
             let Some(block) = self
                 .provider()
-                .recovered_block(block_number.into(), TransactionVariant::WithHash)?
+                .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
             else {
                 if block_number == start_block {
                     return Ok(None)
