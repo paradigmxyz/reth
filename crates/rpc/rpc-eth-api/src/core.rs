@@ -22,7 +22,7 @@ use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_primitives_traits::TxTy;
 use reth_rpc_convert::RpcTxReq;
-use reth_rpc_eth_types::{EthCapabilities, FillTransaction};
+use reth_rpc_eth_types::{EthApiError, EthCapabilities, FillTransaction};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use std::collections::HashMap;
 use tracing::trace;
@@ -768,11 +768,12 @@ where
     ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<T::NetworkTypes>>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_simulateV1");
         // Decoding allocates a request per simulated call, so it runs under the same permit as
-        // the simulation.
-        let _permit = self.tracing_task_guard().clone().acquire_owned().await;
+        // the simulation, which moves it into the blocking task.
+        let permit =
+            self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
         let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
         let payload = parse_simulate_payload(payload, max_blocks)?;
-        Ok(EthCall::simulate_v1(self, payload, block_number).await?)
+        Ok(EthCall::simulate_v1_with_permit(self, payload, block_number, permit).await?)
     }
 
     /// Handler for: `eth_call`

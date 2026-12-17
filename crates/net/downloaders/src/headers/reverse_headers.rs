@@ -3,7 +3,6 @@
 use super::task::TaskDownloader;
 use crate::metrics::HeaderDownloaderMetrics;
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::{stream::Stream, FutureExt};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -14,7 +13,7 @@ use reth_network_p2p::{
     error::{DownloadError, DownloadResult, PeerRequestResult},
     headers::{
         client::{HeadersClient, HeadersRequest},
-        downloader::{validate_header_download, HeaderDownloader, SyncTarget},
+        downloader::{validate_header_download, HeaderDownloader},
         error::{HeadersDownloaderError, HeadersDownloaderResult},
     },
     priority::Priority,
@@ -74,7 +73,7 @@ pub struct ReverseHeadersDownloader<H: HeadersClient> {
     /// The local head of the chain.
     local_head: Option<SealedHeader<H::Header>>,
     /// Block we want to close the gap to.
-    sync_target: Option<SyncTargetBlock>,
+    sync_target: Option<B256>,
     /// The block number to use for requests.
     next_request_block_number: u64,
     /// Keeps track of the block we need to validate next.
@@ -133,16 +132,6 @@ where
     #[inline]
     fn existing_local_block_number(&self) -> BlockNumber {
         self.local_head.as_ref().expect("is initialized").number()
-    }
-
-    /// Returns the existing sync target.
-    ///
-    /// # Panics
-    ///
-    /// If the sync target has never been set.
-    #[inline]
-    fn existing_sync_target(&self) -> SyncTargetBlock {
-        self.sync_target.as_ref().expect("is initialized").clone()
     }
 
     /// Max requests to handle at the same time
@@ -217,30 +206,17 @@ where
         request: HeadersRequest,
         peer_id: PeerId,
     ) -> Result<(), Box<HeadersResponseError>> {
-        match self.existing_sync_target() {
-            SyncTargetBlock::Hash(hash) | SyncTargetBlock::HashAndNumber { hash, .. }
-                if header.hash() != hash =>
-            {
-                Err(Box::new(HeadersResponseError {
-                    request,
-                    peer_id: Some(peer_id),
-                    error: DownloadError::InvalidTip(
-                        GotExpected { got: header.hash(), expected: hash }.into(),
-                    ),
-                }))
-            }
-            SyncTargetBlock::Number(number) if header.number() != number => {
-                Err(Box::new(HeadersResponseError {
-                    request,
-                    peer_id: Some(peer_id),
-                    error: DownloadError::InvalidTipNumber(GotExpected {
-                        got: header.number(),
-                        expected: number,
-                    }),
-                }))
-            }
-            _ => Ok(()),
+        let hash = self.sync_target.expect("is initialized");
+        if header.hash() != hash {
+            return Err(Box::new(HeadersResponseError {
+                request,
+                peer_id: Some(peer_id),
+                error: DownloadError::InvalidTip(
+                    GotExpected { got: header.hash(), expected: hash }.into(),
+                ),
+            }))
         }
+        Ok(())
     }
 
     /// Processes the next headers in line.
@@ -347,50 +323,11 @@ where
         Ok(())
     }
 
-    /// Updates the state based on the given `target_block_number`
-    ///
-    /// There are three different outcomes:
-    ///  * This is the first time this is called: current `sync_target` block is still `None`. In
-    ///    which case we're initializing the request trackers to `next_block`
-    ///  * The `target_block_number` is _higher_ than the current target. In which case we start
-    ///    over with a new range
-    ///  * The `target_block_number` is _lower_ than the current target or the _same_. In which case
-    ///    we don't need to update the request trackers but need to ensure already buffered headers
-    ///    are _not_ higher than the new `target_block_number`.
-    fn on_block_number_update(&mut self, target_block_number: u64, next_block: u64) {
-        // Update the trackers
-        if let Some(old_target) =
-            self.sync_target.as_mut().and_then(|t| t.replace_number(target_block_number))
-        {
-            if target_block_number > old_target {
-                // the new target is higher than the old target we need to update the
-                // request tracker and reset everything
-                self.next_request_block_number = next_block;
-                self.next_chain_tip_block_number = next_block;
-                self.clear();
-            } else {
-                // ensure already validated headers are in range
-                let skip = self
-                    .queued_validated_headers
-                    .iter()
-                    .take_while(|last| last.number() > target_block_number)
-                    .count();
-                // removes all headers that are higher than current target
-                self.queued_validated_headers.drain(..skip);
-            }
-        } else {
-            // this occurs on the initial sync target request
-            self.next_request_block_number = next_block;
-            self.next_chain_tip_block_number = next_block;
-        }
-    }
-
     /// Handles the response for the request for the sync target
     fn on_sync_target_outcome(
         &mut self,
         response: HeadersRequestOutcome<H::Header>,
     ) -> Result<(), ReverseHeadersDownloaderError<H::Header>> {
-        let sync_target = self.existing_sync_target();
         let HeadersRequestOutcome { request, outcome } = response;
         match outcome {
             Ok(res) => {
@@ -414,33 +351,7 @@ where
                 let header = headers.swap_remove(0);
                 let target = SealedHeader::seal_slow(header);
 
-                match sync_target {
-                    SyncTargetBlock::Hash(hash) | SyncTargetBlock::HashAndNumber { hash, .. } => {
-                        if target.hash() != hash {
-                            return Err(HeadersResponseError {
-                                request,
-                                peer_id: Some(peer_id),
-                                error: DownloadError::InvalidTip(
-                                    GotExpected { got: target.hash(), expected: hash }.into(),
-                                ),
-                            }
-                            .into())
-                        }
-                    }
-                    SyncTargetBlock::Number(number) => {
-                        if target.number() != number {
-                            return Err(HeadersResponseError {
-                                request,
-                                peer_id: Some(peer_id),
-                                error: DownloadError::InvalidTipNumber(GotExpected {
-                                    got: target.number(),
-                                    expected: number,
-                                }),
-                            }
-                            .into())
-                        }
-                    }
-                }
+                self.validate_sync_target(&target, request.clone(), peer_id)?;
 
                 trace!(target: "downloaders::headers", head=?self.local_block_number(), hash=?target.hash(), number=%target.number(), "Received sync target");
 
@@ -449,7 +360,8 @@ where
 
                 // This is the next block we need to start issuing requests from
                 let parent_block_number = target.number().saturating_sub(1);
-                self.on_block_number_update(target.number(), parent_block_number);
+                self.next_request_block_number = parent_block_number;
+                self.next_chain_tip_block_number = parent_block_number;
 
                 self.queued_validated_headers.push(target);
 
@@ -648,11 +560,6 @@ where
         }
     }
 
-    /// Returns the request for the `sync_target` header.
-    const fn get_sync_target_request(&self, start: BlockHashOrNumber) -> HeadersRequest {
-        HeadersRequest::falling(start, 1)
-    }
-
     /// Starts a request future
     fn submit_request(&self, request: HeadersRequest, priority: Priority) {
         trace!(target: "downloaders::headers", ?request, "Submitting headers request");
@@ -778,80 +685,44 @@ where
         self.local_head = Some(head);
     }
 
-    /// If the given target is different from the current target, we need to update the sync target
-    fn update_sync_target(&mut self, target: SyncTarget) {
-        let current_tip = self.sync_target.as_ref().and_then(|t| t.hash());
+    /// If the given tip is different from the current target, we need to update the sync target
+    fn update_sync_target(&mut self, tip: B256) {
+        let current_tip = self.sync_target;
         trace!(
             target: "downloaders::headers",
-            sync_target=?target,
+            sync_target=?tip,
             current_tip=?current_tip,
             "Updating sync target"
         );
-        match target {
-            SyncTarget::Tip(tip) => {
-                if Some(tip) != current_tip {
-                    trace!(target: "downloaders::headers", current=?current_tip, new=?tip, "Update sync target");
-                    let new_sync_target = SyncTargetBlock::from_hash(tip);
-
-                    // if the new sync target is the next queued request we don't need to re-start
-                    // the target update
-                    if let Some(target_number) = self
-                        .queued_validated_headers
-                        .first()
-                        .filter(|h| h.hash() == tip)
-                        .map(|h| h.number())
-                    {
-                        self.sync_target = Some(new_sync_target.with_number(target_number));
-                        return
-                    }
-
-                    trace!(target: "downloaders::headers", new=?target, "Request new sync target");
-                    self.metrics.out_of_order_requests.increment(1);
-                    // Pending work for the old target may belong to another chain, and buffered
-                    // responses would block requests for the new range, so start over. The sync
-                    // target response sets the new request trackers.
-                    self.clear();
-                    self.sync_target = Some(new_sync_target);
-                    self.sync_target_request = Some(
-                        self.request_fut(self.get_sync_target_request(tip.into()), Priority::High),
-                    );
-                }
-            }
-            SyncTarget::Gap(existing) => {
-                let target = existing.parent;
-                if Some(target) != current_tip {
-                    // there could be a sync target request in progress
-                    self.sync_target_request.take();
-                    // If the target has changed, update the request pointers based on the new
-                    // targeted block number
-                    let parent_block_number = existing.block.number.saturating_sub(1);
-
-                    trace!(target: "downloaders::headers", current=?current_tip, new=?target, %parent_block_number, "Updated sync target");
-
-                    // Update the sync target hash
-                    self.sync_target = match self.sync_target.take() {
-                        Some(sync_target) => Some(sync_target.with_hash(target)),
-                        None => Some(SyncTargetBlock::from_hash(target)),
-                    };
-                    self.on_block_number_update(parent_block_number, parent_block_number);
-                }
-            }
-            SyncTarget::TipNum(num) => {
-                let current_tip_num = self.sync_target.as_ref().and_then(|t| t.number());
-                if Some(num) != current_tip_num {
-                    trace!(target: "downloaders::headers", %num, "Updating sync target based on num");
-                    // just update the sync target
-                    self.sync_target = Some(SyncTargetBlock::from_number(num));
-                    self.sync_target_request = Some(
-                        self.request_fut(self.get_sync_target_request(num.into()), Priority::High),
-                    );
-                }
-            }
+        if Some(tip) == current_tip {
+            return
         }
+        trace!(target: "downloaders::headers", current=?current_tip, new=?tip, "Update sync target");
+        self.sync_target = Some(tip);
+
+        // if the new sync target is the next queued request we don't need to re-start the target
+        // update
+        if self.queued_validated_headers.first().is_some_and(|h| h.hash() == tip) {
+            return
+        }
+
+        trace!(target: "downloaders::headers", new=?tip, "Request new sync target");
+        self.metrics.out_of_order_requests.increment(1);
+        // Pending work for the old target may belong to another chain, and buffered responses
+        // would block requests for the new range, so start over. The sync target response sets the
+        // new request trackers.
+        self.clear();
+        self.sync_target_request =
+            Some(self.request_fut(HeadersRequest::falling(tip.into(), 1), Priority::High));
     }
 
     fn set_batch_size(&mut self, batch_size: usize) {
         self.stream_batch_size = batch_size;
+    }
+
+    // Headers already returned count too, since the download has moved past them.
+    fn sync_progress(&self) -> Option<BlockNumber> {
+        self.lowest_validated_header().map(|header| header.number())
     }
 }
 
@@ -1095,94 +966,6 @@ impl HeadersResponseError {
     }
 }
 
-/// The block to which we want to close the gap: (local head...sync target]
-/// This tracks the sync target block, so this could be either a block number or hash.
-#[derive(Clone, Debug)]
-pub enum SyncTargetBlock {
-    /// Block hash of the targeted block
-    Hash(B256),
-    /// Block number of the targeted block
-    Number(u64),
-    /// Both the block hash and number of the targeted block
-    HashAndNumber {
-        /// Block hash of the targeted block
-        hash: B256,
-        /// Block number of the targeted block
-        number: u64,
-    },
-}
-
-impl SyncTargetBlock {
-    /// Create new instance from hash.
-    const fn from_hash(hash: B256) -> Self {
-        Self::Hash(hash)
-    }
-
-    /// Create new instance from number.
-    const fn from_number(num: u64) -> Self {
-        Self::Number(num)
-    }
-
-    /// Set the hash for the sync target.
-    const fn with_hash(self, hash: B256) -> Self {
-        match self {
-            Self::Hash(_) => Self::Hash(hash),
-            Self::Number(number) | Self::HashAndNumber { number, .. } => {
-                Self::HashAndNumber { hash, number }
-            }
-        }
-    }
-
-    /// Set a number on the instance.
-    const fn with_number(self, number: u64) -> Self {
-        match self {
-            Self::Hash(hash) | Self::HashAndNumber { hash, .. } => {
-                Self::HashAndNumber { hash, number }
-            }
-            Self::Number(_) => Self::Number(number),
-        }
-    }
-
-    /// Replace the target block number, and return the old block number, if it was set.
-    ///
-    /// If the target block is a hash, this be converted into a `HashAndNumber`, but return `None`.
-    /// The semantics should be equivalent to that of `Option::replace`.
-    const fn replace_number(&mut self, number: u64) -> Option<u64> {
-        match self {
-            Self::Hash(hash) => {
-                *self = Self::HashAndNumber { hash: *hash, number };
-                None
-            }
-            Self::Number(old_number) => {
-                let res = Some(*old_number);
-                *self = Self::Number(number);
-                res
-            }
-            Self::HashAndNumber { number: old_number, hash } => {
-                let res = Some(*old_number);
-                *self = Self::HashAndNumber { hash: *hash, number };
-                res
-            }
-        }
-    }
-
-    /// Return the hash of the target block, if it is set.
-    const fn hash(&self) -> Option<B256> {
-        match self {
-            Self::Hash(hash) | Self::HashAndNumber { hash, .. } => Some(*hash),
-            Self::Number(_) => None,
-        }
-    }
-
-    /// Return the block number of the sync target, if it is set.
-    const fn number(&self) -> Option<u64> {
-        match self {
-            Self::Hash(_) => None,
-            Self::Number(number) | Self::HashAndNumber { number, .. } => Some(*number),
-        }
-    }
-}
-
 /// The builder for [`ReverseHeadersDownloader`] with
 /// some default settings
 #[derive(Debug)]
@@ -1339,17 +1122,27 @@ mod tests {
     use super::*;
     use crate::headers::test_utils::child_header;
     use alloy_consensus::Header;
-    use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
+    use alloy_eips::BlockHashOrNumber;
     use assert_matches::assert_matches;
+    use reth_concurrency::_async::time::timeout;
     use reth_consensus::test_utils::TestConsensus;
     use reth_network_p2p::{
         download::DownloadClient, error::PeerRequestResult, test_utils::TestHeadersClient,
     };
     use reth_network_peers::WithPeerId;
-    use std::sync::{
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-        Mutex,
+    use std::{
+        future::poll_fn,
+        sync::{
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+            Mutex,
+        },
+        time::Duration,
     };
+
+    // Targets the default header at `number`, which the test clients serve at that height.
+    fn target_at(number: u64) -> B256 {
+        SealedHeader::seal_slow(Header { number, ..Default::default() }).hash()
+    }
 
     #[derive(Clone, Debug)]
     struct CappedHeadersClient {
@@ -1451,62 +1244,47 @@ mod tests {
         }
     }
 
-    /// Tests that `replace_number` works the same way as `Option::replace`
-    #[test]
-    fn test_replace_number_semantics() {
-        struct Fixture {
-            // input fields (both SyncTargetBlock and Option<u64>)
-            sync_target_block: SyncTargetBlock,
-            sync_target_option: Option<u64>,
+    // Serves the top of a chain, highest header first, and never answers a request below it.
+    #[derive(Clone, Debug)]
+    struct ChainTopClient {
+        headers: Vec<SealedHeader>,
+    }
 
-            // option to replace
-            replace_number: u64,
+    impl DownloadClient for ChainTopClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {}
 
-            // expected method result
-            expected_result: Option<u64>,
-
-            // output state
-            new_number: u64,
+        fn num_connected_peers(&self) -> usize {
+            1
         }
+    }
 
-        let fixtures = vec![
-            Fixture {
-                sync_target_block: SyncTargetBlock::Hash(B256::random()),
-                // Hash maps to None here, all other variants map to Some
-                sync_target_option: None,
-                replace_number: 1,
-                expected_result: None,
-                new_number: 1,
-            },
-            Fixture {
-                sync_target_block: SyncTargetBlock::Number(1),
-                sync_target_option: Some(1),
-                replace_number: 2,
-                expected_result: Some(1),
-                new_number: 2,
-            },
-            Fixture {
-                sync_target_block: SyncTargetBlock::HashAndNumber {
-                    hash: B256::random(),
-                    number: 1,
-                },
-                sync_target_option: Some(1),
-                replace_number: 2,
-                expected_result: Some(1),
-                new_number: 2,
-            },
-        ];
+    impl HeadersClient for ChainTopClient {
+        type Header = Header;
+        type Output = futures::future::Either<
+            futures::future::Pending<PeerRequestResult<Vec<Header>>>,
+            futures::future::Ready<PeerRequestResult<Vec<Header>>>,
+        >;
 
-        for fixture in fixtures {
-            let mut sync_target_block = fixture.sync_target_block;
-            let result = sync_target_block.replace_number(fixture.replace_number);
-            assert_eq!(result, fixture.expected_result);
-            assert_eq!(sync_target_block.number(), Some(fixture.new_number));
-
-            let mut sync_target_option = fixture.sync_target_option;
-            let option_result = sync_target_option.replace(fixture.replace_number);
-            assert_eq!(option_result, fixture.expected_result);
-            assert_eq!(sync_target_option, Some(fixture.new_number));
+        fn get_headers_with_priority(
+            &self,
+            request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            let Some(start) = self.headers.iter().position(|header| match request.start {
+                BlockHashOrNumber::Hash(hash) => header.hash() == hash,
+                BlockHashOrNumber::Number(number) => header.number == number,
+            }) else {
+                return futures::future::Either::Left(futures::future::pending())
+            };
+            let response = self.headers[start..]
+                .iter()
+                .take(request.limit as usize)
+                .map(|header| header.header().clone())
+                .collect();
+            futures::future::Either::Right(futures::future::ready(Ok(WithPeerId::new(
+                PeerId::default(),
+                response,
+            ))))
         }
     }
 
@@ -1520,25 +1298,13 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(genesis);
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.sync_target_request.take();
 
-        let target = SyncTarget::Tip(B256::random());
+        let target = B256::random();
         downloader.update_sync_target(target);
         assert!(downloader.sync_target_request.is_some());
-
-        downloader.sync_target_request.take();
-        let target = SyncTarget::Gap(BlockWithParent {
-            block: BlockNumHash::new(0, B256::random()),
-            parent: Default::default(),
-        });
-        downloader.update_sync_target(target);
-        assert!(downloader.sync_target_request.is_none());
-        assert_matches!(
-            downloader.sync_target,
-            Some(target) => target.number().is_some()
-        );
     }
 
     /// Tests that request calc works
@@ -1551,7 +1317,7 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(header.clone());
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.queued_validated_headers.push(header.clone());
         let mut next = header.as_ref().clone();
@@ -1600,7 +1366,7 @@ mod tests {
             .request_limit(batch_size)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(genesis);
-        downloader.update_sync_target(SyncTarget::Tip(B256::random()));
+        downloader.update_sync_target(B256::random());
 
         downloader.next_request_block_number = start;
 
@@ -1651,7 +1417,7 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(consensus));
         downloader.update_local_head(head.clone());
-        downloader.update_sync_target(SyncTarget::Tip(target.hash()));
+        downloader.update_sync_target(target.hash());
 
         let error = downloader.next().await.unwrap().unwrap_err();
 
@@ -1678,7 +1444,7 @@ mod tests {
             .request_limit(3)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1710,7 +1476,7 @@ mod tests {
             .request_limit(1)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1725,6 +1491,8 @@ mod tests {
         let headers = headers.unwrap();
         assert_eq!(headers, vec![p0]);
         assert_eq!(headers.capacity(), headers.len());
+        // Headers already returned still count as progress.
+        assert_eq!(downloader.sync_progress(), Some(headers[0].number));
 
         let headers = downloader.next().await.unwrap();
         let headers = headers.unwrap();
@@ -1737,6 +1505,39 @@ mod tests {
         assert_eq!(headers.capacity(), headers.len());
 
         assert!(downloader.next().await.is_none());
+    }
+
+    // Progress falls below the target as headers are validated, before any batch is returned, so
+    // a slow download is not taken for a stuck one.
+    #[reth_concurrency::test]
+    async fn reports_progress_before_the_first_batch() {
+        let p3 = SealedHeader::default();
+        let p2 = child_header(&p3);
+        let p1 = child_header(&p2);
+        let p0 = child_header(&p1);
+
+        // Without `p2` the download cannot reach the local head and return a batch.
+        let client = ChainTopClient { headers: vec![p0.clone(), p1.clone()] };
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .stream_batch_size(10)
+            .build(client, Arc::new(TestConsensus::default()));
+        downloader.update_local_head(p3);
+        downloader.update_sync_target(p0.hash());
+        assert_eq!(downloader.sync_progress(), None);
+
+        let progressed = timeout(
+            Duration::from_secs(10),
+            poll_fn(|cx| {
+                assert!(downloader.poll_next_unpin(cx).is_pending(), "no batch before the head");
+                if downloader.sync_progress() == Some(p1.number) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await;
+        assert!(progressed.is_ok(), "progress reaches the validated header below the target");
     }
 
     #[reth_concurrency::test]
@@ -1753,7 +1554,7 @@ mod tests {
             .request_limit(3)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         client
             .extend(vec![
@@ -1800,7 +1601,7 @@ mod tests {
             .max_concurrent_requests(1)
             .build(client.clone(), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3);
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p0]);
         assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p1]);
@@ -1817,7 +1618,7 @@ mod tests {
         let mut downloader = ReverseHeadersDownloaderBuilder::default()
             .build(client.clone(), Arc::new(TestConsensus::default()));
         downloader.local_head = Some(SealedHeader::default());
-        downloader.sync_target = Some(SyncTargetBlock::from_number(10));
+        downloader.sync_target = Some(target_at(10));
         downloader.next_chain_tip_block_number = 10;
 
         // a partial response that can't be validated yet is buffered, but the missing suffix must
@@ -1842,7 +1643,7 @@ mod tests {
             .max_buffered_responses(1)
             .build(client.clone(), Arc::new(TestConsensus::default()));
         downloader.local_head = Some(SealedHeader::default());
-        downloader.sync_target = Some(SyncTargetBlock::from_number(10));
+        downloader.sync_target = Some(target_at(10));
         downloader.next_chain_tip_block_number = 10;
 
         // a partial response that fills the buffer is buffered without requesting the missing
@@ -1881,7 +1682,7 @@ mod tests {
             .max_buffered_responses(2)
             .build(StallingHeadersClient { stalled_start: 30 }, Arc::new(TestConsensus::default()));
         downloader.local_head = Some(SealedHeader::default());
-        downloader.sync_target = Some(SyncTargetBlock::from_number(31));
+        downloader.sync_target = Some(target_at(31));
         downloader.next_request_block_number = 30;
         downloader.next_chain_tip_block_number = 30;
 
@@ -1914,7 +1715,7 @@ mod tests {
         downloader.update_local_head(chain[0].clone());
 
         // An old download toward the fork tip left validated headers and a full response buffer.
-        downloader.sync_target = Some(SyncTargetBlock::from_hash(fork[11].hash()));
+        downloader.sync_target = Some(fork[11].hash());
         downloader.queued_validated_headers = fork[8..].iter().rev().cloned().collect();
         for header in [&fork[7], &fork[5]] {
             downloader.buffered_responses.push(OrderedHeadersResponse {
@@ -1925,7 +1726,7 @@ mod tests {
             });
         }
 
-        downloader.update_sync_target(SyncTarget::Tip(chain[10].hash()));
+        downloader.update_sync_target(chain[10].hash());
         client.extend(chain[1..].iter().rev().map(|header| header.as_ref().clone())).await;
 
         let headers = downloader.next().await.unwrap().unwrap();

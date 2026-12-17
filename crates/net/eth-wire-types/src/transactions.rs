@@ -78,8 +78,8 @@ pub struct PooledTransactions<T = PooledTransaction>(
 
 impl<T: Decodable + InMemorySize> PooledTransactions<T> {
     /// Decodes the RLP list of transactions, stopping once the cumulative
-    /// [`InMemorySize`] of decoded transactions exceeds `memory_budget` bytes.
-    /// Any remaining transactions in the payload are skipped.
+    /// [`InMemorySize`] of decoded transactions, each charged at least its inline size, exceeds
+    /// `memory_budget` bytes. Any remaining transactions in the payload are skipped.
     pub fn decode_with_memory_budget(
         buf: &mut &[u8],
         memory_budget: usize,

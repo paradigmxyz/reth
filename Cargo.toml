@@ -62,6 +62,7 @@ members = [
     "crates/net/ecies/",
     "crates/net/eth-wire-types",
     "crates/net/eth-wire/",
+    "crates/net/kbucket/",
     "crates/net/nat/",
     "crates/net/network-api/",
     "crates/net/network-types/",
@@ -392,6 +393,7 @@ reth-lru = { path = "crates/lru" }
 reth-mdbx-sys = { path = "crates/storage/libmdbx-rs/mdbx-sys" }
 reth-metrics = { path = "crates/metrics" }
 reth-net-banlist = { path = "crates/net/banlist" }
+reth-net-kbucket = { path = "crates/net/kbucket" }
 reth-net-nat = { path = "crates/net/nat" }
 reth-network = { path = "crates/net/network" }
 reth-network-api = { path = "crates/net/network-api" }
@@ -454,9 +456,9 @@ evm2-inspectors = { version = "1.0.0", default-features = false }
 evm2-jit = { version = "1.0.0", default-features = false }
 
 # eth
-alloy-dyn-abi = "1.6.1"
-alloy-primitives = { version = "1.6.1", default-features = false, features = ["map-foldhash"] }
-alloy-sol-types = { version = "1.6.1", default-features = false }
+alloy-dyn-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["map-foldhash"] }
+alloy-sol-types = { version = "1.8.1", default-features = false }
 
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-eip2124 = { version = "0.2.0", default-features = false }
@@ -576,18 +578,12 @@ futures-util = { version = "0.3", default-features = false }
 hyper = "1.9"
 hyper-util = "0.1.5"
 pin-project = "1.1.12"
-# FIXME: rustls >=0.23.48 offers X25519MLKEM768 first, but it only prefers post-quantum key
-# exchange and falls back to classical groups. Revisit key share selection (and requiring PQ)
-# once https://github.com/rustls/rustls/pull/3498 lands.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 tower = "0.5"
 tower-http = "0.6"
 
 # p2p
-discv5 = { version = "0.12", default-features = false }
 if-addrs = "0.14"
-libp2p-identity = { version = "0.3", default-features = false }
-multiaddr = { version = "0.19", default-features = false }
 
 # rpc
 jsonrpsee = { path = "crates/rpc/jsonrpsee/jsonrpsee" }
@@ -611,6 +607,7 @@ toml = "0.9"
 
 # rocksdb
 rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
+rocksdb-dst = { package = "rocksdb", git = "https://github.com/paradigmxyz/rust-rocksdb", rev = "8ce1adc5994df1838d17ae5472997f808648405d", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 
 # otlp obs
 opentelemetry_sdk = "0.32"
@@ -638,14 +635,15 @@ ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
 
 # allocators
-jemalloc_pprof = { version = "0.8", default-features = false }
-tikv-jemalloc-ctl = "0.6"
-tikv-jemalloc-sys = "0.6"
-tikv-jemallocator = "0.6"
+jemalloc_pprof = { version = "0.9", default-features = false }
+tikv-jemalloc-ctl = "0.7"
+tikv-jemalloc-sys = "0.7"
+tikv-jemallocator = "0.7"
 tracy-client = { version = "0.18.0", features = ["demangle"] }
 snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
 aes = { version = "0.9", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"

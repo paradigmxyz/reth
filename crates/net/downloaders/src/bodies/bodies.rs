@@ -178,21 +178,15 @@ where
 
     /// Clear all download related data.
     ///
-    /// Should be invoked upon encountering fatal error.
+    /// Used when a download fails or the stage unwinds.
     fn clear(&mut self) {
         self.download_range = RangeInclusive::new(1, 0);
         self.latest_queued_block_number.take();
+        // The request queue also resets the shared download gauges.
         self.in_progress_queue.clear();
         self.queued_bodies = Vec::new();
         self.buffered_responses = BinaryHeap::new();
         self.buffered_blocks_size_bytes = 0;
-
-        // reset metrics
-        self.metrics.in_flight_requests.set(0.);
-        self.metrics.buffered_responses.set(0.);
-        self.metrics.buffered_blocks.set(0.);
-        self.metrics.buffered_blocks_size_bytes.set(0.);
-        self.metrics.queued_blocks.set(0.);
     }
 
     /// Queues bodies and sets the latest queued block number
@@ -347,6 +341,10 @@ where
         self.clear();
         self.download_range = range;
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.clear();
     }
 }
 
