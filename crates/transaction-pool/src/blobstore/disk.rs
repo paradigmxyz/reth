@@ -9,7 +9,9 @@ use crate::{
     traits::EthPoolTransaction,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
+    eip4844::{
+        env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48,
+    },
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
     eip7840::BlobParams,
     merge::EPOCH_SLOTS,
@@ -597,6 +599,14 @@ impl BlobStore for DiskFileBlobStore {
 
     fn blobs_len(&self) -> usize {
         self.inner.size_tracker.blobs_len()
+    }
+
+    fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.inner.rebuilt.set_kzg_settings(settings)
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
     }
 }
 

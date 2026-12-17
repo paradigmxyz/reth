@@ -10692,6 +10692,7 @@ dependencies = [
  "assert_matches",
  "auto_impl",
  "bitflags 2.13.2",
+ "blst",
  "codspeed-criterion-compat",
  "evm2",
  "futures",
