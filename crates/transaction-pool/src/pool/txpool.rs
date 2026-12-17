@@ -823,17 +823,21 @@ impl<T: TransactionOrdering> TxPool<T> {
         // Update removed transactions metric
         self.metrics.removed_transactions.increment(removed_txs_count);
 
-        // Gas limits are not observable during verification.
-        let discarded = if block_info.block_gas_limit < self.all_transactions.block_gas_limit {
+        // GASLIMIT is banned in the validation prefix. Only the EVM's block fit check changes.
+        let discarded = if block_info.block_gas_limit < self.all_transactions.block_gas_limit &&
+            let Some(context) = &self.frame_validation_context
+        {
             let oversized = self
                 .all_transactions
                 .frame_reservations
                 .hashes()
-                .filter(|hash| {
-                    self.all_transactions.by_hash.get(hash).is_some_and(|tx| {
-                        let (execution, state) = tx.transaction.gas_reservations();
-                        execution.max(state) > block_info.block_gas_limit
-                    })
+                .filter_map(|hash| {
+                    let tx = self.all_transactions.by_hash.get(&hash)?;
+                    let frame = tx.transaction.frame_transaction()?;
+                    let fits = FrameGas::calculate(frame, &context.version).is_ok_and(|gas| {
+                        gas.execution.max(gas.state) <= block_info.block_gas_limit
+                    });
+                    (!fits).then_some(hash)
                 })
                 .collect();
             self.remove_transactions(oversized)

@@ -2841,14 +2841,18 @@ mod tests {
         let retained = pool.get(unaffected.hash()).unwrap();
         let gas_limit = 50_000;
         let mut gas_checks = Vec::new();
-        for (sender, execution, state, keep) in
-            [(3, gas_limit - 1, 0, false), (4, 0, gas_limit + 1, false), (5, 0, gas_limit, true)]
-        {
+        for (sender, execution, state, data_len, keep) in [
+            (3, gas_limit - 1, 0, 0, false),
+            (4, 0, gas_limit + 1, 0, false),
+            (5, 0, gas_limit, 0, true),
+            (6, 0, 0, 600, false), // Only the calldata floor exceeds the limit.
+        ] {
             let template =
                 frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(sender), 0);
             let mut frame = template.frame_transaction().unwrap().clone();
             frame.frames[0].limits.execution = execution;
             frame.frames[0].limits.state = state;
+            frame.frames[0].data = vec![0; data_len].into();
             let mut transaction = EthPooledTransaction::new(
                 Recovered::new_unchecked(
                     TransactionSigned::Eip8141(frame.seal_slow()),
