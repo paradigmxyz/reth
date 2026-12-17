@@ -17,9 +17,9 @@ use alloy_primitives::B256;
 use alloy_rpc_types_engine::ForkchoiceState;
 use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{NodePrimitives, SealedHeader};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BalProvider, BlockHashReader, BlockReader, ChangeSetReader, DatabaseProviderFactory,
     HeaderProvider, PruneCheckpointReader, StageCheckpointReader, StateProviderFactory,
@@ -623,9 +623,26 @@ where
         Ok(None)
     }
 
-    /// Rejects the buffered children of `parent` that do not validate against it, after a range
-    /// download found `parent` at a number they do not imply.
-    pub(super) fn on_start_number_mismatch(&mut self, parent: SealedHeader<N::BlockHeader>) {
+    /// Rejects the children of `parent` that do not validate against it, after a range download
+    /// found `parent` at a number they do not imply.
+    pub(super) fn on_start_number_mismatch(
+        &mut self,
+        mismatch: StartNumberMismatch<N::BlockHeader>,
+    ) {
+        let StartNumberMismatch { header: parent, descendants } = mismatch;
+        // Past the start header the child was downloaded, not buffered. Marking it and the
+        // headers above it invalid rejects the buffered block that requested the range.
+        if let Some((child, above)) = descendants.split_last() {
+            if self.consensus.validate_header_against_parent(child, &parent).is_err() {
+                let invalid = child.block_with_parent();
+                self.state.invalid_headers.insert(invalid);
+                for header in above {
+                    self.state.invalid_headers.insert_with_invalid_ancestor(header.hash(), invalid);
+                }
+            }
+            return
+        }
+
         let children = self
             .state
             .buffer
