@@ -412,6 +412,34 @@ impl<N: NodePrimitives> Chain<N> {
 
         Ok(())
     }
+
+    /// Splits the chain into the blocks below `at` and the blocks from `at` onwards.
+    ///
+    /// Either side is `None` when it would be empty.
+    pub fn split_at(self, at: BlockNumber) -> (Option<Self>, Option<Self>) {
+        if at <= self.first().number() {
+            return (None, Some(self))
+        }
+        if at > self.tip().number() {
+            return (Some(self), None)
+        }
+
+        let Self { mut blocks, execution_outcome, mut trie_data, mut bals } = self;
+        let (lower_outcome, higher_outcome) = execution_outcome.split_at(at);
+        let higher = Self {
+            blocks: blocks.split_off(&at),
+            execution_outcome: higher_outcome,
+            trie_data: trie_data.split_off(&at),
+            bals: bals.split_off(&at),
+        };
+        let lower = lower_outcome.map(|execution_outcome| Self {
+            blocks,
+            execution_outcome,
+            trie_data,
+            bals,
+        });
+        (lower, Some(higher))
+    }
 }
 
 /// Wrapper type for `blocks` display in `Chain`
@@ -841,6 +869,15 @@ mod tests {
         );
         // state at unknown block
         assert_eq!(chain.execution_outcome_at_block(100), None);
+
+        let (lower, higher) = chain.clone().split_at(2);
+        let (lower, higher) = (lower.unwrap(), higher.unwrap());
+        assert_eq!((lower.range(), higher.range()), (1..=1, 2..=2));
+        assert_eq!(lower.execution_outcome, chain.execution_outcome_at_block(1).unwrap());
+        assert_eq!(higher.execution_outcome.first_block(), 2);
+        assert_eq!(higher.execution_outcome.receipts().len(), 1);
+        assert_eq!(chain.clone().split_at(1), (None, Some(chain.clone())));
+        assert_eq!(chain.clone().split_at(3), (Some(chain), None));
     }
 
     #[test]
