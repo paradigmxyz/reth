@@ -2413,6 +2413,31 @@ fn test_on_new_payload_invalid_ancestor() {
     );
 }
 
+#[reth_concurrency::test]
+fn test_invalid_header_resubmission() {
+    let config = TreeConfig::default().with_invalid_header_hit_eviction_threshold(2);
+    let mut harness = TestHarness::with_config(MAINNET.clone(), config)
+        .with_backfill_state(BackfillSyncState::Active);
+    let block = TestBlockFactory::new(MAINNET.as_ref().clone())
+        .create_invalid_execution_block(MAINNET.genesis_hash());
+    let gas_error = ConsensusError::HeaderGasUsedExceedsGasLimit {
+        gas_used: block.header().gas_used,
+        gas_limit: block.header().gas_limit,
+    };
+    let payload = EthPayloadTypes::block_to_payload(block, None);
+    let mut submit = || harness.tree.on_new_payload(payload.clone()).unwrap().outcome.status;
+
+    let invalid = PayloadStatusEnum::Invalid { validation_error: gas_error.to_string() };
+    assert_eq!(submit(), invalid);
+    assert_eq!(
+        submit(),
+        PayloadStatusEnum::Invalid {
+            validation_error: PayloadValidationError::LinksToRejectedPayload.to_string(),
+        }
+    );
+    assert_eq!(submit(), invalid);
+}
+
 /// Test that confirms payloads received during backfill sync are buffered and reported as syncing
 #[reth_concurrency::test]
 fn test_on_new_payload_backfill_buffering() {
