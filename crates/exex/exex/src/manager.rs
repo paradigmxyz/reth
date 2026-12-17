@@ -383,6 +383,81 @@ where
     fn can_push_notification(&self) -> bool {
         self.queued_notifications.is_empty() && self.buffer.len() < self.max_capacity
     }
+
+    /// Removes all processed notifications with ID `< min_id` from the buffer.
+    ///
+    /// Normally [`Self::push_notification`] assigns consecutive ascending IDs so processed entries
+    /// form a contiguous prefix of `self.buffer`. If `next_id` ever wraps past `usize::MAX` in
+    /// release mode while `len >= 2`, either `back_id < front_id` or both
+    /// `[front_id..=usize::MAX]` and `[front_id..=back_id]` survived earlier `id >= min_id`
+    /// checks, forcing `len >= (back_id - front_id) + 2` (so `back_id - front_id < len - 1`).
+    /// Therefore `back_id.checked_sub(front_id).is_some_and(|span| span >= len - 1)` guarantees
+    /// zero rollover and strict ascending order `id_0 < id_1 < ... < id_{len - 1}` without adding
+    /// any struct fields.
+    #[inline]
+    fn retire_processed_prefix(&mut self, min_id: usize) {
+        Self::retire_processed_prefix_buffer(&mut self.buffer, min_id);
+        self.min_id = min_id;
+    }
+
+    /// Retires processed notifications directly on `buffer` so out-of-line helpers borrow only
+    /// `VecDeque` (preserving non-aliasing with all other [`ExExManager`] fields in
+    /// `Future::poll`).
+    #[inline]
+    fn retire_processed_prefix_buffer(
+        buffer: &mut VecDeque<(usize, ExExNotification<N>)>,
+        min_id: usize,
+    ) {
+        let Some(&(front_id, _)) = buffer.front() else {
+            return;
+        };
+        let len = buffer.len();
+        if front_id < min_id {
+            if len == 1 {
+                #[allow(clippy::manual_clear)]
+                buffer.truncate(0);
+            } else if let Some(&(back_id, _)) = buffer.back() {
+                if back_id.checked_sub(front_id).is_none_or(|span| span < len - 1) {
+                    Self::retire_processed_prefix_rollover(buffer, min_id);
+                } else if back_id < min_id {
+                    // Use `truncate(0)` directly instead of `clear()` so small full drains
+                    // match `VecDeque::retain`'s drop path without an extra `head = 0` store.
+                    #[allow(clippy::manual_clear)]
+                    buffer.truncate(0);
+                } else {
+                    Self::retire_processed_prefix_partial(buffer, min_id);
+                }
+            }
+        } else if len > 1 &&
+            let Some(&(back_id, _)) = buffer.back() &&
+            back_id.checked_sub(front_id).is_none_or(|span| span < len - 1)
+        {
+            Self::retire_processed_prefix_rollover(buffer, min_id);
+        }
+    }
+
+    #[inline(never)]
+    fn retire_processed_prefix_partial(
+        buffer: &mut VecDeque<(usize, ExExNotification<N>)>,
+        min_id: usize,
+    ) {
+        while let Some(&(id, _)) = buffer.front() {
+            if id < min_id {
+                buffer.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retire_processed_prefix_rollover(
+        buffer: &mut VecDeque<(usize, ExExNotification<N>)>,
+        min_id: usize,
+    ) {
+        buffer.retain(|&(id, _)| id >= min_id);
+    }
 }
 
 impl<P, N> ExExManager<P, N>
@@ -612,8 +687,7 @@ where
 
         // Remove processed buffered notifications
         debug!(target: "exex::manager", %min_id, "Updating lowest notification id in buffer");
-        this.buffer.retain(|&(id, _)| id >= min_id);
-        this.min_id = min_id;
+        this.retire_processed_prefix(min_id);
 
         // Update capacity
         this.update_capacity();
@@ -2505,5 +2579,287 @@ mod tests {
         })
         .await??;
         Ok(())
+    }
+
+    #[test]
+    fn test_prefix_buffer_retirement_physically_wrapped_edge_cases() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp_dir.path()).unwrap();
+        let evm_config = EthEvmConfig::mainnet();
+
+        let make_notif = |num: u64| {
+            let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+            block.set_hash(B256::from(alloy_primitives::U256::from(num)));
+            block.set_block_number(num);
+            ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new(vec![block], Default::default(), Default::default())),
+            }
+        };
+
+        // Test physically wrapped VecDeque (`!s1.is_empty() && !s2.is_empty()` for all n >= 2)
+        // across k=0, k=1, k=N/2, k=N, min_id=0, min_id=usize::MAX, and gapped monotonic IDs.
+        for &(max_cap, n, k, stride, min_id_override) in &[
+            (32usize, 0usize, 0usize, 1usize, None),
+            (32, 1, 0, 1, None),
+            (32, 1, 1, 1, None),
+            (32, 2, 0, 1, None),
+            (32, 2, 1, 1, None),
+            (32, 2, 2, 1, None),
+            (32, 8, 0, 1, None),
+            (32, 8, 1, 1, None),
+            (32, 8, 4, 1, None),
+            (32, 8, 8, 1, None),
+            (32, 8, 0, 1, Some(0)),
+            (32, 24, 0, 1, None),
+            (32, 24, 1, 1, None),
+            (32, 24, 12, 1, None),
+            (32, 24, 24, 1, None),
+            (32, 32, 0, 1, None),
+            (32, 32, 1, 1, None),
+            (32, 32, 16, 1, None),
+            (32, 32, 32, 1, None),
+            (32, 32, 16, 3, None),
+            (32, 32, 16, 3, Some(100 + 16 * 3 - 1)),
+            (64, 64, 64, 1, Some(usize::MAX)),
+        ] {
+            let (h_ref, _, _n_ref) = ExExHandle::new(
+                "test_exex".to_string(),
+                Default::default(),
+                (),
+                evm_config.clone(),
+                wal.handle(),
+            );
+            let (h_new, _, _n_new) = ExExHandle::new(
+                "test_exex".to_string(),
+                Default::default(),
+                (),
+                evm_config.clone(),
+                wal.handle(),
+            );
+            let mut mgr_ref = ExExManager::new(
+                (),
+                vec![h_ref],
+                max_cap,
+                wal.clone(),
+                empty_finalized_header_stream(),
+            );
+            let mut mgr_new = ExExManager::new(
+                (),
+                vec![h_new],
+                max_cap,
+                wal.clone(),
+                empty_finalized_header_stream(),
+            );
+            let start_id = 100usize;
+            for mgr in [&mut mgr_ref, &mut mgr_new] {
+                let cap = mgr.buffer.capacity();
+                assert!(cap >= n, "VecDeque capacity {cap} < n {n}");
+                if n >= 2 {
+                    // Advance `head` to `cap - n/2` so pushing `n` items splits across both halves
+                    // of the ring buffer (`!s1.is_empty() && !s2.is_empty()`).
+                    let wrap = cap - (n / 2).max(1);
+                    let dummy = make_notif(0);
+                    for i in 0..wrap {
+                        mgr.buffer.push_back((i, dummy.clone()));
+                        mgr.buffer.pop_front();
+                    }
+                }
+                for i in 0..n {
+                    mgr.buffer.push_back((start_id + i * stride, make_notif((i + 1) as u64)));
+                }
+                if n >= 2 {
+                    let (s1, s2) = mgr.buffer.as_slices();
+                    assert!(
+                        !s1.is_empty() && !s2.is_empty(),
+                        "expected physically wrapped VecDeque for max_cap={max_cap}, n={n}, cap={cap}"
+                    );
+                }
+                mgr.min_id = start_id;
+                mgr.next_id = start_id + n * stride;
+            }
+            let min_id = min_id_override.unwrap_or(start_id + k * stride);
+            mgr_ref.buffer.retain(|&(id, _)| id >= min_id);
+            mgr_ref.min_id = min_id;
+            mgr_new.retire_processed_prefix(min_id);
+            assert_eq!(mgr_ref.min_id, mgr_new.min_id);
+            assert_eq!(mgr_ref.buffer, mgr_new.buffer);
+        }
+    }
+
+    #[test]
+    fn test_prefix_buffer_retirement_rollover_parity() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal = Wal::<EthPrimitives>::new(temp_dir.path()).unwrap();
+
+        let make_notif = |num: u64| {
+            let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+            block.set_hash(B256::from(alloy_primitives::U256::from(num)));
+            block.set_block_number(num);
+            ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new(vec![block], Default::default(), Default::default())),
+            }
+        };
+
+        let check_case = |ids: &[usize], min_id: usize, force_wrap: bool| {
+            let cap = ids.len().max(4).next_power_of_two();
+            let mut mgr_ref =
+                ExExManager::new((), Vec::new(), cap, wal.clone(), empty_finalized_header_stream());
+            let mut mgr_new =
+                ExExManager::new((), Vec::new(), cap, wal.clone(), empty_finalized_header_stream());
+            for mgr in [&mut mgr_ref, &mut mgr_new] {
+                if force_wrap && ids.len() >= 2 {
+                    let buf_cap = mgr.buffer.capacity();
+                    let wrap = buf_cap - (ids.len() / 2).max(1);
+                    let dummy = make_notif(0);
+                    for i in 0..wrap {
+                        mgr.buffer.push_back((i, dummy.clone()));
+                        mgr.buffer.pop_front();
+                    }
+                }
+                for (idx, &id) in ids.iter().enumerate() {
+                    mgr.buffer.push_back((id, make_notif((idx + 1) as u64)));
+                }
+                if force_wrap && ids.len() >= 2 {
+                    let (s1, s2) = mgr.buffer.as_slices();
+                    assert!(!s1.is_empty() && !s2.is_empty());
+                }
+            }
+            mgr_ref.buffer.retain(|&(id, _)| id >= min_id);
+            mgr_ref.min_id = min_id;
+            mgr_new.retire_processed_prefix(min_id);
+            assert_eq!(mgr_ref.min_id, mgr_new.min_id, "ids={ids:?} min_id={min_id}");
+            assert_eq!(mgr_ref.buffer, mgr_new.buffer, "ids={ids:?} min_id={min_id}");
+        };
+
+        // Explicit rollover counterexamples (unwrapped and physically wrapped)
+        for &wrap in &[false, true] {
+            for &min_id in &[0usize, 1, 2, usize::MAX - 2, usize::MAX - 1, usize::MAX] {
+                check_case(&[usize::MAX], min_id, wrap);
+                check_case(&[0], min_id, wrap);
+                check_case(&[usize::MAX, 0], min_id, wrap);
+                check_case(&[usize::MAX - 1, usize::MAX, 0, 1], min_id, wrap);
+                check_case(&[usize::MAX, usize::MAX - 1, usize::MAX], min_id, wrap);
+                check_case(&[usize::MAX - 2, usize::MAX - 1, usize::MAX, 0, 1, 2], min_id, wrap);
+            }
+        }
+
+        // Deterministic state-machine rollover fuzz around `usize::MAX - 4` across capacities.
+        // Uses wrapping `next_id` increments and arbitrary `min_id` thresholds, asserting exact
+        // step-by-step parity with `VecDeque::retain(|&(id, _)| id >= min_id)`.
+        let thresholds = [
+            0usize,
+            1,
+            2,
+            3,
+            4,
+            usize::MAX - 5,
+            usize::MAX - 4,
+            usize::MAX - 3,
+            usize::MAX - 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for &cap in &[4usize, 8, 16, 32] {
+            let mut mgr_ref =
+                ExExManager::new((), Vec::new(), cap, wal.clone(), empty_finalized_header_stream());
+            let mut mgr_new =
+                ExExManager::new((), Vec::new(), cap, wal.clone(), empty_finalized_header_stream());
+            let mut next_id = usize::MAX - 4;
+            let mut seq = 1u64;
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (cap as u64);
+            for _ in 0..2_000 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                if (rng & 3) != 0 && mgr_ref.buffer.len() < cap {
+                    let notif = make_notif(seq);
+                    seq += 1;
+                    mgr_ref.buffer.push_back((next_id, notif.clone()));
+                    mgr_new.buffer.push_back((next_id, notif));
+                    next_id = next_id.wrapping_add(1);
+                } else {
+                    let min_id = thresholds[(rng as usize) % thresholds.len()];
+                    mgr_ref.buffer.retain(|&(id, _)| id >= min_id);
+                    mgr_ref.min_id = min_id;
+                    mgr_new.retire_processed_prefix(min_id);
+                    assert_eq!(mgr_ref.min_id, mgr_new.min_id);
+                    assert_eq!(mgr_ref.buffer, mgr_new.buffer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_prefix_buffer_retirement_public_poll_physical_wrap() {
+        use futures::Stream;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp_dir.path()).unwrap();
+        let provider = MockEthProvider::default();
+        let evm_config = EthEvmConfig::mainnet();
+        let (handle, _events, mut notifications) = ExExHandle::new(
+            "wrap_exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            evm_config,
+            wal.handle(),
+        );
+        let max_cap = 16usize;
+        let mut manager =
+            ExExManager::new(provider, vec![handle], max_cap, wal, empty_finalized_header_stream());
+        let mgr_handle = manager.handle();
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+
+        let make_notif = |num: u64| {
+            let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+            block.set_hash(B256::from(alloy_primitives::U256::from(num)));
+            block.set_block_number(num);
+            ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new(vec![block], Default::default(), Default::default())),
+            }
+        };
+
+        // Fill buffer and retire more than half via public poll + stream receive so `head`
+        // advances past the midpoint of the ring buffer, then push a second batch to prove
+        // physical wrap (`!s1.is_empty() && !s2.is_empty()`).
+        let mut expected = Vec::new();
+        for i in 1..=12u64 {
+            let n = make_notif(i);
+            expected.push(n.clone());
+            mgr_handle.send(ExExNotificationSource::Pipeline, n).unwrap();
+        }
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            if let Poll::Ready(Some(Ok(n))) = Pin::new(&mut notifications).poll_next(&mut cx) {
+                received.push(n);
+            }
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+        }
+
+        let buf_cap = manager.buffer.capacity();
+        for i in 13..=(12 + buf_cap as u64 - 2) {
+            let n = make_notif(i);
+            expected.push(n.clone());
+            mgr_handle.send(ExExNotificationSource::Pipeline, n).unwrap();
+        }
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+
+        let (s1, s2) = manager.buffer.as_slices();
+        assert!(
+            !s1.is_empty() && !s2.is_empty(),
+            "public poll lifecycle should physically wrap VecDeque (len={}, cap={buf_cap})",
+            manager.buffer.len()
+        );
+
+        while received.len() < expected.len() {
+            if let Poll::Ready(Some(Ok(n))) = Pin::new(&mut notifications).poll_next(&mut cx) {
+                received.push(n);
+            }
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+        }
+        assert_eq!(received, expected);
+        assert_eq!(mgr_handle.capacity(), max_cap);
     }
 }
