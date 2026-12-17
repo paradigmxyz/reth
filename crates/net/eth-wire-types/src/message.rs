@@ -296,8 +296,9 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for ProtocolBroadcastMes
 /// The `eth/71` ([EIP-8159](https://eips.ethereum.org/EIPS/eip-8159)) draft extends eth/70 with
 /// block access list request/response messages.
 ///
-/// The `eth/72` ([EIP-8070](https://eips.ethereum.org/EIPS/eip-8070)) adds a cell mask to
-/// transaction announcements and cell requests.
+/// The `eth/72` ([EIP-8070](https://eips.ethereum.org/EIPS/eip-8070)) adds a `cell_mask` to
+/// `NewPooledTransactionHashes`, sends blob transactions in `PooledTransactions` without their
+/// blobs, and adds `GetCells` and `Cells` to fetch blob cells by mask.
 ///
 /// The `eth/73` ([EIP-8408](https://eips.ethereum.org/EIPS/eip-8408)) adds indexed cell requests
 /// and responses.
