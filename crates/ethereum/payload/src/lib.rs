@@ -515,6 +515,13 @@ where
         "sealed built block"
     );
 
+    if is_osaka && block.rlp_length() > MAX_RLP_BLOCK_SIZE {
+        return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
+            rlp_length: block.rlp_length(),
+            max_rlp_length: MAX_RLP_BLOCK_SIZE,
+        }));
+    }
+
     if let Some(bal) = &block_access_list &&
         let Err(error) = bal.as_bal().validate_gas_limit(gas_limit)
     {
@@ -555,13 +562,6 @@ where
             ),
             retry_transactions,
         )
-    }
-
-    if is_osaka && block.rlp_length() > MAX_RLP_BLOCK_SIZE {
-        return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
-            rlp_length: block.rlp_length(),
-            max_rlp_length: MAX_RLP_BLOCK_SIZE,
-        }));
     }
 
     let requests = chain_spec
@@ -777,6 +777,7 @@ mod tests {
         let evm_config = EthEvmConfig::new(Arc::new(chain_spec));
         let builder_config =
             EthereumBuilderConfig::new().with_gas_limit(GAS_LIMIT).with_skip_state_root(true);
+        let mut full_block_rlp_length = 0;
         for (queued, expected_transactions) in [(0, 4), (1_000, 2)] {
             client.add_account(
                 VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
@@ -786,12 +787,12 @@ mod tests {
                     )))
                     .extend_storage([(U256::from(3).into(), U256::from(queued))]),
             );
-            let build = |best_payload| {
+            let build = |best_payload, builder_config| {
                 default_ethereum_payload(
                     evm_config.clone(),
                     client.clone(),
                     pool.clone(),
-                    builder_config.clone(),
+                    builder_config,
                     BuildArguments::new(
                         Default::default(),
                         None,
@@ -803,19 +804,35 @@ mod tests {
                     |attributes| pool.best_transactions_with_attributes(attributes),
                 )
             };
-            let payload = build(None).unwrap().into_payload().unwrap();
+            let payload = build(None, builder_config.clone()).unwrap().into_payload().unwrap();
             let bal = decode_exact::<Bal>(payload.block_access_list().unwrap()).unwrap();
             assert_eq!(bal.validate_gas_limit(GAS_LIMIT), Ok(()));
             assert_eq!(payload.block().body().transactions.len(), expected_transactions);
-            if queued != 0 {
+            if queued == 0 {
+                full_block_rlp_length = payload.block().rlp_length();
+            } else {
                 assert_eq!(
                     payload.requests().unwrap().iter().map(|request| request.len()).sum::<usize>(),
                     1 + queued * 140,
                 );
                 assert!(matches!(
-                    build(Some(payload.clone())).unwrap(),
+                    build(Some(payload.clone()), builder_config.clone()).unwrap(),
                     BuildOutcome::Aborted { fees, .. } if fees == payload.fees(),
                 ));
+                let extra_data =
+                    Bytes::from(vec![0; MAX_RLP_BLOCK_SIZE - full_block_rlp_length + 1]);
+                let Err(PayloadBuilderError::Other(error)) =
+                    build(None, builder_config.clone().with_extra_data(extra_data))
+                else {
+                    panic!("expected block size error before BAL retry")
+                };
+                let Some(ConsensusError::BlockTooLarge { rlp_length, max_rlp_length }) =
+                    error.downcast_ref::<ConsensusError>()
+                else {
+                    panic!("expected block size consensus error")
+                };
+                assert!(*rlp_length > MAX_RLP_BLOCK_SIZE);
+                assert_eq!(*max_rlp_length, MAX_RLP_BLOCK_SIZE);
             }
         }
 
