@@ -661,16 +661,18 @@ impl ComputedCells {
             Some(cells) => cells,
             None => self.compute(tx, sidecar)?,
         };
+        // A blob without all of its cells or proofs is skipped, as alloy does.
         Ok(matches
             .into_iter()
-            .map(|(idx, blob)| {
+            .filter_map(|(idx, blob)| {
                 let range = blob * CELLS_PER_EXT_BLOB..(blob + 1) * CELLS_PER_EXT_BLOB;
-                let (cells, proofs) = (&cells[range.clone()], &sidecar.cell_proofs[range]);
+                let cells = cells.get(range.clone())?;
+                let proofs = sidecar.cell_proofs.get(range)?;
                 let found = BlobCellsAndProofsV1 {
                     blob_cells: cell_mask.selected_indices().map(|i| Some(cells[i])).collect(),
                     proofs: cell_mask.selected_indices().map(|i| Some(proofs[i])).collect(),
                 };
-                (idx, found)
+                Some((idx, found))
             })
             .collect())
     }
@@ -926,6 +928,21 @@ mod tests {
         let cache = computed.cache.lock();
         assert!(cache.cells.is_empty());
         assert_eq!(cache.size, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn computed_cells_skip_blobs_without_every_proof() {
+        let (full, all) = fixture();
+        let computed = ComputedCells::default();
+        let tx = B256::random();
+        computed.insert(tx, all.cells().into());
+        // The second blob lacks its last proof, so only the first is served.
+        let mut short = full.clone();
+        short.cell_proofs.pop();
+        let hashes = short.versioned_hashes().collect::<Vec<_>>();
+        let parity = BlobCellMask::from_bits(1 << 100);
+        let found = computed.match_versioned_hashes(tx, &short, &hashes, parity).unwrap();
+        assert_eq!(found.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), vec![0]);
     }
 
     #[reth_concurrency::test]
