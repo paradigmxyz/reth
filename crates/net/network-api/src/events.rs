@@ -329,9 +329,9 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
     #[inline]
     pub fn is_supported_by_eth_version(&self, version: EthVersion) -> bool {
         match self {
+            Self::GetNodeData { .. } => version < EthVersion::Eth67,
             // The reply is decoded by the negotiated version, so each receipts request can only be
             // answered on the versions that produce its response type.
-            Self::GetNodeData { .. } => version < EthVersion::Eth67,
             Self::GetReceipts { .. } => version < EthVersion::Eth69,
             Self::GetReceipts69 { .. } => version == EthVersion::Eth69,
             Self::GetReceipts70 { .. } => version >= EthVersion::Eth70,
