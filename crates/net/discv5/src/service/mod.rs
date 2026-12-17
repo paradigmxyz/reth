@@ -87,10 +87,11 @@ pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
-/// Maximum number of provoked proof pings in flight. A proof ping lets a node that is not a
-/// connected member prove its endpoint, and it is provoked if the node made us send it, by
-/// contacting us or by answering from its other socket. Nodes beyond the cap are not pinged, so
-/// that a flood of handshakes leaves the request slots to lookups and table pings.
+/// Maximum number of provoked proof pings in flight. A proof ping lets a node prove the socket
+/// requests to it go to, so that it can enter the table or, as a member with a newer record, move
+/// to that socket. It is provoked if the node made us send it, by contacting us or by answering
+/// from its other socket. Nodes beyond the cap are not pinged, so that a flood of handshakes
+/// leaves the request slots to lookups and table pings.
 pub(crate) const MAX_PROOF_PINGS: usize = 64;
 
 /// Maximum number of provoked proof pings in flight for nodes of one subnet, see [`subnet`],
@@ -965,36 +966,53 @@ impl Service {
 
     /// Inserts or marks connected a node that answered our request, if its record advertises
     /// the socket it answered from and requests go to that socket. A node that answered from
-    /// another socket its record advertises is pinged on the socket requests go to instead, unless
-    /// it is a member the table contacts on the socket it answered from, which is marked
-    /// connected. Nothing to do for a node that is a connected member already. `origin` is why the
-    /// answered request was sent.
+    /// another socket its record advertises is pinged on the socket requests go to instead. A
+    /// member the table contacts on the socket it answered from is marked connected, and pinged
+    /// on the other socket only if the session holds a newer record of it than the table. Nothing
+    /// to do for a connected member whose table record is as new as the session's: only a newer
+    /// record replaces the table's, once the member answered from the socket requests to that
+    /// record go to. `origin` is why the answered request was sent.
     fn on_proven(&mut self, now: Instant, key: PeerKey, origin: Origin) {
-        if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
-            return
-        }
         let Some(peer) = self.sessions.peek(&key) else { return };
         let Some(enr) = peer.enr.as_ref().filter(|enr| self.ip_mode.advertises(enr, key.1)) else {
             return
         };
+        let k = kbucket_key(key.0);
+        // Whether the node is a connected member, and whether the table holds an older record of
+        // it than this session, e.g. because the newer one prefers another socket than the one it
+        // arrived on.
+        let (connected, outdated) = self
+            .shared
+            .kbuckets
+            .read()
+            .get_bucket(&k)
+            .and_then(|bucket| bucket.get(&k))
+            .map_or((false, false), |node| {
+                (node.status.is_connected(), node.value.seq() < enr.seq())
+            });
+        if connected && !outdated {
+            return
+        }
         if self.ip_mode.get_contactable_addr(enr) != Some(key.1) {
             // A member the table contacts on this socket is alive, whatever socket a newer record
             // of it prefers.
-            if self.set_table_state(key, ConnectionState::Connected) {
-                self.schedule_ping(now, key.0);
-                return
-            }
-            // The node answered from its other advertised socket. The table holds a node only
-            // once it answered from the socket requests go to, so it enters when it answers there.
-            // It stays an incoming node if it contacted us, on this session or before the ping it
-            // answered.
-            if let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone()) {
+            let in_table = self.set_table_state(key, ConnectionState::Connected);
+            // Any other node answered from its other advertised socket. The table holds a node
+            // only once it answered from the socket requests go to, so it enters when it answers
+            // there, and a member with a newer record moves there. It stays an incoming node if
+            // it contacted us, on this session or before the ping it answered.
+            if (!in_table || outdated) &&
+                let Some(contact) = Contact::from_enr(self.ip_mode, enr.clone())
+            {
                 self.start_proof_ping(
                     now,
                     contact,
                     (origin != Origin::RecordRequest).then_some(key.1.ip()),
                     origin == Origin::Incoming || peer.direction == ConnectionDirection::Incoming,
                 );
+            }
+            if in_table {
+                self.schedule_ping(now, key.0);
             }
             return
         }
@@ -1003,7 +1021,6 @@ impl Service {
         // session that ping ended up on.
         let mut direction =
             if origin == Origin::Incoming { ConnectionDirection::Incoming } else { peer.direction };
-        let k = kbucket_key(key.0);
         let mut kbuckets = self.shared.kbuckets.write();
         // A ban is recorded before it clears the table, so a node banned while its response was on
         // the way is either refused here or removed by the ban.
@@ -1142,7 +1159,9 @@ impl Service {
     ///
     /// The table record of a member is replaced only by a record that advertises the socket of the
     /// session it arrived on, so a member cannot move to an address it did not answer from, e.g. to
-    /// leave a full subnet. Any other record leaves the member and its proven record untouched.
+    /// leave a full subnet. Any other record leaves the member and its proven record untouched
+    /// until the member answers from the socket requests to that record go to, see
+    /// [`Self::on_proven`].
     fn update_peer_enr(&mut self, now: Instant, key: PeerKey, enr: Enr<SecretKey>) {
         if let Some(peer) = live_peer(&mut self.sessions, &self.shared.active_sessions, &key, now) &&
             peer.enr.as_ref().is_none_or(|known| known.seq() < enr.seq())
@@ -1469,10 +1488,11 @@ impl Service {
         }
     }
 
-    /// Pings a node that is not a connected member so that it can prove the socket requests to
-    /// it go to. Skipped if a request to that socket is pending, since its answer proves the node
-    /// as well. `provoked_by` is the address of the node if it made us send the ping: such a ping
-    /// is also skipped if [`MAX_PROOF_PINGS`] of them are in flight, or
+    /// Pings a node so that it can prove the socket requests to it go to: a node that is not a
+    /// connected member, or a member whose newer record prefers another socket than the one the
+    /// table contacts it on. Skipped if a request to that socket is pending, since its answer
+    /// proves the node as well. `provoked_by` is the address of the node if it made us send the
+    /// ping: such a ping is also skipped if [`MAX_PROOF_PINGS`] of them are in flight, or
     /// [`MAX_PROOF_PINGS_PER_SUBNET`] for nodes of its subnet. Only the ping to a node whose
     /// record the application asked for is not provoked, because nothing asks for that record
     /// again. `incoming` is whether the node contacted us, see [`RequestKind::Ping`].
