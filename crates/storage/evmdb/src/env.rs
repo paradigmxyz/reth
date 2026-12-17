@@ -12,8 +12,11 @@ use crate::{
     },
     EvmdbConfig, EvmdbError, EvmdbResult,
 };
-use alloy_primitives::B256;
+use crate::radix_state::{evmdb_account_to_reth, radix_config_from_evmdb};
+use alloy_primitives::{Bytes, B256};
 use evmdb_disk::{CheckpointReceipt, EvmdbDiskStore, FlushHandle, StoreConfig, TelemetrySnapshot};
+use evmdb_radix::{EvmdbRadixStore, EvmdbStateView};
+use reth_primitives_traits::Bytecode;
 use metrics::Label;
 use parking_lot::{Condvar, Mutex, RwLock};
 use reth_db_api::{
@@ -116,6 +119,7 @@ struct EvmdbInner {
     path: PathBuf,
     config: EvmdbConfig,
     store: EvmdbDiskStore,
+    radix: Option<Arc<EvmdbRadixStore>>,
     write_gate: WriterGate,
     last_txnid: AtomicU64,
     active_readers: Mutex<BTreeMap<u64, usize>>,
@@ -157,10 +161,21 @@ impl EvmdbEnv {
             .and_then(|bytes| serde_json::from_slice::<StorageSettings>(&bytes).ok())
             .unwrap_or_else(StorageSettings::v3);
 
+        let radix_dir = path.join("radix");
+        let radix = if radix_dir.join("superblock.rdx").exists() {
+            Some(Arc::new(EvmdbRadixStore::open(radix_config_from_evmdb(
+                &radix_dir,
+                &config,
+            ))?))
+        } else {
+            None
+        };
+
         let inner = Arc::new(EvmdbInner {
             path,
             config,
             store,
+            radix,
             write_gate: WriterGate::default(),
             last_txnid: AtomicU64::new(initial_txnid),
             active_readers: Mutex::new(BTreeMap::new()),
@@ -180,6 +195,13 @@ impl EvmdbEnv {
     #[inline]
     pub fn store(&self) -> &EvmdbDiskStore {
         &self.inner.store
+    }
+
+    /// Returns the attached `EvmdbRadixStore` (present when `<dir>/radix/superblock.rdx`
+    /// exists, e.g. after v2 -> v3 bulk migration or radix initialization).
+    #[inline]
+    pub fn radix(&self) -> Option<&Arc<EvmdbRadixStore>> {
+        self.inner.radix.as_ref()
     }
 
     /// Returns the [`EvmdbConfig`] used to open this environment.
@@ -864,10 +886,32 @@ impl EvmdbTx {
         } else {
             base_normal_get(self.env.store(), disk_tid, key)?
         };
-        match raw {
-            Some(bytes) => Ok(Some(T::Value::decompress(&bytes)?)),
-            None => Ok(None),
+        if let Some(bytes) = raw {
+            return Ok(Some(T::Value::decompress(&bytes)?));
         }
+        // Fallback to attached `EvmdbRadixStore` for unified state/bytecode tables so
+        // legacy `DbTx::get` callers remain compatible without duplicating data in `evmdb-disk`.
+        if let Some(radix) = self.env.radix() && key.len() == 32 {
+            let mut k32 = [0u8; 32];
+            k32.copy_from_slice(key);
+            let h = H256::new(k32);
+            if tid == TableId::Standard(Tables::Bytecodes as usize) {
+                if let Some(code) = radix.get_code(&h).map_err(map_disk_err)? {
+                    let bc = Bytecode::new_raw(Bytes::from(code));
+                    let mut buf = Vec::new();
+                    bc.compress_to_buf(&mut buf);
+                    return Ok(Some(T::Value::decompress(&buf)?));
+                }
+            } else if tid == TableId::Standard(Tables::HashedAccounts as usize) &&
+                let Some(acc) = radix.get_account_hashed(&h).map_err(map_disk_err)?
+            {
+                let reth_acc = evmdb_account_to_reth(acc);
+                let mut buf = Vec::new();
+                reth_acc.compress_to_buf(&mut buf);
+                return Ok(Some(T::Value::decompress(&buf)?));
+            }
+        }
+        Ok(None)
     }
 }
 

@@ -92,7 +92,7 @@ pub async fn setup_engine_with_chain_import(
         let span = span!(Level::INFO, "node", idx);
         let node_config = test_node_config(chain_spec.clone())
             .set_dev(is_dev)
-            .with_storage(StorageArgs { v2: storage_v2 });
+            .with_storage(StorageArgs { v2: storage_v2, v3: false });
 
         // First, import the chain data into this datadir.
         import_chain(

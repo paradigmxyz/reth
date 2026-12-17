@@ -18,11 +18,16 @@
 pub mod delta;
 pub mod env;
 pub mod migrate;
+pub mod radix_state;
 pub mod recovery;
 pub mod state_root;
 
 pub use env::{EvmdbCursorRO, EvmdbCursorRW, EvmdbEnv, EvmdbTx, EvmdbTxMut};
 pub use migrate::{migrate_v2_to_v3, MigrationReport};
+pub use radix_state::{
+    DirectApplyReport, EvmdbFastState, EvmdbRadixStateProvider, RadixBulkIngestReport,
+    RadixHintStats, RadixPrefetchReport,
+};
 pub use recovery::{recover_from_static_files, RecoveryMode, RecoveryReport};
 pub use state_root::{EvmdbStateRootJob, EvmdbStateRootStrategy};
 

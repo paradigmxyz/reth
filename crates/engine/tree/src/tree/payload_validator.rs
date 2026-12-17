@@ -166,8 +166,9 @@ use reth_primitives_traits::{
 };
 use reth_provider::{
     BlockExecutionOutput, BlockReader, ChangeSetReader, DatabaseProviderFactory,
-    DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, HistoryReader, ProviderError,
-    PruneCheckpointReader, StageCheckpointReader, StateProvider, StateProviderFactory, StateReader,
+    DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, FastStateBackend,
+    FastStateProvider, HistoryReader, ProviderError, PruneCheckpointReader,
+    StageCheckpointReader, StateProvider, StateProviderFactory, StateReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
@@ -306,6 +307,9 @@ where
     bal_hash_buf: Vec<u8>,
     /// Outstanding RPC requests for execution witnesses.
     witness_requests: Option<PayloadWitnessRequests>,
+    /// Optional direct on-disk fast state backend (`--storage.v3` / `EvmdbRadixStateProvider`)
+    /// bypassing `DbTx`/`DbDupCursorRO` on execution reads and BAL prewarm.
+    fast_state: Option<Arc<dyn FastStateBackend>>,
 }
 
 impl<N, P, Evm, V> BasicEngineValidator<P, Evm, V>
@@ -363,6 +367,7 @@ where
             txpool_prewarm: None,
             bal_hash_buf: Vec::new(),
             witness_requests: None,
+            fast_state: None,
         }
     }
 
@@ -379,6 +384,14 @@ where
         state_root_strategy: Arc<dyn StateRootStrategy<N, P, Evm>>,
     ) -> Self {
         self.state_root_strategy = state_root_strategy;
+        self
+    }
+
+    /// Installs a direct [`FastStateBackend`] (such as `EvmdbRadixStateProvider`) for
+    /// `--storage.v3` execution reads and batched BAL prewarming, bypassing `DbTx`/`DbDupCursorRO`.
+    pub fn with_fast_state(mut self, fast_state: Arc<dyn FastStateBackend>) -> Self {
+        self.payload_processor.set_fast_state(Some(Arc::clone(&fast_state)));
+        self.fast_state = Some(fast_state);
         self
     }
 
@@ -692,8 +705,15 @@ where
         //
         // The second parameter `instrument_state_provider` controls whether we should
         // instrument the state provider with metrics.
+        let fast_state_direct = (!state_provider_factory.has_in_memory_state(parent_hash))
+            .then(|| self.fast_state.clone())
+            .flatten();
         let make_state_provider = |fill_on_miss: bool| -> ProviderResult<EvmStateProviderBox> {
-            let provider = state_provider_factory.database_provider_ro()?.into_evm_state_provider();
+            let base_provider: EvmStateProviderBox = if let Some(fast) = fast_state_direct.as_ref() {
+                Box::new(FastStateProvider::<EvmStateProviderBox>::Fast(Arc::clone(fast)))
+            } else {
+                Box::new(state_provider_factory.database_provider_ro()?.into_evm_state_provider())
+            };
             let provider: EvmStateProviderBox =
                 if let Some((caches, cache_metrics)) = &execution_cache {
                     let fill_mode = if fill_on_miss {
@@ -703,7 +723,7 @@ where
                     };
                     Box::new(
                         CachedStateProvider::new_with_mode(
-                            provider,
+                            base_provider,
                             caches.clone(),
                             fill_mode,
                             cache_metrics.clone(),
@@ -712,7 +732,7 @@ where
                         .with_txpool_snapshot(txpool_snapshot.clone()),
                     )
                 } else {
-                    Box::new(provider)
+                    base_provider
                 };
 
             let provider: EvmStateProviderBox = if instrument_state_provider {

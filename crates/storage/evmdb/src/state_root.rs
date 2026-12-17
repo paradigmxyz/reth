@@ -148,8 +148,14 @@ impl EvmdbStateRootStrategy {
 
     /// Creates a strategy from an already constructed [`EngineTreeOverlay`].
     pub fn from_overlay(overlay: EngineTreeOverlay<DiskMerkleSlabs>) -> Self {
+        Self::from_shared_overlay(Arc::new(Mutex::new(overlay)))
+    }
+
+    /// Creates a strategy sharing an existing `Arc<Mutex<EngineTreeOverlay<DiskMerkleSlabs>>>`
+    /// (for sharing the live `EvmdbTrie` + `CoLocatedRevealCache` with `EvmdbRadixStateProvider`).
+    pub fn from_shared_overlay(overlay: Arc<Mutex<EngineTreeOverlay<DiskMerkleSlabs>>>) -> Self {
         Self {
-            overlay: Arc::new(Mutex::new(overlay)),
+            overlay,
             payload_seq: Arc::new(AtomicU64::new(1)),
         }
     }

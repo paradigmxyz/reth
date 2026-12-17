@@ -381,6 +381,11 @@ reth-ethereum-primitives = { path = "crates/ethereum/primitives", default-featur
 reth-ethereum = { path = "crates/ethereum/reth" }
 reth-etl = { path = "crates/etl" }
 reth-evmdb = { path = "crates/storage/evmdb" }
+evmdb-disk = { path = "/mnt/nvme/work/evmdb/crates/evmdb-disk" }
+evmdb-radix = { path = "/mnt/nvme/work/evmdb/crates/evmdb-radix" }
+evmdb-trie = { path = "/mnt/nvme/work/evmdb/crates/evmdb-trie" }
+tempodb-primitives = { path = "/mnt/nvme/work/evmdb/crates/primitives" }
+tempodb-r3 = { path = "/mnt/nvme/work/evmdb/crates/r3" }
 reth-evm = { path = "crates/evm/evm", default-features = false }
 reth-evm-ethereum = { path = "crates/ethereum/evm", default-features = false }
 reth-execution-errors = { path = "crates/evm/execution-errors", default-features = false }

@@ -13,9 +13,11 @@ workspace = true
 
 [dependencies]
 # evmdb core engines (zero external crates)
-evmdb-disk = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
-evmdb-trie = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
-tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "6299f86ce1a873a00dd3fd1da385c715d9cb7039" }
+evmdb-disk.workspace = true
+evmdb-radix.workspace = true
+evmdb-trie.workspace = true
+tempodb-primitives.workspace = true
+tempodb-r3.workspace = true
 
 # reth
 reth-concurrency = { workspace = true, features = ["std"] }

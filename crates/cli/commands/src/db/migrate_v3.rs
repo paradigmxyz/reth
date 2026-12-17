@@ -97,6 +97,8 @@ impl Command {
         println!("  hashed storages:   {}", report.storage_slots_migrated);
         println!("  bytecodes:         {}", report.bytecodes_migrated);
         println!("  metadata entries:  {}", report.metadata_entries_migrated);
+        println!("  radix bytes:       {}", report.radix_bytes_written);
+        println!("  meta L2 bytes:     {}", report.metadata_slab_bytes_written);
         println!("  elapsed:           {:.2?}", report.elapsed);
 
         if self.remove_mdbx {

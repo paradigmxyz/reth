@@ -46,9 +46,9 @@ use reth_metrics::Metrics;
 use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
-    DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, HistoryReader,
-    PruneCheckpointReader, StageCheckpointReader, StateProvider, StorageChangeSetReader,
-    StorageSettingsCache,
+    DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, FastStateBackend,
+    FastStateProvider, HistoryReader, PruneCheckpointReader, StageCheckpointReader,
+    StateProvider, StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_overlay::OverlayStateProviderFactory;
 use reth_tasks::{Runtime, WorkerStatefulPool};
@@ -603,6 +603,28 @@ where
             let _ = stream_tx.send(());
         }
 
+        // Direct `--storage.v3` fast-state batched NVMe prefetch (1 4 KiB read returns both
+        // state and inline Merkle reveal hints fed into `EvmdbTrie::prepopulate_reveal_hints`).
+        if !ctx.disable_bal_batch_io &&
+            let Some(fast_state) = ctx.fast_state.as_ref()
+        {
+            let mut bal_accounts = Vec::with_capacity(prefetch_bal.as_bal().len());
+            let mut bal_slots = Vec::new();
+            for account in prefetch_bal.as_bal() {
+                bal_accounts.push(account.address);
+                for slot in account.storage_slots() {
+                    bal_slots.push((account.address, slot.into()));
+                }
+            }
+            if let Err(err) = fast_state.prefetch_accounts_and_slots(&bal_accounts, &bal_slots) {
+                trace!(
+                    target: "engine::tree::payload_processor::prewarm",
+                    ?err,
+                    "FastStateBackend BAL prefetch failed; continuing with on-demand reads"
+                );
+            }
+        }
+
         if let Some(saved_cache) = ctx.saved_cache &&
             !ctx.disable_bal_batch_io &&
             let Some(pool) = ctx.bal_prewarm_pool.as_ref()
@@ -620,7 +642,13 @@ where
             // spends blocking on the data.
             let caches = saved_cache.cache().clone();
             let state_provider_factory = ctx.provider.clone();
+            let direct_fast = ctx.fast_state_direct_eligible.then(|| ctx.fast_state.clone()).flatten();
             let build = Arc::new(move || {
+                if let Some(fast) = direct_fast.as_ref() {
+                    return Ok(Box::new(FastStateProvider::<EvmStateProviderBox>::Fast(
+                        Arc::clone(fast),
+                    )) as EvmStateProviderBox);
+                }
                 state_provider_factory.database_provider_ro().map(|provider| {
                     Box::new(provider.into_evm_state_provider()) as EvmStateProviderBox
                 })
@@ -761,6 +789,11 @@ where
     pub disable_bal_batch_io: bool,
     /// Results of transaction prewarming that block execution may reuse, `None` if disabled.
     pub(crate) prewarm_results: Option<Arc<PrewarmResults<EvmTypesFor<Evm>>>>,
+    /// Optional direct on-disk fast state backend (`--storage.v3` / `EvmdbRadixStateProvider`).
+    pub fast_state: Option<Arc<dyn FastStateBackend>>,
+    /// Whether the parent block has no unpersisted in-memory overlay, allowing reads to
+    /// bypass `OverlayStateProvider` / `DbTx` directly into `fast_state`.
+    pub fast_state_direct_eligible: bool,
 }
 
 /// Per-thread EVM state initialised by [`PrewarmContext::evm_for_ctx`] and stored in
@@ -788,15 +821,21 @@ where
     /// Creates a per-thread EVM for prewarming.
     #[instrument(level = "debug", target = "engine::tree::payload_processor::prewarm", skip_all)]
     fn evm_for_ctx(&self) -> PrewarmEvmState<Evm> {
-        let mut state_provider = match self.provider.database_provider_ro() {
-            Ok(provider) => Box::new(provider.into_evm_state_provider()) as EvmStateProviderBox,
-            Err(err) => {
-                trace!(
-                    target: "engine::tree::payload_processor::prewarm",
-                    %err,
-                    "Failed to build state provider in prewarm thread"
-                );
-                return PrewarmEvmState { evm: None, recording: RecordingHandle::default() }
+        let mut state_provider: EvmStateProviderBox = if self.fast_state_direct_eligible &&
+            let Some(fast) = self.fast_state.as_ref()
+        {
+            Box::new(FastStateProvider::<EvmStateProviderBox>::Fast(Arc::clone(fast)))
+        } else {
+            match self.provider.database_provider_ro() {
+                Ok(provider) => Box::new(provider.into_evm_state_provider()) as EvmStateProviderBox,
+                Err(err) => {
+                    trace!(
+                        target: "engine::tree::payload_processor::prewarm",
+                        %err,
+                        "Failed to build state provider in prewarm thread"
+                    );
+                    return PrewarmEvmState { evm: None, recording: RecordingHandle::default() }
+                }
             }
         };
 
@@ -910,15 +949,21 @@ where
                 )
                 .entered();
 
-                let inner = match self.provider.database_provider_ro() {
-                    Ok(p) => p.into_evm_state_provider(),
-                    Err(err) => {
-                        warn!(
-                            target: "engine::tree::payload_processor::prewarm",
-                            ?err,
-                            "Failed to build provider for BAL account reads"
-                        );
-                        return;
+                let inner: EvmStateProviderBox = if self.fast_state_direct_eligible &&
+                    let Some(fast) = self.fast_state.as_ref()
+                {
+                    Box::new(FastStateProvider::<EvmStateProviderBox>::Fast(Arc::clone(fast)))
+                } else {
+                    match self.provider.database_provider_ro() {
+                        Ok(p) => Box::new(p.into_evm_state_provider()),
+                        Err(err) => {
+                            warn!(
+                                target: "engine::tree::payload_processor::prewarm",
+                                ?err,
+                                "Failed to build provider for BAL account reads"
+                            );
+                            return;
+                        }
                     }
                 };
                 let boxed: EvmStateProviderBox =
@@ -930,7 +975,7 @@ where
                                     .with_txpool_snapshot(self.env.txpool_snapshot.clone()),
                             )
                         }
-                        _ => Box::new(inner),
+                        _ => inner,
                     };
                 *provider = Some(boxed);
             }
@@ -1082,6 +1127,8 @@ mod tests {
             disable_bal_parallel_state_root: false,
             disable_bal_batch_io: false,
             prewarm_results: None,
+            fast_state: None,
+            fast_state_direct_eligible: false,
         };
         let (task, actions_tx) =
             PrewarmCacheTask::new(Runtime::test(), PayloadExecutionCache::default(), ctx);
@@ -1145,6 +1192,8 @@ mod tests {
                 disable_bal_parallel_state_root: false,
                 disable_bal_batch_io: false,
                 prewarm_results: Some(Arc::clone(&results)),
+                fast_state: None,
+                fast_state_direct_eligible: false,
             };
             let tx =
                 WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx.clone()) };
@@ -1237,6 +1286,8 @@ mod tests {
             disable_bal_parallel_state_root: false,
             disable_bal_batch_io: false,
             prewarm_results: None,
+            fast_state: None,
+            fast_state_direct_eligible: false,
         }
     }
 

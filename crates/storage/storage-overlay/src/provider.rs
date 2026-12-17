@@ -122,6 +122,11 @@ impl<F, N: NodePrimitives> OverlayStateProviderFactory<F, N> {
         self.known_storage_roots = Arc::new(known_storage_roots);
         self
     }
+
+    /// Returns `true` if `block_hash` currently has an unpersisted in-memory state overlay.
+    pub fn has_in_memory_state(&self, block_hash: B256) -> bool {
+        self.overlay_builder.overlay_manager().in_memory_state().state_by_hash(block_hash).is_some()
+    }
 }
 
 impl<F, N> DatabaseProviderROFactory for OverlayStateProviderFactory<F, N>

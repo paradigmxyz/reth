@@ -3774,7 +3774,6 @@ dependencies = [
 [[package]]
 name = "evmdb-disk"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-io",
  "tempodb-pages",
@@ -3782,9 +3781,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "evmdb-radix"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+]
+
+[[package]]
 name = "evmdb-trie"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-io",
  "tempodb-primitives",
@@ -8925,6 +8932,7 @@ dependencies = [
  "alloy-rlp",
  "evm2",
  "evmdb-disk",
+ "evmdb-radix",
  "evmdb-trie",
  "metrics",
  "parking_lot",
@@ -8948,6 +8956,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tempodb-primitives",
+ "tempodb-r3",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -12281,7 +12290,6 @@ dependencies = [
 [[package]]
 name = "tempodb-io"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -12289,7 +12297,6 @@ dependencies = [
 [[package]]
 name = "tempodb-pages"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]
@@ -12297,12 +12304,10 @@ dependencies = [
 [[package]]
 name = "tempodb-primitives"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 
 [[package]]
 name = "tempodb-r3"
 version = "0.1.0"
-source = "git+https://github.com/gakonst/evmdb?rev=6299f86ce1a873a00dd3fd1da385c715d9cb7039#6299f86ce1a873a00dd3fd1da385c715d9cb7039"
 dependencies = [
  "tempodb-primitives",
 ]
