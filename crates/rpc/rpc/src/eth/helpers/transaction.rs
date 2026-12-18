@@ -240,7 +240,8 @@ mod tests {
     }
 
     fn proof_frame(sender: Address, witness: &[u8]) -> Frame {
-        let mut data = vec![0; 12];
+        let mut data = vec![0; 14];
+        data[..2].fill(32);
         data.extend_from_slice(sender.as_slice());
         data.extend_from_slice(&[0; 32]);
         data.extend_from_slice(witness);
@@ -830,7 +831,7 @@ mod tests {
         assert_eq!(pooled.encoded_2718().as_slice(), signed.as_ref());
         let tx = pooled.frame_transaction().unwrap();
         let mut input = tx.frames[0].data.to_vec();
-        input[32..64].copy_from_slice(tx.signature_hash().as_slice());
+        input[34..66].copy_from_slice(tx.signature_hash().as_slice());
         let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
         frame_verifiers::secp256k1(&input, &mut gas).unwrap();
         assert!(tx.frames[1].limits.execution > 0);
@@ -1158,7 +1159,7 @@ mod tests {
         let filled = api.fill_transaction(request(0)).await.unwrap();
         let frames = &filled.tx.frame_transaction().unwrap().frames;
         assert_eq!(frames[0].data.len(), 64 + 65);
-        assert!(frames[0].data[64..].iter().all(|byte| *byte == 0));
+        assert!(frames[0].data[66..].iter().all(|byte| *byte == 0));
         assert!(frames[0].limits.execution > 0);
         assert!(frames[1].limits.execution > 0);
         // A non-zero contract proof is treated as signed, so its limits must be supplied.
@@ -1465,12 +1466,13 @@ mod tests {
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x0000a087e18201adfab5f03b33cb571f7e158344",
+                "0x8874c93c00294137fc7f76089058d1cdf40a8483",
             ),
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+                "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
             ),
+            ("LEANXMSS_VERIFIER_ADDRESS", "0x0435cdb9d078c10dd7bf49838f916c1a260c8483"),
         ] {
             assert!(config["current"]["systemContracts"].get(name).is_none());
             for fork in ["next", "last"] {

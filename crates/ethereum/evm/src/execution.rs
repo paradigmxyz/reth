@@ -25,8 +25,8 @@ use evm2::{
         AccountChangeRef, AccountInfo, StateChangeSink, SystemTx, BEACON_ROOTS_ADDRESS,
         BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
         BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
-        HISTORY_STORAGE_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
-        WITHDRAWAL_REQUEST_ADDRESS,
+        HISTORY_STORAGE_ADDRESS, LEANXMSS_VERIFIER_ADDRESS,
+        VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, WITHDRAWAL_REQUEST_ADDRESS,
     },
     interpreter::InstrStop,
     registry::{FrameTransactionError, HandlerError},
@@ -641,6 +641,7 @@ mod tests {
                 BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
                 include_bytes!("testdata/eip8483/builder.bin").as_slice(),
             ),
+            (LEANXMSS_VERIFIER_ADDRESS, include_bytes!("testdata/eip8483/verifier.bin").as_slice()),
         ] {
             database.insert_account_info(
                 &address,
@@ -648,7 +649,6 @@ mod tests {
                     .with_nonce(1)
                     .with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code))),
             );
-            database.insert_account_storage(&address, &U256::ZERO, &(U256::MAX - U256::ONE));
         }
         database
     }
@@ -666,19 +666,20 @@ mod tests {
             let mut expected = Requests::default();
             let builder_input = include_bytes!("testdata/eip8483/builder.calldata").as_slice();
             let validator_input =
-                [&builder_input[..84], &[0x11; 36], &builder_input[84..]].concat();
+                [&builder_input[..88], &[0x11; 40], &0_u16.to_le_bytes(), &builder_input[88..]]
+                    .concat();
             for (address, kind, input, record_size) in [
                 (
                     VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
                     VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
                     validator_input.as_slice(),
-                    120,
+                    130,
                 ),
                 (
                     BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
                     BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
                     builder_input,
-                    84,
+                    88,
                 ),
             ] {
                 let mut record = caller.to_vec();
@@ -746,7 +747,6 @@ mod tests {
             (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, 5),
             (BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, 4),
         ] {
-            database.insert_account_storage(&address, &U256::from(1), &U256::from(1025));
             database.insert_account_storage(&address, &U256::from(3), &U256::from(1025));
             for index in 0..1025 {
                 for slot in 0..slots {
@@ -769,8 +769,8 @@ mod tests {
         .unwrap();
         assert_eq!(output.result.requests.len(), 2);
         for (request, kind, size) in [
-            (&output.result.requests[0], VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE, 140),
-            (&output.result.requests[1], BUILDER_PQ_REGISTRATION_REQUEST_TYPE, 104),
+            (&output.result.requests[0], VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE, 150),
+            (&output.result.requests[1], BUILDER_PQ_REGISTRATION_REQUEST_TYPE, 108),
         ] {
             assert_eq!(request[0], kind);
             assert_eq!(request.len(), 1 + 1024 * size);
@@ -782,8 +782,7 @@ mod tests {
         for address in
             [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
         {
-            assert_eq!(output.storage(&address, U256::ZERO), Some(U256::ZERO));
-            assert_eq!(output.storage(&address, U256::ONE), Some(U256::ZERO));
+            assert!(output.storage(&address, U256::ZERO).unwrap_or_default().is_zero());
             assert_eq!(output.storage(&address, U256::from(2)), Some(U256::from(1024)));
         }
         assert!(output.result.receipts.is_empty());

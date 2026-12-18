@@ -144,6 +144,7 @@ where
         return Err(policy("payer cannot cover maximum transaction cost"))
     }
     let exclusive_payer = frame.frames[prefix.prefix_end - 1].flags == 1 &&
+        !inspector.default_code_payer() &&
         payer_code_hash.is_some_and(|hash| hash != alloy_consensus::constants::KECCAK_EMPTY);
     debug!(
         target: "reth::eip8141::pool",

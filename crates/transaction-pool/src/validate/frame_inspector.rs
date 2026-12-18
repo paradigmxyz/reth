@@ -6,12 +6,13 @@ use super::{
 };
 use alloy_consensus::TxEip8141;
 use alloy_eips::eip8141::{
-    Frame, FrameReceipt, FrameStatus, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
+    Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT, DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER,
+    EXPIRY_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
-    interpreter::{op, GasTracker, Host, InstrStop, Interpreter, Message, MessageResult},
+    interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
@@ -35,6 +36,8 @@ pub struct FrameValidationInspector {
     expiry: Option<u64>,
     signature_hash: B256,
     paymaster: Option<Address>,
+    keyed_default_account: Option<Address>,
+    default_code_payer: bool,
     signers: BTreeSet<FrameSignerDependency>,
 }
 
@@ -54,6 +57,8 @@ impl FrameValidationInspector {
             expiry: None,
             signature_hash: B256::ZERO,
             paymaster: None,
+            keyed_default_account: None,
+            default_code_payer: false,
             signers: BTreeSet::new(),
         }
     }
@@ -71,6 +76,10 @@ impl FrameValidationInspector {
     /// Returns the canonical expiry deadline, if representable as a block timestamp.
     pub const fn expiry(&self) -> Option<u64> {
         self.expiry
+    }
+
+    pub(super) const fn default_code_payer(&self) -> bool {
+        self.default_code_payer
     }
 
     /// Returns the account, code and storage dependencies observed while executing the prefix.
@@ -158,6 +167,13 @@ impl FrameValidationInspector {
                 }
             },
         };
+        if sender_entry && !self.current_proof && code.eip7702_address() == Some(DEFAULT_ACCOUNT) {
+            if code.is_ecdsa_disabled() {
+                self.keyed_default_account = Some(address);
+            }
+            self.default_code_payer |= self.paymaster == Some(address);
+            return true;
+        }
         if let Some(delegate) = code.eip7702_address() &&
             !(sender_entry &&
                 address == self.sender &&
@@ -185,11 +201,8 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         _: &evm2::ethereum::eip8141::FrameGas,
         host: &mut Evm<'_, T>,
     ) {
-        const SIGNATURE_HASH: u8 = 8;
-        self.signature_hash = B256::from(
-            host.frame_tx_param(U256::from(SIGNATURE_HASH), 0)
-                .expect("frame runtime is installed before inspection"),
-        );
+        self.signature_hash =
+            host.frame_signature_hash().expect("frame runtime is installed before inspection");
     }
 
     fn ecrecover(&mut self, address: Address, digest: B256, permitted: bool) {
@@ -239,6 +252,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
                 }
             }
         }
+        self.keyed_default_account = None;
         self.current_frame = None;
         self.current_proof = false;
     }
@@ -254,17 +268,16 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             interp.original_bytecode_slice() == EXPIRY_VERIFIER_RUNTIME;
 
         match opcode {
-            0x31 |
-            0x3a |
-            0x40 |
-            0x41 |
-            0x43..=0x45 |
-            0x47 |
-            0x48 |
-            0x4a |
-            op::SETSELFDELEGATE |
-            0xfe |
-            0xff => self.reject("banned opcode in validation prefix"),
+            0x31 | 0x3a | 0x40 | 0x41 | 0x43..=0x45 | 0x47 | 0x48 | 0x4a | 0xfe | 0xff => {
+                self.reject("banned opcode in validation prefix")
+            }
+            op::SETSELFDELEGATE
+                if !deploying ||
+                    address != self.sender ||
+                    !interp.host().is_initializing_contract(&address) =>
+            {
+                self.reject("SETSELFDELEGATE outside sender initcode in deploy frame");
+            }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
             0x5a if !self.current_proof &&
@@ -338,12 +351,26 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 
     fn call_end(
         &mut self,
-        _: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        if message.depth == 0 && !result.stop.is_success() {
+        if message.depth != 0 {
+            return;
+        }
+        if !result.stop.is_success() {
             self.reject("validation prefix frame failed");
+            return;
+        }
+        if let Some(address) = self.keyed_default_account &&
+            let Some(first) =
+                interp.host().state().get_storage(&address, &DEFAULT_ACCOUNT_KEY_SLOT)
+        {
+            self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT));
+            self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT + U256::ONE));
+            if first.to_be_bytes::<32>()[20] > 43 {
+                self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT + U256::from(2)));
+            }
         }
     }
 

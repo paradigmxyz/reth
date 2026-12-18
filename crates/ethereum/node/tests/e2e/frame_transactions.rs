@@ -77,7 +77,8 @@ fn sender_frame(target: Address) -> Frame {
 
 /// Builds a signed EIP-8141 envelope.
 fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> Bytes {
-    let mut data = signer.address().into_word().to_vec();
+    let mut data = vec![32, 32];
+    data.extend_from_slice(signer.address().into_word().as_slice());
     data.extend_from_slice(&[0; 32 + 65]);
     frames.insert(
         0,
@@ -193,9 +194,9 @@ async fn sequential_frames_wait_for_the_current_sequence() -> eyre::Result<()> {
 fn sign_frame_proof(tx: &mut TxEip8141, signer: &PrivateKeySigner) -> eyre::Result<()> {
     let signature = signer.sign_hash_sync(&tx.signature_hash())?;
     let mut data = tx.frames[0].data.to_vec();
-    data[64] = u8::from(signature.v());
-    data[65..97].copy_from_slice(&signature.r().to_be_bytes::<32>());
-    data[97..129].copy_from_slice(&signature.s().to_be_bytes::<32>());
+    data[66] = u8::from(signature.v());
+    data[67..99].copy_from_slice(&signature.r().to_be_bytes::<32>());
+    data[99..131].copy_from_slice(&signature.s().to_be_bytes::<32>());
     tx.frames[0].data = data.into();
     Ok(())
 }

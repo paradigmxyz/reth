@@ -4,7 +4,7 @@
 
 use crate::EthApiError;
 use alloy_consensus::transaction::TxHashRef;
-use alloy_eips::eip8141::{protocol_proof_length, FrameMode, PROOF_CLAIM_LENGTH};
+use alloy_eips::eip8141::{protocol_proof_length, FrameMode, ProofClaim};
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{FrameRequest, TransactionInfo};
 use evm2::{version::GasId, Version};
@@ -129,10 +129,8 @@ pub fn has_signed_frame_proofs(frames: &[FrameRequest]) -> bool {
         }
         let contract_verifier =
             frame.target.address().is_none_or(|target| protocol_proof_length(target).is_none());
-        let zero_proof = frame
-            .data
-            .get(PROOF_CLAIM_LENGTH..)
-            .is_some_and(|proof| proof.iter().all(|byte| *byte == 0));
+        let zero_proof = ProofClaim::parse(&frame.data)
+            .is_some_and(|claim| claim.proof.iter().all(|byte| *byte == 0));
         !(contract_verifier && zero_proof)
     })
 }
@@ -173,8 +171,8 @@ pub fn frame_proof_padding_gas(
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        Frame, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
-        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+        Frame, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH,
+        SECP256K1_VERIFIER,
     };
     use alloy_primitives::Bytes;
     use evm2::{ethereum::eip8141::FrameGas, SpecId};
@@ -189,13 +187,16 @@ mod tests {
             }
             let mut frames: Vec<FrameRequest> = [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER]
                 .into_iter()
-                .map(|target| FrameRequest {
-                    mode: FrameMode::Proof,
-                    target: target.into(),
-                    execution_gas: Some(execution_gas),
-                    state_gas: Some(0),
-                    data: Bytes::from(vec![1; 64]),
-                    ..Default::default()
+                .map(|target| {
+                    let size = if target == LEANSPHINCS_VERIFIER { 40 } else { 32 };
+                    FrameRequest {
+                        mode: FrameMode::Proof,
+                        target: target.into(),
+                        execution_gas: Some(execution_gas),
+                        state_gas: Some(0),
+                        data: [&[size, size][..], &vec![1; usize::from(size) * 2]].concat().into(),
+                        ..Default::default()
+                    }
                 })
                 .collect();
             let mut tx = alloy_consensus::TxEip8141 {
@@ -209,11 +210,12 @@ mod tests {
             };
             let unsigned = FrameGas::calculate(&tx, &version).unwrap();
             let padding = frame_proof_padding_gas(&frames, &version).unwrap();
-            for (frame, length) in frames.iter_mut().zip([
-                SECP256K1_SIGNATURE_LENGTH,
-                LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH,
-            ]) {
-                frame.data = Bytes::from(vec![1; 64 + length]);
+            for (frame, length) in
+                frames.iter_mut().zip([SECP256K1_SIGNATURE_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH])
+            {
+                let mut data = frame.data.to_vec();
+                data.resize(data.len() + length, 1);
+                frame.data = data.into();
             }
             tx.frames =
                 frames.iter().cloned().map(Frame::try_from).collect::<Result<_, _>>().unwrap();
@@ -232,7 +234,7 @@ mod tests {
         let frames = [FrameRequest {
             mode: FrameMode::Proof,
             target: SECP256K1_VERIFIER.into(),
-            data: Bytes::from(vec![1; 64]),
+            data: Bytes::from([&[32, 32][..], &[1; 64]].concat()),
             ..Default::default()
         }];
         assert_eq!(

@@ -1,15 +1,10 @@
-EIP-8483 test fixtures from ethereum/execution-specs at
-4463bddf34d833759a704992182d0c7a15fb749e:
+The EIP-8483 runtime fixtures are the validator, builder and standalone leanXMSS
+verifier bytecode from the Hegota devnet 1 specification at `35150b7f`.
 
-- `validator.bin` and `builder.bin` are the unmodified runtime bytecode from
-  `packages/testing/src/execution_testing/forks/forks/eips/bogota/contracts/`.
-- `builder.calldata` uses the first proof from `leanxmss_pop_chain_1.json` in
-  that directory (chain ID 1). The validator test reuses it, inserting 36
-  bytes of `0x11` after the XMSS key and before the signature.
+`builder.calldata` uses the first chain ID 1 proof of possession from
+`leanxmss_pop_chain_1.json` at `ae0d9ae76297cf71119929b10c9074ded6a61e90`
+in the execution specs. The validator test inserts the 40-byte VRF data and
+two-byte sweep threshold before the proof.
 
-These are the provisional single-tree leanXMSS contracts, not the older
-bytecode in EIP-8483 at edba685d. The XMSS key is 36 bytes and the proof is
-1894 bytes. Validator and builder records are 140 and 104 bytes, including
-the source address. The runtime checks proofs; the execution client only
-collects its output. Deployment is through ordinary transactions or genesis
-allocation; activation does not inject code.
+The XMSS key is 40 bytes and the proof is 2,264 bytes. Validator and builder
+records are 150 and 108 bytes, including the source address.
