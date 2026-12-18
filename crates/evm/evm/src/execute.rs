@@ -1641,21 +1641,37 @@ pub fn frame_transaction_tip(
     blob_charge: U256,
     precharge: Option<U256>,
 ) -> U256 {
-    let fees = &tx.fees;
-    let base_fee = U256::from(base_fee);
+    let precharge =
+        precharge.unwrap_or_else(|| frame_transaction_max_cost(tx, base_fee, blob_charge));
     let used = U256::from(gas_used);
-    let precharge = precharge.unwrap_or_else(|| {
-        let maximum = U256::from(tx.calculate_gas_limit());
-        let required = (maximum * base_fee).saturating_add(blob_charge);
-        required.saturating_add(
-            fees.max_priority_fee_per_gas
-                .saturating_mul(maximum)
-                .min(fees.max_fee.saturating_sub(required)),
-        )
-    });
-    fees.max_priority_fee_per_gas
+    tx.fees
+        .max_priority_fee_per_gas
         .saturating_mul(used)
-        .min(precharge.saturating_sub(used * base_fee).saturating_sub(blob_charge))
+        .min(precharge.saturating_sub(used * U256::from(base_fee)).saturating_sub(blob_charge))
+}
+
+/// Returns the EIP-8141 GASPRICE of a frame transaction, which is also its receipt's effective gas
+/// price.
+///
+/// This is the escrow excluding the blob charge spread over Alloy's reserved gas limit, rounded
+/// down: `base_fee + max_priority_fee / max_gas`.
+pub fn frame_transaction_gas_price(tx: &TxEip8141, base_fee: u64, blob_charge: U256) -> U256 {
+    // The reserved gas limit includes positive intrinsic gas, so the divisor is never zero.
+    frame_transaction_max_cost(tx, base_fee, blob_charge).saturating_sub(blob_charge) /
+        U256::from(tx.calculate_gas_limit())
+}
+
+/// Reconstructs the escrow of a frame transaction from Alloy's reserved gas limit and the selected
+/// block prices.
+fn frame_transaction_max_cost(tx: &TxEip8141, base_fee: u64, blob_charge: U256) -> U256 {
+    let fees = &tx.fees;
+    let maximum = U256::from(tx.calculate_gas_limit());
+    let required = (maximum * U256::from(base_fee)).saturating_add(blob_charge);
+    required.saturating_add(
+        fees.max_priority_fee_per_gas
+            .saturating_mul(maximum)
+            .min(fees.max_fee.saturating_sub(required)),
+    )
 }
 
 #[cfg(test)]
