@@ -16,6 +16,8 @@
 #[cfg(any(test, feature = "test-utils"))]
 use tempfile as _;
 
+pub mod bal;
+
 /// The collection of algorithms for downloading block bodies.
 pub mod bodies;
 

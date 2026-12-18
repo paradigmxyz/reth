@@ -12,6 +12,11 @@ use reth_storage_errors::provider::ProviderResult;
 /// a single interface.
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait BalStore: Send + Sync + 'static {
+    /// Maximum distance from the tip at which BALs are retained on disk, if supported.
+    fn persisted_retention_distance(&self) -> Option<u64> {
+        None
+    }
+
     /// Insert the BAL for the given block.
     ///
     /// Implementations may buffer inserts. Call [`Self::flush`] when pending BALs need to be made
@@ -131,6 +136,11 @@ impl BalStoreHandle {
     /// Creates a [`BalStoreHandle`] backed by [`NoopBalStore`].
     pub fn noop() -> Self {
         Self::new(NoopBalStore)
+    }
+
+    /// Maximum distance from the tip at which BALs are retained on disk, if supported.
+    pub fn persisted_retention_distance(&self) -> Option<u64> {
+        self.inner.persisted_retention_distance()
     }
 
     /// Insert the BAL for the given block.
