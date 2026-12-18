@@ -7,7 +7,7 @@ use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::Receipt;
-use reth_evm::execute::frame_transaction_tip;
+use reth_evm::execute::frame_transaction_gas_price;
 use reth_primitives_traits::{NodePrimitives, SealedHeaderFor, TransactionMeta};
 use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
 use std::sync::Arc;
@@ -38,17 +38,11 @@ where
     };
 
     let effective_gas_price = if let Some(frame) = tx.frame_transaction() {
-        if gas_used == 0 {
-            // Valid frames pay positive intrinsic gas; zero has no realized per-gas price.
-            U256::ZERO
-        } else {
-            let base_fee = meta.base_fee.unwrap_or_default();
-            let blob_charge = U256::from(blob_gas_used.unwrap_or_default()) *
-                U256::from(blob_gas_price.unwrap_or_default());
-            let tip = frame_transaction_tip(frame, gas_used, base_fee, blob_charge, None);
-            // Blob fees have their own RPC fields; the execution price rounds down to whole wei.
-            U256::from(base_fee) + tip / U256::from(gas_used)
-        }
+        // EIP-8141 defines the effective gas price as the GASPRICE value, which is fixed by the
+        // reserved gas rather than the gas used. Blob fees have their own RPC fields.
+        let blob_charge = U256::from(blob_gas_used.unwrap_or_default()) *
+            U256::from(blob_gas_price.unwrap_or_default());
+        frame_transaction_gas_price(frame, meta.base_fee.unwrap_or_default(), blob_charge)
     } else {
         tx.effective_gas_price_u256(meta.base_fee)
     };
@@ -255,14 +249,21 @@ mod tests {
     }
 
     #[test]
-    fn frame_receipt_prices_realized_gas_with_capped_tip() {
-        for (gas_used, expected) in [(20_000, 3), (80_000, 2), (100_000, 2)] {
-            let tx = frame_with_gas_limit(100_000);
-            assert_eq!(tx.gas_limit(), 100_000);
-            assert_eq!(tx.effective_gas_price_u256(Some(1)), U256::from(2));
-            let rpc = frame_rpc_receipt(tx, gas_used, 1, None);
-            assert_eq!(rpc.gas_used, gas_used);
-            assert_eq!(rpc.effective_gas_price, U256::from(expected));
+    fn frame_receipt_prices_reserved_gas_with_capped_tip() {
+        const GWEI: u64 = 1_000_000_000;
+        // GASPRICE is `base_fee + min(tip * max_gas, max_fee - max_gas * base_fee) / max_gas`,
+        // independent of the gas used.
+        for (max_fee, expected) in [(1_200_000, 12), (1_100_000, 11), (1_000_000, 10)] {
+            for gas_used in [0, 20_000, 60_000, 100_000] {
+                let mut tx = frame_with_gas_limit(100_000);
+                tx.fees = TransactionFees {
+                    max_fee: U256::from(max_fee) * U256::from(GWEI),
+                    max_priority_fee_per_gas: U256::from(2 * GWEI),
+                };
+                let rpc = frame_rpc_receipt(tx, gas_used, 10 * GWEI, None);
+                assert_eq!(rpc.gas_used, gas_used);
+                assert_eq!(rpc.effective_gas_price, U256::from(expected * GWEI));
+            }
         }
     }
 
@@ -274,7 +275,8 @@ mod tests {
         let rpc = frame_rpc_receipt(tx, 50_000, 1, Some(BlobParams::cancun()));
         assert_eq!(rpc.blob_gas_used, Some(DATA_GAS_PER_BLOB));
         assert_eq!(rpc.blob_gas_price, Some(1));
-        assert_eq!(rpc.effective_gas_price, U256::from(2));
+        // The blob charge exhausts the priority budget, leaving only the base fee.
+        assert_eq!(rpc.effective_gas_price, U256::from(1));
     }
 
     #[test]
@@ -283,13 +285,7 @@ mod tests {
         tx.fees.max_fee = U256::MAX;
         tx.fees.max_priority_fee_per_gas = U256::MAX;
         let rpc = frame_rpc_receipt(tx, 20_000, 1, None);
-        assert_eq!(rpc.effective_gas_price, U256::MAX / U256::from(20_000));
-    }
-
-    #[test]
-    fn frame_receipt_with_no_gas_used_has_zero_effective_gas_price() {
-        let rpc = frame_rpc_receipt(frame_with_gas_limit(100_000), 0, 1, None);
-        assert_eq!(rpc.effective_gas_price, U256::ZERO);
+        assert_eq!(rpc.effective_gas_price, U256::MAX / U256::from(100_000));
     }
 
     #[test]
