@@ -918,12 +918,12 @@ fn batch_blockhash_reads_executed_parent() {
 
     let config = EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().paris_activated().build()));
     let outcome = config.executor(db.clone()).execute_batch([&parent, &child]).unwrap();
-    assert!(outcome.receipts[1][0].success);
+    assert!(outcome.receipts[1][0].success());
     assert_eq!(outcome.storage(&contract, U256::ZERO), Some(parent.hash().into()));
 
     let mut executor = config.batch_executor(db);
     executor.execute_one_with_state_hook(&parent, |_| {}).unwrap();
     let output = executor.execute(&child).unwrap();
-    assert!(output.receipts[0].success);
+    assert!(output.receipts[0].success());
     assert_eq!(output.storage(&contract, U256::ZERO), Some(parent.hash().into()));
 }
