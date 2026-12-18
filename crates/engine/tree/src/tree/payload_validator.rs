@@ -145,7 +145,7 @@ use evm2::{
 };
 use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, ExecutionTimingStats};
 use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
-use reth_consensus::{validate_bal_size, ConsensusError, FullConsensus, ReceiptRootBloom};
+use reth_consensus::{ConsensusError, FullConsensus, ReceiptRootBloom};
 use reth_engine_primitives::{
     ConfigureEngineEvm, ExecutableTxIterator, ExecutionPayload, InvalidBlockHook, PayloadValidator,
 };
@@ -599,7 +599,9 @@ where
         let is_bogota = Into::<SpecId>::into(evm_env.spec_id()).enables(SpecId::BOGOTA);
         if let Some(decoded_bal) = decoded_bal.as_deref() {
             // Reject oversized BAL sidecars before executing the block.
-            ensure_ok!(validate_bal_size(decoded_bal.as_bal(), input.gas_limit(), is_bogota)
+            ensure_ok!(decoded_bal
+                .as_bal()
+                .validate_gas_limit_for_fork(input.gas_limit(), is_bogota)
                 .map_err(ConsensusError::from));
         }
 
@@ -1493,7 +1495,7 @@ where
 
         let validation_result = built_bal
             .as_ref()
-            .map(|bal| validate_bal_size(bal, block.gas_limit(), is_bogota))
+            .map(|bal| bal.validate_gas_limit_for_fork(block.gas_limit(), is_bogota))
             .transpose()
             .map_err(ConsensusError::from)
             .and_then(|_| {

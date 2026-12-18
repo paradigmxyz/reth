@@ -6,7 +6,7 @@ use num_traits::Zero;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_concurrency::sync::time::Instant;
 use reth_config::config::ExecutionConfig;
-use reth_consensus::{validate_bal_size, FullConsensus};
+use reth_consensus::FullConsensus;
 use reth_db::{static_file::HeaderMask, tables};
 use reth_evm::{
     database::StateProviderDatabase, execute::Executor, metrics::ExecutorMetrics, ConfigureEvm,
@@ -364,8 +364,7 @@ where
 
             let built_bal = executor.take_bal().map(Bal::from);
             if let Some(bal) = &built_bal &&
-                let Err(err) = validate_bal_size(
-                    bal,
+                let Err(err) = bal.validate_gas_limit_for_fork(
                     block.header().gas_limit(),
                     provider.chain_spec().is_bogota_active_at_timestamp(block.header().timestamp()),
                 )

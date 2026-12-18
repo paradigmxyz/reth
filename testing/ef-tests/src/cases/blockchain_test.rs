@@ -17,7 +17,7 @@ use alloy_primitives::B256;
 use alloy_rlp::Decodable;
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use reth_chainspec::{ChainSpec, EthereumHardforks};
-use reth_consensus::{validate_bal_size, Consensus, ConsensusError, HeaderValidator};
+use reth_consensus::{Consensus, ConsensusError, HeaderValidator};
 use reth_db_common::init::{insert_genesis_hashes, insert_genesis_history, insert_genesis_state};
 use reth_ethereum_consensus::{validate_block_post_execution, EthBeaconConsensus};
 use reth_ethereum_primitives::Block;
@@ -338,7 +338,7 @@ fn run_case(
             let block_access_list_hash = built_bal
                 .map(|bal| {
                     let bal = Bal::from(bal);
-                    validate_bal_size(&bal, block.gas_limit, is_bogota)
+                    bal.validate_gas_limit_for_fork(block.gas_limit, is_bogota)
                         .map(|()| bal.compute_hash_with_buf(&mut bal_buf))
                 })
                 .transpose()
@@ -465,7 +465,7 @@ fn check_delivered_access_list(
         let Ok(access_list) = serde_json::from_value::<BlockAccessList>(access_list.clone()) &&
         RawBal::new(alloy_rlp::encode(&access_list).into()).ensure_hash(expected).is_ok()
     {
-        validate_bal_size(&Bal::from(access_list), block.gas_limit, is_bogota)?;
+        Bal::from(access_list).validate_gas_limit_for_fork(block.gas_limit, is_bogota)?;
         return Ok(true)
     }
     Ok(false)
