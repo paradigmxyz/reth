@@ -133,6 +133,29 @@ async fn test_block_access_list_lookup_semantics() -> eyre::Result<()> {
         assert_eq!(error.code, i64::from(EthRpcErrorCode::ResourceNotFound.code()));
     }
 
+    // The same error is required for a pre-Amsterdam block even once the chain head has
+    // passed Amsterdam. The test payload clock starts at 1_710_338_135, so this activates
+    // Amsterdam for the second block.
+    const AMSTERDAM_TIMESTAMP: u64 = 1_710_338_137;
+    let chain_spec = Arc::new(
+        test_chain_spec_builder().osaka_activated().with_amsterdam_at(AMSTERDAM_TIMESTAMP).build(),
+    );
+    let (mut node, _) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
+    node.advance_block().await?;
+    node.advance_block().await?;
+    let client = node.rpc_client().unwrap();
+
+    for method in ["eth_getBlockAccessList", "debug_getRawBlockAccessList"] {
+        let error = client
+            .request::<_, serde_json::Value>(method, (BlockNumberOrTag::Number(1),))
+            .await
+            .unwrap_err();
+        let Some(error) = error.as_error_resp() else {
+            panic!("expected a resource not found error, got {error:?}")
+        };
+        assert_eq!(error.code, i64::from(EthRpcErrorCode::ResourceNotFound.code()));
+    }
+
     Ok(())
 }
 
