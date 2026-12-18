@@ -1408,6 +1408,11 @@ impl Discv4Service {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
+        } else if !is_busy &&
+            self.on_entry(node.id, |entry| !entry.has_endpoint_proof) == Some(true)
+        {
+            // Without the ping nothing would prove or evict the entry, so it isn't kept.
+            self.remove_node(node.id);
         }
     }
 
@@ -3433,6 +3438,19 @@ mod tests {
                 assert_eq!(service.queued_pings.len(), num_inserted);
             }
         }
+
+        // With the queue full too, the ping is dropped and so is the unproven node.
+        while service.queued_pings.len() < MAX_QUEUED_PINGS {
+            service.add_node(NodeRecord::new(local_addr, PeerId::random()));
+        }
+        let node = loop {
+            let node = NodeRecord::new(local_addr, PeerId::random());
+            if service.add_node(node) {
+                break node
+            }
+        };
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+        assert_eq!(service.on_entry(node.id, |_| ()), None);
     }
 
     #[reth_concurrency::test]
