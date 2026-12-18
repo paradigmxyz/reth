@@ -1231,6 +1231,11 @@ where
         if config.dev.dev {
             let signers = DevSigner::from_mnemonic(config.dev.dev_mnemonic.as_str(), 20);
             registry.eth_api().signers().write().extend(signers);
+        } else {
+            // `debug_clearTxpool` lets any caller empty the pool, so outside dev mode it is served
+            // over IPC only. Nodes can still merge it back in their RPC hooks.
+            modules.remove_http_method("debug_clearTxpool");
+            modules.remove_ws_method("debug_clearTxpool");
         }
 
         let mut registry = RpcRegistry { registry };

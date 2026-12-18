@@ -73,6 +73,8 @@ Re-executes a block from the bad block cache (see `debug_getBadBlocks`) and retu
 
 Removes all transactions from the transaction pool. Equivalent to `admin_clearTxpool`, but does not report the number of removed transactions.
 
+Outside dev mode (`--dev`), this method is only served over IPC, even when the `debug` namespace is enabled for HTTP or WS.
+
 | Client | Method invocation                                |
 | ------ | ------------------------------------------------ |
 | RPC    | `{"method": "debug_clearTxpool", "params": []}` |
