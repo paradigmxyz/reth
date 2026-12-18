@@ -464,8 +464,11 @@ mod tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     };
+
+    // Signals reach every test in the process, so tests that raise or handle them take turns.
+    static SIGNALS: Mutex<()> = Mutex::new(());
 
     // Sets its flag only after a slow drop, like a task closing the last database handle.
     struct SlowDrop(Arc<AtomicBool>);
@@ -499,6 +502,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn command_outlives_signal_without_signal_handling() {
+        let _signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let runner = CliRunner::try_default_runtime()
             .unwrap()
             .with_config(CliRunnerConfig::new().with_signal_handling(false));
@@ -522,6 +526,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn command_stops_on_shutdown_request_before_tasks() {
+        let _signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let runner = CliRunner::try_default_runtime()
             .unwrap()
             .with_config(CliRunnerConfig::new().with_shutdown_request(true));
@@ -543,6 +548,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn command_ignoring_shutdown_request_is_dropped_on_signal() {
+        let _signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let runner = CliRunner::try_default_runtime()
             .unwrap()
             .with_config(CliRunnerConfig::new().with_shutdown_request(true));
@@ -562,6 +568,7 @@ mod tests {
 
     #[test]
     fn blocking_command_returns_after_its_tasks_are_dropped() {
+        let _signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         for fails in [false, true] {
             let runner = CliRunner::try_default_runtime().unwrap();
             let runtime = runner.runtime();
