@@ -4,6 +4,7 @@
 
 use crate::EthApiError;
 use alloy_consensus::transaction::TxHashRef;
+use alloy_eips::eip8141::{protocol_proof_length, FrameMode, PROOF_CLAIM_LENGTH};
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{FrameRequest, TransactionInfo};
 use evm2::{version::GasId, Version};
@@ -116,6 +117,26 @@ impl<T> From<TransactionSource<T>> for Recovered<T> {
     }
 }
 
+/// Returns whether a supplied proof requires preserving the fields covered by the signature hash.
+///
+/// Claim-only protocol proofs and zero-filled contract verifier proofs are placeholders. The
+/// signature hash commits to each proof's length rather than its bytes, so a contract verifier
+/// proof that is not yet known is carried as zero bytes of its final length.
+pub fn has_signed_frame_proofs(frames: &[FrameRequest]) -> bool {
+    frames.iter().any(|frame| {
+        if frame.mode != FrameMode::Proof || frame.missing_protocol_proof_bytes() != 0 {
+            return false
+        }
+        let contract_verifier =
+            frame.target.address().is_none_or(|target| protocol_proof_length(target).is_none());
+        let zero_proof = frame
+            .data
+            .get(PROOF_CLAIM_LENGTH..)
+            .is_some_and(|proof| proof.iter().all(|byte| *byte == 0));
+        !(contract_verifier && zero_proof)
+    })
+}
+
 /// Reserves calldata gas for omitted fixed-length protocol proofs using the active schedule.
 /// Returns zero for contract proofs or complete witnesses, and errors on gas overflow.
 pub fn frame_proof_padding_gas(
@@ -152,8 +173,8 @@ pub fn frame_proof_padding_gas(
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        Frame, FrameMode, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH,
-        LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+        Frame, LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
+        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
     };
     use alloy_primitives::Bytes;
     use evm2::{ethereum::eip8141::FrameGas, SpecId};
