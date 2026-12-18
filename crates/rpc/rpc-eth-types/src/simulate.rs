@@ -485,10 +485,18 @@ where
 /// Makes a call without fee fields a legacy transaction, or an EIP-2930 transaction when it has an
 /// access list, because EIP-1559 transactions are not valid before London.
 ///
+/// The type of a [`TransactionRequest`] is chosen from its fields and `transactionType` is
+/// ignored, so this sets a zero `gasPrice`, the same value that
+/// [`resolve_transaction_with_account`] fills in for legacy calls. With an access list,
+/// [`TransactionRequest::preferred_type`] then returns EIP-2930 instead of EIP-1559.
+///
 /// An empty `authorizationList` still counts as present and keeps the call an EIP-7702
 /// transaction, so callers that want it unset should omit the field instead of passing `[]`.
 ///
 /// <https://github.com/ethereum/execution-apis/pull/999>
+///
+/// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
+/// [`TransactionRequest::preferred_type`]: alloy_rpc_types_eth::TransactionRequest::preferred_type
 const fn default_to_legacy_before_london(tx: &mut alloy_rpc_types_eth::TransactionRequest) {
     if tx.preferred_type().is_eip1559() && !tx.has_eip1559_fields() {
         tx.gas_price = Some(0);
