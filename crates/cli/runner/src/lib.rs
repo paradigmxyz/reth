@@ -271,7 +271,8 @@ pub struct CliRunnerConfig {
     /// [`Runtime::on_shutdown_request`](reth_tasks::Runtime::on_shutdown_request) and waits up to
     /// [`CliRunnerConfig::graceful_shutdown_timeout`] for it, instead of dropping it at once.
     ///
-    /// Disabled by default. A second signal drops the command.
+    /// Disabled by default. A second signal drops the command, and so does the first one while
+    /// the command has not called `on_shutdown_request`, as during startup.
     pub request_shutdown: bool,
 }
 
@@ -368,7 +369,10 @@ where
         return Ok(())
     }
 
-    runtime.request_shutdown();
+    // Nothing acts on the request, so waiting would only delay the shutdown.
+    if !runtime.request_shutdown() {
+        return Ok(())
+    }
     let timeout = config.graceful_shutdown_timeout;
     run_until_ctrl_c(async {
         reth_concurrency::_async::time::timeout(timeout, fut).await.unwrap_or_else(|_| {
@@ -534,6 +538,26 @@ mod tests {
             });
         res.unwrap();
         assert!(stopped_with_tasks_running, "tasks stopped before the command");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_ignoring_shutdown_request_is_dropped_on_signal() {
+        let runner = CliRunner::try_default_runtime()
+            .unwrap()
+            .with_config(CliRunnerConfig::new().with_shutdown_request(true));
+        let mut ran_after_signal = false;
+        let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = runner
+            .run_command_until_exit(|_| async {
+                // SAFETY: the runner installed its SIGTERM handler before polling this command.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                // Give a runner that waits for the command the chance to keep polling it.
+                reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+                ran_after_signal = true;
+                Ok(())
+            });
+        res.unwrap();
+        assert!(!ran_after_signal, "runner waited for a command that ignores the request");
     }
 
     #[test]
