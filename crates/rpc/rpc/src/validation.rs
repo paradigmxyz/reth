@@ -19,7 +19,7 @@ use evm2::interpreter::gas::COLD_ACCOUNT_ACCESS_COST;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee_types::error::ErrorObject;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_consensus::FullConsensus;
+use reth_consensus::{validate_bal_size, FullConsensus};
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_engine_primitives::PayloadValidator;
 use reth_errors::{BlockExecutionError, ConsensusError, ProviderError};
@@ -235,12 +235,13 @@ where
             },
         )?;
 
-        // Ensure the submitted block access list does not exceed the block gas limit (EIP-7928)
         if let Some(decoded_bal) = decoded_bal {
-            decoded_bal
-                .as_bal()
-                .validate_gas_limit(block.gas_limit())
-                .map_err(ConsensusError::from)?;
+            validate_bal_size(
+                decoded_bal.as_bal(),
+                block.gas_limit(),
+                self.provider.chain_spec().is_bogota_active_at_timestamp(block.timestamp()),
+            )
+            .map_err(ConsensusError::from)?;
         }
 
         let parent_header_hash = parent_header.hash();

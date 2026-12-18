@@ -38,7 +38,7 @@ use alloc::{
     vec::Vec,
 };
 use alloy_consensus::Header;
-use alloy_eip7928::BlockAccessListGasError;
+use alloy_eip7928::{bal::Bal, BlockAccessListGasError, ITEM_COST};
 use alloy_primitives::{BlockHash, BlockNumber, Bloom, B256};
 use core::{error::Error, fmt::Display};
 
@@ -565,6 +565,22 @@ impl From<BlockAccessListGasError> for ConsensusError {
     }
 }
 
+/// Checks the EIP-7928 item limit with the EIP-8483 system call allowance from Bogotá.
+pub fn validate_bal_size(
+    bal: &Bal,
+    gas_limit: u64,
+    is_bogota: bool,
+) -> Result<(), BlockAccessListGasError> {
+    const BAL_SYSTEM_ITEMS: u64 = 12_000;
+
+    let items = bal.total_bal_items();
+    let max_items = gas_limit / ITEM_COST as u64 + if is_bogota { BAL_SYSTEM_ITEMS } else { 0 };
+    if items > max_items {
+        return Err(BlockAccessListGasError { items, max_items, gas_limit })
+    }
+    Ok(())
+}
+
 /// `HeaderConsensusError` combines a `ConsensusError` with the `SealedHeader` it relates to.
 #[derive(thiserror::Error, Debug)]
 #[error("Consensus error: {0}, Invalid header: {1:?}")]
@@ -589,6 +605,8 @@ struct MessageError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_eip7928::AccountChanges;
+    use alloy_primitives::U256;
 
     #[derive(thiserror::Error, Debug)]
     #[error("Custom L2 consensus error")]
@@ -621,5 +639,24 @@ mod tests {
 
         assert_eq!(consensus_err.to_string(), "consensus message");
         assert!(consensus_err.downcast_other_ref::<MessageError>().is_some());
+    }
+
+    #[test]
+    fn bal_item_limit_from_bogota() {
+        let gas_limit = 30_000_000;
+        for (is_bogota, items) in [(false, 15_000), (true, 27_000)] {
+            // One account plus its storage reads exactly fills the item budget.
+            let bal = Bal::from(vec![AccountChanges {
+                storage_reads: (1..items).map(U256::from).collect(),
+                ..Default::default()
+            }]);
+            assert_eq!(validate_bal_size(&bal, gas_limit, is_bogota), Ok(()));
+
+            let gas_limit = gas_limit - 1;
+            assert_eq!(
+                validate_bal_size(&bal, gas_limit, is_bogota),
+                Err(BlockAccessListGasError { items, max_items: items - 1, gas_limit })
+            );
+        }
     }
 }

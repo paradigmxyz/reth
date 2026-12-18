@@ -139,17 +139,20 @@ use crate::tree::{
     },
 };
 use alloy_primitives::Address;
-use evm2::evm::{AccountInfo, Bal as EvmBal, CacheDB, Database, Db};
+use evm2::{
+    evm::{AccountInfo, Bal as EvmBal, CacheDB, Database, Db},
+    SpecId,
+};
 use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, ExecutionTimingStats};
 use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
-use reth_consensus::{ConsensusError, FullConsensus, ReceiptRootBloom};
+use reth_consensus::{validate_bal_size, ConsensusError, FullConsensus, ReceiptRootBloom};
 use reth_engine_primitives::{
     ConfigureEngineEvm, ExecutableTxIterator, ExecutionPayload, InvalidBlockHook, PayloadValidator,
 };
 use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
-    BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
+    BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _, EvmEnv,
     EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
@@ -593,11 +596,10 @@ where
             ensure_ok!(input.try_decoded_access_list().map_err(BlockAccessListDecodeError::new))
                 .map(Arc::new);
 
+        let is_bogota = Into::<SpecId>::into(evm_env.spec_id()).enables(SpecId::BOGOTA);
         if let Some(decoded_bal) = decoded_bal.as_deref() {
             // Reject oversized BAL sidecars before executing the block.
-            ensure_ok!(decoded_bal
-                .as_bal()
-                .validate_gas_limit(input.gas_limit())
+            ensure_ok!(validate_bal_size(decoded_bal.as_bal(), input.gas_limit(), is_bogota)
                 .map_err(ConsensusError::from));
         }
 
@@ -842,7 +844,8 @@ where
                 &output,
                 &mut ctx,
                 receipt_root_bloom,
-                built_bal
+                built_bal,
+                is_bogota
             ),
             block
         );
@@ -1462,6 +1465,7 @@ where
     ///
     /// The `hashed_state` handle wraps the background hashed post state computation.
     #[instrument(level = "debug", target = "engine::tree::payload_validator", skip_all)]
+    #[expect(clippy::too_many_arguments)]
     fn validate_post_execution<T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>>(
         &mut self,
         block: &RecoveredBlock<N::Block>,
@@ -1470,6 +1474,7 @@ where
         ctx: &mut TreeCtx<'_, N>,
         receipt_root_bloom: Option<ReceiptRootBloom>,
         built_bal: Option<BlockAccessList>,
+        is_bogota: bool,
     ) -> Result<(), InsertBlockErrorKind>
     where
         V: PayloadValidator<T, Block = N::Block>,
@@ -1488,8 +1493,9 @@ where
 
         let validation_result = built_bal
             .as_ref()
-            .map(|bal| bal.validate_gas_limit(block.gas_limit()).map_err(ConsensusError::from))
+            .map(|bal| validate_bal_size(bal, block.gas_limit(), is_bogota))
             .transpose()
+            .map_err(ConsensusError::from)
             .and_then(|_| {
                 self.consensus.validate_block_post_execution(
                     block,
