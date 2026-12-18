@@ -432,6 +432,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         res: RequestResult<Vec<N::BlockBody>>,
     ) -> Option<BlockResponseOutcome> {
         let is_likely_bad_response = res.as_ref().map_or(true, |bodies| bodies.is_empty());
+        let timeout = BlockResponseOutcome::on_timeout(peer_id, &res);
 
         if let Some(resp) = self.inflight_bodies_requests.remove(&peer_id) {
             let _ = resp.response.send(res.map(|b| (peer_id, b).into()));
@@ -444,7 +445,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 return self.followup_request(peer_id)
             }
         }
-        None
+        timeout
     }
 
     /// Called on a `GetBlockAccessLists` response from a peer
@@ -454,6 +455,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         res: RequestResult<BlockAccessLists>,
     ) -> Option<BlockResponseOutcome> {
         let is_likely_bad_response = res.is_err();
+        let timeout = BlockResponseOutcome::on_timeout(peer_id, &res);
 
         if let Some(resp) = self.inflight_bals_requests.remove(&peer_id) {
             let _ = resp.response.send(res.map(|b| (peer_id, b).into()));
@@ -465,7 +467,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 return self.followup_request(peer_id)
             }
         }
-        None
+        timeout
     }
 
     /// Called on a `GetReceipts` response from a peer.
@@ -478,6 +480,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         res: RequestResult<ReceiptsResponse<N::Receipt>>,
     ) -> Option<BlockResponseOutcome> {
         let is_likely_bad_response = res.as_ref().map_or(true, |resp| resp.receipts.is_empty());
+        let timeout = BlockResponseOutcome::on_timeout(peer_id, &res);
 
         if let Some(resp) = self.inflight_receipts_requests.remove(&peer_id) {
             let _ = resp.response.send(res.map(|r| (peer_id, r).into()));
@@ -489,7 +492,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 return self.followup_request(peer_id)
             }
         }
-        None
+        timeout
     }
 
     /// Called on a `snap/2` response from a peer.
@@ -508,6 +511,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             }
             Err(_) => true,
         };
+        let timeout = BlockResponseOutcome::on_timeout(peer_id, &res);
 
         if let Some(resp) = inflight {
             let _ = resp.response.send(res.map(|r| (peer_id, r).into()));
@@ -519,7 +523,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 return self.followup_request(peer_id)
             }
         }
-        None
+        timeout
     }
 
     /// Returns a new [`FetchClient`] that can send requests to this type.
@@ -911,6 +915,14 @@ pub(crate) enum BlockResponseOutcome {
     Request(PeerId, BlockRequest),
     /// How to handle a bad response and the reputation change to apply, if any.
     BadResponse(PeerId, ReputationChangeKind),
+}
+
+impl BlockResponseOutcome {
+    /// Reports `peer_id` if its request timed out, as headers responses do.
+    fn on_timeout<T>(peer_id: PeerId, res: &RequestResult<T>) -> Option<Self> {
+        matches!(res, Err(RequestError::Timeout))
+            .then_some(Self::BadResponse(peer_id, ReputationChangeKind::Timeout))
+    }
 }
 
 /// Additional requirements for how to rank peers during selection.
@@ -1713,9 +1725,17 @@ mod tests {
         let (mut fetcher, peer_id) = fetcher_with_peer();
         let rx = insert_inflight_receipts(&mut fetcher, peer_id);
 
-        let _ = fetcher.on_receipts_response(peer_id, Err(RequestError::Timeout));
+        let timeout =
+            Some(BlockResponseOutcome::BadResponse(peer_id, ReputationChangeKind::Timeout));
+        assert_eq!(fetcher.on_receipts_response(peer_id, Err(RequestError::Timeout)), timeout);
 
         assert!(fetcher.peers[&peer_id].last_bad_response.is_some());
+        assert_eq!(fetcher.on_block_bodies_response(peer_id, Err(RequestError::Timeout)), timeout);
+        assert_eq!(
+            fetcher.on_block_access_lists_response(peer_id, Err(RequestError::Timeout)),
+            timeout
+        );
+        assert_eq!(fetcher.on_snap_response(peer_id, Err(RequestError::Timeout)), timeout);
         // Error is forwarded to the caller
         let result = rx.await.unwrap();
         assert_eq!(result.unwrap_err(), RequestError::Timeout);
