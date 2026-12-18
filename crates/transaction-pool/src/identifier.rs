@@ -1,6 +1,5 @@
 //! Identifier types for transactions and senders.
 use alloy_primitives::{map::AddressMap, Address};
-use rustc_hash::FxHashMap;
 
 /// An internal mapping of addresses.
 ///
@@ -8,18 +7,16 @@ use rustc_hash::FxHashMap;
 /// It has capacity for 2^64 unique addresses.
 #[derive(Debug, Default)]
 pub struct SenderIdentifiers {
-    /// The identifier to use next.
-    id: u64,
     /// Assigned [`SenderId`] for an [`Address`].
     address_to_id: AddressMap<SenderId>,
-    /// Reverse mapping of [`SenderId`] to [`Address`].
-    sender_to_address: FxHashMap<SenderId, Address>,
+    /// Reverse mapping of [`SenderId`] to [`Address`], indexed by [`SenderId`].
+    sender_to_address: Vec<Address>,
 }
 
 impl SenderIdentifiers {
     /// Returns the address for the given identifier.
     pub fn address(&self, id: &SenderId) -> Option<&Address> {
-        self.sender_to_address.get(id)
+        usize::try_from(id.0).ok().and_then(|idx| self.sender_to_address.get(idx))
     }
 
     /// Returns the [`SenderId`] that belongs to the given address, if it exists
@@ -29,10 +26,9 @@ impl SenderIdentifiers {
 
     /// Returns the existing [`SenderId`] or assigns a new one if it's missing
     pub fn sender_id_or_create(&mut self, addr: Address) -> SenderId {
-        self.sender_id(&addr).unwrap_or_else(|| {
-            let id = self.next_id();
-            self.address_to_id.insert(addr, id);
-            self.sender_to_address.insert(id, addr);
+        *self.address_to_id.entry(addr).or_insert_with(|| {
+            let id = SenderId(self.sender_to_address.len() as u64);
+            self.sender_to_address.push(addr);
             id
         })
     }
@@ -43,13 +39,6 @@ impl SenderIdentifiers {
         addrs: impl IntoIterator<Item = Address>,
     ) -> Vec<SenderId> {
         addrs.into_iter().map(|addr| self.sender_id_or_create(addr)).collect()
-    }
-
-    /// Returns the current identifier and increments the counter.
-    fn next_id(&mut self) -> SenderId {
-        let id = self.id;
-        self.id = self.id.wrapping_add(1);
-        id.into()
     }
 }
 
@@ -249,20 +238,16 @@ mod tests {
     }
 
     #[test]
-    fn test_next_id_wrapping() {
-        let mut identifiers = SenderIdentifiers { id: u64::MAX, ..Default::default() };
+    fn test_address_out_of_bounds_returns_none() {
+        let mut identifiers = SenderIdentifiers::default();
+        assert_eq!(identifiers.address(&SenderId(0)), None);
+        assert_eq!(identifiers.address(&SenderId(u64::MAX)), None);
 
-        // The current ID is `u64::MAX`, the next ID should wrap around to 0.
-        let id1 = identifiers.next_id();
-        assert_eq!(id1, SenderId(u64::MAX));
-
-        // The next ID should now be 0 because of wrapping.
-        let id2 = identifiers.next_id();
-        assert_eq!(id2, SenderId(0));
-
-        // And then 1, continuing incrementing.
-        let id3 = identifiers.next_id();
-        assert_eq!(id3, SenderId(1));
+        let address = Address::repeat_byte(1);
+        let id = identifiers.sender_id_or_create(address);
+        assert_eq!(id, SenderId(0));
+        assert_eq!(identifiers.address(&id), Some(&address));
+        assert_eq!(identifiers.address(&SenderId(1)), None);
     }
 
     #[test]
