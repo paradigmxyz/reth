@@ -4,6 +4,7 @@ use crate::{
     validate::ValidTransaction, EthPooledTransaction, PoolTransaction, TransactionOrigin,
     TransactionValidationOutcome, TransactionValidator,
 };
+use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 use reth_ethereum_primitives::Block;
 
 /// A transaction validator that determines all transactions to be valid.
@@ -13,6 +14,8 @@ pub struct OkValidator<T = EthPooledTransaction> {
     _phantom: PhantomData<T>,
     /// Whether to mark transactions as propagatable.
     propagate: bool,
+    /// The KZG settings reported to the pool.
+    kzg_settings: EnvKzgSettings,
 }
 
 impl<T> OkValidator<T> {
@@ -21,11 +24,17 @@ impl<T> OkValidator<T> {
         self.propagate = propagate;
         self
     }
+
+    /// Sets the KZG settings the validator reports.
+    pub fn with_kzg_settings(mut self, kzg_settings: EnvKzgSettings) -> Self {
+        self.kzg_settings = kzg_settings;
+        self
+    }
 }
 
 impl<T> Default for OkValidator<T> {
     fn default() -> Self {
-        Self { _phantom: Default::default(), propagate: false }
+        Self { _phantom: Default::default(), propagate: false, kzg_settings: Default::default() }
     }
 }
 
@@ -53,5 +62,9 @@ where
             propagate: self.propagate,
             authorities,
         }
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.kzg_settings.clone()
     }
 }

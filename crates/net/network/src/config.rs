@@ -12,6 +12,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, Hardforks};
 use reth_discv4::{Discv4Config, Discv4ConfigBuilder, NatResolver, DEFAULT_DISCOVERY_ADDRESS};
 use reth_discv5::NetworkStackId;
 use reth_dns_discovery::DnsDiscoveryConfig;
+use reth_ecies::FrameSizeWidth;
 use reth_eth_wire::{
     handshake::{EthHandshake, EthRlpxHandshake},
     EthNetworkPrimitives, HelloMessage, HelloMessageWithProtocols, NetworkPrimitives,
@@ -106,6 +107,8 @@ pub struct NetworkConfig<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// Maximum uncompressed size of a message payload on the `p2p` stream, which carries every
     /// subprotocol.
     pub p2p_max_payload_size: usize,
+    /// Width of the `frame-size` field in `RLPx` frame headers, which must match the peer's.
+    pub rlpx_frame_size_width: FrameSizeWidth,
     /// List of block number-hash pairs to check for required blocks.
     /// If non-empty, peers that don't have these blocks will be filtered out.
     pub required_block_hashes: Vec<BlockNumHash>,
@@ -235,6 +238,8 @@ pub struct NetworkConfigBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
     eth_max_message_size: usize,
     /// Maximum uncompressed size of a message payload on the `p2p` stream.
     p2p_max_payload_size: usize,
+    /// Width of the `frame-size` field in `RLPx` frame headers.
+    rlpx_frame_size_width: FrameSizeWidth,
     /// List of block hashes to check for required blocks.
     required_block_hashes: Vec<BlockNumHash>,
     /// Optional network id
@@ -285,6 +290,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake: Arc::new(EthHandshake::default()),
             eth_max_message_size: MAX_MESSAGE_SIZE,
             p2p_max_payload_size: MAX_PAYLOAD_SIZE,
+            rlpx_frame_size_width: FrameSizeWidth::default(),
             required_block_hashes: Vec::new(),
             network_id: None,
             snap_enabled: false,
@@ -653,11 +659,39 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
     /// to [`MAX_PAYLOAD_SIZE`] (16 MiB, from EIP-706).
     ///
     /// The limit applies to every subprotocol, in both directions, and to the `p2p` handshake.
-    /// An `RLPx` frame carries less than 16 MiB of snappy-compressed data, so a larger value only
-    /// admits messages that compress below that. Sending a frame that does not fit closes the
-    /// session with an error.
+    /// It also caps incoming `RLPx` frames at the worst-case snappy-compressed size of such a
+    /// payload, so a peer cannot make a session buffer a larger frame. With the default
+    /// [`rlpx_frame_size_width`](Self::rlpx_frame_size_width), an `RLPx` frame carries less than
+    /// 16 MiB of snappy-compressed data, so a larger value only admits messages that compress below
+    /// that. Sending a frame that does not fit closes the session with an error.
     pub const fn p2p_max_payload_size(mut self, max_payload_size: usize) -> Self {
         self.p2p_max_payload_size = max_payload_size;
+        self
+    }
+
+    /// Sets the width of the `frame-size` field in `RLPx` frame headers, which defaults to the
+    /// 3-byte field of devp2p.
+    ///
+    /// [`FrameSizeWidth::Wide`] lets a frame carry more than 16 MiB, so messages up to
+    /// [`p2p_max_payload_size`](Self::p2p_max_payload_size) fit even when they do not compress.
+    /// Every peer must use the same width: a node with wide frames only talks to nodes configured
+    /// the same way, not to standard devp2p peers.
+    ///
+    /// Messages over 16 MiB also need the payload and eth message limits raised:
+    ///
+    /// ```
+    /// use reth_network::{FrameSizeWidth, NetworkConfigBuilder};
+    ///
+    /// fn wide_frames(builder: NetworkConfigBuilder) -> NetworkConfigBuilder {
+    ///     const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+    ///     builder
+    ///         .rlpx_frame_size_width(FrameSizeWidth::Wide)
+    ///         .p2p_max_payload_size(MAX_MESSAGE_SIZE)
+    ///         .eth_max_message_size(MAX_MESSAGE_SIZE)
+    /// }
+    /// ```
+    pub const fn rlpx_frame_size_width(mut self, width: FrameSizeWidth) -> Self {
+        self.rlpx_frame_size_width = width;
         self
     }
 
@@ -701,6 +735,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake,
             eth_max_message_size,
             p2p_max_payload_size,
+            rlpx_frame_size_width,
             required_block_hashes,
             network_id,
             snap_enabled,
@@ -803,6 +838,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake,
             eth_max_message_size,
             p2p_max_payload_size,
+            rlpx_frame_size_width,
             required_block_hashes,
         }
     }
@@ -895,10 +931,11 @@ mod tests {
             Some([0xc1, 0x02].as_slice())
         );
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
-        );
+        )
+        .unwrap();
         assert_eq!(
             local_enr.get_decodable::<Vec<u64>>("snap").expect("should read 'snap'").unwrap(),
             vec![2]
@@ -915,10 +952,11 @@ mod tests {
         let discv4 = config.discovery_v4_config.expect("should build discv4 config");
         assert!(!discv4.additional_eip868_rlp_pairs.contains_key(b"snap".as_slice()));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build discv5 config"),
-        );
+        )
+        .unwrap();
         assert!(local_enr.get_raw_rlp("snap").is_none());
     }
 
@@ -1005,10 +1043,11 @@ mod tests {
             )
             .build_with_noop_provider(Arc::new(chain_spec));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
-        );
+        )
+        .unwrap();
 
         // peers on the odyssey network will check discovered enrs for the 'odyssey' key and
         // decide based on this if they attempt and rlpx connection to the peer or not
@@ -1047,10 +1086,11 @@ mod tests {
             .discovery_v5(reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 30303).into()))
             .build_with_noop_provider(Arc::new(chain_spec));
 
-        let (local_enr, _, _, _) = build_local_enr(
+        let local_enr = build_local_enr(
             &config.secret_key,
             &config.discovery_v5_config.expect("should build config"),
-        );
+        )
+        .unwrap();
 
         let advertised_fork_id = *local_enr
             .get_decodable::<Vec<ForkId>>(NetworkStackId::ETH)

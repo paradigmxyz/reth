@@ -70,7 +70,7 @@ pub trait StorageRootProvider {
 /// A type that can iterate over consecutive hashed accounts and storage slots, and generate
 /// boundary proofs for them, for serving `snap/2` (EIP-8189) `GetAccountRange`/`GetStorageRanges`
 /// requests. Hash-native throughout, unlike [`StorageRootProvider`].
-#[auto_impl::auto_impl(&, Box, Arc)]
+#[auto_impl::auto_impl(&mut, Box)]
 pub trait StateRangeProvider {
     /// Returns accounts (hash, account) in `[start, limit]`, bounded by `response_bytes`.
     fn account_range(
@@ -104,6 +104,12 @@ pub trait StateRangeProvider {
         hashed_address: B256,
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>>;
+
+    /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
+    /// that read would rewind the trie to this root, which takes up to seconds for an old root.
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        Ok(true)
+    }
 }
 
 /// A type that resolves retained state roots into reusable state range views.

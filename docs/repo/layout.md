@@ -80,6 +80,7 @@ The networking component mainly lives in [`net/network`](../../crates/net/networ
 - [`net/discv4`](../../crates/net/discv4): An implementation of the [discv4][discv4] protocol
 - [`net/discv5`](../../crates/net/discv5): An implementation of the discv5 node discovery protocol.
 - [`net/dns`](../../crates/net/dns): An implementation of node discovery via DNS ([EIP-1459][eip-1459])
+- [`net/kbucket`](../../crates/net/kbucket): The Kademlia routing table used by node discovery.
 
 #### Protocol
 

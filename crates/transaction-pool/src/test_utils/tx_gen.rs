@@ -379,6 +379,15 @@ pub fn blob_tx_without_blobs_at(
     blobs: u8,
     nonce: u64,
 ) -> (EthPooledTransaction, BlobTransactionCellSidecar) {
+    blob_tx_without_blobs_with_settings(blobs, nonce, &EnvKzgSettings::Default)
+}
+
+/// Returns [`blob_tx_without_blobs_at`] with commitments and proofs made with `settings`.
+pub fn blob_tx_without_blobs_with_settings(
+    blobs: u8,
+    nonce: u64,
+    settings: &EnvKzgSettings,
+) -> (EthPooledTransaction, BlobTransactionCellSidecar) {
     let blobs = (0..blobs)
         .map(|index| {
             // The last byte of the first field element keeps it below the modulus.
@@ -387,9 +396,9 @@ pub fn blob_tx_without_blobs_at(
             blob
         })
         .collect();
-    let full = BlobTransactionSidecarEip7594::try_from_blobs(blobs).unwrap();
-    let cells =
-        BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get()).unwrap();
+    let full =
+        BlobTransactionSidecarEip7594::try_from_blobs_with_settings(blobs, settings.get()).unwrap();
+    let cells = BlobTransactionCellSidecar::try_from_sidecar(&full, settings.get()).unwrap();
     let tx = TxEip4844 {
         chain_id: 1,
         nonce,
