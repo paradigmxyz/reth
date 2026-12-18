@@ -2533,6 +2533,7 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use proptest::prelude::*;
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -5696,5 +5697,162 @@ mod tests {
         assert_eq!(t1.id().nonce, 1, "expected nonce 1, got {}", t1.id().nonce);
         assert_eq!(t2.id().nonce, 2, "expected nonce 2, got {}", t2.id().nonce);
         assert_eq!(t3.id().nonce, 3, "expected nonce 3, got {}", t3.id().nonce);
+    }
+
+    #[derive(Debug, Clone)]
+    enum PoolOp {
+        Add { sender: usize, nonce_offset: u64, fee: u128, blob_fee: u128, value: u64 },
+        Block { sender: usize, mined: u64, balance: u64, base_fee: u64, blob_fee: u128 },
+        Remove { tx: prop::sample::Index },
+        RemoveWithDescendants { tx: prop::sample::Index },
+        RemoveSender { sender: usize },
+    }
+
+    fn pool_op() -> impl Strategy<Value = PoolOp> {
+        let sender = 0..4usize;
+        let fee = prop::sample::select(vec![7u128, 10, 20, 50, 200]);
+        let blob_fee = prop::sample::select(vec![1u128, 10, 100]);
+        let value = prop::sample::select(vec![0u64, 1_000_000, 500_000_000]);
+        let balance = prop::sample::select(vec![0u64, 2_000_000, 600_000_000, 2_000_000_000]);
+        let base_fee = prop::sample::select(vec![7u64, 15, 100]);
+        let block_blob_fee = prop::sample::select(vec![1u128, 20, 200]);
+        prop_oneof![
+            7 => (sender.clone(), 0..5u64, fee, blob_fee, value).prop_map(
+                |(sender, nonce_offset, fee, blob_fee, value)| {
+                    PoolOp::Add { sender, nonce_offset, fee, blob_fee, value }
+                }
+            ),
+            2 => (sender.clone(), 0..3u64, balance, base_fee, block_blob_fee).prop_map(
+                |(sender, mined, balance, base_fee, blob_fee)| {
+                    PoolOp::Block { sender, mined, balance, base_fee, blob_fee }
+                }
+            ),
+            1 => any::<prop::sample::Index>().prop_map(|tx| PoolOp::Remove { tx }),
+            1 => any::<prop::sample::Index>().prop_map(|tx| PoolOp::RemoveWithDescendants { tx }),
+            1 => sender.prop_map(|sender| PoolOp::RemoveSender { sender }),
+        ]
+    }
+
+    /// Checks that all indices agree and that every pending transaction is executable.
+    fn check_pool_invariants(pool: &TxPool<MockOrdering>) -> Result<(), TestCaseError> {
+        let all = &pool.all_transactions;
+        let size = pool.size();
+        prop_assert_eq!(size.pending + size.basefee + size.queued + size.blob, all.txs.len());
+
+        let mut counts = FxHashMap::default();
+        let mut previous = None::<(TransactionId, bool, U256)>;
+        for (id, tx) in &all.txs {
+            *counts.entry(id.sender).or_default() += 1;
+            prop_assert!(pool.subpool_contains(tx.subpool, id));
+            prop_assert!(all.by_hash.contains_key(tx.transaction.hash()));
+
+            // The sender's previous transaction, if any, precedes this one in `txs`.
+            let info = &all.sender_info[&id.sender];
+            let (is_next, spent) = match previous {
+                Some((prev, pending, spent)) if id.sender == prev.sender => {
+                    (pending && prev.nonce + 1 == id.nonce, spent)
+                }
+                _ => (id.nonce == info.state_nonce, U256::ZERO),
+            };
+            let spent = spent + *tx.transaction.cost();
+            if tx.subpool.is_pending() {
+                prop_assert!(is_next, "nonce gap or parked ancestor: {:?}", id);
+                prop_assert!(spent <= info.balance, "overdraft: {:?}", id);
+                prop_assert!(tx.transaction.max_fee_per_gas() >= all.pending_fees.base_fee.into());
+                if let Some(blob_fee) = tx.transaction.max_fee_per_blob_gas() {
+                    prop_assert!(blob_fee >= all.pending_fees.blob_fee);
+                }
+            }
+            previous = Some((*id, tx.subpool.is_pending(), spent));
+        }
+        prop_assert_eq!(&all.tx_counter, &counts);
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+        #[test]
+        fn pool_invariants_hold_after_random_operations(
+            ops in prop::collection::vec(pool_op(), 1..80),
+            evict in any::<bool>(),
+        ) {
+            let mut config = PoolConfig { max_account_slots: 4, ..Default::default() };
+            if evict {
+                config.pending_limit.max_txs = 3;
+                config.basefee_limit.max_txs = 3;
+                config.queued_limit.max_txs = 3;
+                config.blob_limit.max_txs = 3;
+            }
+            let mut pool = TxPool::new(MockOrdering::default(), config);
+            let mut f = MockTransactionFactory::default();
+            let senders = [1, 2, 3, 4].map(Address::repeat_byte);
+            let mut accounts = [(0, U256::from(1_000_000_000u64)); 4];
+            let mut hashes = Vec::new();
+
+            for op in ops {
+                match op {
+                    PoolOp::Add { sender, nonce_offset, fee, blob_fee, value } => {
+                        // A sender can't mix blob and non-blob transactions.
+                        let tx = if sender >= 2 {
+                            MockTransaction::eip4844().with_blob_fee(blob_fee)
+                        } else {
+                            MockTransaction::eip1559()
+                        };
+                        let (nonce, balance) = accounts[sender];
+                        let tx = f.validated(
+                            tx.with_sender(senders[sender])
+                                .with_nonce(nonce + nonce_offset)
+                                .with_max_fee(fee)
+                                .with_priority_fee(fee)
+                                .with_gas_limit(21_000)
+                                .with_value(U256::from(value))
+                                .rng_hash(),
+                        );
+                        let hash = *tx.hash();
+                        if pool.add_transaction(tx, balance, nonce, None).is_ok() {
+                            hashes.push(hash);
+                        }
+                    }
+                    PoolOp::Block { sender, mined, balance, base_fee, blob_fee } => {
+                        let nonce = accounts[sender].0 + mined;
+                        let balance = U256::from(balance);
+                        accounts[sender] = (nonce, balance);
+                        let id = f.ids.sender_id_or_create(senders[sender]);
+                        let mined = pool
+                            .all_transactions
+                            .txs_iter(id)
+                            .take_while(|(tx_id, _)| tx_id.nonce < nonce)
+                            .map(|(_, tx)| *tx.transaction.hash())
+                            .collect();
+                        let mut changed = FxHashMap::default();
+                        changed.insert(id, SenderInfo { state_nonce: nonce, balance });
+                        let mut info = pool.block_info();
+                        info.pending_basefee = base_fee;
+                        info.pending_blob_fee = Some(blob_fee);
+                        pool.on_canonical_state_change(info, mined, changed, PoolUpdateKind::Commit);
+                    }
+                    PoolOp::Remove { tx } => {
+                        if !hashes.is_empty() {
+                            pool.remove_transactions(vec![*tx.get(&hashes)]);
+                        }
+                    }
+                    PoolOp::RemoveWithDescendants { tx } => {
+                        if !hashes.is_empty() {
+                            pool.remove_transactions_and_descendants(vec![*tx.get(&hashes)]);
+                        }
+                    }
+                    PoolOp::RemoveSender { sender } => {
+                        let id = f.ids.sender_id_or_create(senders[sender]);
+                        pool.remove_transactions_by_sender(id);
+                    }
+                }
+                if evict {
+                    pool.discard_worst();
+                }
+                check_pool_invariants(&pool)?;
+            }
+        }
     }
 }
