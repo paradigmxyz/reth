@@ -37,6 +37,8 @@ use tracing::{debug, debug_span, info, trace, warn, Span};
 
 type PayloadFuture<P> = Pin<Box<dyn Future<Output = Result<P, PayloadBuilderError>> + Send>>;
 type ResolvePayloadResult<P, Job> = (Option<PayloadFuture<P>>, Option<PayloadJobEntry<Job>>);
+// Latest resolved payload, tagged with the sequence number of the job that built it.
+type CachedPayload<P> = Option<(PayloadId, u64, BlockTimestamp, P)>;
 
 /// A communication channel to the [`PayloadBuilderService`] that can retrieve payloads.
 ///
@@ -241,9 +243,11 @@ where
     payload_events: broadcast::Sender<Events<T>>,
     /// We retain latest resolved payload just to make sure that we can handle repeating
     /// requests for it gracefully.
-    cached_payload_rx: watch::Receiver<Option<(PayloadId, BlockTimestamp, T::BuiltPayload)>>,
+    cached_payload_rx: watch::Receiver<CachedPayload<T::BuiltPayload>>,
     /// Sender half of the cached payload channel.
-    cached_payload_tx: watch::Sender<Option<(PayloadId, BlockTimestamp, T::BuiltPayload)>>,
+    cached_payload_tx: watch::Sender<CachedPayload<T::BuiltPayload>>,
+    /// Sequence number assigned to the next payload job, so jobs reusing an id are ordered.
+    next_job_seq: u64,
 }
 
 const PAYLOAD_EVENTS_BUFFER_SIZE: usize = 20;
@@ -279,6 +283,7 @@ where
             payload_events,
             cached_payload_rx,
             cached_payload_tx,
+            next_job_seq: 0,
         };
 
         let handle = service.handle();
@@ -327,14 +332,14 @@ where
         let start = Instant::now();
         debug!(target: "payload_builder", %id, "resolving payload job");
 
-        if let Some((cached, _, payload)) = &*self.cached_payload_rx.borrow() &&
-            *cached == id
-        {
-            self.metrics.resolve_duration_seconds.record(start.elapsed());
-            return (Some(Box::pin(core::future::ready(Ok(payload.clone())))), None);
-        }
-
+        // An active job is newer than any cached payload for the same id.
         let Some(job) = self.payload_jobs.iter().position(|entry| entry.id == id) else {
+            if let Some((cached, _, _, payload)) = &*self.cached_payload_rx.borrow() &&
+                *cached == id
+            {
+                self.metrics.resolve_duration_seconds.record(start.elapsed());
+                return (Some(Box::pin(core::future::ready(Ok(payload.clone())))), None);
+            }
             return (None, None)
         };
         // Resolving may spawn empty or fallback build workers that inherit the current span, so
@@ -342,6 +347,7 @@ where
         let span = self.payload_jobs[job].span.clone();
         let (fut, keep_alive) = span.in_scope(|| self.payload_jobs[job].job.resolve_kind(kind));
         let payload_timestamp = self.payload_jobs[job].job.payload_timestamp();
+        let seq = self.payload_jobs[job].seq;
 
         let mut resolved_job =
             (keep_alive == KeepPayloadJobAlive::No).then(|| self.payload_jobs.swap_remove(job));
@@ -366,7 +372,16 @@ where
                 }
 
                 if let Ok(timestamp) = payload_timestamp {
-                    let _ = cached_payload_tx.send(Some((id, timestamp, payload.clone().into())));
+                    // A newer job with the same id may have resolved while this one was pending.
+                    cached_payload_tx.send_if_modified(|cached| {
+                        if cached.as_ref().is_some_and(|(cached_id, cached_seq, _, _)| {
+                            *cached_id == id && *cached_seq > seq
+                        }) {
+                            return false
+                        }
+                        *cached = Some((id, seq, timestamp, payload.clone().into()));
+                        true
+                    });
                 }
 
                 resolved_metrics
@@ -380,7 +395,7 @@ where
 
     /// Returns the payload timestamp for the given payload.
     fn payload_timestamp(&self, id: PayloadId) -> Option<Result<u64, PayloadBuilderError>> {
-        if let Some((cached_id, timestamp, _)) = *self.cached_payload_rx.borrow() &&
+        if let Some((cached_id, _, timestamp, _)) = *self.cached_payload_rx.borrow() &&
             cached_id == id
         {
             return Some(Ok(timestamp));
@@ -424,7 +439,7 @@ where
             // requests
             // we don't care about the order of the jobs, so we can just swap_remove them
             for idx in (0..this.payload_jobs.len()).rev() {
-                let PayloadJobEntry { mut job, id, span, leases } =
+                let PayloadJobEntry { mut job, id, seq, span, leases } =
                     this.payload_jobs.swap_remove(idx);
 
                 let poll_result = {
@@ -443,7 +458,7 @@ where
                         this.metrics.set_active_jobs(this.payload_jobs.len());
                     }
                     Poll::Pending => {
-                        this.payload_jobs.push(PayloadJobEntry { job, id, span, leases });
+                        this.payload_jobs.push(PayloadJobEntry { job, id, seq, span, leases });
                     }
                 }
             }
@@ -482,9 +497,11 @@ where
                                     this.payload_jobs.push(PayloadJobEntry {
                                         job,
                                         id,
+                                        seq: this.next_job_seq,
                                         span: job_span,
                                         leases,
                                     });
+                                    this.next_job_seq += 1;
                                     this.payload_events.send(Events::Attributes(attributes)).ok();
 
                                     // Clear stale cached payload for this id so
@@ -494,7 +511,7 @@ where
                                         .cached_payload_rx
                                         .borrow()
                                         .as_ref()
-                                        .is_some_and(|(cached_id, _, _)| *cached_id == id)
+                                        .is_some_and(|(cached_id, _, _, _)| *cached_id == id)
                                     {
                                         trace!(target: "payload_builder", %id, "clearing stale cached payload for reused payload id");
                                         let _ = this.cached_payload_tx.send(None);
@@ -671,6 +688,7 @@ impl std::fmt::Debug for PayloadBuilderLease {
 struct PayloadJobEntry<Job> {
     job: Job,
     id: PayloadId,
+    seq: u64,
     span: Span,
     leases: Vec<PayloadBuilderLease>,
 }
@@ -679,9 +697,99 @@ struct PayloadJobEntry<Job> {
 mod tests {
     use super::*;
     use crate::test_utils::test_payload_service;
-    use alloy_primitives::Address;
-    use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
+    use alloy_consensus::{Block, Header};
+    use alloy_primitives::{Address, U256};
+    use reth_ethereum_engine_primitives::{EthBuiltPayload, EthEngineTypes, EthPayloadAttributes};
+    use reth_primitives_traits::{Block as _, RecoveredBlock};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Job generator whose resolve futures wait for the test to send the payload.
+    struct GatedGenerator(mpsc::UnboundedSender<oneshot::Sender<EthBuiltPayload>>);
+
+    struct GatedJob {
+        gate: Option<oneshot::Receiver<EthBuiltPayload>>,
+        attr: EthPayloadAttributes,
+    }
+
+    impl PayloadJobGenerator for GatedGenerator {
+        type Job = GatedJob;
+
+        fn new_payload_job(
+            &self,
+            input: BuildNewPayload<EthPayloadAttributes>,
+            _id: PayloadId,
+        ) -> Result<GatedJob, PayloadBuilderError> {
+            let (tx, rx) = oneshot::channel();
+            self.0.send(tx).unwrap();
+            Ok(GatedJob { gate: Some(rx), attr: input.attributes })
+        }
+    }
+
+    impl Future for GatedJob {
+        type Output = Result<(), PayloadBuilderError>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    impl PayloadJob for GatedJob {
+        type PayloadAttributes = EthPayloadAttributes;
+        type ResolvePayloadFuture = PayloadFuture<EthBuiltPayload>;
+        type BuiltPayload = EthBuiltPayload;
+
+        fn best_payload(&self) -> Result<EthBuiltPayload, PayloadBuilderError> {
+            Err(PayloadBuilderError::MissingPayload)
+        }
+
+        fn payload_attributes(&self) -> Result<EthPayloadAttributes, PayloadBuilderError> {
+            Ok(self.attr.clone())
+        }
+
+        fn payload_timestamp(&self) -> Result<u64, PayloadBuilderError> {
+            Ok(self.attr.timestamp)
+        }
+
+        fn resolve_kind(
+            &mut self,
+            _kind: PayloadKind,
+        ) -> (Self::ResolvePayloadFuture, KeepPayloadJobAlive) {
+            let gate = self.gate.take().unwrap();
+            (Box::pin(async move { Ok(gate.await?) }), KeepPayloadJobAlive::No)
+        }
+    }
+
+    fn built(n: u64) -> EthBuiltPayload {
+        let block =
+            Block { header: Header { number: n, ..Default::default() }, body: Default::default() };
+        EthBuiltPayload::new(
+            Arc::new(RecoveredBlock::new_sealed(block.seal_slow(), vec![])),
+            U256::ZERO,
+            Some(Default::default()),
+            None,
+        )
+    }
+
+    fn input() -> BuildNewPayload<EthPayloadAttributes> {
+        BuildNewPayload {
+            attributes: EthPayloadAttributes { timestamp: 1, ..Default::default() },
+            parent_hash: B256::ZERO,
+            resources: PayloadBuilderResources::default(),
+        }
+    }
+
+    fn gated_service() -> (
+        PayloadBuilderHandle<EthEngineTypes>,
+        mpsc::UnboundedReceiver<oneshot::Sender<EthBuiltPayload>>,
+        reth_concurrency::_async::task::JoinHandle<()>,
+    ) {
+        let (gates, gates_rx) = mpsc::unbounded_channel();
+        let (service, handle) = PayloadBuilderService::<_, _, EthEngineTypes>::new(
+            GatedGenerator(gates),
+            futures_util::stream::empty::<CanonStateNotification>(),
+        );
+        (handle, gates_rx, reth_concurrency::_async::spawn(service))
+    }
 
     struct DropProbe(Arc<AtomicBool>);
 
@@ -716,6 +824,48 @@ mod tests {
 
         handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
         assert!(dropped.load(Ordering::Acquire));
+        service.abort();
+    }
+
+    // Schedule A: A's in-flight resolve completes after B is registered, then B is resolved.
+    #[reth_concurrency::test]
+    async fn stale_resolve_shadows_replacement_job() {
+        let (handle, mut gates, service) = gated_service();
+        let id = handle.send_new_payload(input()).await.unwrap().unwrap();
+        let gate_a = gates.recv().await.unwrap();
+        let first = handle.resolve_kind(id, PayloadKind::WaitForPending);
+
+        assert_eq!(handle.send_new_payload(input()).await.unwrap().unwrap(), id);
+        let gate_b = gates.recv().await.unwrap();
+
+        gate_a.send(built(0)).unwrap();
+        let a = first.await.unwrap().unwrap();
+        gate_b.send(built(1)).unwrap();
+        let b = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
+
+        assert_eq!(a.block().number(), 0);
+        assert_eq!(b.block().number(), 1, "resolve of replacement job returned stale job A");
+        service.abort();
+    }
+
+    // Schedule B: B is resolved and cached, then A's in-flight resolve overwrites the cache.
+    #[reth_concurrency::test]
+    async fn stale_resolve_overwrites_replacement_cache() {
+        let (handle, mut gates, service) = gated_service();
+        let id = handle.send_new_payload(input()).await.unwrap().unwrap();
+        let gate_a = gates.recv().await.unwrap();
+        let first = handle.resolve_kind(id, PayloadKind::WaitForPending);
+
+        assert_eq!(handle.send_new_payload(input()).await.unwrap().unwrap(), id);
+        gates.recv().await.unwrap().send(built(1)).unwrap();
+        let b = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
+        assert_eq!(b.block().number(), 1);
+
+        gate_a.send(built(0)).unwrap();
+        first.await.unwrap().unwrap();
+        let again = handle.resolve_kind(id, PayloadKind::WaitForPending).await.unwrap().unwrap();
+
+        assert_eq!(again.block().number(), 1, "cached replacement overwritten by stale job A");
         service.abort();
     }
 }

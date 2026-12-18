@@ -8,7 +8,7 @@ use enr::Enr;
 use futures::{FutureExt, StreamExt};
 use reth_concurrency::{_async::task::JoinHandle, sync::time::Instant};
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
-use reth_discv5::{DiscoveredPeer, Discv5};
+use reth_discv5::{DiscoveredPeer, Discv5, ListenConfig};
 use reth_dns_discovery::{
     DnsDiscoveryConfig, DnsDiscoveryHandle, DnsDiscoveryService, DnsNodeRecordUpdate, DnsResolver,
 };
@@ -62,7 +62,7 @@ pub struct Discovery {
     /// Handler to interact with the Discovery v5 service
     discv5: Option<Discv5>,
     /// All KAD table updates from the discv5 service.
-    discv5_updates: Option<ReceiverStream<discv5::Event>>,
+    discv5_updates: Option<ReceiverStream<reth_discv5::Event>>,
     /// Background task that, in shared-port mode, drains `UnrecognizedFrame`s from discv5 and
     /// feeds them into the discv4 ingress so packets advance without polling `Discovery`.
     #[cfg_attr(
@@ -158,12 +158,8 @@ impl Discovery {
                         })?
                         .port();
 
-                    let listen_config = &discv5_config.discv5_config_mut().listen_config;
-                    let secondary_addr = reth_discv5::config::sibling_addr(
-                        listen_config,
-                        discovery_v4_addr,
-                        shared_port,
-                    );
+                    let secondary_addr =
+                        discv5_config.listen_config().sibling_addr(discovery_v4_addr, shared_port);
                     let secondary_socket = match secondary_addr {
                         Some(addr) => Some(bind_socket(addr).await?),
                         None => None,
@@ -227,14 +223,13 @@ impl Discovery {
         let nat_resolver = if discv4.is_none() &&
             let Some(config) = &mut discv5_config
         {
-            let config = config.discv5_config_mut();
             nat.filter(|nat| match nat {
                 NatResolver::None => false,
                 // Use the address or hostname explicitly configured by the operator.
                 NatResolver::ExternalIp(_) | NatResolver::ExternalAddr(_) => true,
                 // Preserve manual addresses and let discv5 handle reachability checks. Its check
                 // for incoming connections starts when peer votes change the advertised address.
-                _ => config.enr_update && config.auto_nat_listen_duration.is_none(),
+                _ => config.enr_update() && config.auto_nat_listen_duration().is_none(),
             })
             .map(|nat| ResolveNatInterval::interval(nat, RESOLVE_EXTERNAL_IP_INTERVAL))
         } else {
@@ -252,8 +247,7 @@ impl Discovery {
                 } else {
                     (secondary, Some(primary))
                 };
-                config.discv5_config_mut().listen_config =
-                    discv5::ListenConfig::FromSockets { ipv4, ipv6 };
+                *config.listen_config_mut() = ListenConfig::FromSockets { ipv4, ipv6 };
             }
 
             let (discv5, discv5_updates) = Discv5::start(&sk, config).await?;
@@ -273,8 +267,10 @@ impl Discovery {
                 let handle = tokio::spawn(
                     async move {
                         while let Some(event) = updates.recv().await {
-                            if let discv5::Event::UnrecognizedFrame(frame) = &event {
-                                ingress.handle_packet(&frame.packet, frame.src_address).await;
+                            if let reth_discv5::Event::UnrecognizedFrame { src_address, packet } =
+                                &event
+                            {
+                                ingress.handle_packet(packet, *src_address).await;
                                 continue;
                             }
                             if tx.send(event).await.is_err() {
@@ -405,19 +401,35 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        _ =
-            self.discovered_nodes.get_or_insert(peer_id, || {
-                self.queued_events.push_back(DiscoveryEvent::NewNode(
-                    DiscoveredEvent::EventQueued { peer_id, addr, fork_id },
-                ));
+        // Forward again only if the TCP endpoint changed, not just the UDP port.
+        if let Some(known) = self.discovered_nodes.get(&peer_id) &&
+            known.tcp().port() == tcp_addr.port() &&
+            known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
+        {
+            return
+        }
+        self.discovered_nodes.insert(peer_id, addr);
+        self.queued_events.push_back(DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+            peer_id,
+            addr,
+            fork_id,
+        }));
+    }
 
-                addr
-            })
+    /// Forwards a referred discv4 [`NodeRecord`] only for unknown nodes, as its TCP port may be
+    /// forged.
+    fn on_referred_node_record(&mut self, record: NodeRecord) {
+        if self.discovered_nodes.get(&record.id).is_none() {
+            self.on_node_record_update(record, None);
+        }
     }
 
     fn on_discv4_update(&mut self, update: DiscoveryUpdate) {
         match update {
             DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
+                self.on_referred_node_record(record);
+            }
+            DiscoveryUpdate::Updated(record) => {
                 self.on_node_record_update(record, None);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
@@ -500,15 +512,15 @@ impl Discovery {
         // from peer votes, and only update address families the service is listening on.
         let result = match external_ip {
             IpAddr::V4(ip) if enr.udp4().is_some() && enr.ip4() != Some(ip) => {
-                discv5.with_discv5(|discv5| discv5.enr_insert("ip", &ip))
+                discv5.enr_insert("ip", &ip)
             }
             IpAddr::V6(ip) if enr.udp6().is_some() && enr.ip6() != Some(ip) => {
-                discv5.with_discv5(|discv5| discv5.enr_insert("ip6", &ip))
+                discv5.enr_insert("ip6", &ip)
             }
             _ => return,
         };
         match result {
-            Ok(_) => debug!(target: "net::discovery", ?external_ip, "Updated external IP"),
+            Ok(()) => debug!(target: "net::discovery", ?external_ip, "Updated external IP"),
             Err(err) => {
                 debug!(target: "net::discovery", ?external_ip, %err, "Failed to update external IP");
             }
@@ -606,7 +618,7 @@ mod tests {
     }
 
     use reth_discv4::Discv4ConfigBuilder;
-    use reth_discv5::{enr::EnrCombinedKeyWrapper, enr_to_discv4_id};
+    use reth_network_peers::pk2id;
     use tracing::trace;
 
     async fn start_discovery_node(udp_port_discv4: u16, udp_port_discv5: u16) -> Discovery {
@@ -618,9 +630,8 @@ mod tests {
         // disable `NatResolver`
         let discv4_config = Discv4ConfigBuilder::default().external_ip_resolver(None).build();
 
-        let discv5_listen_config = discv5::ListenConfig::from(discv5_addr);
         let discv5_config = reth_discv5::Config::builder(discv5_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
+            .listen_config(ListenConfig::from(discv5_addr))
             .build();
 
         Discovery::new(
@@ -657,13 +668,12 @@ mod tests {
         let udp_port = socket.local_addr().unwrap().port();
         let external_ip = "203.0.113.7".parse().unwrap();
         // The advertised TCP port may differ from the listener port behind NAT.
-        let mut config = reth_discv5::Config::builder("127.0.0.1:30309".parse().unwrap()).build();
-        // Install pre-bound sockets after the builder normalizes its listen addresses.
-        let discv5_config = config.discv5_config_mut();
-        discv5_config.listen_config =
-            discv5::ListenConfig::FromSockets { ipv4: Some(socket), ipv6: None };
         // Explicit NAT addresses still apply when peer-driven ENR updates are disabled.
-        discv5_config.enr_update = false;
+        let mut config = reth_discv5::Config::builder("127.0.0.1:30309".parse().unwrap())
+            .disable_enr_update()
+            .build();
+        // Install pre-bound sockets after the builder normalizes its listen addresses.
+        *config.listen_config_mut() = ListenConfig::FromSockets { ipv4: Some(socket), ipv6: None };
         let mut discovery =
             start_discv5_only(config, Some(NatResolver::ExternalIp(external_ip))).await;
         let discv5 = discovery.discv5().unwrap();
@@ -695,9 +705,8 @@ mod tests {
         assert_eq!(discv5.local_enr().seq(), seq);
 
         // Peer votes can change the address and mapped UDP port between NAT resolutions.
-        discv5.with_discv5(|discv5| {
-            discv5.update_local_enr_socket((Ipv4Addr::LOCALHOST, 30310).into(), false);
-        });
+        discv5.enr_insert("ip", &Ipv4Addr::LOCALHOST).unwrap();
+        discv5.enr_insert("udp", &30310u16).unwrap();
         discovery.on_external_ip(external_ip);
         assert_eq!(discv5.node_record().unwrap(), NodeRecord { udp_port: 30310, ..record });
     }
@@ -707,13 +716,13 @@ mod tests {
         for (enr_update, auto_nat_listen_duration) in
             [(false, None), (true, Some(Duration::from_secs(300)))]
         {
-            let mut config = reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 0).into()).build();
-            let discv5_config = config.discv5_config_mut();
-            discv5_config.listen_config =
-                discv5::ListenConfig::Ipv4 { ip: Ipv4Addr::LOCALHOST, port: 0 };
-            discv5_config.enr_update = enr_update;
-            // Set this after building: the upstream builder clears the reachability timer.
-            discv5_config.auto_nat_listen_duration = auto_nat_listen_duration;
+            let mut builder = reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 0).into())
+                .listen_config(ListenConfig::Ipv4 { ip: Ipv4Addr::LOCALHOST, port: 0 })
+                .auto_nat_listen_duration(auto_nat_listen_duration);
+            if !enr_update {
+                builder = builder.disable_enr_update();
+            }
+            let config = builder.build();
             let discovery = start_discv5_only(config, Some(NatResolver::Any)).await;
 
             // No automatic lookup may overwrite a pinned address or bypass reachability checks.
@@ -728,12 +737,12 @@ mod tests {
         let bound_rlpx_port = 30307;
         let discv5_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut discv5_config = reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 0).into())
-            .discv5_config(discv5::ConfigBuilder::new(discv5_addr.into()).build())
+            .listen_config(discv5_addr.into())
             .build();
 
         set_bound_rlpx_port_if_unset(&mut discv5_config, bound_rlpx_port);
 
-        let (enr, _, _, _) = reth_discv5::build_local_enr(&secret_key, &discv5_config);
+        let enr = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
         assert_eq!(enr.tcp4(), Some(bound_rlpx_port));
     }
 
@@ -743,13 +752,12 @@ mod tests {
 
         let advertised_addr: SocketAddr = "127.0.0.1:30308".parse().unwrap();
         let discv5_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut discv5_config = reth_discv5::Config::builder(advertised_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_addr.into()).build())
-            .build();
+        let mut discv5_config =
+            reth_discv5::Config::builder(advertised_addr).listen_config(discv5_addr.into()).build();
 
         set_bound_rlpx_port_if_unset(&mut discv5_config, 30307);
 
-        let (enr, _, _, _) = reth_discv5::build_local_enr(&secret_key, &discv5_config);
+        let enr = reth_discv5::build_local_enr(&secret_key, &discv5_config).unwrap();
         assert_eq!(enr.tcp4(), Some(advertised_addr.port()));
     }
 
@@ -760,15 +768,13 @@ mod tests {
         // set up test
         let mut node_1 = start_discovery_node(40014, 40015).await;
         let discv4_enr_1 = node_1.discv4.as_ref().unwrap().node_record();
-        let discv5_enr_node_1 =
-            node_1.discv5.as_ref().unwrap().with_discv5(|discv5| discv5.local_enr());
+        let discv5_enr_node_1 = node_1.discv5.as_ref().unwrap().local_enr();
         let discv4_id_1 = discv4_enr_1.id;
         let discv5_id_1 = discv5_enr_node_1.node_id();
 
         let mut node_2 = start_discovery_node(40024, 40025).await;
         let discv4_enr_2 = node_2.discv4.as_ref().unwrap().node_record();
-        let discv5_enr_node_2 =
-            node_2.discv5.as_ref().unwrap().with_discv5(|discv5| discv5.local_enr());
+        let discv5_enr_node_2 = node_2.discv5.as_ref().unwrap().local_enr();
         let discv4_id_2 = discv4_enr_2.id;
         let discv5_id_2 = discv5_enr_node_2.node_id();
 
@@ -781,8 +787,8 @@ mod tests {
         // test
 
         // assert discovery version 4 and version 5 nodes have same id
-        assert_eq!(discv4_id_1, enr_to_discv4_id(&discv5_enr_node_1).unwrap());
-        assert_eq!(discv4_id_2, enr_to_discv4_id(&discv5_enr_node_2).unwrap());
+        assert_eq!(discv4_id_1, pk2id(&discv5_enr_node_1.public_key()));
+        assert_eq!(discv4_id_2, pk2id(&discv5_enr_node_2.public_key()));
 
         // add node_2:discv4 manually to node_1:discv4
         node_1.add_discv4_node(discv4_enr_2);
@@ -812,22 +818,12 @@ mod tests {
         assert_eq!(1, node_2.discovered_nodes.len());
 
         // add node_2:discv5 to node_1:discv5, manual insertion won't emit an event
-        node_1.add_discv5_node(EnrCombinedKeyWrapper(discv5_enr_node_2.clone()).into()).unwrap();
+        node_1.add_discv5_node(discv5_enr_node_2.clone()).unwrap();
         // verify node_2 is in KBuckets of node_1:discv5
-        assert!(node_1
-            .discv5
-            .as_ref()
-            .unwrap()
-            .with_discv5(|discv5| discv5.table_entries_id().contains(&discv5_id_2)));
+        assert!(node_1.discv5.as_ref().unwrap().table_entries_id().contains(&discv5_id_2));
 
         // manually trigger connection from node_1:discv5 to node_2:discv5
-        node_1
-            .discv5
-            .as_ref()
-            .unwrap()
-            .with_discv5(|discv5| discv5.send_ping(discv5_enr_node_2.clone()))
-            .await
-            .unwrap();
+        node_1.discv5.as_ref().unwrap().send_ping(discv5_enr_node_2.clone()).await.unwrap();
 
         // this won't emit an event, since the nodes already discovered each other on discv4, the
         // number of nodes stored for each node on this level remains 1.
@@ -845,9 +841,8 @@ mod tests {
 
         let discv4_config = Discv4ConfigBuilder::default().external_ip_resolver(None).build();
 
-        let discv5_listen_config = discv5::ListenConfig::from(disc_addr);
         let discv5_config = reth_discv5::Config::builder(tcp_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
+            .listen_config(ListenConfig::from(disc_addr))
             .build();
 
         // Both protocols use the same address, triggering shared-port mode
@@ -883,23 +878,17 @@ mod tests {
         let mut node_1 = start_shared_port_node(0).await;
         let mut node_2 = start_shared_port_node(0).await;
 
-        let discv5_enr_1 = node_1.discv5.as_ref().unwrap().with_discv5(|discv5| discv5.local_enr());
-        let discv5_enr_2 = node_2.discv5.as_ref().unwrap().with_discv5(|discv5| discv5.local_enr());
+        let discv5_enr_1 = node_1.discv5.as_ref().unwrap().local_enr();
+        let discv5_enr_2 = node_2.discv5.as_ref().unwrap().local_enr();
 
-        let peer_id_1 = enr_to_discv4_id(&discv5_enr_1).unwrap();
-        let peer_id_2 = enr_to_discv4_id(&discv5_enr_2).unwrap();
+        let peer_id_1 = pk2id(&discv5_enr_1.public_key());
+        let peer_id_2 = pk2id(&discv5_enr_2.public_key());
 
         // Add node_2's ENR to node_1's discv5 kbuckets and trigger a ping to establish a session.
         // send_ping awaits the PONG, so the handshake completes before we poll the Discovery
         // stream. The discv5 service runs its own background task.
-        node_1.add_discv5_node(EnrCombinedKeyWrapper(discv5_enr_2.clone()).into()).unwrap();
-        node_1
-            .discv5
-            .as_ref()
-            .unwrap()
-            .with_discv5(|discv5| discv5.send_ping(discv5_enr_2))
-            .await
-            .unwrap();
+        node_1.add_discv5_node(discv5_enr_2.clone()).unwrap();
+        node_1.discv5.as_ref().unwrap().send_ping(discv5_enr_2).await.unwrap();
 
         // Both SessionEstablished events should now be buffered in the update channels.
         // Drive both nodes concurrently to collect them.
@@ -989,15 +978,14 @@ mod tests {
 
         let discv4_config = Discv4ConfigBuilder::default().external_ip_resolver(None).build();
 
-        let discv5_listen_config = discv5::ListenConfig::DualStack {
+        let discv5_listen_config = ListenConfig::DualStack {
             ipv4: std::net::Ipv4Addr::UNSPECIFIED,
             ipv4_port: port,
             ipv6: std::net::Ipv6Addr::UNSPECIFIED,
             ipv6_port: port,
         };
-        let discv5_config = reth_discv5::Config::builder(tcp_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
-            .build();
+        let discv5_config =
+            reth_discv5::Config::builder(tcp_addr).listen_config(discv5_listen_config).build();
 
         Discovery::new(
             tcp_addr,
@@ -1050,15 +1038,14 @@ mod tests {
         let discv4_config = Discv4ConfigBuilder::default().external_ip_resolver(None).build();
         // The sibling must use discv4's shared port despite a different configured port.
         let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
-        let discv5_listen_config = discv5::ListenConfig::DualStack {
+        let discv5_listen_config = ListenConfig::DualStack {
             ipv4: Ipv4Addr::LOCALHOST,
             ipv4_port: if primary_ip.is_ipv4() { port } else { other_port },
             ipv6: Ipv6Addr::LOCALHOST,
             ipv6_port: if primary_ip.is_ipv6() { port } else { other_port },
         };
-        let discv5_config = reth_discv5::Config::builder(tcp_addr)
-            .discv5_config(discv5::ConfigBuilder::new(discv5_listen_config).build())
-            .build();
+        let discv5_config =
+            reth_discv5::Config::builder(tcp_addr).listen_config(discv5_listen_config).build();
 
         let _node = Discovery::new(
             tcp_addr,
@@ -1134,5 +1121,60 @@ mod tests {
                 "primary discovery IP: {primary_ip}, TCP IP: {tcp_ip}, peer IP: {peer_ip}"
             );
         }
+    }
+
+    #[test]
+    fn discv4_referral_keeps_known_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let known = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 30303,
+            id: PeerId::random(),
+        };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(known));
+        discovery.queued_events.clear();
+
+        // A full bucket announces a referred record at once if the node is already bonded.
+        let forged = NodeRecord { tcp_port: 9, ..known };
+        discovery.on_discv4_update(DiscoveryUpdate::DiscoveredAtCapacity(forged));
+        discovery.on_discv4_update(DiscoveryUpdate::Added(forged));
+        assert!(discovery.queued_events.is_empty());
+        assert_eq!(
+            discovery.discovered_nodes.get(&known.id).map(|addr| addr.tcp().port()),
+            Some(30303)
+        );
+    }
+
+    #[test]
+    fn discv4_update_forwards_changed_tcp_endpoint() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        let referred = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: 30303,
+            tcp_port: 9,
+            id: PeerId::random(),
+        };
+        let added = |record: NodeRecord| {
+            DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                peer_id: record.id,
+                addr: PeerAddr::new(record.tcp_addr(), Some(record.udp_addr())),
+                fork_id: None,
+            })
+        };
+
+        discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred)));
+
+        // Another UDP port for the same dial address is not forwarded again.
+        let other_udp = NodeRecord { udp_port: 30304, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(other_udp));
+        assert!(discovery.queued_events.is_empty());
+
+        let corrected = NodeRecord { tcp_port: 30303, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected)));
     }
 }

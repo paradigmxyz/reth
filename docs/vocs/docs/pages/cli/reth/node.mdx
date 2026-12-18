@@ -1075,7 +1075,7 @@ Pruning:
           Prune storage history before the specified block number. The specified block number is not pruned
 
       --prune.minimum-distance <BLOCKS>
-          Minimum pruning distance from the tip. This controls the safety margin for reorgs and manual unwinds
+          Minimum pruning distance from the tip. Replaces each segment's default minimum (64 for receipts and bodies, 10064 for account and storage history) and every `--prune.*.distance` must be at least this value. The node can always unwind at least this many blocks
 
 Engine:
       --engine.persistence-threshold <PERSISTENCE_THRESHOLD>

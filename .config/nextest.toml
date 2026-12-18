@@ -48,8 +48,11 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::dropped_renewal_keeps_queued_bond_ping) or
+    test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
+    test(=tests::proven_renewal_supersedes_queued_wrong_port_lookup) or
     test(=tests::queued_proven_renewal_supersedes_wrong_port) or
     test(=tests::reserved_pings_admit_lookups) or
     test(=tests::reserved_pings_admit_proven_renewals) or
@@ -83,6 +86,8 @@ not (
     test(=tests::test_ping_advertises_tcp_port_per_family) or
     test(=tests::test_ping_at_capacity_announced_after_pong) or
     test(=tests::test_ping_establishes_bond_per_ip) or
+    test(=tests::test_ping_from_stored_endpoint_corrects_referred_tcp_port) or
+    test(=tests::test_ping_without_endpoint_proof_keeps_tcp_port) or
     test(=tests::test_pong_from_unpinged_ip_does_not_establish_bond) or
     test(=tests::test_random_lookup) or
     test(=tests::test_reping_on_find_node_failures) or
@@ -97,7 +102,8 @@ not (
   )) or
   (binary_id(=reth-discv5) and (
     test(=test::discv5) or
-    test(=test::discv5_releases_port_on_drop)
+    test(=test::discv5_releases_port_on_drop) or
+    test(=test::unrecognized_frames_are_surfaced)
   )) or
   (binary_id(=reth-dns-discovery) and (
     test(=resolver::tests::lookup_txt_reads_record_split_over_character_strings)
@@ -117,7 +123,8 @@ not (
     test(=stream::tests::can_write_and_read) or
     test(=stream::tests::connection_should_timeout) or
     test(=stream::tests::incoming_eof_before_auth_is_unreadable_stream) or
-    test(=stream::tests::rejects_frame_larger_than_header_can_describe)
+    test(=stream::tests::rejects_frame_larger_than_header_can_describe) or
+    test(=stream::tests::rejects_incoming_frame_over_max_frame_size)
   )) or
   (binary_id(=reth-era-downloader) and (
     test(=client::tests::changing_archive_type_uses_a_separate_file_list) or
@@ -179,6 +186,7 @@ not (
     test(=ethstream::tests::ethstream_over_p2p) or
     test(=ethstream::tests::fail_handshake_on_high_td_bitlen) or
     test(=ethstream::tests::handshake_should_timeout) or
+    test(=ethstream::tests::non_status_message_in_handshake) or
     test(=ethstream::tests::pass_handshake_on_low_td_bitlen) or
     test(=ethstream::tests::status_message_after_handshake_triggers_disconnect) or
     test(=multiplex::tests::eth_satellite) or
@@ -241,11 +249,14 @@ not (
     test(=session::tests::canceled_completed_dial_sends_disconnect) or
     test(=session::tests::cancellation_interrupts_stalled_ecies) or
     test(=session::tests::extra_protocol_waits_for_status_handshake) or
+    test(=session::tests::frame_over_payload_limit_is_rejected_at_header) or
     test(=session::tests::inbound_capacity_rejection_preserves_outbound_attempt) or
     test(=session::tests::incoming_hello_with_spoofed_identity_is_rejected) or
     test(=session::tests::matching_identity_establishes_session) or
     test(=session::tests::outgoing_hello_with_spoofed_identity_is_rejected) or
+    test(=session::tests::rejected_inbound_disconnect_uses_frame_size_width) or
     test(=session::tests::silent_rejected_inbound_releases_disconnect_slot) or
+    test(=session::tests::wide_frame_size_carries_frame_over_16_mib) or
     test(=transactions::blob::fetcher::tests::refetch_deadline_wakes_idle_transaction_manager) or
     test(=transactions::test_harness::tests::broadcasts_cannot_starve_announced_transactions) or
     test(=transactions::test_harness::tests::broadcasts_leave_import_bytes_for_fetched_transactions) or
@@ -268,7 +279,9 @@ not (
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::fetched_cells_are_checked_with_the_pool_kzg_settings) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
+    test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
     test(=transactions::tests::test_bad_blob_sidecar_not_cached_as_bad_import) or
     test(=transactions::tests::test_failed_request_retries_on_alternate_peer) or
     test(=transactions::tests::test_handle_incoming_transactions) or
@@ -549,11 +562,7 @@ not (
     test(=providers::database::tests::insert_block_with_prune_modes) or
     test(=providers::database::tests::legacy_and_verified_bodies_checkpoints_after_reopen) or
     test(=providers::database::tests::take_block_transaction_range_recover_senders) or
-    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_checkpoint_zero_with_rocksdb_data_prunes_all) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_mdbx_behind_checkpoint_needs_unwind) or
-    test(=providers::rocksdb::invariants::tests::test_check_consistency_rocksdb_ahead_of_checkpoint_prunes_excess) or
-    test(=providers::rocksdb::invariants::tests::test_prune_transaction_hash_numbers_by_range)
+    test(=providers::database::tests::unverified_bodies_checkpoint_follows_the_transaction_files)
   )) or
   (binary_id(=reth-prune) and (
     test(=segments::tests::test_prune_input_get_next_tx_checkpoint_without_tx_number) or

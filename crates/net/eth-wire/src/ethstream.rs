@@ -17,7 +17,10 @@ use alloy_rlp::{Decodable, Header};
 use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
 use reth_concurrency::_async::time::timeout;
-use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
+use reth_eth_wire_types::{
+    EthMessageID, NetworkPrimitives, RawCapabilityMessage,
+    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
+};
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::BlockBody;
 use std::{
@@ -104,8 +107,17 @@ where
 }
 
 /// Multiplier on the max message size that bounds the decoded transactions or receipts of a
-/// response, leaving room for full-size responses of the smallest valid transactions.
+/// response or a `NewBlock` announcement, leaving room for full-size messages of the smallest
+/// valid transactions.
 const RESPONSE_MEMORY_BUDGET_MULTIPLIER: usize = 5;
+
+/// The most list items accepted in one `Transactions` broadcast, 1.5x the soft limit of
+/// [`SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE`] entries.
+///
+/// Every transaction is one item, except that a typed transaction sent without its string header
+/// counts as two, the type byte and the payload list.
+const MAX_TRANSACTIONS_BROADCAST_ITEMS: usize =
+    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE * 3 / 2;
 
 /// Contains eth protocol specific logic for processing messages
 #[derive(Debug)]
@@ -171,6 +183,9 @@ where
     /// and carries at most as many items as that request asked for, see
     /// [`EthStreamError::UnsolicitedResponse`], [`EthStreamError::ResponseExceedsRequest`], and
     /// [`EthStreamError::ResponseExceedsMemoryBudget`].
+    /// A `NewBlock` over the same budget returns [`EthStreamError::NewBlockExceedsMemoryBudget`].
+    /// A `Transactions` broadcast over the transaction count limit returns
+    /// [`EthStreamError::TransactionsExceedCountLimit`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
@@ -184,6 +199,20 @@ where
         }
 
         self.take_pending_response(&bytes)?;
+
+        if bytes.first() == Some(&EthMessageID::NewBlock.to_u8()) &&
+            new_block_transactions_exceed_budget::<N>(&bytes[1..], self.response_memory_budget())
+                .unwrap_or(false)
+        {
+            return Err(EthStreamError::NewBlockExceedsMemoryBudget)
+        }
+
+        if bytes.first() == Some(&EthMessageID::Transactions.to_u8()) &&
+            list_exceeds_items(&mut &bytes[1..], MAX_TRANSACTIONS_BROADCAST_ITEMS)
+                .unwrap_or(false)
+        {
+            return Err(EthStreamError::TransactionsExceedCountLimit)
+        }
 
         let msg = match ProtocolMessage::decode_message_with_tx_memory_budget(
             self.version,
@@ -279,17 +308,17 @@ where
             })
         }
 
-        if nested_items_exceed_budget::<N>(
-            message_id,
-            payload,
-            self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER),
-        )
-        .map_err(MessageError::from)?
+        if nested_items_exceed_budget::<N>(message_id, payload, self.response_memory_budget())
+            .map_err(MessageError::from)?
         {
             return Err(EthStreamError::ResponseExceedsMemoryBudget { message_id, request_id })
         }
 
         Ok(())
+    }
+
+    const fn response_memory_budget(&self) -> usize {
+        self.max_message_size.saturating_mul(RESPONSE_MEMORY_BUDGET_MULTIPLIER)
     }
 }
 
@@ -544,6 +573,24 @@ fn nested_items_exceed_budget<N: NetworkPrimitives>(
     Ok(false)
 }
 
+/// Returns whether the transactions of a `NewBlock` announcement would take more than
+/// `memory_budget` bytes of inline size once decoded.
+///
+/// Expects the `[block, ...]` layout with `block = [header, transactions, ...]`. A payload with
+/// another layout is left to the payload decoder.
+fn new_block_transactions_exceed_budget<N: NetworkPrimitives>(
+    mut payload: &[u8],
+    memory_budget: usize,
+) -> alloy_rlp::Result<bool> {
+    // Match the derived decoders, which check both parent lengths after reading the fields.
+    if !Header::decode(&mut payload)?.list || !Header::decode(&mut payload)?.list {
+        return Err(alloy_rlp::Error::UnexpectedString)
+    }
+    Header::decode_bytes(&mut payload, true)?;
+    let max_txs = memory_budget / size_of::<<N::BlockBody as BlockBody>::Transaction>();
+    list_exceeds_items(&mut payload, max_txs)
+}
+
 /// Decodes the header of the RLP list at the front of `buf` and returns whether the list holds
 /// more than `max_items` items, without decoding them.
 ///
@@ -565,7 +612,10 @@ pub(crate) fn list_exceeds_items(buf: &mut &[u8], max_items: usize) -> alloy_rlp
 
 #[cfg(test)]
 mod tests {
-    use super::{EthStreamInner, UnauthedEthStream, RESPONSE_MEMORY_BUDGET_MULTIPLIER};
+    use super::{
+        EthStreamInner, UnauthedEthStream, MAX_TRANSACTIONS_BROADCAST_ITEMS,
+        RESPONSE_MEMORY_BUDGET_MULTIPLIER,
+    };
     use crate::{
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
@@ -575,16 +625,16 @@ mod tests {
         p2pstream::UnauthedP2PStream,
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
-        HelloMessageWithProtocols, NetworkPrimitives, PassthroughCodec, ProtocolMessage,
-        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage,
+        HelloMessageWithProtocols, NetworkPrimitives, NewBlock, PassthroughCodec, ProtocolMessage,
+        ProtocolVersion, Receipts69, Receipts70, Status, StatusMessage, Transactions,
     };
     use alloy_chains::NamedChain;
-    use alloy_consensus::BlockBody;
+    use alloy_consensus::{Block, BlockBody};
     use alloy_primitives::{
         bytes::{Bytes, BytesMut},
         B128, B256, U256,
     };
-    use alloy_rlp::Decodable;
+    use alloy_rlp::{Decodable, Header};
     use futures::{SinkExt, StreamExt};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
@@ -1047,6 +1097,34 @@ mod tests {
         handle.await.unwrap();
     }
 
+    #[reth_concurrency::test]
+    async fn non_status_message_in_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let handle = reth_concurrency::_async::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let fork_filter = ForkFilter::new(Head::default(), B256::ZERO, 0, Vec::new());
+            UnauthedEthStream::new(PassthroughCodec::default().framed(incoming))
+                .handshake::<EthNetworkPrimitives>(UnifiedStatus::default(), fork_filter)
+                .await
+        });
+
+        let outgoing = TcpStream::connect(local_addr).await.unwrap();
+        let msg = EthMessage::GetBlockBodies(RequestPair {
+            request_id: 1,
+            message: GetBlockBodies::default(),
+        });
+        // keep the client open until the handshake ends, so unread data doesn't reset the socket.
+        let mut client = PassthroughCodec::default().framed(outgoing);
+        client.send(encode(msg).freeze()).await.unwrap();
+
+        assert!(matches!(
+            handle.await.unwrap(),
+            Err(EthStreamError::EthHandshakeError(EthHandshakeError::NonStatusMessageInHandshake))
+        ));
+        drop(client);
+    }
+
     /// Encodes `msg` with its message id, as [`EthStreamInner::decode_message`] receives it.
     fn encode(msg: EthMessage<EthNetworkPrimitives>) -> BytesMut {
         alloy_rlp::encode(ProtocolMessage::from(msg)).as_slice().into()
@@ -1271,6 +1349,69 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn new_block_exceeding_memory_budget_is_rejected() {
+        const MAX_MESSAGE_SIZE: usize = 10_000;
+        let budget = MAX_MESSAGE_SIZE * RESPONSE_MEMORY_BUDGET_MULTIPLIER;
+
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let max_txs = budget / size_of_val(&tx);
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth69,
+            MAX_MESSAGE_SIZE,
+        );
+        let new_block = |txs| {
+            let block = Block {
+                header: Default::default(),
+                body: BlockBody {
+                    transactions: vec![tx.clone(); txs],
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+            encode(EthMessage::NewBlock(Box::new(NewBlock { block, td: Default::default() })))
+        };
+        assert!(eth.decode_message(new_block(max_txs)).is_ok());
+        let bytes = new_block(max_txs + 1);
+        let err = eth.decode_message(bytes.clone()).unwrap_err();
+        assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
+        assert!(err.is_protocol_breach());
+
+        // Shorten each parent independently without moving the transaction list.
+        let mut offset = 1;
+        for _ in 0..2 {
+            let mut short = bytes.clone();
+            let mut header = Header::decode(&mut &bytes[offset..]).unwrap();
+            header.payload_length /= 2;
+            header.encode(&mut &mut short[offset..]);
+            let err = eth.decode_message(short).unwrap_err();
+            assert!(matches!(err, EthStreamError::NewBlockExceedsMemoryBudget));
+            offset += header.length();
+        }
+    }
+
+    #[test]
+    fn transactions_exceeding_count_limit_are_rejected() {
+        // A legacy transaction with empty fields and a zero signature, 10 bytes on the wire.
+        let tx = <EthNetworkPrimitives as NetworkPrimitives>::BroadcastedTransaction::decode(
+            &mut [0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1b, 0x80, 0x80].as_slice(),
+        )
+        .unwrap();
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth69);
+        let transactions =
+            |txs| encode(EthMessage::Transactions(Transactions(vec![tx.clone(); txs])));
+
+        assert!(eth.decode_message(transactions(MAX_TRANSACTIONS_BROADCAST_ITEMS)).is_ok());
+        let err =
+            eth.decode_message(transactions(MAX_TRANSACTIONS_BROADCAST_ITEMS + 1)).unwrap_err();
+        assert!(matches!(err, EthStreamError::TransactionsExceedCountLimit));
+        assert!(err.is_protocol_breach());
     }
 
     #[test]

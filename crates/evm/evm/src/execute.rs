@@ -30,7 +30,13 @@ use reth_storage_api::StateProvider;
 use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates, HashedPostState};
 
 #[cfg(feature = "std")]
-use evm2::evm::{CacheDB, Db};
+use alloy_eips::BlockNumHash;
+#[cfg(feature = "std")]
+use evm2::{
+    constants::BLOCK_HASH_HISTORY,
+    evm::{CacheDB, Db},
+    interpreter::Word,
+};
 #[cfg(feature = "std")]
 use reth_execution_types::BundleSource;
 #[cfg(feature = "std")]
@@ -1095,6 +1101,17 @@ impl<Evm, DB: Database> BasicBlockExecutor<Evm, DB> {
             block_access_list: None,
         }
     }
+
+    fn commit_block(&mut self, block: BlockNumHash, state: BundleState) {
+        self.batch_database.commit_source(&BundleSource(&state));
+        self.batch_state.extend(state);
+
+        // The backing state may predate the batch. Keep the hashes the next block can read.
+        if let Some(expired) = block.number.checked_sub(BLOCK_HASH_HISTORY) {
+            self.batch_database.cache.block_hashes.remove(&Word::from(expired));
+        }
+        self.batch_database.insert_block_hash(&Word::from(block.number), &block.hash);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1117,20 +1134,24 @@ where
         BlockExecutionOutput::new(result, batch_state)
     }
 
-    #[expect(clippy::type_complexity)]
-    fn execute_block_with_database(
-        evm_config: &Evm,
+    fn execute_one_inner(
+        &mut self,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
-        database: impl DynDatabase,
-    ) -> Result<
-        (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
-        BlockExecutionError,
-    > {
-        Self::execute_block_with_database_and_state_hook(evm_config, block, database, None)
+        state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
+    ) -> Result<BlockExecutionResult<ReceiptTy<Evm::Primitives>>, BlockExecutionError> {
+        let (output, block_access_list) = Self::execute_block_with_database(
+            &self.evm_config,
+            block,
+            &mut self.batch_database,
+            state_hook,
+        )?;
+        self.block_access_list = block_access_list;
+        self.commit_block(block.num_hash(), output.state);
+        Ok(output.result)
     }
 
     #[expect(clippy::type_complexity)]
-    fn execute_block_with_database_and_state_hook(
+    fn execute_block_with_database(
         evm_config: &Evm,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
         database: impl DynDatabase,
@@ -1177,15 +1198,7 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
-        let (output, block_access_list) =
-            Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
-        self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
-
-        Ok(output.result)
+        self.execute_one_inner(block, None)
     }
 
     fn execute_one_with_state_hook<F>(
@@ -1196,19 +1209,7 @@ where
     where
         F: FnMut(StateUpdate) + Send + 'static,
     {
-        let (output, block_access_list) = Self::execute_block_with_database_and_state_hook(
-            &self.evm_config,
-            block,
-            &mut self.batch_database,
-            Some(Box::new(state_hook)),
-        )?;
-        self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-
-        let block_state = output.state;
-        self.batch_state.extend(block_state);
-
-        Ok(output.result)
+        self.execute_one_inner(block, Some(Box::new(state_hook)))
     }
 
     fn execute(
@@ -1217,7 +1218,8 @@ where
     ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) = Self::execute_block_with_database(&evm_config, block, batch_database)?;
+        let (output, _) =
+            Self::execute_block_with_database(&evm_config, block, batch_database, None)?;
         Ok(Self::merge_batch_output(batch_state, output))
     }
 
@@ -1230,7 +1232,7 @@ where
         F: FnMut(StateUpdate) + Send + 'static,
     {
         let Self { evm_config, batch_database, batch_state, .. } = self;
-        let (output, _) = Self::execute_block_with_database_and_state_hook(
+        let (output, _) = Self::execute_block_with_database(
             &evm_config,
             block,
             batch_database,
@@ -1753,6 +1755,9 @@ mod tests {
     use alloy_eips::eip2930::AccessListItem;
     use alloy_primitives::{Bytes, TxKind, U256};
 
+    #[cfg(feature = "std")]
+    use evm2::evm::EmptyDB;
+
     #[test]
     fn traced_inspector_forwards_inspector_config() {
         struct NoSteps;
@@ -1875,5 +1880,27 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(filtered.addresses().is_empty());
         assert!(!filtered.contains(&Address::with_last_byte(4)));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn batch_evicts_expired_block_hashes() {
+        let mut executor = BasicBlockExecutor::new((), EmptyDB::default());
+        let block = |number| BlockNumHash::new(number, B256::from(U256::from(number)));
+        for number in 0..BLOCK_HASH_HISTORY {
+            executor.commit_block(block(number), BundleState::default());
+        }
+
+        // Block 256 can still read the genesis hash until it finishes.
+        assert!(executor.batch_database.cache.block_hashes.contains_key(&U256::ZERO));
+        executor.commit_block(block(BLOCK_HASH_HISTORY), BundleState::default());
+
+        // BLOCKHASH itself returns zero for expired blocks even if the cache keeps them.
+        let hashes = &executor.batch_database.cache.block_hashes;
+        assert!(!hashes.contains_key(&U256::ZERO));
+        for number in 1..=BLOCK_HASH_HISTORY {
+            let key = U256::from(number);
+            assert_eq!(hashes[&key], B256::from(key));
+        }
     }
 }

@@ -36,6 +36,7 @@
 //!         ├─→ Queues unknown hashes for fetching
 //!         ├─→ Sends GetPooledTransactions request
 //!         ├─→ Receives PooledTransactions response
+//!         ├─→ eth/72 blob transactions: fetches and checks their cells (GetCells)
 //!         └─→ Queues fetched transactions for import
 //!             ↓
 //! pool.add_external_transactions() [Origin: External]
@@ -304,7 +305,7 @@ pub use crate::{
 };
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
         BlobTransactionSidecarVariant,
@@ -861,6 +862,10 @@ where
 
     fn max_tx_input_bytes(&self) -> usize {
         self.validator().max_tx_input_bytes()
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.validator().kzg_settings()
     }
 
     fn add_sample_cells(
