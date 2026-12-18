@@ -1,7 +1,7 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
     identifier::{SenderId, TransactionId},
-    ordering::{blob_frame, satisfies_base_fee},
+    ordering::satisfies_base_fee,
     pool::{pending::PendingTransaction, txpool::PendingFees},
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
@@ -48,8 +48,8 @@ pub struct BestTransactions<T: TransactionOrdering> {
     ///
     /// This is required if new pending transactions are fed in while it yields new values.
     pub(crate) last_priority: Option<Priority<T::PriorityValue>>,
-    /// Ordering, snapshot fees, and target fees for a payload iterator.
-    pub(crate) pricing: Option<(Arc<T>, PendingFees, PendingFees)>,
+    /// Ordering and fees of the block being built, used to reprice payload candidates.
+    pub(crate) pricing: Option<(Arc<T>, PendingFees)>,
     /// Flag to control whether to skip blob transactions (EIP4844).
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
@@ -74,20 +74,16 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         self.all.get(&id.unchecked_ancestor()?)
     }
 
-    /// Reprices a snapshot transaction when it becomes eligible to be yielded.
+    /// Reprices a transaction at the payload fees when it becomes eligible to be yielded.
     pub(crate) fn price_ready(&self, mut tx: PendingTransaction<T>) -> PendingTransaction<T> {
-        if let Some((ordering, pending, target)) = &self.pricing &&
-            (pending.base_fee != target.base_fee ||
-                pending.blob_fee != target.blob_fee &&
-                    blob_frame(&tx.transaction.transaction).is_some())
-        {
-            tx.reprice(ordering, *target);
+        if let Some((ordering, fees)) = &self.pricing {
+            tx.reprice(ordering, *fees);
         }
         tx
     }
 
     fn covers_payload_fees(&self, tx: &ValidPoolTransaction<T::Transaction>) -> bool {
-        let Some((_, _, fees)) = &self.pricing else { return true };
+        let Some((_, fees)) = &self.pricing else { return true };
         // Only transactions that carry blobs have a blob-fee requirement.
         let covers_blob_fee = !tx.is_blob_transaction() ||
             tx.max_fee_per_blob_gas().is_none_or(|cap| cap >= fees.blob_fee);
@@ -98,10 +94,8 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     fn try_recv(&mut self) -> Option<IncomingTransaction<T>> {
         loop {
             match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(mut tx) => {
-                    if let Some((ordering, _, target)) = &self.pricing {
-                        tx.reprice(ordering, *target);
-                    }
+                Ok(tx) => {
+                    let tx = self.price_ready(tx);
                     if !self.allow_updates_out_of_order &&
                         let Some(last_priority) = &self.last_priority &&
                         &tx.priority > last_priority

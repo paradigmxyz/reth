@@ -2,7 +2,7 @@
 
 use crate::{
     identifier::{SenderId, TransactionId},
-    ordering::satisfies_base_fee,
+    ordering::{blob_frame, satisfies_base_fee},
     pool::{best::BestTransactions, size::SizeTracker, txpool::PendingFees},
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
@@ -132,14 +132,14 @@ impl<T: TransactionOrdering> PendingPool<T> {
         self.best_with_pricing(None)
     }
 
-    fn best_with_pricing(&self, fees: Option<(PendingFees, PendingFees)>) -> BestTransactions<T> {
+    fn best_with_pricing(&self, fees: Option<PendingFees>) -> BestTransactions<T> {
         let mut best = BestTransactions {
             all: self.by_id.clone(),
             independent: BTreeSet::new(),
             invalid: Default::default(),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
-            pricing: fees.map(|(pending, target)| (Arc::clone(&self.ordering), pending, target)),
+            pricing: fees.map(|fees| (Arc::clone(&self.ordering), fees)),
             skip_blobs: false,
             allow_updates_out_of_order: false,
         };
@@ -160,7 +160,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         base_fee_per_blob_gas: u64,
     ) -> BestTransactions<T> {
         let fees = PendingFees { base_fee, blob_fee: u128::from(base_fee_per_blob_gas) };
-        self.best_with_pricing(Some((fees, fees)))
+        self.best_with_pricing(Some(fees))
     }
 
     /// Same as `best` but also includes the given unlocked transactions.
@@ -177,9 +177,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &self,
         unlocked: Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
         fees: PendingFees,
-        pending_fees: PendingFees,
     ) -> BestTransactions<T> {
-        let mut best = self.best_with_pricing(Some((pending_fees, fees)));
+        let mut best = self.best_with_pricing(Some(fees));
 
         for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
@@ -317,8 +316,21 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
-    /// Refresh the pending and eviction priorities of a transaction that stayed pending.
-    pub(crate) fn reprice(&mut self, id: &TransactionId, fees: PendingFees) {
+    /// Refreshes the priorities of pending blob frames after a blob-fee-only change.
+    pub(crate) fn reprice_blob_frames(&mut self, fees: PendingFees) {
+        let ids = self
+            .by_id
+            .iter()
+            .filter(|(_, tx)| blob_frame(&tx.transaction.transaction).is_some())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.reprice(&id, fees);
+        }
+    }
+
+    // Refreshes the pending and eviction priorities of a transaction that stayed pending.
+    fn reprice(&mut self, id: &TransactionId, fees: PendingFees) {
         let Some(tx) = self.by_id.get(id) else { return };
         let priority = self.ordering.priority_with_blob_fee(
             &tx.transaction.transaction,
