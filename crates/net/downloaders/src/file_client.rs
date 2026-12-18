@@ -711,8 +711,7 @@ mod tests {
     use reth_consensus::{noop::NoopConsensus, test_utils::TestConsensus, ConsensusError};
     use reth_ethereum_primitives::Block;
     use reth_network_p2p::{
-        bodies::downloader::BodyDownloader,
-        headers::downloader::{HeaderDownloader, SyncTarget},
+        bodies::downloader::BodyDownloader, headers::downloader::HeaderDownloader,
     };
     use reth_provider::test_utils::{create_test_provider_factory, insert_headers};
     use std::sync::Arc;
@@ -777,7 +776,7 @@ mod tests {
             .request_limit(3)
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
-        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        downloader.update_sync_target(p0.hash());
 
         let headers = downloader.next().await.unwrap();
         assert_eq!(headers.unwrap(), vec![p0, p1, p2]);
@@ -799,7 +798,7 @@ mod tests {
         let mut header_downloader = ReverseHeadersDownloaderBuilder::default()
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         header_downloader.update_local_head(headers.first().unwrap().clone());
-        header_downloader.update_sync_target(SyncTarget::Tip(headers.last().unwrap().hash()));
+        header_downloader.update_sync_target(headers.last().unwrap().hash());
 
         // get headers first
         let mut downloaded_headers = header_downloader.next().await.unwrap().unwrap();
@@ -919,7 +918,7 @@ mod tests {
             let mut header_downloader = ReverseHeadersDownloaderBuilder::default()
                 .build(Arc::new(client), Arc::new(TestConsensus::default()));
             header_downloader.update_local_head(local_header.clone());
-            header_downloader.update_sync_target(SyncTarget::Tip(sync_target_hash));
+            header_downloader.update_sync_target(sync_target_hash);
 
             // get headers first
             let mut downloaded_headers_chunk = header_downloader.next().await.unwrap().unwrap();
@@ -994,7 +993,7 @@ mod tests {
             let mut header_downloader = ReverseHeadersDownloaderBuilder::default()
                 .build(Arc::new(client), Arc::new(TestConsensus::default()));
             header_downloader.update_local_head(local_header.clone());
-            header_downloader.update_sync_target(SyncTarget::Tip(sync_target_hash));
+            header_downloader.update_sync_target(sync_target_hash);
 
             // get headers first
             let mut downloaded_headers_chunk = header_downloader.next().await.unwrap().unwrap();

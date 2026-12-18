@@ -17,10 +17,7 @@ use reth_downloaders::{
 use reth_ethereum_primitives::{Block, BlockBody, Transaction};
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_evm_ethereum::EthEvmConfig;
-use reth_network_p2p::{
-    bodies::downloader::BodyDownloader,
-    headers::downloader::{HeaderDownloader, SyncTarget},
-};
+use reth_network_p2p::{bodies::downloader::BodyDownloader, headers::downloader::HeaderDownloader};
 use reth_primitives_traits::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
     RecoveredBlock, SealedBlock,
@@ -157,7 +154,7 @@ fn build_downloaders_from_file_client(
         .build(file_client.clone(), consensus.clone())
         .into_task_with(&runtime);
     header_downloader.update_local_head(genesis);
-    header_downloader.update_sync_target(SyncTarget::Tip(tip));
+    header_downloader.update_sync_target(tip);
 
     let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
         .build(file_client, consensus, provider_factory)
@@ -609,7 +606,7 @@ async fn run_pipeline_forward_and_unwind(
             .build(resync_file_client.clone(), resync_consensus.clone())
             .into_task_with(&resync_runtime);
     resync_header_downloader.update_local_head(unwind_head);
-    resync_header_downloader.update_sync_target(SyncTarget::Tip(tip));
+    resync_header_downloader.update_sync_target(tip);
 
     let mut resync_body_downloader = BodiesDownloaderBuilder::new(resync_stages_config.bodies)
         .build(resync_file_client, resync_consensus, pipeline_provider_factory.clone())

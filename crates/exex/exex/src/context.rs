@@ -22,9 +22,9 @@ pub struct ExExContext<Node: FullNodeComponents> {
     ///
     /// # Important
     ///
-    /// The exex should emit a `FinishedHeight` whenever a processed block is safe to prune.
-    /// Additionally, the exex can preemptively emit a `FinishedHeight` event to specify what
-    /// blocks to receive notifications for, unless a revert it has not taken yet is pending, see
+    /// The exex should emit a `FinishedHeight` whenever a processed block is safe to prune. It
+    /// doesn't choose which notifications the exex receives: set the notifications head with
+    /// [`set_notifications_with_head`](Self::set_notifications_with_head) for that, see
     /// [`ExExEvent::FinishedHeight`].
     pub events: UnboundedSender<ExExEvent>,
     /// Channel to receive [`ExExNotification`](crate::ExExNotification)s.
