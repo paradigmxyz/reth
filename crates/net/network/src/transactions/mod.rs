@@ -654,7 +654,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Other bad transactions are penalized and cached in `bad_imports` to avoid fetching or
     /// importing them again.
     ///
-    /// Errors that count as bad transactions are:
+    /// The pool excludes gas and initcode rejections explained by the adjacent fork.
+    /// Errors that count as bad transactions include
     ///
     /// - intrinsic gas too low
     /// - exceeds gas limit
@@ -2782,7 +2783,10 @@ mod tests {
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
-        error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
+        error::{
+            Eip4844PoolTransactionError, Eip8141PoolTransactionError, InvalidPoolTransactionError,
+            PoolError,
+        },
         identifier::SenderIdentifiers,
         test_utils::{
             blob_tx_without_blobs, blob_tx_without_blobs_at, blob_tx_without_blobs_with_settings,
@@ -3823,21 +3827,35 @@ mod tests {
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_non_blob_sidecar_error_still_cached_as_bad_import() {
-        let (mut tx_manager, _network) = new_tx_manager().await;
-        let peer_id = PeerId::repeat_byte(1);
-        let hash = B256::from_slice(&[2; 32]);
-
-        tx_manager.network.update_sync_state(SyncState::Idle);
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id]);
-
-        let err = PoolError::new(
-            hash,
-            InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::NoEip4844Blobs),
-        );
-
-        tx_manager.on_bad_import(err);
-
-        assert!(tx_manager.bad_imports.contains(&hash));
+        let (mut manager, mut network) = new_tx_manager().await;
+        manager.network.update_sync_state(SyncState::Idle);
+        let peer = PeerId::repeat_byte(1);
+        for (id, (error, bad)) in (1u8..).zip([
+            (Eip4844PoolTransactionError::NoEip4844Blobs.into(), true),
+            (Eip8141PoolTransactionError::NotActivated.into(), false),
+            (InvalidTransactionError::GasTooLow.into(), false),
+            (InvalidTransactionError::GasTooHigh.into(), false),
+            (InvalidPoolTransactionError::OversizedData { size: 49_153, limit: 49_152 }, false),
+            (InvalidTransactionError::GasLimitTooHigh.into(), true),
+            (InvalidPoolTransactionError::ExceedsMaxInitCodeSize(131_073, 49_152), true),
+            (InvalidPoolTransactionError::IntrinsicGasTooLow, true),
+            (InvalidTransactionError::TxTypeNotSupported.into(), true),
+        ]) {
+            let hash = B256::repeat_byte(id);
+            manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer]);
+            manager.on_bad_import(PoolError::new(hash, error));
+            assert_eq!(manager.bad_imports.contains(&hash), bad);
+            assert!(!manager.transactions_by_peers.contains_key(&hash));
+            if bad {
+                assert!(matches!(
+                    network.try_recv_handle_message(),
+                    Ok(NetworkHandleMessage::ReputationChange(
+                        penalized, ReputationChangeKind::BadTransactions
+                    )) if penalized == peer
+                ));
+            }
+            assert!(matches!(network.try_recv_handle_message(), Err(TryRecvError::Empty)));
+        }
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
