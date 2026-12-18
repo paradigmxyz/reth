@@ -692,6 +692,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             for (&peer_id, peer) in &self.peers {
                 if Some(peer_id) != sender &&
                     !peer.version().is_eth72_or_newer() &&
+                    self.config.ingress_policy.allows(peer.peer_kind()) &&
                     peer.seen_transactions.contains(&err.hash)
                 {
                     self.transaction_fetcher.on_announcement(
@@ -2753,7 +2754,10 @@ mod tests {
     use super::*;
     use crate::{
         test_utils::{
-            transactions::{buffer_hash_to_tx_fetcher, new_mock_session, new_tx_manager},
+            transactions::{
+                buffer_hash_to_tx_fetcher, new_mock_session, new_tx_manager,
+                new_tx_manager_with_config,
+            },
             Testnet,
         },
         transactions::config::RelaxedEthAnnouncementFilter,
@@ -3768,17 +3772,29 @@ mod tests {
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
-        let (mut tx_manager, mut network) = new_tx_manager().await;
-        let [sender, duplicate, other, eth72] = [1, 2, 3, 4].map(PeerId::repeat_byte);
+        let config = TransactionsManagerConfig {
+            ingress_policy: TransactionIngressPolicy::Trusted,
+            ..Default::default()
+        };
+        let (mut tx_manager, mut network) = new_tx_manager_with_config(config).await;
+        let [sender, duplicate, other, eth72, untrusted, unseen] =
+            [1, 2, 3, 4, 5, 6].map(PeerId::repeat_byte);
         let hash = B256::from_slice(&[1; 32]);
         for (id, version) in [
             (sender, EthVersion::Eth68),
             (duplicate, EthVersion::Eth68),
             (other, EthVersion::Eth68),
             (eth72, EthVersion::Eth72),
+            (untrusted, EthVersion::Eth68),
+            (unseen, EthVersion::Eth68),
         ] {
             let (mut peer, _) = new_mock_session(id, version);
-            peer.seen_transactions.insert(hash);
+            if id != unseen {
+                peer.seen_transactions.insert(hash);
+            }
+            if id == untrusted {
+                peer.peer_kind = PeerKind::Basic;
+            }
             tx_manager.peers.insert(id, peer);
         }
         tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
@@ -3799,7 +3815,7 @@ mod tests {
         ));
         assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
         // The other announcers are asked again, but not eth/72 peers, which send blob bodies to
-        // the blob fetcher.
+        // the blob fetcher, nor peers the ingress policy blocks.
         let mut candidates = tx_manager.transaction_fetcher.candidate_peers(&hash);
         candidates.sort();
         assert_eq!(candidates, [duplicate, other]);
