@@ -92,11 +92,12 @@ where
             .flatten() &&
             target_prunable_block > input.checkpoint().block_number
         {
-            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
-
-            // Save prune checkpoint only if we don't have one already.
-            // Otherwise, pruner may skip the unpruned range of blocks.
-            if provider.get_prune_checkpoint(PruneSegment::TransactionLookup)?.is_none() {
+            // A previous run may have indexed transactions before pruning became applicable.
+            // Leave those entries to the pruner even if it has no checkpoint yet.
+            if input.checkpoint().block_number ==
+                provider.static_file_provider().genesis_block_number() &&
+                provider.get_prune_checkpoint(PruneSegment::TransactionLookup)?.is_none()
+            {
                 let target_prunable_tx_number = provider
                     .block_body_indices(target_prunable_block)?
                     .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
@@ -111,6 +112,8 @@ where
                     },
                 )?;
             }
+
+            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
         }
         if input.target_reached() {
             return Ok(ExecOutput::done(input.checkpoint()));
@@ -271,9 +274,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{
-        stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
-        TestRunnerError, TestStageDB, UnwindStageTestRunner,
+    use crate::{
+        stages::PruneStage,
+        test_utils::{
+            stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
+            TestRunnerError, TestStageDB, UnwindStageTestRunner,
+        },
     };
     use alloy_primitives::{BlockNumber, B256};
     use assert_matches::assert_matches;
@@ -283,7 +289,9 @@ mod tests {
     use reth_provider::{
         providers::StaticFileWriter, BlockBodyIndicesProvider, DatabaseProviderFactory,
     };
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_prune_types::PruneModes;
+    use reth_stages_api::{Pipeline, StageUnitCheckpoint};
+    use reth_static_file::StaticFileProducer;
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, BlockParams, BlockRangeParams,
     };
@@ -423,6 +431,40 @@ mod tests {
 
         // Validate the stage execution
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
+    }
+
+    #[reth_concurrency::test]
+    async fn prunes_previously_indexed_transactions() {
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            1..=7,
+            BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
+        let first_hash = *blocks[0].body().transactions[0].tx_hash();
+
+        for mode in [PruneMode::Before(5), PruneMode::Distance(3)] {
+            let runner =
+                TransactionLookupTestRunner { prune_mode: Some(mode), ..Default::default() };
+            runner.db.insert_blocks(&blocks, StorageKind::Static).unwrap();
+            let factory = &runner.db.factory;
+            let modes = PruneModes { transaction_lookup: Some(mode), ..Default::default() };
+            let mut pipeline = Pipeline::builder()
+                .add_stage(runner.stage())
+                .add_stage(PruneStage::new(modes.clone(), 1000))
+                .build(factory.clone(), StaticFileProducer::new(factory.clone(), modes));
+
+            pipeline.set_max_block(2);
+            pipeline.run().await.unwrap();
+            assert_eq!(factory.transaction_id(first_hash).unwrap(), Some(0));
+
+            // Both modes now prune through block 4, past the previous lookup checkpoint.
+            pipeline.set_max_block(7);
+            pipeline.run().await.unwrap();
+            for (id, block) in blocks.iter().enumerate() {
+                let hash = *block.body().transactions[0].tx_hash();
+                assert_eq!(factory.transaction_id(hash).unwrap(), (id >= 4).then_some(id as u64));
+            }
+        }
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
