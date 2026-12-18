@@ -29,7 +29,10 @@ where
     let blob_gas_price =
         blob_gas_used.and_then(|_| Some(blob_params?.calc_blob_fee(meta.excess_blob_gas?)));
 
+    // Frame transactions have no single recipient: `kind()` reports the sender, but their receipts
+    // return null `to` and `contractAddress`.
     let (contract_address, to) = match tx.kind() {
+        _ if tx.frame_transaction().is_some() => (None, None),
         TxKind::Create => (Some(from.create(tx.nonce())), None),
         TxKind::Call(addr) => (None, Some(Address(*addr))),
     };
@@ -187,6 +190,19 @@ mod tests {
             json["effectiveGasPrice"],
             serde_json::to_value(priority + U256::from(10)).unwrap()
         );
+    }
+
+    #[test]
+    fn frame_receipt_has_null_to_and_contract_address() {
+        let mut tx = frame_with_gas_limit(100_000);
+        tx.sender = Address::repeat_byte(9);
+        let rpc = frame_rpc_receipt(tx, 20_000, 1, None);
+        assert_eq!(rpc.from, Address::repeat_byte(9));
+        assert_eq!(rpc.to, None);
+        assert_eq!(rpc.contract_address, None);
+        let json = serde_json::to_value(&rpc).unwrap();
+        assert_eq!(json["to"], serde_json::Value::Null);
+        assert_eq!(json["contractAddress"], serde_json::Value::Null);
     }
 
     #[test]
