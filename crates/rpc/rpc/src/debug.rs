@@ -1076,9 +1076,11 @@ where
         hashed_state: HashedPostState,
         block_id: Option<BlockId>,
     ) -> Result<(B256, TrieUpdates), Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         self.inner
             .eth_api
             .spawn_blocking_io(move |this| {
+                let _permit = permit;
                 let state = this
                     .provider()
                     .state_by_block_id(block_id.unwrap_or_default())
@@ -2744,5 +2746,37 @@ mod tests {
                 .await
                 .unwrap();
         drop(permit.unwrap());
+    }
+
+    /// `debug_stateRootWithUpdates` computes the root under a tracing permit.
+    #[reth_concurrency::test]
+    async fn state_root_with_updates_waits_for_a_tracing_permit() {
+        let provider = MockEthProvider::default();
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let debug_api =
+            DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
+
+        let held = guard.acquire_owned().await.unwrap();
+        let mut request = Box::pin(DebugApiServer::debug_state_root_with_updates(
+            &debug_api,
+            HashedPostState::default(),
+            None,
+        ));
+        assert!(reth_concurrency::_async::time::timeout(Duration::from_secs(1), &mut request)
+            .await
+            .is_err());
+
+        drop(held);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
