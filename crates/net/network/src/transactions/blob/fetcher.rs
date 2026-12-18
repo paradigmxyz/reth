@@ -270,6 +270,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 // Its sender is disconnected, so a body not held yet is fetched again from the
                 // others, keeping a refetch already asked.
                 pending.excluded.push(peer);
+                // Its disconnect clears the retry target, so the provider after it goes first.
+                if pending
+                    .declined
+                    .is_some_and(|declined| declined.asked.is_some_and(|(id, _)| id == peer)) &&
+                    let Some(idx) = pending.providers.iter().position(|(id, _)| *id == peer)
+                {
+                    pending.providers.rotate_left(idx + 1);
+                }
                 if !pending.holds_body() {
                     pending.declined.get_or_insert(DeclinedBody { bytes, asked: None });
                 }
@@ -2034,9 +2042,9 @@ mod tests {
     fn mismatched_body_is_fetched_again_from_another_provider() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
-        let [sender, holder, late] = [(); 3].map(|_| PeerId::random());
+        let [sender, first, target, next] = [(); 4].map(|_| PeerId::random());
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
-        for id in [sender, holder, late] {
+        for id in [sender, first, target, next] {
             fetcher.announce(hash, id, BlobCellMask::ALL);
         }
         let mut mismatched = tx.clone();
@@ -2044,18 +2052,24 @@ mod tests {
         sidecar.commitments[0] = Default::default();
         let sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
         assert!(mismatched.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
+        let refetch = |peer| [(peer, AnnouncedTransaction { hash, metadata: None })];
 
         // The sender is still a provider, but the body is fetched again from another one.
         assert!(matches!(fetcher.body(sender, mismatched.clone()), Err(StoreError::Mismatched(_))));
-        assert_eq!(
-            fetcher.refetches(time::Instant::now()),
-            [(holder, AnnouncedTransaction { hash, metadata: None })]
-        );
+        let now = time::Instant::now();
+        assert_eq!(fetcher.refetches(now), refetch(first));
+        let now = now + REFETCH_TIMEOUT;
+        assert_eq!(fetcher.refetches(now), refetch(target));
+
+        // A retry target sending a mismatched body is disconnected, and the retry goes on after it.
+        assert!(matches!(fetcher.body(target, mismatched.clone()), Err(StoreError::Mismatched(_))));
+        fetcher.drop_peer(&target);
+        assert_eq!(fetcher.refetches(now), refetch(next));
 
         // A late mismatched body is the sender's fault, but the held body stays.
-        assert!(fetcher.body(holder, tx).is_ok());
-        assert!(matches!(fetcher.body(late, mismatched), Err(StoreError::Mismatched(_))));
-        assert!(fetcher.refetches(time::Instant::now()).is_empty());
+        assert!(fetcher.body(next, tx).is_ok());
+        assert!(matches!(fetcher.body(first, mismatched), Err(StoreError::Mismatched(_))));
+        assert!(fetcher.refetches(now).is_empty());
     }
 
     #[reth_concurrency::test]
