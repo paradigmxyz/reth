@@ -869,14 +869,13 @@ mod tests {
         assert_eq!(frame_tx.chain_id, 1);
         assert_eq!(frame_tx.frames[1].limits, limits);
         assert_eq!(frame_tx.frames.len(), 2);
-        assert!(frame_tx.frames[0].proof().unwrap().proof.is_empty());
+        assert_eq!(frame_tx.frames[0].data, proof_frame(address, &[]).data);
         let mut completed = frame_tx.clone();
         completed.frames[0] = proof_frame(address, &[0; 65]);
         let fee_rate = U256::from(2_000_000_000u64) + frame_tx.fees.max_priority_fee_per_gas;
         assert!(frame_tx.fees.max_fee >= U256::from(completed.gas_limit()) * fee_rate);
         let json = serde_json::to_value(&filled).unwrap();
         assert!(json["tx"].get("signatures").is_none());
-        assert_eq!(frame_tx.frames[0].data.len(), 64);
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
     }
 
@@ -1158,8 +1157,7 @@ mod tests {
         };
         let filled = api.fill_transaction(request(0)).await.unwrap();
         let frames = &filled.tx.frame_transaction().unwrap().frames;
-        assert_eq!(frames[0].data.len(), 64 + 65);
-        assert!(frames[0].data[66..].iter().all(|byte| *byte == 0));
+        assert_eq!(frames[0].data, proof_frame(sender, &[0; 65]).data);
         assert!(frames[0].limits.execution > 0);
         assert!(frames[1].limits.execution > 0);
         // A non-zero contract proof is treated as signed, so its limits must be supplied.

@@ -489,6 +489,7 @@ mod tests {
             let reason = match opcode {
                 0x42 => "TIMESTAMP outside canonical expiry verifier",
                 0x4b => "SLOTNUM in validation prefix",
+                op::SETSELFDELEGATE => "SETSELFDELEGATE outside sender initcode in deploy frame",
                 _ => "banned opcode in validation prefix",
             };
             assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
