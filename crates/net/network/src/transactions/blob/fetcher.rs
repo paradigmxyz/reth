@@ -221,19 +221,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         });
     }
 
-    /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
-    /// being fetched.
+    /// Stores the body `peer` sent without blobs, if its cells are being fetched.
     ///
-    /// Returns `false` if the body is malformed. A body whose input is over the pool's limit, or
-    /// of a transaction type that can't carry a sidecar, stops the fetch. A full buffer evicts
-    /// bodies of the peers holding the most to make room if that frees enough, and a body still
-    /// without room is fetched again later, see [`Self::poll_refetches`].
-    pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
+    /// Returns an error only if the peer is at fault. A body without room is fetched again later,
+    /// see [`Self::poll_refetches`].
+    pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> Result<(), StoreError> {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
-        let Some(pending) = self.pending.get_mut(&hash) else { return true };
+        let Some(pending) = self.pending.get_mut(&hash) else { return Ok(()) };
         if pending.state == State::Verifying {
-            return true
+            return Ok(())
         }
         // An excluded peer's body ends the request the retry queued behind it, so the retry asks
         // another provider now.
@@ -241,7 +238,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if let Some(declined) = &mut pending.declined {
                 declined.asked = None;
             }
-            return true
+            return Ok(())
         }
         let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
         match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES_PER_PEER - sent, self.max_input_bytes) {
@@ -266,18 +263,35 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     pending.senders.clear();
                     pending.declined = Some(DeclinedBody { bytes: size, asked: None });
                 }
-                true
+                Ok(())
             }
-            Err(StoreError::Invalid) => false,
+            Err(StoreError::Invalid) => Err(StoreError::Invalid),
+            Err(StoreError::Mismatched(bytes)) => {
+                // Its sender is disconnected, so a body not held yet is fetched again from the
+                // others, keeping a refetch already asked.
+                pending.excluded.push(peer);
+                // Its disconnect clears the retry target, so the provider after it goes first.
+                if pending
+                    .declined
+                    .is_some_and(|declined| declined.asked.is_some_and(|(id, _)| id == peer)) &&
+                    let Some(idx) = pending.providers.iter().position(|(id, _)| *id == peer)
+                {
+                    pending.providers.rotate_left(idx + 1);
+                }
+                if !pending.holds_body() {
+                    pending.declined.get_or_insert(DeclinedBody { bytes, asked: None });
+                }
+                Err(StoreError::Mismatched(bytes))
+            }
             Err(StoreError::NoRoom(bytes)) => {
                 pending.declined = Some(DeclinedBody { bytes, asked: None });
-                true
+                Ok(())
             }
             Err(StoreError::TooLarge | StoreError::Unsupported) => {
                 self.remove(&hash);
-                true
+                Ok(())
             }
-            Err(StoreError::Duplicate) => true,
+            Err(StoreError::Duplicate) => Ok(()),
         }
     }
 
@@ -331,8 +345,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 declined.asking(now).is_none() &&
                 bytes + declined.bytes <= MAX_BUFFERED_BYTES &&
                 let Some(peer) = declined.in_turn(&pending.providers).find(|id| {
-                    bytes_by_peer.get(id).copied().unwrap_or_default() + declined.bytes <=
-                        MAX_BUFFERED_BYTES_PER_PEER
+                    !pending.excluded.contains(id) &&
+                        bytes_by_peer.get(id).copied().unwrap_or_default() + declined.bytes <=
+                            MAX_BUFFERED_BYTES_PER_PEER
                 })
             {
                 declined.asked = Some((peer, now + REFETCH_TIMEOUT));
@@ -1187,7 +1202,7 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(rx.try_recv().is_err());
 
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
         assert_eq!(request.cell_mask(0).unwrap(), BlobCellMask::DATA_COLUMNS);
@@ -1219,7 +1234,7 @@ mod tests {
         // Another sampler holding the target isn't enough to sample.
         fetcher.announce(hash, sampler, role.target());
         fetcher.pending.get_mut(&hash).unwrap().role = role;
-        assert!(fetcher.body(sampler, tx));
+        assert!(fetcher.body(sampler, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(sampler_rx.try_recv().is_err());
 
@@ -1285,7 +1300,7 @@ mod tests {
         assert_eq!(extra.intersection(custody).count(), 0);
 
         // The extra column drawn with the role is asked together with the custody columns.
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut first_rx);
         assert_eq!(request.cell_mask(0).unwrap(), custody.union(extra));
@@ -1322,7 +1337,7 @@ mod tests {
         // columns, which can't serve the custody columns but cover the data columns on their own.
         fetcher.announce(hash, low, BlobCellMask::DATA_COLUMNS);
         assert!(matches!(fetcher.pending[&hash].role, Role::Sampler { available: true, .. }));
-        assert!(fetcher.body(full, tx));
+        assert!(fetcher.body(full, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut full_rx);
         assert_eq!(request.cell_mask(0).unwrap(), fetcher.pending[&hash].role.target());
@@ -1352,7 +1367,7 @@ mod tests {
         let mut cx = Context::from_waker(noop_waker_ref());
         announce_sample(&mut fetcher, hash, first);
         fetcher.announce(hash, second, BlobCellMask::ALL);
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
 
         // The gained columns are asked with the sample's own.
         let gained = custody.union(BlobCellMask::from_bits(0b11 << 80));
@@ -1391,7 +1406,7 @@ mod tests {
             fetcher.announce(hash, holder, holds);
             fetcher.pending.get_mut(&hash).unwrap().role =
                 Role::Sampler { custody, extra, available: true };
-            assert!(fetcher.body(holder, tx));
+            assert!(fetcher.body(holder, tx).is_ok());
             fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, extra);
             fetcher.on_response(hash, holder, 1, Some(reply(hash, &cells, extra)));
             assert!(fetcher.pending[&hash].covers_target());
@@ -1418,7 +1433,7 @@ mod tests {
         fetcher.add_custody_columns();
         fetcher.announce(hash, holder, gained);
         fetcher.pending.get_mut(&hash).unwrap().role = sampled;
-        assert!(fetcher.body(holder, tx));
+        assert!(fetcher.body(holder, tx).is_ok());
         let checked =
             BlobCellMask::ALL.difference(gained).first(BlobCellMask::DATA_COLUMNS.count() - 6);
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, checked);
@@ -1433,7 +1448,7 @@ mod tests {
         let hash = *tx.hash();
         fetcher.announce(hash, holder, BlobCellMask::ALL);
         fetcher.pending.get_mut(&hash).unwrap().role = sampled;
-        assert!(fetcher.body(holder, tx));
+        assert!(fetcher.body(holder, tx).is_ok());
         let held =
             BlobCellMask::ALL.difference(custody).first(BlobCellMask::DATA_COLUMNS.count() - 4);
         let held = held.union(custody);
@@ -1473,7 +1488,7 @@ mod tests {
         fetcher.announce(hash, id, BlobCellMask::ALL);
         fetcher.pending.get_mut(&hash).unwrap().role =
             sample_role(BlobCellMask::from_bits(0b1111 << 70));
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(rx.try_recv().is_err());
 
@@ -1499,7 +1514,7 @@ mod tests {
             let pending = fetcher.pending.get_mut(&hash).unwrap();
             pending.role =
                 Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
-            assert!(fetcher.body(low_peer, tx));
+            assert!(fetcher.body(low_peer, tx).is_ok());
             fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, custody);
             fetcher.on_response(hash, full, 1, Some(reply(hash, &cells, custody)));
             fetcher.drop_peer(&full);
@@ -1524,7 +1539,7 @@ mod tests {
             fetcher.announce(hash, full, BlobCellMask::ALL);
             fetcher.pending.get_mut(&hash).unwrap().role =
                 Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
-            assert!(fetcher.body(holder, tx));
+            assert!(fetcher.body(holder, tx).is_ok());
             fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, custody);
             fetcher.drop_peer(&full);
             assert_eq!(fetcher.pending[&hash].role, Role::Provider);
@@ -1559,7 +1574,7 @@ mod tests {
         let pending = fetcher.pending.get_mut(&hash).unwrap();
         pending.role = sample_role(BlobCellMask::from_bits(0b1111 << 70));
         pending.created -= SAMPLE_AVAILABILITY_TIMEOUT - Duration::from_millis(50);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
 
         // The sample isn't due yet, and nothing else wakes the task.
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
@@ -1582,7 +1597,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
@@ -1602,7 +1617,7 @@ mod tests {
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.pending.get_mut(&hash).unwrap().role = role;
         fetcher.announce(hash, second, BlobCellMask::ALL);
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
         // A retry's extra column alone brings nothing missing, so the other provider is asked next.
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0, role.target());
         fetcher.on_response(
@@ -1625,7 +1640,7 @@ mod tests {
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.announce(hash, second, BlobCellMask::ALL);
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx1);
@@ -1648,7 +1663,7 @@ mod tests {
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
         fetcher.announce(hash, other, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (_, response) = next_request(&mut rx);
@@ -1674,7 +1689,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
@@ -1689,7 +1704,7 @@ mod tests {
         // The sender is still reported as connected when the transaction is imported by another
         // route during the check.
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
         let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
@@ -1715,7 +1730,7 @@ mod tests {
         for id in ids {
             fetcher.announce(hash, id, BlobCellMask::ALL);
         }
-        assert!(fetcher.body(ids[0], tx));
+        assert!(fetcher.body(ids[0], tx).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         // A reply without cells, which EIP-8070 allows under load, isn't reported.
@@ -1755,7 +1770,7 @@ mod tests {
         for id in ids {
             fetcher.announce(hash, id, BlobCellMask::ALL);
         }
-        assert!(fetcher.body(ids[1], tx));
+        assert!(fetcher.body(ids[1], tx).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         next_request(&mut rxs[1]);
@@ -1780,7 +1795,7 @@ mod tests {
         let mut cx = Context::from_waker(noop_waker_ref());
         // The second provider sends the body, then can't take requests, so the first sends
         // corrupted cells.
-        assert!(fetcher.body(ids[1], tx.clone()));
+        assert!(fetcher.body(ids[1], tx.clone()).is_ok());
         let charged = fetcher.bytes;
         let body_sender = peers.remove(&ids[1]).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
@@ -1846,10 +1861,10 @@ mod tests {
             [(ids[2], hash)]
         );
         // An excluded peer's body is ignored, and ends the request queued behind it.
-        assert!(fetcher.body(ids[1], tx.clone()));
+        assert!(fetcher.body(ids[1], tx.clone()).is_ok());
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         assert_eq!(fetcher.pending[&hash].declined.and_then(|declined| declined.asked), None);
-        assert!(fetcher.body(ids[2], tx));
+        assert!(fetcher.body(ids[2], tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rxs[2]);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
@@ -1877,7 +1892,7 @@ mod tests {
         // The first two providers each send the body and corrupted cells, and the first leaves
         // during its check, so only the second's session is disconnected.
         for (id, rx) in ids.into_iter().zip(&mut rxs).take(2) {
-            assert!(fetcher.body(id, tx.clone()));
+            assert!(fetcher.body(id, tx.clone()).is_ok());
             assert!(fetcher.poll(&mut cx, &peers).is_pending());
             let (request, response) = next_request(rx);
             let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
@@ -1898,7 +1913,7 @@ mod tests {
             refetches.iter().map(|(id, tx)| (*id, tx.hash)).collect::<Vec<_>>(),
             [(ids[2], hash)]
         );
-        assert!(fetcher.body(ids[2], tx));
+        assert!(fetcher.body(ids[2], tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rxs[2]);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
@@ -1938,14 +1953,14 @@ mod tests {
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
         // The body isn't malformed, so its peer isn't reported.
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         assert!(!fetcher.pending.contains_key(tx.hash()));
 
         // A raised pool limit keeps the same body.
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY)
             .with_max_input_bytes(2 * DEFAULT_MAX_TX_INPUT_BYTES);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         assert!(fetcher.pending.contains_key(tx.hash()));
     }
 
@@ -1960,7 +1975,7 @@ mod tests {
         let mut announcement = announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(first, &mut announcement);
         assert_eq!(announcement.len(), 1);
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
         // The second announcer only provides cells.
         let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(second, &mut announcement);
@@ -2009,7 +2024,7 @@ mod tests {
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
         // The local type is at fault, so the peer isn't reported.
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         assert!(!fetcher.pending.contains_key(tx.hash()));
 
         // A body of a type with the hook but without an eth/72 sidecar is the peer's fault, so
@@ -2019,8 +2034,42 @@ mod tests {
         assert!(tx.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-        assert!(!fetcher.body(id, tx.clone()));
+        assert_eq!(fetcher.body(id, tx.clone()), Err(StoreError::Invalid));
         assert!(fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[reth_concurrency::test]
+    fn mismatched_body_is_fetched_again_from_another_provider() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let [sender, first, target, next] = [(); 4].map(|_| PeerId::random());
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        for id in [sender, first, target, next] {
+            fetcher.announce(hash, id, BlobCellMask::ALL);
+        }
+        let mut mismatched = tx.clone();
+        let mut sidecar = cells.without_blobs();
+        sidecar.commitments[0] = Default::default();
+        let sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
+        assert!(mismatched.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
+        let refetch = |peer| [(peer, AnnouncedTransaction { hash, metadata: None })];
+
+        // The sender is still a provider, but the body is fetched again from another one.
+        assert!(matches!(fetcher.body(sender, mismatched.clone()), Err(StoreError::Mismatched(_))));
+        let now = time::Instant::now();
+        assert_eq!(fetcher.refetches(now), refetch(first));
+        let now = now + REFETCH_TIMEOUT;
+        assert_eq!(fetcher.refetches(now), refetch(target));
+
+        // A retry target sending a mismatched body is disconnected, and the retry goes on after it.
+        assert!(matches!(fetcher.body(target, mismatched.clone()), Err(StoreError::Mismatched(_))));
+        fetcher.drop_peer(&target);
+        assert_eq!(fetcher.refetches(now), refetch(next));
+
+        // A late mismatched body is the sender's fault, but the held body stays.
+        assert!(fetcher.body(next, tx).is_ok());
+        assert!(matches!(fetcher.body(first, mismatched), Err(StoreError::Mismatched(_))));
+        assert!(fetcher.refetches(now).is_empty());
     }
 
     #[reth_concurrency::test]
@@ -2032,7 +2081,7 @@ mod tests {
         let mut announcement = announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(id, &mut announcement);
         fetcher.bytes = MAX_BUFFERED_BYTES;
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
         assert!(fetcher.refetches(time::Instant::now()).is_empty());
@@ -2045,7 +2094,7 @@ mod tests {
             [(id, AnnouncedTransaction { hash, metadata: None })]
         );
         assert!(fetcher.refetches(time::Instant::now()).is_empty());
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         assert!(fetcher.pending[&hash].tx.bytes() > 0);
         assert_consistent(&fetcher);
     }
@@ -2058,7 +2107,7 @@ mod tests {
         // A body past its sender's share waits for a provider with room.
         fetcher.bytes_by_peer.insert(id, MAX_BUFFERED_BYTES_PER_PEER);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         assert!(fetcher.refetches(time::Instant::now()).is_empty());
         let other = PeerId::random();
@@ -2067,7 +2116,7 @@ mod tests {
             fetcher.refetches(time::Instant::now()),
             [(other, AnnouncedTransaction { hash, metadata: None })]
         );
-        assert!(fetcher.body(other, tx));
+        assert!(fetcher.body(other, tx).is_ok());
         assert_eq!(fetcher.bytes_by_peer[&other], fetcher.pending[&hash].tx.bytes());
     }
 
@@ -2080,7 +2129,7 @@ mod tests {
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.announce(hash, second, BlobCellMask::ALL);
         fetcher.bytes = MAX_BUFFERED_BYTES;
-        assert!(fetcher.body(first, tx));
+        assert!(fetcher.body(first, tx).is_ok());
         fetcher.bytes = 0;
 
         // A provider that doesn't send the body holds it until the timeout, then the providers
@@ -2141,7 +2190,7 @@ mod tests {
         let sizes = [&largest, &smaller].map(|tx| {
             let id = PeerId::random();
             fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-            assert!(fetcher.body(id, tx.clone()));
+            assert!(fetcher.body(id, tx.clone()).is_ok());
             fetcher.pending[tx.hash()].tx.bytes()
         });
         let new_size =
@@ -2149,7 +2198,7 @@ mod tests {
         let others = MAX_BUFFERED_BYTES - sizes.iter().sum::<usize>() - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, new.clone()));
+        assert!(fetcher.body(id, new.clone()).is_ok());
         assert!(!fetcher.pending.contains_key(largest.hash()));
         assert!(
             fetcher.pending.contains_key(smaller.hash()) &&
@@ -2166,7 +2215,7 @@ mod tests {
         let [(ready, cells), (incomplete, _), (new, _)] = [3, 2, 1].map(blob_tx_without_blobs);
         for tx in [&ready, &incomplete] {
             fetcher.announce(*tx.hash(), holder, BlobCellMask::ALL);
-            assert!(fetcher.body(holder, tx.clone()));
+            assert!(fetcher.body(holder, tx.clone()).is_ok());
         }
         // The older fetch has every data column and only waits for a check slot.
         let hash = *ready.hash();
@@ -2179,7 +2228,7 @@ mod tests {
         let others = MAX_BUFFERED_BYTES - fetcher.bytes - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
-        assert!(fetcher.body(other, new.clone()));
+        assert!(fetcher.body(other, new.clone()).is_ok());
         assert!(fetcher.pending.contains_key(&hash) && fetcher.pending.contains_key(new.hash()));
         assert!(!fetcher.pending.contains_key(incomplete.hash()));
         fetcher.bytes -= others;
@@ -2192,14 +2241,14 @@ mod tests {
         let (holder, other) = (PeerId::random(), PeerId::random());
         let [(incomplete, _), (new, _)] = [2, 1].map(blob_tx_without_blobs);
         fetcher.announce(*incomplete.hash(), holder, BlobCellMask::ALL);
-        assert!(fetcher.body(holder, incomplete.clone()));
+        assert!(fetcher.body(holder, incomplete.clone()).is_ok());
         // The bytes stand for assembled fetches, which eviction keeps, so no eviction makes room.
         let new_size =
             UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX, usize::MAX).unwrap();
         let others = MAX_BUFFERED_BYTES - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
-        assert!(fetcher.body(other, new.clone()));
+        assert!(fetcher.body(other, new.clone()).is_ok());
         assert!(fetcher.pending.contains_key(incomplete.hash()));
         assert_eq!(fetcher.pending[new.hash()].tx.bytes(), 0);
         assert!(fetcher.pending[new.hash()].senders.is_empty());
@@ -2217,7 +2266,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.body(id, tx.clone()).is_ok());
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (_, stale) = next_request(&mut rx);
@@ -2225,7 +2274,7 @@ mod tests {
         // The fetch expires and a new one for the same hash sends its own request.
         fetcher.expire(Instant::now() + PENDING_TTL);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (_, current) = next_request(&mut rx);
 
@@ -2243,7 +2292,7 @@ mod tests {
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         let now = Instant::now();
         assert_eq!(fetcher.expire(now), 0);
         assert_eq!(fetcher.expire(now + PENDING_TTL), 1);
@@ -2391,7 +2440,7 @@ mod tests {
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         // The last cells arrive, but the provider leaves before a check slot frees up.
         fetcher.pending.get_mut(&hash).unwrap().state =
             State::Requested(0, BlobCellMask::DATA_COLUMNS);
@@ -2411,7 +2460,7 @@ mod tests {
         fetcher.pending.get_mut(&hash).unwrap().role = role;
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.announce(hash, second, BlobCellMask::ALL);
-        assert!(fetcher.body(sampler, tx));
+        assert!(fetcher.body(sampler, tx).is_ok());
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, custody);
         fetcher.on_response(hash, sampler, 1, Some(reply(hash, &cells, custody)));
         fetcher.drop_peer(&first);
@@ -2432,7 +2481,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx).is_ok());
         // The body's cells were charged with it, so other bodies filling the buffer can't stall
         // the fetch.
         let others = MAX_BUFFERED_BYTES - fetcher.bytes;
@@ -2456,7 +2505,7 @@ mod tests {
         for blobs in 1..=MAX_INFLIGHT_REQUESTS_PER_PEER as u8 + 1 {
             let (tx, _) = blob_tx_without_blobs(blobs);
             fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-            assert!(fetcher.body(id, tx));
+            assert!(fetcher.body(id, tx).is_ok());
         }
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
