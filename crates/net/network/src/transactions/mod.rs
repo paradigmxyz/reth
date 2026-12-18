@@ -654,9 +654,10 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Other bad transactions are penalized and cached in `bad_imports` to avoid fetching or
     /// importing them again.
     ///
-    /// Errors that count as bad transactions are:
+    /// The pool excludes gas and initcode rejections explained by the adjacent fork.
+    /// Errors that count as bad transactions include
     ///
-    /// - intrinsic gas too low, excluding recognized fork-dependent rejections.
+    /// - intrinsic gas too low
     /// - exceeds gas limit
     /// - gas uint overflow
     /// - exceeds max init code size
@@ -3833,6 +3834,10 @@ mod tests {
             (Eip4844PoolTransactionError::NoEip4844Blobs.into(), true),
             (Eip8141PoolTransactionError::NotActivated.into(), false),
             (InvalidTransactionError::GasTooLow.into(), false),
+            (InvalidTransactionError::GasTooHigh.into(), false),
+            (InvalidPoolTransactionError::OversizedData { size: 49_153, limit: 49_152 }, false),
+            (InvalidTransactionError::GasLimitTooHigh.into(), true),
+            (InvalidPoolTransactionError::ExceedsMaxInitCodeSize(131_073, 49_152), true),
             (InvalidPoolTransactionError::IntrinsicGasTooLow, true),
             (InvalidTransactionError::TxTypeNotSupported.into(), true),
         ]) {
