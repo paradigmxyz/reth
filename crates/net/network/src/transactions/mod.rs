@@ -325,6 +325,8 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
 ///
 /// - **`Transactions`**: Full transaction broadcasts (rejects blob transactions)
 /// - **`NewPooledTransactionHashes`**: Hash announcements
+/// - **`GetCells` / `Cells`** (eth/72): Blob cells for transactions whose bodies eth/72 peers send
+///   without blobs
 ///
 /// ### Peer Tracking
 ///
@@ -343,6 +345,8 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
 /// ### Transaction Fetching
 ///
 /// For announced transactions: filters known → queues unknown → fetches → imports
+///
+/// On eth/72, blob transactions are imported once their cells are fetched and checked.
 ///
 /// ### Propagation Rules
 ///
@@ -504,7 +508,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let sampled_custody = custody.get();
         let blob_fetcher =
             BlobFetcher::new(custody, transactions_manager_config.blob_fetch_probability)
-                .with_max_input_bytes(pool.max_tx_input_bytes());
+                .with_max_input_bytes(pool.max_tx_input_bytes())
+                .with_kzg_settings(pool.kzg_settings());
 
         Self {
             pool,
@@ -1080,12 +1085,20 @@ where
     /// Note: EIP-4844 are disallowed from being broadcast in full and are only ever sent as hashes, see also <https://eips.ethereum.org/EIPS/eip-4844#networking>.
     fn propagate_transactions(
         &mut self,
-        to_propagate: Vec<PropagateTransaction>,
+        mut to_propagate: Vec<PropagateTransaction>,
         propagation_mode: PropagationMode,
     ) -> PropagatedTransactions {
         let mut propagated = PropagatedTransactions::default();
         if self.network.tx_gossip_disabled() {
             return propagated
+        }
+
+        // Inserting a new hash can evict a known one later in the batch. Deduplicate once
+        // across peers and defer new entries until each peer's messages are built.
+        if !propagation_mode.is_forced() && to_propagate.len() > 1 {
+            let mut unique =
+                B256Set::with_capacity_and_hasher(to_propagate.len(), Default::default());
+            to_propagate.retain(|tx| unique.insert(*tx.tx_hash()));
         }
 
         // send full transactions to a set of the connected peers based on the configured mode
@@ -1107,24 +1120,11 @@ where
                 PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
             };
 
-            // Transactions are optimistically marked as seen by the peer when included in the
-            // message, see `PeerMetadata::seen_transactions`, so filter out those the peer's
-            // version can't carry before marking them.
-            let eligible = to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version));
-            if propagation_mode.is_forced() {
-                for tx in eligible {
-                    peer.seen_transactions.insert(*tx.tx_hash());
+            for tx in to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version)) {
+                if propagation_mode.is_forced() ||
+                    peer.seen_transactions.get(tx.tx_hash()).is_none()
+                {
                     builder.push(tx);
-                }
-            } else {
-                // Iterate through the transactions to propagate and fill the hashes and full
-                // transaction lists, before deciding whether or not to send full transactions to
-                // the peer.
-                for tx in eligible {
-                    // Only include the transaction if the peer hasn't seen it yet
-                    if peer.seen_transactions.insert(*tx.tx_hash()) {
-                        builder.push(tx);
-                    }
                 }
             }
 
@@ -1137,26 +1137,12 @@ where
 
             // send hashes if any
             for mut new_pooled_hashes in pooled {
-                // Unhappy path: too many hashes for a single message. This should not happen
-                // during regular propagation, which is capped at the soft limit per batch, and
-                // is only reachable via manual propagation commands with oversized batches.
-                if new_pooled_hashes.len() >
-                    SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE
-                {
-                    // hashes that exceed the limit are not sent, so they must not be tracked as
-                    // seen by the peer
-                    for hash in new_pooled_hashes
-                        .iter_hashes()
-                        .skip(SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE)
-                    {
-                        peer.seen_transactions.remove(hash);
-                    }
-                    new_pooled_hashes.truncate(
-                        SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
-                    );
-                }
+                // Manual broadcasts can exceed the limit. Only mark hashes that will be sent.
+                new_pooled_hashes
+                    .truncate(SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE);
 
                 for hash in new_pooled_hashes.iter_hashes().copied() {
+                    peer.seen_transactions.insert(hash);
                     propagated.record(hash, PropagateKind::Hash(*peer_id));
                 }
 
@@ -1169,6 +1155,7 @@ where
             // send full transactions, if any
             if let Some(new_full_transactions) = full {
                 for hash in new_full_transactions.iter_hashes() {
+                    peer.seen_transactions.insert(*hash);
                     propagated.record(*hash, PropagateKind::Full(*peer_id));
                 }
 
@@ -2738,7 +2725,10 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
         match self {
             Self::IncomingTransactions { peer_id, msg } => {
                 core::mem::size_of_val(peer_id) +
-                    msg.0.iter().map(InMemorySize::size).sum::<usize>()
+                    msg.0
+                        .iter()
+                        .map(|tx| tx.size().max(core::mem::size_of::<N::BroadcastedTransaction>()))
+                        .sum::<usize>()
             }
             Self::IncomingPooledTransactionHashes { peer_id, msg } => {
                 core::mem::size_of_val(peer_id) + msg.size()
@@ -2795,8 +2785,9 @@ mod tests {
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
-            MockTransactionFactory, OkValidator, TestPool, TransactionGenerator,
+            blob_tx_without_blobs, blob_tx_without_blobs_at, blob_tx_without_blobs_with_settings,
+            custom_kzg_settings, testing_pool, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TransactionGenerator,
         },
         CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
         Pool, TransactionOrigin, ValidPoolTransaction,
@@ -4633,6 +4624,35 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn propagation_skips_known_transactions_evicted_in_the_same_batch() {
+        let (mut manager, _network) = new_tx_manager().await;
+        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        let [new, known] = [0, 1].map(|nonce| {
+            PropagateTransaction::new(tx_gen.transaction().nonce(nonce).into_eip1559())
+        });
+
+        // With two peers the default policy sends one full transaction and one hash.
+        for id in [PeerId::random(), PeerId::random()] {
+            let (mut peer, _rx) = new_mock_session(id, EthVersion::Eth68);
+            peer.seen_transactions = LruCache::with_hasher(1, Default::default());
+            peer.seen_transactions.insert(*known.tx_hash());
+            manager.peers.insert(id, peer);
+        }
+
+        let new_hash = *new.tx_hash();
+        let propagated =
+            manager.propagate_transactions(vec![new.clone(), known, new], PropagationMode::Basic);
+        assert_eq!(propagated.len(), 1);
+        let sends = propagated.get(&new_hash).unwrap();
+        assert_eq!(sends.len(), 2);
+        assert!(sends[0].is_full());
+        assert!(sends[1].is_hash());
+        for peer in manager.peers.values() {
+            assert!(peer.seen_transactions.contains(&new_hash));
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn test_truncated_hash_announcement_not_marked_seen() {
         reth_tracing::init_test_tracing();
 
@@ -4649,24 +4669,32 @@ mod tests {
 
         // one more transaction than fits into a single hashes broadcast message
         let mut tx_gen = TransactionGenerator::new(rand::rng());
-        let txs = (0..=SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE)
+        let limit = SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
+        let txs = (0..=limit)
             .map(|nonce| {
                 valid_eth_pool_transaction(gen_eip1559_pooled_with_nonce(&mut tx_gen, nonce as u64))
             })
+            .map(PropagateTransaction::pool_tx)
             .collect::<Vec<_>>();
-        let last_sent = *txs[txs.len() - 2].hash();
-        let truncated = *txs[txs.len() - 1].hash();
+        let last_sent = *txs[limit - 1].tx_hash();
+        let truncated = *txs[limit].tx_hash();
+        let mut forced = vec![txs[limit - 1].clone(); limit];
+        forced.push(txs[limit].clone());
 
-        let propagated = tx_manager.propagate_transactions(
-            txs.into_iter().map(PropagateTransaction::pool_tx).collect(),
-            PropagationMode::Basic,
-        );
+        let propagated = tx_manager.propagate_transactions(txs, PropagationMode::Basic);
 
         // the truncated hash was not sent, so it must not be tracked as seen by the peer
         assert!(propagated.get(&truncated).is_none());
-        let peer = tx_manager.peers.get(&peer_id).unwrap();
+        let peer = tx_manager.peers.get_mut(&peer_id).unwrap();
         assert!(!peer.seen_transactions.contains(&truncated));
         assert!(peer.seen_transactions.contains(&last_sent));
+
+        // Repeat one known hash so the forced broadcast cannot evict the known tail from the LRU.
+        peer.seen_transactions.insert(truncated);
+        let propagated = tx_manager.propagate_transactions(forced, PropagationMode::Forced);
+        assert_eq!(propagated.get(&last_sent).unwrap().len(), limit);
+        assert!(propagated.get(&truncated).is_none());
+        assert!(tx_manager.peers[&peer_id].seen_transactions.contains(&truncated));
     }
 
     #[reth_concurrency::test]
@@ -4844,6 +4872,59 @@ mod tests {
         );
         assert!(tx_manager.transactions_by_peers.contains_key(txs[0].tx_hash()));
         assert!(!tx_manager.transactions_by_peers.contains_key(txs[1].tx_hash()));
-        assert_eq!(tx_manager.remaining_pool_import_capacity(), 0);
+        let pending_bytes =
+            tx_manager.pending_pool_imports_info.pending_pool_imports_bytes.load(Ordering::Relaxed);
+        assert!(pending_bytes > 2 * txs[0].encode_2718_len());
+    }
+
+    #[test]
+    fn incoming_transactions_event_size_floors_at_inline_size() {
+        // A legacy transaction with a one byte signature and no payload.
+        let tx =
+            TransactionSigned::decode(&mut hex!("cc8080830f42408080801b0101").as_slice()).unwrap();
+
+        let peer_id = PeerId::random();
+        let event = NetworkTransactionEvent::<EthNetworkPrimitives>::IncomingTransactions {
+            peer_id,
+            msg: Transactions(vec![tx; 3]),
+        };
+        assert_eq!(event.size(), size_of_val(&peer_id) + 3 * size_of::<TransactionSigned>());
+    }
+
+    #[reth_concurrency::test]
+    async fn fetched_cells_are_checked_with_the_pool_kzg_settings() {
+        let settings = custom_kzg_settings();
+        let (mut manager, _network) =
+            new_eth_tx_manager(OkValidator::default().with_kzg_settings(settings.clone())).await;
+        let id = PeerId::repeat_byte(1);
+        let (peer, mut rx) = new_mock_session(id, EthVersion::Eth72);
+        manager.peers.insert(id, peer);
+        // Its proofs only pass the pool's setup, as the second blob isn't zero.
+        let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let hash = *tx.hash();
+        let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![tx.encoded_length()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        });
+        let mut announcement =
+            TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+        manager.blob_fetcher.on_announcement(id, &mut announcement);
+        assert!(manager.blob_fetcher.body(id, tx));
+        let PeerRequest::GetCells { request, response } =
+            poll_until(&mut manager, |_| rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![cells.matching_cells(mask).unwrap()],
+                cell_mask: mask.to_b128().into(),
+            }))
+            .unwrap();
+        poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
     }
 }

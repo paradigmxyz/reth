@@ -1,0 +1,22 @@
+[package]
+name = "reth-net-kbucket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Ported from Apache-2.0 code, see the crate docs.
+license = "Apache-2.0"
+homepage.workspace = true
+repository.workspace = true
+description = "Kademlia routing table for node discovery"
+
+[lints]
+workspace = true
+
+[dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

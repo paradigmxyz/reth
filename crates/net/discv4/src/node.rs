@@ -1,4 +1,5 @@
 use alloy_primitives::keccak256;
+use reth_net_kbucket::Key;
 use reth_network_peers::{NodeRecord, PeerId};
 
 /// The key type for the table.
@@ -11,7 +12,7 @@ impl From<PeerId> for NodeKey {
     }
 }
 
-impl From<NodeKey> for discv5::Key<NodeKey> {
+impl From<NodeKey> for Key<NodeKey> {
     fn from(value: NodeKey) -> Self {
         let hash = keccak256(value.0.as_slice());
         Self::new_raw(value, hash.0)
@@ -26,6 +27,6 @@ impl From<&NodeRecord> for NodeKey {
 
 /// Converts a `PeerId` into the required `Key` type for the table
 #[inline]
-pub(crate) fn kad_key(node: PeerId) -> discv5::Key<NodeKey> {
-    discv5::kbucket::Key::from(NodeKey::from(node))
+pub(crate) fn kad_key(node: PeerId) -> Key<NodeKey> {
+    Key::from(NodeKey::from(node))
 }

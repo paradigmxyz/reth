@@ -8,7 +8,7 @@
 //! serve them.
 
 use super::fetcher::REQUEST_TIMEOUT;
-use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
+use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -103,12 +103,12 @@ struct SampleCells {
 }
 
 impl SampleCells {
-    // Checks the cells of `reply` against the stored samples' proofs and adds them to the
-    // samples. Skips samples whose cells fail the check.
+    // Checks the cells of `reply` against the stored samples' proofs with the pool's KZG settings,
+    // and adds them to the samples. Skips samples whose cells fail the check.
     fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
-        let settings = EnvKzgSettings::Default.get();
+        let settings = pool.kzg_settings();
         hashes
             .into_iter()
             .zip(cells)
@@ -123,7 +123,7 @@ impl SampleCells {
                     mask,
                 )?;
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                cells.validate(&versioned_hashes, settings).ok()?;
+                cells.validate(&versioned_hashes, settings.get()).ok()?;
                 Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
             })
             .collect()
@@ -139,7 +139,7 @@ mod tests {
     use reth_network_peers::PeerId;
     use reth_transaction_pool::{
         blobstore::{BlobStore, InMemoryBlobStore, PooledBlobSidecar},
-        test_utils::{blob_tx_without_blobs_at, OkValidator},
+        test_utils::{blob_tx_without_blobs_with_settings, custom_kzg_settings, OkValidator},
         CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction,
     };
     use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -169,7 +169,7 @@ mod tests {
         kept: BlobCellMask,
         pooled: bool,
     ) -> (B256, BlobTransactionCellSidecar) {
-        let (mut tx, cells) = blob_tx_without_blobs_at(2, nonce);
+        let (mut tx, cells) = blob_tx_without_blobs_with_settings(2, nonce, &pool.kzg_settings());
         let hash = *tx.hash();
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
@@ -302,5 +302,31 @@ mod tests {
         response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
         fetch.await.unwrap();
         assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);
+    }
+
+    #[reth_concurrency::test]
+    async fn samples_are_checked_with_the_pool_kzg_settings() {
+        let validator = OkValidator::default().with_kzg_settings(custom_kzg_settings());
+        let pool = Pool::new(
+            validator,
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        // Its proofs only pass the pool's setup.
+        let (hash, cells) = add_sample(&pool, 0, kept, true).await;
+        let (sender, mut rx) = peer();
+        let gained = BlobCellMask::from_bits(0b11 << 80);
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            vec![(hash, gained)],
+            vec![sender],
+        ));
+        let response = next_request(&mut rx, &[(hash, gained)]).await;
+        response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
+        fetch.await.unwrap();
+        let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
+        assert_eq!(stored.mask(), kept.union(gained));
     }
 }
