@@ -23,7 +23,7 @@ pub use self::constants::{
     tx_fetcher::DEFAULT_SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESP_ON_PACK_GET_POOLED_TRANSACTIONS_REQ,
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
-use announcement::TransactionAnnouncement;
+use announcement::{AnnouncedTransaction, TransactionAnnouncement};
 use blob::{fetch_missing_columns, BlobFetcher, MAX_CUSTODY_PROVIDERS};
 use config::AnnouncementAcceptance;
 pub use config::{
@@ -684,8 +684,21 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // Eth/72 peers cannot reach this path with an elided sidecar: their blob
             // transactions wait in the blob fetcher until their cells pass a check, so any
             // sidecar failure here means actual blob data failed validation.
-            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) {
+            let sender = peers.as_ref().and_then(|peers| peers.first()).copied();
+            if let Some(peer_id) = sender {
                 self.report_peer_bad_transactions(peer_id);
+            }
+            // The fetcher forgot the other announcers on delivery, so they're asked again.
+            for (&peer_id, peer) in &self.peers {
+                if Some(peer_id) != sender &&
+                    !peer.version().is_eth72_or_newer() &&
+                    peer.seen_transactions.contains(&err.hash)
+                {
+                    self.transaction_fetcher.on_announcement(
+                        peer_id,
+                        [AnnouncedTransaction { hash: err.hash, metadata: None }],
+                    );
+                }
             }
             return
         }
@@ -3756,8 +3769,18 @@ mod tests {
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
         let (mut tx_manager, mut network) = new_tx_manager().await;
-        let (sender, duplicate) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let [sender, duplicate, other, eth72] = [1, 2, 3, 4].map(PeerId::repeat_byte);
         let hash = B256::from_slice(&[1; 32]);
+        for (id, version) in [
+            (sender, EthVersion::Eth68),
+            (duplicate, EthVersion::Eth68),
+            (other, EthVersion::Eth68),
+            (eth72, EthVersion::Eth72),
+        ] {
+            let (mut peer, _) = new_mock_session(id, version);
+            peer.seen_transactions.insert(hash);
+            tx_manager.peers.insert(id, peer);
+        }
         tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
 
         let err = PoolError::new(
@@ -3775,6 +3798,11 @@ mod tests {
                 if peer == sender
         ));
         assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
+        // The other announcers are asked again, but not eth/72 peers, which send blob bodies to
+        // the blob fetcher.
+        let mut candidates = tx_manager.transaction_fetcher.candidate_peers(&hash);
+        candidates.sort();
+        assert_eq!(candidates, [duplicate, other]);
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
