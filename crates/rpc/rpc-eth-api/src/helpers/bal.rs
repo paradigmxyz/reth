@@ -18,6 +18,19 @@ use crate::{
 
 /// Helper trait for `eth_blockAccessList` RPC method.
 pub trait GetBlockAccessList: Trace + LoadBlock {
+    /// Ensures block access lists are available for a block with the given timestamp.
+    ///
+    /// Block access lists only exist from the Amsterdam fork onwards. For blocks that
+    /// predate it, the execution-apis spec requires a `-32001` error, even if the chain
+    /// head has since passed Amsterdam.
+    fn ensure_block_access_list_available(&self, timestamp: u64) -> Result<(), Self::Error> {
+        if self.provider().chain_spec().is_amsterdam_active_at_timestamp(timestamp) {
+            Ok(())
+        } else {
+            Err(EthApiError::BlockAccessListNotAvailablePreAmsterdam.into())
+        }
+    }
+
     /// Retrieves the block access list for a block identified by its hash.
     fn get_block_access_list(
         &self,
@@ -32,16 +45,7 @@ pub trait GetBlockAccessList: Trace + LoadBlock {
                 return Ok(None);
             };
 
-            // Block access lists only exist from the Amsterdam fork onwards. For blocks
-            // that predate it, the execution-apis spec requires a `-32001` error, even
-            // if the chain head has since passed Amsterdam.
-            if !self
-                .provider()
-                .chain_spec()
-                .is_amsterdam_active_at_timestamp(block.timestamp())
-            {
-                return Err(EthApiError::BlockAccessListNotAvailablePreAmsterdam.into())
-            }
+            self.ensure_block_access_list_available(block.timestamp())?;
 
             if let Some(cached_bal) =
                 self.cache().get_bal(block.hash()).await.map_err(Self::Error::from_eth_err)?
@@ -106,16 +110,7 @@ pub trait GetBlockAccessList: Trace + LoadBlock {
                 .await?
                 .ok_or_else(|| EthApiError::HeaderNotFound(block_id))?;
 
-            // Block access lists only exist from the Amsterdam fork onwards. For blocks
-            // that predate it, the execution-apis spec requires a `-32001` error, even
-            // if the chain head has since passed Amsterdam.
-            if !self
-                .provider()
-                .chain_spec()
-                .is_amsterdam_active_at_timestamp(block.timestamp())
-            {
-                return Err(EthApiError::BlockAccessListNotAvailablePreAmsterdam.into())
-            }
+            self.ensure_block_access_list_available(block.timestamp())?;
 
             if let Some(cached_bal) =
                 self.cache().get_bal(block.hash()).await.map_err(Self::Error::from_eth_err)?
