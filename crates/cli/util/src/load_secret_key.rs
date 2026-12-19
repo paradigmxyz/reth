@@ -1,7 +1,7 @@
 use reth_fs_util::{self as fs, FsPathError};
 use secp256k1::{Error as SecretKeyBaseError, SecretKey};
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -55,7 +55,9 @@ pub fn get_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyErro
 
             let secret = rng_secret_key();
             let hex = alloy_primitives::hex::encode(secret.as_secret_bytes());
-            fs::write(secret_key_path, hex)?;
+            // Written atomically and synced, so a power loss cannot leave an empty key file that
+            // fails to parse on every later start.
+            fs::atomic_write_file(secret_key_path, |file| file.write_all(hex.as_bytes()))?;
             Ok(secret)
         }
         Err(error) => Err(SecretKeyError::FailedToAccessKeyFile {
@@ -86,6 +88,20 @@ pub fn parse_secret_key_from_hex(hex_str: &str) -> Result<SecretKey, SecretKeyEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_get_secret_key_generates_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discovery-secret");
+
+        let generated = get_secret_key(&path).unwrap();
+        assert_eq!(get_secret_key(&path).unwrap(), generated);
+
+        // Only the key file is left, not the temporary file it was written through.
+        let names: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["discovery-secret"]);
+    }
 
     #[test]
     fn test_parse_secret_key_from_hex_without_prefix() {

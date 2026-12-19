@@ -35,6 +35,9 @@ tikv-jemallocator = { workspace = true, optional = true }
 snmalloc-rs = { workspace = true, optional = true }
 libc = "0.2"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 jemalloc = [
     "dep:tikv-jemallocator",
