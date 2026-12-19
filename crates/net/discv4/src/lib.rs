@@ -4799,19 +4799,34 @@ mod tests {
     #[reth_concurrency::test]
     async fn banned_node_packets_are_dropped() {
         let config = Discv4Config::builder().external_ip_resolver(None).build();
-        let (_discv4, mut service_1) = create_discv4_with_config(config.clone()).await;
-        let (_discv4, mut service_2) = create_discv4_with_config(config).await;
-        service_2.ban_node(*service_1.local_peer_id());
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+        let (tx, rx) = mpsc::channel(2);
+        service.ingress = rx;
+        let by_id = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let by_ip = NodeRecord::new("[::ffff:1.1.1.1]:30303".parse().unwrap(), PeerId::random());
+        service.ban_node(by_id.id);
+        service.ban_ip([1, 1, 1, 1].into());
+        assert!(!service.config.ban_list.is_banned_peer(&by_ip.id));
 
-        service_1.add_node(service_2.local_node_record);
+        for node in [by_id, by_ip] {
+            let msg = Message::Ping(Ping {
+                from: node.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            });
+            let packet = Packet { msg, node_id: node.id, hash: B256::random() };
+            tx.try_send(IngressEvent::Packet(node.udp_addr(), packet)).unwrap();
+        }
 
-        // The ping is dropped, so it's neither handled nor does it insert its sender.
-        let polled = reth_concurrency::_async::time::timeout(
-            Duration::from_secs(1),
-            poll_fn(|cx| service_2.poll(cx)),
-        )
+        poll_fn(|cx| {
+            assert!(service.poll(cx).is_pending());
+            Poll::Ready(())
+        })
         .await;
-        assert!(polled.is_err());
-        assert_eq!(service_2.on_entry(*service_1.local_peer_id(), |_| ()), None);
+        assert!(service.ingress.is_empty());
+        for node in [by_id, by_ip] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+        }
     }
 }
