@@ -228,15 +228,15 @@ update-book-cli: build-debug ## Update book cli documentation.
 
 .PHONY: profiling
 profiling: ## Builds `reth` with optimisations, but also symbols.
-	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native" cargo build --profile profiling
+	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native -C target-feature=+pclmulqdq" cargo build --profile profiling
 
 .PHONY: maxperf
 maxperf: ## Builds `reth` with the most aggressive optimisations.
-	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native" cargo build --profile maxperf
+	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native -C target-feature=+pclmulqdq" cargo build --profile maxperf
 
 .PHONY: maxperf-no-asm
 maxperf-no-asm: ## Builds `reth` with the most aggressive optimisations, minus the "asm-keccak" feature.
-	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native" cargo build --profile maxperf --no-default-features --features jemalloc,min-trace-logs,otlp,otlp-logs,portable,js-tracer,keccak-cache-global,gmp
+	VERGEN_IDEMPOTENT=0 RUSTFLAGS="-C target-cpu=native -C target-feature=+pclmulqdq" cargo build --profile maxperf --no-default-features --features jemalloc,min-trace-logs,otlp,otlp-logs,portable,js-tracer,keccak-cache-global,gmp
 
 fmt:
 	cargo +nightly fmt
