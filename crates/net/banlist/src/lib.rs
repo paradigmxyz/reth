@@ -44,16 +44,24 @@ impl BanList {
     ) -> Self {
         Self::new_with_timeout(
             banned_peers.into_iter().map(|peer| (peer, None)).collect(),
-            banned_ips.into_iter().map(|ip| (ip.to_canonical(), None)).collect(),
+            banned_ips.into_iter().map(|ip| (ip, None)).collect(),
         )
     }
 
     /// Creates a new ban list that bans the given peers and ips with an optional timeout.
-    pub const fn new_with_timeout(
+    ///
+    /// IPv4-mapped IPv6 addresses are stored as IPv4, keeping the longest ban of both forms.
+    pub fn new_with_timeout(
         banned_peers: HashMap<PeerId, Option<Instant>>,
         banned_ips: HashMap<IpAddr, Option<Instant>>,
     ) -> Self {
-        Self { banned_ips, banned_peers }
+        let mut ips = HashMap::with_capacity(banned_ips.len());
+        for (ip, until) in banned_ips {
+            ips.entry(ip.to_canonical())
+                .and_modify(|current| extend_ban(current, until))
+                .or_insert(until);
+        }
+        Self { banned_ips: ips, banned_peers }
     }
 
     /// Removes all peers that are no longer banned.
@@ -213,6 +221,14 @@ mod tests {
         assert!(banlist.is_banned_ip(&mapped));
         banlist.unban_ip(&mapped);
         assert!(!banlist.is_banned_ip(&ip));
+
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        let banlist = BanList::new_with_timeout(
+            HashMap::new(),
+            HashMap::from([(mapped, None), (ip, Some(until))]),
+        );
+        assert!(banlist.is_banned_ip(&mapped));
+        assert_eq!(banlist.banned_ips, HashMap::from([(ip, None)]));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
