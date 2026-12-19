@@ -558,11 +558,16 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         let start = *range.start();
         let mut first_in_memory = None;
         let mut memory = Vec::new();
+        let mut extra = 0usize;
         for state in self.head_block().into_iter().flat_map(|head| head.chain()) {
             let block = state.number();
             first_in_memory = Some(block);
             if range.contains(&block) {
-                memory.push(state);
+                let count = count_block(state);
+                if count > 0 {
+                    extra = extra.saturating_add(count);
+                    memory.push(state);
+                }
             }
             if block <= start {
                 break
@@ -576,8 +581,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         } else {
             Vec::new()
         };
-        let extra: usize = memory.iter().map(|state| count_block(state)).sum();
-        if extra > 0 {
+        if !memory.is_empty() {
             changesets.reserve_exact(extra);
             for state in memory.into_iter().rev() {
                 append_block(state, &mut changesets);
