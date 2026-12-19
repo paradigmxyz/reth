@@ -50,6 +50,7 @@ not (
     test(=test_utils::tests::can_mock_discovery) or
     test(=tests::banned_node_packets_are_dropped) or
     test(=tests::dropped_renewal_keeps_queued_bond_ping) or
+    test(=tests::ip_ban_removes_only_matching_nodes) or
     test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or

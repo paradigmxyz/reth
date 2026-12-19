@@ -415,23 +415,19 @@ impl Discv4 {
         self.send_to_service(cmd);
     }
 
-    /// Adds the peer and id to the ban list.
-    ///
-    /// This will prevent any future inclusion in the table
+    /// Bans the peer and removes it and all nodes at the banned global IP from the table.
     pub fn ban(&self, node_id: PeerId, ip: IpAddr) {
         let cmd = Discv4Command::Ban(node_id, ip, None);
         self.send_to_service(cmd);
     }
 
-    /// Adds the ip to the ban list.
-    ///
-    /// This will prevent any future inclusion in the table
+    /// Bans a global IP and removes all nodes at that address from the table.
     pub fn ban_ip(&self, ip: IpAddr) {
         let cmd = Discv4Command::BanIp(ip, None);
         self.send_to_service(cmd);
     }
 
-    /// Adds the peer and ip to the ban list until the given timestamp.
+    /// Bans the peer and its global IP until the given timestamp and removes matching nodes.
     ///
     /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
     /// `until` by up to an hour.
@@ -440,7 +436,7 @@ impl Discv4 {
         self.send_to_service(cmd);
     }
 
-    /// Adds the ip to the ban list until the given timestamp.
+    /// Bans a global IP until the given timestamp and removes matching nodes from the table.
     ///
     /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
     /// `until` by up to an hour.
@@ -979,9 +975,9 @@ impl Discv4Service {
         });
     }
 
-    /// Adds the ip to the ban list indefinitely
+    /// Bans a global IP indefinitely and removes all nodes at that address from the table.
     pub fn ban_ip(&mut self, ip: IpAddr) {
-        self.config.ban_list.ban_ip(ip);
+        self.ban_ip_with(ip, None);
     }
 
     /// Adds the peer to the ban list indefinitely.
@@ -990,9 +986,29 @@ impl Discv4Service {
         self.config.ban_list.ban_peer(node_id);
     }
 
-    /// Adds the ip to the ban list until the given timestamp.
+    /// Bans a global IP until the given timestamp and removes matching nodes from the table.
     pub fn ban_ip_until(&mut self, ip: IpAddr, until: Instant) {
-        self.config.ban_list.ban_ip_until(ip, until);
+        self.ban_ip_with(ip, Some(until));
+    }
+
+    // Bans the IP and, once the ban list holds it, removes every table entry at that address.
+    // Non-global IPs are never banned, so their entries are kept.
+    fn ban_ip_with(&mut self, ip: IpAddr, until: Option<Instant>) {
+        let ip = ip.to_canonical();
+        self.config.ban_list.ban_ip_with(ip, until);
+        if !self.config.ban_list.is_banned_ip(&ip) {
+            return
+        }
+
+        let keys = self
+            .kbuckets
+            .iter_ref()
+            .filter(|entry| entry.node.value.record.address.to_canonical() == ip)
+            .map(|entry| entry.node.key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.remove_key(key.preimage().0, key);
+        }
     }
 
     /// Adds the peer to the ban list and bans it until the given timestamp
@@ -2055,11 +2071,9 @@ impl Discv4Service {
                     Discv4Command::Ban(node_id, ip, until) => {
                         self.remove_node(node_id);
                         self.config.ban_list.ban_peer_with(node_id, until);
-                        self.config.ban_list.ban_ip_with(ip, until);
+                        self.ban_ip_with(ip, until);
                     }
-                    Discv4Command::BanIp(ip, until) => {
-                        self.config.ban_list.ban_ip_with(ip, until);
-                    }
+                    Discv4Command::BanIp(ip, until) => self.ban_ip_with(ip, until),
                     Discv4Command::SetEIP868RLPPair { key, rlp } => {
                         debug!(target: "discv4", key=%String::from_utf8_lossy(&key), "Update EIP-868 extension pair");
 
@@ -4690,6 +4704,14 @@ mod tests {
         let config = Discv4Config::builder().ban_list(BanList::new([], [permanent_ip])).build();
         let (discv4, mut service) = create_discv4_with_config(config).await;
 
+        // The combined ban must also remove other nodes sharing the banned IP.
+        let by_ip = NodeRecord::new(SocketAddr::new(active_ip, 30303), PeerId::random());
+        let shared = NodeRecord::new(SocketAddr::new(active_peer_ip, 30303), PeerId::random());
+        for node in [by_ip, shared] {
+            insert_proven_node(&mut service, node);
+            assert_eq!(service.on_entry(node.id, |entry| entry.record), Some(node));
+        }
+
         let expired = Instant::now() - Duration::from_millis(1);
         discv4.ban_ip_until(permanent_ip, expired);
         discv4.ban_ip_until(expired_ip, expired);
@@ -4713,6 +4735,10 @@ mod tests {
         .await
         .expect("expired ban was not evicted");
 
+        for node in [by_ip, shared] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+            assert!(!service.config.ban_list.is_banned_peer(&node.id));
+        }
         let bans = &service.config.ban_list;
         assert!(bans.is_banned_ip(&permanent_ip));
         assert!(bans.is_banned_ip(&active_ip));
@@ -4828,5 +4854,33 @@ mod tests {
         for node in [by_id, by_ip] {
             assert_eq!(service.on_entry(node.id, |_| ()), None);
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn ip_ban_removes_only_matching_nodes() {
+        let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
+        let ipv4 = NodeRecord::new("1.1.1.1:30303".parse().unwrap(), PeerId::random());
+        let mapped = NodeRecord::new("[::ffff:1.1.1.1]:30304".parse().unwrap(), PeerId::random());
+        let local = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        for node in [ipv4, mapped, local] {
+            insert_proven_node(&mut service, node);
+            assert_eq!(service.on_entry(node.id, |entry| entry.record), Some(node));
+        }
+
+        service.ban_ip(local.address);
+        service.ban_ip_until(mapped.address, Instant::now() + Duration::from_secs(60));
+
+        assert_eq!(service.on_entry(local.id, |entry| entry.record), Some(local));
+        for node in [ipv4, mapped] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+        }
+        let removed = [(); 2].map(|_| {
+            let DiscoveryUpdate::Removed(id) = updates.try_recv().unwrap() else {
+                panic!("expected a removal");
+            };
+            id
+        });
+        assert!(removed == [ipv4.id, mapped.id] || removed == [mapped.id, ipv4.id]);
     }
 }
