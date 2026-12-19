@@ -820,9 +820,13 @@ where
     fn run_ready_storage_work(&mut self) -> SparseTrieResult<()> {
         let mut ready = Vec::new();
         let mut job_units = 0;
+        // Storage roots are only hashed once every update is known: hashing after each pass
+        // rehashes the upper levels of every hot storage trie over and over while execution is
+        // still streaming, and competes with execution and proof workers for CPU.
+        let hash_roots = self.finished_state_updates;
         for (address, state) in &self.storage {
             let StorageTrieState::Idle(work) = state else { continue };
-            if !work.has_work() {
+            if !work.has_work(hash_roots) {
                 continue;
             }
             if !work.is_target_only() {
@@ -846,7 +850,7 @@ where
             };
 
             if inline_round || work.is_target_only() {
-                let output = work.run(new_epoch, retain_updates);
+                let output = work.run(new_epoch, retain_updates, hash_roots);
                 self.apply_storage_output(address, output)?;
                 continue;
             }
@@ -933,6 +937,7 @@ where
 
         let parent_span = debug_span!("spawn_storage_jobs", n = jobs.len());
         let chunk_len = storage_job_chunk_len(jobs.len());
+        let hash_roots = self.finished_state_updates;
         let new_epoch = self.new_epoch;
         let retain_updates = self.trie.retains_updates();
         while !jobs.is_empty() {
@@ -950,7 +955,7 @@ where
                 for job in chunk {
                     let address = job.address;
                     let message = match panic::catch_unwind(AssertUnwindSafe(|| {
-                        job.run(new_epoch, retain_updates)
+                        job.run(new_epoch, retain_updates, hash_roots)
                     })) {
                         Ok(done) => StorageJobMessage::Done(done),
                         Err(payload) => StorageJobMessage::Panicked { address, payload },
@@ -1042,6 +1047,7 @@ where
         }
 
         let new_epoch = self.new_epoch;
+        let streaming = !self.finished_state_updates;
         loop {
             let span = trace_span!("promote_updates", promoted = tracing::field::Empty).entered();
             // Now handle pending account updates that can be upgraded to a proper update.
@@ -1056,8 +1062,9 @@ where
                 };
 
                 if let Some(work) = updated_storage {
-                    if !work.pending.is_empty() {
-                        // If account has pending storage updates, it is still pending.
+                    if !work.pending.is_empty() || (streaming && !work.trie.is_root_cached()) {
+                        // If account has pending storage updates, or its storage root is only
+                        // hashed once the stream ends, it is still pending.
                         return true;
                     } else if let Some(account) = account.take() {
                         let storage_root = work.trie.root(new_epoch).expect("updates are drained, storage trie should be revealed by now");
@@ -1170,7 +1177,7 @@ where
     /// made yet rather than a stall.
     fn has_ready_storage_work(&self) -> bool {
         self.storage.values().any(|state| match state {
-            StorageTrieState::Idle(work) => work.has_work(),
+            StorageTrieState::Idle(work) => work.has_work(self.finished_state_updates),
             StorageTrieState::InFlight(_) => false,
         })
     }
@@ -1252,7 +1259,7 @@ impl<S: SparseTrie + Default> StorageTrieState<S> {
     fn is_pending(&self) -> bool {
         match self {
             Self::InFlight(_) => true,
-            Self::Idle(work) => !work.pending.is_empty() || work.has_work(),
+            Self::Idle(work) => !work.pending.is_empty() || work.has_work(true),
         }
     }
 }
@@ -1296,7 +1303,14 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
 
     /// Reveals the queued proof nodes, applies the leaf updates that are not blocked by a blinded
     /// node, and recomputes the root once nothing is left to apply.
-    fn run(&mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageWorkOutput {
+    ///
+    /// The root is only hashed when `hash_root` is set, once every update is known.
+    fn run(
+        &mut self,
+        new_epoch: TrieNodeEpoch,
+        retain_updates: bool,
+        hash_root: bool,
+    ) -> StorageWorkOutput {
         let Self { trie, pending, proofs, fetched, dirty, .. } = self;
         *dirty = false;
         let mut output = StorageWorkOutput::default();
@@ -1331,7 +1345,7 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
             }
         }
 
-        if self.needs_root() {
+        if hash_root && self.needs_root() {
             self.trie.root(new_epoch);
         }
 
@@ -1366,10 +1380,10 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
         self.queue_updates(updates);
     }
 
-    /// Returns whether a pass would do anything.
-    fn has_work(&self) -> bool {
-        debug_assert!(self.dirty || !self.needs_root(), "a drained pass must hash its trie");
-        self.dirty
+    /// Returns whether a pass would do anything: apply queued input, or hash the root when
+    /// `hash_root` is set.
+    fn has_work(&self, hash_root: bool) -> bool {
+        self.dirty || (hash_root && self.needs_root())
     }
 
     /// Returns whether the trie was modified since its root was last computed.
@@ -1417,8 +1431,13 @@ struct StorageTrieJob<S> {
 }
 
 impl<S: SparseTrie + Default> StorageTrieJob<S> {
-    fn run(mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageTrieJobDone<S> {
-        let output = self.work.run(new_epoch, retain_updates);
+    fn run(
+        mut self,
+        new_epoch: TrieNodeEpoch,
+        retain_updates: bool,
+        hash_root: bool,
+    ) -> StorageTrieJobDone<S> {
+        let output = self.work.run(new_epoch, retain_updates, hash_root);
         StorageTrieJobDone { address: self.address, work: self.work, output }
     }
 }
@@ -1911,7 +1930,7 @@ mod tests {
             panic!("payload is back")
         };
         assert!(work.pending.is_empty());
-        assert!(work.trie.is_root_cached(), "a drained payload hashes its trie");
+        assert!(work.trie.is_root_cached(), "a drained payload hashes its trie once the stream ended");
         let root_before = storage_root_of(&mut task, address);
 
         // An update arriving during a job invalidates the root the previous pass computed.
@@ -1926,7 +1945,7 @@ mod tests {
         let StorageTrieState::Idle(work) = &task.storage[&address] else {
             panic!("payload is back")
         };
-        assert!(work.has_work(), "a buffered update makes the payload ready again");
+        assert!(work.has_work(false), "a buffered update makes the payload ready again");
 
         task.process_new_updates().unwrap();
         assert_eq!(storage_slot_value(&task, &address, &late_slot), Some(later_value));
@@ -1975,7 +1994,7 @@ mod tests {
         task.apply_new_updates().unwrap();
 
         let mut work = check_out_storage(&mut task, address);
-        let output = work.run(task.new_epoch, true);
+        let output = work.run(task.new_epoch, true, false);
         assert_eq!(work.pending.len(), 4, "the blind pass keeps its original updates");
         assert_eq!(output.targets.len(), 4);
 
@@ -2108,7 +2127,7 @@ mod tests {
         assert_eq!(trie.retained_storage_tries_count(), 1, "only the idle trie can be reused");
 
         // Complete the held job after teardown, when its payload must be dropped by the sender.
-        let done = StorageTrieJob { address, work }.run(epoch, false);
+        let done = StorageTrieJob { address, work }.run(epoch, false, true);
         assert!(done_tx.send(StorageJobMessage::Done(done)).is_err());
         drop(updates_tx);
         drain_sparse_trie_tasks(&runtime);
