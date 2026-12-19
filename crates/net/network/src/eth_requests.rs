@@ -52,7 +52,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{mpsc::Receiver, oneshot};
+use tokio::sync::{
+    mpsc::{OwnedPermit, Receiver, Sender, WeakSender},
+    oneshot,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
@@ -143,6 +146,17 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     cell_source: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
+    /// Received requests waiting to be served, grouped by peer in the order peers take turns.
+    ///
+    /// Each queued request but at most one holds a slot of the channel in
+    /// [`Self::reserved_slots`], so the channel and this queue share the channel's capacity.
+    queued_requests: VecDeque<(PeerId, VecDeque<IncomingEthRequest<N>>)>,
+    /// Sender of the incoming requests, used to reserve a channel slot for each queued request.
+    ///
+    /// Without it, requests are taken from the channel only once the queue is empty.
+    requests_tx: Option<WeakSender<IncomingEthRequest<N>>>,
+    /// Channel slots held by queued requests, released as requests are served.
+    reserved_slots: Vec<OwnedPermit<IncomingEthRequest<N>>>,
     /// Metrics for the eth request handler.
     metrics: EthRequestHandlerMetrics,
     /// `snap/2` range requests running or waiting off the handler task.
@@ -157,9 +171,18 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
             client,
             cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
+            queued_requests: VecDeque::new(),
+            requests_tx: None,
+            reserved_slots: Vec::new(),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
+    }
+
+    /// Sets the sender of the incoming requests, so that queued requests keep their channel slots.
+    pub(crate) fn with_requests_sender(mut self, tx: &Sender<IncomingEthRequest<N>>) -> Self {
+        self.requests_tx = Some(tx.downgrade());
+        self
     }
 
     /// Sets the source of the blob cells served to peers.
@@ -705,13 +728,47 @@ where
         // them and queued requests keep their turn.
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
+        // Requests are served one per peer in turn rather than in arrival order, so a peer's
+        // request waits behind at most one request of every other peer.
+        // A request moves to the queue only with a reserved slot, or into an empty queue, so the
+        // network admits new requests only while the channel and the queue have room together.
+        let mut more_in_channel = false;
+        loop {
+            let slot = this
+                .requests_tx
+                .as_ref()
+                .and_then(WeakSender::upgrade)
+                .and_then(|tx| tx.try_reserve_owned().ok());
+            if slot.is_none() && !this.queued_requests.is_empty() {
+                // The channel isn't polled, so no waker is registered for the requests left in it.
+                more_in_channel = true;
+                break
+            }
+            let Poll::Ready(Some(incoming)) = this.incoming_requests.poll_next_unpin(cx) else {
+                break
+            };
+            this.reserved_slots.extend(slot);
+            let peer_id = incoming.peer_id();
+            match this.queued_requests.iter_mut().find(|(peer, _)| *peer == peer_id) {
+                Some((_, requests)) => requests.push_back(incoming),
+                None => this.queued_requests.push_back((peer_id, VecDeque::from([incoming]))),
+            }
+        }
+
         let mut acc = Duration::ZERO;
         let maybe_more_incoming_requests = metered_poll_nested_stream_with_budget!(
             acc,
             "net::eth",
             "Incoming eth requests stream",
             DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS,
-            this.incoming_requests.poll_next_unpin(cx),
+            Poll::Ready(this.queued_requests.pop_front().and_then(|(peer_id, mut requests)| {
+                this.reserved_slots.pop();
+                let next = requests.pop_front();
+                if !requests.is_empty() {
+                    this.queued_requests.push_back((peer_id, requests));
+                }
+                next
+            })),
             |incoming| {
                 match incoming {
                     IncomingEthRequest::GetBlockHeaders { peer_id, request, response } => {
@@ -752,7 +809,7 @@ where
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
         // stream is fully drained and import futures pending
-        if maybe_more_incoming_requests {
+        if maybe_more_incoming_requests || more_in_channel {
             // make sure we're woken up again
             cx.waker().wake_by_ref();
         }
@@ -1295,6 +1352,23 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
     },
 }
 
+impl<N: NetworkPrimitives> IncomingEthRequest<N> {
+    /// Returns the peer that sent the request.
+    const fn peer_id(&self) -> PeerId {
+        match self {
+            Self::GetBlockHeaders { peer_id, .. } |
+            Self::GetBlockBodies { peer_id, .. } |
+            Self::GetNodeData { peer_id, .. } |
+            Self::GetReceipts { peer_id, .. } |
+            Self::GetReceipts69 { peer_id, .. } |
+            Self::GetReceipts70 { peer_id, .. } |
+            Self::GetBlockAccessLists { peer_id, .. } |
+            Self::GetCells { peer_id, .. } |
+            Self::GetSnap { peer_id, .. } => *peer_id,
+        }
+    }
+}
+
 /// Source of the blob cells an [`EthRequestHandler`] serves to peers.
 pub(crate) trait CellSource: fmt::Debug + Send + Sync {
     /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
@@ -1377,6 +1451,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             Arc,
         },
+        task::{Wake, Waker},
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -2940,5 +3015,83 @@ mod tests {
             }))
             .unwrap()
             .into()
+    }
+
+    #[reth_concurrency::test]
+    async fn handler_wakes_itself_while_requests_wait_in_a_full_channel() {
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
+        let request = |response| IncomingEthRequest::GetReceipts {
+            peer_id: PeerId::repeat_byte(1),
+            request: GetReceipts(vec![hash]),
+            response,
+        };
+        let (incoming_tx, incoming_rx) = mpsc::channel(1);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx)
+            .with_requests_sender(&incoming_tx);
+        // A request was queued without a slot, and the network has filled the channel since.
+        let (response, mut queued) = oneshot::channel();
+        handler
+            .queued_requests
+            .push_back((PeerId::repeat_byte(1), VecDeque::from([request(response)])));
+        let (response, mut waiting) = oneshot::channel();
+        incoming_tx.try_send(request(response)).unwrap();
+
+        let waker = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(&Waker::from(waker.clone())));
+
+        assert!(queued.try_recv().is_ok());
+        assert!(waiting.try_recv().is_err());
+        assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[reth_concurrency::test]
+    async fn queued_peer_is_served_before_another_peers_backlog() {
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
+        let (incoming_tx, incoming_rx) = mpsc::channel(16);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx)
+            .with_requests_sender(&incoming_tx);
+        let mut busy = Vec::new();
+        for _ in 0..5 {
+            let (response, rx) = oneshot::channel();
+            incoming_tx
+                .try_send(IncomingEthRequest::GetReceipts {
+                    peer_id: PeerId::repeat_byte(1),
+                    request: GetReceipts(vec![hash]),
+                    response,
+                })
+                .unwrap();
+            busy.push(rx);
+        }
+        let (response, mut headers) = oneshot::channel();
+        incoming_tx
+            .try_send(IncomingEthRequest::GetBlockHeaders {
+                peer_id: PeerId::repeat_byte(2),
+                request: GetBlockHeaders {
+                    start_block: hash.into(),
+                    limit: 1,
+                    skip: 0,
+                    direction: HeadersDirection::Rising,
+                },
+                response,
+            })
+            .unwrap();
+
+        // One poll serves `DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS` requests: one per peer.
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+
+        assert_eq!(headers.try_recv().unwrap().unwrap().0.len(), 1);
+        assert_eq!(busy.iter_mut().filter_map(|rx| rx.try_recv().ok()).count(), 1);
+        // The four requests still queued keep their channel slots.
+        assert_eq!(incoming_tx.capacity(), 16 - 4);
     }
 }
