@@ -78,14 +78,25 @@ impl<K: Ord, V> ForwardInMemoryCursor<'_, K, V> {
     ///
     /// Returns the first entry for which `predicate` returns `false` or `None`. The cursor will
     /// point to the returned entry.
+    #[inline]
     fn advance_while(&mut self, predicate: impl Fn(&K) -> bool) -> Option<&(K, V)> {
-        let remaining = self.entries.len().saturating_sub(self.idx);
+        let len = self.entries.len();
+        // Probe the first few elements linearly so adjacent advances (e.g. `first_after`
+        // after consuming the current entry) avoid a binary search on large slices.
+        let probe_end = (self.idx + 4).min(len);
+        while self.idx < probe_end {
+            if !predicate(&self.entries[self.idx].0) {
+                return Some(&self.entries[self.idx])
+            }
+            self.idx += 1;
+        }
+        let remaining = len - self.idx;
         if remaining >= BINARY_SEARCH_THRESHOLD {
             let slice = &self.entries[self.idx..];
             let pos = slice.partition_point(|(k, _)| predicate(k));
             self.idx += pos;
         } else {
-            while self.idx < self.entries.len() && predicate(&self.entries[self.idx].0) {
+            while self.idx < len && predicate(&self.entries[self.idx].0) {
                 self.idx += 1;
             }
         }
