@@ -108,7 +108,7 @@ where
         };
 
         if their_msg.len() > MAX_MESSAGE_SIZE {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthStreamError::MessageTooBig(their_msg.len()));
         }
 
@@ -125,7 +125,7 @@ where
                     msg = %hex::encode(log_prefix(&their_msg)),
                     "decode error in eth handshake"
                 );
-                unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+                Self::disconnect_rejected(unauth).await;
                 if let MessageError::ExpectedStatusMessage(_) = err {
                     return Err(EthHandshakeError::NonStatusMessageInHandshake.into())
                 }
@@ -136,7 +136,7 @@ where
         trace!("Validating incoming ETH status from peer");
 
         if status.genesis() != their_status_message.genesis() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedGenesis(
                 GotExpected { expected: status.genesis(), got: their_status_message.genesis() }
                     .into(),
@@ -145,7 +145,7 @@ where
         }
 
         if status.version() != their_status_message.version() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedProtocolVersion(GotExpected {
                 got: their_status_message.version(),
                 expected: status.version(),
@@ -154,7 +154,7 @@ where
         }
 
         if *status.chain() != *their_status_message.chain() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedChain(GotExpected {
                 got: *their_status_message.chain(),
                 expected: *status.chain(),
@@ -166,7 +166,7 @@ where
         if let StatusMessage::Legacy(s) = &their_status_message &&
             s.total_difficulty.bit_len() > 160
         {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::TotalDifficultyBitLenTooLarge {
                 got: s.total_difficulty.bit_len(),
                 maximum: 160,
@@ -179,6 +179,8 @@ where
             .validate(their_status_message.forkid())
             .map_err(EthHandshakeError::InvalidFork)
         {
+            // Kept fallible on purpose: `InvalidFork` is not fatal, so if the peer reset the
+            // connection the only effect is a Low instead of a Medium backoff.
             unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
             return Err(err.into());
         }
@@ -198,5 +200,13 @@ where
         }
 
         Ok(UnifiedStatus::from_message(their_status_message))
+    }
+
+    /// Disconnects a peer whose handshake is rejected, best effort: the peer may already have
+    /// reset the connection, and the rejection must still be returned.
+    async fn disconnect_rejected(unauth: &mut S) {
+        if let Err(err) = unauth.disconnect(DisconnectReason::ProtocolBreach).await {
+            trace!(err = %EthStreamError::from(err), "failed to disconnect rejected peer");
+        }
     }
 }

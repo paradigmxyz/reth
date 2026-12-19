@@ -205,8 +205,14 @@ where
         // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
         // forward compatibility, but this stream cannot mimic a peer below version 5.
         if their_hello.protocol_version < ProtocolVersion::V5 {
-            // send a disconnect message notifying the peer of the protocol version mismatch
-            self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
+            // send a disconnect message notifying the peer of the protocol version mismatch, best
+            // effort: the peer may already have reset the connection, and the rejection must
+            // still be returned.
+            if let Err(err) =
+                self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await
+            {
+                trace!(%err, "failed to disconnect rejected peer");
+            }
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
                 got: their_hello.protocol_version,
                 expected: hello.protocol_version,
@@ -219,8 +225,10 @@ where
 
         let shared_capability = match capability_res {
             Err(err) => {
-                // we don't share any capabilities, send a disconnect message
-                self.send_disconnect(DisconnectReason::UselessPeer).await?;
+                // we don't share any capabilities, send a disconnect message (best effort).
+                if let Err(err) = self.send_disconnect(DisconnectReason::UselessPeer).await {
+                    trace!(%err, "failed to disconnect rejected peer");
+                }
                 Err(err)
             }
             Ok(cap) => Ok(cap),
@@ -1101,8 +1109,10 @@ pub fn max_frame_size_for_payload(max_payload_size: usize) -> usize {
 mod tests {
     use super::*;
     use crate::{
-        capability::SharedCapability, protocol::Protocol, test_utils::eth_hello, Capability,
-        EthVersion,
+        capability::SharedCapability,
+        protocol::Protocol,
+        test_utils::{eth_hello, reset::ResetAfterReply},
+        Capability, EthVersion,
     };
     use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
@@ -1753,6 +1763,33 @@ mod tests {
             ))
         ));
         assert!(sink.next().await.is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn hello_rejection_survives_failed_disconnect() {
+        // The peer resets the connection after its hello, so the local disconnect fails.
+        let handshake = async |their_hello| {
+            UnauthedP2PStream::new(ResetAfterReply::new(their_hello))
+                .handshake(eth_hello().0)
+                .await
+                .unwrap_err()
+        };
+
+        assert!(matches!(
+            handshake(eth_hello_with_version(4)).await,
+            P2PStreamError::MismatchedProtocolVersion(GotExpected {
+                got: ProtocolVersion::V4,
+                expected: ProtocolVersion::V5
+            })
+        ));
+
+        let (mut no_shared_capability, _) = eth_hello();
+        no_shared_capability.protocols = vec![Protocol::new(Capability::new_static("zzz", 1), 1)];
+        assert!(matches!(
+            handshake(alloy_rlp::encode(P2PMessage::Hello(no_shared_capability.message())).into())
+                .await,
+            P2PStreamError::HandshakeError(P2PHandshakeError::NoSharedCapabilities)
+        ));
     }
 
     #[test]
