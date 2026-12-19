@@ -2124,7 +2124,7 @@ impl PropagateTransaction {
             propagation_size_without_blobs: is_broadcastable_in_full.then_some(propagation_size),
             // Without its sidecar a blob transaction can't be served, so it's never announced.
             cell_mask: (!is_broadcastable_in_full).then(BlobCellMask::default),
-            transaction: LazyEncoded::new(transaction),
+            transaction: LazyEncoded::from_signed(transaction),
         }
     }
 
@@ -4367,7 +4367,8 @@ mod tests {
                 ..Default::default()
             };
             let transaction = TransactionSigned::Eip8141(frame.clone().seal_slow());
-            let hash = *transaction.tx_hash();
+            let hash = transaction.trie_hash();
+            assert_ne!(hash, *transaction.tx_hash());
             let pooled = if with_blob {
                 EthPooledTransaction::from_pooled(Recovered::new_unchecked(
                     PooledTransactionVariant::from(TxEip8141WithSidecar::new(
@@ -4386,6 +4387,7 @@ mod tests {
                 (PropagateTransaction::new(transaction), false),
                 (PropagateTransaction::pool_tx(valid_eth_pool_transaction(pooled)), true),
             ] {
+                assert_eq!(transaction.tx_hash(), &hash);
                 let mut builder = PropagateTransactionsBuilder::full(EthVersion::Eth68, 1);
                 builder.push(&transaction);
                 let messages = builder.build();
@@ -4427,8 +4429,8 @@ mod tests {
         let task = reth_concurrency::_async::task::spawn(network);
         let blobless = frame_transaction(false);
         let blob = frame_transaction(true);
-        let blobless_hash = *blobless.tx_hash();
-        let blob_hash = *blob.tx_hash();
+        let blobless_hash = blobless.trie_hash();
+        let blob_hash = blob.trie_hash();
         let reputation = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             assert_eq!(handle.reputation_by_id(peer_id).await.unwrap(), Some(0));
             manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {

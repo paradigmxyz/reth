@@ -665,9 +665,12 @@ mod tests {
             let mut transactions = Vec::new();
             let mut expected = Requests::default();
             let builder_input = include_bytes!("testdata/eip8483/builder.calldata").as_slice();
+            let nonzero_leaf = include_bytes!("testdata/eip8483/nonzero-leaf.calldata").as_slice();
+            assert_ne!(&nonzero_leaf[88..92], &[0; 4]);
             let validator_input =
-                [&builder_input[..88], &[0x11; 40], &0_u16.to_le_bytes(), &builder_input[88..]]
+                [&nonzero_leaf[..88], &[0x11; 40], &0x1234_u16.to_le_bytes(), &nonzero_leaf[88..]]
                     .concat();
+            let consolidation = [&builder_input[..48], &[0; 32], &nonzero_leaf[..48]].concat();
             for (address, kind, input, record_size) in [
                 (
                     VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
@@ -684,13 +687,18 @@ mod tests {
             ] {
                 let mut record = caller.to_vec();
                 record.extend_from_slice(&input[..record_size]);
+                if kind == VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE {
+                    record.extend_from_slice(caller.as_slice());
+                    record.extend_from_slice(&consolidation);
+                    record.extend_from_slice(&[0; 2]);
+                }
                 expected.push_request_with_type(kind, record);
-                for valid in [true, false] {
-                    let mut input = input.to_vec();
-                    if !valid {
-                        // Mutating the XMSS root invalidates the otherwise valid proof.
-                        input[48] ^= 1;
-                    }
+                let mut invalid = input.to_vec();
+                invalid[48] ^= 1;
+                for input in [input, invalid.as_slice()].into_iter().chain(
+                    (kind == VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE)
+                        .then_some(consolidation.as_slice()),
+                ) {
                     let transaction = TxLegacy {
                         chain_id: Some(1),
                         nonce: transactions.len() as u64,
@@ -698,7 +706,7 @@ mod tests {
                         gas_price: 1,
                         to: TxKind::Call(address),
                         value: U256::from(500_000_000_000_000u64),
-                        input: input.into(),
+                        input: Bytes::copy_from_slice(input),
                     };
                     transactions.push(Recovered::new_unchecked(
                         TransactionSigned::Legacy(
@@ -719,22 +727,23 @@ mod tests {
             .unwrap();
             assert_eq!(
                 output.result.receipts.iter().map(|receipt| receipt.success()).collect::<Vec<_>>(),
-                vec![true, false, true, false]
+                vec![true, false, true, true, false]
             );
             assert_eq!(
                 output.result.requests,
                 if spec == SpecId::BOGOTA { expected } else { Requests::default() }
             );
-            for address in
-                [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
-            {
+            for (address, count) in [
+                (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, 2u64),
+                (BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, 1),
+            ] {
                 assert_eq!(
                     output.account(&address).unwrap().unwrap().balance,
-                    U256::from(500_000_000_000_000u64)
+                    U256::from(count * 500_000_000_000_000)
                 );
                 assert_eq!(
                     output.storage(&address, U256::from(3)).unwrap_or_default(),
-                    U256::from(spec != SpecId::BOGOTA)
+                    U256::from(if spec == SpecId::BOGOTA { 0 } else { count })
                 );
             }
         }

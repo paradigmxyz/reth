@@ -14,8 +14,8 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{error::RpcPoolError, EthApiError};
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
-    error::Eip4844PoolTransactionError, AddedTransactionOutcome, EthBlobTransactionSidecar,
-    EthPoolTransaction, PoolTransaction, PoolTx,
+    error::Eip4844PoolTransactionError, EthBlobTransactionSidecar, EthPoolTransaction,
+    PoolTransaction, PoolTx,
 };
 
 impl<N, Rpc> EthTransactions for EthApi<N, Rpc>
@@ -85,6 +85,7 @@ where
                     })?;
         }
 
+        let rpc_hash = *pool_transaction.rpc_hash();
         // forward the transaction to the specific endpoint if configured.
         if let Some(client) = self.raw_tx_forwarder() {
             tracing::debug!(target: "rpc::eth", hash = %pool_transaction.hash(), "forwarding raw transaction to forwarder");
@@ -98,6 +99,8 @@ where
                     tracing::debug!(target: "rpc::eth", %err, hash=% *pool_transaction.hash(), "failed to forward raw transaction");
                 }).map_err(EthApiError::other)?;
 
+            // A forwarder may still return the witness-inclusive network hash.
+            let hash = if hash == *pool_transaction.hash() { rpc_hash } else { hash };
             // Retain tx in local tx pool after forwarding, for local RPC usage.
             let _ = self.inner.add_pool_transaction(origin, pool_transaction).await;
 
@@ -107,10 +110,9 @@ where
         // broadcast raw transaction to subscribers if there is any.
         self.broadcast_raw_transaction(tx);
 
-        let AddedTransactionOutcome { hash, .. } =
-            self.inner.add_pool_transaction(origin, pool_transaction).await?;
+        self.inner.add_pool_transaction(origin, pool_transaction).await?;
 
-        Ok(hash)
+        Ok(rpc_hash)
     }
 }
 
@@ -821,15 +823,23 @@ mod tests {
             ..Default::default()
         };
         let filled = api.fill_transaction(request.clone()).await.unwrap();
-        let signed = api
-            .sign_transaction(filled.tx.frame_transaction().unwrap().clone().into())
-            .await
-            .unwrap();
+        let unsigned = filled.tx.frame_transaction().unwrap();
+        let estimate = EthCall::estimate_gas_at(
+            &api,
+            unsigned.clone().into(),
+            BlockId::latest(),
+            EvmOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let signed = api.sign_transaction(unsigned.clone().into()).await.unwrap();
         let hash = api.send_transaction_request(request).await.unwrap();
         let pooled =
             api.pool().get(&hash).unwrap().transaction.clone().into_consensus().into_inner();
         assert_eq!(pooled.encoded_2718().as_slice(), signed.as_ref());
         let tx = pooled.frame_transaction().unwrap();
+        assert_eq!(hash, tx.signature_hash());
+        assert_eq!(estimate, U256::from(tx.gas_limit()));
         let mut input = tx.frames[0].data.to_vec();
         input[34..66].copy_from_slice(tx.signature_hash().as_slice());
         let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
