@@ -1,0 +1,10 @@
+[package]
+name = "tracing-attributes"
+version = "0.1.31"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+proc-macro = true

@@ -1,0 +1,93 @@
+name: aeneas
+
+# Checks the Lean proofs about reth-trie-sparse, and that the Lean model is up to date with the
+# Rust code. See crates/trie/sparse/aeneas/README.md.
+
+on:
+  pull_request:
+    paths:
+      - "crates/trie/sparse/**"
+      - ".github/workflows/aeneas.yml"
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "crates/trie/sparse/**"
+      - ".github/workflows/aeneas.yml"
+
+env:
+  ELAN_VERSION: "v4.5.0"
+  # Must match the Aeneas revision in crates/trie/sparse/aeneas/lakefile.lean.
+  AENEAS_RELEASE: "nightly-2026.12.11-0a8562f"
+  AENEAS_SHA256: "adcadafc968cbeb12ee311a0e15c9f791db27587c519640c61a0faf7a7e24f87"
+
+# Supersede PR runs without cancelling independent main or merge-queue runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  proofs:
+    name: aeneas / proofs
+    runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest' || 'ubuntu-latest' }}
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: crates/trie/sparse/aeneas
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Lean
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/elan-init.sh" "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fetch Mathlib build cache
+        run: lake exe cache get
+      - name: Check proofs
+        run: lake build
+
+  model:
+    name: aeneas / model up to date
+    runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest' || 'ubuntu-latest' }}
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Charon's repository pins its nightly compiler in rust-toolchain, which rustup installs.
+      - name: Build Charon
+        run: |
+          rev=$(grep -v '^#' crates/trie/sparse/aeneas/charon-pin)
+          git clone --quiet https://github.com/AeneasVerif/charon "$RUNNER_TEMP/charon"
+          cd "$RUNNER_TEMP/charon"
+          git checkout --quiet "$rev"
+          git submodule update --init --recursive
+          cd charon
+          cargo build --release --locked
+          echo "$RUNNER_TEMP/charon/charon/target/release" >> "$GITHUB_PATH"
+      - name: Install Aeneas
+        run: |
+          archive="aeneas-linux-x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_RELEASE}/$archive"
+          echo "${AENEAS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/aeneas"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/aeneas"
+          echo "$RUNNER_TEMP/aeneas" >> "$GITHUB_PATH"
+      - name: Regenerate the model
+        run: crates/trie/sparse/aeneas/extract.sh
+      - name: Check the committed model is up to date
+        run: git diff --exit-code -- crates/trie/sparse/aeneas
