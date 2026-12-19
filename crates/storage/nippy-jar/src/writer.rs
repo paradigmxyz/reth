@@ -187,12 +187,20 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// disk.
     ///
     /// `column_values_per_row`: A vector where each element is a column's values in sequence,
-    /// corresponding to each row. The vector's length equals the number of columns.
+    /// corresponding to each row. Returns `ColumnLenMismatch` without appending anything if the
+    /// vector's length differs from the jar's column count.
     pub fn append_rows(
         &mut self,
         column_values_per_row: Vec<impl IntoIterator<Item = ColumnResult<impl AsRef<[u8]>>>>,
         num_rows: u64,
     ) -> Result<(), NippyJarError> {
+        if column_values_per_row.len() != self.jar.columns {
+            return Err(NippyJarError::ColumnLenMismatch(
+                self.jar.columns,
+                column_values_per_row.len(),
+            ))
+        }
+
         let mut column_iterators = column_values_per_row
             .into_iter()
             .map(|v| v.into_iter())
