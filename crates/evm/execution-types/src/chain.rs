@@ -1,6 +1,6 @@
 //! Contains [Chain], a chain of blocks and their final state.
 
-use crate::{DecodedEvmBal, ExecutionOutcome};
+use crate::{ChangedAccount, DecodedEvmBal, ExecutionOutcome};
 use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc, vec::Vec};
 use alloy_consensus::{
     transaction::{Recovered, TxHashRef},
@@ -13,7 +13,7 @@ use reth_primitives_traits::{
     transaction::signed::SignedTransaction, Block, BlockBody, IndexedTx, NodePrimitives,
     RecoveredBlock, SealedHeader,
 };
-use reth_trie_common::LazyTrieData;
+use reth_trie_common::{bundle_state::BundleState, LazyTrieData};
 
 /// A chain of blocks and their final state.
 ///
@@ -162,6 +162,16 @@ impl<N: NodePrimitives> Chain<N> {
         &self.execution_outcome
     }
 
+    /// Returns the post-execution state of the entire chain.
+    pub const fn bundle_state(&self) -> &BundleState {
+        self.execution_outcome.state()
+    }
+
+    /// Returns changed accounts with their final nonce and balance, skipping destroyed accounts.
+    pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
+        self.execution_outcome.changed_accounts()
+    }
+
     /// Get mutable execution outcome of this chain
     pub const fn execution_outcome_mut(&mut self) -> &mut ExecutionOutcome<N::Receipt> {
         &mut self.execution_outcome
@@ -216,11 +226,16 @@ impl<N: NodePrimitives> Chain<N> {
         (ChainBlocks { blocks: Cow::Owned(self.blocks) }, self.execution_outcome, self.trie_data)
     }
 
+    /// Borrows the blocks independently of the execution outcome.
+    pub const fn blocks_view(&self) -> ChainBlocks<'_, N::Block> {
+        ChainBlocks { blocks: Cow::Borrowed(&self.blocks) }
+    }
+
     /// Destructure the chain into its inner components:
     /// 1. A reference to the blocks contained in the chain.
     /// 2. A reference to the execution outcome representing the final state.
     pub const fn inner(&self) -> (ChainBlocks<'_, N::Block>, &ExecutionOutcome<N::Receipt>) {
-        (ChainBlocks { blocks: Cow::Borrowed(&self.blocks) }, &self.execution_outcome)
+        (self.blocks_view(), &self.execution_outcome)
     }
 
     /// Returns an iterator over all the receipts of the blocks in the chain.
@@ -744,7 +759,26 @@ mod tests {
     use alloy_primitives::{map::HashMap, Address, B256};
     use evm2::evm::AccountInfo;
     use reth_ethereum_primitives::Receipt;
-    use reth_trie_common::bundle_state::BundleState;
+
+    #[test]
+    fn borrowed_chain_views() {
+        let address = Address::repeat_byte(1);
+        let bundle = BundleState::builder(0..=0)
+            .state_present_account_info(address, AccountInfo { nonce: 3, ..Default::default() })
+            .state_address(Address::repeat_byte(2))
+            .build();
+        let outcome = ExecutionOutcome::new(bundle, vec![vec![]], 0, vec![Default::default()]);
+        let block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+        let chain: Chain = Chain::new([block], outcome, BTreeMap::new());
+
+        assert!(core::ptr::eq(chain.blocks_view().tip(), chain.tip()));
+        assert!(core::ptr::eq(chain.bundle_state(), chain.execution_outcome().state()));
+        assert_eq!(chain.bundle_state().state().len(), 2);
+        assert_eq!(
+            chain.changed_accounts().collect::<Vec<_>>(),
+            vec![ChangedAccount { address, nonce: 3, balance: Default::default() }]
+        );
+    }
 
     #[test]
     fn chain_append() {
