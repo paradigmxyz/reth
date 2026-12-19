@@ -130,7 +130,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -151,13 +151,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha3 0.11.0",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "alloy-consensus-any"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -171,7 +172,7 @@ dependencies = [
 [[package]]
 name = "alloy-contract"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -258,7 +259,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip7928"
 version = "0.4.14"
-source = "git+https://github.com/Rimeeeeee/eips?rev=572c1c070b8d00b07be77802e4a6f9235aa04879#572c1c070b8d00b07be77802e4a6f9235aa04879"
+source = "git+https://github.com/Rimeeeeee/eips?rev=30b569d63a63d82e9bf71cd6395399c3e1f9d8ed#30b569d63a63d82e9bf71cd6395399c3e1f9d8ed"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -272,7 +273,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip8141"
 version = "0.3.0"
-source = "git+https://github.com/Rimeeeeee/eips?rev=572c1c070b8d00b07be77802e4a6f9235aa04879#572c1c070b8d00b07be77802e4a6f9235aa04879"
+source = "git+https://github.com/Rimeeeeee/eips?rev=30b569d63a63d82e9bf71cd6395399c3e1f9d8ed#30b569d63a63d82e9bf71cd6395399c3e1f9d8ed"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -285,7 +286,7 @@ dependencies = [
 [[package]]
 name = "alloy-eips"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -312,7 +313,7 @@ dependencies = [
 [[package]]
 name = "alloy-genesis"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -365,7 +366,7 @@ dependencies = [
 [[package]]
 name = "alloy-json-rpc"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -379,7 +380,7 @@ dependencies = [
 [[package]]
 name = "alloy-network"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -404,7 +405,7 @@ dependencies = [
 [[package]]
 name = "alloy-network-primitives"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -416,7 +417,7 @@ dependencies = [
 [[package]]
 name = "alloy-node-bindings"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-genesis",
  "alloy-hardforks 0.2.13",
@@ -468,7 +469,7 @@ dependencies = [
 [[package]]
 name = "alloy-provider"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -512,7 +513,7 @@ dependencies = [
 [[package]]
 name = "alloy-pubsub"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -555,7 +556,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-client"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -580,7 +581,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
@@ -592,7 +593,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-admin"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-genesis",
  "alloy-primitives",
@@ -603,7 +604,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-anvil"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -614,7 +615,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-any"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus-any",
  "alloy-network-primitives",
@@ -628,7 +629,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-beacon"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -647,7 +648,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-debug"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -659,7 +660,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-engine"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -679,7 +680,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-eth"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -701,7 +702,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-mev"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -715,7 +716,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-trace"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -729,7 +730,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-txpool"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -740,7 +741,7 @@ dependencies = [
 [[package]]
 name = "alloy-serde"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -751,7 +752,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -765,7 +766,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer-local"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -853,7 +854,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-json-rpc",
  "auto_impl",
@@ -876,7 +877,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-http"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
@@ -891,7 +892,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ipc"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -911,7 +912,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ws"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "alloy-pubsub",
  "alloy-transport",
@@ -950,7 +951,7 @@ dependencies = [
 [[package]]
 name = "alloy-tx-macros"
 version = "2.9.0"
-source = "git+https://github.com/Rimeeeeee/alloy?rev=8455c32b48eded1cf64d255daaa547fc19d22291#8455c32b48eded1cf64d255daaa547fc19d22291"
+source = "git+https://github.com/Rimeeeeee/alloy?rev=1613f6b4027c575a8080a5faa6c60f3299ecfb5c#1613f6b4027c575a8080a5faa6c60f3299ecfb5c"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -3530,7 +3531,7 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -3574,7 +3575,7 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -3598,7 +3599,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -3613,7 +3614,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "eyre",
  "ruint",
@@ -3622,13 +3623,14 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
+ "alloy-eips",
  "alloy-primitives",
  "evm2",
  "evm2-jit-backend",
@@ -3640,7 +3642,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -3663,7 +3665,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3673,7 +3675,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -3686,7 +3688,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -3713,7 +3715,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=5bc1b1afb1faaccb49e57b32c960fb6999f58beb#5bc1b1afb1faaccb49e57b32c960fb6999f58beb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=cd5f00b1c2da9ef14641dfdab303423801224b17#cd5f00b1c2da9ef14641dfdab303423801224b17"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5617,7 +5619,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
+source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
 
 [[package]]
 name = "konst"
@@ -5663,7 +5665,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
+source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
 dependencies = [
  "keccak256",
 ]
@@ -7883,7 +7885,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=49b9ff3bceda381aa61438667638a44cf46baf2f#49b9ff3bceda381aa61438667638a44cf46baf2f"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=6f41694f158d7eb83eac489ec44e925d6baa6d3e#6f41694f158d7eb83eac489ec44e925d6baa6d3e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -7903,7 +7905,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs-derive"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=49b9ff3bceda381aa61438667638a44cf46baf2f#49b9ff3bceda381aa61438667638a44cf46baf2f"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=6f41694f158d7eb83eac489ec44e925d6baa6d3e#6f41694f158d7eb83eac489ec44e925d6baa6d3e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9749,7 +9751,7 @@ dependencies = [
 [[package]]
 name = "reth-primitives-traits"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=49b9ff3bceda381aa61438667638a44cf46baf2f#49b9ff3bceda381aa61438667638a44cf46baf2f"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=6f41694f158d7eb83eac489ec44e925d6baa6d3e#6f41694f158d7eb83eac489ec44e925d6baa6d3e"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10270,7 +10272,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-traits"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=49b9ff3bceda381aa61438667638a44cf46baf2f#49b9ff3bceda381aa61438667638a44cf46baf2f"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=6f41694f158d7eb83eac489ec44e925d6baa6d3e#6f41694f158d7eb83eac489ec44e925d6baa6d3e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10858,7 +10860,7 @@ dependencies = [
 [[package]]
 name = "reth-zstd-compressors"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=49b9ff3bceda381aa61438667638a44cf46baf2f#49b9ff3bceda381aa61438667638a44cf46baf2f"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=6f41694f158d7eb83eac489ec44e925d6baa6d3e#6f41694f158d7eb83eac489ec44e925d6baa6d3e"
 dependencies = [
  "zstd",
 ]

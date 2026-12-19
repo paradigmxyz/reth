@@ -300,6 +300,7 @@ fn run_case(
             pre_execution_checks(chain_spec.clone(), &parent, block)
                 .map_err(|err| Error::block_failed(block_number, err))?;
 
+            let is_bogota = chain_spec.is_bogota_active_at_timestamp(block.timestamp);
             // Like a block downloaded with its access list, the delivered list counts only when the
             // header commits to one.
             let delivered =
@@ -309,7 +310,7 @@ fn run_case(
             // balances from before them.
             let matched = delivered
                 .filter(|_| !options.bal_withhold)
-                .map(|access_list| check_delivered_access_list(block, access_list))
+                .map(|access_list| check_delivered_access_list(block, access_list, is_bogota))
                 .transpose()
                 .map_err(|err| Error::block_failed(block_number, err))?
                 .unwrap_or(false);
@@ -337,7 +338,7 @@ fn run_case(
             let block_access_list_hash = built_bal
                 .map(|bal| {
                     let bal = Bal::from(bal);
-                    bal.validate_gas_limit(block.gas_limit)
+                    bal.validate_gas_limit_for_fork(block.gas_limit, is_bogota)
                         .map(|()| bal.compute_hash_with_buf(&mut bal_buf))
                 })
                 .transpose()
@@ -453,17 +454,18 @@ fn rejection(case: &BlockchainTest, block_number: u64, error: String) -> Rejecti
 /// Checks the access list delivered beside a block the way reth's sync checks one downloaded with
 /// it. A list whose RLP, in the order delivered, does not hash to the header's commitment, or that
 /// does not decode, is dropped (`Ok(false)`) and the block is judged on its header alone. A
-/// matching list is committed to by the header, so it must also fit the block's gas limit before
+/// matching list is committed to by the header, so it must also fit the fork's item limit before
 /// returning `Ok(true)`.
 fn check_delivered_access_list(
     block: &RecoveredBlock<Block>,
     access_list: &serde_json::Value,
+    is_bogota: bool,
 ) -> Result<bool, ConsensusError> {
     if let Some(expected) = block.block_access_list_hash &&
         let Ok(access_list) = serde_json::from_value::<BlockAccessList>(access_list.clone()) &&
         RawBal::new(alloy_rlp::encode(&access_list).into()).ensure_hash(expected).is_ok()
     {
-        Bal::from(access_list).validate_gas_limit(block.gas_limit)?;
+        Bal::from(access_list).validate_gas_limit_for_fork(block.gas_limit, is_bogota)?;
         return Ok(true)
     }
     Ok(false)
@@ -705,15 +707,16 @@ mod tests {
     #[test]
     fn delivered_access_list_is_dropped_unless_it_matches() {
         let block = block_committing_to(&access_list("0x1"), 30_000_000);
-        assert!(check_delivered_access_list(&block, &access_list("0x1")).unwrap());
-        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
+        assert!(check_delivered_access_list(&block, &access_list("0x1"), false).unwrap());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2"), false).unwrap());
         let undecodable = json!({"address": "0x01"});
-        assert!(!check_delivered_access_list(&block, &undecodable).unwrap());
+        assert!(!check_delivered_access_list(&block, &undecodable, false).unwrap());
 
-        // A matching list is committed to by the header, so it still fails the gas limit.
+        // Only the Bogotá system allowance makes this matching list fit.
         let block = block_committing_to(&access_list("0x1"), 1);
-        assert!(check_delivered_access_list(&block, &access_list("0x1")).is_err());
-        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
+        assert!(check_delivered_access_list(&block, &access_list("0x1"), false).is_err());
+        assert!(check_delivered_access_list(&block, &access_list("0x1"), true).unwrap());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2"), false).unwrap());
     }
 
     /// The list is hashed in the order delivered, so the same entries in another order are dropped.
@@ -732,8 +735,8 @@ mod tests {
         let first = account("0x0000000000000000000000000000000000000001");
         let second = account("0x0000000000000000000000000000000000000002");
         let block = block_committing_to(&json!([first, second]), 30_000_000);
-        assert!(check_delivered_access_list(&block, &json!([first, second])).unwrap());
-        assert!(!check_delivered_access_list(&block, &json!([second, first])).unwrap());
+        assert!(check_delivered_access_list(&block, &json!([first, second]), false).unwrap());
+        assert!(!check_delivered_access_list(&block, &json!([second, first]), false).unwrap());
     }
 
     #[test]
@@ -894,7 +897,8 @@ mod tests {
             .unwrap()
             .try_recover()
             .unwrap();
-        check_delivered_access_list(&block, case.blocks[0].access_list().unwrap())
+        let is_bogota = case.chain_spec().unwrap().is_bogota_active_at_timestamp(block.timestamp);
+        check_delivered_access_list(&block, case.blocks[0].access_list().unwrap(), is_bogota)
     }
 
     fn rejection_errors(case: &BlockchainTest, options: BlockTestOptions) -> Vec<String> {

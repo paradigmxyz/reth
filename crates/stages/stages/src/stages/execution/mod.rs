@@ -364,7 +364,10 @@ where
 
             let built_bal = executor.take_bal().map(Bal::from);
             if let Some(bal) = &built_bal &&
-                let Err(err) = bal.validate_gas_limit(block.header().gas_limit())
+                let Err(err) = bal.validate_gas_limit_for_fork(
+                    block.header().gas_limit(),
+                    provider.chain_spec().is_bogota_active_at_timestamp(block.header().timestamp()),
+                )
             {
                 return Err(StageError::Block {
                     block: Box::new(block.block_with_parent()),

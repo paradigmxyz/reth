@@ -10,7 +10,7 @@ use crate::{
     },
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
+use alloy_consensus::{BlockHeader, Transaction, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718, Encodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Map, B256Set, HashSet},
@@ -46,6 +46,11 @@ pub const MAX_QUEUED_TRANSACTION_LIFETIME: Duration = Duration::from_secs(3 * 60
 
 // How many saved transactions are restored at once, bounding the blob sidecars held in memory.
 const BACKUP_RESTORE_BATCH_SIZE: usize = 32;
+
+/// Pool entries and blob sidecars are keyed by the exact transaction propagated by peers.
+fn pool_hash<T: SignedTransaction>(tx: &T) -> TxHash {
+    tx.frame_transaction().map_or_else(|| *tx.tx_hash(), Encodable2718::trie_hash)
+}
 
 /// Additional settings for maintaining the transaction pool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +412,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 changed_accounts.extend(new_changed_accounts.into_iter().map(|entry| entry.0));
 
                 // all transactions mined in the new chain
-                let mined_transactions = new_blocks.transaction_hashes_vec();
+                let mined_transactions =
+                    new_blocks.transactions().map(pool_hash).collect::<Vec<_>>();
                 let new_mined_transactions =
                     mined_transactions.iter().copied().collect::<B256Set>();
 
@@ -415,14 +421,14 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // find all transactions that were mined in the old chain but not in the new chain
                 let pruned_old_transactions = old_blocks
                     .transactions_with_sender()
-                    .filter(|(_, tx)| !new_mined_transactions.contains(tx.tx_hash()))
+                    .filter(|(_, tx)| !new_mined_transactions.contains(&pool_hash(*tx)))
                     .filter_map(|(signer, tx)| {
                         let tx = tx.clone().with_signer(*signer);
                         if tx.blob_versioned_hashes().is_some_and(|hashes| !hashes.is_empty()) {
                             // Restore the sidecar stripped by the block so validation and gossip
                             // use the actual blob data, encoded length and availability.
                             let sidecar =
-                                StoredSidecar::load(&*blob_store, *tx.tx_hash()).ok()??;
+                                StoredSidecar::load(&*blob_store, pool_hash(tx.inner())).ok()??;
                             sidecar.into_pool_transaction(tx)
                         } else {
                             <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
@@ -519,7 +525,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     ));
                 }
 
-                let mined_transactions = blocks.transaction_hashes_vec();
+                let mined_transactions = blocks.transactions().map(pool_hash).collect();
 
                 // check if the range of the commit is canonical with the pool's block
                 if first_block.parent_hash() != pool_info.last_seen_block_hash {
@@ -736,7 +742,8 @@ where
             .by_ref()
             .take(BACKUP_RESTORE_BATCH_SIZE)
             .filter_map(|(origin, tx)| {
-                let backup = (*tx.tx_hash(), TxBackup { rlp: tx.encoded_2718().into(), origin });
+                let backup =
+                    (pool_hash(tx.inner()), TxBackup { rlp: tx.encoded_2718().into(), origin });
                 Some((backup, (origin, blobs.restore(tx)?)))
             })
             .unzip();
@@ -853,7 +860,7 @@ impl BlobsBackup {
             return T::try_from_consensus(tx).ok()
         }
         // The backup is best-effort, so a blob tx without a readable sidecar is skipped.
-        let sidecar = reth_fs_util::read(self.path(*tx.tx_hash()))
+        let sidecar = reth_fs_util::read(self.path(pool_hash(tx.inner())))
             .inspect_err(
                 |err| warn!(target: "txpool", %err, "Skipping blob tx without a saved sidecar"),
             )
@@ -950,7 +957,7 @@ mod tests {
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
         TransactionValidationTaskExecutor,
     };
-    use alloy_consensus::{Header, SignableTransaction};
+    use alloy_consensus::{transaction::TxHashRef, Header, SignableTransaction};
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
     };

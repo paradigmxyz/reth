@@ -84,7 +84,7 @@ use alloy_eips::{
 };
 use alloy_primitives::{
     map::{AddressSet, B256Map},
-    Address, Bytes, TxHash, TxKind, B256, U256,
+    Address, Bytes, Sealable, TxHash, TxKind, B256, U256,
 };
 use alloy_rlp::{length_of_length, Header};
 use futures_util::{ready, Stream};
@@ -1563,12 +1563,16 @@ pub trait PoolTransaction:
         self.clone_into_consensus().try_convert()
     }
 
-    /// Converts pooled network data into consensus data, discarding sidecars and retaining its
-    /// hash.
+    /// Converts pooled network data into consensus data, discarding sidecars.
     fn pooled_into_consensus(tx: Self::Pooled) -> Self::Consensus;
 
-    /// Hash of the transaction.
+    /// Hash used for peer announcements, requests and pool deduplication.
     fn hash(&self) -> &TxHash;
+
+    /// Transaction identifier exposed to RPC clients.
+    fn rpc_hash(&self) -> &TxHash {
+        self.hash()
+    }
 
     /// The Sender of the transaction.
     fn sender(&self) -> Address;
@@ -1804,6 +1808,8 @@ pub struct EthPooledTransaction<T = TransactionSigned> {
 
     /// Optional validation metadata for an EIP-8141 frame transaction.
     pub frame_validation: Option<Arc<FrameValidation>>,
+    /// Full typed hash of a frame transaction, including proof bytes but excluding sidecars.
+    frame_network_hash: Option<Box<TxHash>>,
 }
 
 impl<T: SignedTransaction> EthPooledTransaction<T> {
@@ -1812,6 +1818,15 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
     /// Caution: In case of blob transactions, this marks the blob sidecar as
     /// [`EthBlobTransactionSidecar::Missing`]
     pub fn new(transaction: Recovered<T>, encoded_length: usize) -> Self {
+        let network_hash = transaction.frame_transaction().map(|frame| Box::new(frame.trie_hash()));
+        Self::with_network_hash(transaction, encoded_length, network_hash)
+    }
+
+    fn with_network_hash(
+        transaction: Recovered<T>,
+        encoded_length: usize,
+        frame_network_hash: Option<Box<TxHash>>,
+    ) -> Self {
         let mut blob_cell_availability = None;
         let mut blob_sidecar = EthBlobTransactionSidecar::None;
 
@@ -1840,7 +1855,8 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
             blob_cell_availability = Some(BlobCellAvailability::full());
         }
 
-        let in_memory_size = transaction.size();
+        let in_memory_size =
+            transaction.size() + frame_network_hash.as_deref().map_or(0, std::mem::size_of_val);
         Self {
             transaction,
             cost,
@@ -1850,6 +1866,7 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
             blob_sidecar,
             blob_cell_availability,
             frame_validation: None,
+            frame_network_hash,
         }
     }
 
@@ -1918,9 +1935,14 @@ impl PoolTransaction for EthPooledTransaction {
 
     fn from_pooled(tx: Recovered<Self::Pooled>) -> Self {
         let encoded_length = tx.encode_2718_len();
+        let network_hash = tx.frame_transaction().map(|_| Box::new(*tx.tx_hash()));
         let (tx, signer) = tx.into_parts();
         let (tx, sidecar) = split_pooled_transaction(tx);
-        let mut pooled = Self::new(Recovered::new_unchecked(tx, signer), encoded_length);
+        let mut pooled = Self::with_network_hash(
+            Recovered::new_unchecked(tx, signer),
+            encoded_length,
+            network_hash,
+        );
         if let Some(sidecar) = sidecar {
             let availability =
                 if sidecar.as_eip7594().is_some_and(|sidecar| sidecar.blobs.is_empty()) {
@@ -1939,6 +1961,10 @@ impl PoolTransaction for EthPooledTransaction {
 
     /// Returns hash of the transaction.
     fn hash(&self) -> &TxHash {
+        self.frame_network_hash.as_deref().unwrap_or_else(|| self.transaction.tx_hash())
+    }
+
+    fn rpc_hash(&self) -> &TxHash {
         self.transaction.tx_hash()
     }
 
@@ -2394,12 +2420,7 @@ fn attach_blob_sidecar(
     match tx {
         TransactionSigned::Eip8141(tx) => {
             let BlobTransactionSidecarVariant::Eip7594(sidecar) = sidecar else { return None };
-            let (tx, hash) = tx.into_parts();
-            let tx = TxEip8141WithSidecar::new(tx, sidecar);
-            Some(PooledTransactionVariant::Eip8141(alloy_primitives::Sealed::new_unchecked(
-                tx.into(),
-                hash,
-            )))
+            Some(TxEip8141WithSidecar::new(tx.into_inner(), sidecar).into())
         }
         tx => {
             let tx = tx.try_into_pooled_eip4844(sidecar).ok()?;
@@ -2408,7 +2429,7 @@ fn attach_blob_sidecar(
     }
 }
 
-/// Separates canonical transaction data from its network sidecar without changing its hash.
+/// Separates the sidecar and restores the user-facing hash for frame transactions.
 fn split_pooled_transaction(
     tx: PooledTransactionVariant,
 ) -> (TransactionSigned, Option<BlobTransactionSidecarVariant>) {
@@ -2423,15 +2444,14 @@ fn split_pooled_transaction(
             (Signed::new_unchecked(tx, signature, hash).into(), Some(sidecar))
         }
         PooledTransactionVariant::Eip8141(tx) => {
-            let (tx, hash) = tx.into_parts();
-            let (tx, sidecar) = match tx.into_inner() {
+            let (tx, sidecar) = match tx.into_inner().into_inner() {
                 TxEip8141Variant::TxEip8141(tx) => (tx, None),
                 TxEip8141Variant::TxEip8141WithSidecar(tx) => {
                     let (tx, sidecar) = tx.into_parts();
                     (tx, Some(sidecar.into()))
                 }
             };
-            (TransactionSigned::Eip8141(alloy_primitives::Sealed::new_unchecked(tx, hash)), sidecar)
+            (TransactionSigned::Eip8141(tx.seal_slow()), sidecar)
         }
     }
 }
@@ -2711,6 +2731,8 @@ mod tests {
         let pooled = PooledTransactionVariant::from(TxEip8141WithSidecar::new(tx, sidecar.clone()));
         assert_eq!(EthPooledTransaction::pooled_into_consensus(pooled.clone()), consensus);
         let pooled = EthPooledTransaction::from_pooled(Recovered::new_unchecked(pooled, sender));
+        assert_eq!(pooled.rpc_hash(), consensus.tx_hash());
+        assert_eq!(*pooled.hash(), consensus.trie_hash());
         assert_eq!(
             pooled.blob_sidecar.maybe_sidecar(),
             Some(&BlobTransactionSidecarVariant::Eip7594(sidecar)),

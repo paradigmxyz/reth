@@ -1820,7 +1820,11 @@ where
             if self.kind.is_propagate_only() && !next.propagate {
                 continue
             }
-            return Some(*next.hash())
+            return Some(if matches!(self.kind, TransactionListenerKind::Rpc) {
+                *next.transaction.rpc_hash()
+            } else {
+                *next.hash()
+            })
         }
     }
 }
@@ -2685,8 +2689,6 @@ mod tests {
                 head_hash,
                 dependencies: Default::default(),
                 expires_at: None,
-
-                exclusive_payer: false,
             }))
             .unwrap();
         transaction

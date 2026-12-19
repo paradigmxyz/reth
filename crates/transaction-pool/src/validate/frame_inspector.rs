@@ -4,18 +4,18 @@ use super::{
     frame_policy::FrameValidationPolicy,
     frame_state::{FrameDependencies, FrameSignerDependency},
 };
-use alloy_consensus::TxEip8141;
 use alloy_eips::eip8141::{
-    Frame, FrameReceipt, FrameStatus, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
+    Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT, DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER,
+    EXPIRY_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
-    interpreter::{op, GasTracker, Host, InstrStop, Interpreter, Message, MessageResult},
+    interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 /// Enforces public validation-prefix policy independently of consensus execution.
 ///
@@ -33,8 +33,7 @@ pub struct FrameValidationInspector {
     code: BTreeSet<Address>,
     storage: BTreeSet<(Address, U256)>,
     expiry: Option<u64>,
-    signature_hash: B256,
-    paymaster: Option<Address>,
+    keyed_default_account: Option<Address>,
     signers: BTreeSet<FrameSignerDependency>,
 }
 
@@ -52,8 +51,7 @@ impl FrameValidationInspector {
             code: BTreeSet::new(),
             storage: BTreeSet::new(),
             expiry: None,
-            signature_hash: B256::ZERO,
-            paymaster: None,
+            keyed_default_account: None,
             signers: BTreeSet::new(),
         }
     }
@@ -115,6 +113,15 @@ impl FrameValidationInspector {
         self.policy.deploy_index.is_some() && self.policy.deploy_index == self.current_frame
     }
 
+    fn record_default_account_slots(&mut self, address: Address, first: U256) {
+        // A 20-byte verifier and the one-byte length leave 43 key bytes in the first two slots.
+        self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT));
+        self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT + U256::ONE));
+        if first.to_be_bytes::<32>()[20] > 43 {
+            self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT + U256::from(2)));
+        }
+    }
+
     fn account<T: EvmTypes>(
         host: &mut Evm<'_, T>,
         address: Address,
@@ -158,6 +165,12 @@ impl FrameValidationInspector {
                 }
             },
         };
+        if sender_entry && !self.current_proof && code.eip7702_address() == Some(DEFAULT_ACCOUNT) {
+            if code.is_ecdsa_disabled() {
+                self.keyed_default_account = Some(address);
+            }
+            return true;
+        }
         if let Some(delegate) = code.eip7702_address() &&
             !(sender_entry &&
                 address == self.sender &&
@@ -179,27 +192,9 @@ impl FrameValidationInspector {
 }
 
 impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
-    fn frame_transaction_start(
-        &mut self,
-        _: &Arc<TxEip8141>,
-        _: &evm2::ethereum::eip8141::FrameGas,
-        host: &mut Evm<'_, T>,
-    ) {
-        const SIGNATURE_HASH: u8 = 8;
-        self.signature_hash = B256::from(
-            host.frame_tx_param(U256::from(SIGNATURE_HASH), 0)
-                .expect("frame runtime is installed before inspection"),
-        );
-    }
-
-    fn ecrecover(&mut self, address: Address, digest: B256, permitted: bool) {
+    fn ecrecover(&mut self, address: Address, _: B256, permitted: bool) {
         if address != self.sender {
-            self.signers.insert(FrameSignerDependency {
-                address,
-                canonical: digest == self.signature_hash,
-                paymaster: self.paymaster,
-                permitted,
-            });
+            self.signers.insert(FrameSignerDependency { address, permitted });
         }
     }
 
@@ -207,8 +202,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         self.current_frame = Some(index);
         self.current_proof = frame.mode == alloy_eips::eip8141::FrameMode::Proof;
         let target = frame.target_address().unwrap_or(self.sender);
-        self.paymaster = (frame.mode == alloy_eips::eip8141::FrameMode::Verify && frame.flags == 1)
-            .then_some(target);
         if !host.precompiles().contains(&target) &&
             !(self.current_proof && alloy_eips::eip8141::is_protocol_verifier(target))
         {
@@ -239,6 +232,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
                 }
             }
         }
+        self.keyed_default_account = None;
         self.current_frame = None;
         self.current_proof = false;
     }
@@ -254,17 +248,16 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             interp.original_bytecode_slice() == EXPIRY_VERIFIER_RUNTIME;
 
         match opcode {
-            0x31 |
-            0x3a |
-            0x40 |
-            0x41 |
-            0x43..=0x45 |
-            0x47 |
-            0x48 |
-            0x4a |
-            op::SETSELFDELEGATE |
-            0xfe |
-            0xff => self.reject("banned opcode in validation prefix"),
+            0x31 | 0x3a | 0x40 | 0x41 | 0x43..=0x45 | 0x47 | 0x48 | 0x4a | 0xfe | 0xff => {
+                self.reject("banned opcode in validation prefix")
+            }
+            op::SETSELFDELEGATE
+                if !deploying ||
+                    address != self.sender ||
+                    !interp.host().is_initializing_contract(&address) =>
+            {
+                self.reject("SETSELFDELEGATE outside sender initcode in deploy frame");
+            }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
             0x5a if !self.current_proof &&
@@ -338,12 +331,22 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 
     fn call_end(
         &mut self,
-        _: &mut Interpreter<'_, '_, T>,
+        interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        if message.depth == 0 && !result.stop.is_success() {
+        if message.depth != 0 {
+            return;
+        }
+        if !result.stop.is_success() {
             self.reject("validation prefix frame failed");
+            return;
+        }
+        if let Some(address) = self.keyed_default_account &&
+            let Some(first) =
+                interp.host().state().get_storage(&address, &DEFAULT_ACCOUNT_KEY_SLOT)
+        {
+            self.record_default_account_slots(address, first);
         }
     }
 
@@ -373,7 +376,6 @@ mod tests {
         env::BlockEnvExt,
         ethereum::{ethereum_tx_registry, TxEnvelope},
         evm::{Database, Db, InMemoryDB},
-        interpreter::MessageKind,
         registry::{FrameTransactionError, HandlerError},
         BaseEvmTypes, Precompiles, SpecId,
     };
@@ -462,6 +464,7 @@ mod tests {
             let reason = match opcode {
                 0x42 => "TIMESTAMP outside canonical expiry verifier",
                 0x4b => "SLOTNUM in validation prefix",
+                op::SETSELFDELEGATE => "SETSELFDELEGATE outside sender initcode in deploy frame",
                 _ => "banned opcode in validation prefix",
             };
             assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
@@ -497,24 +500,88 @@ mod tests {
     }
 
     #[test]
-    fn factory_nonce_is_a_validation_dependency() {
+    fn sender_initcode_can_delegate_and_tracks_factory_nonce() {
         let factory = Address::repeat_byte(2);
         let sender = factory.create(0);
-        let mut policy = policy();
-        policy.deploy_index = Some(0);
-        let mut inspector = FrameValidationInspector::new(sender, policy);
-        inspector.current_frame = Some(0);
-        let mut message = Message::<BaseEvmTypes> {
-            kind: MessageKind::Create,
-            caller: factory,
-            destination: sender,
+        let helper = Address::with_last_byte(0x42);
+        let mut db = InMemoryDB::default();
+        // Store the three-byte initcode at offset 29 and deploy the sender with CREATE.
+        let code = [
+            op::PUSH3,
+            op::PUSH1,
+            0x42,
+            op::SETSELFDELEGATE,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            3,
+            op::PUSH1,
+            29,
+            op::PUSH0,
+            op::CREATE,
+            op::STOP,
+        ];
+        db.insert_account_info(
+            &factory,
+            AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+        );
+        db.insert_account_info(
+            &helper,
+            AccountInfo::default()
+                .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa"))),
+        );
+        let payload = TxEip8141 {
+            chain_id: 1,
+            sender,
+            frames: vec![
+                Frame {
+                    mode: FrameMode::Default,
+                    target: factory.into(),
+                    limits: FrameLimits { execution: 90_000, state: 500_000 },
+                    ..Default::default()
+                },
+                Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution: 10_000, state: 0 },
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
-        let active_message = message.clone();
-        let mut interp = Interpreter::<BaseEvmTypes>::new(&active_message);
-        assert!(inspector.create(&mut interp, &mut message).is_none());
+        let policy = FrameValidationPolicy::new(&payload).unwrap();
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::BOGOTA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::BOGOTA),
+            db,
+            Precompiles::base(SpecId::BOGOTA),
+        );
+        evm.set_inspector(FrameValidationInspector::new(sender, policy));
+        let tx = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
+        let result = evm.validate_frame_prefix(&tx, 2);
+        let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
         assert_eq!(inspector.error(), None);
-        assert_eq!(inspector.dependencies().accounts, vec![factory, sender]);
+        assert!(result.unwrap().sender_approved);
+        let deps = inspector.dependencies();
+        assert!(deps.accounts.contains(&factory));
+        assert!(deps.accounts.contains(&sender));
+        assert!(deps.code.contains(&helper));
+    }
+
+    #[test]
+    fn keyed_default_account_tracks_only_the_slots_read() {
+        let sender = Address::repeat_byte(1);
+        for (len, slots) in [(43, 2), (44, 3)] {
+            let mut inspector = FrameValidationInspector::new(sender, policy());
+            let mut header = [0; 32];
+            header[20] = len;
+            inspector.record_default_account_slots(sender, U256::from_be_bytes(header));
+            let expected = (0..slots)
+                .map(|offset| (sender, DEFAULT_ACCOUNT_KEY_SLOT + U256::from(offset)))
+                .collect::<Vec<_>>();
+            assert_eq!(inspector.dependencies().storage, expected);
+        }
     }
 
     #[test]
@@ -611,7 +678,6 @@ mod tests {
             };
             let policy = FrameValidationPolicy::new(&payload).unwrap();
             let prefix_end = policy.prefix_end;
-            let signature_hash = payload.signature_hash();
             let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
             let mut db = InMemoryDB::default();
             db.insert_account_info(
@@ -641,7 +707,6 @@ mod tests {
                 );
             }
             let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
-            assert_eq!(inspector.signature_hash, signature_hash);
             assert_eq!(inspector.error(), expected_error);
             assert_eq!(evm.state_mut().account(&sender).unwrap().nonce(), 0);
             assert_eq!(inspector.dependencies().code, vec![sender]);
@@ -800,13 +865,11 @@ mod tests {
     }
 
     #[test]
-    fn recovered_signers_keep_digest_class_and_paymaster_owner() {
+    fn recovered_signers_track_code_permission_independently_of_digest() {
         let sender = Address::repeat_byte(1);
         let signer = Address::repeat_byte(2);
-        let paymaster = Address::repeat_byte(3);
         let hash = B256::repeat_byte(4);
         let mut inspector = FrameValidationInspector::new(sender, policy());
-        inspector.signature_hash = hash;
         <FrameValidationInspector as Inspector<BaseEvmTypes>>::ecrecover(
             &mut inspector,
             sender,
@@ -819,34 +882,20 @@ mod tests {
             hash,
             true,
         );
-        inspector.paymaster = Some(paymaster);
         <FrameValidationInspector as Inspector<BaseEvmTypes>>::ecrecover(
             &mut inspector,
             signer,
             B256::ZERO,
-            false,
+            true,
         );
         assert_eq!(
             inspector.dependencies().signers,
-            vec![
-                FrameSignerDependency {
-                    address: signer,
-                    canonical: false,
-                    paymaster: Some(paymaster),
-                    permitted: false
-                },
-                FrameSignerDependency {
-                    address: signer,
-                    canonical: true,
-                    paymaster: None,
-                    permitted: true
-                },
-            ]
+            vec![FrameSignerDependency { address: signer, permitted: true }]
         );
     }
 
     #[test]
-    fn paymaster_validation_uses_generic_trace_rules() {
+    fn sponsored_prefix_executes_but_is_not_publicly_admitted() {
         let sender = Address::repeat_byte(1);
         let paymaster = Address::repeat_byte(2);
         let mut payload = TxEip8141 {
@@ -870,55 +919,27 @@ mod tests {
             ..Default::default()
         };
         payload.fees.max_fee = U256::from(3);
-        let policy = FrameValidationPolicy::new(&payload).unwrap();
+        assert_eq!(FrameValidationPolicy::new(&payload), Err("unrecognized validation prefix"));
         let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
-
-        for (code, expected_error) in [
-            (&[0x60, 1, 0x5f, 0x5f, 0xaa][..], None),
-            (
-                &[0x5f, 0x54, 0x50, 0x60, 1, 0x5f, 0x5f, 0xaa][..],
-                Some("validation accessed storage outside sender"),
-            ),
-            (
-                &[0x42, 0x50, 0x60, 1, 0x5f, 0x5f, 0xaa][..],
-                Some("TIMESTAMP outside canonical expiry verifier"),
-            ),
-        ] {
-            let mut db = InMemoryDB::default();
-            db.insert_account_info(
-                &sender,
-                AccountInfo::default()
-                    .with_code(Bytecode::new_raw(alloy_primitives::bytes!("60025f5faa"))),
-            );
-            db.insert_account_info(
-                &paymaster,
-                AccountInfo::default()
-                    .with_balance(U256::from(10))
-                    .with_code(Bytecode::new_raw(Bytes::copy_from_slice(code))),
-            );
-            let mut evm = Evm::<BaseEvmTypes>::new(
-                SpecId::BOGOTA,
-                BlockEnvExt::default(),
-                ethereum_tx_registry(SpecId::BOGOTA),
-                db,
-                Precompiles::base(SpecId::BOGOTA),
-            );
-            evm.set_inspector(FrameValidationInspector::new(sender, policy.clone()));
-            let result = evm.validate_frame_prefix(&transaction, policy.prefix_end);
-            let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
-            if expected_error.is_none() {
-                let result = result.unwrap();
-                assert_eq!(result.payer, paymaster);
-                assert_eq!(inspector.validate_result(&result, 0), Ok(()));
-            } else {
-                assert_eq!(
-                    result.unwrap_err(),
-                    HandlerError::InvalidFrameTransaction(FrameTransactionError::VerifyFrameFailed)
-                );
-            }
-            assert_eq!(inspector.error(), expected_error);
-            assert_eq!(inspector.dependencies().code, vec![sender, paymaster]);
-            assert!(inspector.dependencies().storage.is_empty());
-        }
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &sender,
+            AccountInfo::default()
+                .with_code(Bytecode::new_raw(alloy_primitives::bytes!("60025f5faa"))),
+        );
+        db.insert_account_info(
+            &paymaster,
+            AccountInfo::default()
+                .with_balance(U256::from(10))
+                .with_code(Bytecode::new_raw(alloy_primitives::bytes!("60015f5faa"))),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::BOGOTA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::BOGOTA),
+            db,
+            Precompiles::base(SpecId::BOGOTA),
+        );
+        assert_eq!(evm.validate_frame_prefix(&transaction, 2).unwrap().payer, paymaster);
     }
 }

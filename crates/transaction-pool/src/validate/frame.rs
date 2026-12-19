@@ -119,18 +119,12 @@ where
             FramePrefixValidationError::Policy { reason, .. } => policy(reason),
         }
     })?;
+    if result.payer != frame.sender {
+        return Err(policy("public frame transactions must be sender-paid"))
+    }
     let expiry = inspector.expiry();
-    let mut dependencies = inspector.dependencies();
-    dependencies.accounts.push(result.payer);
-    dependencies.code.push(result.payer);
-    let payer = state.basic_account(&result.payer)?.unwrap_or_default();
-    let payer_balance = payer.balance;
-    let payer_code_hash = payer.bytecode_hash;
-    let sender = if result.payer == frame.sender {
-        payer
-    } else {
-        state.basic_account(&frame.sender)?.unwrap_or_default()
-    };
+    let sender = state.basic_account(&frame.sender)?.unwrap_or_default();
+    let payer_balance = sender.balance;
     let state_nonce = sender.nonce;
     if frame.fees.max_fee > payer_balance {
         debug!(
@@ -143,8 +137,6 @@ where
         );
         return Err(policy("payer cannot cover maximum transaction cost"))
     }
-    let exclusive_payer = frame.frames[prefix.prefix_end - 1].flags == 1 &&
-        payer_code_hash.is_some_and(|hash| hash != alloy_consensus::constants::KECCAK_EMPTY);
     debug!(
         target: "reth::eip8141::pool",
         ?tx_hash,
@@ -152,7 +144,6 @@ where
         payer = ?result.payer,
         max_cost = ?result.max_cost,
         expiry = ?expiry,
-        exclusive_payer,
         "accepted EIP-8141 public-pool transaction"
     );
     Ok(Arc::new(FrameValidation {
@@ -165,9 +156,8 @@ where
         max_cost: frame.fees.max_fee,
         payer_balance,
         head_hash: head.hash(),
-        dependencies,
+        dependencies: inspector.dependencies(),
         expires_at: expiry,
-        exclusive_payer,
     }))
 }
 

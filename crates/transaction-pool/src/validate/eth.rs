@@ -1977,8 +1977,6 @@ mod tests {
                     head_hash: B256::ZERO,
                     dependencies: Default::default(),
                     expires_at: None,
-
-                    exclusive_payer: false,
                 }))
             }));
             let mut frame = eip8141_tx(validator.chain_id(), sender)

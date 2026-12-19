@@ -21,7 +21,7 @@ pub struct FrameValidationPolicy {
 }
 
 impl FrameValidationPolicy {
-    /// Recognizes one of the four public validation-prefix shapes.
+    /// Recognizes a sender-paid prefix with optional proofs, expiry and sender deployment.
     ///
     /// This is deliberately structural: approval success and receipt semantics are checked by
     /// execution later, and are not inferred from frame flags here.
@@ -51,17 +51,11 @@ impl FrameValidationPolicy {
 
         let rest = &tx.frames[start..];
         let (prefix_len, deploy_index) = match rest {
-            [self_verify, ..] if is_sender_verify(self_verify, tx.sender, 3) => (1, None),
+            [self_verify, ..] if is_sender_verify(self_verify, tx.sender) => (1, None),
             [deploy, self_verify, ..]
-                if is_deploy(deploy) && is_sender_verify(self_verify, tx.sender, 3) =>
+                if is_deploy(deploy) && is_sender_verify(self_verify, tx.sender) =>
             {
                 (2, Some(start))
-            }
-            [only, pay, ..] if is_sender_verify(only, tx.sender, 2) && is_pay(pay) => (2, None),
-            [deploy, only, pay, ..]
-                if is_deploy(deploy) && is_sender_verify(only, tx.sender, 2) && is_pay(pay) =>
-            {
-                (3, Some(start))
             }
             _ => return Err("unrecognized validation prefix"),
         };
@@ -95,14 +89,10 @@ fn is_deploy(frame: &Frame) -> bool {
     frame.mode == FrameMode::Default && frame.flags == 0
 }
 
-fn is_sender_verify(frame: &Frame, sender: Address, flags: u8) -> bool {
+fn is_sender_verify(frame: &Frame, sender: Address) -> bool {
     frame.mode == FrameMode::Verify &&
-        frame.flags == flags &&
+        frame.flags == 3 &&
         frame.target_address().is_none_or(|target| target == sender)
-}
-
-fn is_pay(frame: &Frame) -> bool {
-    frame.mode == FrameMode::Verify && frame.flags == 1
 }
 
 #[cfg(test)]
@@ -138,23 +128,23 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_all_four_shapes() {
+    fn admits_only_sender_paid_verification_with_or_without_deployment() {
         let s = sender();
         let cases = [
-            (vec![frame(FrameMode::Verify, 3, s)], 1),
+            (vec![frame(FrameMode::Verify, 3, s)], Ok(1)),
             (
                 vec![
                     frame(FrameMode::Default, 0, FrameAddress::default()),
                     frame(FrameMode::Verify, 3, s),
                 ],
-                2,
+                Ok(2),
             ),
             (
                 vec![
                     frame(FrameMode::Verify, 2, s),
                     frame(FrameMode::Verify, 1, FrameAddress::default()),
                 ],
-                2,
+                Err("unrecognized validation prefix"),
             ),
             (
                 vec![
@@ -162,11 +152,11 @@ mod tests {
                     frame(FrameMode::Verify, 2, s),
                     frame(FrameMode::Verify, 1, FrameAddress::default()),
                 ],
-                3,
+                Err("unrecognized validation prefix"),
             ),
         ];
         for (frames, expected) in cases {
-            assert_eq!(FrameValidationPolicy::new(&tx(frames)).unwrap().prefix_end, expected);
+            assert_eq!(FrameValidationPolicy::new(&tx(frames)).map(|p| p.prefix_end), expected);
         }
     }
 

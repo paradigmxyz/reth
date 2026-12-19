@@ -281,7 +281,8 @@ mod tests {
     async fn sign_frame_proofs_preserves_supplied_witnesses_and_rejects_unsupported_placeholders() {
         let signer = build_signer();
         let from = signer.addresses[0];
-        let mut data = from.into_word().to_vec();
+        let mut data = vec![32, 32];
+        data.extend_from_slice(from.into_word().as_slice());
         data.extend_from_slice(B256::ZERO.as_slice());
         let request = TransactionRequest {
             from: Some(from),
@@ -304,13 +305,13 @@ mod tests {
             let mut request = request.clone();
             if reserved {
                 let mut data = request.frames.as_ref().unwrap()[0].data.to_vec();
-                data.resize(129, 0);
+                data.resize(131, 0);
                 request.frames.as_mut().unwrap()[0].data = data.into();
             }
             let tx: TransactionSigned = signer.sign_transaction(request, &from).await.unwrap();
             let frame_tx = tx.frame_transaction().unwrap();
             let mut input = frame_tx.frames[0].data.to_vec();
-            input[32..64].copy_from_slice(frame_tx.signature_hash().as_slice());
+            input[34..66].copy_from_slice(frame_tx.signature_hash().as_slice());
             let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
             frame_verifiers::secp256k1(&input, &mut gas).unwrap();
             let unchanged = EthSigner::<TransactionSigned>::sign_transaction(
@@ -331,13 +332,14 @@ mod tests {
         }
         for (target, key, msg) in [
             (LEANSPHINCS_VERIFIER, from.into_word(), B256::ZERO),
-            (SECP256K1_VERIFIER, Address::ZERO.into_word(), B256::ZERO),
+            (SECP256K1_VERIFIER, B256::repeat_byte(2), B256::ZERO),
             (SECP256K1_VERIFIER, from.into_word(), B256::repeat_byte(1)),
         ] {
             let mut request = request.clone();
             let frame = &mut request.frames.as_mut().unwrap()[0];
             frame.target = target.into();
-            let mut data = key.to_vec();
+            let mut data = vec![32, 32];
+            data.extend_from_slice(key.as_slice());
             data.extend_from_slice(msg.as_slice());
             frame.data = data.into();
             let error = EthSigner::<TransactionSigned>::sign_transaction(&signer, request, &from)
