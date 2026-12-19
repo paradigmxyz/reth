@@ -17,6 +17,7 @@ mod diff;
 mod get;
 mod list;
 mod migrate_v2;
+pub mod migrate_v3;
 mod prune_checkpoints;
 mod repair_trie;
 mod settings;
@@ -81,6 +82,9 @@ pub enum Subcommands {
     /// Migrate storage layout from v1 (MDBX-only) to v2 (static files + RocksDB)
     #[command(name = "migrate-v2")]
     MigrateV2(migrate_v2::Command),
+    /// Migrate storage layout from v2 (MDBX) to v3 (evmdb)
+    #[command(name = "migrate-v3")]
+    MigrateV3(migrate_v3::Command),
 }
 
 impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C> {
@@ -250,6 +254,11 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
 
                 // Migrate changesets+receipts, clear tables, compact MDBX
                 command.execute::<N>(provider_factory).await?;
+            }
+            Subcommands::MigrateV3(command) => {
+                command
+                    .execute::<N>(&data_dir, self.env.chain.as_ref(), self.env.db.database_args())
+                    .await?;
             }
         }
 

@@ -49,6 +49,11 @@ pub enum SetCommand {
         #[clap(action(ArgAction::Set))]
         value: bool,
     },
+    /// Enable or disable v3 (`evmdb`) storage layout
+    V3 {
+        #[clap(action(ArgAction::Set))]
+        value: bool,
+    },
 }
 
 impl Command {
@@ -88,7 +93,7 @@ impl Command {
             println!("No storage settings found, creating new settings.");
         }
 
-        let mut settings @ StorageSettings { storage_v2: _ } =
+        let mut settings @ StorageSettings { storage_v2: _, storage_v3: _ } =
             settings.unwrap_or_else(StorageSettings::v1);
 
         // Update the setting based on the key
@@ -100,6 +105,17 @@ impl Command {
                 }
                 settings.storage_v2 = value;
                 println!("Set storage_v2 = {}", value);
+            }
+            SetCommand::V3 { value } => {
+                if settings.storage_v3 == value {
+                    println!("storage_v3 is already set to {}", value);
+                    return Ok(());
+                }
+                settings.storage_v3 = value;
+                if value {
+                    settings.storage_v2 = true;
+                }
+                println!("Set storage_v3 = {}", value);
             }
         }
 

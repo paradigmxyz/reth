@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// Storage configuration settings for this node.
 ///
-/// Controls whether this node uses v2 storage layout (static files + `RocksDB` routing)
-/// or v1/legacy layout (everything in MDBX).
+/// Controls whether this node uses v3 storage layout (v2 + `evmdb` state/trie backend),
+/// v2 storage layout (static files + `RocksDB` routing), or v1/legacy layout (everything in MDBX).
 ///
 /// These should be set during `init_genesis` or `init_db` depending on whether we want dictate
 /// behaviour of new or old nodes respectively.
@@ -25,12 +25,24 @@ pub struct StorageSettings {
     ///
     /// When `false`, uses v1/legacy layout (everything in MDBX).
     pub storage_v2: bool,
+    /// Whether this node uses v3 storage layout (`evmdb` state/trie backend).
+    ///
+    /// Defaults to `false` for backwards compatibility with persisted v1/v2 metadata.
+    #[serde(default)]
+    pub storage_v3: bool,
 }
 
 impl StorageSettings {
     /// Returns the default base `StorageSettings`.
     pub const fn base() -> Self {
         Self::v2()
+    }
+
+    /// Creates `StorageSettings` for v3 nodes (`evmdb` state/trie backend on top of v2 layout).
+    ///
+    /// Use this when the `--storage.v3` CLI flag is set.
+    pub const fn v3() -> Self {
+        Self { storage_v2: true, storage_v3: true }
     }
 
     /// Creates `StorageSettings` for v2 nodes with all storage features enabled:
@@ -41,19 +53,34 @@ impl StorageSettings {
     ///
     /// Use this when the `--storage.v2` CLI flag is set.
     pub const fn v2() -> Self {
-        Self { storage_v2: true }
+        Self { storage_v2: true, storage_v3: false }
     }
 
     /// Creates `StorageSettings` for v1/legacy nodes.
     ///
     /// This keeps all data in MDBX, matching the original storage layout.
     pub const fn v1() -> Self {
-        Self { storage_v2: false }
+        Self { storage_v2: false, storage_v3: false }
     }
 
-    /// Returns `true` if this node uses v2 storage layout.
+    /// Returns `true` if this node uses v2 storage layout (including v3, which builds on v2).
     pub const fn is_v2(&self) -> bool {
         self.storage_v2
+    }
+
+    /// Returns `true` if this node uses v3 storage layout.
+    pub const fn is_v3(&self) -> bool {
+        self.storage_v3
+    }
+
+    /// Returns `true` if this node uses `evmdb` as its state/trie storage backend.
+    pub const fn uses_evmdb(&self) -> bool {
+        self.storage_v3
+    }
+
+    /// Returns `true` if this node skips MDBX trie tables because trie state lives in `evmdb`.
+    pub const fn skips_trie_tables(&self) -> bool {
+        self.storage_v3
     }
 
     /// Whether receipts are stored in static files.
@@ -111,4 +138,41 @@ pub struct PipelineUnwind {
     pub stages: Vec<String>,
     /// Invalid block that caused the unwind, if any.
     pub bad_block: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_storage_settings_serde_backwards_compat() {
+        let v2: StorageSettings = serde_json::from_str(r#"{"storage_v2":true}"#).unwrap();
+        assert_eq!(v2, StorageSettings::v2());
+        assert!(v2.is_v2());
+        assert!(!v2.storage_v3);
+        assert!(!v2.is_v3());
+        assert!(!v2.uses_evmdb());
+        assert!(!v2.skips_trie_tables());
+
+        let v1: StorageSettings = serde_json::from_str(r#"{"storage_v2":false}"#).unwrap();
+        assert_eq!(v1, StorageSettings::v1());
+        assert!(!v1.is_v2());
+        assert!(!v1.storage_v3);
+        assert!(!v1.is_v3());
+        assert!(!v1.uses_evmdb());
+        assert!(!v1.skips_trie_tables());
+    }
+
+    #[test]
+    fn test_storage_settings_v3_serde_roundtrip() {
+        let v3 = StorageSettings::v3();
+        assert!(v3.is_v2());
+        assert!(v3.is_v3());
+        assert!(v3.uses_evmdb());
+        assert!(v3.skips_trie_tables());
+
+        let serialized = serde_json::to_string(&v3).unwrap();
+        let deserialized: StorageSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, v3);
+    }
 }

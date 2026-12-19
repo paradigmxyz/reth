@@ -1,0 +1,60 @@
+[package]
+name = "reth-evmdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "evmdb storage and state-root backend for reth (--storage.v3, zero libmdbx)."
+
+[lints]
+workspace = true
+
+[dependencies]
+# evmdb core engines (zero external crates)
+evmdb-disk.workspace = true
+evmdb-radix.workspace = true
+evmdb-trie.workspace = true
+tempodb-primitives.workspace = true
+tempodb-r3.workspace = true
+
+# reth
+reth-concurrency = { workspace = true, features = ["std"] }
+reth-db = { workspace = true, features = ["mdbx"] }
+reth-db-api.workspace = true
+reth-engine-tree.workspace = true
+reth-errors.workspace = true
+reth-evm = { workspace = true, features = ["std"] }
+reth-execution-types.workspace = true
+reth-primitives-traits = { workspace = true, features = ["reth-codec"] }
+reth-provider.workspace = true
+reth-stages-types.workspace = true
+reth-static-file-types = { workspace = true, features = ["std"] }
+reth-storage-api = { workspace = true, features = ["std", "db-api"] }
+reth-trie.workspace = true
+
+# ethereum
+alloy-consensus.workspace = true
+evm2.workspace = true
+alloy-eip7928.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+
+# misc
+metrics.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+alloy-eips.workspace = true
+reth-db = { workspace = true, features = ["test-utils"] }
+reth-ethereum-primitives = { workspace = true, features = ["reth-codec"] }
+reth-evm-ethereum = { workspace = true, features = ["std"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-trie = { workspace = true, features = ["test-utils"] }
+reth-trie-common.workspace = true
+tempfile.workspace = true

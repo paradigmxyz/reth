@@ -440,6 +440,7 @@ where
                     self.canonical_in_memory_state_writer.set_finalized(finalized.clone());
                     // Update finalized block height metric
                     self.metrics.tree.finalized_block_height.set(finalized.number() as f64);
+                    self.payload_validator.on_finalized(finalized.number());
                 }
             }
             Err(err) => {

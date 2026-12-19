@@ -28,8 +28,9 @@ use reth_evm::{
 };
 use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
-    BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory, HistoryReader,
-    PruneCheckpointReader, StageCheckpointReader, StorageChangeSetReader, StorageSettingsCache,
+    BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
+    FastStateBackend, HistoryReader, PruneCheckpointReader, StageCheckpointReader,
+    StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_overlay::OverlayStateProviderFactory;
 use reth_tasks::Runtime;
@@ -121,6 +122,8 @@ where
     bal_prewarm_pool: OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>,
     /// Number of BAL read-set prewarm workers for this engine.
     bal_prewarm_threads: usize,
+    /// Optional direct on-disk fast state backend (`--storage.v3` / `EvmdbRadixStateProvider`).
+    fast_state: Option<Arc<dyn FastStateBackend>>,
 }
 
 impl<Evm> PayloadProcessor<Evm>
@@ -154,7 +157,19 @@ where
             bal_prewarm_threads: config
                 .bal_prewarm_threads()
                 .map_or(bal_prewarm_pool::DEFAULT_BAL_PREWARM_THREADS, NonZeroUsize::get),
+            fast_state: None,
         }
+    }
+
+    /// Attaches a direct [`FastStateBackend`] for `--storage.v3` batched prewarm and reads.
+    pub fn with_fast_state(mut self, fast_state: Arc<dyn FastStateBackend>) -> Self {
+        self.fast_state = Some(fast_state);
+        self
+    }
+
+    /// Sets or clears the attached [`FastStateBackend`].
+    pub fn set_fast_state(&mut self, fast_state: Option<Arc<dyn FastStateBackend>>) {
+        self.fast_state = fast_state;
     }
 
     /// Returns the dedicated BAL read-set prewarm pool, spawning its blocking worker threads on
@@ -469,6 +484,8 @@ where
             self.evm_config.reuses_prewarm_results())
         .then(|| Arc::new(PrewarmResults::new(env.transaction_count)));
 
+        let fast_state_direct_eligible = self.fast_state.is_some() &&
+            !state_provider_factory.has_in_memory_state(env.parent_hash);
         let executed_tx_index = Arc::new(AtomicUsize::new(0));
         // configure prewarming
         let prewarm_ctx = PrewarmContext {
@@ -487,6 +504,8 @@ where
             disable_bal_parallel_state_root: self.disable_bal_parallel_state_root,
             disable_bal_batch_io: self.disable_bal_batch_io,
             prewarm_results: prewarm_results.clone(),
+            fast_state: self.fast_state.clone(),
+            fast_state_direct_eligible,
         };
 
         let (prewarm_task, to_prewarm_task) =

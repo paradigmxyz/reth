@@ -36,7 +36,8 @@ use reth_stages_types::{PipelineTarget, StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
     BlockBodyIndicesProvider, ChainStateBlockReader, ChainStateBlockWriter, DBProvider,
-    NodePrimitivesProvider, StorageSettings, StorageSettingsCache,
+    FastStateBackend, FastStateProviderFactory, NodePrimitivesProvider, StorageSettings,
+    StorageSettingsCache,
 };
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::OverlayManager;
@@ -104,6 +105,9 @@ pub struct ProviderFactory<N: NodeTypesWithDB> {
     /// Only set for read-only factories. Can be disabled if there is no concurrent read-write
     /// factory writing to the database (e.g as part of a running reth node).
     read_only_sync: Option<Arc<ReadOnlySyncState>>,
+    /// Optional direct on-disk fast state backend (e.g. `EvmdbRadixStateProvider` under
+    /// `--storage.v3`) that bypasses `DbTx`/`DbDupCursorRO` and Reth codecs.
+    fast_state: Arc<RwLock<Option<Arc<dyn FastStateBackend>>>>,
 }
 
 impl<N: NodeTypesForProvider> ProviderFactory<NodeTypesWithDBAdapter<N, DatabaseEnv>> {
@@ -185,6 +189,7 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             database_provider_metrics,
             read_only_sync: None,
+            fast_state: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -348,6 +353,31 @@ impl<N: NodeTypesWithDB> ProviderFactory<N> {
     }
 }
 
+impl<N: NodeTypesWithDB> ProviderFactory<N> {
+    /// Attaches a direct [`FastStateBackend`] (such as `EvmdbRadixStateProvider`) so
+    /// `--storage.v3` reads and writes bypass `DbTx`/`DbDupCursorRO` completely.
+    pub fn with_fast_state(self, fast_state: Arc<dyn FastStateBackend>) -> Self {
+        *self.fast_state.write() = Some(fast_state);
+        self
+    }
+
+    /// Sets or clears the attached [`FastStateBackend`].
+    pub fn set_fast_state(&self, fast_state: Option<Arc<dyn FastStateBackend>>) {
+        *self.fast_state.write() = fast_state;
+    }
+
+    /// Returns the attached [`FastStateBackend`], if any.
+    pub fn fast_state(&self) -> Option<Arc<dyn FastStateBackend>> {
+        self.fast_state.read().clone()
+    }
+}
+
+impl<N: NodeTypesWithDB> FastStateProviderFactory for ProviderFactory<N> {
+    fn fast_state_backend(&self) -> Option<Arc<dyn FastStateBackend>> {
+        self.fast_state()
+    }
+}
+
 impl<N: NodeTypesWithDB> StorageSettingsCache for ProviderFactory<N> {
     fn cached_storage_settings(&self) -> StorageSettings {
         *self.storage_settings.read()
@@ -428,7 +458,8 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             self.database_provider_metrics.clone(),
         )
         .with_staged_import_read_cache()
-        .with_minimum_pruning_distance(self.minimum_pruning_distance))
+        .with_minimum_pruning_distance(self.minimum_pruning_distance)
+        .with_fast_state(self.fast_state()))
     }
 
     /// Returns a provider with a created `DbTxMut` inside, which allows fetching and updating
@@ -452,7 +483,8 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
                 self.database_provider_metrics.clone(),
             )
             .with_reader_txn_tracker(self.db.clone())
-            .with_minimum_pruning_distance(self.minimum_pruning_distance),
+            .with_minimum_pruning_distance(self.minimum_pruning_distance)
+            .with_fast_state(self.fast_state()),
         ))
     }
 
@@ -480,12 +512,22 @@ impl<N: ProviderNodeTypes> ProviderFactory<N> {
             self.database_provider_metrics.clone(),
         )
         .with_reader_txn_tracker(self.db.clone())
-        .with_minimum_pruning_distance(self.minimum_pruning_distance))
+        .with_minimum_pruning_distance(self.minimum_pruning_distance)
+        .with_fast_state(self.fast_state()))
     }
 
     /// State provider for latest block
     #[track_caller]
     pub fn latest(&self) -> ProviderResult<StateProviderBox> {
+        if self.cached_storage_settings().uses_evmdb() &&
+            let Some(fast) = self.fast_state()
+        {
+            trace!(
+                target: "providers::db",
+                "Returning direct FastStateBackend for latest state (bypassing DbTx)"
+            );
+            return Ok(fast.into_state_provider_box())
+        }
         trace!(target: "providers::db", "Returning latest state provider");
         Ok(Box::new(LatestStateProvider::new(self.database_provider_ro()?)))
     }
@@ -1045,6 +1087,7 @@ where
             minimum_pruning_distance,
             database_provider_metrics: _,
             read_only_sync,
+            fast_state,
         } = self;
         f.debug_struct("ProviderFactory")
             .field("db", &db)
@@ -1062,6 +1105,7 @@ where
                 "read_only_sync",
                 &read_only_sync.as_ref().map(|s| s.last_synced_txnid.load(Ordering::Relaxed)),
             )
+            .field("fast_state", &fast_state.read().is_some())
             .finish()
     }
 }
@@ -1082,6 +1126,7 @@ impl<N: NodeTypesWithDB> Clone for ProviderFactory<N> {
             minimum_pruning_distance: self.minimum_pruning_distance,
             database_provider_metrics: self.database_provider_metrics.clone(),
             read_only_sync: self.read_only_sync.clone(),
+            fast_state: self.fast_state.clone(),
         }
     }
 }

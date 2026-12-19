@@ -211,6 +211,14 @@ where
         let data_dir = node_config.datadir();
         let db_path = data_dir.db();
 
+        if node_config.storage_settings().is_v3() {
+            crate::db::migrate_v3::maybe_auto_migrate_v2_to_v3(
+                &data_dir,
+                node_config.chain.as_ref(),
+                node_config.db.database_args(),
+            )?;
+        }
+
         tracing::info!(target: "reth::cli", path = ?db_path, "Opening database");
         let database = init_db(db_path.clone(), self.db.database_args())?
             .with_metrics_if(self.db.metrics_enabled());

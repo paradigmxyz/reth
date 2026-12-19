@@ -288,6 +288,13 @@ impl<D> ChainPath<D> {
         self.data_dir().join("db")
     }
 
+    /// Returns the path to the `evmdb` storage directory for this chain (`--storage.v3`).
+    ///
+    /// `<DIR>/<CHAIN_ID>/evmdb`
+    pub fn evmdb(&self) -> PathBuf {
+        self.data_dir().join("evmdb")
+    }
+
     /// Returns the path to the static files directory for this chain.
     ///
     /// `<DIR>/<CHAIN_ID>/static_files`

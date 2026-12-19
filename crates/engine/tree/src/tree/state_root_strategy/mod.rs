@@ -128,6 +128,26 @@ where
     ) -> ProviderResult<Option<PayloadStateRootHandle>> {
         Ok(None)
     }
+
+    /// Notifies the strategy that `block_hash` at `block_number` has been committed as the new
+    /// canonical head.
+    ///
+    /// Implementations that maintain fork overlays (such as `evmdb-trie`) can promote the block to
+    /// canonical state and prune orphaned sibling forks here. The default implementation is a
+    /// no-op.
+    fn on_canonical_commit(&self, _block_hash: B256, _block_number: u64) {}
+
+    /// Notifies the strategy that the canonical chain has reorganized back to `ancestor_hash`.
+    ///
+    /// Implementations that maintain canonical trie state can roll back to `ancestor_hash` before
+    /// promoting the replacement branch. The default implementation is a no-op.
+    fn on_reorg(&self, _ancestor_hash: B256) {}
+
+    /// Notifies the strategy that `block_number` has been finalized.
+    ///
+    /// Implementations that maintain durable trie checkpoints can flush or advance checkpoints
+    /// here. The default implementation is a no-op.
+    fn on_finalized(&self, _block_number: u64) {}
 }
 
 /// Data available while preparing one payload-builder state-root handle.

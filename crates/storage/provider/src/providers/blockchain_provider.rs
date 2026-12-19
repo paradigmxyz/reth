@@ -31,9 +31,10 @@ use reth_prune_types::{PruneCheckpoint, PruneSegment};
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, NodePrimitivesProvider, RangeEnd, RangeResponse, RangeResult,
-    StateRangeProvider, StateRangeProviderFactory, StateRangeView, StorageChangeSetReader,
-    StorageRangeResult,
+    BlockBodyIndicesProvider, FastStateBackend, FastStateProviderFactory,
+    NodePrimitivesProvider, RangeEnd, RangeResponse, RangeResult, StateRangeProvider,
+    StateRangeProviderFactory, StateRangeView, StorageChangeSetReader, StorageRangeResult,
+    StorageSettingsCache,
 };
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::{OverlayStateProvider, OwnedProvider};
@@ -777,6 +778,12 @@ impl<N: NodeTypesWithDB> ChainSpecProvider for BlockchainProvider<N> {
     }
 }
 
+impl<N: NodeTypesWithDB> FastStateProviderFactory for BlockchainProvider<N> {
+    fn fast_state_backend(&self) -> Option<Arc<dyn FastStateBackend>> {
+        self.database.fast_state()
+    }
+}
+
 impl<N: ProviderNodeTypes> StateProviderFactory for BlockchainProvider<N> {
     type Primitives = N::Primitives;
 
@@ -839,6 +846,18 @@ impl<N: ProviderNodeTypes> StateProviderFactory for BlockchainProvider<N> {
         block_number: BlockNumber,
     ) -> ProviderResult<StateProviderBox> {
         trace!(target: "providers::blockchain", ?block_number, "Getting history by block number");
+        if self.database.cached_storage_settings().uses_evmdb() &&
+            self.canonical_in_memory_state.head_state().is_none() &&
+            let Some(fast) = self.database.fast_state() &&
+            self.database.best_block_number()? == block_number
+        {
+            trace!(
+                target: "providers::blockchain",
+                ?block_number,
+                "Returning direct FastStateBackend for tip history_by_block_number (bypassing DbTx)"
+            );
+            return Ok(fast.into_state_provider_box())
+        }
         let provider = self.consistent_provider()?;
         let hash = provider
             .block_hash(block_number)?

@@ -247,6 +247,7 @@ where
         let executed_block = self.canonical_block_by_hash(new_head_hash)?;
         // Perform the reorg to properly handle the unwind, which also makes the canonical ancestor
         // the canonical head.
+        self.payload_validator.on_reorg(new_head_hash);
         self.canonical_in_memory_state_writer
             .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
@@ -429,6 +430,14 @@ where
             let old_first = old.first().map(|first| first.recovered_block().num_hash());
             trace!(target: "engine::tree", ?new_first, ?old_first, "Reorg detected, new and old first blocks");
 
+            if let Some(ancestor_hash) = new
+                .first()
+                .map(|first| first.recovered_block().parent_hash())
+                .or_else(|| old.first().map(|first| first.recovered_block().parent_hash()))
+            {
+                self.payload_validator.on_reorg(ancestor_hash);
+            }
+
             self.state.set_pending_sparse_trie_prune(false);
             self.update_reorg_metrics(old.len(), old_first);
         }
@@ -437,6 +446,7 @@ where
         // reorg that are missing from it, and makes the tip the canonical head in the same update.
         self.canonical_in_memory_state_writer.update_chain(chain_update);
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
+        self.payload_validator.on_canonical_commit(tip.hash(), tip.number());
         self.payload_validator.on_canonical_head_changed(tip.hash(), &self.state);
 
         // Update metrics based on new tip
