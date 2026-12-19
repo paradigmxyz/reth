@@ -1158,7 +1158,7 @@ where
                     .and_then(|provider| {
                         ExecutionWitnessRecord::new(&db)
                             .with_canonical_codes(codes)
-                            .into_execution_witness_without_headers(
+                            .into_execution_witness_without_headers_and_keys(
                                 &provider,
                                 ExecutionWitnessMode::Canonical,
                             )
