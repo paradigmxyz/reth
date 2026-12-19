@@ -74,7 +74,7 @@ use alloy_eips::{
     },
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -1673,6 +1673,19 @@ pub trait EthPoolTransaction: PoolTransaction {
         blob: &BlobTransactionSidecarVariant,
         settings: &KzgSettings,
     ) -> Result<(), BlobTransactionValidationError>;
+
+    /// Like [`Self::validate_blob`], and also returns every cell of a full EIP-7594 sidecar if
+    /// they were computed, so the blob store can serve them without computing them again.
+    ///
+    /// Defaults to [`Self::validate_blob`] with no cells. A type that overrides
+    /// [`Self::validate_blob`] must override this too to keep the cells.
+    fn validate_blob_with_cells(
+        &self,
+        blob: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        self.validate_blob(blob, settings).map(|()| None)
+    }
 }
 
 /// The default [`PoolTransaction`] for the [Pool](crate::Pool) for Ethereum.
@@ -2051,6 +2064,19 @@ impl EthPoolTransaction for EthPooledTransaction {
         match self.transaction.inner().as_eip4844() {
             Some(tx) => tx.tx().validate_blob(sidecar, settings),
             _ => Err(BlobTransactionValidationError::NotBlobTransaction(self.ty())),
+        }
+    }
+
+    fn validate_blob_with_cells(
+        &self,
+        sidecar: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        match (self.transaction.inner().as_eip4844(), sidecar.as_eip7594()) {
+            (Some(tx), Some(full)) => {
+                full.validate_and_compute_cells(&tx.tx().blob_versioned_hashes, settings).map(Some)
+            }
+            _ => self.validate_blob(sidecar, settings).map(|()| None),
         }
     }
 }

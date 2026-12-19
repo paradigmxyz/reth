@@ -5,7 +5,7 @@ use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
         blob_data_cells, BlobCellMask, BlobTransactionSidecarEip7594,
-        BlobTransactionSidecarVariant, Cell,
+        BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB,
     },
 };
 use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
@@ -109,6 +109,8 @@ pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
     availability: BlobCellAvailability,
     cells: Option<Arc<BlobTransactionCellSidecar>>,
+    // Every cell of the full sidecar, computed by validation, so the store can serve them.
+    computed_cells: Option<Arc<[Cell]>>,
 }
 
 impl PooledBlobSidecar {
@@ -117,7 +119,7 @@ impl PooledBlobSidecar {
         sidecar: BlobTransactionSidecarVariant,
         availability: BlobCellAvailability,
     ) -> Self {
-        Self { sidecar, availability, cells: None }
+        Self { sidecar, availability, cells: None, computed_cells: None }
     }
 
     /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
@@ -127,6 +129,7 @@ impl PooledBlobSidecar {
             sidecar: cells.without_blobs().into(),
             availability: BlobCellAvailability::new(cells.mask()),
             cells: Some(Arc::new(cells)),
+            computed_cells: None,
         }
     }
 
@@ -164,6 +167,25 @@ impl PooledBlobSidecar {
     pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
         self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
         self.cells = None;
+    }
+
+    /// Creates a full sidecar with every cell its validation computed, as the validator passes it
+    /// to the blob store.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_computed_cells(sidecar: BlobTransactionSidecarEip7594, cells: Vec<Cell>) -> Self {
+        let mut pooled = Self::from(BlobTransactionSidecarVariant::Eip7594(sidecar));
+        pooled.set_computed_cells(cells);
+        pooled
+    }
+
+    // Keeps every cell of the full sidecar, as computed by its validation.
+    pub(crate) fn set_computed_cells(&mut self, cells: Vec<Cell>) {
+        self.computed_cells = Some(cells.into());
+    }
+
+    // Takes the cells set by `set_computed_cells` out, leaving none.
+    pub(crate) const fn take_computed_cells(&mut self) -> Option<Arc<[Cell]>> {
+        self.computed_cells.take()
     }
 }
 
@@ -616,22 +638,84 @@ impl ComputedCells {
                     .compute_cells()
                     .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                     .into();
-                let cache = &mut *self.cache.lock();
-                // A concurrent request may have computed them first. Empty cells add no size, so
-                // caching them would escape the eviction.
-                if !cells.is_empty() && !cache.cells.contains(&tx) {
-                    cache.size += size_of_val(&*cells);
-                    cache.cells.insert(tx, Arc::clone(&cells));
-                    while cache.size > self.max_size &&
-                        let Some((_, evicted)) = cache.cells.pop_oldest()
-                    {
-                        cache.size -= size_of_val(&*evicted);
-                    }
-                }
+                self.insert(tx, Arc::clone(&cells));
                 cells
             }
         };
         Ok(cell_mask.matching_cells_from_computed_cells(&cells))
+    }
+
+    /// Returns the cells and proofs of the blobs of `sidecar` matching `versioned_hashes`, by
+    /// index in `versioned_hashes`. Parity cells come from the cached cells of `tx`. Without them
+    /// only the matched blobs are computed, outside the budget and uncached, so only trusted
+    /// callers such as the engine API use this.
+    pub(crate) fn match_versioned_hashes(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        versioned_hashes: &[B256],
+        cell_mask: BlobCellMask,
+    ) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
+        let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+        // The stores ask every sidecar they hold, and reading the cache would promote them all.
+        if !versioned_hashes.iter().any(|requested| hashes.contains(requested)) {
+            return Ok(Vec::new())
+        }
+        let cached = if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
+            None
+        } else {
+            self.cache.lock().cells.get(&tx).cloned()
+        };
+        let Some(cells) = cached else {
+            return Ok(sidecar
+                .match_versioned_hashes_cells(versioned_hashes, cell_mask)
+                .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                .collect())
+        };
+        // A blob without all of its cells or proofs is skipped, as alloy does.
+        Ok(versioned_hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, requested)| {
+                let blob = hashes.iter().position(|hash| hash == requested)?;
+                let range = blob * CELLS_PER_EXT_BLOB..(blob + 1) * CELLS_PER_EXT_BLOB;
+                let cells = cells.get(range.clone())?;
+                let proofs = sidecar.cell_proofs.get(range)?;
+                let found = BlobCellsAndProofsV1 {
+                    blob_cells: cell_mask.selected_indices().map(|i| Some(cells[i])).collect(),
+                    proofs: cell_mask.selected_indices().map(|i| Some(proofs[i])).collect(),
+                };
+                Some((idx, found))
+            })
+            .collect())
+    }
+
+    /// Caches the cells validation computed for `tx`, if any, and returns the sidecar to store.
+    pub(crate) fn insert_pooled(
+        &self,
+        tx: TxHash,
+        mut pooled: PooledBlobSidecar,
+    ) -> BlobTransactionSidecarVariant {
+        if let Some(cells) = pooled.take_computed_cells() {
+            self.insert(tx, cells);
+        }
+        pooled.into_sidecar()
+    }
+
+    /// Caches every cell of `tx`.
+    pub(crate) fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
+        let cache = &mut *self.cache.lock();
+        // A concurrent request may have computed them first. Empty cells add no size, so caching
+        // them would escape the eviction.
+        if !cells.is_empty() && !cache.cells.contains(&tx) {
+            cache.size += size_of_val(&*cells);
+            cache.cells.insert(tx, cells);
+            while cache.size > self.max_size &&
+                let Some((_, evicted)) = cache.cells.pop_oldest()
+            {
+                cache.size -= size_of_val(&*evicted);
+            }
+        }
     }
 
     /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
@@ -857,6 +941,41 @@ mod tests {
         let cache = computed.cache.lock();
         assert!(cache.cells.is_empty());
         assert_eq!(cache.size, 0);
+    }
+
+    #[reth_concurrency::test]
+    fn computed_cells_skip_blobs_without_every_proof() {
+        let (full, all) = fixture();
+        let computed = ComputedCells::default();
+        let tx = B256::random();
+        computed.insert(tx, all.cells().into());
+        // The second blob lacks its last proof, so only the first is served.
+        let mut short = full.clone();
+        short.cell_proofs.pop();
+        let hashes = short.versioned_hashes().collect::<Vec<_>>();
+        let parity = BlobCellMask::from_bits(1 << 100);
+        let found = computed.match_versioned_hashes(tx, &short, &hashes, parity).unwrap();
+        assert_eq!(found.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[reth_concurrency::test]
+    fn computed_cells_unmatched_sidecars_keep_eviction_order() {
+        let (full, all) = fixture();
+        let computed =
+            ComputedCells { max_size: 2 * size_of_val(all.cells()), ..Default::default() };
+        let (oldest, newer, newest) = (B256::random(), B256::random(), B256::random());
+        computed.insert(oldest, all.cells().into());
+        computed.insert(newer, all.cells().into());
+        // A request matching none of its blobs leaves the oldest entry first to be evicted.
+        let parity = BlobCellMask::from_bits(1 << 100);
+        assert!(computed
+            .match_versioned_hashes(oldest, full, &[B256::ZERO], parity)
+            .unwrap()
+            .is_empty());
+        computed.insert(newest, all.cells().into());
+        let cache = computed.cache.lock();
+        assert!(!cache.cells.contains(&oldest));
+        assert!(cache.cells.contains(&newer));
     }
 
     #[reth_concurrency::test]

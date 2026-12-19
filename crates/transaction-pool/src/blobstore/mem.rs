@@ -33,7 +33,7 @@ impl InMemoryBlobStore {
         }
         let mut missing_count = result.len();
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (_, blob_sidecar) in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -82,12 +82,14 @@ impl InMemoryBlobStore {
         }
         let mut missing_count = result.len();
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (tx, blob_sidecar) in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                {
+                for (hash_idx, match_result) in self.inner.computed.match_versioned_hashes(
+                    tx,
+                    blob_sidecar,
+                    versioned_hashes,
+                    cell_mask,
+                )? {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
                         missing_count -= 1;
@@ -130,7 +132,7 @@ struct InMemoryBlobStoreInner {
 }
 
 type BlobStoreSnapshot =
-    (Vec<Arc<BlobTransactionSidecarVariant>>, Vec<(B256, Arc<BlobTransactionCellSidecar>)>);
+    (Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, Vec<(B256, Arc<BlobTransactionCellSidecar>)>);
 
 impl InMemoryBlobStoreInner {
     // Returns the sidecar of `tx`, rebuilding it from cells if needed.
@@ -149,7 +151,7 @@ impl InMemoryBlobStoreInner {
     // Holds `store` while reading `cells`, so a promotion between the two maps is not missed.
     fn snapshot(&self) -> BlobStoreSnapshot {
         let store = self.store.read();
-        let sidecars = store.values().cloned().collect();
+        let sidecars = store.iter().map(|(tx, sidecar)| (*tx, Arc::clone(sidecar))).collect();
         let cells = self.cells.read().iter().map(|(tx, cells)| (*tx, Arc::clone(cells))).collect();
         (sidecars, cells)
     }
@@ -173,11 +175,12 @@ impl PartialEq for InMemoryBlobStoreInner {
 
 impl BlobStore for InMemoryBlobStore {
     fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+        let data = self.inner.computed.insert_pooled(tx, data);
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = self.inner.remove_cells(&mut cells, &tx);
         self.inner.size_tracker.sub_size(sub);
-        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data.into_sidecar()));
+        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data));
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
     }
@@ -186,13 +189,17 @@ impl BlobStore for InMemoryBlobStore {
         if txs.is_empty() {
             return Ok(())
         }
+        let txs = txs
+            .into_iter()
+            .map(|(tx, data)| (tx, self.inner.computed.insert_pooled(tx, data)))
+            .collect::<Vec<_>>();
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let mut total_add = 0;
         let mut total_sub = 0;
         for (tx, data) in txs {
             total_sub += self.inner.remove_cells(&mut cells, &tx);
-            let add = insert_size(&mut store, tx, data.into_sidecar());
+            let add = insert_size(&mut store, tx, data);
             total_add += add;
         }
         self.inner.size_tracker.sub_size(total_sub);
@@ -362,7 +369,7 @@ impl BlobStore for InMemoryBlobStore {
             return Ok(result)
         }
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (_, blob_sidecar) in blob_sidecars {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -543,6 +550,27 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs.len(), 2);
         assert!(cells_and_proofs.blob_cells.iter().all(Option::is_some));
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
+
+        // Parity columns are served as alloy computes them, from the cells kept by validation if
+        // the store has them. Without them, nothing is cached.
+        let (full, all) = fixture();
+        let cell_mask = BlobCellMask::from_bits(1 | 1 << 100 | 1 << 127);
+        let mut request = full.versioned_hashes().collect::<Vec<_>>();
+        request.reverse();
+        let mut expected = vec![None; request.len()];
+        for (idx, found) in full.match_versioned_hashes_cells(&request, cell_mask).unwrap() {
+            expected[idx] = Some(found);
+        }
+        let plain = B256::random();
+        store.insert(plain, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
+        assert!(!store.inner.computed.cache.lock().cells.contains(&plain));
+
+        let tx = B256::random();
+        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
+        store.insert(tx, pooled).unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
     }
 
     #[reth_concurrency::test]
