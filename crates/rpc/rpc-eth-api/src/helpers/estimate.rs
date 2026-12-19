@@ -296,9 +296,7 @@ pub trait EstimateCall: Call {
                 .acquire_owned_blocking_io()
                 .await
                 .map_err(|_| EthApiError::InternalEthError)?;
-            let (evm_env, at) = self.evm_env_at(at).await?;
-
-            self.spawn_blocking_io_with_state(at, move |this, state| {
+            self.spawn_blocking_io_with_state_and_env(at, move |this, state, evm_env| {
                 let _permit = permit;
                 EstimateCall::estimate_gas_with(
                     &this,
