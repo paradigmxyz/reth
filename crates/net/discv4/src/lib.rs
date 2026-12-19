@@ -2101,6 +2101,14 @@ impl Discv4Service {
                     IngressEvent::BadPacket(from, err, data) => {
                         trace!(target: "discv4", ?from, %err, packet=?hex::encode(&data), "bad packet");
                     }
+                    IngressEvent::Packet(remote_addr, Packet { msg, node_id, .. })
+                        if self
+                            .config
+                            .ban_list
+                            .is_banned(&node_id, &remote_addr.ip().to_canonical()) =>
+                    {
+                        trace!(target: "discv4", r#type=?msg.msg_type(), from=?remote_addr, "dropped packet from banned peer");
+                    }
                     IngressEvent::Packet(remote_addr, Packet { msg, node_id, hash }) => {
                         trace!(target: "discv4", r#type=?msg.msg_type(), from=?remote_addr,"received packet");
                         let event = match msg {
@@ -4789,5 +4797,24 @@ mod tests {
         service.on_ping(ping, record.udp_addr(), record.id, B256::random());
         assert_eq!(service.on_entry(record.id, |entry| entry.record.tcp_port), Some(9));
         assert!(!matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(_))));
+    }
+
+    #[reth_concurrency::test]
+    async fn banned_node_packets_are_dropped() {
+        let config = Discv4Config::builder().external_ip_resolver(None).build();
+        let (_discv4, mut service_1) = create_discv4_with_config(config.clone()).await;
+        let (_discv4, mut service_2) = create_discv4_with_config(config).await;
+        service_2.ban_node(*service_1.local_peer_id());
+
+        service_1.add_node(service_2.local_node_record);
+
+        // The ping is dropped, so it's neither handled nor does it insert its sender.
+        let polled = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| service_2.poll(cx)),
+        )
+        .await;
+        assert!(polled.is_err());
+        assert_eq!(service_2.on_entry(*service_1.local_peer_id(), |_| ()), None);
     }
 }
