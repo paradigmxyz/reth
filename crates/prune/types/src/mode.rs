@@ -61,7 +61,7 @@ impl PruneMode {
             Self::Full => None, // Nothing to prune yet
             Self::Distance(distance) if *distance > tip => None, // Nothing to prune yet
             Self::Distance(distance) if *distance >= min_blocks => Some((tip - distance, *self)),
-            Self::Before(n) if *n == tip + 1 && purpose.is_static_file() => Some((tip, *self)),
+            Self::Before(n) if purpose.is_static_file() && tip.checked_add(1) == Some(*n) => Some((tip, *self)),
             Self::Before(n) if *n == 0 || *n > tip => None,
             Self::Before(n) => (tip - n >= min_blocks).then(|| (*n - 1, *self)),
             _ => return Err(PruneSegmentError::Configuration(segment)),
@@ -234,5 +234,18 @@ mod tests {
                 d: None
             })
         );
+    }
+
+    #[test]
+    fn test_prune_target_block_tip_u64_max_before() {
+        let mode = PruneMode::Before(0);
+        let result =
+            mode.prune_target_block(u64::MAX, PruneSegment::Headers, PrunePurpose::StaticFile);
+        assert_eq!(result, Ok(None));
+
+        let mode_one = PruneMode::Before(1);
+        let result_one =
+            mode_one.prune_target_block(u64::MAX, PruneSegment::Headers, PrunePurpose::StaticFile);
+        assert_eq!(result_one, Ok(Some((0, mode_one))));
     }
 }
