@@ -44,7 +44,7 @@ impl BanList {
     ) -> Self {
         Self::new_with_timeout(
             banned_peers.into_iter().map(|peer| (peer, None)).collect(),
-            banned_ips.into_iter().map(|ip| (ip, None)).collect(),
+            banned_ips.into_iter().map(|ip| (ip.to_canonical(), None)).collect(),
         )
     }
 
@@ -104,7 +104,7 @@ impl BanList {
     /// checks the ban list to see if it contains the given ip
     #[inline]
     pub fn is_banned_ip(&self, ip: &IpAddr) -> bool {
-        self.banned_ips.contains_key(ip)
+        self.banned_ips.contains_key(&ip.to_canonical())
     }
 
     /// checks the ban list to see if it contains the given peer
@@ -115,7 +115,7 @@ impl BanList {
 
     /// Unbans the ip address
     pub fn unban_ip(&mut self, ip: &IpAddr) {
-        self.banned_ips.remove(ip);
+        self.banned_ips.remove(&ip.to_canonical());
     }
 
     /// Unbans the peer
@@ -165,6 +165,8 @@ impl BanList {
     /// This does not ban non-global IPs.
     /// An existing ban is only extended; indefinite bans remain indefinite.
     pub fn ban_ip_with(&mut self, ip: IpAddr, until: Option<Instant>) {
+        // IPv4-mapped IPv6 addresses are stored as IPv4 so both forms match one ban.
+        let ip = ip.to_canonical();
         if is_global(&ip) {
             self.banned_ips
                 .entry(ip)
@@ -182,6 +184,7 @@ fn extend_ban(current: &mut Option<Instant>, until: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
@@ -202,6 +205,13 @@ mod tests {
         banlist.ban_ip(ip);
         assert!(banlist.is_banned_ip(&ip));
         banlist.unban_ip(&ip);
+        assert!(!banlist.is_banned_ip(&ip));
+
+        let mapped = IpAddr::from(Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped());
+        banlist.ban_ip(mapped);
+        assert!(banlist.is_banned_ip(&ip));
+        assert!(banlist.is_banned_ip(&mapped));
+        banlist.unban_ip(&mapped);
         assert!(!banlist.is_banned_ip(&ip));
     }
 

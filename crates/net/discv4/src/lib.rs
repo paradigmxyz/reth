@@ -2102,10 +2102,7 @@ impl Discv4Service {
                         trace!(target: "discv4", ?from, %err, packet=?hex::encode(&data), "bad packet");
                     }
                     IngressEvent::Packet(remote_addr, Packet { msg, node_id, .. })
-                        if self
-                            .config
-                            .ban_list
-                            .is_banned(&node_id, &remote_addr.ip().to_canonical()) =>
+                        if self.config.ban_list.is_banned(&node_id, &remote_addr.ip()) =>
                     {
                         trace!(target: "discv4", r#type=?msg.msg_type(), from=?remote_addr, "dropped packet from banned peer");
                     }
