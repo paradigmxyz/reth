@@ -4,7 +4,7 @@
 use crate::broadcast::{decode_list_with_memory_budget, decode_list_with_memory_budget_by};
 use alloc::vec::Vec;
 use alloy_consensus::{
-    constants::EIP4844_TX_TYPE_ID,
+    constants::{EIP4844_TX_TYPE_ID, EIP8141_TX_TYPE_ID},
     transaction::{PooledTransaction, TxHashRef},
 };
 use alloy_eips::eip7594::EIP_7594_WRAPPER_VERSION;
@@ -89,9 +89,8 @@ impl<T: Decodable + InMemorySize> PooledTransactions<T> {
 
     /// Decodes an eth/72 response like [`Self::decode_with_memory_budget`].
     ///
-    /// eth/72 peers fetch blobs with `GetCells`, so type 3 transactions must carry an EIP-7594
-    /// sidecar with an empty blob list, see [EIP-8070]. Returns an error for any other type 3
-    /// transaction.
+    /// eth/72 peers fetch blobs with `GetCells`, so blob transactions must carry an EIP-7594
+    /// sidecar with an empty blob list, see [EIP-8070]. Rejects wrappers carrying full blobs.
     ///
     /// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
     pub fn decode_eth72_with_memory_budget(
@@ -142,15 +141,23 @@ impl<T> Default for PooledTransactions<T> {
 
 /// Returns whether the network encoding of a pooled transaction fits eth/72.
 ///
-/// Type 3 transactions are `type || rlp([tx_payload_body, wrapper_version, blobs, commitments,
+/// Blob transactions are `type || rlp([tx_payload_body, wrapper_version, blobs, commitments,
 /// cell_proofs])`, so the EIP-7594 wrapper version and an empty blob list must follow the
-/// transaction body. Other transaction types always fit.
+/// transaction body. Plain transactions without a wrapper always fit.
 fn is_eth72_pooled_transaction(mut buf: &[u8]) -> alloy_rlp::Result<bool> {
     let envelope = Header::decode(&mut buf)?;
-    if envelope.list || buf.first() != Some(&EIP4844_TX_TYPE_ID) {
+    if envelope.list ||
+        !matches!(buf.first().copied(), Some(EIP4844_TX_TYPE_ID | EIP8141_TX_TYPE_ID))
+    {
         return Ok(true)
     }
     let mut fields = Header::decode_bytes(&mut &buf[1..], true)?;
+    // An unwrapped frame payload starts with its scalar chain ID, not a transaction body list.
+    if buf.first() == Some(&EIP8141_TX_TYPE_ID) &&
+        fields.first().is_none_or(|byte| *byte < alloy_rlp::EMPTY_LIST_CODE)
+    {
+        return Ok(true)
+    }
     // Skip the transaction body.
     Header::decode_bytes(&mut fields, true)?;
     Ok(fields.starts_with(&[EIP_7594_WRAPPER_VERSION, EMPTY_LIST_CODE]))
@@ -160,8 +167,8 @@ fn is_eth72_pooled_transaction(mut buf: &[u8]) -> alloy_rlp::Result<bool> {
 mod tests {
     use crate::{message::RequestPair, GetPooledTransactions, PooledTransactions};
     use alloy_consensus::{
-        transaction::PooledTransaction, SignableTransaction, TxEip1559, TxEip4844,
-        TxEip4844WithSidecar, TxLegacy,
+        transaction::{PooledTransaction, TxEip8141WithSidecar},
+        SignableTransaction, TxEip1559, TxEip4844, TxEip4844WithSidecar, TxEip8141, TxLegacy,
     };
     use alloy_eips::{
         eip4844::{Blob, BlobTransactionSidecar, Bytes48},
@@ -633,16 +640,29 @@ mod tests {
                 .into_signed(Signature::test_signature()),
             )
         };
-        let full = blob_tx(
-            BlobTransactionSidecarEip7594::new(
-                vec![Blob::repeat_byte(1)],
-                vec![Bytes48::repeat_byte(2)],
-                vec![Bytes48::repeat_byte(3); 128],
-            )
-            .into(),
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); 128],
         );
+        let full = blob_tx(sidecar.clone().into());
         let mut without_blobs = full.clone();
         without_blobs.clear_eip7594_blobs();
+        let full_frame = PooledTransactionVariant::from(TxEip8141WithSidecar::new(
+            TxEip8141 {
+                frames: vec![Default::default()],
+                blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+                ..Default::default()
+            },
+            sidecar,
+        ));
+        let mut frame_without_blobs = full_frame.clone();
+        frame_without_blobs.clear_eip7594_blobs();
+        let plain_frame = PooledTransactionVariant::try_from(TxEip8141 {
+            frames: vec![Default::default()],
+            ..Default::default()
+        })
+        .unwrap();
         // Legacy sidecars have no cell proofs, so eth/72 can't carry them, even without blobs.
         let legacy = blob_tx(
             BlobTransactionSidecar::new(Vec::new(), vec![Bytes48::repeat_byte(2)], Vec::new())
@@ -657,9 +677,12 @@ mod tests {
 
         for (tx, fits_eth72) in [
             (without_blobs, true),
+            (frame_without_blobs, true),
+            (plain_frame, true),
             (eip1559, true),
             (legacy_tx, true),
             (full, false),
+            (full_frame, false),
             (legacy, false),
         ] {
             let response = PooledTransactions(vec![tx]);

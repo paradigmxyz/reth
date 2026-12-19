@@ -27,9 +27,8 @@ async fn debug_trace_call_matches_geth_prestate_snapshot() -> Result<()> {
     genesis.coinbase = address!("0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5");
 
     let expected_frame = expected_snapshot_frame()?;
-    let prestate_mode = match &expected_frame {
-        PreStateFrame::Default(mode) => mode.clone(),
-        _ => return Err(eyre!("snapshot must contain default prestate frame")),
+    let PreStateFrame::Default(prestate_mode) = &expected_frame else {
+        return Err(eyre!("snapshot must contain default prestate frame"))
     };
 
     genesis.alloc.extend(
@@ -98,12 +97,7 @@ fn expected_snapshot_frame() -> Result<PreStateFrame> {
     }
 
     let snapshot: Snapshot = serde_json::from_str(PRESTATE_SNAPSHOT)?;
-    let mut frame: PreStateFrame = serde_json::from_value(snapshot.result)?;
-    // The prestate tracer does not report `codeHash` yet, so ignore Geth's values.
-    if let PreStateFrame::Default(mode) = &mut frame {
-        mode.0.values_mut().for_each(|state| state.code_hash = None);
-    }
-    Ok(frame)
+    Ok(serde_json::from_value(snapshot.result)?)
 }
 
 fn account_state_to_genesis(value: AccountState) -> GenesisAccount {

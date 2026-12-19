@@ -5,18 +5,13 @@ cd hivetests/
 
 sim="${1}"
 limit="${2}"
-# Use lower parallelism for eels tests to avoid OOM-killing the runner
-parallelism=16
-if [[ "${sim}" == *"eels"* ]]; then
-    parallelism=4
-fi
 
 run_hive() {
     hive \
   --sim "${sim}" \
   --sim.limit "${limit}" \
   --sim.limit.exact=false \
-  --sim.parallelism "${parallelism}" \
+  --sim.parallelism 4 \
   --client reth \
   2>&1 | tee /tmp/log || true
 }

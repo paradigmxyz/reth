@@ -64,10 +64,8 @@ pub trait PayloadTypes: Send + Sync + Unpin + core::fmt::Debug + Clone + 'static
 /// * If V4, this ensures that the payload timestamp is within the Prague timestamp, and within the
 ///   Amsterdam timestamp for `engine_forkchoiceUpdatedV4` payload attributes.
 /// * If V5, this ensures that the payload timestamp is within the Osaka timestamp, within the
-///   Amsterdam timestamp for `engine_newPayloadV5` payloads, and within the Bogota timestamp for
-///   `engine_forkchoiceUpdatedV5` payload attributes.
-/// * If V6, this ensures that the payload timestamp is within the Amsterdam timestamp, and within
-///   the Bogota timestamp for `engine_newPayloadV6` payloads.
+///   Amsterdam timestamp for `engine_newPayloadV5` payloads.
+/// * If V6, this ensures that the payload timestamp is within the Amsterdam timestamp.
 ///
 /// Additionally, it ensures that `engine_getPayloadV4` is not used for an Osaka payload and that
 /// staggered endpoint upgrades reject the next fork once a newer method version is required.
@@ -228,57 +226,12 @@ pub fn validate_payload_timestamp(
         return Err(EngineObjectValidationError::UnsupportedFork)
     }
 
-    let is_bogota = chain_spec.is_bogota_active_at_timestamp(timestamp);
-
-    // Staggered endpoint upgrades must reject Bogota payloads until the Bogota-specific method
-    // version is used.
-    //
-    // From the Engine API spec:
-    // <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#update-the-methods-of-previous-forks>
-    //
-    // For `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4`:
-    //
-    // 1. Client software MUST return -38005: Unsupported fork error if the timestamp of payload is
-    //    greater than or equal to the Bogota activation timestamp.
-    if is_bogota &&
-        matches!(
-            (version, kind),
-            (EngineApiMessageVersion::V4, MessageValidationKind::PayloadAttributes) |
-                (EngineApiMessageVersion::V5, MessageValidationKind::Payload)
-        )
-    {
-        return Err(EngineObjectValidationError::UnsupportedFork)
-    }
-
-    if !is_bogota &&
-        matches!(
-            (version, kind),
-            (EngineApiMessageVersion::V5, MessageValidationKind::PayloadAttributes) |
-                (EngineApiMessageVersion::V6, MessageValidationKind::Payload)
-        )
-    {
-        // From the Engine API spec:
-        // <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md>
-        //
-        // For `engine_newPayloadV6`:
-        //
-        // 1. Client software MUST return -38005: Unsupported fork error if the timestamp of the
-        //    payload does not fall within the time frame of the Bogota fork.
-        //
-        // For `engine_forkchoiceUpdatedV5`:
-        //
-        // 2. Client software MUST return -38005: Unsupported fork error if the payloadAttributes is
-        //    set and the payloadAttributes.timestamp does not fall within the time frame of the
-        //    Bogota fork.
-        return Err(EngineObjectValidationError::UnsupportedFork)
-    }
-
     Ok(())
 }
 
 /// Validates the presence of the `block access list` field for the engine method version.
 ///
-/// `engine_newPayloadV5` and `engine_newPayloadV6` take an `ExecutionPayloadV4`, so the field must
+/// `engine_newPayloadV5` and `engine_getPayloadV6` use an `ExecutionPayloadV4`, so the field must
 /// be [Some]; every other method must leave it [None]. Presence does not depend on the payload
 /// timestamp, so a well-formed payload outside the method's fork reaches the fork check in
 /// [`validate_payload_timestamp`] and fails with `-38005: Unsupported fork`.
@@ -323,11 +276,10 @@ pub fn validate_block_access_list_presence(
 
 /// Validates the presence of the `slot number` field for the engine method version.
 ///
-/// `engine_newPayloadV5`, `engine_newPayloadV6`, `engine_forkchoiceUpdatedV4` and
-/// `engine_forkchoiceUpdatedV5` carry the field, so it must be [Some] for them; every other method
-/// must leave it [None]. Presence does not depend on the payload timestamp, so a well-formed
-/// request outside the method's fork reaches the fork check in [`validate_payload_timestamp`] and
-/// fails with `-38005: Unsupported fork`.
+/// `engine_newPayloadV5`, `engine_forkchoiceUpdatedV4` and `engine_getPayloadV6` carry the field,
+/// so it must be [Some] for them; every other method must leave it [None]. Presence does not depend
+/// on the payload timestamp, so a well-formed request outside the method's fork reaches the fork
+/// check in [`validate_payload_timestamp`] and fails with `-38005: Unsupported fork`.
 pub fn validate_slot_number_presence(
     version: EngineApiMessageVersion,
     message_validation_kind: MessageValidationKind,
@@ -354,10 +306,7 @@ pub fn validate_slot_number_presence(
         }
 
         EngineApiMessageVersion::V5 => {
-            if matches!(
-                message_validation_kind,
-                MessageValidationKind::Payload | MessageValidationKind::PayloadAttributes
-            ) {
+            if message_validation_kind == MessageValidationKind::Payload {
                 if !has_slot_number {
                     return Err(message_validation_kind
                         .to_error(VersionSpecificValidationError::NoSlotNumberPostAmsterdam))
@@ -381,16 +330,15 @@ pub fn validate_slot_number_presence(
 
 /// Validates the presence of the `target gas limit` field in payload attributes.
 ///
-/// The attributes of `engine_forkchoiceUpdatedV4` and `engine_forkchoiceUpdatedV5` include the
-/// field, so it must be [Some] for them. A missing field is a structural error and fails with
-/// `-38003: Invalid payload attributes`.
+/// The attributes of `engine_forkchoiceUpdatedV4` include the field, so it must be [Some] for them.
+/// A missing field is a structural error and fails with `-38003: Invalid payload attributes`.
 pub fn validate_target_gas_limit_presence(
     version: EngineApiMessageVersion,
     message_validation_kind: MessageValidationKind,
     has_target_gas_limit: bool,
 ) -> Result<(), EngineObjectValidationError> {
     if message_validation_kind == MessageValidationKind::PayloadAttributes &&
-        matches!(version, EngineApiMessageVersion::V4 | EngineApiMessageVersion::V5) &&
+        version.is_v4() &&
         !has_target_gas_limit
     {
         return Err(message_validation_kind
@@ -885,91 +833,22 @@ mod tests {
     }
 
     #[test]
-    fn validate_bogota_fork_timeframe() {
-        // Amsterdam active, Bogota not scheduled: the Bogota-specific methods must reject
-        let chain_spec = ChainSpecBuilder::mainnet().amsterdam_activated().build();
+    fn validate_amsterdam_methods_after_bogota() {
+        let chain_spec =
+            ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(1).build();
 
-        // `engine_newPayloadV6` requires a Bogota timestamp
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V6,
-            0,
-            MessageValidationKind::Payload,
-        );
-        assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
-
-        // `engine_forkchoiceUpdatedV5` requires Bogota payload attributes
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V5,
-            0,
-            MessageValidationKind::PayloadAttributes,
-        );
-        assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
-
-        // the Amsterdam methods remain valid pre-Bogota
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V5,
-            0,
-            MessageValidationKind::Payload,
-        );
-        assert_matches!(res, Ok(()));
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V4,
-            0,
-            MessageValidationKind::PayloadAttributes,
-        );
-        assert_matches!(res, Ok(()));
-    }
-
-    #[test]
-    fn validate_bogota_staggered_version_restrictions() {
-        let chain_spec = ChainSpecBuilder::mainnet().bogota_activated().build();
-
-        // `engine_newPayloadV5` must reject Bogota payloads
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V5,
-            0,
-            MessageValidationKind::Payload,
-        );
-        assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
-
-        // `engine_forkchoiceUpdatedV4` must reject Bogota payload attributes
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V4,
-            0,
-            MessageValidationKind::PayloadAttributes,
-        );
-        assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
-
-        // the Bogota-specific methods are accepted
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V6,
-            0,
-            MessageValidationKind::Payload,
-        );
-        assert_matches!(res, Ok(()));
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V5,
-            0,
-            MessageValidationKind::PayloadAttributes,
-        );
-        assert_matches!(res, Ok(()));
-
-        // Bogota defines no new getPayload version, `engine_getPayloadV6` remains valid
-        let res = validate_payload_timestamp(
-            &chain_spec,
-            EngineApiMessageVersion::V6,
-            0,
-            MessageValidationKind::GetPayload,
-        );
-        assert_matches!(res, Ok(()));
+        for timestamp in [0, 1, 2] {
+            for (version, kind) in [
+                (EngineApiMessageVersion::V5, MessageValidationKind::Payload),
+                (EngineApiMessageVersion::V4, MessageValidationKind::PayloadAttributes),
+                (EngineApiMessageVersion::V6, MessageValidationKind::GetPayload),
+            ] {
+                assert_matches!(
+                    validate_payload_timestamp(&chain_spec, version, timestamp, kind),
+                    Ok(())
+                );
+            }
+        }
     }
 
     #[test]
@@ -981,26 +860,16 @@ mod tests {
         );
         assert_matches!(res, Ok(()));
 
-        let res = validate_slot_number_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            true,
-        );
-        assert_matches!(res, Ok(()));
+        for (version, kind) in [
+            (EngineApiMessageVersion::V5, MessageValidationKind::Payload),
+            (EngineApiMessageVersion::V6, MessageValidationKind::GetPayload),
+        ] {
+            let res = validate_slot_number_presence(version, kind, true);
+            assert_matches!(res, Ok(()));
 
-        let res = validate_slot_number_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::PayloadAttributes,
-            true,
-        );
-        assert_matches!(res, Ok(()));
-
-        let res = validate_block_access_list_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            true,
-        );
-        assert_matches!(res, Ok(()));
+            let res = validate_block_access_list_presence(version, kind, true);
+            assert_matches!(res, Ok(()));
+        }
     }
 
     #[test]
@@ -1070,39 +939,25 @@ mod tests {
         assert_matches!(res, Ok(()));
 
         // Missing fields are structural errors.
-        let res = validate_block_access_list_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            false,
-        );
-        assert_matches!(
-            res,
-            Err(EngineObjectValidationError::Payload(
-                VersionSpecificValidationError::NoBlockAccessListPostAmsterdam
-            ))
-        );
-        let res = validate_block_access_list_presence(
-            EngineApiMessageVersion::V6,
-            MessageValidationKind::Payload,
-            false,
-        );
-        assert_matches!(
-            res,
-            Err(EngineObjectValidationError::Payload(
-                VersionSpecificValidationError::NoBlockAccessListPostAmsterdam
-            ))
-        );
-        let res = validate_slot_number_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            false,
-        );
-        assert_matches!(
-            res,
-            Err(EngineObjectValidationError::Payload(
-                VersionSpecificValidationError::NoSlotNumberPostAmsterdam
-            ))
-        );
+        for (version, kind) in [
+            (EngineApiMessageVersion::V5, MessageValidationKind::Payload),
+            (EngineApiMessageVersion::V6, MessageValidationKind::GetPayload),
+        ] {
+            let res = validate_block_access_list_presence(version, kind, false);
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::Payload(
+                    VersionSpecificValidationError::NoBlockAccessListPostAmsterdam
+                ))
+            );
+            let res = validate_slot_number_presence(version, kind, false);
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::Payload(
+                    VersionSpecificValidationError::NoSlotNumberPostAmsterdam
+                ))
+            );
+        }
         let res = validate_slot_number_presence(
             EngineApiMessageVersion::V4,
             MessageValidationKind::PayloadAttributes,
@@ -1276,26 +1131,24 @@ mod tests {
 
     #[test]
     fn validate_target_gas_limit_presence_in_attributes() {
-        // The fcU V4 and V5 attributes require the field.
-        for version in [EngineApiMessageVersion::V4, EngineApiMessageVersion::V5] {
-            let res = validate_target_gas_limit_presence(
-                version,
-                MessageValidationKind::PayloadAttributes,
-                true,
-            );
-            assert_matches!(res, Ok(()));
-            let res = validate_target_gas_limit_presence(
-                version,
-                MessageValidationKind::PayloadAttributes,
-                false,
-            );
-            assert_matches!(
-                res,
-                Err(EngineObjectValidationError::PayloadAttributes(
-                    VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam
-                ))
-            );
-        }
+        // The fcU V4 attributes require the field.
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V4,
+            MessageValidationKind::PayloadAttributes,
+            true,
+        );
+        assert_matches!(res, Ok(()));
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V4,
+            MessageValidationKind::PayloadAttributes,
+            false,
+        );
+        assert_matches!(
+            res,
+            Err(EngineObjectValidationError::PayloadAttributes(
+                VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam
+            ))
+        );
 
         // Earlier attributes and execution payloads do not carry the field.
         let res = validate_target_gas_limit_presence(

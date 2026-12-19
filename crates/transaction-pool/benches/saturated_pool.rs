@@ -12,10 +12,11 @@ use reth_transaction_pool::{
     noop::MockTransactionValidator,
     pool::PoolInner,
     test_utils::{MockOrdering, MockTransaction},
-    validate::ValidTransaction,
+    validate::{FrameDependencies, FrameReservations, FrameValidation, ValidTransaction},
     CanonicalStateUpdate, PoolConfig, PoolUpdateKind, SubPoolLimit, TransactionOrigin,
     TransactionValidationOutcome,
 };
+use std::{hint::black_box, sync::Arc};
 
 type BenchPool =
     PoolInner<MockTransactionValidator<MockTransaction>, MockOrdering, InMemoryBlobStore>;
@@ -388,9 +389,57 @@ fn bench_blob_fee_increase(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compares full frame selection with an indexed update affecting one independent payer.
+/// Measures selection only, excluding fee-budget checks and prefix execution.
+fn bench_frame_head_selection(c: &mut Criterion) {
+    let mut group = c.benchmark_group("frame_head_selection");
+    for count in [100u64, 1_000, 10_000] {
+        let mut reservations = FrameReservations::default();
+        for index in 1..=count {
+            let mut counter = index - 1;
+            let sender = sender_address(&mut counter);
+            reservations
+                .replace(
+                    B256::from(U256::from(index)),
+                    Arc::new(FrameValidation {
+                        sender,
+                        sender_nonce: 0,
+                        state_nonce: 0,
+                        sender_balance: U256::ONE,
+                        sender_code_hash: None,
+                        payer: sender,
+                        max_cost: U256::ONE,
+                        payer_balance: U256::ONE,
+                        head_hash: B256::ZERO,
+                        dependencies: FrameDependencies::default(),
+                        expires_at: None,
+                        exclusive_payer: false,
+                    }),
+                    None,
+                    U256::ZERO,
+                    B256::ZERO,
+                )
+                .unwrap();
+        }
+        let mut counter = 0;
+        let changed = FrameDependencies {
+            accounts: vec![sender_address(&mut counter)],
+            ..Default::default()
+        };
+        group.bench_function(BenchmarkId::new("all_frames", count), |b| {
+            b.iter(|| black_box(reservations.hashes().collect::<Vec<_>>()))
+        });
+        group.bench_function(BenchmarkId::new("changed_dependency", count), |b| {
+            b.iter(|| black_box(reservations.affected(black_box(&changed), 0)))
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_add_transactions,
+    bench_frame_head_selection,
     bench_blob_fee_increase,
     bench_canonical_state_change,
     bench_update_accounts,

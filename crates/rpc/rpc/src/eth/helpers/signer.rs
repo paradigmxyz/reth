@@ -5,7 +5,7 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{map::AddressMap, Address, Signature, B256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
-use reth_rpc_convert::SignableTxRequest;
+use reth_rpc_convert::{SignTxRequestError, SignableTxRequest};
 use reth_rpc_eth_api::helpers::{signer::Result, EthSigner};
 use reth_rpc_eth_types::SignError;
 use std::sync::Arc;
@@ -96,10 +96,12 @@ impl<T: Decodable2718, TxReq: SignableTxRequest<T>> EthSigner<T, TxReq> for DevS
         let signer = self.accounts.get(address).ok_or(SignError::NoAccount)?.clone();
 
         // build and sign transaction with signer
-        let tx = request
-            .try_build_and_sign(&signer)
-            .await
-            .map_err(|_| SignError::InvalidTransactionRequest)?;
+        let tx = request.try_build_and_sign(&signer).await.map_err(|error| match error {
+            SignTxRequestError::UnsupportedFrameProof(message) => {
+                SignError::UnsupportedFrameProof(message)
+            }
+            _ => SignError::InvalidTransactionRequest,
+        })?;
 
         Ok(tx)
     }
@@ -118,8 +120,12 @@ impl<T: Decodable2718, TxReq: SignableTxRequest<T>> EthSigner<T, TxReq> for DevS
 mod tests {
     use super::*;
     use alloy_consensus::Transaction;
+    use alloy_eips::eip8141::{
+        Frame, FrameLimits, FrameMode, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER,
+    };
     use alloy_primitives::{Bytes, TxKind, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
+    use evm2::{interpreter::GasTracker, precompiles::frame_verifiers};
     use reth_ethereum_primitives::TransactionSigned;
 
     fn build_signer() -> DevSigner {
@@ -269,5 +275,75 @@ mod tests {
         assert!(txn_signed.is_ok());
 
         assert_eq!(Bytes::from(message), txn_signed.unwrap().input().0);
+    }
+
+    #[reth_concurrency::test]
+    async fn sign_frame_proofs_preserves_supplied_witnesses_and_rejects_unsupported_placeholders() {
+        let signer = build_signer();
+        let from = signer.addresses[0];
+        let mut data = from.into_word().to_vec();
+        data.extend_from_slice(B256::ZERO.as_slice());
+        let request = TransactionRequest {
+            from: Some(from),
+            chain_id: Some(1),
+            nonce: Some(0),
+            max_fee: Some(U256::from(100_000)),
+            max_priority_fee_per_gas: Some(0),
+            frames: Some(vec![Frame {
+                mode: FrameMode::Proof,
+                target: SECP256K1_VERIFIER.into(),
+                limits: FrameLimits { execution: 3100, state: 0 },
+                data: data.into(),
+                ..Default::default()
+            }
+            .into()]),
+            ..Default::default()
+        };
+        let placeholder = request.frames.as_ref().unwrap()[0].clone();
+        for reserved in [false, true] {
+            let mut request = request.clone();
+            if reserved {
+                let mut data = request.frames.as_ref().unwrap()[0].data.to_vec();
+                data.resize(129, 0);
+                request.frames.as_mut().unwrap()[0].data = data.into();
+            }
+            let tx: TransactionSigned = signer.sign_transaction(request, &from).await.unwrap();
+            let frame_tx = tx.frame_transaction().unwrap();
+            let mut input = frame_tx.frames[0].data.to_vec();
+            input[32..64].copy_from_slice(frame_tx.signature_hash().as_slice());
+            let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
+            frame_verifiers::secp256k1(&input, &mut gas).unwrap();
+            let unchanged = EthSigner::<TransactionSigned>::sign_transaction(
+                &signer,
+                frame_tx.clone().into(),
+                &from,
+            )
+            .await
+            .unwrap();
+            assert_eq!(unchanged, tx);
+
+            let mut mixed: TransactionRequest = frame_tx.clone().into();
+            mixed.frames.as_mut().unwrap().push(placeholder.clone());
+            let error = EthSigner::<TransactionSigned>::sign_transaction(&signer, mixed, &from)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SignError::UnsupportedFrameProof(_)));
+        }
+        for (target, key, msg) in [
+            (LEANSPHINCS_VERIFIER, from.into_word(), B256::ZERO),
+            (SECP256K1_VERIFIER, Address::ZERO.into_word(), B256::ZERO),
+            (SECP256K1_VERIFIER, from.into_word(), B256::repeat_byte(1)),
+        ] {
+            let mut request = request.clone();
+            let frame = &mut request.frames.as_mut().unwrap()[0];
+            frame.target = target.into();
+            let mut data = key.to_vec();
+            data.extend_from_slice(msg.as_slice());
+            frame.data = data.into();
+            let error = EthSigner::<TransactionSigned>::sign_transaction(&signer, request, &from)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SignError::UnsupportedFrameProof(_)));
+        }
     }
 }

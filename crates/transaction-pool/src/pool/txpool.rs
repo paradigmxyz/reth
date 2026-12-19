@@ -3,11 +3,12 @@
 use crate::{
     config::{LocalTransactionConfig, TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER},
     error::{
-        Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
-        PoolError, PoolErrorKind,
+        Eip4844PoolTransactionError, Eip7702PoolTransactionError, Eip8141PoolTransactionError,
+        InvalidPoolTransactionError, PoolError, PoolErrorKind,
     },
     identifier::{SenderId, TransactionId},
     metrics::{AllTransactionsMetrics, TxPoolMetrics},
+    ordering::{blob_frame, satisfies_base_fee},
     pool::{
         best::BestTransactions,
         blob::BlobTransactions,
@@ -18,23 +19,26 @@ use crate::{
         AddedPendingTransaction, AddedTransaction, OnNewCanonicalStateOutcome,
     },
     traits::{BestTransactionsAttributes, BlockInfo, PoolSize},
+    validate::{FrameDependencies, FrameReservations, FrameValidationContext},
     PoolConfig, PoolResult, PoolTransaction, PoolUpdateKind, PriceBumpConfig, TransactionOrdering,
     ValidPoolTransaction, U256,
 };
-use alloy_consensus::constants::{
-    EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID, KECCAK_EMPTY,
-    LEGACY_TX_TYPE_ID,
+use alloy_consensus::{
+    constants::{
+        EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID,
+        KECCAK_EMPTY, LEGACY_TX_TYPE_ID,
+    },
+    Transaction,
 };
 use alloy_eips::{
     eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE},
     eip4844::BLOB_TX_MIN_BLOB_GASPRICE,
 };
-#[cfg(test)]
-use alloy_primitives::Address;
 use alloy_primitives::{
-    map::{AddressSet, B256Map, B256Set},
-    TxHash, B256,
+    map::{AddressMap, AddressSet, B256Map, B256Set},
+    Address, TxHash, B256,
 };
+use evm2::{ethereum::eip8141::FrameGas, EvmFeatures};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -47,7 +51,7 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 /// A pool that manages transactions.
 ///
@@ -115,6 +119,8 @@ pub struct TxPool<T: TransactionOrdering> {
     blob_pool: BlobTransactions<T::Transaction>,
     /// All transactions in the pool.
     all_transactions: AllTransactions<T::Transaction>,
+    /// Execution rules and fees used by the last canonical frame update.
+    frame_validation_context: Option<FrameValidationContext>,
     /// Transaction pool metrics
     metrics: TxPoolMetrics,
 }
@@ -138,6 +144,7 @@ impl<T: TransactionOrdering> TxPool<T> {
             blob_pool: Default::default(),
             all_transactions,
             config,
+            frame_validation_context: None,
             metrics: Default::default(),
         }
     }
@@ -188,6 +195,84 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// Returns access to the [`AllTransactions`] container.
     pub(crate) const fn all(&self) -> &AllTransactions<T::Transaction> {
         &self.all_transactions
+    }
+
+    /// Returns publicly validated frame transactions affected by the supplied state changes.
+    pub(crate) fn affected_frame_transactions(
+        &self,
+        dependencies: &FrameDependencies,
+        timestamp: u64,
+    ) -> Vec<TxHash> {
+        self.all_transactions
+            .frame_reservations
+            .affected(dependencies, timestamp)
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns every transaction currently holding a public frame reservation.
+    pub(crate) fn frame_transaction_hashes(&self) -> Vec<TxHash> {
+        self.all_transactions.frame_reservations.hashes().collect()
+    }
+
+    /// Selects state-dependent or newly unaffordable frames without rerunning unaffected proofs.
+    pub(crate) fn frame_transactions_for_update(
+        &mut self,
+        dependencies: &FrameDependencies,
+        state: Option<&evm2::block::BundleState>,
+        timestamp: u64,
+        context: Option<FrameValidationContext>,
+        full_revalidation: bool,
+    ) -> Vec<TxHash> {
+        let previous = self.frame_validation_context;
+        self.frame_validation_context = context;
+        let Some(context) = context else {
+            return self.frame_transaction_hashes();
+        };
+        if full_revalidation || previous.is_none_or(|old| old.version != context.version) {
+            return self.frame_transaction_hashes();
+        }
+        let mut affected = self.all_transactions.frame_reservations.affected_with_state(
+            dependencies,
+            timestamp,
+            state,
+        );
+        if previous
+            .is_some_and(|old| old.base_fee != context.base_fee || old.blob_fee != context.blob_fee)
+        {
+            for hash in self.all_transactions.frame_reservations.hashes() {
+                if affected.contains(&hash) {
+                    continue;
+                }
+                let Some(frame) = self
+                    .all_transactions
+                    .by_hash
+                    .get(&hash)
+                    .and_then(|transaction| transaction.transaction.frame_transaction())
+                else {
+                    affected.insert(hash);
+                    continue;
+                };
+                let base_fee = if context.version.feature(EvmFeatures::BASE_FEE_CHECK) {
+                    context.base_fee
+                } else {
+                    U256::ZERO
+                };
+                let required = match FrameGas::calculate(frame, &context.version) {
+                    Ok(gas) => (|| {
+                        U256::from(frame.blob_versioned_hashes.len())
+                            .checked_mul(U256::from(alloy_eips::eip4844::DATA_GAS_PER_BLOB))?
+                            .checked_mul(context.blob_fee)?
+                            .checked_add(U256::from(gas.maximum).checked_mul(base_fee)?)
+                    })(),
+                    Err(_) => None,
+                };
+                if required.is_none_or(|required| required > frame.fees.max_fee) {
+                    affected.insert(hash);
+                }
+            }
+        }
+        affected.into_iter().collect()
     }
 
     /// Returns all senders in the pool
@@ -313,39 +398,39 @@ impl<T: TransactionOrdering> TxPool<T> {
                 }
             }
         }
+        self.blob_pool.set_pending_fees(self.all_transactions.pending_fees);
     }
 
     /// Updates the tracked basefee
     ///
     /// Depending on the change in direction of the basefee, this will promote or demote
     /// transactions from the basefee pool.
-    fn update_basefee<F>(&mut self, mut pending_basefee: u64, mut on_promoted: F) -> Ordering
+    fn update_basefee<F>(
+        &mut self,
+        pending_basefee: u64,
+        blob_fee: u128,
+        mut on_promoted: F,
+    ) -> Ordering
     where
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
-        std::mem::swap(&mut self.all_transactions.pending_fees.base_fee, &mut pending_basefee);
-        match self.all_transactions.pending_fees.base_fee.cmp(&pending_basefee) {
-            Ordering::Equal => {
-                // fee unchanged, nothing to update
-                Ordering::Equal
-            }
-            Ordering::Greater => {
-                // increased base fee: recheck pending pool and remove all that are no longer valid
-                let removed =
-                    self.pending_pool.update_base_fee(self.all_transactions.pending_fees.base_fee);
-                for tx in removed {
-                    let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
-                        tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
-                        tx.subpool = tx.state.into();
-                        tx.subpool
-                    };
-                    self.add_transaction_to_subpool(to, tx);
-                }
+        let base_fee = &mut self.all_transactions.pending_fees.base_fee;
+        let update = pending_basefee.cmp(base_fee);
+        if update == Ordering::Equal {
+            return update;
+        }
+        *base_fee = pending_basefee;
 
-                Ordering::Greater
-            }
+        // Execution fees affect every pending priority, even when eligibility is unchanged.
+        for tx in self.pending_pool.update_base_fee(pending_basefee, blob_fee) {
+            let meta = self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+            meta.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
+            meta.subpool = meta.state.into();
+            let subpool = meta.subpool;
+            self.add_transaction_to_subpool(subpool, tx);
+        }
+
+        match update {
             Ordering::Less => {
                 // Base fee decreased: recheck BaseFee and promote.
                 // Invariants:
@@ -374,7 +459,10 @@ impl<T: TransactionOrdering> TxPool<T> {
                     match subpool {
                         SubPool::Queued => self.queued_pool.add_transaction(tx),
                         SubPool::Pending => {
-                            self.pending_pool.add_transaction(tx, current_base_fee);
+                            self.pending_pool.add_transaction_with_fees(
+                                tx,
+                                PendingFees { base_fee: current_base_fee, blob_fee },
+                            );
                         }
                         SubPool::Blob => {
                             self.blob_pool.add_transaction(tx);
@@ -389,6 +477,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
                 Ordering::Less
             }
+            _ => update,
         }
     }
 
@@ -400,14 +489,14 @@ impl<T: TransactionOrdering> TxPool<T> {
     pub fn set_block_info(&mut self, info: BlockInfo) -> UpdateOutcome<T::Transaction> {
         let mut outcome = UpdateOutcome::default();
 
-        // first update the subpools based on the new values, collecting promoted transactions
-        let basefee_ordering = self.update_basefee(info.pending_basefee, |tx| {
-            outcome.promoted.push(tx.clone());
-        });
-        if let Some(blob_fee) = info.pending_blob_fee {
-            self.update_blob_fee(blob_fee, basefee_ordering, |tx| {
-                outcome.promoted.push(tx.clone());
-            })
+        let (base_fee, blob_fee) =
+            self.update_pending_fees_only(info.pending_basefee, info.pending_blob_fee);
+        let previous = PendingFees { base_fee, blob_fee };
+        if previous != self.all_transactions.pending_fees {
+            // Fee changes can park or unlock an entire nonce chain, including blob frames
+            // whose shared budget changes even when the execution base fee stays the same.
+            outcome = self.update_accounts(FxHashMap::default());
+            self.apply_fee_updates(base_fee, blob_fee, &mut outcome);
         }
         // then update tracked values
         self.all_transactions.set_block_info(info);
@@ -432,76 +521,20 @@ impl<T: TransactionOrdering> TxPool<T> {
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn crate::traits::BestTransactions<Item = Arc<ValidPoolTransaction<T::Transaction>>>>
     {
-        // First we need to check if the given base fee is different than what's currently being
-        // tracked
-        match best_transactions_attributes.basefee.cmp(&self.all_transactions.pending_fees.base_fee)
-        {
-            Ordering::Equal => {
-                // for EIP-4844 transactions we also need to check if the blob fee is now lower than
-                // what's currently being tracked, if so we need to include transactions from the
-                // blob pool that are valid with the lower blob fee
-                let new_blob_fee = best_transactions_attributes.blob_fee.unwrap_or_default();
-                match new_blob_fee.cmp(&(self.all_transactions.pending_fees.blob_fee as u64)) {
-                    Ordering::Less => {
-                        // it's possible that this swing unlocked more blob transactions
-                        let unlocked =
-                            self.blob_pool.satisfy_attributes(best_transactions_attributes);
-                        Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                            unlocked,
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                    Ordering::Equal => Box::new(self.pending_pool.best()),
-                    Ordering::Greater => {
-                        // no additional transactions unlocked
-                        Box::new(self.pending_pool.best_with_basefee_and_blobfee(
-                            best_transactions_attributes.basefee,
-                            best_transactions_attributes.blob_fee.unwrap_or_default(),
-                        ))
-                    }
-                }
-            }
-            Ordering::Greater => {
-                // base fee increased, we need to check how the blob fee moved
-                let new_blob_fee = best_transactions_attributes.blob_fee.unwrap_or_default();
-                match new_blob_fee.cmp(&(self.all_transactions.pending_fees.blob_fee as u64)) {
-                    Ordering::Less => {
-                        // it's possible that this swing unlocked more blob transactions
-                        let unlocked =
-                            self.blob_pool.satisfy_attributes(best_transactions_attributes);
-                        Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                            unlocked,
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                    Ordering::Equal | Ordering::Greater => {
-                        // no additional transactions unlocked
-                        Box::new(self.pending_pool.best_with_basefee_and_blobfee(
-                            best_transactions_attributes.basefee,
-                            new_blob_fee,
-                        ))
-                    }
-                }
-            }
-            Ordering::Less => {
-                // base fee decreased, we need to move transactions from the basefee + blob pool to
-                // the pending pool that might be unlocked by the lower base fee
-                let mut unlocked = self
-                    .basefee_pool
-                    .satisfy_base_fee_transactions(best_transactions_attributes.basefee);
-
-                // also include blob pool transactions that are now unlocked
-                unlocked.extend(self.blob_pool.satisfy_attributes(best_transactions_attributes));
-
-                Box::new(self.pending_pool.best_with_unlocked_and_attributes(
-                    unlocked,
-                    best_transactions_attributes.basefee,
-                    best_transactions_attributes.blob_fee.unwrap_or_default(),
-                ))
-            }
+        let fees = PendingFees {
+            base_fee: best_transactions_attributes.basefee,
+            blob_fee: u128::from(best_transactions_attributes.blob_fee.unwrap_or_default()),
+        };
+        let pending_fees = self.all_transactions.pending_fees;
+        let mut unlocked = if fees.base_fee < pending_fees.base_fee {
+            self.basefee_pool.satisfy_base_fee_transactions(fees.base_fee)
+        } else {
+            Vec::new()
+        };
+        if fees.base_fee < pending_fees.base_fee || fees.blob_fee < pending_fees.blob_fee {
+            unlocked.extend(self.blob_pool.satisfy_attributes(best_transactions_attributes));
         }
+        Box::new(self.pending_pool.best_with_unlocked_and_attributes(unlocked, fees, pending_fees))
     }
 
     /// Returns all transactions from the pending sub-pool
@@ -668,7 +701,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.all_transactions.pending_fees.base_fee = prev_base_fee;
         self.all_transactions.pending_fees.blob_fee = prev_blob_fee;
 
-        let base_fee_ordering = self.update_basefee(new_base_fee, |tx| {
+        let base_fee_ordering = self.update_basefee(new_base_fee, new_blob_fee, |tx| {
             outcome.promoted.push(tx.clone());
         });
 
@@ -683,7 +716,11 @@ impl<T: TransactionOrdering> TxPool<T> {
         changed_senders: FxHashMap<SenderId, SenderInfo>,
     ) -> UpdateOutcome<T::Transaction> {
         // Apply the state changes to the total set of transactions which triggers sub-pool updates.
-        let mut updates = self.all_transactions.update(&changed_senders);
+        let fees = self.all_transactions.pending_fees;
+        let pending_pool = &mut self.pending_pool;
+        let mut updates = self.all_transactions.update(&changed_senders, |id| {
+            pending_pool.reprice(id, fees);
+        });
 
         // Process the sub-pool updates
         let mut outcome = UpdateOutcome::default();
@@ -896,6 +933,21 @@ impl<T: TransactionOrdering> TxPool<T> {
                         *transaction.hash(),
                         PoolErrorKind::ReplacementUnderpriced,
                     )),
+                    InsertErr::FramePolicy { transaction, reason } => {
+                        debug!(
+                            target: "reth::eip8141::pool",
+                            tx_hash = ?transaction.hash(),
+                            sender = ?transaction.sender(),
+                            reason,
+                            "rejected EIP-8141 transaction during pool reservation"
+                        );
+                        Err(PoolError::new(
+                            *transaction.hash(),
+                            PoolErrorKind::InvalidTransaction(
+                                Eip8141PoolTransactionError::PublicMempoolPolicy(reason).into(),
+                            ),
+                        ))
+                    }
                     InsertErr::FeeCapBelowMinimumProtocolFeeCap { transaction, fee_cap } => {
                         Err(PoolError::new(
                             *transaction.hash(),
@@ -1239,7 +1291,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// Removes _only_ the descendants of the given transaction from the __entire__ pool.
     ///
     /// All removed transactions are added to the `removed` vec.
-    fn remove_descendants(
+    pub(super) fn remove_descendants(
         &mut self,
         tx: &TransactionId,
         removed: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
@@ -1274,7 +1326,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         match pool {
             SubPool::Queued => self.queued_pool.add_transaction(tx),
             SubPool::Pending => {
-                self.pending_pool.add_transaction(tx, self.all_transactions.pending_fees.base_fee);
+                self.pending_pool.add_transaction_with_fees(tx, self.all_transactions.pending_fees);
             }
             SubPool::BaseFee => {
                 self.basefee_pool.add_transaction(tx);
@@ -1312,10 +1364,25 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         // Helper macro that discards the worst transactions for the pools
         macro_rules! discard_worst {
-            ($this:ident, $removed:ident, [$($limit:ident => ($pool:ident, $metric:ident)),* $(,)*]) => {
+            ($this:ident, $removed:ident, [$($limit:ident => ($pool:ident, $kind:ident, $metric:ident)),* $(,)*]) => {
                 $ (
                 while $this.$pool.exceeds(&$this.config.$limit)
                     {
+                        // Invalid frames are already withdrawn on head updates. Under pressure,
+                        // evict public frames with the nearest deadline before fee ordering.
+                        // Preserve the pending pool's existing preference for local transactions.
+                        let expiring = $this.all_transactions.frame_reservations.expiring_hashes()
+                            .find(|hash| $this.all_transactions.by_hash.get(hash).is_some_and(|tx| {
+                                $this.all_transactions.txs.get(tx.id()).is_some_and(|entry| {
+                                    entry.subpool == SubPool::$kind &&
+                                        (SubPool::$kind != SubPool::Pending || !tx.is_local())
+                                })
+                            }));
+                        if let Some(hash) = expiring {
+                            $removed.extend($this.remove_transactions_and_descendants(vec![hash]));
+                            $this.metrics.$metric.increment(1);
+                            continue
+                        }
                         trace!(
                             target: "txpool",
                             "discarding transactions from {}, limit: {:?}, curr size: {}, curr len: {}",
@@ -1359,10 +1426,10 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         discard_worst!(
             self, removed, [
-                pending_limit => (pending_pool, pending_transactions_evicted),
-                basefee_limit => (basefee_pool, basefee_transactions_evicted),
-                blob_limit    => (blob_pool, blob_transactions_evicted),
-                queued_limit  => (queued_pool, queued_transactions_evicted),
+                pending_limit => (pending_pool, Pending, pending_transactions_evicted),
+                basefee_limit => (basefee_pool, BaseFee, basefee_transactions_evicted),
+                blob_limit    => (blob_pool, Blob, blob_transactions_evicted),
+                queued_limit  => (queued_pool, Queued, queued_transactions_evicted),
             ]
         );
 
@@ -1475,6 +1542,10 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     sender_info: FxHashMap<SenderId, SenderInfo>,
     /// Tracks the number of transactions by sender that are currently in the pool.
     tx_counter: FxHashMap<SenderId, usize>,
+    /// Sender IDs currently represented in the pool, indexed by address for payer accounting.
+    sender_ids: AddressMap<SmallVec<[SenderId; 1]>>,
+    /// Indexed state reservations for publicly validated frame transactions.
+    frame_reservations: FrameReservations,
     /// The current block number the pool keeps track of.
     last_seen_block_number: u64,
     /// The current block hash the pool keeps track of.
@@ -1541,20 +1612,34 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.txs.get(id)
     }
 
+    /// Returns only nonce lanes with transactions currently retained by this pool.
+    pub(crate) fn sender_lanes(&self, address: Address) -> impl Iterator<Item = SenderId> + '_ {
+        self.sender_ids.get(&address).into_iter().flatten().copied()
+    }
+
     /// Increments the transaction counter for the sender
-    pub(crate) fn tx_inc(&mut self, sender: SenderId) {
+    pub(crate) fn tx_inc(&mut self, sender: SenderId, address: Address) {
         let count = self.tx_counter.entry(sender).or_default();
+        if *count == 0 {
+            self.sender_ids.entry(address).or_default().push(sender);
+        }
         *count += 1;
         self.metrics.all_transactions_by_all_senders.increment(1.0);
     }
 
     /// Decrements the transaction counter for the sender
-    pub(crate) fn tx_decr(&mut self, sender: SenderId) {
+    pub(crate) fn tx_decr(&mut self, sender: SenderId, address: Address) {
         if let hash_map::Entry::Occupied(mut entry) = self.tx_counter.entry(sender) {
             let count = entry.get_mut();
             if *count == 1 {
                 entry.remove();
                 self.sender_info.remove(&sender);
+                if let Some(lanes) = self.sender_ids.get_mut(&address) {
+                    lanes.retain(|lane| *lane != sender);
+                    if lanes.is_empty() {
+                        self.sender_ids.remove(&address);
+                    }
+                }
                 self.metrics.all_transactions_by_all_senders.decrement(1.0);
                 return
             }
@@ -1611,6 +1696,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
     pub(crate) fn update(
         &mut self,
         changed_accounts: &FxHashMap<SenderId, SenderInfo>,
+        mut reprice: impl FnMut(&TransactionId),
     ) -> Vec<PoolUpdate> {
         let mut updates = std::mem::take(&mut self.update_buffer);
         let pending_fees = self.pending_fees;
@@ -1619,8 +1705,21 @@ impl<T: PoolTransaction> AllTransactions<T> {
             self.should_update_all_senders(changed_accounts.len());
 
         if update_all {
-            Self::update_txs(pending_fees, changed_accounts, &mut updates, self.txs.iter_mut());
-            self.last_full_update_fees = self.pending_fees;
+            // Execution fee changes are repriced by PendingPool::update_base_fee.
+            let blob_fee_only = self.last_full_update_fees.base_fee == pending_fees.base_fee &&
+                self.last_full_update_fees.blob_fee != pending_fees.blob_fee;
+            Self::update_txs(
+                pending_fees,
+                changed_accounts,
+                &mut updates,
+                self.txs.iter_mut(),
+                |tx| {
+                    if blob_fee_only && blob_frame(&tx.transaction).is_some() {
+                        reprice(tx.id());
+                    }
+                },
+            );
+            self.last_full_update_fees = pending_fees;
         } else {
             // Fee eligibility is unchanged, while nonce gaps, ancestors, and cumulative cost are
             // sender-local; only transactions from changed accounts can require updates.
@@ -1631,6 +1730,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
                     changed_accounts,
                     &mut updates,
                     self.txs.range_mut(range),
+                    |_| {},
                 );
             }
         }
@@ -1655,6 +1755,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         changed_accounts: &FxHashMap<SenderId, SenderInfo>,
         updates: &mut Vec<PoolUpdate>,
         txs: I,
+        mut on_retained_pending: impl FnMut(&ValidPoolTransaction<T>),
     ) where
         T: 'a,
         I: Iterator<Item = (&'a TransactionId, &'a mut PoolInternalTransaction<T>)>,
@@ -1726,7 +1827,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             // Update the first transaction of this sender.
             Self::update_tx_fees(pending_fees, tx);
             // Track if the transaction's sub-pool changed.
-            Self::record_subpool_update(updates, tx);
+            Self::record_subpool_update(updates, tx, &mut on_retained_pending);
 
             // Track blocking transactions.
             let mut has_parked_ancestor = !tx.state.is_pending();
@@ -1779,7 +1880,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
                 // Update and record sub-pool changes.
                 Self::update_tx_fees(pending_fees, tx);
-                Self::record_subpool_update(updates, tx);
+                Self::record_subpool_update(updates, tx, &mut on_retained_pending);
                 has_parked_ancestor = !tx.state.is_pending();
 
                 // Advance iterator
@@ -1792,7 +1893,11 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ///
     /// If the sub-pool derived from the state differs from the current pool, it will record a
     /// `PoolUpdate` for this transaction to move it to the new sub-pool.
-    fn record_subpool_update(updates: &mut Vec<PoolUpdate>, tx: &mut PoolInternalTransaction<T>) {
+    fn record_subpool_update(
+        updates: &mut Vec<PoolUpdate>,
+        tx: &mut PoolInternalTransaction<T>,
+        on_retained_pending: &mut impl FnMut(&ValidPoolTransaction<T>),
+    ) {
         let current_pool = tx.subpool;
         tx.subpool = tx.state.into();
         if current_pool != tx.subpool {
@@ -1800,28 +1905,36 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 id: *tx.transaction.id(),
                 current: current_pool,
                 destination: tx.subpool.into(),
-            })
+            });
+        } else if tx.subpool.is_pending() {
+            on_retained_pending(&tx.transaction);
         }
     }
 
     /// Rechecks the transaction's dynamic fee conditions.
     fn update_tx_fees(pending_fees: PendingFees, tx: &mut PoolInternalTransaction<T>) {
-        match tx.transaction.max_fee_per_gas().cmp(&(pending_fees.base_fee as u128)) {
-            Ordering::Greater | Ordering::Equal => {
-                tx.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-            Ordering::Less => {
-                tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-        }
+        tx.state.set(
+            TxState::ENOUGH_FEE_CAP_BLOCK,
+            satisfies_base_fee(
+                &tx.transaction.transaction,
+                pending_fees.base_fee,
+                pending_fees.blob_fee,
+            ),
+        );
 
-        match tx.transaction.max_fee_per_blob_gas() {
-            Some(blob_fee_cap) if blob_fee_cap < pending_fees.blob_fee => {
-                tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
+        if tx.transaction.is_blob_transaction() {
+            match tx.transaction.max_fee_per_blob_gas() {
+                Some(blob_fee_cap) if blob_fee_cap < pending_fees.blob_fee => {
+                    tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
+                }
+                _ => {
+                    tx.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
+                }
             }
-            _ => {
-                tx.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
-            }
+        } else {
+            // Frame transactions may carry a zero blob-fee field even when they have no blob
+            // hashes. They must not be parked by the blob-fee subpool gate.
+            tx.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
         }
     }
 
@@ -1887,11 +2000,12 @@ impl<T: PoolTransaction> AllTransactions<T> {
         tx_hash: &B256,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
         let tx = self.by_hash.remove(tx_hash)?;
+        self.frame_reservations.remove(tx.hash());
         let internal = self.txs.remove(&tx.transaction_id)?;
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
         // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        self.tx_decr(tx.sender_id(), tx.sender());
         Some((tx, internal.subpool))
     }
 
@@ -1904,10 +2018,11 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
         let internal = self.txs.remove(tx_id)?;
         let tx = self.by_hash.remove(internal.transaction.hash())?;
+        self.frame_reservations.remove(tx.hash());
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
         // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        self.tx_decr(tx.sender_id(), tx.sender());
         Some((tx, internal.subpool))
     }
 
@@ -1949,9 +2064,10 @@ impl<T: PoolTransaction> AllTransactions<T> {
         id: &TransactionId,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
         let internal = self.txs.remove(id)?;
+        self.frame_reservations.remove(internal.transaction.hash());
 
         // decrement the counter for the sender.
-        self.tx_decr(internal.transaction.sender_id());
+        self.tx_decr(internal.transaction.sender_id(), internal.transaction.sender());
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
 
         let result =
@@ -2020,10 +2136,12 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 })
             }
         }
-        if transaction.gas_limit() > self.block_gas_limit {
+        let (execution_reservation, state_reservation) = transaction.transaction.gas_reservations();
+        let block_reservation = execution_reservation.max(state_reservation);
+        if block_reservation > self.block_gas_limit {
             return Err(InsertErr::TxGasLimitMoreThanAvailableBlockGas {
                 block_gas_limit: self.block_gas_limit,
-                tx_gas_limit: transaction.gas_limit(),
+                tx_gas_limit: block_reservation,
                 transaction: Arc::new(transaction),
             })
         }
@@ -2047,6 +2165,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         on_chain_balance: U256,
         ancestor: Option<TransactionId>,
     ) -> Result<ValidPoolTransaction<T>, InsertErr<T>> {
+        let enforce_sender_balance = !new_blob_tx.transaction.is_eip8141();
         // the cost of all preceding transactions of the sender
         let mut cumulative_cost = if let Some(ancestor) = ancestor {
             let Some(ancestor_tx) = self.txs.get(&ancestor) else {
@@ -2070,7 +2189,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         cumulative_cost += new_blob_tx.cost();
 
         // check if the new blob would go into overdraft
-        if cumulative_cost > on_chain_balance {
+        if enforce_sender_balance && cumulative_cost > on_chain_balance {
             // the transaction would go into overdraft
             return Err(InsertErr::Overdraft { transaction: Arc::new(new_blob_tx) })
         }
@@ -2088,7 +2207,10 @@ impl<T: PoolTransaction> AllTransactions<T> {
             // check if any of descendant blob transactions should be shifted into overdraft
             for (_, tx) in descendants {
                 cumulative_cost += tx.transaction.cost();
-                if tx.transaction.is_eip4844() && cumulative_cost > on_chain_balance {
+                if enforce_sender_balance &&
+                    tx.transaction.is_blob_transaction() &&
+                    cumulative_cost > on_chain_balance
+                {
                     // the transaction would shift
                     return Err(InsertErr::Overdraft { transaction: Arc::new(new_blob_tx) })
                 }
@@ -2096,6 +2218,23 @@ impl<T: PoolTransaction> AllTransactions<T> {
         }
 
         Ok(new_blob_tx)
+    }
+
+    /// Returns the cost of ordinary transactions for `payer`, optionally omitting a replacement.
+    ///
+    /// Includes pending and queued exposure across every live nonce lane. Validated frames are
+    /// excluded because their costs are represented by `frame_reservations`.
+    fn ordinary_payer_cost(
+        &self,
+        payer: Address,
+        excluding: Option<TransactionId>,
+    ) -> Option<U256> {
+        self.sender_lanes(payer)
+            .flat_map(|sender| self.txs_iter(sender))
+            .filter(|(id, tx)| {
+                Some(**id) != excluding && tx.transaction.transaction.frame_validation().is_none()
+            })
+            .try_fold(U256::ZERO, |total, (_, tx)| total.checked_add(*tx.transaction.cost()))
     }
 
     /// Inserts a new _valid_ transaction into the pool.
@@ -2156,7 +2295,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
         // before attempting to insert a blob transaction, we need to ensure that additional
         // constraints are met that only apply to blob transactions
-        if transaction.is_eip4844() {
+        if transaction.is_blob_transaction() {
             state.insert(TxState::BLOB_TRANSACTION);
 
             transaction =
@@ -2184,8 +2323,111 @@ impl<T: PoolTransaction> AllTransactions<T> {
         if fee_cap < self.minimal_protocol_basefee as u128 {
             return Err(InsertErr::FeeCapBelowMinimumProtocolFeeCap { transaction, fee_cap })
         }
-        if fee_cap >= self.pending_fees.base_fee as u128 {
-            state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
+        state.set(
+            TxState::ENOUGH_FEE_CAP_BLOCK,
+            satisfies_base_fee(
+                &transaction.transaction,
+                self.pending_fees.base_fee,
+                self.pending_fees.blob_fee,
+            ),
+        );
+
+        // Check replacement pricing before changing frame reservations. A failed replacement must
+        // leave both the old pool entry and its reservation untouched.
+        let existing = self.txs.get(transaction.id()).map(|tx| &tx.transaction);
+        if let Some(existing) = &existing &&
+            existing.is_replacement_underpriced(&transaction, &self.price_bumps)
+        {
+            return Err(InsertErr::Underpriced { transaction, existing: *existing.hash() })
+        }
+
+        if let Some(metadata) = transaction.transaction.frame_validation() {
+            let ordinary_payer_cost = self
+                .ordinary_payer_cost(metadata.payer, Some(*transaction.id()))
+                .ok_or_else(|| InsertErr::FramePolicy {
+                    transaction: Arc::clone(&transaction),
+                    reason: "ordinary payer cost overflow",
+                })?;
+            let replaces = existing
+                .as_ref()
+                .filter(|existing| existing.transaction.frame_validation().is_some())
+                .map(|existing| *existing.hash());
+            trace!(
+                target: "reth::eip8141::pool",
+                tx_hash = ?transaction.hash(),
+                sender = ?metadata.sender,
+                payer = ?metadata.payer,
+                max_cost = ?metadata.max_cost,
+                ordinary_payer_cost = ?ordinary_payer_cost,
+                replaces = ?replaces,
+                "reserving EIP-8141 public-pool payer capacity"
+            );
+            self.frame_reservations
+                .replace(
+                    *transaction.hash(),
+                    Arc::clone(metadata),
+                    replaces,
+                    ordinary_payer_cost,
+                    self.last_seen_block_hash,
+                )
+                .map_err(|reason| InsertErr::FramePolicy {
+                    transaction: Arc::clone(&transaction),
+                    reason,
+                })?;
+            trace!(
+                target: "reth::eip8141::pool",
+                tx_hash = ?transaction.hash(),
+                payer = ?metadata.payer,
+                max_cost = ?metadata.max_cost,
+                "reserved EIP-8141 public-pool payer capacity"
+            );
+        } else {
+            let usage = self.frame_reservations.payer_usage(&transaction.sender());
+            if usage.frame_count != 0 {
+                let ordinary_payer_cost = self
+                    .ordinary_payer_cost(transaction.sender(), Some(*transaction.id()))
+                    .ok_or_else(|| InsertErr::FramePolicy {
+                        transaction: Arc::clone(&transaction),
+                        reason: "ordinary payer cost overflow",
+                    })?
+                    .checked_add(*transaction.cost())
+                    .ok_or_else(|| InsertErr::FramePolicy {
+                        transaction: Arc::clone(&transaction),
+                        reason: "ordinary payer cost overflow",
+                    })?;
+                let released = existing
+                    .as_ref()
+                    .and_then(|old| old.transaction.frame_validation())
+                    .filter(|metadata| metadata.payer == transaction.sender())
+                    .map_or(U256::ZERO, |metadata| metadata.max_cost);
+                let remaining = usage.frame_cost.checked_sub(released).ok_or_else(|| {
+                    InsertErr::FramePolicy {
+                        transaction: Arc::clone(&transaction),
+                        reason: "reservation accounting error",
+                    }
+                })?;
+                let total_cost = ordinary_payer_cost.checked_add(remaining).ok_or_else(|| {
+                    InsertErr::FramePolicy {
+                        transaction: Arc::clone(&transaction),
+                        reason: "payer cost overflow",
+                    }
+                })?;
+                if total_cost > on_chain_balance.min(usage.balance) {
+                    return Err(InsertErr::FramePolicy {
+                        transaction,
+                        reason: "payer balance exceeded",
+                    })
+                }
+            }
+
+            // A frame reservation survives the ordinary transaction's admission checks so a
+            // rejected replacement cannot release it. It is no longer needed once the ordinary
+            // replacement is known to be admissible.
+            if let Some(existing) = &existing &&
+                existing.transaction.frame_validation().is_some()
+            {
+                self.frame_reservations.remove(existing.hash());
+            }
         }
 
         // placeholder for the replaced transaction, if any
@@ -2207,19 +2449,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 entry.insert(pool_tx);
             }
             Entry::Occupied(mut entry) => {
-                // Transaction with the same nonce already exists: replacement candidate
-                let existing_transaction = entry.get().transaction.as_ref();
-                let maybe_replacement = transaction.as_ref();
-
-                // Ensure the new transaction is not underpriced
-                if existing_transaction
-                    .is_replacement_underpriced(maybe_replacement, &self.price_bumps)
-                {
-                    return Err(InsertErr::Underpriced {
-                        transaction: pool_tx.transaction,
-                        existing: *entry.get().transaction.hash(),
-                    })
-                }
+                // Replacement pricing was checked before changing reservations.
                 let new_hash = *pool_tx.transaction.hash();
                 let new_transaction = pool_tx.transaction.clone();
                 self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
@@ -2276,11 +2506,11 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 // Update for next transaction
                 cumulative_cost = tx.next_cumulative_cost();
 
-                if cumulative_cost > on_chain_balance {
+                if tx.transaction.transaction.is_eip8141() || cumulative_cost <= on_chain_balance {
+                    tx.state.insert(TxState::ENOUGH_BALANCE);
+                } else {
                     // sender lacks sufficient funds to pay for this transaction
                     tx.state.remove(TxState::ENOUGH_BALANCE);
-                } else {
-                    tx.state.insert(TxState::ENOUGH_BALANCE);
                 }
 
                 // Update ancestor condition.
@@ -2317,7 +2547,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
         // If this wasn't a replacement transaction we need to update the counter.
         if replaced_tx.is_none() {
-            self.tx_inc(inserted_tx_id.sender);
+            self.tx_inc(inserted_tx_id.sender, transaction.sender());
         }
 
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
@@ -2338,6 +2568,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
     pub(crate) fn assert_invariants(&self) {
         assert_eq!(self.by_hash.len(), self.txs.len(), "by_hash.len() != txs.len()");
         assert!(self.auths.len() <= self.txs.len(), "auths.len() > txs.len()");
+        assert_eq!(
+            self.sender_ids.values().map(SmallVec::len).sum::<usize>(),
+            self.tx_counter.len(),
+            "live sender lanes do not match transaction counters"
+        );
+        for (address, lanes) in &self.sender_ids {
+            assert!(!lanes.is_empty(), "empty sender lane index");
+            for sender in lanes {
+                assert!(self.txs_iter(*sender).all(|(_, tx)| tx.transaction.sender() == *address));
+                assert!(self.tx_counter.contains_key(sender));
+            }
+        }
     }
 }
 
@@ -2361,6 +2603,8 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             txs: Default::default(),
             sender_info: Default::default(),
             tx_counter: Default::default(),
+            sender_ids: Default::default(),
+            frame_reservations: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
             pending_fees: Default::default(),
@@ -2441,6 +2685,8 @@ pub(crate) enum InsertErr<T: PoolTransaction> {
         #[expect(dead_code)]
         existing: TxHash,
     },
+    /// The transaction violates public frame-mempool reservation policy.
+    FramePolicy { transaction: Arc<ValidPoolTransaction<T>>, reason: &'static str },
     /// Attempted to insert a blob transaction with a nonce gap
     BlobTxHasNonceGap { transaction: Arc<ValidPoolTransaction<T>> },
     /// Attempted to insert a transaction that would overdraft the sender's balance at the time of
@@ -2501,7 +2747,11 @@ pub(crate) struct PoolInternalTransaction<T: PoolTransaction> {
 
 impl<T: PoolTransaction> PoolInternalTransaction<T> {
     fn next_cumulative_cost(&self) -> U256 {
-        self.cumulative_cost + self.transaction.cost()
+        if self.transaction.transaction.is_eip8141() {
+            self.cumulative_cost
+        } else {
+            self.cumulative_cost + self.transaction.cost()
+        }
     }
 }
 
@@ -2527,12 +2777,589 @@ impl SenderInfo {
 mod tests {
     use super::*;
     use crate::{
-        test_utils::{MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet},
-        traits::TransactionOrigin,
-        SubPoolLimit,
+        blobstore::InMemoryBlobStore,
+        pool::PoolInner,
+        test_utils::{
+            MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet, OkValidator,
+        },
+        traits::{PoolTransaction, TransactionOrigin},
+        validate::{FrameValidation, ValidTransaction},
+        CoinbaseTipOrdering, EthPooledTransaction, Priority, SubPoolLimit,
+        TransactionValidationOutcome,
     };
-    use alloy_consensus::{Transaction, TxType};
-    use alloy_primitives::address;
+    use alloy_consensus::{Transaction, TxEip8141, TxLegacy, TxType};
+    use alloy_eips::eip8141::{Frame, TransactionFees};
+    use alloy_primitives::{address, Sealable};
+    use reth_concurrency::sync::time::Instant;
+    use reth_ethereum_primitives::TransactionSigned;
+
+    fn validated_legacy(
+        sender: Address,
+        sender_id: SenderId,
+        nonce: u64,
+        gas_price: u128,
+    ) -> ValidPoolTransaction<EthPooledTransaction> {
+        let transaction = TransactionSigned::new_unhashed(
+            TxLegacy {
+                nonce,
+                gas_limit: 21_000,
+                gas_price,
+                to: Address::ZERO.into(),
+                ..Default::default()
+            }
+            .into(),
+            alloy_primitives::Signature::test_signature(),
+        );
+        ValidPoolTransaction {
+            transaction: EthPooledTransaction::new(
+                alloy_consensus::transaction::Recovered::new_unchecked(transaction, sender),
+                0,
+            ),
+            transaction_id: TransactionId::new(sender_id, nonce),
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        }
+    }
+
+    fn validated_frame(
+        sender: Address,
+        sender_id: SenderId,
+        nonce: u64,
+        fee_per_gas: u64,
+        max_cost: u64,
+    ) -> ValidPoolTransaction<EthPooledTransaction> {
+        let mut tx = TxEip8141 {
+            chain_id: 1,
+            sender,
+            nonce,
+            frames: vec![Frame::default()],
+            fees: TransactionFees { max_priority_fee_per_gas: U256::ZERO, max_fee: U256::ZERO },
+            ..Default::default()
+        };
+        tx.fees.max_fee = U256::from(fee_per_gas) * U256::from(tx.gas_limit());
+        let mut transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(tx.seal_slow()),
+                sender,
+            ),
+            0,
+        );
+        transaction
+            .set_frame_validation(Arc::new(FrameValidation {
+                sender,
+                sender_nonce: nonce,
+                state_nonce: nonce,
+                sender_balance: U256::from(max_cost),
+                sender_code_hash: None,
+                payer: sender,
+                max_cost: U256::from(max_cost),
+                payer_balance: U256::from(max_cost),
+                head_hash: B256::ZERO,
+                dependencies: Default::default(),
+                expires_at: None,
+
+                exclusive_payer: false,
+            }))
+            .unwrap();
+        ValidPoolTransaction {
+            transaction,
+            transaction_id: TransactionId::new(sender_id, nonce),
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        }
+    }
+
+    fn validated_blob_frame(
+        sender: u8,
+        execution_fee_cap: u64,
+        blob_fee: u128,
+    ) -> ValidPoolTransaction<EthPooledTransaction> {
+        let mut frame = validated_frame(
+            Address::repeat_byte(sender),
+            SenderId::from(u64::from(sender)),
+            0,
+            execution_fee_cap,
+            5,
+        );
+        let mut inner = frame.transaction.frame_transaction().unwrap().clone();
+        inner.blob_versioned_hashes.push(B256::repeat_byte(1));
+        inner.fees.max_fee = U256::from(execution_fee_cap) * U256::from(inner.gas_limit()) +
+            U256::from(alloy_eips::eip4844::DATA_GAS_PER_BLOB) * U256::from(blob_fee);
+        inner.fees.max_priority_fee_per_gas = U256::from(20);
+        let metadata = frame.transaction.frame_validation().unwrap().clone();
+        frame.transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(inner.seal_slow()),
+                frame.sender(),
+            ),
+            0,
+        );
+        frame.transaction.set_frame_validation(metadata).unwrap();
+        frame
+    }
+
+    fn frame_selection_pool(
+    ) -> (TxPool<CoinbaseTipOrdering<EthPooledTransaction>>, Vec<TxHash>, FrameValidationContext)
+    {
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), PoolConfig::default());
+        let context = FrameValidationContext {
+            version: evm2::Version::new(evm2::SpecId::BOGOTA),
+            base_fee: U256::ONE,
+            blob_fee: U256::ONE,
+        };
+        let mut hashes = Vec::new();
+        for sender in 1..=3u8 {
+            let mut tx = validated_frame(
+                Address::repeat_byte(sender),
+                SenderId::from(u64::from(sender)),
+                0,
+                u64::from(sender) * 100,
+                5,
+            );
+            let metadata = Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap());
+            if sender == 1 {
+                metadata.dependencies.code.push(Address::repeat_byte(0xaa));
+            } else if sender == 2 {
+                metadata.expires_at = Some(15);
+            }
+            hashes.push(*tx.hash());
+            pool.add_transaction(tx, U256::from(5), 0, None).unwrap();
+        }
+        pool.frame_validation_context = Some(context);
+        (pool, hashes, context)
+    }
+
+    #[reth_concurrency::test]
+    fn frame_head_update_selects_dependencies_and_expiry() {
+        let (mut pool, hashes, context) = frame_selection_pool();
+        assert!(pool
+            .frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                15,
+                Some(context),
+                false
+            )
+            .is_empty());
+        let changes =
+            FrameDependencies { accounts: vec![Address::repeat_byte(0xaa)], ..Default::default() };
+        let selected = pool
+            .frame_transactions_for_update(&changes, None, 16, Some(context), false)
+            .into_iter()
+            .collect::<B256Set>();
+        assert_eq!(selected, B256Set::from_iter([hashes[0], hashes[1]]));
+        let removed_payer =
+            FrameDependencies { accounts: vec![Address::repeat_byte(3)], ..Default::default() };
+        assert_eq!(
+            pool.frame_transactions_for_update(&removed_payer, None, 0, Some(context), false),
+            vec![hashes[2]]
+        );
+    }
+
+    #[reth_concurrency::test]
+    fn frame_head_update_rechecks_only_unaffordable_fee_budgets() {
+        let (mut pool, hashes, mut context) = frame_selection_pool();
+        context.base_fee = U256::from(150);
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                0,
+                Some(context),
+                false
+            ),
+            vec![hashes[0]]
+        );
+        context.base_fee = U256::MAX;
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                0,
+                Some(context),
+                false
+            )
+            .len(),
+            3
+        );
+    }
+
+    #[reth_concurrency::test]
+    fn frame_head_update_rechecks_blob_fee_budgets() {
+        let (mut pool, _, mut context) = frame_selection_pool();
+        let template = validated_frame(Address::repeat_byte(4), SenderId::from(4), 0, 100, 5);
+        let mut payload = template.transaction.frame_transaction().unwrap().clone();
+        payload.blob_versioned_hashes.push(B256::repeat_byte(1));
+        let mut transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(payload.seal_slow()),
+                Address::repeat_byte(4),
+            ),
+            0,
+        );
+        transaction
+            .set_frame_validation(template.transaction.frame_validation().unwrap().clone())
+            .unwrap();
+        let mut tx = template;
+        tx.transaction = transaction;
+        let hash = *tx.hash();
+        pool.add_transaction(tx, U256::from(5), 0, None).unwrap();
+        context.blob_fee = U256::from(100);
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                None,
+                0,
+                Some(context),
+                false
+            ),
+            vec![hash]
+        );
+    }
+
+    #[reth_concurrency::test]
+    fn blob_frame_priority_tracks_the_shared_fee_budget() {
+        let base_fee = 100;
+        let competitor = validated_legacy(
+            Address::repeat_byte(1),
+            SenderId::from(1),
+            0,
+            u128::from(base_fee + 2),
+        );
+        let competitor_hash = *competitor.hash();
+        let frame = validated_blob_frame(2, base_fee + 1, 2);
+        let frame_id = *frame.id();
+        let frame_hash = *frame.hash();
+
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), PoolConfig::default());
+        let mut info =
+            BlockInfo { pending_basefee: base_fee, pending_blob_fee: Some(3), ..pool.block_info() };
+        pool.set_block_info(info);
+        info.pending_blob_fee = Some(1);
+        pool.set_block_info(info);
+        pool.add_transaction(competitor, U256::MAX, 0, None).unwrap();
+        pool.add_transaction(frame, U256::from(5), 0, None).unwrap();
+
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), frame_hash);
+        let payload_order = |pool: &TxPool<_>, base_fee, blob_fee| {
+            let attrs = BestTransactionsAttributes::new(base_fee, Some(blob_fee));
+            pool.best_transactions_with_attributes(attrs).map(|tx| *tx.hash()).collect::<Vec<_>>()
+        };
+        assert_eq!(payload_order(&pool, base_fee, 2), vec![competitor_hash, frame_hash]);
+        assert_eq!(payload_order(&pool, base_fee, 3), vec![competitor_hash]);
+
+        info.pending_blob_fee = Some(3);
+        pool.set_block_info(info);
+        assert_eq!(pool.all().get(&frame_id).unwrap().subpool, SubPool::Blob);
+        assert_eq!(payload_order(&pool, base_fee, 1), vec![frame_hash, competitor_hash]);
+
+        info.pending_blob_fee = Some(1);
+        let outcome = pool.on_canonical_state_change(
+            info,
+            Vec::new(),
+            FxHashMap::default(),
+            PoolUpdateKind::Commit,
+        );
+        assert_eq!(outcome.promoted.len(), 1);
+        assert_eq!(*outcome.promoted[0].hash(), frame_hash);
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), frame_hash);
+
+        info.pending_blob_fee = Some(2);
+        pool.set_block_info(info);
+        assert_eq!(*pool.best_transactions().next().unwrap().hash(), competitor_hash);
+
+        let lower_base_fee = base_fee - 10;
+        assert_eq!(payload_order(&pool, lower_base_fee, 2), vec![competitor_hash, frame_hash]);
+        info.pending_basefee = lower_base_fee;
+        pool.on_canonical_state_change(
+            info,
+            Vec::new(),
+            FxHashMap::default(),
+            PoolUpdateKind::Commit,
+        );
+        let mut pending = pool.best_transactions();
+        for (expected_hash, expected_tip) in [(competitor_hash, 12), (frame_hash, 11)] {
+            let (tx, priority) = pending.next_tx_and_priority().unwrap();
+            assert_eq!(*tx.hash(), expected_hash);
+            assert_eq!(priority, Priority::Value(U256::from(expected_tip)));
+        }
+        pool.assert_invariants();
+    }
+
+    #[reth_concurrency::test]
+    fn parked_blob_eviction_uses_the_budget_after_the_blob_charge() {
+        let config = PoolConfig {
+            blob_limit: SubPoolLimit { max_txs: 1, max_size: usize::MAX },
+            ..Default::default()
+        };
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), config);
+        let mut info =
+            BlockInfo { pending_basefee: 100, pending_blob_fee: Some(500), ..pool.block_info() };
+        pool.set_block_info(info);
+
+        // Each frame looks affordable at the gross fee cap. After paying for its blob at the
+        // higher price, the first frame has less left for execution.
+        let worse = validated_blob_frame(1, 16, 1_000);
+        let better = validated_blob_frame(2, 64, 1_000);
+        let worse_hash = *worse.hash();
+        let better_id = *better.id();
+        for tx in [worse, better] {
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+        }
+        assert_eq!(pool.pending_pool.len(), 2);
+
+        info.pending_blob_fee = Some(1_000);
+        pool.set_block_info(info);
+        assert_eq!(pool.blob_pool.len(), 2);
+        let removed = pool.discard_worst();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(*removed[0].hash(), worse_hash);
+        assert!(pool.blob_pool.contains(&better_id));
+        pool.assert_invariants();
+    }
+
+    #[reth_concurrency::test]
+    fn frame_head_update_falls_back_for_changed_or_unknown_rules() {
+        for mode in 0..4 {
+            let (mut pool, _, mut context) = frame_selection_pool();
+            match mode {
+                0 => pool.frame_validation_context = None,
+                1 => context.version.tx_gas_limit_cap -= 1,
+                _ => {}
+            }
+            assert_eq!(
+                pool.frame_transactions_for_update(
+                    &FrameDependencies::default(),
+                    None,
+                    0,
+                    (mode != 2).then_some(context),
+                    mode == 3
+                )
+                .len(),
+                3
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_reservation_is_indexed_and_released_on_removal() {
+        let sender = Address::repeat_byte(0x11);
+        let tx = validated_frame(sender, SenderId::from(1), 0, 100, 5);
+        let hash = *tx.hash();
+        let mut pool = AllTransactions::default();
+
+        pool.insert_tx(tx, U256::from(5), 0).unwrap();
+        assert_eq!(pool.frame_reservations.hashes().collect::<Vec<_>>(), vec![hash]);
+
+        pool.remove_transaction_by_hash(&hash).unwrap();
+        assert!(pool.frame_reservations.hashes().next().is_none());
+    }
+
+    #[reth_concurrency::test]
+    fn rejected_frame_replacement_preserves_old_reservation() {
+        let sender = Address::repeat_byte(0x12);
+        let sender_id = SenderId::from(2);
+        let first = validated_frame(sender, sender_id, 0, 100, 5);
+        let first_hash = *first.hash();
+        let replacement = validated_frame(sender, sender_id, 0, 101, 5);
+        let mut pool = AllTransactions::default();
+
+        pool.insert_tx(first, U256::from(5), 0).unwrap();
+        assert!(matches!(
+            pool.insert_tx(replacement, U256::from(5), 0),
+            Err(InsertErr::Underpriced { .. })
+        ));
+        assert_eq!(pool.frame_reservations.hashes().collect::<Vec<_>>(), vec![first_hash]);
+    }
+
+    #[reth_concurrency::test]
+    fn frame_capacity_eviction_prefers_nearest_expiry() {
+        let mut pool = TxPool::new(crate::CoinbaseTipOrdering::default(), PoolConfig::default());
+        let mut hashes = Vec::new();
+        for (sender, fee, deadline) in [(1, 1_000, 10), (2, 100, 20)] {
+            let mut tx = validated_frame(
+                Address::repeat_byte(sender),
+                SenderId::from(sender as u64),
+                0,
+                fee,
+                5,
+            );
+            Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap()).expires_at =
+                Some(deadline);
+            hashes.push(*tx.hash());
+            pool.add_transaction(tx, U256::from(5), 0, None).unwrap();
+        }
+        assert_eq!(pool.pending_pool.len(), 2);
+        pool.config.pending_limit.max_txs = 1;
+        let discarded = pool.discard_worst();
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(*discarded[0].hash(), hashes[0]);
+        assert_eq!(pool.frame_transaction_hashes(), vec![hashes[1]]);
+        pool.assert_invariants();
+    }
+
+    #[reth_concurrency::test]
+    fn ordinary_payer_cost_includes_every_live_nonce_lane() {
+        let payer = Address::repeat_byte(1);
+        let ordinary = SenderId::from(1);
+        let keyed = SenderId::from(2);
+        for removed_lane in [ordinary, keyed] {
+            let mut pool = AllTransactions::default();
+            let mut factory = MockTransactionFactory::default();
+            let mut costs = Vec::new();
+            for (lane, nonce, price) in [
+                (ordinary, 0, MIN_PROTOCOL_BASE_FEE),
+                (ordinary, 2, MIN_PROTOCOL_BASE_FEE + 1),
+                (keyed, 0, MIN_PROTOCOL_BASE_FEE + 2),
+            ] {
+                let mut transaction = factory.validated(
+                    MockTransaction::legacy()
+                        .with_sender(payer)
+                        .with_nonce(nonce)
+                        .with_gas_price(u128::from(price))
+                        .with_gas_limit(21_000),
+                );
+                transaction.transaction_id = TransactionId::new(lane, nonce);
+                costs.push((transaction.transaction_id, *transaction.cost()));
+                pool.insert_tx(transaction, U256::MAX, 0).unwrap();
+            }
+            assert!(costs.iter().all(|(_, cost)| !cost.is_zero()));
+            let total = costs.iter().map(|(_, cost)| *cost).sum::<U256>();
+            assert_eq!(pool.ordinary_payer_cost(payer, None), Some(total));
+            assert_eq!(pool.ordinary_payer_cost(payer, Some(costs[0].0)), Some(total - costs[0].1));
+            assert_eq!(
+                pool.get(&TransactionId::new(ordinary, 2)).unwrap().subpool,
+                SubPool::Queued
+            );
+
+            for (id, _) in costs.iter().filter(|(id, _)| id.sender == removed_lane) {
+                pool.remove_transaction(id).unwrap();
+            }
+            let remaining = costs
+                .iter()
+                .filter(|(id, _)| id.sender != removed_lane)
+                .map(|(_, cost)| *cost)
+                .sum::<U256>();
+            assert_eq!(pool.ordinary_payer_cost(payer, None), Some(remaining));
+            assert_eq!(pool.sender_lanes(payer).count(), 1);
+            pool.assert_invariants();
+            for (id, _) in costs.iter().filter(|(id, _)| id.sender != removed_lane) {
+                pool.remove_transaction(id).unwrap();
+            }
+            assert_eq!(pool.ordinary_payer_cost(payer, None), Some(U256::ZERO));
+            assert!(pool.sender_ids.is_empty());
+            pool.assert_invariants();
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_payer_reservations_include_ordinary_pending_and_queued_exposure() {
+        let payer = Address::repeat_byte(1);
+        let ordinary_cost = U256::from(42_000) * U256::from(MIN_PROTOCOL_BASE_FEE);
+        let mut pool = AllTransactions::default();
+        for nonce in [0, 2] {
+            let transaction = validated_legacy(
+                payer,
+                SenderId::from(1),
+                nonce,
+                u128::from(MIN_PROTOCOL_BASE_FEE),
+            );
+            pool.insert_tx(transaction, U256::MAX, 0).unwrap();
+        }
+        let mut frame = validated_frame(payer, SenderId::from(2), 0, 100, 1);
+        Arc::make_mut(frame.transaction.frame_validation.as_mut().unwrap()).payer_balance =
+            ordinary_cost + U256::ONE;
+        let frame_hash = *frame.hash();
+        pool.insert_tx(frame, U256::MAX, 0).unwrap();
+        assert_eq!(pool.ordinary_payer_cost(payer, None), Some(ordinary_cost));
+
+        let mut sponsored = validated_frame(Address::repeat_byte(2), SenderId::from(3), 0, 100, 2);
+        let metadata = Arc::make_mut(sponsored.transaction.frame_validation.as_mut().unwrap());
+        metadata.payer = payer;
+        metadata.payer_balance = ordinary_cost + U256::ONE;
+        assert!(matches!(
+            pool.insert_tx(sponsored.clone(), U256::MAX, 0),
+            Err(InsertErr::FramePolicy { reason: "payer balance exceeded", .. })
+        ));
+        pool.remove_transaction_by_hash(&frame_hash).unwrap();
+        assert_eq!(pool.ordinary_payer_cost(payer, None), Some(ordinary_cost));
+        assert!(matches!(
+            pool.insert_tx(sponsored, U256::MAX, 0),
+            Err(InsertErr::FramePolicy { reason: "payer balance exceeded", .. })
+        ));
+        pool.assert_invariants();
+    }
+
+    #[reth_concurrency::test]
+    fn frame_sender_identity_follows_admission_replacement_and_removal() {
+        let sender = Address::repeat_byte(1);
+        let pool = PoolInner::new(
+            OkValidator::<EthPooledTransaction>::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        let transaction = |nonce, price| {
+            let mut tx = validated_frame(sender, SenderId::from(0), nonce, price, 1);
+            Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap()).state_nonce = 0;
+            tx
+        };
+        let submit = |tx: ValidPoolTransaction<EthPooledTransaction>| {
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::MAX,
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::Valid(tx.transaction),
+                    propagate: true,
+                    authorities: None,
+                }],
+            )
+            .pop()
+            .unwrap()
+        };
+        let first = submit(transaction(0, 100)).unwrap();
+        let lane = pool.get(&first.hash).unwrap().sender_id();
+        for nonce in 1..=256 {
+            let error = submit(transaction(nonce, 100)).unwrap_err();
+            assert!(matches!(
+                error.kind,
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip8141(
+                    Eip8141PoolTransactionError::PublicMempoolPolicy(
+                        "sender already has a pending frame transaction"
+                    )
+                ))
+            ));
+            let current = pool.pool.read();
+            assert_eq!(current.all_transactions.sender_info.len(), 1);
+            assert_eq!(current.all_transactions.sender_lanes(sender).count(), 1);
+            current.assert_invariants();
+        }
+        assert_eq!(pool.identifiers.read().sender_id(&sender), Some(lane));
+        assert_eq!(pool.identifiers.read().address(&lane), Some(&sender));
+        let replacement = submit(transaction(0, 120)).unwrap();
+        assert_eq!(pool.get(&replacement.hash).unwrap().sender_id(), lane);
+        assert!(pool.get(&first.hash).is_none());
+        assert_eq!(pool.remove_transactions_by_sender(sender).len(), 1);
+        {
+            let current = pool.pool.read();
+            assert!(current.all_transactions.sender_info.is_empty());
+            assert!(current.all_transactions.sender_ids.is_empty());
+            current.assert_invariants();
+        }
+        let next = submit(transaction(0, 100)).unwrap();
+        assert_eq!(pool.get(&next.hash).unwrap().sender_id(), lane);
+        pool.remove_transactions(vec![next.hash]);
+        assert!(pool.all_transactions_by_sender(sender).pending.is_empty());
+        assert!(pool.all_transactions_by_sender(sender).queued.is_empty());
+        assert!(pool.pool.read().all_transactions.sender_info.is_empty());
+        assert!(pool.pool.read().all_transactions.sender_ids.is_empty());
+    }
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -3700,7 +4527,7 @@ mod tests {
             }
 
             // The fee differs from the initial marker, so this takes the all-transactions path.
-            pool.update(&Default::default());
+            pool.update(&Default::default(), |_| {});
             let sender_ids = senders.map(|sender| f.ids.sender_id(&sender).unwrap());
             (pool, sender_ids)
         };
@@ -3719,11 +4546,11 @@ mod tests {
             SenderInfo { state_nonce: starting_nonces[1], balance: U256::ZERO },
         );
 
-        let mut changed_sender_updates = changed_senders_only.update(&changed);
+        let mut changed_sender_updates = changed_senders_only.update(&changed, |_| {});
         // Force the reference pool through the all-transactions path with the same pending fees.
         full_update.last_full_update_fees.base_fee =
             full_update.last_full_update_fees.base_fee.saturating_add(1);
-        let mut full_updates = full_update.update(&changed);
+        let mut full_updates = full_update.update(&changed, |_| {});
 
         let update_key = |update: &PoolUpdate| {
             let destination = match &update.destination {
@@ -3758,7 +4585,7 @@ mod tests {
         let id = *validated.id();
         pool.add_transaction(validated, U256::from(1_000_000), 0, None).unwrap();
 
-        pool.all_transactions.update(&Default::default());
+        pool.all_transactions.update(&Default::default(), |_| {});
         assert!(pool
             .all_transactions
             .txs
@@ -3770,7 +4597,7 @@ mod tests {
         // raising the base fee past the tx must still reach it even though no account changed,
         // otherwise the fast path would leave a stale fee bit behind
         pool.all_transactions.pending_fees.base_fee = (tx.max_fee_per_gas() + 1) as u64;
-        pool.all_transactions.update(&Default::default());
+        pool.all_transactions.update(&Default::default(), |_| {});
 
         assert!(
             !pool
@@ -3789,7 +4616,7 @@ mod tests {
         let mut pool = AllTransactions::<MockTransaction>::default();
         pool.pending_fees.blob_fee += 1;
 
-        pool.update(&Default::default());
+        pool.update(&Default::default(), |_| {});
 
         assert_eq!(pool.last_full_update_fees, pool.pending_fees);
     }
@@ -3812,12 +4639,12 @@ mod tests {
         let descendant = f.validated(descendant);
         let descendant_id = *descendant.id();
         pool.insert_tx(descendant, balance, 0).unwrap();
-        pool.update(&Default::default());
+        pool.update(&Default::default(), |_| {});
 
         // The fee increase cannot affect a nonce-gapped transaction yet, but closing its gap must
         // evaluate it against the current fee.
         pool.pending_fees.base_fee = 200;
-        pool.update(&Default::default());
+        pool.update(&Default::default(), |_| {});
         assert!(pool.get(&descendant_id).unwrap().state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
 
         let predecessor = MockTransaction::eip1559()
@@ -3859,7 +4686,7 @@ mod tests {
         }
 
         pool.pending_fees.base_fee = 100;
-        pool.update(&Default::default());
+        pool.update(&Default::default(), |_| {});
 
         for id in ids {
             assert_eq!(pool.get(&id).unwrap().subpool, SubPool::Pending);
@@ -3889,7 +4716,7 @@ mod tests {
         }
 
         pool.pending_fees.base_fee = 100;
-        pool.update(&Default::default());
+        pool.update(&Default::default(), |_| {});
 
         assert_eq!(pool.get(&ids[0]).unwrap().subpool, SubPool::Pending);
         assert_eq!(pool.get(&ids[1]).unwrap().subpool, SubPool::BaseFee);
@@ -3942,7 +4769,11 @@ mod tests {
 
         assert_eq!(pool.pending_pool.len(), 1);
 
-        pool.update_basefee((tx.max_fee_per_gas() + 1) as u64, |_| {});
+        pool.update_basefee(
+            (tx.max_fee_per_gas() + 1) as u64,
+            pool.all_transactions.pending_fees.blob_fee,
+            |_| {},
+        );
 
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
@@ -4080,7 +4911,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 1);
 
         // Raise base fee beyond the transaction's cap so it gets parked in BaseFee pool.
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.basefee_pool.len(), 1);
 
@@ -4209,7 +5040,7 @@ mod tests {
 
         // Raise base fee beyond the transaction's cap so it gets parked in Blob pool.
         let high_base_fee = 600;
-        pool.update_basefee(high_base_fee, |_| {});
+        pool.update_basefee(high_base_fee, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert!(pool.pending_pool.is_empty());
         assert_eq!(pool.blob_pool.len(), 1);
 
@@ -4251,7 +5082,7 @@ mod tests {
         pool.add_transaction(validated, U256::from(1_000_000), 0, None).unwrap();
 
         // Raise the base fee beyond the transaction's cap so it gets parked in the blob pool.
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
         assert_eq!(pool.blob_pool.len(), 1);
 
         let queued = pool.queued_transactions();
@@ -4655,7 +5486,7 @@ mod tests {
 
         // set the base fee of the pool
         let pool_base_fee = 100;
-        pool.update_basefee(pool_base_fee, |_| {});
+        pool.update_basefee(pool_base_fee, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         // 2 txs, that should put the pool over the size limit but not max txs
         let a_txs = MockTransactionSet::dependent(a_sender, 0, 3, TxType::Eip1559)
@@ -5182,6 +6013,56 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn payload_keeps_live_arrival_with_same_priority_and_submission_id() {
+        let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        let mut factory = MockTransactionFactory::default();
+        let mut transaction = |sender, cap| {
+            factory.validated(
+                MockTransaction::eip1559()
+                    .with_sender(Address::repeat_byte(sender))
+                    .with_max_fee(cap)
+                    .with_priority_fee(5),
+            )
+        };
+        let unlocked = transaction(1, 95);
+        let first = transaction(2, 105);
+        let colliding = transaction(3, 105);
+        let mut expected = [*unlocked.hash(), *first.hash(), *colliding.hash()];
+        pool.add_transaction(unlocked, U256::MAX, 0, None).unwrap();
+        assert_eq!(pool.basefee_pool.len(), 1);
+
+        // The unlocked transaction has synthetic ID 1. Both arrivals are priced at the payload's
+        // base fee, so the second arrival ties the unlocked transaction on both fee and ID.
+        let best = pool.best_transactions_with_attributes(BestTransactionsAttributes::base_fee(90));
+        for tx in [first, colliding] {
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+        }
+        let mut actual = best.map(|tx| *tx.hash()).collect::<Vec<_>>();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[reth_concurrency::test]
+    fn payload_filters_live_transactions_at_snapshot_fees() {
+        let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
+        let initial =
+            BlockInfo { pending_basefee: 100, pending_blob_fee: Some(0), ..pool.block_info() };
+        pool.set_block_info(initial);
+        let mut best =
+            pool.best_transactions_with_attributes(BestTransactionsAttributes::base_fee(100));
+
+        pool.set_block_info(BlockInfo { pending_basefee: 90, ..initial });
+        let mut factory = MockTransactionFactory::default();
+        let tx = factory.validated(MockTransaction::eip1559().with_max_fee(95));
+        pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+
+        assert_eq!(pool.pending_pool.len(), 1);
+        assert!(best.next().is_none());
+    }
+
+    #[reth_concurrency::test]
     fn test_best_with_attributes() {
         let on_chain_balance = U256::MAX;
         let on_chain_nonce = 0;
@@ -5283,7 +6164,7 @@ mod tests {
             // 9. Base fee decrease, blob fee decrease
             (
                 BestTransactionsAttributes::new(base_fee - 10, Some(blob_fee - 10)),
-                vec![tx1, tx2, tx5, tx3, tx4, tx6, tx7],
+                vec![tx1, tx2, tx3, tx4, tx5, tx6, tx7],
             ),
         ];
 
@@ -5507,7 +6388,7 @@ mod tests {
             .inc_limit();
 
         // Set high basefee so transaction goes to BaseFee pool initially
-        pool.update_basefee(600, |_| {});
+        pool.update_basefee(600, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         let validated = f.validated(non_4844_tx);
         let tx_id = *validated.id();
@@ -5523,7 +6404,7 @@ mod tests {
 
         // Decrease basefee - transaction should be promoted to Pending
         // This is where PR #18215 bug would manifest: blob fee bit incorrectly removed
-        pool.update_basefee(400, |_| {});
+        pool.update_basefee(400, pool.all_transactions.pending_fees.blob_fee, |_| {});
 
         // After basefee decrease: should be promoted to Pending with blob fee bit preserved
         let tx_meta = pool.all_transactions.txs.get(&tx_id).unwrap();

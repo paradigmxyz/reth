@@ -15,7 +15,7 @@ workspace = true
 # reth
 reth-primitives-traits.workspace = true
 reth-evm.workspace = true
-reth-rpc-traits.workspace = true
+reth-rpc-traits = { workspace = true, features = ["std"] }
 
 # ethereum
 alloy-primitives.workspace = true
@@ -23,6 +23,7 @@ alloy-rpc-types-eth = { workspace = true, features = ["serde"] }
 alloy-consensus.workspace = true
 alloy-network.workspace = true
 alloy-json-rpc.workspace = true
+alloy-eips.workspace = true
 evm2.workspace = true
 
 # io

@@ -141,12 +141,12 @@ impl<N: NodePrimitives> TestBlockBuilder<N> {
             .iter()
             .enumerate()
             .map(|(idx, tx)| {
-                Receipt {
-                    tx_type: tx.tx_type(),
-                    success: true,
-                    cumulative_gas_used: (idx as u64 + 1) * MIN_TRANSACTION_GAS,
-                    ..Default::default()
-                }
+                Receipt::standard(
+                    tx.tx_type(),
+                    true,
+                    (idx as u64 + 1) * MIN_TRANSACTION_GAS,
+                    vec![],
+                )
                 .into_with_bloom()
             })
             .collect::<Vec<_>>();
@@ -297,11 +297,13 @@ impl<N: NodePrimitives> TestBlockBuilder<N> {
                 .transactions
                 .iter()
                 .enumerate()
-                .map(|(idx, tx)| Receipt {
-                    tx_type: tx.tx_type(),
-                    success: true,
-                    cumulative_gas_used: (idx as u64 + 1) * MIN_TRANSACTION_GAS,
-                    ..Default::default()
+                .map(|(idx, tx)| {
+                    Receipt::standard(
+                        tx.tx_type(),
+                        true,
+                        (idx as u64 + 1) * MIN_TRANSACTION_GAS,
+                        vec![],
+                    )
                 })
                 .collect()
         } else {
@@ -386,11 +388,13 @@ impl<N: NodePrimitives> TestBlockBuilder<N> {
             .transactions
             .iter()
             .enumerate()
-            .map(|(idx, tx)| Receipt {
-                tx_type: tx.tx_type(),
-                success: true,
-                cumulative_gas_used: (idx as u64 + 1) * MIN_TRANSACTION_GAS,
-                ..Default::default()
+            .map(|(idx, tx)| {
+                Receipt::standard(
+                    tx.tx_type(),
+                    true,
+                    (idx as u64 + 1) * MIN_TRANSACTION_GAS,
+                    vec![],
+                )
             })
             .collect::<Vec<_>>();
 

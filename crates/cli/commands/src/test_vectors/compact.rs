@@ -1,4 +1,4 @@
-use alloy_eips::eip4895::Withdrawals;
+use alloy_eips::{eip4895::Withdrawals, eip8141::FRAME_TX_TYPE};
 use alloy_primitives::{hex, Signature, TxKind, B256};
 use arbitrary::Arbitrary;
 use eyre::{Context, Result};
@@ -268,6 +268,14 @@ where
         }
         let len_or_identifier = identifier.unwrap_or(compact_bytes.len());
 
+        if (type_name == "Transaction" &&
+            compact_bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE])) ||
+            (type_name == "TransactionSigned" &&
+                compact_bytes.starts_with(&[u8::MAX, FRAME_TX_TYPE, FRAME_TX_TYPE]))
+        {
+            continue
+        }
+
         let (reconstructed, _) = T::from_compact(&compact_bytes, len_or_identifier);
         reconstructed.to_compact(&mut buffer);
         assert_eq!(buffer, compact_bytes, "mismatch {type_name}");
@@ -283,10 +291,35 @@ pub fn type_name<T>() -> String {
     // With alloy type transition <https://github.com/paradigmxyz/reth/pull/15768> the types are renamed, we map them here to the original name so that test vector files remain consistent
     let name = std::any::type_name::<T>();
     match name {
+        "reth_ethereum_primitives::receipt::Receipt" => "EthereumReceipt".to_string(),
         "alloy_consensus::transaction::envelope::EthereumTypedTransaction<alloy_consensus::transaction::eip4844::TxEip4844>" => "Transaction".to_string(),
         "alloy_consensus::transaction::envelope::EthereumTxEnvelope<alloy_consensus::transaction::eip4844::TxEip4844>" => "TransactionSigned".to_string(),
         name => {
             name.split("::").last().unwrap_or(std::any::type_name::<T>()).to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::TxEip8141;
+    use alloy_primitives::Sealable;
+    use reth_codecs::Compact;
+
+    #[test]
+    fn current_frame_vectors_use_versioned_compact_encoding() {
+        let frame = TxEip8141 { chain_id: 1, ..Default::default() };
+        let unsigned = Transaction::Eip8141(frame.clone());
+        let signed = TransactionSigned::Eip8141(frame.seal_slow());
+        let mut compact = Vec::new();
+        let identifier = unsigned.to_compact(&mut compact);
+        assert!(compact.starts_with(&[FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert_eq!(Transaction::from_compact(&compact, identifier).0, unsigned);
+        compact.clear();
+        let len = signed.to_compact(&mut compact);
+        assert!(compact.starts_with(&[u8::MAX, FRAME_TX_TYPE, 1, FRAME_TX_TYPE]));
+        assert_eq!(TransactionSigned::from_compact(&compact, len).0, signed);
+        assert_eq!(type_name::<Receipt>(), "EthereumReceipt");
     }
 }

@@ -4,16 +4,7 @@ set -eo pipefail
 # List of tar files to load
 IMAGES=(
     "/tmp/hiveproxy.tar"
-    "/tmp/devp2p.tar"
-    "/tmp/engine.tar"
-    "/tmp/rpc_compat.tar"
-    "/tmp/smoke_genesis.tar"
-    "/tmp/smoke_network.tar"
-    "/tmp/ethereum_sync.tar"
-    "/tmp/eels_enginex.tar"
-    "/tmp/eels_wirex.tar"
-    "/tmp/eels_reorg.tar"
-    "/tmp/eels_blobs.tar"
+    /tmp/eels_*.tar
     "/tmp/reth_image.tar"
 )
 

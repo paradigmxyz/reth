@@ -1,6 +1,6 @@
 //! Stream wrapper that simulates reorgs.
 
-use alloy_consensus::{BlockHeader, Transaction};
+use alloy_consensus::BlockHeader;
 use alloy_primitives::Bytes;
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatus};
 use futures::{stream::FuturesUnordered, Stream, StreamExt, TryFutureExt};
@@ -292,7 +292,7 @@ where
 
     for tx in candidate_transactions {
         // ensure we still have capacity for this transaction
-        if builder.executor_mut().validate_transaction_gas_limit(tx.gas_limit()).is_err() {
+        if builder.executor_mut().validate_transaction_gas(&tx).is_err() {
             continue
         }
 
