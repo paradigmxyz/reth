@@ -16,8 +16,8 @@ use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_rpc_api::{RethApiServer, RethJitAction};
 use reth_rpc_eth_types::{EthApiError, EthResult};
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider, StateProviderFactory,
-    TransactionVariant,
+    BlockHashReader, BlockIdReader, BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider,
+    StateProviderFactory, TransactionVariant,
 };
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
@@ -87,12 +87,20 @@ where
     }
 
     fn try_balance_changes_in_block(&self, block_id: BlockId) -> EthResult<AddressMap<U256>> {
-        let Some(block_number) = self.provider().block_number_for_id(block_id)? else {
+        let Some(header) = self.provider().sealed_header_by_id(block_id)? else {
             return Err(EthApiError::HeaderNotFound(block_id))
         };
+        let block_number = header.number();
+        let block_hash = header.hash();
 
-        let state = self.provider().state_by_block_id(block_id)?;
+        let state = self.provider().history_by_block_hash(block_hash)?;
         let accounts_before = self.provider().account_block_changeset(block_number)?;
+        // `account_block_changeset` only reads by canonical block number, so verify the block
+        // hash still identifies that canonical block.
+        if self.provider().block_hash(block_number)? != Some(block_hash) {
+            return Err(EthApiError::HeaderNotFound(block_hash.into()))
+        }
+
         let hash_map = accounts_before.iter().try_fold(
             AddressMap::default(),
             |mut hash_map, account_before| -> RethResult<_> {
@@ -161,28 +169,42 @@ where
         block_count: u64,
         cancel: &CancelOnDrop,
     ) -> EthResult<Option<ExecutionOutcome<N::Receipt>>> {
-        let Some(start_block) = self.provider().block_number_for_id(block_id)? else {
+        let first_block = if let Some(start_hash) = self.provider().block_hash_for_id(block_id)? &&
+            let Some(block) = self
+                .provider()
+                .sealed_block_with_senders(start_hash.into(), TransactionVariant::WithHash)?
+        {
+            block
+        } else {
             return Ok(None)
         };
 
+        let start_block = first_block.number();
         if start_block == 0 {
             return Ok(Some(ExecutionOutcome::default()))
         }
 
-        let state_provider = self.provider().history_by_block_number(start_block - 1)?;
+        let state_provider = self.provider().history_by_block_hash(first_block.parent_hash())?;
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
         let mut blocks = Vec::with_capacity(block_count as usize);
-        for block_number in start_block..start_block + block_count {
+        let mut expected_parent_hash = first_block.hash();
+        blocks.push(first_block);
+
+        for block_number in start_block.saturating_add(1)..start_block.saturating_add(block_count) {
             let Some(block) = self
                 .provider()
                 .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
             else {
-                if block_number == start_block {
-                    return Ok(None)
-                }
                 break;
             };
+            if block.parent_hash() != expected_parent_hash {
+                return Err(EthApiError::Internal(RethError::msg(format!(
+                    "block {block_number} parent hash mismatch: expected {expected_parent_hash}, got {}",
+                    block.parent_hash()
+                ))))
+            }
+            expected_parent_hash = block.hash();
             blocks.push(block);
         }
 
@@ -449,20 +471,491 @@ struct RethApiInner<Provider, EvmConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{constants::ETH_TO_WEI, Block, Header};
+    use alloy_consensus::{constants::ETH_TO_WEI, transaction::TransactionMeta, Block, Header};
+    use alloy_eips::{BlockHashOrNumber, BlockNumHash, BlockNumberOrTag};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
     use evm2::evm::AccountInfo;
-    use reth_chainspec::ChainSpecBuilder;
+    use parking_lot::Mutex;
+    use reth_chain_state::{CanonStateNotifications, ExecutedBlock};
+    use reth_chainspec::{ChainInfo, ChainSpecBuilder};
+    use reth_db_api::models::{AccountBeforeTx, StoredBlockBodyIndices};
     use reth_db_common::init::init_genesis;
+    use reth_errors::ProviderResult;
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_primitives_traits::Block as _;
+    use reth_execution_types::RecoveredBlockAndExecutionOutput;
+    use reth_primitives_traits::{Block as _, RecoveredBlock, SealedOrRecoveredBlock};
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
         BlockWriter,
     };
+    use reth_storage_api::{
+        BlockBodyIndicesProvider, BlockNumReader, BlockSource, HeaderProvider, ReceiptProvider,
+        ReceiptProviderIdExt, StateProviderBox, TransactionsProvider,
+    };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
+    use std::{
+        collections::BTreeMap,
+        ops::{RangeBounds, RangeInclusive},
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReorgHook {
+        SealedHeaderById,
+        BlockHashForId,
+        HistoryByBlockHash,
+        AccountBlockChangeset,
+    }
+
+    type HookFn = Box<dyn FnOnce() + Send>;
+
+    #[derive(Clone)]
+    struct ReorgProvider<P> {
+        inner: P,
+        canonical_hashes: Arc<Mutex<BTreeMap<BlockNumber, B256>>>,
+        recorded_history_hashes: Arc<Mutex<Vec<B256>>>,
+        hook: Arc<Mutex<Option<(ReorgHook, HookFn)>>>,
+    }
+
+    impl<P> ReorgProvider<P> {
+        fn new(inner: P) -> Self {
+            Self {
+                inner,
+                canonical_hashes: Default::default(),
+                recorded_history_hashes: Default::default(),
+                hook: Default::default(),
+            }
+        }
+
+        fn set_canonical_hashes(&self, hashes: impl IntoIterator<Item = (BlockNumber, B256)>) {
+            let mut guard = self.canonical_hashes.lock();
+            guard.clear();
+            guard.extend(hashes);
+        }
+
+        fn set_hook(&self, target: ReorgHook, f: impl FnOnce() + Send + 'static) {
+            *self.hook.lock() = Some((target, Box::new(f)));
+        }
+
+        fn take_recorded_history_hashes(&self) -> Vec<B256> {
+            std::mem::take(&mut *self.recorded_history_hashes.lock())
+        }
+
+        fn run_hook(&self, target: ReorgHook) {
+            let callback = {
+                let mut guard = self.hook.lock();
+                if guard.as_ref().is_some_and(|(hook, _)| *hook == target) {
+                    guard.take().map(|(_, f)| f)
+                } else {
+                    None
+                }
+            };
+            if let Some(f) = callback {
+                f();
+            }
+        }
+    }
+
+    impl<P: BlockHashReader> BlockHashReader for ReorgProvider<P> {
+        fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+            if let Some(&hash) = self.canonical_hashes.lock().get(&number) {
+                return Ok(Some(hash))
+            }
+            self.inner.block_hash(number)
+        }
+
+        fn canonical_hashes_range(
+            &self,
+            start: BlockNumber,
+            end: BlockNumber,
+        ) -> ProviderResult<Vec<B256>> {
+            self.inner.canonical_hashes_range(start, end)
+        }
+    }
+
+    impl<P: BlockNumReader> BlockNumReader for ReorgProvider<P> {
+        fn chain_info(&self) -> ProviderResult<ChainInfo> {
+            self.inner.chain_info()
+        }
+
+        fn best_block_number(&self) -> ProviderResult<BlockNumber> {
+            self.inner.best_block_number()
+        }
+
+        fn last_block_number(&self) -> ProviderResult<BlockNumber> {
+            self.inner.last_block_number()
+        }
+
+        fn earliest_block_number(&self) -> ProviderResult<BlockNumber> {
+            self.inner.earliest_block_number()
+        }
+
+        fn block_number(&self, hash: B256) -> ProviderResult<Option<BlockNumber>> {
+            self.inner.block_number(hash)
+        }
+    }
+
+    impl<P: BlockIdReader> BlockIdReader for ReorgProvider<P> {
+        fn block_hash_for_id(&self, block_id: BlockId) -> ProviderResult<Option<B256>> {
+            let hash = if let BlockId::Number(BlockNumberOrTag::Number(number)) = block_id &&
+                let Some(&hash) = self.canonical_hashes.lock().get(&number)
+            {
+                Some(hash)
+            } else {
+                self.inner.block_hash_for_id(block_id)?
+            };
+            self.run_hook(ReorgHook::BlockHashForId);
+            Ok(hash)
+        }
+
+        fn pending_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.pending_block_num_hash()
+        }
+
+        fn safe_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.safe_block_num_hash()
+        }
+
+        fn finalized_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.finalized_block_num_hash()
+        }
+    }
+
+    impl<P: HeaderProvider> HeaderProvider for ReorgProvider<P> {
+        type Header = P::Header;
+
+        fn header(&self, block_hash: BlockHash) -> ProviderResult<Option<Self::Header>> {
+            self.inner.header(block_hash)
+        }
+
+        fn header_by_number(&self, num: u64) -> ProviderResult<Option<Self::Header>> {
+            self.inner.header_by_number(num)
+        }
+
+        fn headers_range(
+            &self,
+            range: impl RangeBounds<BlockNumber>,
+        ) -> ProviderResult<Vec<Self::Header>> {
+            self.inner.headers_range(range)
+        }
+
+        fn sealed_header(
+            &self,
+            number: BlockNumber,
+        ) -> ProviderResult<Option<SealedHeader<Self::Header>>> {
+            self.inner.sealed_header(number)
+        }
+
+        fn sealed_headers_while(
+            &self,
+            range: impl RangeBounds<BlockNumber>,
+            predicate: impl FnMut(&SealedHeader<Self::Header>) -> bool,
+        ) -> ProviderResult<Vec<SealedHeader<Self::Header>>> {
+            self.inner.sealed_headers_while(range, predicate)
+        }
+    }
+
+    impl<P: BlockBodyIndicesProvider> BlockBodyIndicesProvider for ReorgProvider<P> {
+        fn block_body_indices(&self, num: u64) -> ProviderResult<Option<StoredBlockBodyIndices>> {
+            self.inner.block_body_indices(num)
+        }
+
+        fn block_body_indices_range(
+            &self,
+            range: RangeInclusive<BlockNumber>,
+        ) -> ProviderResult<Vec<StoredBlockBodyIndices>> {
+            self.inner.block_body_indices_range(range)
+        }
+    }
+
+    impl<P: TransactionsProvider> TransactionsProvider for ReorgProvider<P> {
+        type Transaction = P::Transaction;
+
+        fn transaction_id(&self, tx_hash: TxHash) -> ProviderResult<Option<TxNumber>> {
+            self.inner.transaction_id(tx_hash)
+        }
+
+        fn transaction_by_id(&self, id: TxNumber) -> ProviderResult<Option<Self::Transaction>> {
+            self.inner.transaction_by_id(id)
+        }
+
+        fn transaction_by_id_unhashed(
+            &self,
+            id: TxNumber,
+        ) -> ProviderResult<Option<Self::Transaction>> {
+            self.inner.transaction_by_id_unhashed(id)
+        }
+
+        fn transaction_by_hash(&self, hash: TxHash) -> ProviderResult<Option<Self::Transaction>> {
+            self.inner.transaction_by_hash(hash)
+        }
+
+        fn transaction_by_hash_with_meta(
+            &self,
+            hash: TxHash,
+        ) -> ProviderResult<Option<(Self::Transaction, TransactionMeta)>> {
+            self.inner.transaction_by_hash_with_meta(hash)
+        }
+
+        fn transactions_by_block(
+            &self,
+            block: BlockHashOrNumber,
+        ) -> ProviderResult<Option<Vec<Self::Transaction>>> {
+            self.inner.transactions_by_block(block)
+        }
+
+        fn transactions_by_block_range(
+            &self,
+            range: impl RangeBounds<BlockNumber>,
+        ) -> ProviderResult<Vec<Vec<Self::Transaction>>> {
+            self.inner.transactions_by_block_range(range)
+        }
+
+        fn transactions_by_tx_range(
+            &self,
+            range: impl RangeBounds<TxNumber>,
+        ) -> ProviderResult<Vec<Self::Transaction>> {
+            self.inner.transactions_by_tx_range(range)
+        }
+
+        fn senders_by_tx_range(
+            &self,
+            range: impl RangeBounds<TxNumber>,
+        ) -> ProviderResult<Vec<Address>> {
+            self.inner.senders_by_tx_range(range)
+        }
+
+        fn transaction_sender(&self, id: TxNumber) -> ProviderResult<Option<Address>> {
+            self.inner.transaction_sender(id)
+        }
+    }
+
+    impl<P: ReceiptProvider> ReceiptProvider for ReorgProvider<P> {
+        type Receipt = P::Receipt;
+
+        fn receipt(&self, id: TxNumber) -> ProviderResult<Option<Self::Receipt>> {
+            self.inner.receipt(id)
+        }
+
+        fn receipt_by_hash(&self, hash: TxHash) -> ProviderResult<Option<Self::Receipt>> {
+            self.inner.receipt_by_hash(hash)
+        }
+
+        fn receipts_by_block(
+            &self,
+            block: BlockHashOrNumber,
+        ) -> ProviderResult<Option<Vec<Self::Receipt>>> {
+            self.inner.receipts_by_block(block)
+        }
+
+        fn receipts_by_tx_range(
+            &self,
+            range: impl RangeBounds<TxNumber>,
+        ) -> ProviderResult<Vec<Self::Receipt>> {
+            self.inner.receipts_by_tx_range(range)
+        }
+
+        fn receipts_by_block_range(
+            &self,
+            block_range: RangeInclusive<BlockNumber>,
+        ) -> ProviderResult<Vec<Vec<Self::Receipt>>> {
+            self.inner.receipts_by_block_range(block_range)
+        }
+    }
+
+    impl<P: ReceiptProviderIdExt> ReceiptProviderIdExt for ReorgProvider<P> {}
+
+    impl<P: BlockReader> BlockReader for ReorgProvider<P> {
+        type Block = P::Block;
+
+        fn find_block_by_hash(
+            &self,
+            hash: B256,
+            source: BlockSource,
+        ) -> ProviderResult<Option<Self::Block>> {
+            self.inner.find_block_by_hash(hash, source)
+        }
+
+        fn find_sealed_or_recovered_block(
+            &self,
+            hash: B256,
+            source: BlockSource,
+        ) -> ProviderResult<Option<SealedOrRecoveredBlock<Self::Block>>> {
+            self.inner.find_sealed_or_recovered_block(hash, source)
+        }
+
+        fn block(&self, id: BlockHashOrNumber) -> ProviderResult<Option<Self::Block>> {
+            self.inner.block(id)
+        }
+
+        fn pending_block(&self) -> ProviderResult<Option<Arc<RecoveredBlock<Self::Block>>>> {
+            self.inner.pending_block()
+        }
+
+        fn pending_block_and_receipts(
+            &self,
+        ) -> ProviderResult<Option<RecoveredBlockAndExecutionOutput<Self::Block, Self::Receipt>>>
+        {
+            self.inner.pending_block_and_receipts()
+        }
+
+        fn recovered_block(
+            &self,
+            id: BlockHashOrNumber,
+            transaction_kind: TransactionVariant,
+        ) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
+            self.inner.recovered_block(id, transaction_kind)
+        }
+
+        fn sealed_block_with_senders(
+            &self,
+            id: BlockHashOrNumber,
+            transaction_kind: TransactionVariant,
+        ) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
+            let id = match id {
+                BlockHashOrNumber::Number(number) => self
+                    .canonical_hashes
+                    .lock()
+                    .get(&number)
+                    .copied()
+                    .map_or(id, BlockHashOrNumber::Hash),
+                BlockHashOrNumber::Hash(_) => id,
+            };
+            self.inner.sealed_block_with_senders(id, transaction_kind)
+        }
+
+        fn block_range(
+            &self,
+            range: RangeInclusive<BlockNumber>,
+        ) -> ProviderResult<Vec<Self::Block>> {
+            self.inner.block_range(range)
+        }
+
+        fn block_with_senders_range(
+            &self,
+            range: RangeInclusive<BlockNumber>,
+        ) -> ProviderResult<Vec<RecoveredBlock<Self::Block>>> {
+            self.inner.block_with_senders_range(range)
+        }
+
+        fn recovered_block_range(
+            &self,
+            range: RangeInclusive<BlockNumber>,
+        ) -> ProviderResult<Vec<RecoveredBlock<Self::Block>>> {
+            self.inner.recovered_block_range(range)
+        }
+
+        fn block_by_transaction_id(&self, id: TxNumber) -> ProviderResult<Option<BlockNumber>> {
+            self.inner.block_by_transaction_id(id)
+        }
+    }
+
+    impl<P: BlockReaderIdExt> BlockReaderIdExt for ReorgProvider<P> {
+        fn block_by_id(&self, id: BlockId) -> ProviderResult<Option<Self::Block>> {
+            self.inner.block_by_id(id)
+        }
+
+        fn sealed_header_by_id(
+            &self,
+            id: BlockId,
+        ) -> ProviderResult<Option<SealedHeader<Self::Header>>> {
+            let header = self.inner.sealed_header_by_id(id)?;
+            self.run_hook(ReorgHook::SealedHeaderById);
+            Ok(header)
+        }
+
+        fn header_by_id(&self, id: BlockId) -> ProviderResult<Option<Self::Header>> {
+            self.inner.header_by_id(id)
+        }
+    }
+
+    impl<P: ChangeSetReader> ChangeSetReader for ReorgProvider<P> {
+        fn account_block_changeset(
+            &self,
+            block_number: BlockNumber,
+        ) -> ProviderResult<Vec<AccountBeforeTx>> {
+            let changeset = self.inner.account_block_changeset(block_number)?;
+            self.run_hook(ReorgHook::AccountBlockChangeset);
+            Ok(changeset)
+        }
+
+        fn get_account_before_block(
+            &self,
+            block_number: BlockNumber,
+            address: Address,
+        ) -> ProviderResult<Option<AccountBeforeTx>> {
+            self.inner.get_account_before_block(block_number, address)
+        }
+
+        fn account_changesets_range(
+            &self,
+            range: impl RangeBounds<BlockNumber>,
+        ) -> ProviderResult<Vec<(BlockNumber, AccountBeforeTx)>> {
+            self.inner.account_changesets_range(range)
+        }
+    }
+
+    impl<P: StateProviderFactory> StateProviderFactory for ReorgProvider<P> {
+        type Primitives = P::Primitives;
+
+        fn latest(&self) -> ProviderResult<StateProviderBox> {
+            self.inner.latest()
+        }
+
+        fn state_with_block_appended(
+            &self,
+            parent_hash: BlockHash,
+            block: ExecutedBlock<Self::Primitives>,
+        ) -> ProviderResult<StateProviderBox> {
+            self.inner.state_with_block_appended(parent_hash, block)
+        }
+
+        fn state_by_block_number_or_tag(
+            &self,
+            number_or_tag: BlockNumberOrTag,
+        ) -> ProviderResult<StateProviderBox> {
+            self.inner.state_by_block_number_or_tag(number_or_tag)
+        }
+
+        fn history_by_block_number(&self, block: BlockNumber) -> ProviderResult<StateProviderBox> {
+            self.inner.history_by_block_number(block)
+        }
+
+        fn history_by_block_hash(&self, block: BlockHash) -> ProviderResult<StateProviderBox> {
+            self.recorded_history_hashes.lock().push(block);
+            let state = self.inner.history_by_block_hash(block)?;
+            self.run_hook(ReorgHook::HistoryByBlockHash);
+            Ok(state)
+        }
+
+        fn state_by_block_hash(&self, block: BlockHash) -> ProviderResult<StateProviderBox> {
+            self.inner.state_by_block_hash(block)
+        }
+
+        fn pending(&self) -> ProviderResult<StateProviderBox> {
+            self.inner.pending()
+        }
+
+        fn pending_state_by_hash(
+            &self,
+            block_hash: B256,
+        ) -> ProviderResult<Option<StateProviderBox>> {
+            self.inner.pending_state_by_hash(block_hash)
+        }
+
+        fn maybe_pending(&self) -> ProviderResult<Option<StateProviderBox>> {
+            self.inner.maybe_pending()
+        }
+    }
+
+    impl<P: CanonStateSubscriptions> CanonStateSubscriptions for ReorgProvider<P> {
+        type Primitives = P::Primitives;
+
+        fn subscribe_to_canonical_state(&self) -> CanonStateNotifications<Self::Primitives> {
+            self.inner.subscribe_to_canonical_state()
+        }
+    }
 
     #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
@@ -592,5 +1085,167 @@ mod tests {
             api.try_block_execution_outcome(2.into(), 1, &cancel),
             Err(EthApiError::InternalEthError)
         ));
+    }
+
+    #[reth_concurrency::test]
+    fn balance_changes_in_block_pins_header_across_tip_advance_and_reorg() {
+        let address = Address::with_last_byte(1);
+        let factory = create_test_provider_factory_with_chain_spec(Arc::new(
+            ChainSpecBuilder::mainnet().genesis(Genesis::default()).build(),
+        ));
+        let genesis_hash = init_genesis(&factory).unwrap();
+
+        let block1 = Block {
+            header: Header { parent_hash: genesis_hash, number: 1, ..Default::default() },
+            body: Default::default(),
+        }
+        .seal_slow()
+        .try_recover()
+        .unwrap();
+        let block1_hash = block1.hash();
+        let after_block1 = AccountInfo { balance: U256::from(10), nonce: 1, ..Default::default() };
+        let outcome1 = ExecutionOutcome {
+            bundle: BundleState::new(
+                [(address, None, Some(after_block1.clone()), Default::default())],
+                [[(address, Some(None), [])]],
+                [],
+            ),
+            first_block: 1,
+            receipts: vec![vec![]],
+            ..Default::default()
+        };
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                vec![block1],
+                &outcome1,
+                HashedPostState::from_bundle_state::<KeccakKeyHasher>(&outcome1.bundle.state)
+                    .into_sorted(),
+            )
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let wrapper = ReorgProvider::new(BlockchainProvider::new(factory.clone()).unwrap());
+        let api = RethApi::new(wrapper.clone(), (), BlockingTaskGuard::new(1), Runtime::test());
+
+        let factory_for_hook = factory.clone();
+        wrapper.set_hook(ReorgHook::SealedHeaderById, move || {
+            let block2 = Block {
+                header: Header { parent_hash: block1_hash, number: 2, ..Default::default() },
+                body: Default::default(),
+            }
+            .seal_slow()
+            .try_recover()
+            .unwrap();
+            let after_block2 =
+                AccountInfo { balance: U256::from(25), nonce: 2, ..Default::default() };
+            let outcome2 = ExecutionOutcome {
+                bundle: BundleState::new(
+                    [(address, Some(after_block1.clone()), Some(after_block2), Default::default())],
+                    [[(address, Some(Some(after_block1)), [])]],
+                    [],
+                ),
+                first_block: 2,
+                receipts: vec![vec![]],
+                ..Default::default()
+            };
+            let provider_rw = factory_for_hook.provider_rw().unwrap();
+            provider_rw
+                .append_blocks_with_state(
+                    vec![block2],
+                    &outcome2,
+                    HashedPostState::from_bundle_state::<KeccakKeyHasher>(&outcome2.bundle.state)
+                        .into_sorted(),
+                )
+                .unwrap();
+            provider_rw.commit().unwrap();
+        });
+
+        assert_eq!(
+            api.try_balance_changes_in_block(BlockId::latest()).unwrap(),
+            AddressMap::from_iter([(address, U256::from(10))])
+        );
+        assert_eq!(wrapper.take_recorded_history_hashes(), vec![block1_hash]);
+
+        let canonical_hashes = Arc::clone(&wrapper.canonical_hashes);
+        wrapper.set_hook(ReorgHook::AccountBlockChangeset, move || {
+            canonical_hashes.lock().insert(1, B256::with_last_byte(0xff));
+        });
+        assert!(matches!(
+            api.try_balance_changes_in_block(block1_hash.into()),
+            Err(EthApiError::HeaderNotFound(id)) if id == BlockId::from(block1_hash)
+        ));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn block_execution_outcome_pins_block_hash_and_checks_continuity() {
+        let provider = MockEthProvider::default();
+        let beneficiary_a = Address::with_last_byte(0x0a);
+        let beneficiary_b = Address::with_last_byte(0x0b);
+
+        let header_1a = Header { number: 1, extra_data: vec![0x0a].into(), ..Default::default() };
+        let hash_1a = header_1a.hash_slow();
+        let header_2a = Header {
+            number: 2,
+            parent_hash: hash_1a,
+            beneficiary: beneficiary_a,
+            ..Default::default()
+        };
+        let hash_2a = header_2a.hash_slow();
+
+        let header_1b = Header { number: 1, extra_data: vec![0x0b].into(), ..Default::default() };
+        let hash_1b = header_1b.hash_slow();
+        let header_2b = Header {
+            number: 2,
+            parent_hash: hash_1b,
+            beneficiary: beneficiary_b,
+            ..Default::default()
+        };
+        let hash_2b = header_2b.hash_slow();
+
+        for (hash, header) in
+            [(hash_1a, header_1a), (hash_2a, header_2a), (hash_1b, header_1b), (hash_2b, header_2b)]
+        {
+            provider.add_block(hash, Block { header, body: Default::default() });
+        }
+
+        let wrapper = ReorgProvider::new(provider);
+        wrapper.set_canonical_hashes([(1, hash_1a), (2, hash_2a)]);
+        let api = RethApi::new(
+            wrapper.clone(),
+            EthEvmConfig::mainnet(),
+            BlockingTaskGuard::new(1),
+            Runtime::test(),
+        );
+
+        let canonical_hashes = Arc::clone(&wrapper.canonical_hashes);
+        wrapper.set_hook(ReorgHook::BlockHashForId, move || {
+            let mut guard = canonical_hashes.lock();
+            guard.insert(1, hash_1b);
+            guard.insert(2, hash_2b);
+        });
+        let single =
+            api.block_execution_outcome(hash_2a.into(), Some(U64::from(1))).await.unwrap().unwrap();
+        assert_eq!(wrapper.take_recorded_history_hashes(), vec![hash_1a]);
+        assert_eq!(
+            single.account(&beneficiary_a).unwrap().unwrap().balance,
+            U256::from(5 * ETH_TO_WEI)
+        );
+        assert!(single.account(&beneficiary_b).is_none());
+
+        wrapper.set_canonical_hashes([(1, hash_1a), (2, hash_2a)]);
+        let canonical_hashes = Arc::clone(&wrapper.canonical_hashes);
+        wrapper.set_hook(ReorgHook::HistoryByBlockHash, move || {
+            canonical_hashes.lock().insert(2, hash_2b);
+        });
+        let err =
+            api.block_execution_outcome(hash_1a.into(), Some(U64::from(2))).await.unwrap_err();
+        let EthApiError::Internal(inner) = err else {
+            panic!("expected internal error, got {err:?}")
+        };
+        assert_eq!(
+            inner.to_string(),
+            format!("block 2 parent hash mismatch: expected {hash_1a}, got {hash_1b}")
+        );
     }
 }
