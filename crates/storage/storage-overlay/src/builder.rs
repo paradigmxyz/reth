@@ -754,9 +754,12 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
     {
         let (state_trie_tip_block, finish_tip_block) = database_state_frontiers(provider)?;
         self.execution_overlay_at_frontiers(provider, state_trie_tip_block, finish_tip_block)
+            .map(|(overlay, _, fallback_block_number)| (overlay, fallback_block_number))
     }
 
-    /// Returns the in-memory execution overlay using frontiers already read from the provider.
+    /// Returns the in-memory execution overlay using frontiers already read from the provider,
+    /// together with the number of the parent block, whose post-state the overlay represents, and
+    /// the block for historical fallback reads.
     #[instrument(
         level = "trace",
         target = "storage::overlay",
@@ -768,7 +771,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         provider: &Provider,
         state_trie_tip_block: BlockNumHash,
         finish_tip_block: BlockNumHash,
-    ) -> ProviderResult<(Arc<ExecutionOverlay>, Option<BlockNumber>)>
+    ) -> ProviderResult<(Arc<ExecutionOverlay>, BlockNumber, Option<BlockNumber>)>
     where
         Provider: ChangeSetReader
             + StorageChangeSetReader
@@ -778,13 +781,16 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
     {
         let anchor_for_parent =
             self.anchor_at_parent_with_frontiers(provider, state_trie_tip_block, finish_tip_block)?;
-        let (anchor_hash, fallback_block_number) = match anchor_for_parent {
-            AnchorForParent::RevertsRequired { anchor, .. } => {
-                (anchor.hash, Some(anchor.number + 1))
-            }
-            AnchorForParent::NoReverts { anchor } => (anchor.hash, None),
+        let (anchor, fallback_block_number) = match anchor_for_parent {
+            AnchorForParent::RevertsRequired { anchor, .. } => (anchor, Some(anchor.number + 1)),
+            AnchorForParent::NoReverts { anchor } => (anchor, None),
         };
-        Ok((self.resolve_execution_overlay(anchor_hash)?, fallback_block_number))
+        let overlay = self.resolve_execution_overlay(anchor.hash)?;
+        // The overlay holds the blocks after the anchor up to the parent; without any, the anchor
+        // is the parent.
+        let parent_number =
+            overlay.block_hashes().last().map_or(anchor.number, |block| block.number);
+        Ok((overlay, parent_number, fallback_block_number))
     }
 
     /// Resolves the effective overlay (trie updates, hashed state).
