@@ -547,6 +547,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
             &DatabaseProviderRO<N::DB, N>,
             RangeInclusive<BlockNumber>,
         ) -> ProviderResult<Vec<T>>,
+        count_block: impl Fn(&BlockState<N::Primitives>) -> usize,
         append_block: impl Fn(&BlockState<N::Primitives>, &mut Vec<T>),
     ) -> ProviderResult<Vec<T>> {
         let range = changeset_block_range(range, BlockNumber::MAX);
@@ -575,8 +576,12 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         } else {
             Vec::new()
         };
-        for state in memory.into_iter().rev() {
-            append_block(state, &mut changesets);
+        let extra: usize = memory.iter().map(|state| count_block(state)).sum();
+        if extra > 0 {
+            changesets.reserve_exact(extra);
+            for state in memory.into_iter().rev() {
+                append_block(state, &mut changesets);
+            }
         }
         Ok(changesets)
     }
@@ -1395,15 +1400,19 @@ impl<N: ProviderNodeTypes> StorageChangeSetReader for ConsistentProvider<N> {
             range,
             PruneSegment::StorageHistory,
             |db, range| db.storage_changesets_range(range),
+            |state| {
+                state
+                    .block_ref()
+                    .execution_output
+                    .state
+                    .reverts
+                    .iter()
+                    .flatten()
+                    .map(|(_, revert)| revert.storage.len())
+                    .sum()
+            },
             |state, rows| {
-                let reverts = &state.block_ref().execution_output.state.reverts;
-                let total_slots: usize =
-                    reverts.iter().flatten().map(|(_, revert)| revert.storage.len()).sum();
-                if total_slots == 0 {
-                    return
-                }
-                rows.reserve(total_slots);
-                for transition in reverts.iter() {
+                for transition in state.block_ref().execution_output.state.reverts.iter() {
                     for (address, revert) in transition {
                         if !revert.storage.is_empty() {
                             let key = BlockNumberAddress((state.number(), *address));
@@ -1487,18 +1496,19 @@ impl<N: ProviderNodeTypes> ChangeSetReader for ConsistentProvider<N> {
             range,
             PruneSegment::AccountHistory,
             |db, range| db.account_changesets_range(range),
-            |state, rows| {
-                let reverts = &state.block_ref().execution_output.state.reverts;
-                let total_accounts = reverts
+            |state| {
+                state
+                    .block_ref()
+                    .execution_output
+                    .state
+                    .reverts
                     .iter()
                     .flatten()
                     .filter(|(_, revert)| !matches!(revert.account, AccountInfoRevert::DoNothing))
-                    .count();
-                if total_accounts == 0 {
-                    return
-                }
-                rows.reserve(total_accounts);
-                for transition in reverts.iter() {
+                    .count()
+            },
+            |state, rows| {
+                for transition in state.block_ref().execution_output.state.reverts.iter() {
                     for (address, revert) in transition {
                         let info = match &revert.account {
                             AccountInfoRevert::DoNothing => continue,
@@ -2513,8 +2523,13 @@ mod tests {
             expected_storage_range.extend(expected_storage);
         }
 
-        assert_eq!(provider.account_changesets_range(1..=3)?, expected_accounts_range);
-        assert_eq!(provider.storage_changesets_range(1..=3)?, expected_storage_range);
+        let actual_accounts_range = provider.account_changesets_range(1..=3)?;
+        assert_eq!(actual_accounts_range, expected_accounts_range);
+        assert_eq!(actual_accounts_range.capacity(), expected_accounts_range.len());
+
+        let actual_storage_range = provider.storage_changesets_range(1..=3)?;
+        assert_eq!(actual_storage_range, expected_storage_range);
+        assert_eq!(actual_storage_range.capacity(), expected_storage_range.len());
         Ok(())
     }
 }
