@@ -317,7 +317,7 @@ pub enum FromEngine<Req, B: Block> {
     Request(Req),
     /// Downloaded blocks from the network.
     DownloadedBlocks(Vec<SealedBlockWithAccessList<B>>),
-    /// A range download ended because its start header is not at the requested block number.
+    /// A range download ended because a header it requested by hash is at the wrong block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
 }
 
