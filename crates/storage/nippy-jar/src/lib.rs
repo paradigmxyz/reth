@@ -508,6 +508,17 @@ mod tests {
     }
 
     #[test]
+    fn create_jar_with_bare_filename() {
+        let file = tempfile::Builder::new().suffix(".jar").tempfile_in(".").unwrap();
+        let path = Path::new(file.path().file_name().unwrap());
+        let result = NippyJarWriter::new(NippyJar::new_without_header(1, path))
+            .and_then(|_| NippyJar::load_without_header(path));
+        NippyJar::new_without_header(1, path).delete().unwrap();
+
+        result.unwrap();
+    }
+
+    #[test]
     fn test_zstd_with_dictionaries() {
         let (col1, col2) = test_data(None);
         let num_rows = col1.len() as u64;
