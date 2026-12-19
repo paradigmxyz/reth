@@ -216,6 +216,8 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     pub(crate) last_sent_latest_block: Option<u64>,
     /// Deadline for flushing the disconnect message, armed when the disconnect starts.
     pub(crate) disconnect_deadline: Option<Pin<Box<time::Sleep>>>,
+    /// The protocol breach this session is disconnecting for, reported once the disconnect ends.
+    pub(crate) breach: Option<EthStreamError>,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -699,6 +701,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
 
     /// Report back that this session has been closed.
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(error) = self.breach.take() {
+            return self.close_on_error(error, cx)
+        }
         trace!(target: "net::session", remote_peer_id=?self.remote_peer_id, "emitting disconnect");
         let msg = ActiveSessionMessage::Disconnected {
             peer_id: self.remote_peer_id,
@@ -740,6 +745,13 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
             debug!(target: "net::session", remote_peer_id=?self.remote_peer_id, "timed out flushing disconnect");
         }
         self.emit_disconnect(cx)
+    }
+
+    /// Disconnects with [`DisconnectReason::ProtocolBreach`] and reports `error` once done.
+    fn disconnect_on_breach(&mut self, error: EthStreamError, cx: &mut Context<'_>) -> Poll<()> {
+        self.on_bad_message();
+        self.breach = Some(error);
+        self.try_disconnect(DisconnectReason::ProtocolBreach, cx)
     }
 
     /// Attempts to disconnect by sending the given disconnect reason
@@ -999,9 +1011,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                                     }
                                     OnIncomingMessageOutcome::BadMessage { error, message } => {
                                         debug!(target: "net::session", %error, msg=?message, remote_peer_id=?this.remote_peer_id, "received invalid protocol message");
-                                        this.on_bad_message();
-                                        return this
-                                            .try_disconnect(DisconnectReason::ProtocolBreach, cx)
+                                        return this.disconnect_on_breach(error, cx)
                                     }
                                     OnIncomingMessageOutcome::NoCapacity(msg) => {
                                         // failed to send due to lack of capacity
@@ -1012,8 +1022,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                             Err(err) => {
                                 debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to receive message");
                                 if err.is_protocol_breach() {
-                                    this.on_bad_message();
-                                    return this.try_disconnect(DisconnectReason::ProtocolBreach, cx)
+                                    return this.disconnect_on_breach(err, cx)
                                 }
                                 return this.close_on_error(err, cx)
                             }
@@ -1551,6 +1560,7 @@ mod tests {
                         range_update_interval: None,
                         last_sent_latest_block: None,
                         disconnect_deadline: None,
+                        breach: None,
                     }
                 }
                 ev => {
@@ -1689,6 +1699,15 @@ mod tests {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
+            // The breach is reported as an error, so the manager applies its peer policy.
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError { .. })
+            ));
 
             tx.send(()).unwrap();
         });
@@ -1724,6 +1743,15 @@ mod tests {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
+            // The breach is reported as an error, so the manager applies its peer policy.
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError { .. })
+            ));
 
             tx.send(()).unwrap();
         });
