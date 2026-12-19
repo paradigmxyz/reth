@@ -1363,8 +1363,8 @@ impl<N: ProviderNodeTypes> StorageChangeSetReader for ConsistentProvider<N> {
             for transition in state.block_ref().execution_output.state.reverts.iter() {
                 for (addr, revert) in transition {
                     // A wipe alone contributes no slots to the plain changeset.
-                    if !revert.storage.is_empty() &&
-                        *addr == address &&
+                    if *addr == address &&
+                        !revert.storage.is_empty() &&
                         let Some(value) = revert.storage.get(&key)
                     {
                         return Ok(Some(StorageEntry::new(storage_key, value.to_previous_value())))
@@ -1432,17 +1432,21 @@ impl<N: ProviderNodeTypes> ChangeSetReader for ConsistentProvider<N> {
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
         if let Some(state) = self.head_block().and_then(|b| b.block_on_chain(block_number.into())) {
-            // Storage-only changes do not contribute an account row.
-            let reverts = &state.block_ref().execution_output.state.reverts;
-            let changeset = reverts.iter().flatten().find_map(|(addr, revert)| {
-                let info = match &revert.account {
-                    AccountInfoRevert::DoNothing => return None,
-                    AccountInfoRevert::DeleteIt => None,
-                    AccountInfoRevert::RevertTo(info) => Some(info),
-                };
-                (*addr == address).then(|| AccountBeforeTx { address, info: info.map(Into::into) })
-            });
-            Ok(changeset)
+            for transition in state.block_ref().execution_output.state.reverts.iter() {
+                for (addr, revert) in transition {
+                    if *addr != address {
+                        continue;
+                    }
+                    // Storage-only changes do not contribute an account row.
+                    let info = match &revert.account {
+                        AccountInfoRevert::DoNothing => continue,
+                        AccountInfoRevert::DeleteIt => None,
+                        AccountInfoRevert::RevertTo(info) => Some(info),
+                    };
+                    return Ok(Some(AccountBeforeTx { address, info: info.map(Into::into) }))
+                }
+            }
+            Ok(None)
         } else {
             self.ensure_changesets_available(PruneSegment::AccountHistory, block_number)?;
 
