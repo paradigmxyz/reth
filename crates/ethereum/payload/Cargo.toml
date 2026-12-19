@@ -40,3 +40,8 @@ alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
 tracing.workspace = true
+
+[dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+evm2.workspace = true

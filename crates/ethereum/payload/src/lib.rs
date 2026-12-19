@@ -9,6 +9,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use alloy_consensus::Transaction;
+use alloy_eips::eip7594::BlobTransactionSidecarVariant;
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
@@ -160,6 +161,33 @@ where
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
     F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
 {
+    build_payload(evm_config, client, pool, builder_config, args, TxSource::Select(best_txs))
+}
+
+struct IncludedTx<T: PoolTransaction> {
+    tx: Arc<ValidPoolTransaction<T>>,
+    sidecar: Option<Arc<BlobTransactionSidecarVariant>>,
+}
+
+enum TxSource<F, T: PoolTransaction> {
+    Select(F),
+    Replay(Vec<IncludedTx<T>>),
+}
+
+fn build_payload<EvmConfig, Client, Pool, F>(
+    evm_config: EvmConfig,
+    client: Client,
+    pool: Pool,
+    builder_config: EthereumBuilderConfig,
+    args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+    source: TxSource<F, Pool::Transaction>,
+) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
+where
+    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+    F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
+{
     let BuildArguments {
         mut cached_reads,
         execution_cache,
@@ -168,7 +196,7 @@ where
         cancel,
         best_payload,
     } = args;
-    let PayloadConfig { parent_header, attributes, payload_id, .. } = config;
+    let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
     let skip_state_root = builder_config.skip_state_root;
 
     let state_provider = client.state_by_block_hash(parent_header.hash())?;
@@ -241,7 +269,14 @@ where
         PayloadBuilderError::Internal(err.into())
     })?;
 
-    let mut best_txs = best_txs(BestTransactionsAttributes::new(base_fee, blob_fee));
+    let (mut best_txs, replay): (BestTransactionsIter<Pool>, _) = match source {
+        TxSource::Select(select) => {
+            (select(BestTransactionsAttributes::new(base_fee, blob_fee)), Vec::new())
+        }
+        TxSource::Replay(prefix) => (Box::new(std::iter::empty()), prefix),
+    };
+    let retrying = !replay.is_empty();
+    let mut replay = replay.into_iter();
     let mut total_fees = U256::ZERO;
     let mut cumulative_tx_gas_used = 0u64;
     let mut block_regular_gas_used = 0u64;
@@ -251,6 +286,7 @@ where
     let mut blob_sidecars = BlobSidecars::Empty;
     let mut block_blob_count = 0;
     let mut block_transactions_rlp_length = 0;
+    let mut included_transactions = Vec::new();
     let protocol_max_blob_count =
         blob_params.as_ref().map(|params| params.max_blob_count).unwrap_or_default();
     // Apply user-configured blob limit (EIP-7872)
@@ -263,7 +299,9 @@ where
     let withdrawals_rlp_length =
         attributes.withdrawals.as_ref().map(|withdrawals| withdrawals.length()).unwrap_or(0);
 
-    while let Some(pool_tx) = best_txs.next() {
+    while let Some(IncludedTx { tx: pool_tx, sidecar }) =
+        replay.next().or_else(|| best_txs.next().map(|tx| IncludedTx { tx, sidecar: None }))
+    {
         // check if the job was cancelled, if so we can exit early
         if cancel.is_cancelled() {
             return Ok(BuildOutcome::Cancelled)
@@ -348,9 +386,12 @@ where
             }
 
             let blob_sidecar_result = 'sidecar: {
-                let Some(sidecar) =
+                let sidecar = if retrying {
+                    sidecar
+                } else {
                     pool.get_blob(*tx.hash()).map_err(PayloadBuilderError::other)?
-                else {
+                };
+                let Some(sidecar) = sidecar else {
                     break 'sidecar Err(Eip4844PoolTransactionError::MissingEip4844BlobSidecar)
                 };
 
@@ -453,8 +494,11 @@ where
         block_state_gas_used += gas_output.state_gas_used();
 
         // Add blob tx sidecar to the payload.
-        if let Some(sidecar) = blob_tx_sidecar {
+        if let Some(sidecar) = &blob_tx_sidecar {
             blob_sidecars.push_sidecar_variant(sidecar.as_ref().clone());
+        }
+        if is_amsterdam {
+            included_transactions.push(IncludedTx { tx: pool_tx, sidecar: blob_tx_sidecar });
         }
     }
 
@@ -479,7 +523,8 @@ where
             Some((parent_header.state_root, TrieUpdates::default())),
         )?
     } else if use_state_root_task {
-        let mut task = state_root_handle.expect("state-root task exists if hook was installed");
+        let mut task =
+            state_root_handle.take().expect("state-root task exists if hook was installed");
         // The state-root task has been computing incrementally alongside tx execution.
         // This recv() waits for the final root hash — most work is already done.
         // Fall back to sync state root if the trie pipeline fails.
@@ -503,10 +548,6 @@ where
         builder.finish(state_provider.as_ref(), None)?
     };
 
-    let requests = chain_spec
-        .is_prague_active_at_timestamp(attributes.timestamp())
-        .then_some(execution_result.requests);
-
     debug!(
         target: "payload_builder",
         id = %payload_id,
@@ -521,6 +562,45 @@ where
         }));
     }
 
+    if let Some(bal) = &block_access_list &&
+        let Err(error) = bal.as_bal().validate_gas_limit(gas_limit)
+    {
+        if included_transactions.is_empty() {
+            return Err(PayloadBuilderError::other(ConsensusError::from(error)))
+        }
+
+        // Estimate the first cut from the final BAL, including system calls. Accesses can be
+        // uneven, so halve subsequent prefixes to bound the number of retries.
+        let len = included_transactions.len();
+        let keep = if retrying {
+            len / 2
+        } else {
+            ((len as u64).saturating_mul(error.max_items) / error.items) as usize
+        };
+        included_transactions.truncate(keep);
+        debug!(target: "payload_builder", %error, "rebuilding payload with fewer transactions");
+        drop((execution_result, block, block_access_list, blob_sidecars, best_txs));
+        drop(state_root_handle);
+        return build_payload(
+            evm_config,
+            client,
+            pool,
+            builder_config,
+            BuildArguments::new(
+                cached_reads,
+                None,
+                None,
+                PayloadConfig { parent_header, parent_block_info, attributes, payload_id },
+                cancel,
+                best_payload,
+            ),
+            TxSource::<F, _>::Replay(included_transactions),
+        )
+    }
+
+    let requests = chain_spec
+        .is_prague_active_at_timestamp(attributes.timestamp())
+        .then_some(execution_result.requests);
     let block_access_list = block_access_list.map(|bal| bal.split().1);
     let payload = EthBuiltPayload::new(Arc::new(block), total_fees, requests, block_access_list)
         // add blob sidecars from the executed txs
@@ -553,12 +633,28 @@ fn transaction_tip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip8141, TxLegacy};
+    use alloy_consensus::{Header, SignableTransaction, TxEip1559, TxEip8141, TxLegacy};
     use alloy_eips::{
         eip4844::DATA_GAS_PER_BLOB,
+        eip7928::bal::Bal,
         eip8141::{Frame, FrameLimits, FrameMode},
     };
-    use alloy_primitives::{Sealable, Signature, B256};
+    use alloy_primitives::{address, bytes, Bytes, Sealable, Signature, TxKind, B256};
+    use alloy_rlp::decode_exact;
+    use evm2::evm::{
+        BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+        BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
+        VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, WITHDRAWAL_REQUEST_ADDRESS,
+    };
+    use reth_chainspec::ChainSpecBuilder;
+    use reth_payload_primitives::BuiltPayload;
+    use reth_primitives_traits::{Recovered, SealedHeader};
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_transaction_pool::{
+        blobstore::InMemoryBlobStore,
+        noop::{MockTransactionValidator, NoopTransactionPool},
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
+    };
 
     fn frame_transaction(priority_fee: U256, max_fee: U256) -> TxEip8141 {
         let mut transaction = TxEip8141 {
@@ -632,5 +728,173 @@ mod tests {
                 U256::from(expected * 21_000),
             );
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn payload_rebuilds_when_registration_dequeue_exceeds_bal_budget() {
+        const FILLER_SLOTS: u64 = 6_500;
+        const GAS_LIMIT: u64 = 60_000_000;
+        let sender = address!("1111111111111111111111111111111111111111");
+        let filler = address!("2222222222222222222222222222222222222222");
+        let chain_spec = ChainSpecBuilder::mainnet().bogota_activated().build();
+        let client = MockEthProvider::default().with_chain_spec(chain_spec.clone());
+        client.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        // Decrement a counter and read calldata[0] + counter until it reaches zero.
+        client.add_account(
+            filler,
+            ExtendedAccount::new(1, U256::ZERO)
+                .with_bytecode(bytes!("6119645b60019003805f35015450806003575000")),
+        );
+        for address in [
+            WITHDRAWAL_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS,
+            BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS,
+        ] {
+            client.add_account(
+                address,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(bytes!("00")),
+            );
+        }
+        client.add_account(
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+            ExtendedAccount::new(1, U256::ZERO).with_bytecode(Bytes::from_static(include_bytes!(
+                "../../evm/src/testdata/eip8483/builder.bin"
+            ))),
+        );
+        let pool = Pool::new(
+            MockTransactionValidator::<EthPooledTransaction>::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        for nonce in 0..4 {
+            let transaction = TransactionSigned::Legacy(
+                TxLegacy {
+                    chain_id: Some(1),
+                    nonce,
+                    gas_limit: 15_000_000,
+                    gas_price: 1_000_000_000,
+                    to: TxKind::Call(filler),
+                    input: U256::from(nonce * FILLER_SLOTS).to_be_bytes::<32>().to_vec().into(),
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            );
+            let length = transaction.length();
+            pool.add_transaction(
+                TransactionOrigin::External,
+                EthPooledTransaction::new(Recovered::new_unchecked(transaction, sender), length),
+            )
+            .await
+            .unwrap();
+        }
+        let parent = Arc::new(SealedHeader::seal_slow(Header {
+            gas_limit: GAS_LIMIT,
+            gas_used: GAS_LIMIT / 2,
+            base_fee_per_gas: Some(1),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            slot_number: Some(0),
+            ..Default::default()
+        }));
+        let config = PayloadConfig::new(
+            parent,
+            EthPayloadAttributes {
+                timestamp: 12,
+                withdrawals: Some(Vec::new()),
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Default::default()
+            }
+            .with_slot_number(1),
+            Default::default(),
+        );
+        let evm_config = EthEvmConfig::new(Arc::new(chain_spec));
+        let builder_config =
+            EthereumBuilderConfig::new().with_gas_limit(GAS_LIMIT).with_skip_state_root(true);
+        let mut full_block_rlp_length = 0;
+        for (queued, expected_transactions) in [(0, 4), (1_000, 3)] {
+            client.add_account(
+                VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+                ExtendedAccount::new(1, U256::ZERO)
+                    .with_bytecode(Bytes::from_static(include_bytes!(
+                        "../../evm/src/testdata/eip8483/validator.bin"
+                    )))
+                    .extend_storage([(U256::from(3).into(), U256::from(queued))]),
+            );
+            let build = |best_payload, builder_config| {
+                default_ethereum_payload(
+                    evm_config.clone(),
+                    client.clone(),
+                    // Only the selector can supply these transactions, including on BAL overflow.
+                    NoopTransactionPool::default(),
+                    builder_config,
+                    BuildArguments::new(
+                        Default::default(),
+                        None,
+                        None,
+                        config.clone(),
+                        Default::default(),
+                        best_payload,
+                    ),
+                    |attributes| pool.best_transactions_with_attributes(attributes),
+                )
+            };
+            let payload = build(None, builder_config.clone()).unwrap().into_payload().unwrap();
+            let bal = decode_exact::<Bal>(payload.block_access_list().unwrap()).unwrap();
+            assert_eq!(bal.validate_gas_limit(GAS_LIMIT), Ok(()));
+            assert_eq!(payload.block().body().transactions.len(), expected_transactions);
+            if queued == 0 {
+                full_block_rlp_length = payload.block().rlp_length();
+            } else {
+                assert_eq!(
+                    payload.requests().unwrap().iter().map(|request| request.len()).sum::<usize>(),
+                    1 + queued * 140,
+                );
+                assert!(matches!(
+                    build(Some(payload.clone()), builder_config.clone()).unwrap(),
+                    BuildOutcome::Aborted { fees, .. } if fees == payload.fees(),
+                ));
+                let extra_data =
+                    Bytes::from(vec![0; MAX_RLP_BLOCK_SIZE - full_block_rlp_length + 1]);
+                let Err(PayloadBuilderError::Other(error)) =
+                    build(None, builder_config.clone().with_extra_data(extra_data))
+                else {
+                    panic!("expected block size error before BAL retry")
+                };
+                let Some(ConsensusError::BlockTooLarge { rlp_length, max_rlp_length }) =
+                    error.downcast_ref::<ConsensusError>()
+                else {
+                    panic!("expected block size consensus error")
+                };
+                assert!(*rlp_length > MAX_RLP_BLOCK_SIZE);
+                assert_eq!(*max_rlp_length, MAX_RLP_BLOCK_SIZE);
+            }
+        }
+
+        let mut config = config;
+        config.parent_header = Arc::new(SealedHeader::seal_slow(Header {
+            gas_limit: 10_000,
+            gas_used: 5_000,
+            ..config.parent_header.header().clone()
+        }));
+        let error = default_ethereum_payload(
+            evm_config,
+            client,
+            pool,
+            builder_config.with_gas_limit(10_000),
+            BuildArguments::new(Default::default(), None, None, config, Default::default(), None),
+            |_| Box::new(std::iter::empty()),
+        )
+        .unwrap_err();
+        let PayloadBuilderError::Other(error) = error else { panic!("expected BAL budget error") };
+        let Some(ConsensusError::BlockAccessListCostMoreThanGasLimit(error)) =
+            error.downcast_ref::<ConsensusError>()
+        else {
+            panic!("expected BAL budget consensus error")
+        };
+        assert_eq!(error.gas_limit, 10_000);
+        assert_eq!(error.max_items, 5);
+        assert!(error.items > error.max_items);
     }
 }
