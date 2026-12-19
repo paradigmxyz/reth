@@ -28,6 +28,7 @@ use reth_storage_errors::{
     db::{DatabaseErrorInfo, DatabaseWriteError, DatabaseWriteOperation, LogLevel},
     provider::{ProviderError, ProviderResult},
 };
+use reth_trie::bundle_state::AccountInfoRevert;
 use rocksdb::{
     statistics::StatsLevel, BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionPri,
     DBCompressionType, DBRawIteratorWithThreadMode, IteratorMode, OptimisticTransactionDB,
@@ -1571,13 +1572,14 @@ impl RocksDBProvider {
 
         for (block_idx, block) in blocks.iter().enumerate() {
             let block_number = ctx.first_block_number + block_idx as u64;
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
 
-            // Iterate through account reverts - these are exactly the accounts that have
-            // changesets written, ensuring history indices match changeset entries.
-            for account_block_reverts in reverts.accounts {
-                for (address, _) in account_block_reverts {
-                    account_history.entry(address).or_default().push(block_number);
+            // Iterate through account reverts directly - skipping DoNothing matches
+            // `to_plain_state_reverts().accounts` without materializing AccountInfo or storage.
+            for transition in block.execution_outcome().state.reverts.iter() {
+                for &(address, ref revert) in transition {
+                    if !matches!(revert.account, AccountInfoRevert::DoNothing) {
+                        account_history.entry(address).or_default().push(block_number);
+                    }
                 }
             }
         }
@@ -1603,16 +1605,14 @@ impl RocksDBProvider {
 
         for (block_idx, block) in blocks.iter().enumerate() {
             let block_number = ctx.first_block_number + block_idx as u64;
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
 
-            // Iterate through storage reverts - these are exactly the slots that have
-            // changesets written, ensuring history indices match changeset entries.
-            for storage_block_reverts in reverts.storage {
-                for revert in storage_block_reverts {
-                    for (slot, _) in revert.storage_revert {
-                        let plain_key = B256::from(slot);
+            // Iterate through storage reverts directly - matches `to_plain_state_reverts().storage`
+            // (bare wipes have empty `storage` maps and emit no slot keys).
+            for transition in block.execution_outcome().state.reverts.iter() {
+                for (address, revert) in transition {
+                    for &slot in revert.storage.keys() {
                         storage_history
-                            .entry((revert.address, plain_key))
+                            .entry((*address, B256::from(slot)))
                             .or_default()
                             .push(block_number);
                     }
@@ -5352,5 +5352,97 @@ mod tests {
         let expected = vec![(u64::MAX, vec![10, 20, 30])];
         assert_eq!(account_shard_layout(&provider, address), expected);
         assert_eq!(storage_shard_layout(&provider, address, slot), expected);
+    }
+
+    #[reth_concurrency::test]
+    fn direct_history_writes_match_plain_state_reverts() {
+        use evm2::evm::AccountInfo;
+        use reth_chain_state::test_utils::TestBlockBuilder;
+        use reth_trie::bundle_state::{AccountRevert, RevertToSlot, Reverts};
+
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+
+        let wipe = AccountRevert { wipe_storage: true, ..Default::default() };
+        let mut storage_only = AccountRevert::default();
+        storage_only.storage.insert(alloy_primitives::U256::ZERO, RevertToSlot::Destroyed);
+        let mut created =
+            AccountRevert { account: AccountInfoRevert::DeleteIt, ..Default::default() };
+        created.storage.insert(
+            alloy_primitives::U256::from(7),
+            RevertToSlot::Some(alloy_primitives::U256::ONE),
+        );
+        let changed = AccountRevert {
+            account: AccountInfoRevert::RevertTo(AccountInfo { nonce: 3, ..Default::default() }),
+            ..Default::default()
+        };
+
+        let mut block1 = TestBlockBuilder::eth().get_executed_block_with_number(1, B256::ZERO);
+        let mut block2 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(2, block1.recovered_block.hash());
+        let mut block3 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(3, block2.recovered_block.hash());
+        Arc::make_mut(&mut block1.execution_output).state.reverts = Reverts::new(vec![
+            vec![(address, wipe), (other, changed.clone())],
+            vec![(address, storage_only)],
+            vec![(address, created)],
+        ]);
+        Arc::make_mut(&mut block2.execution_output).state.reverts =
+            Reverts::new(vec![vec![(other, AccountRevert::default())]]);
+        Arc::make_mut(&mut block3.execution_output).state.reverts =
+            Reverts::new(vec![vec![(other, changed)]]);
+        let blocks = [block1, block2, block3];
+
+        let mut expected_accounts: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+        let mut expected_storage: BTreeMap<(Address, B256), Vec<u64>> = BTreeMap::new();
+        for (idx, block) in blocks.iter().enumerate() {
+            let block_number = 1 + idx as u64;
+            let plain = block.execution_outcome().state.reverts.to_plain_state_reverts();
+            for (addr, _) in plain.accounts.into_iter().flatten() {
+                expected_accounts.entry(addr).or_default().push(block_number);
+            }
+            for revert in plain.storage.into_iter().flatten() {
+                for (slot, _) in revert.storage_revert {
+                    expected_storage
+                        .entry((revert.address, B256::from(slot)))
+                        .or_default()
+                        .push(block_number);
+                }
+            }
+        }
+
+        let mut exp_acct_batch = provider.batch();
+        for (addr, indices) in expected_accounts {
+            exp_acct_batch.append_account_history_shard(addr, indices).unwrap();
+        }
+        let mut exp_stor_batch = provider.batch();
+        for ((addr, slot), indices) in expected_storage {
+            for (key, shard) in provider.storage_history_shards_to_put(addr, slot, indices).unwrap()
+            {
+                exp_stor_batch.put::<tables::StoragesHistory>(key, &shard).unwrap();
+            }
+        }
+
+        let acct_batches = Arc::new(Mutex::new(Vec::new()));
+        let acct_ctx = RocksDBWriteCtx {
+            first_block_number: 1,
+            prune_tx_lookup: None,
+            storage_settings: StorageSettings::v2(),
+            pending_batches: acct_batches.clone(),
+        };
+        provider.write_account_history(&blocks, &acct_ctx).unwrap();
+        assert_eq!(acct_batches.lock()[0].data(), exp_acct_batch.into_inner().data());
+
+        let stor_batches = Arc::new(Mutex::new(Vec::new()));
+        let stor_ctx = RocksDBWriteCtx {
+            first_block_number: 1,
+            prune_tx_lookup: None,
+            storage_settings: StorageSettings::v2(),
+            pending_batches: stor_batches.clone(),
+        };
+        provider.write_storage_history(&blocks, &stor_ctx).unwrap();
+        assert_eq!(stor_batches.lock()[0].data(), exp_stor_batch.into_inner().data());
     }
 }

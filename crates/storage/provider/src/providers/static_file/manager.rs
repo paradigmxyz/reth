@@ -61,6 +61,7 @@ use reth_storage_api::{
     StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult, StaticFileWriterError};
+use reth_trie::bundle_state::AccountInfoRevert;
 use std::{
     collections::BTreeMap,
     fmt::Debug,
@@ -573,14 +574,25 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
     ) -> ProviderResult<()> {
         for block in blocks {
             let block_number = block.recovered_block().number();
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
-
-            let changeset: Vec<_> = reverts
-                .accounts
-                .into_iter()
+            let reverts = &block.execution_outcome().state.reverts;
+            let total_accounts = reverts
+                .iter()
                 .flatten()
-                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
-                .collect();
+                .filter(|(_, revert)| !matches!(revert.account, AccountInfoRevert::DoNothing))
+                .count();
+            let mut changeset = Vec::with_capacity(total_accounts);
+            if total_accounts > 0 {
+                for transition in reverts.iter() {
+                    for (address, revert) in transition {
+                        let info = match &revert.account {
+                            AccountInfoRevert::DoNothing => continue,
+                            AccountInfoRevert::DeleteIt => None,
+                            AccountInfoRevert::RevertTo(info) => Some(info.into()),
+                        };
+                        changeset.push(AccountBeforeTx { address: *address, info });
+                    }
+                }
+            }
             w.append_account_changeset(changeset, block_number)?;
         }
         Ok(())
@@ -594,22 +606,25 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
     ) -> ProviderResult<()> {
         for block in blocks {
             let block_number = block.recovered_block().number();
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
-
-            let changeset: Vec<_> = reverts
-                .storage
-                .into_iter()
-                .flatten()
-                .flat_map(|revert| {
-                    revert.storage_revert.into_iter().map(move |(key, revert_to_slot)| {
-                        StorageBeforeTx {
-                            address: revert.address,
-                            key: key.into(),
-                            value: revert_to_slot.to_previous_value(),
+            let reverts = &block.execution_outcome().state.reverts;
+            let total_slots: usize =
+                reverts.iter().flatten().map(|(_, revert)| revert.storage.len()).sum();
+            let mut changeset = Vec::with_capacity(total_slots);
+            if total_slots > 0 {
+                for transition in reverts.iter() {
+                    for (address, revert) in transition {
+                        if !revert.storage.is_empty() {
+                            changeset.extend(revert.storage.iter().map(
+                                |(&key, revert_to_slot)| StorageBeforeTx {
+                                    address: *address,
+                                    key: key.into(),
+                                    value: revert_to_slot.to_previous_value(),
+                                },
+                            ));
                         }
-                    })
-                })
-                .collect();
+                    }
+                }
+            }
             w.append_storage_changeset(changeset, block_number)?;
         }
         Ok(())
@@ -3623,6 +3638,94 @@ mod tests {
             sf_rw.find_fixed_range_with_block_index(segment, Some(&mixed_size_index), 550),
             SegmentRangeInclusive::new(550, 649)
         );
+
+        Ok(())
+    }
+
+    #[reth_concurrency::test]
+    fn direct_changeset_writes_match_plain_state_reverts() -> eyre::Result<()> {
+        use alloy_primitives::{Address, B256, U256};
+        use evm2::evm::AccountInfo;
+        use reth_chain_state::test_utils::TestBlockBuilder;
+        use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress};
+        use reth_primitives_traits::StorageEntry;
+        use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
+        use reth_trie::bundle_state::{AccountInfoRevert, AccountRevert, RevertToSlot, Reverts};
+        use std::sync::Arc;
+
+        let temp_dir = tempfile::tempdir()?;
+        let sf = StaticFileProvider::<EthPrimitives>::read_write(temp_dir.path())?;
+        let address = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+
+        let wipe = AccountRevert { wipe_storage: true, ..Default::default() };
+        let mut storage_only = AccountRevert::default();
+        storage_only.storage.insert(U256::ZERO, RevertToSlot::Destroyed);
+        let mut created =
+            AccountRevert { account: AccountInfoRevert::DeleteIt, ..Default::default() };
+        created.storage.insert(U256::from(7), RevertToSlot::Some(U256::ONE));
+        let changed = AccountRevert {
+            account: AccountInfoRevert::RevertTo(AccountInfo { nonce: 3, ..Default::default() }),
+            ..Default::default()
+        };
+
+        let mut block0 = TestBlockBuilder::eth().get_executed_block_with_number(0, B256::ZERO);
+        let mut block1 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(1, block0.recovered_block.hash());
+        let mut block2 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(2, block1.recovered_block.hash());
+        let mut block3 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(3, block2.recovered_block.hash());
+        Arc::make_mut(&mut block0.execution_output).state.reverts = Reverts::default();
+        Arc::make_mut(&mut block1.execution_output).state.reverts = Reverts::new(vec![
+            vec![(address, wipe), (other, changed.clone())],
+            vec![(address, storage_only)],
+            vec![(address, created)],
+        ]);
+        Arc::make_mut(&mut block2.execution_output).state.reverts =
+            Reverts::new(vec![vec![(other, AccountRevert::default())]]);
+        Arc::make_mut(&mut block3.execution_output).state.reverts =
+            Reverts::new(vec![vec![(other, changed)]]);
+        let blocks = [block0, block1, block2, block3];
+
+        {
+            let mut w = sf.latest_writer(StaticFileSegment::AccountChangeSets)?;
+            StaticFileProvider::write_account_changesets(&mut w, &blocks)?;
+        }
+        {
+            let mut w = sf.latest_writer(StaticFileSegment::StorageChangeSets)?;
+            StaticFileProvider::write_storage_changesets(&mut w, &blocks)?;
+        }
+        sf.commit()?;
+
+        for (block_num, block) in blocks.iter().enumerate() {
+            let block_num = block_num as u64;
+            let plain = block.execution_outcome().state.reverts.to_plain_state_reverts();
+            let mut expected_accounts: Vec<_> = plain
+                .accounts
+                .into_iter()
+                .flatten()
+                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
+                .collect();
+            expected_accounts.sort_by_key(|row| row.address);
+            let mut expected_storage: Vec<_> = plain
+                .storage
+                .into_iter()
+                .flatten()
+                .flat_map(|revert| {
+                    revert.storage_revert.into_iter().map(move |(key, value)| {
+                        (
+                            BlockNumberAddress((block_num, revert.address)),
+                            StorageEntry::new(key.into(), value.to_previous_value()),
+                        )
+                    })
+                })
+                .collect();
+            expected_storage.sort_by_key(|(key, entry)| (key.address(), entry.key));
+
+            assert_eq!(sf.account_block_changeset(block_num)?, expected_accounts);
+            assert_eq!(sf.storage_changeset(block_num)?, expected_storage);
+        }
 
         Ok(())
     }
