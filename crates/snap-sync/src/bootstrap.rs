@@ -1424,7 +1424,8 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn unserved_code_keeps_the_range_uncommitted() {
-        let (slots, code) = (vec![(key(1), U256::from(11))], Bytes::from_static(&[1; 4]));
+        let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
+        let code = Bytes::from_static(&[1; 4]);
         let accounts = contract_with_code(&slots, &code);
         let factory = hashed_factory();
         insert_chain(&factory, 3, state_root(&accounts));
@@ -1433,26 +1434,31 @@ mod tests {
             &factory,
             [
                 account_range(1, &accounts, 0..1, &[]),
-                storage_ranges(1, &[&slots], &slots, &[]),
+                storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
                 Ok(WithPeerId::new(PeerId::random(), SnapResponse::ByteCodes(no_code))),
             ],
             [3],
         );
 
-        // The storage served alongside the unserved code is committed.
+        // The storage response in flight commits, and the run waits for a peer serving the code.
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
-        assert_eq!(stored_slots(&factory.database_provider_ro().unwrap(), key(1)), slots);
+        assert_eq!(bootstrap.context.waits, 1);
+        assert_eq!(stored_slots(&factory.database_provider_ro().unwrap(), key(1)), slots[..1]);
 
-        // Only the range and its code are fetched again.
+        // The storage resumes after its committed slot.
         let (client, mut resumed) = scripted(
             &factory,
-            [account_range(1, &accounts, 0..1, &[]), byte_codes(1, &[code])],
+            [
+                account_range(1, &accounts, 0..1, &[]),
+                storage_ranges(1, &[&slots[1..]], &slots, &[key(2)]),
+                byte_codes(1, &[code]),
+            ],
             [3],
         );
         let outcome = resumed.run().await.unwrap();
         assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }));
         assert_eq!(*client.origins(), [B256::ZERO]);
-        assert!(client.storage_requests().is_empty());
+        assert_eq!(*client.storage_requests(), [(vec![key(1)], key(2))]);
     }
 
     #[reth_concurrency::test]

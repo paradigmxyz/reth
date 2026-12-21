@@ -764,6 +764,34 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn a_continuation_stays_inside_its_batch() {
+        let slots = small();
+        let accounts: Vec<_> = (1..=4).map(|n| (key(n), contract(n, &slots))).collect();
+        let (factory, range) = started(&accounts);
+        let responses = [
+            storage_ranges(1, &[&slots], &slots, &[]),
+            storage_ranges(2, &[&slots, &slots], &slots, &[]),
+            storage_ranges(3, &[&slots], &slots, &[]),
+        ];
+        let (client, download) = download(responses, factory.clone());
+        let mut download = download.with_max_accounts(2).with_max_requests(2);
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        // The first reply leaves out the second contract, which is asked for alone since the
+        // next batch is already in flight.
+        assert!(matches!(step, StorageRangeStep::Complete));
+        assert_eq!(
+            *client.storage_requests(),
+            [
+                (vec![key(1), key(2)], B256::ZERO),
+                (vec![key(3), key(4)], B256::ZERO),
+                (vec![key(2)], B256::ZERO),
+            ]
+        );
+    }
+
+    #[reth_concurrency::test]
     async fn an_ended_download_commits_one_response_and_drops_the_rest() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
