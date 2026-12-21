@@ -195,6 +195,9 @@ where
             }
         }
 
+        // Refuse new connections while the open ones drain.
+        drop(listener);
+
         // Drop the last Sender
         drop(drop_on_completion);
 
