@@ -1423,7 +1423,7 @@ mod tests {
         );
         let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
         let block_hash = B256::repeat_byte(0x01);
-        let (live_tx, _live_rx) = oneshot::channel();
+        let (live_tx, mut live_rx) = oneshot::channel();
         cache.to_service.send(CacheAction::GetBal { block_hash, response_tx: live_tx }).unwrap();
         // Stay under tokio's coop budget so a single poll drains every request.
         for _ in 0..100 {
@@ -1433,12 +1433,13 @@ mod tests {
         let waker = Waker::from(Arc::new(WakeCounter::default()));
         assert!(Pin::new(&mut service).poll(&mut Context::from_waker(&waker)).is_pending());
 
-        let mut queued = 0;
-        assert!(service.bal_cache.has_live_queued(&block_hash, |_| {
-            queued += 1;
-            true
-        }));
-        assert!(queued <= 4, "{queued} consumers queued");
+        // Pruning keeps the queue small and the live caller in it.
+        let queued = service.bal_cache.remove(&block_hash).unwrap();
+        assert!(queued.len() <= 4, "{} consumers queued", queued.len());
+        for tx in queued {
+            let _ = tx.send(Ok(None));
+        }
+        assert!(live_rx.try_recv().unwrap().unwrap().is_none());
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]
