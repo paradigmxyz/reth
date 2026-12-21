@@ -119,6 +119,7 @@ impl EvmTransactionValidationGasRules {
         [
             (evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM),
             (evm2::SpecId::AMSTERDAM, evm2::SpecId::OSAKA),
+            // Bogota keeps Amsterdam's limits, so only an Osaka peer can disagree with it.
             (evm2::SpecId::BOGOTA, evm2::SpecId::OSAKA),
         ]
         .into_iter()

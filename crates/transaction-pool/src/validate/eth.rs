@@ -2324,7 +2324,7 @@ mod tests {
             ))
         ));
 
-        // 15k gas fits Amsterdam but not Osaka. Only a valid blob count qualifies for fork skew.
+        // 15k gas fits Amsterdam but not Osaka. Only a valid blob count gets the exemption.
         validator.transaction_validation_gas_rules.store(EvmTransactionValidationGasRules {
             version: evm2::Version::new(evm2::SpecId::OSAKA),
         });
@@ -2460,7 +2460,7 @@ mod tests {
             );
         }
 
-        // Fork skew does not mask a wrong chain id.
+        // The adjacent fork does not mask a wrong chain id.
         let tx = pooled_eip1559_tx(
             alloy_consensus::TxEip1559 {
                 chain_id: validator.chain_id() + 1,
