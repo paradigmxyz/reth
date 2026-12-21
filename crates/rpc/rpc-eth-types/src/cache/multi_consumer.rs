@@ -93,14 +93,30 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
     /// Returns false, and removes the key, if no queued sender remains.
     pub(crate) fn retain_queued(&mut self, key: &K, is_live: impl FnMut(&S) -> bool) -> bool {
         let Some(senders) = self.queued.get_mut(key) else { return false };
-        let queued = senders.len();
-        senders.retain(is_live);
-        self.metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
+        retain_senders(senders, is_live, &self.metrics);
         if senders.is_empty() {
             self.queued.remove(key);
             return false
         }
         true
+    }
+
+    /// Queues the sender like [`Self::queue`], first dropping senders `is_live` rejects once the
+    /// key's queue is full.
+    pub(crate) fn queue_live(
+        &mut self,
+        key: K,
+        sender: S,
+        is_live: impl FnMut(&S) -> bool,
+    ) -> bool {
+        if let Some(senders) = self.queued.get_mut(&key) &&
+            senders.len() == senders.capacity()
+        {
+            // Reserving room for as many senders as remain keeps pruning amortized O(1).
+            retain_senders(senders, is_live, &self.metrics);
+            senders.reserve(senders.len());
+        }
+        self.queue(key, sender)
     }
 
     /// Returns a reference to the value and refreshes its recency and idle timestamp.
@@ -230,6 +246,17 @@ struct CachedValue<V> {
     value: V,
     size: usize,
     last_access: Instant,
+}
+
+// Drops the senders `is_live` rejects and lowers the queued consumers gauge to match.
+fn retain_senders<S>(
+    senders: &mut Vec<S>,
+    is_live: impl FnMut(&S) -> bool,
+    metrics: &CacheMetrics,
+) {
+    let queued = senders.len();
+    senders.retain(is_live);
+    metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
 }
 
 #[cfg(test)]

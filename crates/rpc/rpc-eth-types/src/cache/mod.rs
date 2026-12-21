@@ -656,7 +656,10 @@ where
                             }
 
                             // block is not in the cache, request it if this is the first consumer
-                            if this.full_block_cache.queue(block_hash, response_tx) {
+                            if this
+                                .full_block_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Block(block_hash));
                             }
                         }
@@ -670,7 +673,10 @@ where
                             }
 
                             // block is not in the cache, request it if this is the first consumer
-                            if this.receipts_cache.queue(block_hash, response_tx) {
+                            if this
+                                .receipts_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Receipts(block_hash));
                             }
                         }
@@ -680,7 +686,10 @@ where
                                 continue
                             }
 
-                            if this.bal_cache.queue(block_hash, response_tx) {
+                            if this
+                                .bal_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Bal(block_hash));
                             }
                         }
@@ -1403,6 +1412,33 @@ mod tests {
         for (fetch, byte) in service.pending_fetches.iter().zip(1..16) {
             assert!(matches!(fetch, CacheFetch::Bal(hash) if *hash == B256::repeat_byte(byte)));
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn cancelled_duplicate_misses_are_pruned() {
+        let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
+            TestBalProvider::default(),
+            Runtime::test(),
+            EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
+        );
+        let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let block_hash = B256::repeat_byte(0x01);
+        let (live_tx, _live_rx) = oneshot::channel();
+        cache.to_service.send(CacheAction::GetBal { block_hash, response_tx: live_tx }).unwrap();
+        // Stay under tokio's coop budget so a single poll drains every request.
+        for _ in 0..100 {
+            let response_tx = oneshot::channel().0;
+            cache.to_service.send(CacheAction::GetBal { block_hash, response_tx }).unwrap();
+        }
+        let waker = Waker::from(Arc::new(WakeCounter::default()));
+        assert!(Pin::new(&mut service).poll(&mut Context::from_waker(&waker)).is_pending());
+
+        let mut queued = 0;
+        assert!(service.bal_cache.retain_queued(&block_hash, |_| {
+            queued += 1;
+            true
+        }));
+        assert!(queued <= 4, "{queued} consumers queued");
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]
