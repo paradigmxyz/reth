@@ -88,6 +88,43 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
             .inspect(|removed| self.metrics.queued_consumers_count.decrement(removed.len() as f64))
     }
 
+    /// Returns whether a queued sender for the key passes `is_live`, dropping failing senders
+    /// until the first live one, so each closed sender is checked only once.
+    ///
+    /// Removes the key if no queued sender is live. Reorders the remaining senders.
+    pub(crate) fn has_live_queued(&mut self, key: &K, mut is_live: impl FnMut(&S) -> bool) -> bool {
+        let Some(senders) = self.queued.get_mut(key) else { return false };
+        let queued = senders.len();
+        // Every sender receives the same result, so O(1) swap removal can reorder them.
+        while senders.first().is_some_and(|sender| !is_live(sender)) {
+            senders.swap_remove(0);
+        }
+        self.metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
+        if senders.is_empty() {
+            self.queued.remove(key);
+            return false
+        }
+        true
+    }
+
+    /// Queues the sender like [`Self::queue`], first dropping senders `is_live` rejects once the
+    /// key's queue is full.
+    pub(crate) fn queue_live(
+        &mut self,
+        key: K,
+        sender: S,
+        is_live: impl FnMut(&S) -> bool,
+    ) -> bool {
+        if let Some(senders) = self.queued.get_mut(&key) &&
+            senders.len() == senders.capacity()
+        {
+            // Reserving room for as many senders as remain keeps pruning amortized O(1).
+            retain_senders(senders, is_live, &self.metrics);
+            senders.reserve(senders.len());
+        }
+        self.queue(key, sender)
+    }
+
     /// Returns a reference to the value and refreshes its recency and idle timestamp.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.get_at(key, Instant::now())
@@ -215,6 +252,17 @@ struct CachedValue<V> {
     value: V,
     size: usize,
     last_access: Instant,
+}
+
+// Drops the senders `is_live` rejects and lowers the queued consumers gauge to match.
+fn retain_senders<S>(
+    senders: &mut Vec<S>,
+    is_live: impl FnMut(&S) -> bool,
+    metrics: &CacheMetrics,
+) {
+    let queued = senders.len();
+    senders.retain(is_live);
+    metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
 }
 
 #[cfg(test)]
@@ -387,5 +435,24 @@ mod tests {
         assert_eq!(cache.memory_usage, 3);
         assert!(cache.contains_key(&5));
         assert_eq!(cache.remove(&0), Some(vec![42]));
+    }
+
+    #[test]
+    fn has_live_queued_stops_at_first_live_sender() {
+        let mut cache = MultiConsumerLruCache::<u8, Weighted, u32>::new(1, 10, "test");
+        for sender in [0, 1, 2, 3] {
+            cache.queue(0, sender);
+        }
+        let mut checked = 0;
+        let mut is_live = |sender: &u32| {
+            checked += 1;
+            *sender != 0
+        };
+
+        // The closed sender ahead of the live ones is dropped, so the next check stops at once.
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert_eq!(checked, 3);
+        assert_eq!(cache.queued[&0].len(), 3);
     }
 }
