@@ -912,6 +912,11 @@ impl PeersManager {
 
             // ban the peer
             self.ban_peer(*peer_id);
+            // Dials don't check the ban list, so a kept trusted peer also waits out a backoff.
+            self.backoff_peer_until(
+                *peer_id,
+                reth_concurrency::sync::time::Instant::now() + self.backoff_durations.low,
+            );
         } else {
             let mut backoff_until = None;
             let mut remove_peer = false;
@@ -2889,10 +2894,15 @@ mod tests {
 
         // ensure we still have trusted peer
         assert!(peers.peers.contains_key(&peer));
+        assert!(poll_now(&mut peers).is_pending());
 
         // await for the ban to expire
         time::sleep(peers.backoff_durations.medium).await;
 
+        match event!(peers) {
+            PeerAction::UnBanPeer { peer_id } => assert_eq!(peer_id, peer),
+            err => unreachable!("{err:?}"),
+        }
         match event!(peers) {
             PeerAction::Connect { peer_id, remote_addr } => {
                 assert_eq!(peer_id, peer);
