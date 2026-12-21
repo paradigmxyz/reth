@@ -122,6 +122,8 @@ where
             .unwrap_or(accounts.len());
         let mut pending = FuturesOrdered::new();
         loop {
+            // Responses waiting for an earlier one to commit keep their place, which bounds what is
+            // held. A slow first request holds the rest back, as a single request would.
             while pending.len() < self.max_requests && next < accounts.len() {
                 let from = progress.resume_at(accounts[next].0).expect("contract is incomplete");
                 let end = progress.request_end(accounts, next, from, self.max_accounts);
