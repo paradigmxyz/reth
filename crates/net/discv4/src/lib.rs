@@ -4862,19 +4862,25 @@ mod tests {
         let mut updates = service.update_stream().into_inner();
         let ipv4 = NodeRecord::new("1.1.1.1:30303".parse().unwrap(), PeerId::random());
         let mapped = NodeRecord::new("[::ffff:1.1.1.1]:30304".parse().unwrap(), PeerId::random());
+        let other = NodeRecord::new("2.2.2.2:30303".parse().unwrap(), PeerId::random());
         let local = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
-        for node in [ipv4, mapped, local] {
+        for node in [ipv4, mapped, other, local] {
             insert_proven_node(&mut service, node);
             assert_eq!(service.on_entry(node.id, |entry| entry.record), Some(node));
         }
 
         service.ban_ip(local.address);
+        service.ban_ip(other.address);
         service.ban_ip_until(mapped.address, Instant::now() + Duration::from_secs(60));
 
         assert_eq!(service.on_entry(local.id, |entry| entry.record), Some(local));
-        for node in [ipv4, mapped] {
+        for node in [ipv4, mapped, other] {
             assert_eq!(service.on_entry(node.id, |_| ()), None);
         }
+        let DiscoveryUpdate::Removed(id) = updates.try_recv().unwrap() else {
+            panic!("expected a removal");
+        };
+        assert_eq!(id, other.id);
         let removed = [(); 2].map(|_| {
             let DiscoveryUpdate::Removed(id) = updates.try_recv().unwrap() else {
                 panic!("expected a removal");

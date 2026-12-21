@@ -223,12 +223,15 @@ mod tests {
         assert!(!banlist.is_banned_ip(&ip));
 
         let until = Instant::now() + std::time::Duration::from_secs(60);
-        let banlist = BanList::new_with_timeout(
-            HashMap::new(),
-            HashMap::from([(mapped, None), (ip, Some(until))]),
-        );
-        assert!(banlist.is_banned_ip(&mapped));
-        assert_eq!(banlist.banned_ips, HashMap::from([(ip, None)]));
+        // Each map iterates in its own order, so repeat to cover both.
+        for _ in 0..32 {
+            let banlist = BanList::new_with_timeout(
+                HashMap::new(),
+                HashMap::from([(mapped, None), (ip, Some(until))]),
+            );
+            assert!(banlist.is_banned_ip(&mapped));
+            assert_eq!(banlist.banned_ips, HashMap::from([(ip, None)]));
+        }
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
