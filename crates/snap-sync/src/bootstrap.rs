@@ -452,7 +452,12 @@ where
                 }
                 None => return self.hand_off(write).await,
             };
-            let next = if remaining > 0 { self.accounts.prefetch(&range)? } else { None };
+            // A stopping run would drop the prefetch with its request still occupying a peer.
+            let next = if remaining > 0 && !self.cancel.is_cancelled() {
+                self.accounts.prefetch(&range)?
+            } else {
+                None
+            };
             if let Some(step) = self.download_storage_and_code(&range).await? {
                 return Ok(step)
             }
@@ -1355,6 +1360,28 @@ mod tests {
         let provider = factory.database_provider_ro().unwrap();
         assert!(provider.account_coverage(write).unwrap().unwrap().is_complete());
         assert_eq!(stored_slots(&provider, key(1)), slots);
+    }
+
+    #[reth_concurrency::test]
+    async fn cancellation_during_an_account_range_sends_no_prefetch() {
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let cancel = CancellationToken::new();
+        let on_request = cancel.clone();
+        let client = Arc::new(
+            ScriptedSnapClient::new([account_range(1, &accounts, 0..1, &[key(1)])])
+                .on_account_request(move || on_request.cancel()),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy())
+                .with_cancellation(cancel);
+
+        assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
+
+        assert_eq!(*client.origins(), [B256::ZERO]);
     }
 
     #[reth_concurrency::test]
