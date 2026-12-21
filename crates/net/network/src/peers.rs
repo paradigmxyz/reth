@@ -892,8 +892,8 @@ impl PeersManager {
             // issues.
             if let Entry::Occupied(mut entry) = self.peers.entry(*peer_id) {
                 self.connection_info.decr_state(entry.get().state);
-                // only remove if the peer is not trusted
-                if entry.get().is_trusted() {
+                // only remove if the peer is not trusted or static
+                if entry.get().is_trusted() || entry.get().is_static() {
                     let peer = entry.get_mut();
                     peer.state = PeerConnectionState::Idle;
                     peer.mark_disconnected();
@@ -912,7 +912,8 @@ impl PeersManager {
 
             // ban the peer
             self.ban_peer(*peer_id);
-            // Dials don't check the ban list, so a kept trusted peer also waits out a backoff.
+            // Dials don't check the ban list, so a kept trusted or static peer also waits out a
+            // backoff.
             self.backoff_peer_until(
                 *peer_id,
                 reth_concurrency::sync::time::Instant::now() + self.backoff_durations.low,
@@ -2379,6 +2380,15 @@ mod tests {
         assert_eq!(p.reputation, reputation);
         assert!(p.is_backed_off());
         assert!(!peers.ban_list.is_banned_peer(&peer));
+
+        // A fatal error bans it but keeps it in the peer set.
+        peers.on_active_session_dropped(
+            &socket_addr,
+            &peer,
+            &EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(0x80)),
+        );
+        assert!(peers.peers.contains_key(&peer));
+        assert!(peers.ban_list.is_banned_peer(&peer));
     }
 
     #[reth_concurrency::test]
