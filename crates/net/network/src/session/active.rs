@@ -699,7 +699,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         let _ = sender.try_send(ActiveSessionMessage::BadMessage { peer_id: self.remote_peer_id });
     }
 
-    /// Report back that this session has been closed.
+    /// Report back that this session has been closed, as an error if it ended on a breach.
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Some(error) = self.breach.take() {
             return self.close_on_error(error, cx)
@@ -1706,7 +1706,10 @@ mod tests {
             ));
             assert!(matches!(
                 builder.active_session_rx.next().await,
-                Some(ActiveSessionMessage::ClosedOnConnectionError { .. })
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::InvalidMessage(_),
+                    ..
+                })
             ));
 
             tx.send(()).unwrap();
@@ -1750,7 +1753,10 @@ mod tests {
             ));
             assert!(matches!(
                 builder.active_session_rx.next().await,
-                Some(ActiveSessionMessage::ClosedOnConnectionError { .. })
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::UnsolicitedResponse { .. },
+                    ..
+                })
             ));
 
             tx.send(()).unwrap();
