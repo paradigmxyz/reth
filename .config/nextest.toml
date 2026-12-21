@@ -81,6 +81,7 @@ not (
     test(=tests::test_neighbours_exclude_unproven_nodes) or
     test(=tests::test_neighbours_from_unexpected_ip_ignored) or
     test(=tests::test_neighbours_ipv4_mapped_ip_accepted) or
+    test(=tests::test_neighbours_skip_banned_lookup_candidates) or
     test(=tests::test_neighbours_wrong_ip_replay_does_not_poison_cache) or
     test(=tests::test_no_local_in_closest) or
     test(=tests::test_on_neighbours_recursive_lookup) or

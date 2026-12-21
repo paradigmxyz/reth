@@ -1716,8 +1716,11 @@ impl Discv4Service {
         }
 
         // get the next closest nodes, not yet queried nodes and start over.
-        let closest =
-            ctx.filter_closest(ALPHA, |node| !self.pending_find_nodes.contains_key(&node.id));
+        let closest = ctx.filter_closest(ALPHA, |node| {
+            // Candidates added before a ban are skipped too.
+            !self.pending_find_nodes.contains_key(&node.id) &&
+                !self.config.ban_list.is_banned(&node.id, &node.address)
+        });
 
         for closest in closest {
             let key = kad_key(closest.id);
@@ -4496,6 +4499,20 @@ mod tests {
         assert!(request.answered);
         assert_eq!(request.response_count, 1);
         assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_neighbours_skip_banned_lookup_candidates() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let candidate = NodeRecord::new(SocketAddr::from(([1, 1, 1, 1], 30303)), PeerId::random());
+        service.pending_find_nodes[&record.id].lookup_context.add_node(candidate);
+        service.ban_ip(candidate.address);
+
+        let msg = Neighbours { nodes: vec![], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        assert_eq!(service.on_entry(candidate.id, |_| ()), None);
+        assert!(!service.pending_pings.contains_key(&candidate.id));
     }
 
     #[reth_concurrency::test]
