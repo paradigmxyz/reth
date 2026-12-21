@@ -1411,8 +1411,9 @@ impl Discv4Service {
         } else if !self.has_ping(&node.id) &&
             self.on_entry(node.id, |entry| !entry.has_endpoint_proof) == Some(true)
         {
-            // Without the ping nothing would prove or evict the entry, so it isn't kept.
-            self.remove_node(node.id);
+            // Without the ping nothing would prove or evict the entry. It was never announced, so
+            // no `Removed` update is sent.
+            self.kbuckets.remove(&kad_key(node.id));
         }
     }
 
@@ -3417,6 +3418,7 @@ mod tests {
     #[reth_concurrency::test]
     async fn test_pending_ping() {
         let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
 
         let local_addr = service.local_addr();
         // Inserted first, so it is a bucket member and not the pending node.
@@ -3474,6 +3476,7 @@ mod tests {
         service.try_ping(proven, PingReason::RePing);
         assert!(!service.has_ping(&proven.id));
         assert!(service.on_entry(proven.id, |_| ()).is_some());
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
