@@ -1393,9 +1393,12 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{
-        conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
-        SessionMessageConfig,
+    use crate::{
+        error::SessionError,
+        session::{
+            conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
+            SessionMessageConfig,
+        },
     };
     use alloy_eips::{
         eip2124::ForkFilter,
@@ -1717,6 +1720,50 @@ mod tests {
                     ..
                 })
             ));
+
+            tx.send(()).unwrap();
+        });
+
+        fut.await;
+        rx.await.unwrap();
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn test_unknown_subprotocol_message_closes_on_fatal_error() {
+        let mut builder = SessionBuilder::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            // No shared capability covers this id.
+            client_stream
+                .start_send_raw(RawCapabilityMessage { id: 0x7f, payload: vec![0xc0].into() })
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let _ = client_stream.next().await;
+        });
+
+        let (tx, rx) = oneshot::channel();
+
+        reth_concurrency::_async::task::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let session = builder.connect_incoming(incoming).await;
+            session.await;
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            let Some(ActiveSessionMessage::ClosedOnConnectionError { error, .. }) =
+                builder.active_session_rx.next().await
+            else {
+                panic!("expected an error close")
+            };
+            assert!(matches!(
+                error,
+                EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(_))
+            ));
+            assert!(error.is_fatal_protocol_error());
 
             tx.send(()).unwrap();
         });

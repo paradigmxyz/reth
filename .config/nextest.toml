@@ -243,6 +243,7 @@ not (
     test(=session::active::tests::test_request_timeout) or
     test(=session::active::tests::test_send_at_capacity) or
     test(=session::active::tests::test_send_many_messages) or
+    test(=session::active::tests::test_unknown_subprotocol_message_closes_on_fatal_error) or
     test(=session::active::tests::test_unsolicited_response_disconnects_with_protocol_breach) or
     test(=session::active::tests::unknown_snap_response_is_penalized) or
     test(=session::active::tests::wrong_type_eth_response_is_penalized) or
