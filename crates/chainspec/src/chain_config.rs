@@ -114,6 +114,7 @@ mod tests {
             config.bpo1_time,
             MAINNET.ethereum_fork_activation(EthereumHardfork::Bpo1).as_timestamp()
         );
+        assert_eq!(config.amsterdam_time, Some(1_800_974_423));
         assert!(config.terminal_total_difficulty_passed);
         assert!(config.terminal_total_difficulty.is_some());
         assert_eq!(
