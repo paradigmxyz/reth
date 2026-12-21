@@ -445,6 +445,9 @@ where
                     // The network fails a request at once while no snap peer is connected, and
                     // one may have connected since the prefetch was sent.
                     Err(SnapSyncError::Request(RequestError::UnsupportedCapability)) => {
+                        if self.cancel.is_cancelled() {
+                            return Ok(Step::Stop)
+                        }
                         self.accounts.next().await?
                     }
                     step => Some(step?),
@@ -1412,6 +1415,36 @@ mod tests {
         assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }), "{outcome:?}");
         assert_eq!(bootstrap.context.waits, 0);
         assert_eq!(*client.origins(), [B256::ZERO, key(2), key(2)]);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn a_prefetch_failed_after_cancellation_is_not_sent_again() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let client = Arc::new(
+            ScriptedSnapClient::new([
+                account_range(1, &accounts, 0..1, &[key(1)]),
+                Err(RequestError::UnsupportedCapability),
+            ])
+            .with_delay(DELAY),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let cancel = CancellationToken::new();
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy())
+                .with_cancellation(cancel.clone());
+        // The run stops while the prefetch, sent once the first range arrived, is pending.
+        reth_concurrency::_async::spawn(async move {
+            reth_concurrency::_async::time::sleep(DELAY + DELAY / 2).await;
+            cancel.cancel();
+        });
+
+        assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
+
+        assert_eq!(*client.origins(), [B256::ZERO, key(2)]);
     }
 
     #[reth_concurrency::test]
