@@ -1174,8 +1174,8 @@ impl Discv4Service {
     /// If the node's not in the table yet, this will add it to the table and start the endpoint
     /// proof by sending a ping to the node.
     ///
-    /// Returns `true` if the record was added successfully, and `false` if the node is either
-    /// already in the table or the record's bucket is full.
+    /// Returns `true` if the record was inserted, and `false` if the node is either already in the
+    /// table or the record's bucket is full. The record is dropped again if it can't be pinged.
     pub fn add_node(&mut self, record: NodeRecord) -> bool {
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
@@ -1408,7 +1408,19 @@ impl Discv4Service {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
+        } else if !self.has_ping(&node.id) &&
+            self.on_entry(node.id, |entry| !entry.has_endpoint_proof) == Some(true)
+        {
+            // Without the ping nothing would prove or evict the entry. It was never announced, so
+            // no `Removed` update is sent.
+            self.kbuckets.remove(&kad_key(node.id));
         }
+    }
+
+    // Returns whether a ping to the peer is in flight or queued, at any address.
+    fn has_ping(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) ||
+            self.queued_pings.iter().any(|(node, _)| node.id == *id)
     }
 
     // Returns the index of the queued ping to the same peer and IP as `node`.
@@ -3406,8 +3418,12 @@ mod tests {
     #[reth_concurrency::test]
     async fn test_pending_ping() {
         let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
 
         let local_addr = service.local_addr();
+        // Inserted first, so it is a bucket member and not the pending node.
+        let proven = NodeRecord::new(local_addr, PeerId::random());
+        insert_proven_node(&mut service, proven);
 
         let mut num_inserted = 0;
         loop {
@@ -3433,6 +3449,34 @@ mod tests {
                 assert_eq!(service.queued_pings.len(), num_inserted);
             }
         }
+
+        // With the queue full too, the ping is dropped and so is the unproven node.
+        while service.queued_pings.len() < MAX_QUEUED_PINGS {
+            service.add_node(NodeRecord::new(local_addr, PeerId::random()));
+        }
+        let node = loop {
+            let node = NodeRecord::new(local_addr, PeerId::random());
+            if service.add_node(node) {
+                break node
+            }
+        };
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+        assert_eq!(service.on_entry(node.id, |_| ()), None);
+
+        let (queued, _) = service.queued_pings[0];
+        service.try_ping(
+            NodeRecord { address: Ipv6Addr::LOCALHOST.into(), ..queued },
+            PingReason::EstablishBond,
+        );
+        assert!(service.on_entry(queued.id, |_| ()).is_some());
+
+        while service.pending_pings.len() < MAX_NODES_PING {
+            service.send_ping(rng_record(&mut rand::rng()), PingReason::InitialInsert);
+        }
+        service.try_ping(proven, PingReason::RePing);
+        assert!(!service.has_ping(&proven.id));
+        assert!(service.on_entry(proven.id, |_| ()).is_some());
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
