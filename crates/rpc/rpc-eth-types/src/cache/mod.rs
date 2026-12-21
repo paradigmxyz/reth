@@ -416,12 +416,12 @@ where
     fn has_live_consumers(&mut self, fetch: CacheFetch) -> bool {
         match fetch {
             CacheFetch::Block(hash) => {
-                self.full_block_cache.retain_queued(&hash, |tx| !tx.is_closed())
+                self.full_block_cache.has_live_queued(&hash, |tx| !tx.is_closed())
             }
             CacheFetch::Receipts(hash) => {
-                self.receipts_cache.retain_queued(&hash, |tx| !tx.is_closed())
+                self.receipts_cache.has_live_queued(&hash, |tx| !tx.is_closed())
             }
-            CacheFetch::Bal(hash) => self.bal_cache.retain_queued(&hash, |tx| !tx.is_closed()),
+            CacheFetch::Bal(hash) => self.bal_cache.has_live_queued(&hash, |tx| !tx.is_closed()),
         }
     }
 
@@ -1373,7 +1373,7 @@ mod tests {
         // The cancelled fetch is dropped without a read, so the live one takes the only slot.
         started_rx.recv_timeout(Duration::from_secs(1)).expect("live fetch started");
         assert_eq!(service.pending_fetches.len(), 1);
-        assert!(!service.bal_cache.retain_queued(&B256::repeat_byte(0x01), |_| true));
+        assert!(!service.bal_cache.has_live_queued(&B256::repeat_byte(0x01), |_| true));
         release_tx.send(()).unwrap();
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
         assert!(Pin::new(&mut service).poll(&mut Context::from_waker(&waker)).is_pending());
 
         let mut queued = 0;
-        assert!(service.bal_cache.retain_queued(&block_hash, |_| {
+        assert!(service.bal_cache.has_live_queued(&block_hash, |_| {
             queued += 1;
             true
         }));

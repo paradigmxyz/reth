@@ -88,12 +88,15 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
             .inspect(|removed| self.metrics.queued_consumers_count.decrement(removed.len() as f64))
     }
 
-    /// Drops the queued senders for the key that `is_live` rejects.
+    /// Returns whether a queued sender for the key passes `is_live`, dropping the senders that
+    /// fail it ahead of the first live one, so each closed sender is checked only once.
     ///
-    /// Returns false, and removes the key, if no queued sender remains.
-    pub(crate) fn retain_queued(&mut self, key: &K, is_live: impl FnMut(&S) -> bool) -> bool {
+    /// Removes the key if no queued sender is live.
+    pub(crate) fn has_live_queued(&mut self, key: &K, mut is_live: impl FnMut(&S) -> bool) -> bool {
         let Some(senders) = self.queued.get_mut(key) else { return false };
-        retain_senders(senders, is_live, &self.metrics);
+        let closed = senders.iter().position(&mut is_live).unwrap_or(senders.len());
+        senders.drain(..closed);
+        self.metrics.queued_consumers_count.decrement(closed as f64);
         if senders.is_empty() {
             self.queued.remove(key);
             return false
@@ -429,5 +432,24 @@ mod tests {
         assert_eq!(cache.memory_usage, 3);
         assert!(cache.contains_key(&5));
         assert_eq!(cache.remove(&0), Some(vec![42]));
+    }
+
+    #[test]
+    fn has_live_queued_stops_at_first_live_sender() {
+        let mut cache = MultiConsumerLruCache::<u8, Weighted, u32>::new(1, 10, "test");
+        for sender in [0, 1, 2, 3] {
+            cache.queue(0, sender);
+        }
+        let mut checked = 0;
+        let mut is_live = |sender: &u32| {
+            checked += 1;
+            *sender != 0
+        };
+
+        // The closed sender ahead of the live ones is dropped, so the next check stops at once.
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert_eq!(checked, 3);
+        assert_eq!(cache.queued[&0], [1, 2, 3]);
     }
 }
