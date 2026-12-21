@@ -143,8 +143,8 @@ fn build_saturated_pool() -> (BenchPool, u64) {
     (pool, counter)
 }
 
-/// Builds an uncapped pending pool with one transaction per sender.
-fn build_single_tx_sender_pool(senders: usize) -> (BenchPool, u64) {
+/// Builds an uncapped pending pool with a fixed number of transactions per sender.
+fn build_pending_pool(senders: usize, txs_per_sender: u64) -> (BenchPool, u64) {
     let pool = PoolInner::new(
         MockTransactionValidator::default(),
         MockOrdering::default(),
@@ -163,7 +163,7 @@ fn build_single_tx_sender_pool(senders: usize) -> (BenchPool, u64) {
     });
 
     let mut counter = 0;
-    pool.add_transactions_with_origins(pending_batch(&mut counter, senders, 1));
+    pool.add_transactions_with_origins(pending_batch(&mut counter, senders, txs_per_sender));
     (pool, counter)
 }
 
@@ -263,7 +263,7 @@ fn bench_update_accounts_single_tx_senders(c: &mut Criterion) {
     group.sample_size(30);
 
     for pool_senders in [100, 500, 1_000, 4_000] {
-        let (pool, mut counter) = build_single_tx_sender_pool(pool_senders);
+        let (pool, mut counter) = build_pending_pool(pool_senders, 1);
         let (senders, actual_pool_senders) = senders_for_update_bench(&pool, &mut counter);
         assert_eq!(actual_pool_senders, pool_senders);
 
@@ -388,11 +388,40 @@ fn bench_blob_fee_increase(c: &mut Criterion) {
     group.finish();
 }
 
+/// Mines the lowest nonce of 128 senders while keeping the initial pool size and fees fixed.
+fn bench_prune_pending(c: &mut Criterion) {
+    let mut group = c.benchmark_group("prune_pending");
+    group.sample_size(30);
+
+    for (senders, txs_per_sender) in [(2048, 1), (512, 4), (128, 16)] {
+        group.bench_function(BenchmarkId::from_parameter(txs_per_sender), |b| {
+            b.iter_batched_ref(
+                || {
+                    let (pool, _) = build_pending_pool(senders, txs_per_sender);
+                    let mined = pool
+                        .pending_transactions()
+                        .iter()
+                        .filter(|tx| tx.nonce() == 0)
+                        .take(128)
+                        .map(|tx| *tx.hash())
+                        .collect::<Vec<_>>();
+                    assert_eq!(mined.len(), 128);
+                    (pool, mined)
+                },
+                |(pool, mined)| pool.prune_transactions(std::mem::take(mined)),
+                BatchSize::PerIteration,
+            )
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_add_transactions,
     bench_blob_fee_increase,
     bench_canonical_state_change,
+    bench_prune_pending,
     bench_update_accounts,
     bench_update_accounts_single_tx_senders
 );
