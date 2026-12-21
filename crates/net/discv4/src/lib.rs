@@ -1174,8 +1174,8 @@ impl Discv4Service {
     /// If the node's not in the table yet, this will add it to the table and start the endpoint
     /// proof by sending a ping to the node.
     ///
-    /// Returns `true` if the record was added successfully, and `false` if the node is either
-    /// already in the table or the record's bucket is full.
+    /// Returns `true` if the record was inserted, and `false` if the node is either already in the
+    /// table or the record's bucket is full. The record is dropped again if it can't be pinged.
     pub fn add_node(&mut self, record: NodeRecord) -> bool {
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
