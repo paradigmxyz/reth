@@ -3419,6 +3419,9 @@ mod tests {
         let (_, mut service) = create_discv4().await;
 
         let local_addr = service.local_addr();
+        // Inserted first, so it is a bucket member and not the pending node.
+        let proven = NodeRecord::new(local_addr, PeerId::random());
+        insert_proven_node(&mut service, proven);
 
         let mut num_inserted = 0;
         loop {
@@ -3464,6 +3467,13 @@ mod tests {
             PingReason::EstablishBond,
         );
         assert!(service.on_entry(queued.id, |_| ()).is_some());
+
+        while service.pending_pings.len() < MAX_NODES_PING {
+            service.send_ping(rng_record(&mut rand::rng()), PingReason::InitialInsert);
+        }
+        service.try_ping(proven, PingReason::RePing);
+        assert!(!service.has_ping(&proven.id));
+        assert!(service.on_entry(proven.id, |_| ()).is_some());
     }
 
     #[reth_concurrency::test]
