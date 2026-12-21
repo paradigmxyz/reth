@@ -1,7 +1,8 @@
 use crate::{
     identifier::{SenderId, TransactionId},
     pool::size::SizeTracker,
-    PoolTransaction, SubPoolLimit, ValidPoolTransaction, TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
+    LocalTransactionConfig, PoolTransaction, SubPoolLimit, ValidPoolTransaction,
+    TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -29,7 +30,8 @@ pub struct ParkedPool<T: ParkedOrd> {
     /// Keeps track of last submission id for each sender.
     ///
     /// This are sorted in reverse order, so the last (highest) submission id is first, and the
-    /// lowest (oldest) is the last.
+    /// lowest (oldest) is the last. Senders whose last submission is local sort before all others,
+    /// so they are truncated last.
     last_sender_submission: BTreeSet<SubmissionSenderId>,
     /// Keeps track of the number of transactions in the pool by the sender and the last submission
     /// id.
@@ -38,11 +40,20 @@ pub struct ParkedPool<T: ParkedOrd> {
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
     size_of: SizeTracker,
+    /// Decides which transactions are local.
+    local_transactions_config: Arc<LocalTransactionConfig>,
 }
 
 // === impl ParkedPool ===
 
 impl<T: ParkedOrd> ParkedPool<T> {
+    /// Sets the [`LocalTransactionConfig`] that decides which senders
+    /// [`truncate_pool`](Self::truncate_pool) evicts last.
+    pub fn with_local_transactions_config(mut self, config: Arc<LocalTransactionConfig>) -> Self {
+        self.local_transactions_config = config;
+        self
+    }
+
     /// Adds a new transactions to the pending queue.
     pub fn add_transaction(&mut self, tx: Arc<ValidPoolTransaction<T::Transaction>>) {
         let id = *tx.id();
@@ -57,32 +68,40 @@ impl<T: ParkedOrd> ParkedPool<T> {
         self.size_of += tx.size();
 
         // update or create sender entry
-        self.add_sender_count(tx.sender_id(), submission_id);
+        let local = self.local_transactions_config.is_local(tx.origin, tx.sender_ref());
+        self.add_sender_count(tx.sender_id(), submission_id, local);
         let transaction = ParkedPoolTransaction { submission_id, transaction: tx.into() };
 
         self.by_id.insert(id, transaction);
     }
 
     /// Increments the count of transactions for the given sender and updates the tracked submission
-    /// id.
-    fn add_sender_count(&mut self, sender: SenderId, submission_id: u64) {
+    /// id and whether that submission is local.
+    fn add_sender_count(&mut self, sender: SenderId, submission_id: u64, local: bool) {
         match self.sender_transaction_count.entry(sender) {
             Entry::Occupied(mut entry) => {
                 let value = entry.get_mut();
                 // remove the __currently__ tracked submission id
-                self.last_sender_submission
-                    .remove(&SubmissionSenderId::new(sender, value.last_submission_id));
+                self.last_sender_submission.remove(&SubmissionSenderId::new(
+                    sender,
+                    value.last_submission_id,
+                    value.local,
+                ));
 
                 value.count += 1;
                 value.last_submission_id = submission_id;
+                value.local = local;
             }
             Entry::Vacant(entry) => {
-                entry
-                    .insert(SenderTransactionCount { count: 1, last_submission_id: submission_id });
+                entry.insert(SenderTransactionCount {
+                    count: 1,
+                    last_submission_id: submission_id,
+                    local,
+                });
             }
         }
         // insert a new entry
-        self.last_sender_submission.insert(SubmissionSenderId::new(sender, submission_id));
+        self.last_sender_submission.insert(SubmissionSenderId::new(sender, submission_id, local));
     }
 
     /// Decrements the count of transactions for the given sender.
@@ -110,8 +129,11 @@ impl<T: ParkedOrd> ParkedPool<T> {
 
         // all transactions for this sender have been removed
         assert!(
-            self.last_sender_submission
-                .remove(&SubmissionSenderId::new(sender_id, removed_sender.last_submission_id)),
+            self.last_sender_submission.remove(&SubmissionSenderId::new(
+                sender_id,
+                removed_sender.last_submission_id,
+                removed_sender.local,
+            )),
             "last sender transaction not found {sender_id:?}"
         );
     }
@@ -181,6 +203,10 @@ impl<T: ParkedOrd> ParkedPool<T> {
     ///
     /// Then, for each sender, all transactions for that sender are removed, until the pool limits
     /// have been met.
+    ///
+    /// Senders whose last submission is local, as decided by the configured
+    /// [`LocalTransactionConfig`], are truncated only after all other senders. A sender whose last
+    /// submission is not local is truncated in the normal order, including its local transactions.
     ///
     /// Any removed transactions are returned.
     pub fn truncate_pool(
@@ -353,6 +379,7 @@ impl<T: ParkedOrd> Default for ParkedPool<T> {
             last_sender_submission: Default::default(),
             sender_transaction_count: Default::default(),
             size_of: Default::default(),
+            local_transactions_config: Default::default(),
         }
     }
 }
@@ -362,6 +389,8 @@ impl<T: ParkedOrd> Default for ParkedPool<T> {
 struct SenderTransactionCount {
     count: u64,
     last_submission_id: u64,
+    /// Whether the last submitted transaction is local.
+    local: bool,
 }
 
 /// Represents a transaction in this pool.
@@ -404,27 +433,29 @@ impl<T: ParkedOrd> Ord for ParkedPoolTransaction<T> {
     }
 }
 
-/// Includes a [`SenderId`] and `submission_id`. This is used to sort senders by their last
-/// submission id.
+/// Includes a [`SenderId`], `submission_id` and whether that submission is local. This is used to
+/// sort senders by their last submission id, with local senders first.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub(crate) struct SubmissionSenderId {
     /// The sender id
     pub(crate) sender_id: SenderId,
     /// The submission id
     pub(crate) submission_id: u64,
+    /// Whether the submitted transaction is local.
+    pub(crate) local: bool,
 }
 
 impl SubmissionSenderId {
     /// Creates a new [`SubmissionSenderId`] based on the [`SenderId`] and `submission_id`.
-    const fn new(sender_id: SenderId, submission_id: u64) -> Self {
-        Self { sender_id, submission_id }
+    const fn new(sender_id: SenderId, submission_id: u64, local: bool) -> Self {
+        Self { sender_id, submission_id, local }
     }
 }
 
 impl Ord for SubmissionSenderId {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering for `submission_id`
-        other.submission_id.cmp(&self.submission_id)
+        // Local senders sort first, then reverse ordering for `submission_id`.
+        other.local.cmp(&self.local).then_with(|| other.submission_id.cmp(&self.submission_id))
     }
 }
 
@@ -539,7 +570,10 @@ impl<T: PoolTransaction> Ord for QueuedOrd<T> {
 mod tests {
 
     use super::*;
-    use crate::test_utils::{MockTransaction, MockTransactionFactory, MockTransactionSet};
+    use crate::{
+        test_utils::{MockTransaction, MockTransactionFactory, MockTransactionSet},
+        TransactionOrigin,
+    };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::Address;
     use std::collections::HashSet;
@@ -787,7 +821,7 @@ mod tests {
         let submission_id = 1;
 
         // Add the sender count to the pool
-        pool.add_sender_count(sender, submission_id);
+        pool.add_sender_count(sender, submission_id, false);
 
         // Assert that the sender transaction count is updated correctly
         assert_eq!(pool.sender_transaction_count.len(), 2);
@@ -817,12 +851,12 @@ mod tests {
         let initial_submission_id = 1;
 
         // Add the sender count to the pool with the initial submission ID
-        pool.add_sender_count(sender, initial_submission_id);
+        pool.add_sender_count(sender, initial_submission_id, false);
 
         // Define a new submission ID
         let new_submission_id = 2;
         // Add the sender count to the pool with the new submission ID
-        pool.add_sender_count(sender, new_submission_id);
+        pool.add_sender_count(sender, new_submission_id, false);
 
         // Assert that the sender transaction count is updated correctly
         assert_eq!(pool.sender_transaction_count.len(), 2);
@@ -854,8 +888,8 @@ mod tests {
         let sender2: SenderId = 22.into();
 
         // Add the sender counts to the pool
-        pool.add_sender_count(sender1, 1);
-        pool.add_sender_count(sender2, 2);
+        pool.add_sender_count(sender1, 1, false);
+        pool.add_sender_count(sender2, 2, false);
 
         // Assert that the sender transaction counts are updated correctly
         assert_eq!(pool.sender_transaction_count.len(), 4);
@@ -900,11 +934,11 @@ mod tests {
         let sender2: SenderId = 22.into();
 
         // Add the sender counts to the pool
-        pool.add_sender_count(sender1, 1);
+        pool.add_sender_count(sender1, 1, false);
 
         // We add sender 2 multiple times to test the removal of sender counts
-        pool.add_sender_count(sender2, 2);
-        pool.add_sender_count(sender2, 3);
+        pool.add_sender_count(sender2, 2, false);
+        pool.add_sender_count(sender2, 3, false);
 
         // Before removing the sender count we should have 4 sender transaction counts
         assert_eq!(pool.sender_transaction_count.len(), 4);
@@ -923,7 +957,7 @@ mod tests {
         // Check the sender transaction count for sender 2 before removing the sender count
         assert_eq!(
             *pool.sender_transaction_count.get(&sender2).unwrap(),
-            SenderTransactionCount { count: 2, last_submission_id: 3 }
+            SenderTransactionCount { count: 2, last_submission_id: 3, local: false }
         );
 
         // Remove the sender count for sender 2
@@ -939,7 +973,7 @@ mod tests {
         // Sender transaction count for sender 2 should be updated correctly
         assert_eq!(
             *pool.sender_transaction_count.get(&sender2).unwrap(),
-            SenderTransactionCount { count: 1, last_submission_id: 3 }
+            SenderTransactionCount { count: 1, last_submission_id: 3, local: false }
         );
     }
 
@@ -1047,6 +1081,25 @@ mod tests {
         // One transaction should be removed, and the pool should have one left
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.len(), 1);
+    }
+
+    #[reth_concurrency::test]
+    fn truncate_parked_sender_with_mixed_origins() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<QueuedOrd<_>>::default();
+
+        // The sender's tracked locality changes from local to external.
+        let tx = MockTransaction::eip1559();
+        pool.add_transaction(Arc::new(
+            f.validated_with_origin(TransactionOrigin::Local, tx.next()),
+        ));
+        pool.add_transaction(f.validated_arc(tx.next().next()));
+        pool.assert_invariants();
+
+        let removed = pool.truncate_pool(SubPoolLimit { max_txs: 0, max_size: usize::MAX });
+        assert_eq!(removed.len(), 2);
+        assert!(pool.is_empty());
+        pool.assert_invariants();
     }
 
     #[reth_concurrency::test]

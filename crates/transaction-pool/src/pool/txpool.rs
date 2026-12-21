@@ -133,8 +133,12 @@ impl<T: TransactionOrdering> TxPool<T> {
             .with_local_transactions_config(Arc::clone(
                 &all_transactions.local_transactions_config,
             )),
-            queued_pool: Default::default(),
-            basefee_pool: Default::default(),
+            queued_pool: ParkedPool::default().with_local_transactions_config(Arc::clone(
+                &all_transactions.local_transactions_config,
+            )),
+            basefee_pool: ParkedPool::default().with_local_transactions_config(Arc::clone(
+                &all_transactions.local_transactions_config,
+            )),
             blob_pool: Default::default(),
             all_transactions,
             config,
@@ -4704,6 +4708,60 @@ mod tests {
             pool.discard_worst();
             pool.assert_invariants();
             assert!(pool.size().queued <= queued_limit.max_txs);
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn discard_parked_evicts_local_last() {
+        let limit = SubPoolLimit::new(2, usize::MAX);
+        // Fee cap below the base fee parks in BaseFee, a nonce gap parks in Queued.
+        for (nonce, subpool, no_exemptions) in [
+            (0, SubPool::BaseFee, false),
+            (1, SubPool::Queued, false),
+            (0, SubPool::BaseFee, true),
+            (1, SubPool::Queued, true),
+        ] {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = TxPool::new(
+                MockOrdering::default(),
+                PoolConfig {
+                    basefee_limit: limit,
+                    queued_limit: limit,
+                    local_transactions_config: LocalTransactionConfig {
+                        no_exemptions,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            pool.update_basefee(100, |_| {});
+            let mut add = |pool: &mut TxPool<_>, origin| {
+                let tx =
+                    f.validated_with_origin(origin, MockTransaction::eip1559().with_nonce(nonce));
+                let hash = *tx.hash();
+                let added = pool.add_transaction(tx, U256::from(1_000), 0, None).unwrap();
+                assert_eq!(added.subpool(), subpool);
+                hash
+            };
+
+            // The local transaction is the oldest, so age alone would evict it first.
+            let local = add(&mut pool, TransactionOrigin::Local);
+            let external = add(&mut pool, TransactionOrigin::External);
+            let newest_external = add(&mut pool, TransactionOrigin::External);
+            let removed = pool.discard_worst().iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            if no_exemptions {
+                assert_eq!(removed, [local]);
+                continue
+            }
+            assert_eq!(removed, [external]);
+            assert!(pool.contains(&local));
+
+            // Once no non-local transaction is left to evict, the oldest local one goes.
+            add(&mut pool, TransactionOrigin::Local);
+            add(&mut pool, TransactionOrigin::Local);
+            let removed = pool.discard_worst().iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            assert_eq!(removed, [newest_external, local]);
+            pool.assert_invariants();
         }
     }
 
