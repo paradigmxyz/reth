@@ -560,7 +560,7 @@ mod tests {
         error::EthRpcErrorCode,
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        BlockOverrides, Bundle, TransactionRequest,
+        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_mev::{
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
@@ -1858,8 +1858,6 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
-        use alloy_rpc_types_eth::AccessListResult;
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -2202,8 +2200,11 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
-    async fn create_access_list_gas_includes_generated_list() {
+    // These fixtures touch the same accounts and slots with and without the generated list.
+    async fn create_access_list_for_code(
+        code: &'static [u8],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
         provider.add_block(
@@ -2218,17 +2219,13 @@ mod tests {
         let contract = Address::repeat_byte(0xaa);
         let state_override = StateOverride::from_iter([(
             contract,
-            AccountOverride {
-                // PUSH1 0; SLOAD; STOP.
-                code: Some(Bytes::from_static(&[0x60, 0x00, 0x54, 0x00])),
-                ..Default::default()
-            },
+            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
         )]);
         let api = build_test_eth_api_with_gas_cap(provider, 30_000);
         let mut request = TransactionRequest::default()
             .with_from(sender)
             .with_to(contract)
-            .with_gas_limit(100_000);
+            .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
             &api,
@@ -2236,15 +2233,7 @@ mod tests {
             Some(at),
             Some(state_override.clone()),
         )
-        .await
-        .unwrap();
-
-        assert_eq!(result.error, None);
-        assert_eq!(result.access_list.0.len(), 1);
-        assert_eq!(result.access_list.0[0].address, contract);
-        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
-        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
-        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+        .await?;
 
         request.set_access_list(result.access_list.clone());
         let repeated =
@@ -2252,6 +2241,74 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(repeated, result);
+        Ok(result)
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_gas_includes_generated_list() {
+        // PUSH1 0; SLOAD; STOP.
+        let result = create_access_list_for_code(&[0x60, 0x00, 0x54, 0x00], 100_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_revert_includes_generated_list() {
+        // PUSH1 0; SLOAD; PUSH1 0; PUSH1 0; REVERT.
+        let code = &[0x60, 0x00, 0x54, 0x60, 0x00, 0x60, 0x00, 0xfd];
+        let result = create_access_list_for_code(code, 100_000).await.unwrap();
+        assert_eq!(result.error.as_deref(), Some("execution reverted"));
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 9 + 100));
+
+        // One gas short of the listed revert, discovery still reverts but replay runs out of gas.
+        let halted = create_access_list_for_code(code, 25_408).await.unwrap();
+        assert_eq!(halted.access_list, result.access_list);
+        assert_eq!(halted.gas_used, U256::from(25_408));
+        assert_eq!(
+            halted.error,
+            Some(RpcInvalidTransactionError::BasicOutOfGas(25_408).to_string())
+        );
+
+        // The first pass can revert even when the list makes the intrinsic cost unaffordable.
+        let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_recovers_from_out_of_gas() {
+        // PUSH1 0xff; BALANCE; PUSH1 0; STOP. Cold execution needs 23,606 gas.
+        let code = &[0x60, 0xff, 0x31, 0x60, 0x00, 0x00];
+        let result = create_access_list_for_code(code, 23_604).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::with_last_byte(0xff));
+        assert!(result.access_list.0[0].storage_keys.is_empty());
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 6 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_preserves_gas_cap_on_revert() {
+        // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
+        // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
+        let code = &[
+            0x60, 0x00, 0x54, 0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x60, 0x03, 0x54, 0x60, 0x00,
+            0x60, 0x00, 0xfd,
+        ];
+        let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+        ));
     }
 
     #[reth_concurrency::test]
