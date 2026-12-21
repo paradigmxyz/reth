@@ -179,9 +179,7 @@ where
             .validate(their_status_message.forkid())
             .map_err(EthHandshakeError::InvalidFork)
         {
-            // Kept fallible on purpose: `InvalidFork` is not fatal, so if the peer reset the
-            // connection the only effect is a Low instead of a Medium backoff.
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(err.into());
         }
 

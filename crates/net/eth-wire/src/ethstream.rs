@@ -640,7 +640,7 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
-    use reth_ethereum_forks::{ForkFilter, Head};
+    use reth_ethereum_forks::{ForkFilter, ForkHash, ForkId, Head};
     use reth_network_peers::pk2id;
     use reth_primitives_traits::GotExpected;
     use secp256k1::SecretKey;
@@ -1177,6 +1177,14 @@ mod tests {
                 got: 256,
                 maximum: 160
             })
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus {
+                forkid: ForkId { hash: ForkHash([0xff; 4]), next: 0 },
+                ..status
+            }))
+            .await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::InvalidFork(_))
         ));
     }
 
