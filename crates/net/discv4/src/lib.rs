@@ -1408,12 +1408,18 @@ impl Discv4Service {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
-        } else if !is_busy &&
+        } else if !self.has_ping(&node.id) &&
             self.on_entry(node.id, |entry| !entry.has_endpoint_proof) == Some(true)
         {
             // Without the ping nothing would prove or evict the entry, so it isn't kept.
             self.remove_node(node.id);
         }
+    }
+
+    // Returns whether a ping to the peer is in flight or queued, at any address.
+    fn has_ping(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) ||
+            self.queued_pings.iter().any(|(node, _)| node.id == *id)
     }
 
     // Returns the index of the queued ping to the same peer and IP as `node`.
@@ -3451,6 +3457,13 @@ mod tests {
         };
         assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
         assert_eq!(service.on_entry(node.id, |_| ()), None);
+
+        let (queued, _) = service.queued_pings[0];
+        service.try_ping(
+            NodeRecord { address: Ipv6Addr::LOCALHOST.into(), ..queued },
+            PingReason::EstablishBond,
+        );
+        assert!(service.on_entry(queued.id, |_| ()).is_some());
     }
 
     #[reth_concurrency::test]
