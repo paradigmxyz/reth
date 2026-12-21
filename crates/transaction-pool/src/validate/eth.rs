@@ -1890,7 +1890,7 @@ mod tests {
         eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
     };
     use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, TxKind, B256, U256};
-    use reth_chainspec::{ChainSpecBuilder, MAINNET};
+    use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::{Recovered, SignedTransaction};
@@ -2155,6 +2155,23 @@ mod tests {
     fn eip8141_external_transactions_require_public_validation() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
+            .set_bogota(true)
+            .build(InMemoryBlobStore::default());
+        let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(0x41));
+
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::External, &transaction),
+            Err(InvalidPoolTransactionError::Eip8141(
+                Eip8141PoolTransactionError::PublicMempoolValidationUnavailable
+            ))
+        ));
+        let validator = validator.with_frame_validation();
+        validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    fn eip8141_rejected_without_penalty_before_bogota() {
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .set_bogota(false)
             .build(InMemoryBlobStore::default());
         let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(0x41));
@@ -2167,6 +2184,8 @@ mod tests {
             ));
             assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
         }
+
+        // A malformed frame is still a bad transaction before Bogota.
         let count = MAX_BLOBS_PER_TX_FUSAKA as usize + 1;
         let malformed = eip8141_tx_with_blobs(validator.chain_id(), transaction.sender(), count);
         let error =
@@ -2178,17 +2197,6 @@ mod tests {
             )) if n == count
         ));
         assert!(PoolError::new(*malformed.hash(), error).is_bad_transaction());
-
-        validator.fork_tracker.bogota.store(true, std::sync::atomic::Ordering::Relaxed);
-        validator.validate_stateless(TransactionOrigin::Local, &transaction).unwrap();
-        assert!(matches!(
-            validator.validate_stateless(TransactionOrigin::External, &transaction),
-            Err(InvalidPoolTransactionError::Eip8141(
-                Eip8141PoolTransactionError::PublicMempoolValidationUnavailable
-            ))
-        ));
-        let validator = validator.with_frame_validation();
-        validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
     }
 
     #[reth_concurrency::test]
@@ -2387,13 +2395,15 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn osaka_fork_rejections_preserve_local_errors() {
+    fn osaka_head_skips_penalty_for_amsterdam_valid_txs() {
         let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .build(InMemoryBlobStore::default());
-        let max_gas = u64::from(u32::MAX);
+        let max_gas = evm2::constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM;
         validator.on_new_head_block(&Header {
-            timestamp: 1_764_798_551, // Mainnet Osaka
-            number: 24_000_000,
+            timestamp: MAINNET
+                .ethereum_fork_activation(EthereumHardfork::Osaka)
+                .as_timestamp()
+                .unwrap(),
             gas_limit: max_gas + 2,
             ..Default::default()
         });
@@ -2455,6 +2465,24 @@ mod tests {
             validator.validate_stateless(TransactionOrigin::External, &tx),
             Err(InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch))
         ));
+
+        // Covering Amsterdam's intrinsic cost still exceeds its execution cap.
+        let sender = Address::repeat_byte(1);
+        let mut tx = alloy_consensus::TxEip1559 {
+            chain_id: validator.chain_id(),
+            max_fee_per_gas: 1,
+            to: Address::repeat_byte(2).into(),
+            access_list: AccessList(vec![AccessListItem::default(); 4_011]),
+            ..Default::default()
+        };
+        let amsterdam_rules = EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::AMSTERDAM),
+        };
+        tx.gas_limit = amsterdam_rules.required_gas(sender, &tx);
+        assert!(tx.gas_limit > MAX_TX_GAS_LIMIT_OSAKA);
+        let tx = pooled_eip1559_tx(tx, sender);
+        let error = validator.validate_stateless(TransactionOrigin::External, &tx).unwrap_err();
+        assert!(PoolError::new(*tx.hash(), error).is_bad_transaction());
     }
 
     #[test]

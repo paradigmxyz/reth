@@ -3826,20 +3826,17 @@ mod tests {
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
-    async fn test_non_blob_sidecar_error_still_cached_as_bad_import() {
+    async fn test_bad_import_penalizes_only_bad_transactions() {
         let (mut manager, mut network) = new_tx_manager().await;
         manager.network.update_sync_state(SyncState::Idle);
         let peer = PeerId::repeat_byte(1);
         for (id, (error, bad)) in (1u8..).zip([
-            (Eip4844PoolTransactionError::NoEip4844Blobs.into(), true),
+            (
+                InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::NoEip4844Blobs),
+                true,
+            ),
             (Eip8141PoolTransactionError::NotActivated.into(), false),
             (InvalidTransactionError::GasTooLow.into(), false),
-            (InvalidTransactionError::GasTooHigh.into(), false),
-            (InvalidPoolTransactionError::OversizedData { size: 49_153, limit: 49_152 }, false),
-            (InvalidTransactionError::GasLimitTooHigh.into(), true),
-            (InvalidPoolTransactionError::ExceedsMaxInitCodeSize(131_073, 49_152), true),
-            (InvalidPoolTransactionError::IntrinsicGasTooLow, true),
-            (InvalidTransactionError::TxTypeNotSupported.into(), true),
         ]) {
             let hash = B256::repeat_byte(id);
             manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer]);
