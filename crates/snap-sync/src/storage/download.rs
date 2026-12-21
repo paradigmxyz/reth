@@ -323,13 +323,14 @@ mod tests {
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::U256;
-    use reth_concurrency::_async::time::Instant;
+    use futures::future::{select, Either};
+    use reth_concurrency::_async::time::{sleep, Instant};
     use reth_eth_wire_types::snap::StorageRangesMessage;
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
     use reth_network_peers::WithPeerId;
     use reth_provider::{test_utils::MockNodeTypesWithDB, ProviderFactory};
     use reth_trie_common::TrieAccount;
-    use std::{sync::Arc, time::Duration};
+    use std::{pin::pin, sync::Arc, time::Duration};
 
     const FAR: B256 = B256::repeat_byte(0xaa);
 
@@ -822,5 +823,28 @@ mod tests {
         assert!(matches!(step, StorageRangeStep::Complete));
         assert_eq!(*client.storage_requests(), [(vec![key(3)], B256::ZERO)]);
         assert_eq!(slots_of(&factory, key(3)), small);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn a_commit_waits_for_the_shared_commit_lock() {
+        let accounts = accounts();
+        let (factory, range) = started(&accounts);
+        let large = large();
+        let (_, download) = download([storage_ranges(1, &[&large], &large, &[])], factory.clone());
+        let lock = Arc::new(Mutex::new(()));
+        let mut download = download.with_max_accounts(1).with_commit_lock(Arc::clone(&lock));
+        let (held, ended) = (lock.lock().await, CancellationToken::new());
+        ended.cancel();
+        let mut step = pin!(download.download(&range, &ended));
+
+        // Paused time only advances once the download is parked, here behind the held lock.
+        assert!(matches!(
+            select(&mut step, pin!(sleep(Duration::from_secs(60)))).await,
+            Either::Right(_)
+        ));
+        assert_eq!(slots_of(&factory, key(2)), Vec::new());
+        drop(held);
+        assert!(matches!(step.await.unwrap(), StorageRangeStep::Committed(_)));
+        assert_eq!(slots_of(&factory, key(2)), large);
     }
 }
