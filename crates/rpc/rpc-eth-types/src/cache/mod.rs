@@ -46,9 +46,6 @@ pub mod db;
 pub mod metrics;
 pub mod multi_consumer;
 
-// Pending fetch count below which cancelled fetches are not swept from the queue.
-const MIN_PENDING_FETCHES_SWEEP_LEN: usize = 1024;
-
 /// The type that can send the response to a requested [`RecoveredBlock`]
 type BlockWithSendersResponseSender<B> =
     oneshot::Sender<ProviderResult<Option<Arc<RecoveredBlock<B>>>>>;
@@ -401,17 +398,17 @@ where
         }
     }
 
-    // Removes queued fetches whose callers have all gone away.
+    // Removes queued fetches whose callers have all gone away, once the queue is full.
     //
-    // Cancelled callers release their RPC permit, so only this bounds their fetches. Runs at
-    // power-of-two lengths, which keeps it amortized O(1) unless most fetches are live.
+    // Cancelled callers release their RPC permit, so only this bounds their fetches. Reserving
+    // room for as many pushes as live fetches keeps sweeps amortized O(1) per fetch.
     fn sweep_cancelled_fetches(&mut self) {
-        let len = self.pending_fetches.len();
-        if len < MIN_PENDING_FETCHES_SWEEP_LEN || !len.is_power_of_two() {
+        if self.pending_fetches.len() < self.pending_fetches.capacity() {
             return
         }
         let mut pending = core::mem::take(&mut self.pending_fetches);
         pending.retain(|fetch| self.has_live_consumers(*fetch));
+        pending.reserve(pending.len());
         self.pending_fetches = pending;
     }
 
@@ -1379,20 +1376,33 @@ mod tests {
             EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
         );
         let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
-        let live_hash = B256::repeat_byte(0xff);
-        let (live_tx, _live_rx) = oneshot::channel();
-        service.bal_cache.queue(live_hash, live_tx);
-        service.queue_fetch(CacheFetch::Bal(live_hash));
+        let _live_rxs = (1..16)
+            .map(|byte| {
+                let (live_tx, live_rx) = oneshot::channel();
+                service.bal_cache.queue(B256::repeat_byte(byte), live_tx);
+                service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(byte)));
+                live_rx
+            })
+            .collect::<Vec<_>>();
 
-        // Fill the queue with cancelled misses behind the live one, then trigger a sweep.
-        for i in 0..MIN_PENDING_FETCHES_SWEEP_LEN {
+        // Queue cancelled misses behind the live ones until one sweep shrinks the queue.
+        let mut swept = false;
+        for i in 0..64u64 {
+            let len = service.pending_fetches.len();
             let block_hash = B256::from(U256::from(i));
             service.bal_cache.queue(block_hash, oneshot::channel().0);
             service.queue_fetch(CacheFetch::Bal(block_hash));
+            if swept {
+                // Right after a sweep, the next cancelled miss must not sweep the queue again.
+                assert_eq!(service.pending_fetches.len(), len + 1);
+                break
+            }
+            swept = service.pending_fetches.len() <= len;
         }
-
-        assert_eq!(service.pending_fetches.len(), 2);
-        assert!(matches!(service.pending_fetches[0], CacheFetch::Bal(hash) if hash == live_hash));
+        assert!(swept);
+        for (fetch, byte) in service.pending_fetches.iter().zip(1..16) {
+            assert!(matches!(fetch, CacheFetch::Bal(hash) if *hash == B256::repeat_byte(byte)));
+        }
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]
