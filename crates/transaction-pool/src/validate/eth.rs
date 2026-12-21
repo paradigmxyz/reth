@@ -624,12 +624,6 @@ where
             }
         }
 
-        // Only relayed transactions can be from a peer on the other side of the fork.
-        let fits_peer_fork = || {
-            origin.is_external() &&
-                fits_adjacent_fork(transaction, &self.transaction_validation_gas_rules.load())
-        };
-
         // Checks for gas limit
         let transaction_gas_limit = transaction.gas_limit();
         let (execution_reservation, state_reservation) = transaction.gas_reservations();
@@ -736,7 +730,13 @@ where
             }
         }
 
-        // Check the init code size after the checks a fork-skew exemption could mask.
+        // Only relayed transactions can be from a peer on the other side of the fork.
+        let fits_peer_fork = || {
+            origin.is_external() &&
+                fits_adjacent_fork(transaction, &self.transaction_validation_gas_rules.load())
+        };
+
+        // Check the init code size after the checks the adjacent-fork exemption could mask.
         if self.fork_tracker.is_shanghai_activated() {
             let max_initcode_size =
                 self.fork_tracker.max_initcode_size.load(std::sync::atomic::Ordering::Relaxed);
@@ -1868,7 +1868,7 @@ fn intrinsic_gas_with_floor<T: EthPoolTransaction>(
     gas.intrinsic_gas.max(gas.floor_gas)
 }
 
-/// Whether the transaction fits the gas and initcode limits of the fork adjacent to `rules`.
+/// Whether the adjacent fork would accept the transaction.
 fn fits_adjacent_fork<T: EthPoolTransaction>(
     transaction: &T,
     rules: &EvmTransactionValidationGasRules,
@@ -1876,26 +1876,12 @@ fn fits_adjacent_fork<T: EthPoolTransaction>(
     if transaction.is_eip8141() {
         return false
     }
-    for (current, adjacent) in [
-        (evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM),
-        (evm2::SpecId::AMSTERDAM, evm2::SpecId::OSAKA),
-        (evm2::SpecId::BOGOTA, evm2::SpecId::OSAKA),
-    ] {
-        let version = evm2::Version::base(current);
-        if rules.version.features == version.features &&
-            rules.version.gas_params == version.gas_params &&
-            rules.version.tx_gas_caps() == version.tx_gas_caps()
-        {
-            let adjacent =
-                EvmTransactionValidationGasRules { version: evm2::Version::new(adjacent) };
-            let (tx_cap, execution_cap) = adjacent.version.tx_gas_caps();
-            let gas_limit = transaction.gas_limit();
-            return gas_limit <= tx_cap &&
-                transaction.ensure_max_init_code_size(adjacent.version.max_initcode_size).is_ok() &&
-                intrinsic_gas_with_floor(transaction, &adjacent) <= gas_limit.min(execution_cap)
-        }
-    }
-    false
+    let Some(adjacent) = rules.adjacent_fork_rules() else { return false };
+    let (tx_cap, execution_cap) = adjacent.version.tx_gas_caps();
+    let gas_limit = transaction.gas_limit();
+    gas_limit <= tx_cap &&
+        transaction.ensure_max_init_code_size(adjacent.version.max_initcode_size).is_ok() &&
+        intrinsic_gas_with_floor(transaction, &adjacent) <= gas_limit.min(execution_cap)
 }
 
 #[cfg(test)]

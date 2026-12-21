@@ -112,6 +112,24 @@ impl EvmTransactionValidationGasRules {
         }
         EvmTransactionValidationGas { intrinsic_gas, floor_gas }
     }
+
+    /// Returns the rules of the adjacent fork, or `None` when these rules are not a canonical
+    /// Osaka, Amsterdam or Bogota schedule.
+    pub fn adjacent_fork_rules(&self) -> Option<Self> {
+        [
+            (evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM),
+            (evm2::SpecId::AMSTERDAM, evm2::SpecId::OSAKA),
+            (evm2::SpecId::BOGOTA, evm2::SpecId::OSAKA),
+        ]
+        .into_iter()
+        .find_map(|(current, adjacent)| {
+            let base = evm2::Version::base(current);
+            (self.version.features == base.features &&
+                self.version.gas_params == base.gas_params &&
+                self.version.tx_gas_caps() == base.tx_gas_caps())
+            .then(|| Self { version: evm2::Version::new(adjacent) })
+        })
+    }
 }
 
 /// Resolved EVM environment data needed by the EVM execution path.
