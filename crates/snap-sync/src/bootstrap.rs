@@ -441,7 +441,17 @@ where
                 return Ok(Step::Stop)
             }
             let step = match prefetched.take() {
-                Some(next) => Some(next.await?),
+                Some(next) => match next.await {
+                    // The network fails a request at once while no snap peer is connected, and
+                    // one may have connected since the prefetch was sent.
+                    Err(SnapSyncError::Request(RequestError::UnsupportedCapability)) => {
+                        if self.cancel.is_cancelled() {
+                            return Ok(Step::Stop)
+                        }
+                        self.accounts.next().await?
+                    }
+                    step => Some(step?),
+                },
                 None => self.accounts.next().await?,
             };
             let range = match step {
@@ -452,7 +462,12 @@ where
                 }
                 None => return self.hand_off(write).await,
             };
-            let next = if remaining > 0 { self.accounts.prefetch(&range)? } else { None };
+            // A stopping run would drop the prefetch with its request still occupying a peer.
+            let next = if remaining > 0 && !self.cancel.is_cancelled() {
+                self.accounts.prefetch(&range)?
+            } else {
+                None
+            };
             if let Some(step) = self.download_storage_and_code(&range).await? {
                 return Ok(step)
             }
@@ -1099,8 +1114,10 @@ mod tests {
         let accounts = accounts();
         let factory = hashed_factory();
         insert_chain(&factory, 3, state_root(&accounts));
+        // The prefetch fails for want of a snap peer, and so does the request sent again.
         let responses = [
             account_range(1, &accounts, 0..1, &[key(1)]),
+            Err(RequestError::UnsupportedCapability),
             Err(RequestError::UnsupportedCapability),
         ];
         let (_, mut bootstrap) = scripted(&factory, responses, [3]);
@@ -1355,6 +1372,79 @@ mod tests {
         let provider = factory.database_provider_ro().unwrap();
         assert!(provider.account_coverage(write).unwrap().unwrap().is_complete());
         assert_eq!(stored_slots(&provider, key(1)), slots);
+    }
+
+    #[reth_concurrency::test]
+    async fn cancellation_during_an_account_range_sends_no_prefetch() {
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let cancel = CancellationToken::new();
+        let on_request = cancel.clone();
+        let client = Arc::new(
+            ScriptedSnapClient::new([account_range(1, &accounts, 0..1, &[key(1)])])
+                .on_account_request(move || on_request.cancel()),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy())
+                .with_cancellation(cancel);
+
+        assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
+
+        assert_eq!(*client.origins(), [B256::ZERO]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_prefetch_failed_for_want_of_a_snap_peer_is_sent_again() {
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        // The only snap peer leaves before the prefetch is dispatched, and another connects
+        // while the first range commits.
+        let responses = [
+            account_range(1, &accounts, 0..1, &[key(1)]),
+            Err(RequestError::UnsupportedCapability),
+            account_range(3, &accounts, 1..3, &[key(2), FAR]),
+        ];
+        let (client, mut bootstrap) = scripted(&factory, responses, [3]);
+
+        let outcome = bootstrap.run().await.unwrap();
+
+        assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }), "{outcome:?}");
+        assert_eq!(bootstrap.context.waits, 0);
+        assert_eq!(*client.origins(), [B256::ZERO, key(2), key(2)]);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn a_prefetch_failed_after_cancellation_is_not_sent_again() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let client = Arc::new(
+            ScriptedSnapClient::new([
+                account_range(1, &accounts, 0..1, &[key(1)]),
+                Err(RequestError::UnsupportedCapability),
+            ])
+            .with_delay(DELAY),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let cancel = CancellationToken::new();
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy())
+                .with_cancellation(cancel.clone());
+        // The run stops while the prefetch, sent once the first range arrived, is pending.
+        reth_concurrency::_async::spawn(async move {
+            reth_concurrency::_async::time::sleep(DELAY + DELAY / 2).await;
+            cancel.cancel();
+        });
+
+        assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
+
+        assert_eq!(*client.origins(), [B256::ZERO, key(2)]);
     }
 
     #[reth_concurrency::test]
