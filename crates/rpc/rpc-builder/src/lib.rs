@@ -2226,19 +2226,23 @@ impl RpcServerHandle {
         let shared_server =
             self.http_local_addr.is_some() && self.http_local_addr == self.ws_local_addr;
 
-        if let Some(handle) = self.http {
-            handle.stop()?
+        // Signal every server even if one has already stopped, so none is left running.
+        let mut result = Ok(());
+        for handle in
+            [self.http, self.ws.filter(|_| !shared_server), self.ipc].into_iter().flatten()
+        {
+            if let Err(err) = handle.stop() {
+                result = Err(err);
+            }
         }
+        result
+    }
 
-        if let Some(handle) = self.ws.filter(|_| !shared_server) {
-            handle.stop()?
+    /// Waits until the servers have stopped and their connections have finished.
+    pub async fn stopped(self) {
+        for handle in [self.http, self.ws, self.ipc].into_iter().flatten() {
+            handle.stopped().await;
         }
-
-        if let Some(handle) = self.ipc {
-            handle.stop()?
-        }
-
-        Ok(())
     }
 
     /// Returns the endpoint of the launched IPC server, if any
@@ -2819,5 +2823,29 @@ mod tests {
             }
             assert!(matches!(cloned.stop(), Err(AlreadyStoppedError)));
         }
+    }
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_stop_after_one_server_stopped() {
+        let modules = TransportRpcModules::default()
+            .with_http(create_test_module())
+            .with_ws(create_test_module());
+        // Distinct ports, so HTTP and WS run as separate servers.
+        let free_addr =
+            || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        let handle = RpcServerConfig::http(Default::default())
+            .with_http_address(free_addr())
+            .with_ws(Default::default())
+            .with_ws_address(free_addr())
+            .start(&modules)
+            .await
+            .unwrap();
+        let http = handle.http.clone().unwrap();
+        http.stop().unwrap();
+        http.stopped().await;
+
+        assert!(matches!(handle.clone().stop(), Err(AlreadyStoppedError)));
+        tokio::time::timeout(Duration::from_secs(5), handle.stopped()).await.unwrap();
     }
 }
