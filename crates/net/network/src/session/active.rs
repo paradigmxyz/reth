@@ -1410,8 +1410,8 @@ mod tests {
             AccountRangeMessage, BlockAccessListsMessage, GetAccountRangeMessage,
             GetBlockAccessListsMessage,
         },
-        BlockAccessLists, BlockHashNumber, CellMasks, Cells, EthMessageID, GetCells,
-        NewBlockHashes, NewPooledTransactionHashes72,
+        BlockAccessLists, BlockHashNumber, BlockRangeUpdate, CellMasks, Cells, EthMessageID,
+        GetCells, NewBlockHashes, NewPooledTransactionHashes72,
     };
     use reth_ethereum_forks::EthereumHardfork;
     use reth_network_p2p::error::RequestResult;
@@ -1755,6 +1755,52 @@ mod tests {
                 builder.active_session_rx.next().await,
                 Some(ActiveSessionMessage::ClosedOnConnectionError {
                     error: EthStreamError::UnsolicitedResponse { .. },
+                    ..
+                })
+            ));
+
+            tx.send(()).unwrap();
+        });
+
+        fut.await;
+        rx.await.unwrap();
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn test_invalid_block_range_disconnects_with_protocol_breach() {
+        let mut builder = SessionBuilder::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            client_stream
+                .send(EthMessage::BlockRangeUpdate(BlockRangeUpdate {
+                    earliest: 10,
+                    latest: 5,
+                    latest_hash: B256::repeat_byte(1),
+                }))
+                .await
+                .unwrap();
+
+            let msg = client_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
+        });
+
+        let (tx, rx) = oneshot::channel();
+
+        reth_concurrency::_async::task::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let session = builder.connect_incoming(incoming).await;
+            session.await;
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::InvalidMessage(_),
                     ..
                 })
             ));

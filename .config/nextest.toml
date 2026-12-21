@@ -237,6 +237,7 @@ not (
     test(=session::active::tests::snap_response_to_eth_request_is_penalized) or
     test(=session::active::tests::test_disconnect) or
     test(=session::active::tests::test_disconnect_completes_when_remote_stops_reading) or
+    test(=session::active::tests::test_invalid_block_range_disconnects_with_protocol_breach) or
     test(=session::active::tests::test_invalid_message_disconnects_with_protocol_breach) or
     test(=session::active::tests::test_keep_alive) or
     test(=session::active::tests::test_request_timeout) or
