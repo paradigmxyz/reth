@@ -292,7 +292,7 @@ async fn test_connect_to_non_multiplex_peer() {
     let [peer0, peer] = net.peers_array();
     let mut event_stream = peer.event_stream();
 
-    peer.add_peer(peer0);
+    peer.add_basic_peer(peer0);
 
     assert_eq!(event_stream.peer_added().await, Some(*peer0.peer_id()));
     // peer without the multiplexed protocol should fail to connect and be removed.

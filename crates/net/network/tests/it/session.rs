@@ -154,7 +154,7 @@ async fn negotiated_version(a: PeerConfig, b: PeerConfig) -> Option<EthVersion> 
 /// removed because no session could be established.
 async fn connect<Pool>(peer: &PeerHandle<Pool>, other: &PeerHandle<Pool>) -> Option<EthVersion> {
     let mut events = peer.event_listener();
-    peer.add_peer(other);
+    peer.add_basic_peer(other);
 
     match events.next().await {
         Some(NetworkEvent::Peer(PeerEvent::PeerAdded(peer_id))) => {
