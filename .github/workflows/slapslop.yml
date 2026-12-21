@@ -1,0 +1,72 @@
+name: SlapSlop
+
+on:
+  pull_request:
+    paths:
+      - '**/*.rs'
+      - '.github/workflows/slapslop.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.rs'
+      - '.github/workflows/slapslop.yml'
+
+permissions: {}
+
+concurrency:
+  group: slapslop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  slapslop:
+    # Opt in with a non-secret, repository-approved binary URL. No cross-org credentials.
+    if: >-
+      vars.SLAPSLOP_LINUX_X64_URL != '' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - name: Install pinned SlapSlop
+        env:
+          TOOL_URL: ${{ vars.SLAPSLOP_LINUX_X64_URL }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 "$TOOL_URL" -o slapslop.tar.gz
+          echo '935b1f26da5c6d87b33bf15b20738e3dc86dd8769c60266ceaa8b57196e1e433  slapslop.tar.gz' | sha256sum -c -
+          tar -xzf slapslop.tar.gz
+          echo "$RUNNER_TEMP/slapslop-dev-645b6c9-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: nightly-2026-08-20
+          components: llvm-tools-preview, rustc-dev, clippy
+      - run: .github/scripts/install_llvm.sh ubuntu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: slapslop-645b6c9
+          cache-bin: false
+          cache-targets: false
+          cache-directories: ~/.cache/slapslop/reth/target-single
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Check new Rust lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # evm2 uses DropGuard, still unstable on the driver's pinned nightly.
+          RUSTFLAGS: -Zcrate-attr=feature(drop_guard)
+          SLAPSLOP_FAST: "1"
+          SLAPSLOP_CONFIG_TEXT: |
+            [slapslop]
+            include = ["fb_hash_map", "alloc_from_untrusted_len", "native_sync_primitive", "native_async_primitive"]
+        run: |
+          cargo-slapslop run "$PWD" --diff "$BASE" \
+            --only hand_rolled_alloy_helper,alloc_from_untrusted_len,native_sync_primitive,native_async_primitive
