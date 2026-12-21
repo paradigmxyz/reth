@@ -78,6 +78,9 @@ type ReceiptsLruCache<R> =
 
 type BalLruCache = MultiConsumerLruCache<B256, CachedBal, BalResponseSender, FbBuildHasher<32>>;
 
+// Pending fetch count below which cancelled fetches are not swept from the queue.
+const MIN_PENDING_FETCHES_SWEEP_LEN: usize = 1024;
+
 /// Provides async access to cached eth data
 ///
 /// This is the frontend for the async caching service which manages cached data on a different
@@ -379,6 +382,7 @@ where
             return
         }
 
+        self.sweep_cancelled_fetches();
         self.pending_fetches.push_back(fetch);
         self.spawn_pending_fetches();
     }
@@ -390,7 +394,37 @@ where
                 return
             };
 
-            self.spawn_fetch(fetch, permit);
+            // Skip the provider read when every caller has gone away.
+            if self.has_live_consumers(fetch) {
+                self.spawn_fetch(fetch, permit);
+            }
+        }
+    }
+
+    // Removes queued fetches whose callers have all gone away.
+    //
+    // Cancelled callers release their RPC permit, so only this bounds their fetches. Runs at
+    // power-of-two lengths, which keeps it amortized O(1) unless most fetches are live.
+    fn sweep_cancelled_fetches(&mut self) {
+        let len = self.pending_fetches.len();
+        if len < MIN_PENDING_FETCHES_SWEEP_LEN || !len.is_power_of_two() {
+            return
+        }
+        let mut pending = core::mem::take(&mut self.pending_fetches);
+        pending.retain(|fetch| self.has_live_consumers(*fetch));
+        self.pending_fetches = pending;
+    }
+
+    // Drops closed consumers of the fetch and returns whether any caller still waits for it.
+    fn has_live_consumers(&mut self, fetch: CacheFetch) -> bool {
+        match fetch {
+            CacheFetch::Block(hash) => {
+                self.full_block_cache.retain_queued(&hash, |tx| !tx.is_closed())
+            }
+            CacheFetch::Receipts(hash) => {
+                self.receipts_cache.retain_queued(&hash, |tx| !tx.is_closed())
+            }
+            CacheFetch::Bal(hash) => self.bal_cache.retain_queued(&hash, |tx| !tx.is_closed()),
         }
     }
 
@@ -1314,18 +1348,49 @@ mod tests {
             EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
         );
         let permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let (live_tx, _live_rx) = oneshot::channel();
+        let (later_tx, _later_rx) = oneshot::channel();
 
-        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0x01)));
-        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0x02)));
+        for (byte, tx) in [(0x01, cancelled_tx), (0x02, live_tx), (0x03, later_tx)] {
+            let block_hash = B256::repeat_byte(byte);
+            service.bal_cache.queue(block_hash, tx);
+            service.queue_fetch(CacheFetch::Bal(block_hash));
+        }
+        drop(cancelled_rx);
 
-        assert_eq!(service.pending_fetches.len(), 2);
+        assert_eq!(service.pending_fetches.len(), 3);
 
         drop(permit);
         service.spawn_pending_fetches();
 
-        started_rx.recv_timeout(Duration::from_secs(1)).expect("first fetch started");
+        // The cancelled fetch is dropped without a read, so the live one takes the only slot.
+        started_rx.recv_timeout(Duration::from_secs(1)).expect("live fetch started");
         assert_eq!(service.pending_fetches.len(), 1);
+        assert!(!service.bal_cache.retain_queued(&B256::repeat_byte(0x01), |_| true));
         release_tx.send(()).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn cancelled_fetches_are_swept_from_pending_queue() {
+        let (_cache, mut service) = EthStateCache::<EthPrimitives>::create(
+            TestBalProvider::default(),
+            Runtime::test(),
+            EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
+        );
+        let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+
+        // Queue cancelled misses up to the sweep length while the only DB slot is busy.
+        for i in 0..MIN_PENDING_FETCHES_SWEEP_LEN {
+            let block_hash = B256::from(U256::from(i));
+            service.bal_cache.queue(block_hash, oneshot::channel().0);
+            service.queue_fetch(CacheFetch::Bal(block_hash));
+        }
+        let (live_tx, _live_rx) = oneshot::channel();
+        service.bal_cache.queue(B256::repeat_byte(0xff), live_tx);
+        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0xff)));
+
+        assert_eq!(service.pending_fetches.len(), 1);
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]

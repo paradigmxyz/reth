@@ -88,6 +88,21 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
             .inspect(|removed| self.metrics.queued_consumers_count.decrement(removed.len() as f64))
     }
 
+    /// Drops the queued senders for the key that `is_live` rejects.
+    ///
+    /// Returns false, and removes the key, if no queued sender remains.
+    pub(crate) fn retain_queued(&mut self, key: &K, is_live: impl FnMut(&S) -> bool) -> bool {
+        let Some(senders) = self.queued.get_mut(key) else { return false };
+        let queued = senders.len();
+        senders.retain(is_live);
+        self.metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
+        if senders.is_empty() {
+            self.queued.remove(key);
+            return false
+        }
+        true
+    }
+
     /// Returns a reference to the value and refreshes its recency and idle timestamp.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.get_at(key, Instant::now())
