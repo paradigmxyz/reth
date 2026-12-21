@@ -839,8 +839,8 @@ impl PeersManager {
     /// Called when an _active_ session to a peer was forcefully dropped due to an error.
     ///
     /// Depending on whether the error is fatal, the peer will be removed from the peer set
-    /// otherwise its reputation is slashed. A peer tracked only until its session ends is removed
-    /// from the set as well.
+    /// otherwise its reputation is slashed and it is backed off at least as long as after a
+    /// graceful close. A peer tracked only until its session ends is removed from the set as well.
     pub(crate) fn on_active_session_dropped(
         &mut self,
         remote_addr: &SocketAddr,
@@ -948,6 +948,14 @@ impl PeersManager {
                         backoff_until = Some(backoff_time);
                     }
                 } else {
+                    // An active session closed on an error isn't redialed sooner than after a
+                    // graceful close.
+                    if reputation_change.is_dropped() {
+                        backoff_until = Some(
+                            reth_concurrency::sync::time::Instant::now() +
+                                self.incoming_ip_throttle_duration,
+                        );
+                    }
                     // If the error was not a backoff error, we reduce the peer's reputation
                     let reputation_change = self.reputation_weights.change(reputation_change);
                     peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
@@ -3812,15 +3820,12 @@ mod tests {
                 break;
             }
 
+            // The dropped peer is backed off instead of redialed.
+            assert!(peers.peers.get(&peer).unwrap().is_backed_off());
+            assert!(poll_now(&mut peers).is_pending());
+
             assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_ok());
             peers.on_incoming_session_established(peer, socket_addr);
-
-            match event!(peers) {
-                PeerAction::Connect { peer_id, .. } => {
-                    assert_eq!(peer_id, peer);
-                }
-                _ => unreachable!(),
-            }
         }
 
         assert!(peers.peers.get(&peer).unwrap().is_banned());
