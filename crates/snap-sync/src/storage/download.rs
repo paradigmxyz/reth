@@ -5,7 +5,12 @@ use crate::{
     StorageProgress, VerifiedRange, MAX_HASH,
 };
 use alloy_primitives::{B256, U256};
-use futures::future::join_all;
+use futures::{
+    future::{join_all, BoxFuture},
+    lock::Mutex,
+    stream::FuturesOrdered,
+    StreamExt,
+};
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{
     StorageRangeDownloader, StorageRangeOutcome, VerifiedAccountBatch, VerifiedStorageRanges,
@@ -17,7 +22,8 @@ use reth_storage_api::{
     DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 /// Default number of contracts asked for per storage request.
 pub const DEFAULT_STORAGE_ACCOUNTS: usize = 128;
@@ -25,16 +31,21 @@ pub const DEFAULT_STORAGE_ACCOUNTS: usize = 128;
 /// Default number of scheduled slots fetched again per repair batch.
 pub const DEFAULT_REPAIR_SLOTS: usize = 128;
 
+/// Default number of storage requests in flight ahead of their commits.
+pub const DEFAULT_STORAGE_REQUESTS: usize = 4;
+
 /// Downloads the storage an account range's contracts still need, and repaired slots again.
 ///
-/// Each range response is committed before the next request, so at most one is held however large
-/// a contract is, and a download resumes from the persisted progress.
+/// Responses commit in contract order, so a download resumes from the persisted progress. At most
+/// [`DEFAULT_STORAGE_REQUESTS`] are requested ahead of their commits.
 pub struct StorageRangeDownload<C, F> {
     context: DownloadContext<C, F>,
     // Contracts asked for per request.
     max_accounts: usize,
     // Scheduled slots fetched again per repair batch.
     max_repair_slots: usize,
+    // Requests in flight ahead of their commits.
+    max_requests: usize,
 }
 
 impl<C, F> StorageRangeDownload<C, F> {
@@ -44,6 +55,7 @@ impl<C, F> StorageRangeDownload<C, F> {
             context: DownloadContext::new(client, factory, runtime),
             max_accounts: DEFAULT_STORAGE_ACCOUNTS,
             max_repair_slots: DEFAULT_REPAIR_SLOTS,
+            max_requests: DEFAULT_STORAGE_REQUESTS,
         }
     }
 
@@ -63,6 +75,18 @@ impl<C, F> StorageRangeDownload<C, F> {
     /// batch, at least one.
     pub const fn with_max_repair_slots(mut self, max_repair_slots: usize) -> Self {
         self.max_repair_slots = if max_repair_slots == 0 { 1 } else { max_repair_slots };
+        self
+    }
+
+    /// Returns this download keeping at most `max_requests` requests in flight, at least one.
+    pub const fn with_max_requests(mut self, max_requests: usize) -> Self {
+        self.max_requests = if max_requests == 0 { 1 } else { max_requests };
+        self
+    }
+
+    /// Makes commits take turns with other downloads holding `lock`.
+    pub(crate) fn with_commit_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.context.set_commit_lock(lock);
         self
     }
 }
@@ -94,21 +118,7 @@ where
         let end = progress.request_end(contracts.accounts(), first, from, self.max_accounts);
         let batch = contracts.range(first..end).expect("positions are inside the batch");
 
-        let request = GetStorageRangesMessage {
-            request_id: self.context.next_request_id(),
-            root_hash: batch.state_root(),
-            account_hashes: batch.accounts().iter().map(|(account, _)| *account).collect(),
-            starting_hash: from.into(),
-            limit_hash: MAX_HASH.into(),
-            response_bytes: self.context.response_bytes(),
-        };
-        let downloader = StorageRangeDownloader::new(
-            self.context.client().clone(),
-            request,
-            &batch,
-            self.context.runtime().clone(),
-        )?;
-        let ranges = match downloader.await? {
+        let ranges = match self.request(&batch, from)?.await? {
             StorageRangeOutcome::Verified(ranges) => ranges,
             StorageRangeOutcome::Unavailable { peer_id } => {
                 return Ok(StorageRangeStep::Unavailable { peer_id })
@@ -121,6 +131,114 @@ where
             .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
             .await?;
         Ok(StorageRangeStep::Committed(committed))
+    }
+
+    /// Downloads the storage `range` still needs, keeping several requests in flight and committing
+    /// their responses in contract order. A contract left part way continues before later ones.
+    ///
+    /// Once `ended` fires it commits the next response and returns
+    /// [`StorageRangeStep::Committed`], dropping the requests ahead of it.
+    pub async fn download(
+        &mut self,
+        range: &VerifiedRange,
+        ended: &CancellationToken,
+    ) -> Result<StorageRangeStep, SnapSyncError>
+    where
+        C::Output: Send,
+    {
+        let (write, origin) = (range.write(), range.origin());
+        let mut progress =
+            self.context.factory().database_provider_ro()?.storage_progress(write, origin)?;
+        let contracts = range.range().storage_batch();
+        let accounts = contracts.accounts();
+        let mut next = accounts
+            .iter()
+            .position(|(account, _)| !progress.is_complete(*account))
+            .unwrap_or(accounts.len());
+        let mut pending = FuturesOrdered::new();
+        loop {
+            while pending.len() < self.max_requests && next < accounts.len() {
+                let from = progress.resume_at(accounts[next].0).expect("contract is incomplete");
+                let end = progress.request_end(accounts, next, from, self.max_accounts);
+                let batch = contracts.range(next..end).expect("positions are inside the batch");
+                pending.push_back(self.prefetch(batch, from, end)?);
+                next = end;
+            }
+            let Some(response) = pending.next().await else {
+                return Ok(StorageRangeStep::Complete)
+            };
+            let (end, chunks) = match response? {
+                StorageBatch::Verified { end, chunks } => (end, chunks),
+                StorageBatch::Unavailable { peer_id } => {
+                    return Ok(StorageRangeStep::Unavailable { peer_id })
+                }
+            };
+            progress = self
+                .context
+                .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
+                .await?;
+            if ended.is_cancelled() {
+                return Ok(StorageRangeStep::Committed(progress))
+            }
+            // A response ends at its first unserved contract, which goes before later batches.
+            if let Some(first) =
+                accounts[..end].iter().position(|(account, _)| !progress.is_complete(*account))
+            {
+                let from = progress.resume_at(accounts[first].0).expect("contract is incomplete");
+                let request_end =
+                    progress.request_end(accounts, first, from, self.max_accounts).min(end);
+                let batch =
+                    contracts.range(first..request_end).expect("positions are inside the batch");
+                pending.push_front(self.prefetch(batch, from, end)?);
+            }
+        }
+    }
+
+    // Requests `batch` from slot `from`, splitting the verified response into chunks. `end` is
+    // where the batch this request belongs to ends.
+    fn prefetch<'a>(
+        &mut self,
+        batch: VerifiedAccountBatch<'a>,
+        from: B256,
+        end: usize,
+    ) -> Result<BoxFuture<'a, Result<StorageBatch, SnapSyncError>>, SnapSyncError>
+    where
+        C: 'a,
+        C::Output: Send,
+    {
+        let downloader = self.request(&batch, from)?;
+        Ok(Box::pin(async move {
+            Ok(match downloader.await? {
+                StorageRangeOutcome::Verified(ranges) => {
+                    StorageBatch::Verified { end, chunks: chunks(ranges, batch, from)? }
+                }
+                StorageRangeOutcome::Unavailable { peer_id } => {
+                    StorageBatch::Unavailable { peer_id }
+                }
+            })
+        }))
+    }
+
+    // Sends one request for `batch`, starting at slot `from` of its first contract.
+    fn request(
+        &mut self,
+        batch: &VerifiedAccountBatch<'_>,
+        from: B256,
+    ) -> Result<StorageRangeDownloader<C>, SnapSyncError> {
+        let request = GetStorageRangesMessage {
+            request_id: self.context.next_request_id(),
+            root_hash: batch.state_root(),
+            account_hashes: batch.accounts().iter().map(|(account, _)| *account).collect(),
+            starting_hash: from.into(),
+            limit_hash: MAX_HASH.into(),
+            response_bytes: self.context.response_bytes(),
+        };
+        Ok(StorageRangeDownloader::new(
+            self.context.client().clone(),
+            request,
+            batch,
+            self.context.runtime().clone(),
+        )?)
     }
 
     /// Fetches the pivot's values of the next batch of slots scheduled for repair at `range`'s
@@ -183,6 +301,7 @@ impl<C, F> fmt::Debug for StorageRangeDownload<C, F> {
             .field("context", &self.context)
             .field("max_accounts", &self.max_accounts)
             .field("max_repair_slots", &self.max_repair_slots)
+            .field("max_requests", &self.max_requests)
             .finish()
     }
 }
@@ -199,6 +318,12 @@ pub enum StorageRangeStep {
     },
     /// Every contract in the range has its storage persisted.
     Complete,
+}
+
+// A response of a prefetched request, held until the batches before it commit.
+enum StorageBatch {
+    Verified { end: usize, chunks: Vec<StorageChunk> },
+    Unavailable { peer_id: PeerId },
 }
 
 // Splits a response into per-contract chunks. Only the last contract returned can be part way
@@ -240,12 +365,13 @@ mod tests {
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::U256;
+    use reth_concurrency::_async::time::Instant;
     use reth_eth_wire_types::snap::StorageRangesMessage;
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
     use reth_network_peers::WithPeerId;
     use reth_provider::{test_utils::MockNodeTypesWithDB, ProviderFactory};
     use reth_trie_common::TrieAccount;
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     const FAR: B256 = B256::repeat_byte(0xaa);
 
@@ -620,5 +746,80 @@ mod tests {
         assert!(committed(&mut resumed, &range).await.is_complete(key(2)));
         assert_eq!(*client.storage_requests(), [(vec![key(2)], key(2))]);
         assert_eq!(slots_of(&factory, key(2)), large);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn storage_requests_are_bounded_ahead_of_their_commits() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let slots = small();
+        let accounts: Vec<_> = (1..=5).map(|n| (key(n), contract(n, &slots))).collect();
+        let (factory, range) = started(&accounts);
+        let responses = (1..=5).map(|id| storage_ranges(id, &[&slots], &slots, &[]));
+        let client = Arc::new(ScriptedSnapClient::new(responses).with_delay(DELAY));
+        let mut download = StorageRangeDownload::new(client, factory.clone(), Runtime::test())
+            .with_max_accounts(1)
+            .with_max_requests(2);
+        let start = Instant::now();
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        // Two requests in flight serve five contracts in three round trips.
+        assert!(matches!(step, StorageRangeStep::Complete));
+        assert_eq!(start.elapsed(), 3 * DELAY);
+        for n in 1..=5 {
+            assert_eq!(slots_of(&factory, key(n)), slots);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn a_partial_contract_continues_before_a_prefetched_later_one() {
+        let accounts = accounts();
+        let (factory, range) = started(&accounts);
+        let (large, small) = (large(), small());
+        let responses = [
+            storage_ranges(1, &[&large[..1]], &large, &[B256::ZERO, key(1)]),
+            storage_ranges(2, &[&small], &small, &[]),
+            storage_ranges(3, &[&large[1..]], &large, &[key(2), key(3)]),
+        ];
+        let (client, download) = download(responses, factory.clone());
+        let mut download = download.with_max_accounts(1).with_max_requests(2);
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        // The small contract was fetched ahead, but commits after the large one's rest.
+        assert!(matches!(step, StorageRangeStep::Complete));
+        assert_eq!(
+            *client.storage_requests(),
+            [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO), (vec![key(2)], key(2))]
+        );
+        assert_eq!(slots_of(&factory, key(2)), large);
+        assert_eq!(slots_of(&factory, key(3)), small);
+    }
+
+    #[reth_concurrency::test]
+    async fn an_ended_download_commits_one_response_and_drops_the_rest() {
+        let accounts = accounts();
+        let (factory, range) = started(&accounts);
+        let (large, small) = (large(), small());
+        let responses =
+            [storage_ranges(1, &[&large], &large, &[]), storage_ranges(2, &[&small], &small, &[])];
+        let (_, download) = download(responses, factory.clone());
+        let mut download = download.with_max_accounts(1);
+        let ended = CancellationToken::new();
+        ended.cancel();
+
+        let step = download.download(&range, &ended).await.unwrap();
+
+        assert!(
+            matches!(step, StorageRangeStep::Committed(progress) if progress.is_complete(key(2)))
+        );
+        assert_eq!(slots_of(&factory, key(3)), Vec::new());
+        // The dropped request is sent again when the download resumes.
+        let (client, mut resumed) =
+            self::download([storage_ranges(1, &[&small], &small, &[])], factory.clone());
+        let step = resumed.download(&range, &CancellationToken::new()).await.unwrap();
+        assert!(matches!(step, StorageRangeStep::Complete));
+        assert_eq!(*client.storage_requests(), [(vec![key(3)], B256::ZERO)]);
+        assert_eq!(slots_of(&factory, key(3)), small);
     }
 }
