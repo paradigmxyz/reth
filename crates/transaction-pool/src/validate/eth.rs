@@ -569,6 +569,7 @@ where
                 .validate_eip8141_structure()
                 .map_err(Eip8141PoolTransactionError::InvalidTransaction)?;
 
+            // Reject EIP-8141 transactions until Bogotá activates, without penalizing the peer.
             if !self.fork_tracker.is_bogota_activated() {
                 return Err(Eip8141PoolTransactionError::NotActivated.into())
             }
@@ -1833,7 +1834,7 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
         return Ok(())
     }
 
-    let required = intrinsic_gas_with_floor(transaction, gas_rules);
+    let required = gas_rules.required_gas(transaction.sender(), transaction);
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
@@ -1851,37 +1852,15 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
     }
 }
 
-fn intrinsic_gas_with_floor<T: EthPoolTransaction>(
-    transaction: &T,
-    rules: &EvmTransactionValidationGasRules,
-) -> u64 {
-    let access_list = transaction.access_list();
-    let gas = rules.calculate(
-        transaction.sender(),
-        transaction.kind(),
-        transaction.value(),
-        transaction.input(),
-        access_list.map(|l| l.len()).unwrap_or_default() as u64,
-        access_list.map(|l| l.storage_keys_count()).unwrap_or_default() as u64,
-        transaction.authorization_count().unwrap_or_default(),
-    );
-    gas.intrinsic_gas.max(gas.floor_gas)
-}
-
 /// Whether the adjacent fork would accept the transaction.
 fn fits_adjacent_fork<T: EthPoolTransaction>(
     transaction: &T,
     rules: &EvmTransactionValidationGasRules,
 ) -> bool {
-    if transaction.is_eip8141() {
-        return false
-    }
-    let Some(adjacent) = rules.adjacent_fork_rules() else { return false };
-    let (tx_cap, execution_cap) = adjacent.version.tx_gas_caps();
-    let gas_limit = transaction.gas_limit();
-    gas_limit <= tx_cap &&
-        transaction.ensure_max_init_code_size(adjacent.version.max_initcode_size).is_ok() &&
-        intrinsic_gas_with_floor(transaction, &adjacent) <= gas_limit.min(execution_cap)
+    !transaction.is_eip8141() &&
+        rules
+            .adjacent_fork_rules()
+            .is_some_and(|adjacent| adjacent.fits_limits(transaction.sender(), transaction))
 }
 
 #[cfg(test)]
