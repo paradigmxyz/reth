@@ -620,9 +620,11 @@ mod tests {
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
         ethstream::RawCapabilityMessage,
+        handshake::EthereumEthHandshake,
         hello::DEFAULT_TCP_PORT,
-        message::RequestPair,
+        message::{RequestPair, MAX_MESSAGE_SIZE},
         p2pstream::UnauthedP2PStream,
+        test_utils::{eth_handshake, reset::ResetAfterReply},
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts, GetReceipts70,
         HelloMessageWithProtocols, NetworkPrimitives, NewBlock, PassthroughCodec, ProtocolMessage,
@@ -638,8 +640,9 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
-    use reth_ethereum_forks::{ForkFilter, Head};
+    use reth_ethereum_forks::{ForkFilter, ForkHash, ForkId, Head};
     use reth_network_peers::pk2id;
+    use reth_primitives_traits::GotExpected;
     use secp256k1::SecretKey;
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
@@ -1123,6 +1126,66 @@ mod tests {
             Err(EthStreamError::EthHandshakeError(EthHandshakeError::NonStatusMessageInHandshake))
         ));
         drop(client);
+    }
+
+    #[reth_concurrency::test]
+    async fn handshake_rejection_survives_failed_disconnect() {
+        let (status, fork_filter) = eth_handshake();
+        // The peer resets the connection after its reply, so the local disconnect fails.
+        let handshake = async |reply| {
+            EthereumEthHandshake(&mut ResetAfterReply::new(reply))
+                .eth_handshake(status, fork_filter.clone())
+                .await
+                .unwrap_err()
+        };
+        let status_reply =
+            |status: UnifiedStatus| encode(EthMessage::Status(status.into_message()));
+
+        let non_status = encode(EthMessage::GetBlockBodies(RequestPair {
+            request_id: 1,
+            message: GetBlockBodies::default(),
+        }));
+        assert!(matches!(
+            handshake(non_status).await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::NonStatusMessageInHandshake)
+        ));
+        assert!(matches!(
+            handshake(BytesMut::zeroed(MAX_MESSAGE_SIZE + 1)).await,
+            EthStreamError::MessageTooBig(len) if len == MAX_MESSAGE_SIZE + 1
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus { genesis: B256::ZERO, ..status })).await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::MismatchedGenesis(err))
+                if *err == GotExpected { got: B256::ZERO, expected: status.genesis }
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus { version: EthVersion::Eth68, ..status })).await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::MismatchedProtocolVersion(
+                GotExpected { got: EthVersion::Eth68, expected: EthVersion::Eth67 }
+            ))
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus { chain: NamedChain::Sepolia.into(), ..status }))
+                .await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::MismatchedChain(err))
+                if err == GotExpected { got: NamedChain::Sepolia.into(), expected: status.chain }
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus { total_difficulty: Some(U256::MAX), ..status }))
+                .await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::TotalDifficultyBitLenTooLarge {
+                got: 256,
+                maximum: 160
+            })
+        ));
+        assert!(matches!(
+            handshake(status_reply(UnifiedStatus {
+                forkid: ForkId { hash: ForkHash([0xff; 4]), next: 0 },
+                ..status
+            }))
+            .await,
+            EthStreamError::EthHandshakeError(EthHandshakeError::InvalidFork(_))
+        ));
     }
 
     /// Encodes `msg` with its message id, as [`EthStreamInner::decode_message`] receives it.
