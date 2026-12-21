@@ -5,4 +5,4 @@ rules:
   - ignore: true
     conditions:
       - expr: |
-          ActionName == "paradigmxyz/reth/.github/workflows/slapslop-check.yml" && ActionVersion == "0a067dda5e43aea452be1f954b19c3d2f7f853ab"
+          ActionName == "paradigmxyz/reth/.github/workflows/slapslop-check.yml" && ActionVersion == "e1f2e28805f2ab74ed9dff83ef75e2ed429e3a5f"
