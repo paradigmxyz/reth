@@ -441,7 +441,14 @@ where
                 return Ok(Step::Stop)
             }
             let step = match prefetched.take() {
-                Some(next) => Some(next.await?),
+                Some(next) => match next.await {
+                    // The network fails a request at once while no snap peer is connected, and
+                    // one may have connected since the prefetch was sent.
+                    Err(SnapSyncError::Request(RequestError::UnsupportedCapability)) => {
+                        self.accounts.next().await?
+                    }
+                    step => Some(step?),
+                },
                 None => self.accounts.next().await?,
             };
             let range = match step {
@@ -1104,8 +1111,10 @@ mod tests {
         let accounts = accounts();
         let factory = hashed_factory();
         insert_chain(&factory, 3, state_root(&accounts));
+        // The prefetch fails for want of a snap peer, and so does the request sent again.
         let responses = [
             account_range(1, &accounts, 0..1, &[key(1)]),
+            Err(RequestError::UnsupportedCapability),
             Err(RequestError::UnsupportedCapability),
         ];
         let (_, mut bootstrap) = scripted(&factory, responses, [3]);
@@ -1382,6 +1391,27 @@ mod tests {
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
 
         assert_eq!(*client.origins(), [B256::ZERO]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_prefetch_failed_for_want_of_a_snap_peer_is_sent_again() {
+        let accounts = accounts();
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        // The only snap peer leaves before the prefetch is dispatched, and another connects
+        // while the first range commits.
+        let responses = [
+            account_range(1, &accounts, 0..1, &[key(1)]),
+            Err(RequestError::UnsupportedCapability),
+            account_range(3, &accounts, 1..3, &[key(2), FAR]),
+        ];
+        let (client, mut bootstrap) = scripted(&factory, responses, [3]);
+
+        let outcome = bootstrap.run().await.unwrap();
+
+        assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }), "{outcome:?}");
+        assert_eq!(bootstrap.context.waits, 0);
+        assert_eq!(*client.origins(), [B256::ZERO, key(2), key(2)]);
     }
 
     #[reth_concurrency::test]
