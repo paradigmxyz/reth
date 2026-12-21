@@ -488,8 +488,13 @@ where
             Self::download_code(&mut self.bytecode, range, &ended).map(&end),
         )
         .await;
+        // A fatal error outranks one a later pass could retry.
+        let (storage, code) = match (storage, code) {
+            (Err(storage), Err(code)) if code.is_fatal() && !storage.is_fatal() => return Err(code),
+            (storage, code) => (storage?, code?),
+        };
         // A side that stopped for the other defers to the step that ended the pass.
-        Ok(match (storage?, code?) {
+        Ok(match (storage, code) {
             (Some(Step::Stop), step) | (step, Some(Step::Stop)) => step.or(Some(Step::Stop)),
             (step, other) => step.or(other),
         })
@@ -1459,6 +1464,24 @@ mod tests {
         assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }));
         assert_eq!(*client.origins(), [B256::ZERO]);
         assert_eq!(*client.storage_requests(), [(vec![key(1)], key(2))]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_fatal_code_error_outranks_a_transient_storage_error() {
+        let slots = vec![(key(1), U256::from(11))];
+        let accounts = contract_with_code(&slots, &Bytes::from_static(&[1; 4]));
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        // Storage finds no snap peer, and the code request then finds the network gone.
+        let (_, mut bootstrap) = scripted(
+            &factory,
+            [account_range(1, &accounts, 0..1, &[]), Err(RequestError::UnsupportedCapability)],
+            [3],
+        );
+
+        let result = bootstrap.run().await;
+
+        assert!(matches!(result, Err(SnapSyncError::Request(RequestError::ChannelClosed))));
     }
 
     #[reth_concurrency::test]
