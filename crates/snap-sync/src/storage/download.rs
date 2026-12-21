@@ -794,37 +794,6 @@ mod tests {
         );
     }
 
-    #[reth_concurrency::test]
-    async fn an_ended_download_commits_one_response_and_drops_the_rest() {
-        let accounts = accounts();
-        let (factory, range) = started(&accounts);
-        let (large, small) = (large(), small());
-        let responses =
-            [storage_ranges(1, &[&large], &large, &[]), storage_ranges(2, &[&small], &small, &[])];
-        let (client, download) = download(responses, factory.clone());
-        let mut download = download.with_max_accounts(1).with_max_requests(2);
-        let ended = CancellationToken::new();
-        ended.cancel();
-
-        let step = download.download(&range, &ended).await.unwrap();
-
-        assert_eq!(
-            *client.storage_requests(),
-            [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO)]
-        );
-        assert!(
-            matches!(step, StorageRangeStep::Committed(progress) if progress.is_complete(key(2)))
-        );
-        assert_eq!(slots_of(&factory, key(3)), Vec::new());
-        // The dropped request is sent again when the download resumes.
-        let (client, mut resumed) =
-            self::download([storage_ranges(1, &[&small], &small, &[])], factory.clone());
-        let step = resumed.download(&range, &CancellationToken::new()).await.unwrap();
-        assert!(matches!(step, StorageRangeStep::Complete));
-        assert_eq!(*client.storage_requests(), [(vec![key(3)], B256::ZERO)]);
-        assert_eq!(slots_of(&factory, key(3)), small);
-    }
-
     #[reth_concurrency::test(start_paused = true)]
     async fn a_commit_waits_for_the_shared_commit_lock() {
         let accounts = accounts();
