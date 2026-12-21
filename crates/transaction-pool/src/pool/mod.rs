@@ -2130,6 +2130,12 @@ mod tests {
     use std::{collections::VecDeque, sync::Arc};
     use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 
+    type FrameTestPool = PoolInner<
+        FrameRevalidationValidator,
+        CoinbaseTipOrdering<EthPooledTransaction>,
+        InMemoryBlobStore,
+    >;
+
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
         let transaction = MockTransaction::eip1559()
@@ -2705,12 +2711,6 @@ mod tests {
             authorities: None,
         }
     }
-
-    type FrameTestPool = PoolInner<
-        FrameRevalidationValidator,
-        CoinbaseTipOrdering<EthPooledTransaction>,
-        InMemoryBlobStore,
-    >;
 
     fn frame_revalidation_pool(config: PoolConfig) -> (FrameTestPool, EthPooledTransaction) {
         let pool = PoolInner::new(
