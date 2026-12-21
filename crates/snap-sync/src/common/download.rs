@@ -5,9 +5,10 @@
 
 use crate::SnapSyncError;
 use alloy_primitives::B256;
+use futures::lock::Mutex;
 use reth_storage_api::{DBProvider, DatabaseProviderFactory};
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Default soft response limit for snap requests, matching common peer limits.
 pub const DEFAULT_RESPONSE_BYTES: u64 = 512 * 1024;
@@ -24,11 +25,25 @@ pub(crate) struct DownloadContext<C, F> {
     response_bytes: u64,
     // Distinguishes responses to reissued requests.
     request_id: u64,
+    // Shared with downloads committing concurrently, so their writers take turns instead of
+    // stalling in MDBX's busy retry.
+    commit_lock: Option<Arc<Mutex<()>>>,
 }
 
 impl<C, F> DownloadContext<C, F> {
     pub(crate) const fn new(client: C, factory: F, runtime: Runtime) -> Self {
-        Self { client, factory, runtime, response_bytes: DEFAULT_RESPONSE_BYTES, request_id: 0 }
+        Self {
+            client,
+            factory,
+            runtime,
+            response_bytes: DEFAULT_RESPONSE_BYTES,
+            request_id: 0,
+            commit_lock: None,
+        }
+    }
+
+    pub(crate) fn set_commit_lock(&mut self, lock: Arc<Mutex<()>>) {
+        self.commit_lock = Some(lock);
     }
 
     pub(crate) const fn client(&self) -> &C {
@@ -81,8 +96,14 @@ where
         write: impl FnOnce(&F::ProviderRW) -> Result<T, SnapSyncError> + Send + 'static,
     ) -> Result<T, SnapSyncError> {
         let factory = self.factory.clone();
+        let guard = match &self.commit_lock {
+            Some(lock) => Some(lock.clone().lock_owned().await),
+            None => None,
+        };
         self.runtime
             .spawn_blocking(move || -> Result<T, SnapSyncError> {
+                // Held by the blocking task, so a dropped caller cannot release it mid-write.
+                let _guard = guard;
                 let provider = factory.database_provider_rw()?;
                 let output = write(&provider)?;
                 provider.commit()?;

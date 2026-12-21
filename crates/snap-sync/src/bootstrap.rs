@@ -11,6 +11,7 @@ use crate::{
     DEFAULT_SCAN_CHUNK,
 };
 use alloy_eips::BlockNumHash;
+use futures::{future::join, lock::Mutex, FutureExt};
 use reth_db_api::transaction::DbTxMut;
 use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
 use reth_primitives_traits::AlloyBlockHeader;
@@ -19,7 +20,7 @@ use reth_storage_api::{
     MetadataWriter, StageCheckpointWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::{fmt, future::Future};
+use std::{fmt, future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -58,10 +59,14 @@ impl<C: Clone, F: Clone, X> SnapBootstrap<C, F, X> {
     /// Creates a run that has not touched the network or the database yet.
     pub fn new(client: C, factory: F, runtime: Runtime, context: X) -> Self {
         let policy = SnapPivotPolicy::default();
+        // Storage and code download together, so their commits share one writer.
+        let commit_lock = Arc::new(Mutex::new(()));
         Self {
             accounts: AccountRangeDownload::new(client.clone(), factory.clone(), runtime.clone()),
-            storage: StorageRangeDownload::new(client.clone(), factory.clone(), runtime.clone()),
-            bytecode: BytecodeDownload::new(client.clone(), factory.clone(), runtime.clone()),
+            storage: StorageRangeDownload::new(client.clone(), factory.clone(), runtime.clone())
+                .with_commit_lock(Arc::clone(&commit_lock)),
+            bytecode: BytecodeDownload::new(client.clone(), factory.clone(), runtime.clone())
+                .with_commit_lock(commit_lock),
             catch_up: BlockAccessListCatchUp::new(client, factory.clone(), runtime.clone()),
             factory,
             runtime,
@@ -418,7 +423,9 @@ where
             let Some(slots) = self.storage.repair_slots(&range).await? else {
                 return Ok(Some(Step::Wait))
             };
-            if let Some(step) = self.download_code(&range).await? {
+            if let Some(step) =
+                Self::download_code(&mut self.bytecode, &range, &self.cancel).await?
+            {
                 return Ok(Some(step))
             }
             let hashed_address = range.origin();
@@ -478,37 +485,62 @@ where
         Ok(Step::Continue)
     }
 
-    // Persists the storage and code `range` needs. `Some` ends the pass. Both commit as they
-    // arrive, so a range dropped here is fetched again without repeating them.
+    // Persists the storage and code `range` needs at once. `Some` ends the pass: once one side
+    // ends it, the other stops after committing its next response, so nothing is fetched twice.
     async fn download_storage_and_code(
         &mut self,
         range: &VerifiedRange,
     ) -> Result<Option<Step>, SnapSyncError> {
-        loop {
-            match self.storage.next(range).await? {
-                StorageRangeStep::Complete => break,
-                StorageRangeStep::Committed(_) => {}
-                StorageRangeStep::Unavailable { peer_id, .. } => {
-                    debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's storage");
-                    return Ok(Some(Step::Wait))
-                }
+        let ended = self.cancel.child_token();
+        let end = |result: Result<Option<Step>, SnapSyncError>| {
+            if !matches!(result, Ok(None)) {
+                ended.cancel();
             }
-            // A large contract takes many responses, each committed, so any of them is a
-            // resumable place to stop.
-            if self.cancel.is_cancelled() {
-                return Ok(Some(Step::Stop))
-            }
-        }
-        self.download_code(range).await
+            result
+        };
+        let (storage, code) = join(
+            Self::download_storage(&mut self.storage, range, &ended).map(&end),
+            Self::download_code(&mut self.bytecode, range, &ended).map(&end),
+        )
+        .await;
+        // A fatal error outranks one a later pass could retry.
+        let (storage, code) = match (storage, code) {
+            (Err(storage), Err(code)) if code.is_fatal() && !storage.is_fatal() => return Err(code),
+            (storage, code) => (storage?, code?),
+        };
+        // A side that stopped for the other defers to the step that ended the pass.
+        Ok(match (storage, code) {
+            (Some(Step::Stop), step) | (step, Some(Step::Stop)) => step.or(Some(Step::Stop)),
+            (step, other) => step.or(other),
+        })
     }
 
-    // Persists the code `range` references. `Some` ends the pass.
-    async fn download_code(
-        &mut self,
+    // Commits storage responses until `range`'s contracts are complete, several in flight. `Some`
+    // ends early, after the response that follows `ended` firing.
+    async fn download_storage(
+        storage: &mut StorageRangeDownload<C, F>,
         range: &VerifiedRange,
+        ended: &CancellationToken,
+    ) -> Result<Option<Step>, SnapSyncError> {
+        match storage.download(range, ended).await? {
+            StorageRangeStep::Complete => Ok(None),
+            StorageRangeStep::Committed(_) => Ok(Some(Step::Stop)),
+            StorageRangeStep::Unavailable { peer_id } => {
+                debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's storage");
+                Ok(Some(Step::Wait))
+            }
+        }
+    }
+
+    // Commits code responses until `range`'s code is stored. `Some` ends early, stopping between
+    // responses once `ended` fires.
+    async fn download_code(
+        bytecode: &mut BytecodeDownload<C, F>,
+        range: &VerifiedRange,
+        ended: &CancellationToken,
     ) -> Result<Option<Step>, SnapSyncError> {
         loop {
-            match self.bytecode.next(range).await? {
+            match bytecode.next(range).await? {
                 BytecodeStep::Complete => return Ok(None),
                 BytecodeStep::Committed { .. } => {}
                 BytecodeStep::Unavailable { peer_id, .. } => {
@@ -516,7 +548,7 @@ where
                     return Ok(Some(Step::Wait))
                 }
             }
-            if self.cancel.is_cancelled() {
+            if ended.is_cancelled() {
                 return Ok(Some(Step::Stop))
             }
         }
@@ -652,7 +684,7 @@ mod tests {
         common::SnapRecord,
         reorg::StoredAncestry,
         test_utils::{
-            account, account_range, hashed_factory, header, key, policy, state_root,
+            account, account_range, byte_codes, hashed_factory, header, key, policy, state_root,
             storage_ranges, storage_root_of, stored_slots, verified_range, ReorgFactoryExt,
             ScriptedSnapClient,
         },
@@ -665,7 +697,7 @@ mod tests {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use reth_concurrency::_async::time::Instant;
     use reth_eth_wire_types::{
-        snap::{AccountRangeMessage, BlockAccessListsMessage},
+        snap::{AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage},
         BlockAccessLists,
     };
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
@@ -698,6 +730,14 @@ mod tests {
 
     fn accounts() -> Vec<(B256, TrieAccount)> {
         vec![(key(1), account(1)), (key(2), account(2)), (FAR, account(3))]
+    }
+
+    // A contract holding `slots` and `code`, which isn't stored yet.
+    fn contract_with_code(slots: &[(B256, U256)], code: &Bytes) -> Vec<(B256, TrieAccount)> {
+        let mut contract = account(1);
+        contract.storage_root = storage_root_of(slots);
+        contract.code_hash = keccak256(code);
+        vec![(key(1), contract)]
     }
 
     // Blocks `0..=tip`, each committing to an empty list and to `root`, so any of them anchors
@@ -1372,6 +1412,96 @@ mod tests {
         let provider = factory.database_provider_ro().unwrap();
         assert!(provider.account_coverage(write).unwrap().unwrap().is_complete());
         assert_eq!(stored_slots(&provider, key(1)), slots);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn storage_and_code_are_requested_together() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let (slots, code) = (vec![(key(1), U256::from(11))], Bytes::from_static(&[1; 4]));
+        let accounts = contract_with_code(&slots, &code);
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let client = Arc::new(
+            ScriptedSnapClient::new([
+                account_range(1, &accounts, 0..1, &[]),
+                storage_ranges(1, &[&slots], &slots, &[]),
+                byte_codes(1, &[code]),
+            ])
+            .with_delay(DELAY),
+        );
+        let context = TestContext { heads: RefCell::new(VecDeque::from([3])), waits: 0 };
+        let mut bootstrap =
+            SnapBootstrap::new(Arc::clone(&client), factory.clone(), Runtime::test(), context)
+                .with_policy(policy());
+        let start = Instant::now();
+
+        let outcome = bootstrap.run().await.unwrap();
+
+        // The code is requested with the storage, so the range takes two round trips, not three.
+        assert_eq!(start.elapsed(), 2 * DELAY);
+        assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }));
+        assert_eq!(client.storage_requests().len(), 1);
+        assert_eq!(client.code_requests().len(), 1);
+    }
+
+    #[reth_concurrency::test]
+    async fn unserved_code_keeps_the_range_uncommitted() {
+        let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
+        let code = Bytes::from_static(&[1; 4]);
+        let accounts = contract_with_code(&slots, &code);
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        let no_code = ByteCodesMessage { request_id: 1, codes: Vec::new() };
+        let (_, mut bootstrap) = scripted(
+            &factory,
+            [
+                account_range(1, &accounts, 0..1, &[]),
+                storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
+                Ok(WithPeerId::new(PeerId::random(), SnapResponse::ByteCodes(no_code))),
+                // Storage asks for its continuation only if it commits before the code fails,
+                // and then finds no peer, so the pass waits either way.
+                Err(RequestError::UnsupportedCapability),
+            ],
+            [3],
+        );
+
+        // The storage response in flight commits, and the run waits for a peer serving the code.
+        assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
+        assert_eq!(bootstrap.context.waits, 1);
+        assert_eq!(stored_slots(&factory.database_provider_ro().unwrap(), key(1)), slots[..1]);
+
+        // The storage resumes after its committed slot.
+        let (client, mut resumed) = scripted(
+            &factory,
+            [
+                account_range(1, &accounts, 0..1, &[]),
+                storage_ranges(1, &[&slots[1..]], &slots, &[key(2)]),
+                byte_codes(1, &[code]),
+            ],
+            [3],
+        );
+        let outcome = resumed.run().await.unwrap();
+        assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }));
+        assert_eq!(*client.origins(), [B256::ZERO]);
+        assert_eq!(*client.storage_requests(), [(vec![key(1)], key(2))]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_fatal_code_error_outranks_a_transient_storage_error() {
+        let slots = vec![(key(1), U256::from(11))];
+        let accounts = contract_with_code(&slots, &Bytes::from_static(&[1; 4]));
+        let factory = hashed_factory();
+        insert_chain(&factory, 3, state_root(&accounts));
+        // Storage finds no snap peer, and the code request then finds the network gone.
+        let (_, mut bootstrap) = scripted(
+            &factory,
+            [account_range(1, &accounts, 0..1, &[]), Err(RequestError::UnsupportedCapability)],
+            [3],
+        );
+
+        let result = bootstrap.run().await;
+
+        assert!(matches!(result, Err(SnapSyncError::Request(RequestError::ChannelClosed))));
     }
 
     #[reth_concurrency::test]
