@@ -962,12 +962,18 @@ impl PeersManager {
                                 self.incoming_ip_throttle_duration,
                         );
                     }
-                    // If the error was not a backoff error, we reduce the peer's reputation
-                    let reputation_change = self.reputation_weights.change(reputation_change);
-                    let was_banned = peer.is_banned();
-                    peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
-                    // Without a timed ban, the peer's reputation would never be reset.
-                    ban = !was_banned && peer.is_banned();
+                    // If the error was not a backoff error, we reduce the peer's reputation.
+                    // Trusted and static peers are exempt from `Dropped`, as in
+                    // `apply_reputation_change`.
+                    if !(reputation_change.is_dropped() && (peer.is_trusted() || peer.is_static()))
+                    {
+                        let reputation_change = self.reputation_weights.change(reputation_change);
+                        let was_banned = peer.is_banned();
+                        peer.reputation =
+                            peer.reputation.saturating_add(reputation_change.as_i32());
+                        // Without a timed ban, the peer's reputation would never be reset.
+                        ban = !was_banned && peer.is_banned();
+                    }
                 };
 
                 // a temporary peer is removed however its session ends
@@ -2348,6 +2354,31 @@ mod tests {
 
         assert_eq!(peers.peers.get(&peer).unwrap().state, PeerConnectionState::Idle);
         assert_eq!(peers.connection_info.num_outbound, 0);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_static_peer_error_drop_keeps_reputation() {
+        let peer = PeerId::random();
+        let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        let mut peers = PeersManager::default();
+        peers.add_and_connect_kind(peer, PeerKind::Static, PeerAddr::from_tcp(socket_addr), None);
+        peers.on_active_outgoing_established(peer);
+        let reputation = BANNED_REPUTATION + 1;
+        peers.peers.get_mut(&peer).unwrap().reputation = reputation;
+
+        peers.on_active_session_dropped(
+            &socket_addr,
+            &peer,
+            &EthStreamError::InvalidMessage(reth_eth_wire::message::MessageError::Invalid(
+                reth_eth_wire::EthVersion::Eth68,
+                reth_eth_wire::EthMessageID::Status,
+            )),
+        );
+
+        let p = peers.peers.get(&peer).unwrap();
+        assert_eq!(p.reputation, reputation);
+        assert!(p.is_backed_off());
+        assert!(!peers.ban_list.is_banned_peer(&peer));
     }
 
     #[reth_concurrency::test]
