@@ -338,9 +338,9 @@ pub struct P2PStream<S> {
     /// [`Poll::Pending`].
     outgoing_message_buffer_capacity: usize,
 
-    /// Whether this stream is currently in the process of disconnecting by sending a disconnect
+    /// The reason this stream is disconnecting for, set once it starts sending a disconnect
     /// message.
-    disconnecting: bool,
+    disconnect_reason: Option<DisconnectReason>,
 
     /// Whether the underlying sink has accepted messages that still need to be flushed.
     needs_flush: bool,
@@ -367,7 +367,7 @@ impl<S> P2PStream<S> {
             max_payload_size: MAX_PAYLOAD_SIZE,
             outgoing_messages: VecDeque::new(),
             outgoing_message_buffer_capacity: MAX_P2P_CAPACITY,
-            disconnecting: false,
+            disconnect_reason: None,
             needs_flush: false,
             needs_control_flush: false,
         }
@@ -462,6 +462,11 @@ impl<S> P2PStream<S> {
         self.outgoing_messages.push_back(Bytes::from_static(SNAPPY_PING_MESSAGE));
         self.needs_control_flush = true;
     }
+
+    /// Returns the reason this stream is disconnecting for, or `None` while it isn't.
+    pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.disconnect_reason
+    }
 }
 
 /// Per-connection bucket that restores one incoming ping token per second.
@@ -551,12 +556,12 @@ impl<S> DisconnectP2P for P2PStream<S> {
 
         self.outgoing_messages.push_back(compressed);
         self.needs_control_flush = true;
-        self.disconnecting = true;
+        self.disconnect_reason = Some(reason);
         Ok(())
     }
 
     fn is_disconnecting(&self) -> bool {
-        self.disconnecting
+        self.disconnect_reason.is_some()
     }
 }
 
@@ -606,7 +611,7 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if this.disconnecting {
+        if this.is_disconnecting() {
             // if disconnecting, stop reading messages
             return Poll::Ready(None)
         }
@@ -1553,7 +1558,7 @@ mod tests {
             p2p_stream.outgoing_messages.push_back(Bytes::from(alloy_rlp::encode(
                 P2PMessage::Disconnect(DisconnectReason::SubprotocolSpecific),
             )));
-            p2p_stream.disconnecting = true;
+            p2p_stream.disconnect_reason = Some(DisconnectReason::SubprotocolSpecific);
             p2p_stream.close().await.unwrap();
         });
 

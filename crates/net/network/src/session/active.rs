@@ -29,7 +29,7 @@ use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
 use reth_concurrency::_async::time::Interval;
 use reth_eth_wire::{
-    errors::{EthHandshakeError, EthStreamError},
+    errors::{EthHandshakeError, EthStreamError, P2PStreamError},
     message::{EthBroadcastMessage, MessageError},
     Capabilities, DisconnectP2P, DisconnectReason, EthMessage, EthSnapMessage, NetworkPrimitives,
     NewBlockPayload,
@@ -699,9 +699,15 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         let _ = sender.try_send(ActiveSessionMessage::BadMessage { peer_id: self.remote_peer_id });
     }
 
-    /// Report back that this session has been closed, as an error if it ended on a breach.
+    /// Report back that this session has been closed, as an error if it ended on a breach or a
+    /// ping timeout.
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if let Some(error) = self.breach.take() {
+        // Only the keepalive disconnects with `PingTimeout`.
+        let error = self.breach.take().or_else(|| {
+            (self.conn.inner().disconnect_reason() == Some(DisconnectReason::PingTimeout))
+                .then(|| P2PStreamError::PingTimeout.into())
+        });
+        if let Some(error) = error {
             return self.close_on_error(error, cx)
         }
         trace!(target: "net::session", remote_peer_id=?self.remote_peer_id, "emitting disconnect");
@@ -2638,6 +2644,14 @@ mod tests {
             .await
             .expect("keepalive disconnect did not complete");
         assert!(session.is_disconnecting());
+        // The timeout is reported as an error, so the manager applies its backoff.
+        assert!(matches!(
+            builder.active_session_rx.next().await,
+            Some(ActiveSessionMessage::ClosedOnConnectionError {
+                error: EthStreamError::P2PStreamError(P2PStreamError::PingTimeout),
+                ..
+            })
+        ));
     }
 
     // This tests that a disconnect completes even if the remote keeps the connection open but
