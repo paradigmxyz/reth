@@ -413,7 +413,6 @@ fn bench_frame_head_selection(c: &mut Criterion) {
                         head_hash: B256::ZERO,
                         dependencies: FrameDependencies::default(),
                         expires_at: None,
-                        exclusive_payer: false,
                     }),
                     None,
                     U256::ZERO,

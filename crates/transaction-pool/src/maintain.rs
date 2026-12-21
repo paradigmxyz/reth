@@ -48,7 +48,7 @@ pub const MAX_QUEUED_TRANSACTION_LIFETIME: Duration = Duration::from_secs(3 * 60
 const BACKUP_RESTORE_BATCH_SIZE: usize = 32;
 
 /// Pool entries and blob sidecars are keyed by the exact transaction propagated by peers.
-fn pool_hash<T: SignedTransaction>(tx: &T) -> TxHash {
+pub(crate) fn pool_hash<T: SignedTransaction>(tx: &T) -> TxHash {
     tx.frame_transaction().map_or_else(|| *tx.tx_hash(), Encodable2718::trie_hash)
 }
 

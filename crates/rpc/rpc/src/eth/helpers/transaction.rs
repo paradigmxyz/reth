@@ -1238,12 +1238,29 @@ mod tests {
             .expect("frame request should convert")
             .gas_limit();
 
-        let estimated =
-            EthCall::estimate_gas_at(&eth_api, tx_req, BlockId::latest(), EvmOverrides::default())
-                .await
-                .expect("frame gas estimation should succeed");
+        let estimate = |request| {
+            EthCall::estimate_gas_at(&eth_api, request, BlockId::latest(), EvmOverrides::default())
+        };
+        assert_eq!(estimate(tx_req.clone()).await.unwrap(), U256::from(expected));
 
-        assert_eq!(estimated, U256::from(expected));
+        // The completed frames have 128 ordinary RLP bytes and 6,772 signature bytes.
+        let proof = Frame {
+            mode: FrameMode::Proof,
+            target: alloy_eips::eip8141::LEANSPHINCS_VERIFIER.into(),
+            limits: FrameLimits { execution: 23_600, state: 0 },
+            data: [&[40, 40][..], &[1; 40], &[0; 40]].concat().into(),
+            ..Default::default()
+        };
+        let verify = Frame {
+            mode: FrameMode::Verify,
+            flags: 3,
+            limits: FrameLimits { execution: 10_000, state: 0 },
+            ..Default::default()
+        };
+        let request =
+            TransactionRequest { frames: Some(vec![proof.into(), verify.into()]), ..tx_req };
+        let floor = 9_000 + 128 * 64 + 6_772 * 48;
+        assert_eq!(estimate(request).await.unwrap(), U256::from(floor));
     }
 
     #[reth_concurrency::test]

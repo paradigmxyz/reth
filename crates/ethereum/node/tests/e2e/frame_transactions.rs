@@ -1,12 +1,14 @@
 //! End-to-end EIP-8141 pool coverage using externally submitted frame envelopes.
 
-use alloy_consensus::TxEip8141;
+use alloy_consensus::{transaction::TxEip8141WithSidecar, TxEip8141};
 use alloy_eips::{
+    eip4844::Blob,
+    eip7594::BlobTransactionSidecarEip7594,
     eip8141::{
         Frame, FrameAddress, FrameLimits, FrameMode, TransactionFees, ATOMIC_BATCH_FLAG,
         EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
     },
-    Decodable2718,
+    Encodable2718,
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_signer::SignerSync;
@@ -17,6 +19,8 @@ use evm2::{
 };
 use reth_chainspec::{ChainSpecBuilder, MAINNET};
 use reth_e2e_test_utils::{test_genesis, wallet::Wallet, E2ETestSetupExt};
+use reth_ethereum_engine_primitives::BlobSidecars;
+use reth_ethereum_primitives::PooledTransactionVariant;
 use reth_node_ethereum::EthereumNode;
 use reth_rpc_eth_api::{helpers::LoadPendingBlock, EthApiServer};
 use reth_transaction_pool::TransactionPool;
@@ -85,7 +89,16 @@ fn sender_frame(target: Address) -> Frame {
 }
 
 /// Builds a signed EIP-8141 envelope.
-fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> Bytes {
+fn frame_tx(signer: &PrivateKeySigner, nonce: u64, frames: Vec<Frame>) -> Bytes {
+    signed_frame_tx(signer, nonce, frames, Vec::new()).encoded_2718().into()
+}
+
+fn signed_frame_tx(
+    signer: &PrivateKeySigner,
+    nonce: u64,
+    mut frames: Vec<Frame>,
+    blob_versioned_hashes: Vec<B256>,
+) -> TxEip8141 {
     let mut data = vec![32, 32];
     data.extend_from_slice(signer.address().into_word().as_slice());
     data.extend_from_slice(&[0; 32 + 65]);
@@ -102,9 +115,9 @@ fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> By
     let mut tx = TxEip8141 {
         chain_id: 1,
         nonce,
-        nonce_keys: Some(vec![]),
         sender: signer.address(),
         frames,
+        blob_versioned_hashes,
         fees: TransactionFees {
             max_priority_fee_per_gas: U256::from(MAX_PRIORITY_FEE_PER_GAS),
             max_fee: U256::from(MAX_FEE_PER_GAS) * U256::from(1_000_000),
@@ -112,10 +125,7 @@ fn frame_tx(signer: &PrivateKeySigner, nonce: u64, mut frames: Vec<Frame>) -> By
         ..Default::default()
     };
     sign_frame_proof(&mut tx, signer).unwrap();
-
-    let mut raw = Vec::with_capacity(tx.eip2718_encoded_length());
-    tx.eip2718_encode(&mut raw);
-    raw.into()
+    tx
 }
 
 async fn assert_mined_from_pool(
@@ -142,6 +152,7 @@ async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
     };
     let raw = frame_tx(&signer, 0, vec![expiry, self_verify_frame(), sender_frame(recipient())]);
     let hash = node.rpc.inject_tx(raw).await?;
+    assert_eq!(*node.rpc.envelope_by_hash(hash).await?.tx_hash(), hash);
 
     assert_mined_from_pool(&mut node, &[hash]).await
 }
@@ -230,23 +241,33 @@ async fn atomic_frames_revert_vouches_and_clear_them_between_transactions() -> e
 }
 
 #[reth_concurrency::test]
-async fn frame_block_import_preserves_separate_gas_reservations() -> eyre::Result<()> {
+async fn blob_frame_import_preserves_sidecar_and_separate_gas_reservations() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);
     let (mut node, _) = EthereumNode::test_setup(1, chain_spec()).build_single().await?;
     let mut body = sender_frame(recipient());
     body.limits = FrameLimits { execution: 600_000, state: 600_000 };
-    let raw = frame_tx(&signer, 0, vec![self_verify_frame(), body]);
-    let tx = TxEip8141::decode_2718_exact(&raw)?;
+    let sidecar = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default()])?;
+    let tx = signed_frame_tx(
+        &signer,
+        0,
+        vec![self_verify_frame(), body],
+        sidecar.versioned_hashes().collect(),
+    );
     assert!(tx.gas_limit() > 1_000_000);
-    let network_hash = keccak256(&raw);
-    let hash = node.rpc.inject_tx(raw).await?;
-    assert_eq!(hash, tx.signature_hash());
+    let network_hash = keccak256(tx.encoded_2718());
+    let rpc_hash = tx.signature_hash();
+    let pooled = PooledTransactionVariant::from(TxEip8141WithSidecar::new(tx, sidecar.clone()));
+    let hash = node.rpc.inject_tx(pooled.encoded_2718().into()).await?;
+    assert_eq!(hash, rpc_hash);
     assert_ne!(hash, network_hash);
     node.wait_for_pooled([hash]).await?;
     assert!(node.inner.pool.get_pooled_transaction_element(network_hash).is_some());
     assert!(node.inner.pool.get_pooled_transaction_element(hash).is_none());
-    assert_eq!(*node.rpc.envelope_by_hash(hash).await?.tx_hash(), hash);
+    assert_eq!(
+        node.rpc.decoded_transaction_by_hash::<PooledTransactionVariant>(hash).await?,
+        pooled
+    );
     let transaction = node.rpc.inner.eth_api().transaction_by_hash(hash).await?.unwrap();
     assert_eq!(*transaction.inner.tx_hash(), hash);
     assert!(transaction.block_hash.is_none());
@@ -254,7 +275,12 @@ async fn frame_block_import_preserves_separate_gas_reservations() -> eyre::Resul
     assert_eq!(pending.block.body().transactions.len(), 1);
     assert_eq!(*pending.block.body().transactions[0].tx_hash(), hash);
 
-    assert_mined_from_pool(&mut node, &[hash]).await?;
+    let mined = node.mine_pooled([hash]).await?.ensure_success()?;
+    let BlobSidecars::Eip7594(sidecars) = mined.payload.sidecars() else {
+        panic!("missing frame sidecar")
+    };
+    assert_eq!(sidecars.as_slice(), [sidecar]);
+    node.wait_for_pool_removal([hash]).await?;
     assert!(!node.inner.pool.contains(&network_hash));
     let transaction = node.rpc.inner.eth_api().transaction_by_hash(hash).await?.unwrap();
     assert_eq!(*transaction.inner.tx_hash(), hash);
