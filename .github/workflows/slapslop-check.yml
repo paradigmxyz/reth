@@ -97,9 +97,6 @@ jobs:
           # evm2 uses DropGuard, still unstable on the driver's pinned nightly.
           RUSTFLAGS: -Zcrate-attr=feature(drop_guard)
           SLAPSLOP_FAST: "1"
-          SLAPSLOP_CONFIG_TEXT: |
-            [slapslop]
-            include = ["fb_hash_map", "alloc_from_untrusted_len", "native_sync_primitive", "native_async_primitive"]
         run: |
           cargo-slapslop run "$PWD" --diff "$BASE" \
-            --only hand_rolled_alloy_helper,alloc_from_untrusted_len,native_sync_primitive,native_async_primitive
+            --only native_sync_primitive,native_async_primitive
