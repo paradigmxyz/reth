@@ -152,8 +152,9 @@ impl EvmTransactionValidationGasRules {
             let base = evm2::Version::base(current);
             (self.version.features == base.features &&
                 self.version.gas_params == base.gas_params &&
-                self.version.tx_gas_caps() == base.tx_gas_caps())
-            .then(|| Self { version: evm2::Version::new(adjacent) })
+                self.version.tx_gas_caps() == base.tx_gas_caps() &&
+                self.version.max_initcode_size == base.max_initcode_size)
+                .then(|| Self { version: evm2::Version::new(adjacent) })
         })
     }
 }

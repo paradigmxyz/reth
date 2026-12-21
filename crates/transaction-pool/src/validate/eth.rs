@@ -564,6 +564,13 @@ where
             _ => {}
         };
 
+        // Check the chain id before any fork exemption can mask it.
+        if let Some(chain_id) = transaction.chain_id() &&
+            chain_id != self.chain_id()
+        {
+            return Err(InvalidTransactionError::ChainIdMismatch.into())
+        }
+
         if transaction.is_eip8141() {
             transaction
                 .validate_eip8141_structure()
@@ -683,13 +690,6 @@ where
             return Err(InvalidPoolTransactionError::PriorityFeeBelowMinimum {
                 minimum_priority_fee,
             })
-        }
-
-        // Checks for chainid
-        if let Some(chain_id) = transaction.chain_id() &&
-            chain_id != self.chain_id()
-        {
-            return Err(InvalidTransactionError::ChainIdMismatch.into())
         }
 
         if transaction.is_eip7702() {
@@ -2185,6 +2185,16 @@ mod tests {
             assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
         }
 
+        // A frame for another chain is still a bad transaction before Bogota.
+        let wrong_chain = eip8141_tx(validator.chain_id() + 1, transaction.sender());
+        let error =
+            validator.validate_stateless(TransactionOrigin::External, &wrong_chain).unwrap_err();
+        assert!(matches!(
+            error,
+            InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch)
+        ));
+        assert!(PoolError::new(*wrong_chain.hash(), error).is_bad_transaction());
+
         // A malformed frame is still a bad transaction before Bogota.
         let count = MAX_BLOBS_PER_TX_FUSAKA as usize + 1;
         let malformed = eip8141_tx_with_blobs(validator.chain_id(), transaction.sender(), count);
@@ -2550,6 +2560,13 @@ mod tests {
             assert!(matches!(error, InvalidPoolTransactionError::IntrinsicGasTooLow));
             assert!(PoolError::new(*transaction.hash(), error).is_bad_transaction());
         }
+
+        // A custom initcode limit is not a canonical schedule.
+        let mut custom = evm2::Version::new(evm2::SpecId::OSAKA);
+        custom.max_initcode_size -= 1;
+        assert!(EvmTransactionValidationGasRules { version: custom }
+            .adjacent_fork_rules()
+            .is_none());
 
         let mut custom = evm2::Version::new(evm2::SpecId::AMSTERDAM);
         custom.gas_params.set(evm2::version::GasId::TxBaseStipend, 30_000);
