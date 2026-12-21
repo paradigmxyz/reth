@@ -98,41 +98,6 @@ where
     F::Provider: MetadataProvider,
     F::ProviderRW: MetadataProvider + MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>,
 {
-    /// Requests storage `range` still needs and commits the verified response.
-    ///
-    /// [`StorageRangeStep::Complete`] once every contract in the range is persisted, so the range
-    /// can commit without supplying their storage. A failed request leaves the progress in place.
-    pub async fn next(&mut self, range: &VerifiedRange) -> Result<StorageRangeStep, SnapSyncError> {
-        let (write, origin) = (range.write(), range.origin());
-        let progress =
-            self.context.factory().database_provider_ro()?.storage_progress(write, origin)?;
-        let contracts = range.range().storage_batch();
-        let Some(first) =
-            contracts.accounts().iter().position(|(account, _)| !progress.is_complete(*account))
-        else {
-            return Ok(StorageRangeStep::Complete)
-        };
-        let from = progress
-            .resume_at(contracts.accounts()[first].0)
-            .expect("first contract is incomplete");
-        let end = progress.request_end(contracts.accounts(), first, from, self.max_accounts);
-        let batch = contracts.range(first..end).expect("positions are inside the batch");
-
-        let ranges = match self.request(&batch, from)?.await? {
-            StorageRangeOutcome::Verified(ranges) => ranges,
-            StorageRangeOutcome::Unavailable { peer_id } => {
-                return Ok(StorageRangeStep::Unavailable { peer_id })
-            }
-        };
-        let chunks = chunks(ranges, batch, from)?;
-        // One response's chunks commit together.
-        let committed = self
-            .context
-            .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
-            .await?;
-        Ok(StorageRangeStep::Committed(committed))
-    }
-
     /// Downloads the storage `range` still needs, keeping several requests in flight and committing
     /// their responses in contract order. A contract left part way continues before later ones.
     ///
@@ -206,7 +171,20 @@ where
         C: 'a,
         C::Output: Send,
     {
-        let downloader = self.request(&batch, from)?;
+        let request = GetStorageRangesMessage {
+            request_id: self.context.next_request_id(),
+            root_hash: batch.state_root(),
+            account_hashes: batch.accounts().iter().map(|(account, _)| *account).collect(),
+            starting_hash: from.into(),
+            limit_hash: MAX_HASH.into(),
+            response_bytes: self.context.response_bytes(),
+        };
+        let downloader = StorageRangeDownloader::new(
+            self.context.client().clone(),
+            request,
+            &batch,
+            self.context.runtime().clone(),
+        )?;
         Ok(Box::pin(async move {
             Ok(match downloader.await? {
                 StorageRangeOutcome::Verified(ranges) => {
@@ -217,28 +195,6 @@ where
                 }
             })
         }))
-    }
-
-    // Sends one request for `batch`, starting at slot `from` of its first contract.
-    fn request(
-        &mut self,
-        batch: &VerifiedAccountBatch<'_>,
-        from: B256,
-    ) -> Result<StorageRangeDownloader<C>, SnapSyncError> {
-        let request = GetStorageRangesMessage {
-            request_id: self.context.next_request_id(),
-            root_hash: batch.state_root(),
-            account_hashes: batch.accounts().iter().map(|(account, _)| *account).collect(),
-            starting_hash: from.into(),
-            limit_hash: MAX_HASH.into(),
-            response_bytes: self.context.response_bytes(),
-        };
-        Ok(StorageRangeDownloader::new(
-            self.context.client().clone(),
-            request,
-            batch,
-            self.context.runtime().clone(),
-        )?)
     }
 
     /// Fetches the pivot's values of the next batch of slots scheduled for repair at `range`'s
@@ -306,10 +262,10 @@ impl<C, F> fmt::Debug for StorageRangeDownload<C, F> {
     }
 }
 
-/// What one request of a [`StorageRangeDownload`] produced.
+/// How a [`StorageRangeDownload::download`] ended.
 #[derive(Debug)]
 pub enum StorageRangeStep {
-    /// A response was committed, reaching this progress.
+    /// It stopped early, after committing a response that reached this progress.
     Committed(StorageProgress),
     /// The peer did not serve the storage, so the progress stays where it was.
     Unavailable {
@@ -427,11 +383,22 @@ mod tests {
         factory: Factory,
     ) -> (Arc<ScriptedSnapClient>, Download) {
         let client = Arc::new(ScriptedSnapClient::new(responses));
-        (Arc::clone(&client), StorageRangeDownload::new(client, factory, Runtime::test()))
+        let download = StorageRangeDownload::new(Arc::clone(&client), factory, Runtime::test());
+        (client, download.with_max_requests(1))
+    }
+
+    // Sends one request for what `range` still needs and commits its response.
+    async fn step(
+        download: &mut Download,
+        range: &VerifiedRange,
+    ) -> Result<StorageRangeStep, SnapSyncError> {
+        let ended = CancellationToken::new();
+        ended.cancel();
+        download.download(range, &ended).await
     }
 
     async fn committed(download: &mut Download, range: &VerifiedRange) -> StorageProgress {
-        match download.next(range).await.unwrap() {
+        match step(download, range).await.unwrap() {
             StorageRangeStep::Committed(progress) => progress,
             step => panic!("expected a commit, got {step:?}"),
         }
@@ -461,7 +428,7 @@ mod tests {
 
         assert!(committed(&mut download, &range).await.is_complete(key(2)));
         assert!(committed(&mut download, &range).await.is_complete(key(3)));
-        assert!(matches!(download.next(&range).await.unwrap(), StorageRangeStep::Complete));
+        assert!(matches!(step(&mut download, &range).await.unwrap(), StorageRangeStep::Complete));
         assert_eq!(
             *client.storage_requests(),
             [
@@ -497,7 +464,7 @@ mod tests {
         let (client, mut download) = download(responses, factory.clone());
         let progress = committed(&mut download, &range).await;
 
-        let step = download.next(&range).await.unwrap();
+        let step = step(&mut download, &range).await.unwrap();
 
         assert!(matches!(step, StorageRangeStep::Unavailable { peer_id } if peer_id == peer));
         let provider = factory.database_provider_ro().unwrap();
@@ -523,7 +490,7 @@ mod tests {
         committed(&mut download, &range).await;
         committed(&mut download, &range).await;
 
-        assert!(matches!(download.next(&range).await.unwrap(), StorageRangeStep::Complete));
+        assert!(matches!(step(&mut download, &range).await.unwrap(), StorageRangeStep::Complete));
         assert_eq!(
             *client.storage_requests(),
             [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO)]
@@ -536,7 +503,7 @@ mod tests {
         let (factory, range) = started(&accounts);
         let (client, mut download) = download([], factory);
 
-        assert!(matches!(download.next(&range).await.unwrap(), StorageRangeStep::Complete));
+        assert!(matches!(step(&mut download, &range).await.unwrap(), StorageRangeStep::Complete));
         assert!(client.storage_requests().is_empty());
     }
 
@@ -552,7 +519,7 @@ mod tests {
         provider.advance_snap_pivot(range.write(), generation(2, state_root(&accounts))).unwrap();
         provider.commit().unwrap();
 
-        assert!(matches!(download.next(&range).await, Err(SnapSyncError::StaleWrite { .. })));
+        assert!(matches!(step(&mut download, &range).await, Err(SnapSyncError::StaleWrite { .. })));
         assert_eq!(client.storage_requests().len(), 1);
     }
 
@@ -582,7 +549,7 @@ mod tests {
         for _ in 0..3 {
             committed(&mut download, &range).await;
         }
-        assert!(matches!(download.next(&range).await.unwrap(), StorageRangeStep::Complete));
+        assert!(matches!(step(&mut download, &range).await.unwrap(), StorageRangeStep::Complete));
         assert_eq!(
             *client.storage_requests(),
             [
