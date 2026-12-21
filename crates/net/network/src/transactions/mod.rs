@@ -3279,7 +3279,7 @@ mod tests {
     #[reth_concurrency::test]
     async fn mismatched_body_disconnects_its_sender_and_is_fetched_again() {
         let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
-        let ids = [1, 2].map(PeerId::repeat_byte);
+        let ids = [1, 2, 3].map(PeerId::repeat_byte);
         let mut rxs = ids.map(|id| {
             let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
             manager.peers.insert(id, peer);
@@ -3310,7 +3310,7 @@ mod tests {
         let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
             panic!("expected a body request")
         };
-        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
         poll_once(&mut manager).await;
 
         // Its commitments don't match the versioned hashes, so only its sender is disconnected.
@@ -3333,17 +3333,10 @@ mod tests {
         };
         assert_eq!(request.0, vec![hash]);
 
-        // A legacy sidecar, which honest peers send before Osaka, only lowers its sender's
-        // reputation and keeps its session.
-        let legacy = tx
-            .try_into_pooled_eip4844(Arc::new(BlobTransactionSidecarVariant::Eip4844(
-                Default::default(),
-            )))
-            .unwrap()
-            .into_inner();
-        response.send(Ok(PooledTransactions(vec![legacy]))).unwrap();
+        // A mismatched body arriving after its sender's session closed still reports the sender.
+        manager.on_peer_session_closed(&ids[1]);
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
         poll_once(&mut manager).await;
-        assert!(manager.peers.contains_key(&ids[1]));
         assert!(matches!(
             network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
