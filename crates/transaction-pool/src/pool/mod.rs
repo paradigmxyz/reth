@@ -2838,7 +2838,7 @@ mod tests {
             ("execution plus intrinsic", gas_limit - 1, 0, 0, None, false),
             ("state", 0, gas_limit + 1, 0, None, false),
             ("state boundary", 0, gas_limit, 0, None, true),
-            ("calldata floor", 0, 0, 600, None, false),
+            ("calldata floor", 0, 0, 800, None, false),
             ("default floor", 0, 0, 300, None, true),
             ("raised floor", 0, 0, 300, Some(64), false),
         ] {
