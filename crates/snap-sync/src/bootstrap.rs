@@ -1441,6 +1441,9 @@ mod tests {
                 account_range(1, &accounts, 0..1, &[]),
                 storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
                 Ok(WithPeerId::new(PeerId::random(), SnapResponse::ByteCodes(no_code))),
+                // Storage asks for its continuation only if it commits before the code fails,
+                // and then finds no peer, so the pass waits either way.
+                Err(RequestError::UnsupportedCapability),
             ],
             [3],
         );
