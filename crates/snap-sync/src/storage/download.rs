@@ -800,13 +800,17 @@ mod tests {
         let (large, small) = (large(), small());
         let responses =
             [storage_ranges(1, &[&large], &large, &[]), storage_ranges(2, &[&small], &small, &[])];
-        let (_, download) = download(responses, factory.clone());
-        let mut download = download.with_max_accounts(1);
+        let (client, download) = download(responses, factory.clone());
+        let mut download = download.with_max_accounts(1).with_max_requests(2);
         let ended = CancellationToken::new();
         ended.cancel();
 
         let step = download.download(&range, &ended).await.unwrap();
 
+        assert_eq!(
+            *client.storage_requests(),
+            [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO)]
+        );
         assert!(
             matches!(step, StorageRangeStep::Committed(progress) if progress.is_complete(key(2)))
         );
