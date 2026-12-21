@@ -995,13 +995,12 @@ impl DeclinedBody {
     }
 
     // Marks the provider before the asked one as last asked, with its deadline passed, so the
-    // retry goes on after the asked one once it's removed.
+    // retry goes on after it once removed. The first leaves none, so later announcers wait.
     fn pass_turn(&mut self, providers: &[(PeerId, BlobCellMask)]) {
         let now = time::Instant::now();
         self.asked = self.asked.and_then(|(asked, _)| {
             let idx = providers.iter().position(|(id, _)| *id == asked)?;
-            let previous = providers[(idx + providers.len() - 1) % providers.len()].0;
-            (previous != asked).then_some((previous, now))
+            idx.checked_sub(1).map(|previous| (providers[previous].0, now))
         });
     }
 }
@@ -2146,6 +2145,11 @@ mod tests {
         assert!(fetcher.refetches(timeout - Duration::from_millis(1)).is_empty());
         assert_eq!(fetcher.refetches(timeout), refetch(second));
         assert_eq!(fetcher.refetches(timeout + REFETCH_TIMEOUT), refetch(first));
+
+        // Dropping the provider asked hands its turn to the next one, ahead of a new announcer.
+        fetcher.drop_peer(&first);
+        fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
+        assert_eq!(fetcher.refetches(timeout + REFETCH_TIMEOUT), refetch(second));
     }
 
     #[reth_concurrency::test(start_paused = true)]
