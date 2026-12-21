@@ -88,15 +88,18 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
             .inspect(|removed| self.metrics.queued_consumers_count.decrement(removed.len() as f64))
     }
 
-    /// Returns whether a queued sender for the key passes `is_live`, dropping the senders that
-    /// fail it ahead of the first live one, so each closed sender is checked only once.
+    /// Returns whether a queued sender for the key passes `is_live`, dropping failing senders
+    /// until the first live one, so each closed sender is checked only once.
     ///
-    /// Removes the key if no queued sender is live.
+    /// Removes the key if no queued sender is live. Reorders the remaining senders.
     pub(crate) fn has_live_queued(&mut self, key: &K, mut is_live: impl FnMut(&S) -> bool) -> bool {
         let Some(senders) = self.queued.get_mut(key) else { return false };
-        let closed = senders.iter().position(&mut is_live).unwrap_or(senders.len());
-        senders.drain(..closed);
-        self.metrics.queued_consumers_count.decrement(closed as f64);
+        let queued = senders.len();
+        // Every sender receives the same result, so O(1) swap removal can reorder them.
+        while senders.first().is_some_and(|sender| !is_live(sender)) {
+            senders.swap_remove(0);
+        }
+        self.metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
         if senders.is_empty() {
             self.queued.remove(key);
             return false
@@ -450,6 +453,6 @@ mod tests {
         assert!(cache.has_live_queued(&0, &mut is_live));
         assert!(cache.has_live_queued(&0, &mut is_live));
         assert_eq!(checked, 3);
-        assert_eq!(cache.queued[&0], [1, 2, 3]);
+        assert_eq!(cache.queued[&0].len(), 3);
     }
 }

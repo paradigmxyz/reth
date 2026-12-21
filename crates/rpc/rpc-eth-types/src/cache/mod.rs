@@ -412,7 +412,7 @@ where
         self.pending_fetches = pending;
     }
 
-    // Drops closed consumers of the fetch and returns whether any caller still waits for it.
+    // Drops closed consumers ahead of the first live one and returns whether any caller waits.
     fn has_live_consumers(&mut self, fetch: CacheFetch) -> bool {
         match fetch {
             CacheFetch::Block(hash) => {
