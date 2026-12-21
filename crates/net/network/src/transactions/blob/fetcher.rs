@@ -270,14 +270,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 // Its sender is disconnected, so a body not held yet is fetched again from the
                 // others, keeping a refetch already asked.
                 pending.excluded.push(peer);
-                // Its disconnect clears the retry target, so the provider after it goes first.
-                if pending
-                    .declined
-                    .is_some_and(|declined| declined.asked.is_some_and(|(id, _)| id == peer)) &&
-                    let Some(idx) = pending.providers.iter().position(|(id, _)| *id == peer)
-                {
-                    pending.providers.rotate_left(idx + 1);
-                }
                 if !pending.holds_body() {
                     pending.declined.get_or_insert(DeclinedBody { bytes, asked: None });
                 }
@@ -387,12 +379,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 pending.excluded.push(pending.senders.swap_remove(index));
             }
             let could_finish = pending.can_finish();
-            pending.providers.retain(|(id, _)| id != peer);
             if let Some(declined) = &mut pending.declined &&
                 declined.asked.is_some_and(|(id, _)| id == *peer)
             {
-                declined.asked = None;
+                declined.pass_turn(&pending.providers);
             }
+            pending.providers.retain(|(id, _)| id != peer);
             // Only fetches whose coverage this peer's departure removes are dropped. Others keep
             // waiting for providers, as samplers announce only their custody columns. A complete
             // fetch keeps its slot until checked, since its check result removes it.
@@ -1000,6 +992,17 @@ impl DeclinedBody {
             .and_then(|(last, _)| providers.iter().position(|(id, _)| *id == last))
             .map_or(0, |idx| idx + 1);
         providers[start..].iter().chain(&providers[..start]).map(|(id, _)| *id)
+    }
+
+    // Marks the provider before the asked one as last asked, with its deadline passed, so the
+    // retry goes on after the asked one once it's removed.
+    fn pass_turn(&mut self, providers: &[(PeerId, BlobCellMask)]) {
+        let now = time::Instant::now();
+        self.asked = self.asked.and_then(|(asked, _)| {
+            let idx = providers.iter().position(|(id, _)| *id == asked)?;
+            let previous = providers[(idx + providers.len() - 1) % providers.len()].0;
+            (previous != asked).then_some((previous, now))
+        });
     }
 }
 
