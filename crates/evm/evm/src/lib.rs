@@ -14,6 +14,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 use crate::execute::{BasicBlockBuilder, BasicBlockExecutor};
 use alloc::string::String;
+use alloy_consensus::Transaction;
 use alloy_eips::eip4895::Withdrawals;
 use alloy_primitives::{Address, Bytes, B256};
 use core::{error::Error, fmt::Debug};
@@ -112,6 +113,50 @@ impl EvmTransactionValidationGasRules {
         }
         EvmTransactionValidationGas { intrinsic_gas, floor_gas }
     }
+
+    /// Returns the larger of the intrinsic and floor gas of `tx` sent by `sender`.
+    pub fn required_gas(&self, sender: Address, tx: &impl Transaction) -> u64 {
+        let access_list = tx.access_list();
+        let gas = self.calculate(
+            sender,
+            tx.kind(),
+            tx.value(),
+            tx.input(),
+            access_list.map(|l| l.len()).unwrap_or_default() as u64,
+            access_list.map(|l| l.storage_keys_count()).unwrap_or_default() as u64,
+            tx.authorization_count().unwrap_or_default(),
+        );
+        gas.intrinsic_gas.max(gas.floor_gas)
+    }
+
+    /// Whether `tx` sent by `sender` fits the gas caps and initcode limit of these rules.
+    pub fn fits_limits(&self, sender: Address, tx: &impl Transaction) -> bool {
+        let (tx_cap, execution_cap) = self.version.tx_gas_caps();
+        let gas_limit = tx.gas_limit();
+        gas_limit <= tx_cap &&
+            !(tx.is_create() && tx.input().len() > self.version.max_initcode_size) &&
+            self.required_gas(sender, tx) <= gas_limit.min(execution_cap)
+    }
+
+    /// Returns the rules of the adjacent fork, or `None` when these rules are not a canonical
+    /// Osaka, Amsterdam or Bogota schedule.
+    pub fn adjacent_fork_rules(&self) -> Option<Self> {
+        [
+            (evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM),
+            (evm2::SpecId::AMSTERDAM, evm2::SpecId::OSAKA),
+            // Bogota keeps Amsterdam's limits, so only an Osaka peer can disagree with it.
+            (evm2::SpecId::BOGOTA, evm2::SpecId::OSAKA),
+        ]
+        .into_iter()
+        .find_map(|(current, adjacent)| {
+            let base = evm2::Version::base(current);
+            (self.version.features == base.features &&
+                self.version.gas_params == base.gas_params &&
+                self.version.tx_gas_caps() == base.tx_gas_caps() &&
+                self.version.max_initcode_size == base.max_initcode_size)
+                .then(|| Self { version: evm2::Version::new(adjacent) })
+        })
+    }
 }
 
 /// Resolved EVM environment data needed by the EVM execution path.
@@ -169,7 +214,9 @@ pub trait EvmEnv: Debug + Clone + Send + Sync + 'static {
 #[cfg(feature = "std")]
 mod engine;
 #[cfg(feature = "std")]
-pub use engine::{ConfigureEngineEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple};
+pub use engine::{
+    ConfigureEngineEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple, WithConversionCost,
+};
 mod sender_recovery;
 pub use sender_recovery::SenderRecoveryCache;
 

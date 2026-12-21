@@ -17,7 +17,7 @@ const PRESTATE_SNAPSHOT: &str =
     include_str!("../../../../../testing/prestate/tx-selfdestruct-prestate.json");
 
 /// Replays the selfdestruct transaction via `debug_traceCall` and ensures Reth's prestate matches
-/// Geth's captured snapshot with the pre-Bogotá response fields.
+/// Geth's captured snapshot.
 // <https://github.com/paradigmxyz/reth/issues/19703>
 #[reth_concurrency::test]
 async fn debug_trace_call_matches_geth_prestate_snapshot() -> Result<()> {
@@ -26,14 +26,10 @@ async fn debug_trace_call_matches_geth_prestate_snapshot() -> Result<()> {
     let mut genesis: Genesis = MAINNET.genesis().clone();
     genesis.coinbase = address!("0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5");
 
-    let mut expected_frame = expected_snapshot_frame()?;
-    let PreStateFrame::Default(prestate_mode) = &mut expected_frame else {
+    let expected_frame = expected_snapshot_frame()?;
+    let PreStateFrame::Default(prestate_mode) = &expected_frame else {
         return Err(eyre!("snapshot must contain default prestate frame"))
     };
-    // The snapshot includes code hashes, which Reth emits starting at Bogotá.
-    for account in prestate_mode.0.values_mut() {
-        account.code_hash = None;
-    }
 
     genesis.alloc.extend(
         prestate_mode
@@ -101,12 +97,7 @@ fn expected_snapshot_frame() -> Result<PreStateFrame> {
     }
 
     let snapshot: Snapshot = serde_json::from_str(PRESTATE_SNAPSHOT)?;
-    let mut frame: PreStateFrame = serde_json::from_value(snapshot.result)?;
-    // The prestate tracer does not report `codeHash` yet, so ignore Geth's values.
-    if let PreStateFrame::Default(mode) = &mut frame {
-        mode.0.values_mut().for_each(|state| state.code_hash = None);
-    }
-    Ok(frame)
+    Ok(serde_json::from_value(snapshot.result)?)
 }
 
 fn account_state_to_genesis(value: AccountState) -> GenesisAccount {

@@ -263,6 +263,9 @@ pub enum Eip8141PoolTransactionError {
     /// The transaction does not satisfy public-pool policy at the current head.
     #[error("EIP-8141 public mempool policy: {0}")]
     PublicMempoolPolicy(&'static str),
+    /// The current head has not activated EIP-8141 yet.
+    #[error("EIP-8141 is not activated")]
+    NotActivated,
 }
 
 /// Represents errors that can happen when validating transactions for the pool
@@ -465,7 +468,8 @@ impl InvalidPoolTransactionError {
             Self::Eip8141(eip8141_err) => match eip8141_err {
                 Eip8141PoolTransactionError::InvalidTransaction(_) => true,
                 Eip8141PoolTransactionError::PublicMempoolValidationUnavailable |
-                Eip8141PoolTransactionError::PublicMempoolPolicy(_) => false,
+                Eip8141PoolTransactionError::PublicMempoolPolicy(_) |
+                Eip8141PoolTransactionError::NotActivated => false,
             },
             Self::PriorityFeeBelowMinimum { .. } => false,
         }
