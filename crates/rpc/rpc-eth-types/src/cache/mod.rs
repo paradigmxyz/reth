@@ -46,6 +46,9 @@ pub mod db;
 pub mod metrics;
 pub mod multi_consumer;
 
+// Pending fetch count below which cancelled fetches are not swept from the queue.
+const MIN_PENDING_FETCHES_SWEEP_LEN: usize = 1024;
+
 /// The type that can send the response to a requested [`RecoveredBlock`]
 type BlockWithSendersResponseSender<B> =
     oneshot::Sender<ProviderResult<Option<Arc<RecoveredBlock<B>>>>>;
@@ -77,9 +80,6 @@ type ReceiptsLruCache<R> =
     MultiConsumerLruCache<B256, Arc<Vec<R>>, ReceiptsResponseSender<R>, FbBuildHasher<32>>;
 
 type BalLruCache = MultiConsumerLruCache<B256, CachedBal, BalResponseSender, FbBuildHasher<32>>;
-
-// Pending fetch count below which cancelled fetches are not swept from the queue.
-const MIN_PENDING_FETCHES_SWEEP_LEN: usize = 1024;
 
 /// Provides async access to cached eth data
 ///
