@@ -1,0 +1,8 @@
+version: 3
+rules:
+  # This first-party workflow has no release tag. The SHA must also match
+  # the immutable job_workflow_ref in the SlapSlop STS policy.
+  - ignore: true
+    conditions:
+      - expr: |
+          ActionName == "paradigmxyz/reth/.github/workflows/slapslop-check.yml" && ActionVersion == "0a067dda5e43aea452be1f954b19c3d2f7f853ab"
