@@ -275,10 +275,12 @@ not (
     test(=transactions::tests::blob_tx_turned_away_for_a_nonce_gap_retries_if_its_previous_nonce_arrived) or
     test(=transactions::tests::blob_tx_with_a_nonce_too_low_is_not_kept_for_a_retry) or
     test(=transactions::tests::blob_txs_checked_together_are_imported_in_nonce_order) or
+    test(=transactions::tests::blob_txs_kept_for_a_nonce_gap_stay_within_their_byte_budget) or
     test(=transactions::tests::broadcast_announces_blob_transactions_from_the_pool) or
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::fetched_blob_tx_with_blobs_is_kept_for_a_nonce_gap_retry) or
     test(=transactions::tests::fetched_cells_are_checked_with_the_pool_kzg_settings) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
     test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
