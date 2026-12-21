@@ -292,6 +292,9 @@ pub trait EthApi<
     /// returned access list, even if the initial run reverted or ran out of gas. If the
     /// transaction is invalid with that list, the method returns an RPC error.
     ///
+    /// The transaction is rerun with the touched entries until a run touches nothing new, for at
+    /// most three runs.
+    ///
     /// The list is an estimate and can change by the time the transaction is mined.
     /// Including the list can increase gas usage.
     #[method(name = "createAccessList")]

@@ -45,6 +45,10 @@ use std::fmt;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
 
+// Most calls settle in two runs. Each further run only adds entries, so the cap bounds calls whose
+// warmer runs keep reaching new accounts or slots at a few full executions.
+const MAX_ACCESS_LIST_RUNS: usize = 3;
+
 /// Result type for `eth_simulateV1` RPC method.
 pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, E>;
 
@@ -505,7 +509,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
     ///
-    /// Waits for a blocking IO permit, which the blocking task holds until both executions are
+    /// Waits for a blocking IO permit, which the blocking task holds until all executions are
     /// done, even if the returned future is dropped.
     fn create_access_list_with(
         &self,
@@ -544,29 +548,41 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // EIP-7702 authorities are warmed during authorization processing, so listing them
-                // would only add access list cost.
-                let inspector = AccessListInspector::new(initial)
-                    .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let (inspector, _) = evm
-                    .transact_with_inspector(&tx_env, inspector)
-                    .map_err(Self::Error::from_evm_err)?;
-                let access_list = inspector.into_access_list();
+                // Like geth, rerun with the touched entries until a run touches nothing new, since
+                // a warmer run has more gas left and can reach further. The returned gas and error
+                // always come from the run with the returned list.
+                let mut access_list = initial.normalized();
+                let mut runs = 0;
+                loop {
+                    tx_env.inner_mut().set_access_list(access_list.clone());
+                    // EIP-7702 authorities are warmed during authorization processing, so listing
+                    // them would only add access list cost.
+                    let inspector = AccessListInspector::new(access_list.clone())
+                        .with_excluded_from_tx(tx_env.inner(), chain_id);
+                    let (inspector, result) = evm
+                        .transact_with_inspector(&tx_env, inspector)
+                        .map_err(Self::Error::from_evm_err)?;
+                    runs += 1;
 
-                if is_cancelled() {
-                    return Err(EthApiError::InternalEthError.into())
+                    let touched = inspector.into_access_list();
+                    if touched == access_list || runs == MAX_ACCESS_LIST_RUNS {
+                        let gas_used = result.result.tx_gas_used();
+                        let error =
+                            Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
+                                .err()
+                                .map(|e| e.to_string());
+                        return Ok(AccessListResult {
+                            access_list,
+                            gas_used: U256::from(gas_used),
+                            error,
+                        })
+                    }
+
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into())
+                    }
+                    access_list = touched;
                 }
-
-                // The generated list can change gas used on revert or turn an out-of-gas
-                // failure into success. Report both gas and error from the execution with it.
-                tx_env.inner_mut().set_access_list(access_list.clone());
-                let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
-                let gas_used = result.tx_gas_used();
-                let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
-                    .err()
-                    .map(|e| e.to_string());
-
-                Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
             })
             .await
         }
