@@ -915,6 +915,7 @@ impl PeersManager {
         } else {
             let mut backoff_until = None;
             let mut remove_peer = false;
+            let mut ban = false;
 
             if let Some(peer) = self.peers.get_mut(peer_id) {
                 if let Some(kind) = err.should_backoff() {
@@ -958,7 +959,10 @@ impl PeersManager {
                     }
                     // If the error was not a backoff error, we reduce the peer's reputation
                     let reputation_change = self.reputation_weights.change(reputation_change);
+                    let was_banned = peer.is_banned();
                     peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
+                    // Without a timed ban, the peer's reputation would never be reset.
+                    ban = !was_banned && peer.is_banned();
                 };
 
                 // a temporary peer is removed however its session ends
@@ -976,6 +980,10 @@ impl PeersManager {
                     // trusted or static
                     remove_peer = true;
                 }
+            }
+
+            if ban {
+                self.ban_peer(*peer_id);
             }
 
             // remove peer if it has been marked for removal
@@ -3829,6 +3837,11 @@ mod tests {
         }
 
         assert!(peers.peers.get(&peer).unwrap().is_banned());
+        assert!(peers.ban_list.is_banned_peer(&peer));
+        match event!(peers) {
+            PeerAction::BanPeer { peer_id } => assert_eq!(peer_id, peer),
+            _ => unreachable!(),
+        }
 
         // fill all incoming slots
         for _ in 0..peers.connection_info.config.max_inbound {
