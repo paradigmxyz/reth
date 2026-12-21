@@ -2045,9 +2045,9 @@ mod tests {
     fn mismatched_body_is_fetched_again_from_another_provider() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
-        let [sender, first, target, next] = [(); 4].map(|_| PeerId::random());
+        let [sender, first, target, next, other] = [(); 5].map(|_| PeerId::random());
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
-        for id in [sender, first, target, next] {
+        for id in [sender, first, target, next, other] {
             fetcher.announce(hash, id, BlobCellMask::ALL);
         }
         let mut mismatched = tx.clone();
@@ -2063,6 +2063,8 @@ mod tests {
         assert_eq!(fetcher.refetches(now), refetch(first));
         let now = now + REFETCH_TIMEOUT;
         assert_eq!(fetcher.refetches(now), refetch(target));
+        assert!(matches!(fetcher.body(other, mismatched.clone()), Err(StoreError::Mismatched(_))));
+        assert!(fetcher.refetches(now).is_empty());
 
         // A retry target sending a mismatched body is disconnected, and the retry goes on after it.
         assert!(matches!(fetcher.body(target, mismatched.clone()), Err(StoreError::Mismatched(_))));
