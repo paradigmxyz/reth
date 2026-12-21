@@ -553,10 +553,6 @@ where
             EIP7702_TX_TYPE_ID if !self.eip7702 => {
                 return Err(InvalidTransactionError::Eip7702Disabled.into())
             }
-            // Reject EIP-8141 transactions until Bogotá activates.
-            EIP8141_TX_TYPE_ID if !self.fork_tracker.is_bogota_activated() => {
-                return Err(InvalidTransactionError::TxTypeNotSupported.into())
-            }
             // Accept known transaction types when their respective fork is active
             LEGACY_TX_TYPE_ID | EIP2930_TX_TYPE_ID | EIP1559_TX_TYPE_ID | EIP4844_TX_TYPE_ID |
             EIP7702_TX_TYPE_ID | EIP8141_TX_TYPE_ID => {}
@@ -568,10 +564,22 @@ where
             _ => {}
         };
 
+        // Check the chain id before any fork exemption can mask it.
+        if let Some(chain_id) = transaction.chain_id() &&
+            chain_id != self.chain_id()
+        {
+            return Err(InvalidTransactionError::ChainIdMismatch.into())
+        }
+
         if transaction.is_eip8141() {
             transaction
                 .validate_eip8141_structure()
                 .map_err(Eip8141PoolTransactionError::InvalidTransaction)?;
+
+            // Reject EIP-8141 transactions until Bogotá activates, without penalizing the peer.
+            if !self.fork_tracker.is_bogota_activated() {
+                return Err(Eip8141PoolTransactionError::NotActivated.into())
+            }
 
             // Generic validators fail closed without the node's prefix executor. Explicitly
             // local/private transactions retain their non-propagating devnet behavior.
@@ -622,13 +630,6 @@ where
                     limit: self.max_tx_input_bytes,
                 })
             }
-        }
-
-        // Check whether the init code size has been exceeded.
-        if self.fork_tracker.is_shanghai_activated() {
-            let max_initcode_size =
-                self.fork_tracker.max_initcode_size.load(std::sync::atomic::Ordering::Relaxed);
-            transaction.ensure_max_init_code_size(max_initcode_size)?;
         }
 
         // Checks for gas limit
@@ -691,13 +692,6 @@ where
             })
         }
 
-        // Checks for chainid
-        if let Some(chain_id) = transaction.chain_id() &&
-            chain_id != self.chain_id()
-        {
-            return Err(InvalidTransactionError::ChainIdMismatch.into())
-        }
-
         if transaction.is_eip7702() {
             // Prague fork is required for 7702 txs
             if !self.fork_tracker.is_prague_activated() {
@@ -709,16 +703,7 @@ where
             }
         }
 
-        ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
-            .inspect_err(|err| {
-                if matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow) {
-                    self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
-                } else {
-                    self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
-                }
-            })?;
-
-        // light blob tx pre-checks
+        // Reject malformed blob counts before a fork-dependent gas error can mask them.
         if transaction.is_blob_transaction() {
             // Cancun fork is required for blob txs, including blob-carrying frames.
             if !self.fork_tracker.is_cancun_activated() {
@@ -746,10 +731,49 @@ where
             }
         }
 
+        // Only relayed transactions can be from a peer on the other side of the fork.
+        let fits_peer_fork = || {
+            origin.is_external() &&
+                fits_adjacent_fork(transaction, &self.transaction_validation_gas_rules.load())
+        };
+
+        // Check the init code size after the checks the adjacent-fork exemption could mask.
+        if self.fork_tracker.is_shanghai_activated() {
+            let max_initcode_size =
+                self.fork_tracker.max_initcode_size.load(std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = transaction.ensure_max_init_code_size(max_initcode_size) {
+                if fits_peer_fork() {
+                    return Err(InvalidPoolTransactionError::OversizedData {
+                        size: transaction.input().len(),
+                        limit: max_initcode_size,
+                    })
+                }
+                return Err(err)
+            }
+        }
+
+        ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
+            .inspect_err(|err| {
+                if matches!(
+                    err,
+                    InvalidPoolTransactionError::IntrinsicGasTooLow |
+                        InvalidPoolTransactionError::Consensus(
+                            InvalidTransactionError::GasTooLow
+                        )
+                ) {
+                    self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
+                } else {
+                    self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
+                }
+            })?;
+
         // Transaction gas limit validation (EIP-7825 for Osaka+)
         let tx_gas_limit_cap =
             self.fork_tracker.tx_gas_limit_cap.load(std::sync::atomic::Ordering::Relaxed);
         if tx_gas_limit_cap > 0 && execution_reservation > tx_gas_limit_cap {
+            if fits_peer_fork() {
+                return Err(InvalidTransactionError::GasTooHigh.into())
+            }
             return Err(InvalidTransactionError::GasLimitTooHigh.into())
         }
 
@@ -1810,29 +1834,16 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
         return Ok(())
     }
 
-    let access_list_accounts =
-        transaction.access_list().map(|l| l.len()).unwrap_or_default() as u64;
-    let access_list_storage_keys =
-        transaction.access_list().map(|l| l.storage_keys_count()).unwrap_or_default() as u64;
-    let authorization_list_len = transaction.authorization_count().unwrap_or_default();
-
-    let gas = gas_rules.calculate(
-        transaction.sender(),
-        transaction.kind(),
-        transaction.value(),
-        transaction.input(),
-        access_list_accounts,
-        access_list_storage_keys,
-        authorization_list_len,
-    );
-
-    let gas_limit = transaction.gas_limit();
+    let required = gas_rules.required_gas(transaction.sender(), transaction);
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
-    if gas_limit < gas.intrinsic_gas || gas_limit < gas.floor_gas {
+    if transaction.gas_limit() < required {
+        if fits_adjacent_fork(transaction, gas_rules) {
+            return Err(InvalidTransactionError::GasTooLow.into())
+        }
         Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-    } else if regular_gas_cap > 0 && gas.intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
+    } else if regular_gas_cap > 0 && required > regular_gas_cap {
         // `GasTooHigh` is not a bad transaction, so peers that still relay these, such as nodes
         // without this check, are not penalized.
         Err(InvalidTransactionError::GasTooHigh.into())
@@ -1841,15 +1852,26 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
     }
 }
 
+/// Whether the adjacent fork would accept the transaction.
+fn fits_adjacent_fork<T: EthPoolTransaction>(
+    transaction: &T,
+    rules: &EvmTransactionValidationGasRules,
+) -> bool {
+    !transaction.is_eip8141() &&
+        rules
+            .adjacent_fork_rules()
+            .is_some_and(|adjacent| adjacent.fits_limits(transaction.sender(), transaction))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
-        error::PoolErrorKind,
+        error::{PoolError, PoolErrorKind},
         test_utils::TransactionBuilder,
         traits::PoolTransaction,
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool, TxEip8141ValidationError,
     };
     use alloy_consensus::{
         Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar, TxEip8141,
@@ -1859,12 +1881,16 @@ mod tests {
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
         eip4844::{c_kzg, env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB,
+            MAX_BLOBS_PER_TX_FUSAKA,
+        },
         eip7702::Authorization,
+        eip7825::MAX_TX_GAS_LIMIT_OSAKA,
         eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
     };
-    use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, B256, U256};
-    use reth_chainspec::{ChainSpecBuilder, MAINNET};
+    use alloy_primitives::{hex, Address, Bytes, Sealable, Signature, TxKind, B256, U256};
+    use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::{Recovered, SignedTransaction};
@@ -2142,6 +2168,46 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn eip8141_rejected_without_penalty_before_bogota() {
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_bogota(false)
+            .build(InMemoryBlobStore::default());
+        let transaction = eip8141_tx(validator.chain_id(), Address::repeat_byte(0x41));
+
+        for origin in [TransactionOrigin::Local, TransactionOrigin::External] {
+            let error = validator.validate_stateless(origin, &transaction).unwrap_err();
+            assert!(matches!(
+                error,
+                InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::NotActivated)
+            ));
+            assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        // A frame for another chain is still a bad transaction before Bogota.
+        let wrong_chain = eip8141_tx(validator.chain_id() + 1, transaction.sender());
+        let error =
+            validator.validate_stateless(TransactionOrigin::External, &wrong_chain).unwrap_err();
+        assert!(matches!(
+            error,
+            InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch)
+        ));
+        assert!(PoolError::new(*wrong_chain.hash(), error).is_bad_transaction());
+
+        // A malformed frame is still a bad transaction before Bogota.
+        let count = MAX_BLOBS_PER_TX_FUSAKA as usize + 1;
+        let malformed = eip8141_tx_with_blobs(validator.chain_id(), transaction.sender(), count);
+        let error =
+            validator.validate_stateless(TransactionOrigin::External, &malformed).unwrap_err();
+        assert!(matches!(
+            error,
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::InvalidTransaction(
+                TxEip8141ValidationError::BlobCount(n)
+            )) if n == count
+        ));
+        assert!(PoolError::new(*malformed.hash(), error).is_bad_transaction());
+    }
+
+    #[reth_concurrency::test]
     fn eip8141_pool_validation_uses_configured_evm() {
         let sender = Address::repeat_byte(0x41);
         let balance = U256::from(1_000_000);
@@ -2233,7 +2299,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn eip8141_blob_count_obeys_active_limit() {
+    fn blob_count_obeys_active_limit() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
             .set_bogota(true)
@@ -2252,6 +2318,33 @@ mod tests {
                 Eip4844PoolTransactionError::TooManyEip4844Blobs { have: 2, permitted: 1 }
             ))
         ));
+
+        // 15k gas fits Amsterdam but not Osaka. Only a valid blob count gets the exemption.
+        validator.transaction_validation_gas_rules.store(EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::OSAKA),
+        });
+        for count in 0..=2 {
+            let tx = TxEip4844 {
+                chain_id: validator.chain_id(),
+                gas_limit: 15_000,
+                max_fee_per_gas: 1,
+                max_fee_per_blob_gas: 1,
+                blob_versioned_hashes: vec![B256::repeat_byte(1); count],
+                ..Default::default()
+            };
+            let signed = tx.into_signed(Signature::test_signature());
+            let pooled = EthPooledTransaction::new(
+                alloy_consensus::transaction::Recovered::new_unchecked(signed.into(), sender),
+                0,
+            );
+            let error =
+                validator.validate_stateless(TransactionOrigin::External, &pooled).unwrap_err();
+            assert_eq!(
+                PoolError::new(*pooled.hash(), error).is_bad_transaction(),
+                count != 1,
+                "blob count {count}"
+            );
+        }
     }
 
     #[reth_concurrency::test]
@@ -2307,6 +2400,182 @@ mod tests {
         assert!(
             ensure_intrinsic_gas(&eip1559_tx(recipient, sender, 1, 21_000), &amsterdam()).is_ok()
         );
+    }
+
+    #[reth_concurrency::test]
+    fn osaka_head_skips_penalty_for_amsterdam_valid_txs() {
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .build(InMemoryBlobStore::default());
+        let max_gas = evm2::constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM;
+        validator.on_new_head_block(&Header {
+            timestamp: MAINNET
+                .ethereum_fork_activation(EthereumHardfork::Osaka)
+                .as_timestamp()
+                .unwrap(),
+            gas_limit: max_gas + 2,
+            ..Default::default()
+        });
+
+        let osaka = evm2::Version::base(evm2::SpecId::OSAKA).max_initcode_size;
+        let amsterdam = evm2::Version::base(evm2::SpecId::AMSTERDAM).max_initcode_size;
+        for (gas_limit, initcode_len, bad) in [
+            (MAX_TX_GAS_LIMIT_OSAKA + 1, 0, false),
+            (max_gas, 0, false),
+            (max_gas + 1, 0, true),
+            (10_000_000, osaka + 1, false),
+            (10_000_000, amsterdam, false),
+            (10_000_000, amsterdam + 1, true),
+            (21_000, osaka + 1, true), // Too little gas on both forks.
+        ] {
+            let tx = pooled_eip1559_tx(
+                alloy_consensus::TxEip1559 {
+                    chain_id: validator.chain_id(),
+                    gas_limit,
+                    max_fee_per_gas: 1,
+                    to: if initcode_len == 0 { Address::ZERO.into() } else { TxKind::Create },
+                    input: vec![0; initcode_len].into(),
+                    ..Default::default()
+                },
+                Address::repeat_byte(1),
+            );
+            let local = validator.validate_stateless(TransactionOrigin::Local, &tx).unwrap_err();
+            if initcode_len == 0 {
+                assert!(matches!(
+                    local,
+                    InvalidPoolTransactionError::Consensus(
+                        InvalidTransactionError::GasLimitTooHigh
+                    )
+                ));
+            } else {
+                assert!(matches!(local, InvalidPoolTransactionError::ExceedsMaxInitCodeSize(..)));
+            }
+            let error = validator.validate_stateless(TransactionOrigin::External, &tx).unwrap_err();
+            assert_eq!(
+                PoolError::new(*tx.hash(), error).is_bad_transaction(),
+                bad,
+                "gas {gas_limit}, initcode {initcode_len}"
+            );
+        }
+
+        // The adjacent fork does not mask a wrong chain id.
+        let tx = pooled_eip1559_tx(
+            alloy_consensus::TxEip1559 {
+                chain_id: validator.chain_id() + 1,
+                gas_limit: 10_000_000,
+                max_fee_per_gas: 1,
+                to: TxKind::Create,
+                input: vec![0; osaka + 1].into(),
+                ..Default::default()
+            },
+            Address::repeat_byte(1),
+        );
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::External, &tx),
+            Err(InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch))
+        ));
+
+        // Covering Amsterdam's intrinsic cost still exceeds its execution cap.
+        let sender = Address::repeat_byte(1);
+        let mut tx = alloy_consensus::TxEip1559 {
+            chain_id: validator.chain_id(),
+            max_fee_per_gas: 1,
+            to: Address::repeat_byte(2).into(),
+            access_list: AccessList(vec![AccessListItem::default(); 4_011]),
+            ..Default::default()
+        };
+        let amsterdam_rules = EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::AMSTERDAM),
+        };
+        tx.gas_limit = amsterdam_rules.required_gas(sender, &tx);
+        assert!(tx.gas_limit > MAX_TX_GAS_LIMIT_OSAKA);
+        let tx = pooled_eip1559_tx(tx, sender);
+        let error = validator.validate_stateless(TransactionOrigin::External, &tx).unwrap_err();
+        assert!(PoolError::new(*tx.hash(), error).is_bad_transaction());
+    }
+
+    #[test]
+    fn intrinsic_gas_fork_rejections_are_not_bad() {
+        let sender = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let mut calldata = alloy_consensus::TxEip1559 {
+            chain_id: 1,
+            gas_limit: 61_000,
+            max_fee_per_gas: 1,
+            to: recipient.into(),
+            input: vec![1; 1_000].into(),
+            ..Default::default()
+        };
+        for (spec, transaction) in [
+            (evm2::SpecId::OSAKA, eip1559_tx(sender, sender, 1, 15_000)),
+            (evm2::SpecId::AMSTERDAM, pooled_eip1559_tx(calldata.clone(), sender)),
+            (evm2::SpecId::BOGOTA, pooled_eip1559_tx(calldata.clone(), sender)),
+        ] {
+            let rules = EvmTransactionValidationGasRules { version: evm2::Version::new(spec) };
+            let error = ensure_intrinsic_gas(&transaction, &rules).unwrap_err();
+            assert!(matches!(
+                error,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::GasTooLow)
+            ));
+            assert!(!PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        // An access list can fit Osaka's intrinsic cost but exceed Amsterdam's execution cap.
+        let mut access_list = calldata.clone();
+        access_list.access_list = AccessList(vec![AccessListItem::default(); 4_011]);
+        let rules = EvmTransactionValidationGasRules {
+            version: evm2::Version::new(evm2::SpecId::AMSTERDAM),
+        };
+        for (limit, bad) in [(MAX_TX_GAS_LIMIT_OSAKA, false), (MAX_TX_GAS_LIMIT_OSAKA + 1, true)] {
+            access_list.gas_limit = limit;
+            let tx = pooled_eip1559_tx(access_list.clone(), sender);
+            let error = ensure_intrinsic_gas(&tx, &rules).unwrap_err();
+            assert_eq!(PoolError::new(*tx.hash(), error).is_bad_transaction(), bad);
+        }
+
+        // Both sizes fit Osaka's gas floor, but only creation is subject to its initcode limit.
+        let max = evm2::Version::base(evm2::SpecId::OSAKA).max_initcode_size;
+        for (to, len, bad) in [
+            (TxKind::Create, max, false),
+            (TxKind::Create, max + 1, true),
+            (calldata.to, max + 1, false),
+        ] {
+            let tx = alloy_consensus::TxEip1559 {
+                to,
+                input: vec![0; len].into(),
+                gas_limit: 1_000_000,
+                ..calldata.clone()
+            };
+            let tx = pooled_eip1559_tx(tx, sender);
+            let error = ensure_intrinsic_gas(&tx, &rules).unwrap_err();
+            assert_eq!(PoolError::new(*tx.hash(), error).is_bad_transaction(), bad);
+        }
+
+        calldata.gas_limit = 20_999;
+        let transaction = pooled_eip1559_tx(calldata, sender);
+        for spec in [evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM, evm2::SpecId::BOGOTA] {
+            let rules = EvmTransactionValidationGasRules { version: evm2::Version::new(spec) };
+            let error = ensure_intrinsic_gas(&transaction, &rules).unwrap_err();
+            assert!(matches!(error, InvalidPoolTransactionError::IntrinsicGasTooLow));
+            assert!(PoolError::new(*transaction.hash(), error).is_bad_transaction());
+        }
+
+        // A custom initcode limit is not a canonical schedule.
+        let mut custom = evm2::Version::new(evm2::SpecId::OSAKA);
+        custom.max_initcode_size -= 1;
+        assert!(EvmTransactionValidationGasRules { version: custom }
+            .adjacent_fork_rules()
+            .is_none());
+
+        let mut custom = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        custom.gas_params.set(evm2::version::GasId::TxBaseStipend, 30_000);
+        let transaction = eip1559_tx(recipient, sender, 0, 21_000);
+        let error = ensure_intrinsic_gas(
+            &transaction,
+            &EvmTransactionValidationGasRules { version: custom },
+        )
+        .unwrap_err();
+        assert!(matches!(error, InvalidPoolTransactionError::IntrinsicGasTooLow));
+        assert!(PoolError::new(*transaction.hash(), error).is_bad_transaction());
     }
 
     /// EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may

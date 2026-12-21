@@ -275,6 +275,33 @@ impl<T: TransactionOrdering> TxPool<T> {
         affected.into_iter().collect()
     }
 
+    /// The validation prefix bans GASLIMIT, so only block fit changes when the limit falls.
+    fn discard_oversized_frames(
+        &mut self,
+        block_gas_limit: u64,
+    ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        let all = &self.all_transactions;
+        if block_gas_limit < all.block_gas_limit &&
+            let Some(context) = &self.frame_validation_context
+        {
+            let oversized = all
+                .frame_reservations
+                .hashes()
+                .filter(|hash| {
+                    let Some(frame) =
+                        all.by_hash.get(hash).and_then(|tx| tx.transaction.frame_transaction())
+                    else {
+                        return false
+                    };
+                    !FrameGas::calculate(frame, &context.version)
+                        .is_ok_and(|gas| gas.execution.max(gas.state) <= block_gas_limit)
+                })
+                .collect();
+            return self.remove_transactions(oversized)
+        }
+        Vec::new()
+    }
+
     /// Returns all senders in the pool
     pub(crate) fn unique_senders(&self) -> AddressSet {
         self.all_transactions.txs.values().map(|tx| tx.transaction.sender()).collect()
@@ -784,6 +811,8 @@ impl<T: TransactionOrdering> TxPool<T> {
         // Update removed transactions metric
         self.metrics.removed_transactions.increment(removed_txs_count);
 
+        let discarded = self.discard_oversized_frames(block_info.block_gas_limit);
+
         // Update fees internally first without triggering subpool updates based on fee movements
         // This must happen before we update the changed so that all account updates use the new fee
         // values, this way all changed accounts remain unaffected by the fee updates that are
@@ -793,6 +822,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         // Now update accounts with the new fees already set
         let mut outcome = self.update_accounts(changed_senders);
+        outcome.discarded.extend(discarded);
 
         // Apply subpool updates based on fee changes
         // This will record any additional promotions based on fee movements
