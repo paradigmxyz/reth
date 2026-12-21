@@ -566,28 +566,18 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 // would only add access list cost.
                 let inspector = AccessListInspector::new(initial)
                     .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let (inspector, result) = evm
+                let (inspector, _) = evm
                     .transact_with_inspector(&tx_env, inspector)
                     .map_err(Self::Error::from_evm_err)?;
                 let access_list = inspector.into_access_list();
-                let gas_used = result.result.tx_gas_used();
-                if let Err(err) =
-                    Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
-                {
-                    return Ok(AccessListResult {
-                        access_list,
-                        gas_used: U256::from(gas_used),
-                        error: Some(err.to_string()),
-                    });
-                }
 
                 if is_cancelled() {
                     return Err(EthApiError::InternalEthError.into())
                 }
 
+                // The generated list can change gas used on revert or turn an out-of-gas
+                // failure into success. Report both gas and error from the execution with it.
                 tx_env.inner_mut().set_access_list(access_list.clone());
-
-                // Transact again to get the exact gas used with the returned access list.
                 let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
                 let gas_used = result.tx_gas_used();
                 let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
