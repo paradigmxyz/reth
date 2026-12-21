@@ -1379,18 +1379,20 @@ mod tests {
             EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
         );
         let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let live_hash = B256::repeat_byte(0xff);
+        let (live_tx, _live_rx) = oneshot::channel();
+        service.bal_cache.queue(live_hash, live_tx);
+        service.queue_fetch(CacheFetch::Bal(live_hash));
 
-        // Queue cancelled misses up to the sweep length while the only DB slot is busy.
+        // Fill the queue with cancelled misses behind the live one, then trigger a sweep.
         for i in 0..MIN_PENDING_FETCHES_SWEEP_LEN {
             let block_hash = B256::from(U256::from(i));
             service.bal_cache.queue(block_hash, oneshot::channel().0);
             service.queue_fetch(CacheFetch::Bal(block_hash));
         }
-        let (live_tx, _live_rx) = oneshot::channel();
-        service.bal_cache.queue(B256::repeat_byte(0xff), live_tx);
-        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0xff)));
 
-        assert_eq!(service.pending_fetches.len(), 1);
+        assert_eq!(service.pending_fetches.len(), 2);
+        assert!(matches!(service.pending_fetches[0], CacheFetch::Bal(hash) if hash == live_hash));
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]
