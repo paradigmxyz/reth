@@ -654,8 +654,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Other bad transactions are penalized and cached in `bad_imports` to avoid fetching or
     /// importing them again.
     ///
-    /// The pool excludes gas and initcode rejections explained by the adjacent fork.
-    /// Errors that count as bad transactions include
+    /// Errors that count as bad transactions include the following, excluding gas and initcode
+    /// rejections the adjacent fork accepts:
     ///
     /// - intrinsic gas too low
     /// - exceeds gas limit

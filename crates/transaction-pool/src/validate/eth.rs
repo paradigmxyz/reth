@@ -630,21 +630,6 @@ where
                 fits_adjacent_fork(transaction, &self.transaction_validation_gas_rules.load())
         };
 
-        // Check whether the init code size has been exceeded.
-        if self.fork_tracker.is_shanghai_activated() {
-            let max_initcode_size =
-                self.fork_tracker.max_initcode_size.load(std::sync::atomic::Ordering::Relaxed);
-            if let Err(err) = transaction.ensure_max_init_code_size(max_initcode_size) {
-                if fits_peer_fork() {
-                    return Err(InvalidPoolTransactionError::OversizedData {
-                        size: transaction.input().len(),
-                        limit: max_initcode_size,
-                    })
-                }
-                return Err(err)
-            }
-        }
-
         // Checks for gas limit
         let transaction_gas_limit = transaction.gas_limit();
         let (execution_reservation, state_reservation) = transaction.gas_reservations();
@@ -748,6 +733,21 @@ where
                         permitted: max_blob_count,
                     },
                 ))
+            }
+        }
+
+        // Check the init code size after the checks a fork-skew exemption could mask.
+        if self.fork_tracker.is_shanghai_activated() {
+            let max_initcode_size =
+                self.fork_tracker.max_initcode_size.load(std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = transaction.ensure_max_init_code_size(max_initcode_size) {
+                if fits_peer_fork() {
+                    return Err(InvalidPoolTransactionError::OversizedData {
+                        size: transaction.input().len(),
+                        limit: max_initcode_size,
+                    })
+                }
+                return Err(err)
             }
         }
 
@@ -1868,7 +1868,7 @@ fn intrinsic_gas_with_floor<T: EthPoolTransaction>(
     gas.intrinsic_gas.max(gas.floor_gas)
 }
 
-/// Check the gas and initcode limits across Amsterdam only when classifying a rejection.
+/// Whether the transaction fits the gas and initcode limits of the fork adjacent to `rules`.
 fn fits_adjacent_fork<T: EthPoolTransaction>(
     transaction: &T,
     rules: &EvmTransactionValidationGasRules,
@@ -2473,6 +2473,23 @@ mod tests {
                 "gas {gas_limit}, initcode {initcode_len}"
             );
         }
+
+        // Fork skew does not mask a wrong chain id.
+        let tx = pooled_eip1559_tx(
+            alloy_consensus::TxEip1559 {
+                chain_id: validator.chain_id() + 1,
+                gas_limit: 10_000_000,
+                max_fee_per_gas: 1,
+                to: TxKind::Create,
+                input: vec![0; osaka + 1].into(),
+                ..Default::default()
+            },
+            Address::repeat_byte(1),
+        );
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::External, &tx),
+            Err(InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch))
+        ));
     }
 
     #[test]
