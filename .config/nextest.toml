@@ -279,6 +279,7 @@ not (
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::full_blob_frame_broadcast_penalizes_peer_and_preserves_blobless_frame) or
     test(=transactions::tests::fetched_cells_are_checked_with_the_pool_kzg_settings) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
     test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
@@ -288,7 +289,7 @@ not (
     test(=transactions::tests::test_handle_incoming_transactions_hashes) or
     test(=transactions::tests::test_ignored_tx_broadcasts_while_initially_syncing) or
     test(=transactions::tests::test_missing_blob_sidecar_not_cached_as_bad_import) or
-    test(=transactions::tests::test_non_blob_sidecar_error_still_cached_as_bad_import) or
+    test(=transactions::tests::test_bad_import_penalizes_only_bad_transactions) or
     test(=transactions::tests::test_on_get_pooled_transactions_network) or
     test(=transactions::tests::test_partially_tx_response) or
     test(=transactions::tests::test_propagate_full) or

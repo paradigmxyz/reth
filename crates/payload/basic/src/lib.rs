@@ -115,8 +115,8 @@ impl<Client, Builder> BasicPayloadJobGenerator<Client, Builder> {
         self.config.deadline + duration_until_timestamp
     }
 
-    /// Returns the [Instant](reth_concurrency::_async::time::Instant) at which the job should be terminated because it
-    /// is considered timed out.
+    /// Returns the [Instant](reth_concurrency::_async::time::Instant) at which the job should be
+    /// terminated because it is considered timed out.
     #[inline]
     fn job_deadline(&self, unix_timestamp: u64) -> reth_concurrency::_async::time::Instant {
         reth_concurrency::_async::time::Instant::now() + self.max_job_duration(unix_timestamp)

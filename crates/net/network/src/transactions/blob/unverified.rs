@@ -115,11 +115,11 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         if self.body.is_some() {
             return Err(StoreError::Duplicate)
         }
-        // Charging the cells up front means a stored body can always get them. The transaction
-        // size leaves out the sidecar, whose proofs are most of the body.
-        let size = tx.size() +
-            sidecar.size() +
-            hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
+        // The body charge includes its attached sidecar. Reserve room for the separately fetched
+        // cells so a stored body can always receive them.
+        let size = tx
+            .admission_size()
+            .saturating_add(hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
         if size > room {
             return Err(StoreError::NoRoom(size))
         }
@@ -274,10 +274,15 @@ struct CellReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{
+        transaction::{Recovered, TxEip8141WithSidecar},
+        TxEip8141,
+    };
     use alloy_eips::{
         eip4844::{env_settings::EnvKzgSettings, Blob},
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
     };
+    use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_transaction_pool::{
         test_utils::{
             blob_tx_without_blobs, blob_tx_without_blobs_with_settings, custom_kzg_settings,
@@ -288,17 +293,34 @@ mod tests {
     #[reth_concurrency::test]
     fn body_and_cells_are_verified() {
         let (tx, cells) = blob_tx_without_blobs(1);
-        let peer = PeerId::random();
-        let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(peer, tx, usize::MAX, usize::MAX).unwrap();
-        assert!(!unverified.is_ready(BlobCellMask::DATA_COLUMNS));
-        let data = cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap();
-        assert_eq!(unverified.cells(PeerId::random(), BlobCellMask::DATA_COLUMNS, data), Ok(()));
-        assert!(unverified.is_ready(BlobCellMask::DATA_COLUMNS));
-        let (sender, tx) =
-            unverified.verify(BlobCellMask::DATA_COLUMNS, EnvKzgSettings::Default.get()).unwrap();
-        assert_eq!(sender, peer);
-        assert_eq!(tx.blob_cell_availability().unwrap().get(), BlobCellMask::DATA_COLUMNS);
+        let frame = TxEip8141WithSidecar::new(
+            TxEip8141 {
+                blob_versioned_hashes: cells.versioned_hashes().collect(),
+                ..Default::default()
+            },
+            cells.without_blobs(),
+        );
+        let frame = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::from(frame),
+            Default::default(),
+        ));
+        for tx in [tx, frame] {
+            let peer = PeerId::random();
+            let mut unverified = UnverifiedBlobTx::default();
+            unverified.body(peer, tx, usize::MAX, usize::MAX).unwrap();
+            assert!(!unverified.is_ready(BlobCellMask::DATA_COLUMNS));
+            let data = cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap();
+            assert_eq!(
+                unverified.cells(PeerId::random(), BlobCellMask::DATA_COLUMNS, data),
+                Ok(())
+            );
+            assert!(unverified.is_ready(BlobCellMask::DATA_COLUMNS));
+            let (sender, tx) = unverified
+                .verify(BlobCellMask::DATA_COLUMNS, EnvKzgSettings::Default.get())
+                .unwrap();
+            assert_eq!(sender, peer);
+            assert_eq!(tx.blob_cell_availability().unwrap().get(), BlobCellMask::DATA_COLUMNS);
+        }
     }
 
     #[reth_concurrency::test]
@@ -461,10 +483,7 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let mut unverified = UnverifiedBlobTx::default();
         // The body is charged with its data columns' cells up front, so it needs room for both.
-        let size = UnverifiedBlobTx::default()
-            .body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX)
-            .unwrap();
-        assert!(size > BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
+        let size = tx.admission_size() + BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
         assert_eq!(
             unverified.body(PeerId::random(), tx.clone(), size - 1, usize::MAX),
             Err(StoreError::NoRoom(size))
