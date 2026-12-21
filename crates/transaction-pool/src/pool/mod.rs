@@ -2882,7 +2882,25 @@ mod tests {
                         .into(),
                 )
                 .unwrap();
+            // A fitting frame from another sender in the same pool must survive the eviction.
+            let fitting = frame_revalidation_transaction(parent, 100, Address::repeat_byte(2), 0);
+            let fitting_hash = *fitting.hash();
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(fitting, parent)],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+            pool.blob_store
+                .insert(
+                    fitting_hash,
+                    BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::default())
+                        .into(),
+                )
+                .unwrap();
             let retained = pool.get(&hash).unwrap();
+            let retained_fitting = pool.get(&fitting_hash).unwrap();
             block.header.gas_limit = gas_limit;
             let next = reth_primitives_traits::SealedBlock::seal_slow(block);
             pool.on_canonical_state_change(CanonicalStateUpdate {
@@ -2899,6 +2917,11 @@ mod tests {
                 assert!(Arc::ptr_eq(&pooled, &retained), "{case}");
             }
             assert_eq!(pool.blob_store.get(hash).unwrap().is_some(), keep, "{case}");
+            assert!(
+                pool.get(&fitting_hash).is_some_and(|tx| Arc::ptr_eq(&tx, &retained_fitting)),
+                "{case}"
+            );
+            assert!(pool.blob_store.get(fitting_hash).unwrap().is_some(), "{case}");
             assert!(pool.frame_revalidation.lock().snapshot().is_empty(), "{case}");
         }
     }
