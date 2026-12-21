@@ -4258,7 +4258,15 @@ async fn test_number_mismatch_past_range_start_rejects_buffered_block() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let parent = test_harness.block_builder.generate_random_block(1, B256::random());
     let child = test_harness.block_builder.generate_random_block(parent.number + 2, parent.hash());
-    let start = test_harness.block_builder.generate_random_block(child.number + 1, child.hash());
+    // More headers above `child` than the harness's 10-entry invalid header cache holds.
+    let mut descendants: Vec<_> = std::iter::successors(Some(child), |block| {
+        Some(test_harness.block_builder.generate_random_block(block.number + 1, block.hash()))
+    })
+    .take(12)
+    .map(|block| block.sealed_header().clone())
+    .collect();
+    descendants.reverse();
+    let start = &descendants[0];
     let tip = test_harness.block_builder.generate_random_block(start.number + 1, start.hash());
     test_harness.tree.state.buffer.insert_block(tip.clone().into());
 
@@ -4266,7 +4274,7 @@ async fn test_number_mismatch_past_range_start_rejects_buffered_block() {
         .tree
         .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch {
             header: parent.sealed_header().clone(),
-            descendants: vec![start.sealed_header().clone(), child.sealed_header().clone()],
+            descendants,
         }))
         .unwrap();
 

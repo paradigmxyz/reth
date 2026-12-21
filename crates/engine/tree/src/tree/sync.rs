@@ -636,7 +636,9 @@ where
             if self.consensus.validate_header_against_parent(child, &parent).is_err() {
                 let invalid = child.block_with_parent();
                 self.state.invalid_headers.insert(invalid);
-                for header in above {
+                // Insert lowest first so the start header, which the tip resolves to, is evicted
+                // last.
+                for header in above.iter().rev() {
                     self.state.invalid_headers.insert_with_invalid_ancestor(header.hash(), invalid);
                 }
             }
