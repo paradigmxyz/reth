@@ -1083,6 +1083,20 @@ fn compress_frame(
     Ok(Bytes::copy_from_slice(&scratch[..compressed_size + 1]))
 }
 
+/// Returns the largest `RLPx` frame body that carries a `p2p` message whose uncompressed payload
+/// is at most `max_payload_size`: the message id followed by the worst-case snappy encoding of the
+/// payload.
+///
+/// Returns [`usize::MAX`] if snappy cannot compress a payload of `max_payload_size` bytes, which
+/// leaves the limit to the `RLPx` frame header.
+pub fn max_frame_size_for_payload(max_payload_size: usize) -> usize {
+    match snap::raw::max_compress_len(max_payload_size) {
+        // Snappy reports inputs too large to compress with a zero length.
+        0 => usize::MAX,
+        len => len + 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1106,7 @@ mod tests {
     };
     use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
+    use rand::Rng;
     use reth_network_peers::PeerId;
     use test_case::test_case;
     use tokio::net::{TcpListener, TcpStream};
@@ -1760,5 +1775,17 @@ mod tests {
         let pong = P2PMessage::decode(&mut &snappy_pong[..]).unwrap();
         assert!(matches!(pong, P2PMessage::Pong));
         assert_eq!(alloy_rlp::encode(pong), &snappy_pong[..]);
+    }
+
+    #[test]
+    fn max_frame_size_for_payload_fits_incompressible_payload() {
+        let mut payload = vec![0u8; MAX_PAYLOAD_SIZE];
+        rand::rng().fill(&mut payload[..]);
+        let frame = compress_frame(&mut snap::raw::Encoder::new(), &mut Vec::new(), 0x10, &payload)
+            .unwrap();
+        assert!(frame.len() > MAX_PAYLOAD_SIZE);
+        assert!(frame.len() <= max_frame_size_for_payload(MAX_PAYLOAD_SIZE));
+
+        assert_eq!(max_frame_size_for_payload(usize::MAX), usize::MAX);
     }
 }

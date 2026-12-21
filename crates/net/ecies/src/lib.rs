@@ -14,6 +14,7 @@ pub mod stream;
 pub mod util;
 
 mod error;
+pub use algorithm::FrameSizeWidth;
 pub use error::{ECIESError, ECIESErrorImpl};
 
 pub mod codec;

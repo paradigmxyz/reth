@@ -1,7 +1,10 @@
 //! Utilities for serving `eth_simulateV1`
 
 use crate::{
-    error::{api::FromEthApiError, FromEvmError, ToRpcError},
+    error::{
+        api::{FromEthApiError, FromEvmHalt, FromRevert},
+        FromEvmError, ToRpcError,
+    },
     EthApiError,
 };
 use alloy_chains::Chain;
@@ -679,7 +682,7 @@ where
         let gas_used = result.tx_gas_used();
         let max_used_gas = Some(result.total_gas_spent.max(result.floor_gas));
         let call = if let Some(frame) = result.frame.take() {
-            frame_call_result(
+            frame_call_result::<Err>(
                 gas_used,
                 result.total_gas_spent.max(result.floor_gas),
                 frame,
@@ -870,25 +873,49 @@ pub fn ensure_frame_simulation_gas(
     Ok(())
 }
 
-fn frame_call_result(
+fn frame_call_result<Err>(
     gas_used: u64,
     max_used_gas: u64,
     frame: FrameTransactionResult,
     mut map_log: impl FnMut(alloy_primitives::Log) -> alloy_rpc_types_eth::Log,
-) -> SimCallResult {
+) -> SimCallResult
+where
+    Err: std::error::Error + FromRevert + FromEvmHalt<InstrStop>,
+{
     assert_eq!(frame.receipts.len(), frame.outputs.len());
+    assert_eq!(frame.receipts.len(), frame.stops.len());
     let frame_results: Vec<_> = frame
         .receipts
         .into_iter()
         .zip(frame.outputs)
-        .map(|(receipt, output)| FrameCallResult {
-            status: receipt.status,
-            gas_used: receipt.gas_used.execution.saturating_add(receipt.gas_used.state),
-            execution_gas_used: receipt.gas_used.execution,
-            state_gas_used: receipt.gas_used.state,
-            logs: receipt.logs.into_iter().map(&mut map_log).collect(),
-            return_data: output,
-            error: None,
+        .zip(frame.stops)
+        .map(|((receipt, output), stop)| {
+            let error = (receipt.status == FrameStatus::Failure).then(|| {
+                if stop == InstrStop::Revert {
+                    SimulateError {
+                        message: Err::from_revert(output.clone()).to_string(),
+                        code: SIMULATE_REVERT_CODE,
+                        data: Some(output.clone()),
+                    }
+                } else {
+                    // Exceptional halts consume the frame's execution gas, so it stands in for the
+                    // limit.
+                    SimulateError {
+                        message: Err::from_evm_halt(stop, receipt.gas_used.execution).to_string(),
+                        code: SIMULATE_VM_ERROR_CODE,
+                        data: None,
+                    }
+                }
+            });
+            FrameCallResult {
+                status: receipt.status,
+                gas_used: receipt.gas_used.execution.saturating_add(receipt.gas_used.state),
+                execution_gas_used: receipt.gas_used.execution,
+                state_gas_used: receipt.gas_used.state,
+                logs: receipt.logs.into_iter().map(&mut map_log).collect(),
+                return_data: output,
+                error,
+            }
         })
         .collect();
     let failed = frame_results.iter().find(|frame| frame.status != FrameStatus::Success);
@@ -897,17 +924,21 @@ fn frame_call_result(
         .or_else(|| frame_results.last())
         .map(|frame| frame.return_data.clone())
         .unwrap_or_default();
+    // Mirror the first failed frame's error, so a revert keeps code 3 next to its revert data.
+    let error = failed.map(|frame| {
+        frame.error.clone().unwrap_or_else(|| SimulateError {
+            code: SIMULATE_VM_ERROR_CODE,
+            message: "vm execution error: frame failed".into(),
+            data: None,
+        })
+    });
     SimCallResult {
         payer: Some(frame.payer),
         logs: frame_results.iter().flat_map(|frame| frame.logs.iter().cloned()).collect(),
         frame_results: Some(frame_results),
         return_data,
         status,
-        error: (!status).then(|| SimulateError {
-            code: SIMULATE_VM_ERROR_CODE,
-            message: "vm execution error: frame failed".into(),
-            data: None,
-        }),
+        error,
         gas_used,
         max_used_gas: Some(max_used_gas),
     }
@@ -964,12 +995,15 @@ mod tests {
                         logs: vec![],
                     },
                 ],
+                stops: vec![
+                    if successful { InstrStop::Stop } else { InstrStop::Revert },
+                    InstrStop::Stop,
+                ],
                 outputs: vec![first.clone(), last.clone()],
                 ..Default::default()
             };
-            let result = frame_call_result(40, 50, frame, |inner| alloy_rpc_types_eth::Log {
-                inner,
-                ..Default::default()
+            let result = frame_call_result::<EthApiError>(40, 50, frame, |inner| {
+                alloy_rpc_types_eth::Log { inner, ..Default::default() }
             });
             assert_eq!(result.status, successful);
             assert_eq!(result.error.is_none(), successful);
@@ -986,6 +1020,48 @@ mod tests {
             assert_eq!(frames[0].logs.len(), usize::from(successful));
             assert_eq!(frames[1].return_data, Bytes::from_static(&[0xcd]));
         }
+    }
+
+    #[test]
+    fn simulated_frame_failures_report_revert_and_halt_errors() {
+        let revert = Bytes::from_static(&[0xde, 0xad]);
+        let receipt = |status| FrameReceipt {
+            status,
+            gas_used: FrameGasUsed { execution: 21_000, state: 0 },
+            logs: vec![],
+        };
+        let frame = FrameTransactionResult {
+            receipts: vec![
+                receipt(FrameStatus::Success),
+                receipt(FrameStatus::Failure),
+                receipt(FrameStatus::Failure),
+                receipt(FrameStatus::SkippedAtomicBatch),
+            ],
+            stops: vec![InstrStop::Stop, InstrStop::Revert, InstrStop::OutOfGas, InstrStop::Stop],
+            outputs: vec![Bytes::new(), revert.clone(), Bytes::new(), Bytes::new()],
+            ..Default::default()
+        };
+        let result = frame_call_result::<EthApiError>(84_000, 84_000, frame, |inner| {
+            alloy_rpc_types_eth::Log { inner, ..Default::default() }
+        });
+        let errors: Vec<_> =
+            result.frame_results.unwrap().into_iter().map(|frame| frame.error).collect();
+        assert!(errors[0].is_none());
+        let reverted = errors[1].as_ref().unwrap();
+        assert_eq!(reverted.code, SIMULATE_REVERT_CODE);
+        assert!(reverted.message.starts_with("execution reverted"), "{}", reverted.message);
+        assert_eq!(reverted.data, Some(revert.clone()));
+        // The transaction reports the first failed frame's error.
+        let error = result.error.unwrap();
+        assert_eq!(
+            (error.code, error.message, error.data),
+            (reverted.code, reverted.message.clone(), Some(revert))
+        );
+        let halted = errors[2].as_ref().unwrap();
+        assert_eq!(halted.code, SIMULATE_VM_ERROR_CODE);
+        assert_eq!(halted.message, "out of gas: gas required exceeds: 21000");
+        assert_eq!(halted.data, None);
+        assert!(errors[3].is_none());
     }
 
     #[test]

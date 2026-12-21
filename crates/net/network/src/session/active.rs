@@ -1380,6 +1380,7 @@ mod tests {
     use super::*;
     use crate::session::{
         conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
+        SessionMessageConfig,
     };
     use alloy_eips::{
         eip2124::ForkFilter,
@@ -1393,10 +1394,9 @@ mod tests {
         handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
         EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,
         HelloMessageWithProtocols, P2PStream, StatusBuilder, UnauthedEthStream, UnauthedP2PStream,
-        UnifiedStatus, MAX_PAYLOAD_SIZE,
+        UnifiedStatus,
     };
     use reth_eth_wire_types::{
-        message::MAX_MESSAGE_SIZE,
         snap::{
             AccountRangeMessage, BlockAccessListsMessage, GetAccountRangeMessage,
             GetBlockAccessListsMessage,
@@ -1481,8 +1481,7 @@ mod tests {
 
             reth_concurrency::_async::task::spawn(start_pending_incoming_session(
                 Arc::new(EthHandshake::default()),
-                MAX_MESSAGE_SIZE,
-                MAX_PAYLOAD_SIZE,
+                SessionMessageConfig::default(),
                 disconnect_rx,
                 session_id,
                 stream,

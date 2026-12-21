@@ -1136,6 +1136,39 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn fill_frame_transaction_fills_limits_with_zero_contract_proof() {
+        let sender = Address::repeat_byte(0x11);
+        let verifier = Address::repeat_byte(0x22);
+        let api = mock_frame_eth_api(AddressMap::from_iter([
+            (sender, ExtendedAccount::new(0, U256::MAX).with_bytecode(bytes!("60035f5faa00"))),
+            (verifier, ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("00"))),
+        ]));
+        let request = |proof: u8| {
+            // The claim layout is shared with the protocol verifier fixture.
+            let data = proof_frame(sender, &[proof; 65]).data;
+            serde_json::from_value::<TransactionRequest>(serde_json::json!({
+                "type":"0x6", "from":sender,
+                "frames":[
+                    {"mode":"0x3", "target":verifier, "data":data},
+                    {"mode":"0x1", "flags":"0x3", "data":"0x"}
+                ]
+            }))
+            .unwrap()
+        };
+        let filled = api.fill_transaction(request(0)).await.unwrap();
+        let frames = &filled.tx.frame_transaction().unwrap().frames;
+        assert_eq!(frames[0].data.len(), 64 + 65);
+        assert!(frames[0].data[64..].iter().all(|byte| *byte == 0));
+        assert!(frames[0].limits.execution > 0);
+        assert!(frames[1].limits.execution > 0);
+        // A non-zero contract proof is treated as signed, so its limits must be supplied.
+        assert_eq!(
+            api.fill_transaction(request(1)).await.unwrap_err().to_string(),
+            "signed frame transactions must include their sender, nonce, chainId, frames, and fees before filling"
+        );
+    }
+
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_does_not_replace_explicit_zero_execution() {
         let address = Address::random();
         let api = mock_frame_eth_api(AddressMap::from_iter([(
