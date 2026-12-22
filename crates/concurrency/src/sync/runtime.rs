@@ -1,7 +1,7 @@
 //! Explicit entry point for a blocking workload.
 
 #[cfg(all(feature = "fuzz", dst))]
-use super::deterministic;
+use super::deterministic::{self, Scheduling};
 
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
@@ -11,7 +11,7 @@ use super::deterministic;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Runtime {
     #[cfg(all(feature = "fuzz", dst))]
-    seed: Option<u64>,
+    scheduling: Scheduling,
 }
 
 impl Runtime {
@@ -19,7 +19,7 @@ impl Runtime {
     pub const fn new() -> Self {
         Self {
             #[cfg(all(feature = "fuzz", dst))]
-            seed: None,
+            scheduling: Scheduling::RoundRobin,
         }
     }
 
@@ -29,7 +29,18 @@ impl Runtime {
     /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.
     #[cfg(all(feature = "fuzz", dst))]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { seed: Some(seed) }
+        Self { scheduling: Scheduling::Random(seed) }
+    }
+
+    /// Schedules simulated threads and async tasks by seeded random priorities.
+    ///
+    /// A task runs until it blocks, yields, or is demoted at a random point. This reaches races
+    /// that need one task to pause while others make a lot of progress, which [`Self::with_seed`]
+    /// rarely produces. Replays like [`Self::with_seed`]. A task that spins without yielding can
+    /// run forever.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub const fn with_priority_seed(seed: u64) -> Self {
+        Self { scheduling: Scheduling::Priority(seed) }
     }
 
     /// Arms a one-shot crash in the current simulation, shared by all threads and async tasks.
@@ -80,7 +91,7 @@ impl Runtime {
         }
         #[cfg(all(feature = "fuzz", dst))]
         {
-            deterministic::run(self.seed, work)
+            deterministic::run(self.scheduling, work)
         }
     }
 

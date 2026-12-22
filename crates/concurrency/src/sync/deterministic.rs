@@ -254,6 +254,62 @@ impl Scheduler for ClockScheduler {
     }
 }
 
+/// Runs the highest-priority task, demoting the running one at random points.
+///
+/// Uniform choices let a short task finish long before a longer one reaches a late race window.
+/// Here one demotion is enough to run other tasks to completion inside that window. Shuttle's PCT
+/// scheduler needs earlier executions to place its demotions, while a [`Runtime`] has only one.
+///
+/// [`Runtime`]: crate::sync::Runtime
+struct PriorityScheduler {
+    random: RandomScheduler,
+    priorities: HashMap<usize, u64>,
+    // The next demoted task goes below every other one.
+    lowest: u64,
+    // Mean number of contended choices between demotions.
+    interval: u64,
+}
+
+impl PriorityScheduler {
+    fn new(seed: u64) -> Self {
+        let mut random = RandomScheduler::new_from_seed(seed, 1);
+        let interval = 4 << (random.next_u64() % 8);
+        Self { random, priorities: HashMap::default(), lowest: 1 << 63, interval }
+    }
+}
+
+impl Scheduler for PriorityScheduler {
+    fn new_execution(&mut self) -> Option<Schedule> {
+        self.random.new_execution()
+    }
+
+    fn next_task(
+        &mut self,
+        tasks: &[&Task],
+        current: Option<TaskId>,
+        yielding: bool,
+    ) -> Option<TaskId> {
+        for task in tasks {
+            self.priorities
+                .entry(task.id().into())
+                .or_insert_with(|| self.random.next_u64() | 1 << 63);
+        }
+        // A task that yields waits for another one, so it must not keep running.
+        if tasks.len() > 1 &&
+            let Some(current) = current &&
+            (yielding || self.random.next_u64().is_multiple_of(self.interval))
+        {
+            self.lowest -= 1;
+            self.priorities.insert(current.into(), self.lowest);
+        }
+        tasks.iter().map(|task| task.id()).max_by_key(|id| self.priorities[&usize::from(*id)])
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.random.next_u64()
+    }
+}
+
 struct ResetClock;
 
 impl Drop for ResetClock {
@@ -266,7 +322,16 @@ pub(crate) fn now() -> i128 {
     with_clock(|clock| clock.now)
 }
 
-pub(crate) fn run<F, T>(seed: Option<u64>, work: F) -> T
+/// How a simulation picks the next task.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Scheduling {
+    #[default]
+    RoundRobin,
+    Random(u64),
+    Priority(u64),
+}
+
+pub(crate) fn run<F, T>(scheduling: Scheduling, work: F) -> T
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -281,9 +346,10 @@ where
     let result = Arc::new(Mutex::new(None));
     let output = result.clone();
     let scheduler = ClockScheduler {
-        scheduler: match seed {
-            Some(seed) => Box::new(RandomScheduler::new_from_seed(seed, 1)),
-            None => Box::new(RoundRobinScheduler::new(1)),
+        scheduler: match scheduling {
+            Scheduling::RoundRobin => Box::new(RoundRobinScheduler::new(1)),
+            Scheduling::Random(seed) => Box::new(RandomScheduler::new_from_seed(seed, 1)),
+            Scheduling::Priority(seed) => Box::new(PriorityScheduler::new(seed)),
         },
         clock,
     };

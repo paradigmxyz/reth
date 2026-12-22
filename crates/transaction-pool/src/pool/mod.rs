@@ -1910,6 +1910,58 @@ mod tests {
         nonces
     }
 
+    // Returns a blob transaction and the cells in `mask` that a sampler keeps of it.
+    fn sampled_blob_transaction(
+        mask: BlobCellMask,
+    ) -> (EthPooledTransaction, BlobTransactionCellSidecar) {
+        let cells = BlobTransactionCellSidecar::new(
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+            vec![Cell::repeat_byte(4); mask.count()],
+            mask,
+        )
+        .unwrap();
+        let body = TxEip4844 {
+            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let tx = TxEip4844WithSidecar { tx: body, sidecar: cells.without_blobs().into() }
+            .into_signed(Signature::test_signature());
+        let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::Eip4844(tx),
+            Address::ZERO,
+        ));
+        (tx, cells)
+    }
+
+    // Admits `tx` with the sidecar its validation kept.
+    fn add_sampled_transaction<S: BlobStore>(
+        pool: &PoolInner<
+            OkValidator<EthPooledTransaction>,
+            CoinbaseTipOrdering<EthPooledTransaction>,
+            S,
+        >,
+        tx: &EthPooledTransaction,
+        sidecar: PooledBlobSidecar,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        let mut tx = tx.clone();
+        assert!(tx.set_blob_sidecar(sidecar.clone()));
+        pool.add_transactions(
+            TransactionOrigin::External,
+            [TransactionValidationOutcome::Valid {
+                balance: *tx.cost(),
+                state_nonce: 0,
+                bytecode_hash: None,
+                transaction: ValidTransaction::ValidWithSidecar { transaction: tx, sidecar },
+                propagate: true,
+                authorities: None,
+            }],
+        )
+        .pop()
+        .unwrap()
+    }
+
     #[reth_concurrency::test]
     async fn all_transactions_by_sender_across_reclassification() {
         let pool = testing_pool();
@@ -2251,24 +2303,7 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sampled_blob_tx_stores_only_its_cells() {
         let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
-        let cells = BlobTransactionCellSidecar::new(
-            vec![Bytes48::repeat_byte(2)],
-            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
-            vec![Cell::repeat_byte(4); mask.count()],
-            mask,
-        )
-        .unwrap();
-        let body = TxEip4844 {
-            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
-            blob_versioned_hashes: cells.versioned_hashes().collect(),
-            ..Default::default()
-        };
-        let tx = TxEip4844WithSidecar { tx: body, sidecar: cells.without_blobs().into() }
-            .into_signed(Signature::test_signature());
-        let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
-            PooledTransactionVariant::Eip4844(tx),
-            Address::ZERO,
-        ));
+        let (tx, cells) = sampled_blob_transaction(mask);
         let hash = *tx.hash();
         for fail_write in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -2284,26 +2319,7 @@ mod tests {
                 PoolConfig::default(),
             );
             let mut sidecars = pool.add_blob_sidecar_listener();
-            let add = |sidecar: PooledBlobSidecar| {
-                let mut tx = tx.clone();
-                assert!(tx.set_blob_sidecar(sidecar.clone()));
-                pool.add_transactions(
-                    TransactionOrigin::External,
-                    [TransactionValidationOutcome::Valid {
-                        balance: *tx.cost(),
-                        state_nonce: 0,
-                        bytecode_hash: None,
-                        transaction: ValidTransaction::ValidWithSidecar {
-                            transaction: tx,
-                            sidecar,
-                        },
-                        propagate: true,
-                        authorities: None,
-                    }],
-                )
-                .pop()
-                .unwrap()
-            };
+            let add = |sidecar| add_sampled_transaction(&pool, &tx, sidecar);
             let sample = PooledBlobSidecar::from_cells(cells.clone());
             assert_eq!(add(sample.clone()).unwrap().hash, hash);
             let pooled = pool.get(&hash).unwrap();
@@ -2365,6 +2381,46 @@ mod tests {
             pool.insert_blob(hash, sample);
             assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);
+        }
+    }
+
+    // The first admission may still be writing its sample when the tx is removed and re-admitted.
+    // One or two seeds in a thousand pause it where dropping the pool lock would lose the sample.
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn readmitted_blob_tx_keeps_its_sample() {
+        for seed in 0..5_000 {
+            reth_concurrency::sync::Runtime::with_priority_seed(seed).run(move || {
+                let (tx, cells) = sampled_blob_transaction(BlobCellMask::from_bits(0b11));
+                let hash = *tx.hash();
+                let pool = Arc::new(PoolInner::new(
+                    OkValidator::default(),
+                    CoinbaseTipOrdering::default(),
+                    InMemoryBlobStore::default(),
+                    PoolConfig::default(),
+                ));
+                let first = reth_concurrency::sync::thread::spawn({
+                    let (pool, tx, cells) = (pool.clone(), tx.clone(), cells.clone());
+                    move || {
+                        let _ = add_sampled_transaction(
+                            &pool,
+                            &tx,
+                            PooledBlobSidecar::from_cells(cells),
+                        );
+                    }
+                });
+                pool.remove_transactions(vec![hash]);
+                let _ = add_sampled_transaction(&pool, &tx, PooledBlobSidecar::from_cells(cells));
+                first.join().unwrap();
+
+                let pooled = pool.get(&hash).unwrap();
+                let stored = pool.blob_store().get_cell_sidecar(hash).unwrap();
+                assert_eq!(
+                    stored.map(|cells| cells.mask()),
+                    Some(pooled.transaction.blob_cell_availability().unwrap().get()),
+                    "seed {seed}"
+                );
+            });
         }
     }
 
