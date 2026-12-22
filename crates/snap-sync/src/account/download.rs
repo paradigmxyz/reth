@@ -45,6 +45,11 @@ impl<C, F> AccountRangeDownload<C, F> {
     pub const fn coverage(&self) -> Option<AccountCoverage> {
         self.coverage
     }
+
+    /// Returns how many transactions this download committed.
+    pub(crate) const fn commits(&self) -> u64 {
+        self.context.commits()
+    }
 }
 
 impl<C, F> AccountRangeDownload<C, F>

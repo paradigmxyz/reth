@@ -52,6 +52,11 @@ impl<C, F> BytecodeDownload<C, F> {
         self.context.set_commit_lock(lock);
         self
     }
+
+    /// Returns how many transactions this download committed.
+    pub(crate) const fn commits(&self) -> u64 {
+        self.context.commits()
+    }
 }
 
 impl<C, F> BytecodeDownload<C, F>
