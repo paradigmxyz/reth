@@ -169,13 +169,12 @@ impl<'a> ParamsSequence<'a> {
                 self.0 = "";
                 return None;
             }
-            '[' => {
-                json = json[1..].trim_start();
-                if json.starts_with(']') {
-                    return None;
-                }
+            '[' if json[1..].trim_start().starts_with(']') => {
+                self.0 = "";
+                return None;
             }
-            ',' => json = &json[1..],
+            // Whitespace before the value stays, since decode errors contain its position.
+            '[' | ',' => json = &json[1..],
             found => {
                 let errmsg =
                     format!("Invalid params. Expected one of '[', ']' or ',' but found {found:?}");
@@ -737,6 +736,11 @@ mod test {
         let params = Params::new(Some(r#"   []		"#));
         let mut seq = params.sequence();
         assert!(seq.optional_next::<&str>().unwrap().is_none());
+
+        let params = Params::new(Some("[ ]"));
+        let mut seq = params.sequence();
+        assert!(seq.optional_next::<&str>().unwrap().is_none());
+        assert_eq!(seq.0, "", "whitespace would be scanned again for every optional parameter");
 
         let params = Params::new(Some(r#"{}"#));
         let mut seq = params.sequence();

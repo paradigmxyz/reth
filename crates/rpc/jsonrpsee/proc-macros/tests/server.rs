@@ -128,6 +128,10 @@ async fn rejects_invalid_params() {
         call(&module, "test_add", Some(r#"["one"]"#)).await,
         invalid_params(r#"invalid type: string \"one\", expected u64 at line 1 column 5"#)
     );
+    assert_eq!(
+        call(&module, "test_add", Some("[\n \"one\"]")).await,
+        invalid_params(r#"invalid type: string \"one\", expected u64 at line 2 column 6"#)
+    );
 
     // Parameters are positional, so objects are rejected even if every parameter is optional.
     assert_eq!(
