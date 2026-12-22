@@ -983,7 +983,7 @@ pub enum SessionEvent<N: NetworkPrimitives> {
 pub enum PendingSessionHandshakeError {
     /// The pending session failed due to an error while establishing the `eth` stream
     #[error(transparent)]
-    Eth(EthStreamError),
+    Eth(#[from] EthStreamError),
     /// The pending session failed due to an error while establishing the ECIES stream
     #[error(transparent)]
     Ecies(ECIESError),
@@ -1277,10 +1277,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     let authenticated_peer_id = stream.inner().remote_id();
 
     // conduct the p2p rlpx handshake and return the rlpx authenticated stream
-    let (mut p2p_stream, their_hello) = stream
-        .handshake(hello)
-        .await
-        .map_err(|err| PendingSessionHandshakeError::Eth(err.into()))?;
+    let (mut p2p_stream, their_hello) =
+        stream.handshake(hello).await.map_err(EthStreamError::from)?;
 
     // The ECIES handshake proved possession of this key, so it is the only trustworthy identity of
     // the connection. Everything the peer states in `Hello` is unauthenticated.
@@ -1318,10 +1316,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     }
 
     // Ensure we negotiated mandatory eth protocol
-    let eth_version = p2p_stream
-        .shared_capabilities()
-        .eth_version()
-        .map_err(|err| PendingSessionHandshakeError::Eth(err.into()))?;
+    let eth_version =
+        p2p_stream.shared_capabilities().eth_version().map_err(EthStreamError::from)?;
 
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
@@ -1333,8 +1329,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         // perform the eth protocol handshake
         let their_status = handshake
             .handshake(&mut p2p_stream, status, fork_filter.clone(), HANDSHAKE_TIMEOUT)
-            .await
-            .map_err(PendingSessionHandshakeError::Eth)?;
+            .await?;
         let eth_stream =
             EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
         (eth_stream.into(), their_status)
@@ -1351,8 +1346,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             handshake,
             eth_max_message_size,
         )
-        .await
-        .map_err(PendingSessionHandshakeError::Eth)?;
+        .await?;
         (stream.into(), their_status)
     } else {
         let mut multiplex_stream = RlpxProtocolMultiplexer::new(p2p_stream);
@@ -1385,8 +1379,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
 
         let (multiplex_stream, their_status) = multiplex_stream
             .into_eth_satellite_stream(status, fork_filter, handshake, eth_max_message_size)
-            .await
-            .map_err(PendingSessionHandshakeError::Eth)?;
+            .await?;
         protocol_start.send_replace(true);
 
         (multiplex_stream.into(), their_status)
