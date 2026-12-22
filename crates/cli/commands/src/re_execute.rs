@@ -92,6 +92,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
         let Environment { provider_factory, .. } = self.env.init::<N>(AccessRights::RO, runtime)?;
 
         let components = components(provider_factory.chain_spec());
+        components.configure_re_execution(&provider_factory)?;
 
         let min_block = self.from;
         let best_block = DatabaseProviderFactory::database_provider_ro(&provider_factory)?

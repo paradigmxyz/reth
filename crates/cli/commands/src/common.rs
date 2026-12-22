@@ -366,6 +366,14 @@ pub trait CliNodeComponents<N: CliNodeTypes>: Send + Sync + 'static {
     fn evm_config(&self) -> &EvmFor<N>;
     /// Returns the consensus implementation.
     fn consensus(&self) -> &ConsensusFor<N>;
+
+    /// Initializes execution state that must be loaded from the canonical provider for replay.
+    fn configure_re_execution(
+        &self,
+        _: &ProviderFactory<NodeTypesWithDBAdapter<N, DatabaseEnv>>,
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
 }
 
 impl<N: CliNodeTypes> CliNodeComponents<N> for (EvmFor<N>, ConsensusFor<N>) {
