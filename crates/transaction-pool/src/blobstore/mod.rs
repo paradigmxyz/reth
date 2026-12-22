@@ -787,8 +787,8 @@ mod tests {
     use crate::blobstore::cells::tests::{fixture, subset};
     use alloy_eips::{eip4844::Blob, eip7594::CELLS_PER_EXT_BLOB};
 
-    // Checks that `store` serves parity columns as alloy computes them, from the cells validation
-    // kept if it has them in `computed`. Without them, nothing is cached.
+    // Checks that `store` serves parity columns from the cells validation kept, and without them
+    // as alloy computes them, caching nothing.
     pub(super) fn assert_serves_parity_cells(store: &impl BlobStore, computed: &ComputedCells) {
         let (full, all) = fixture();
         let cell_mask = BlobCellMask::from_bits(1 | 1 << 100 | 1 << 127);
@@ -798,16 +798,20 @@ mod tests {
         for (idx, found) in full.match_versioned_hashes_cells(&request, cell_mask).unwrap() {
             expected[idx] = Some(found);
         }
-        let plain = B256::random();
-        store.insert(plain, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
-        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
-        assert!(!computed.cache.lock().cells.contains(&plain));
+
+        // Altered cells, which only the cache can return.
+        let alter = |cell: &mut Cell| cell[0] ^= 0xff;
+        let mut kept = all.cells().to_vec();
+        kept.iter_mut().for_each(alter);
+        let mut altered = expected.clone();
+        altered.iter_mut().flatten().flat_map(|f| &mut f.blob_cells).flatten().for_each(alter);
 
         let tx = B256::random();
-        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
-        store.insert(tx, pooled).unwrap();
-        assert!(computed.cache.lock().cells.contains(&tx));
+        store.insert(tx, PooledBlobSidecar::with_computed_cells(full.clone(), kept)).unwrap();
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), altered);
+        computed.remove(&tx);
         assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
+        assert!(!computed.cache.lock().cells.contains(&tx));
     }
 
     // A store with the sizes it counts for a cell sidecar and for the full sidecar.

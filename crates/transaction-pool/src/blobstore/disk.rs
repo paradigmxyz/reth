@@ -1716,6 +1716,8 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
 
         assert_serves_parity_cells(&store, &store.inner.computed);
+        let (uncached, _dir) = tmp_uncached_store();
+        assert_serves_parity_cells(&uncached, &uncached.inner.computed);
     }
 
     #[reth_concurrency::test]
