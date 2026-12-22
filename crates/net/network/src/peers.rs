@@ -894,9 +894,12 @@ impl PeersManager {
             if let Entry::Occupied(mut entry) = self.peers.entry(*peer_id) {
                 self.connection_info.decr_state(entry.get().state);
                 // Trusted peers are always kept. Static peers are kept only if they had an active
-                // session, since a failed handshake means they are incompatible.
+                // session, since a failed handshake means they are incompatible, and weren't
+                // already removed.
                 if entry.get().is_trusted() ||
-                    (entry.get().is_static() && reputation_change.is_dropped())
+                    (entry.get().is_static() &&
+                        reputation_change.is_dropped() &&
+                        !entry.get().is_temporary())
                 {
                     let peer = entry.get_mut();
                     peer.state = PeerConnectionState::Idle;
@@ -2386,13 +2389,18 @@ mod tests {
         assert!(!peers.ban_list.is_banned_peer(&peer));
 
         // A fatal error bans it but keeps it in the peer set.
-        peers.on_active_session_dropped(
-            &socket_addr,
-            &peer,
-            &EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(0x80)),
-        );
+        let fatal =
+            EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(0x80));
+        peers.on_active_session_dropped(&socket_addr, &peer, &fatal);
         assert!(peers.peers.contains_key(&peer));
         assert!(peers.ban_list.is_banned_peer(&peer));
+
+        // Once removed, it isn't kept when its session ends on a fatal error.
+        peers.on_active_outgoing_established(peer);
+        peers.remove_peer(peer);
+        assert!(peers.peers.contains_key(&peer));
+        peers.on_active_session_dropped(&socket_addr, &peer, &fatal);
+        assert!(!peers.peers.contains_key(&peer));
     }
 
     #[reth_concurrency::test]
