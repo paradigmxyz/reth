@@ -8,8 +8,8 @@ use crate::{
     },
     metrics::TxPoolValidationMetrics,
     traits::TransactionOrigin,
-    validate::ValidTransaction,
-    Address, EthBlobTransactionSidecar, EthPoolTransaction, LocalTransactionConfig,
+    validate::{Authority, ValidTransaction},
+    EthBlobTransactionSidecar, EthPoolTransaction, LocalTransactionConfig,
     TransactionValidationOutcome, TransactionValidationTaskExecutor, TransactionValidator,
 };
 
@@ -909,13 +909,16 @@ where
     }
 
     /// Returns recovered authorities from authorizations for this chain or all chains.
-    fn recover_authorities(&self, transaction: &Tx) -> std::option::Option<Vec<Address>> {
+    fn recover_authorities(&self, transaction: &Tx) -> std::option::Option<Vec<Authority>> {
         transaction.authorization_list().map(|auths| {
             let chain_id = U256::from(self.chain_id());
             auths
                 .iter()
                 .filter(|auth| auth.chain_id().is_zero() || auth.chain_id() == &chain_id)
-                .flat_map(|auth| auth.recover_authority())
+                .flat_map(|auth| {
+                    auth.recover_authority()
+                        .map(|account| Authority { account, nonce: auth.nonce() })
+                })
                 .collect()
         })
     }
@@ -1642,7 +1645,8 @@ mod tests {
         error::PoolErrorKind,
         test_utils::TransactionBuilder,
         traits::PoolTransaction,
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        ChangedAccount, CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        TransactionPoolExt,
     };
     use alloy_consensus::{
         Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar,
@@ -1939,15 +1943,18 @@ mod tests {
     fn only_recovers_authorities_for_matching_chain_id() {
         let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .build(InMemoryBlobStore::default());
-        let auth = |chain_id, address| {
-            Authorization { chain_id, address, nonce: 0 }.into_signed(Signature::test_signature())
+        let auth = |chain_id, nonce| {
+            Authorization { chain_id, address: Address::ZERO, nonce }
+                .into_signed(Signature::test_signature())
         };
-        let universal = auth(U256::ZERO, Address::repeat_byte(1));
-        let local = auth(U256::from(validator.chain_id()), Address::repeat_byte(2));
-        let foreign = auth(U256::from(validator.chain_id() + 1), Address::repeat_byte(3));
-        let oversized = auth(U256::from(u64::MAX) + U256::from(1), Address::repeat_byte(4));
-        let expected =
-            vec![universal.recover_authority().unwrap(), local.recover_authority().unwrap()];
+        let universal = auth(U256::ZERO, 1);
+        let local = auth(U256::from(validator.chain_id()), 2);
+        let foreign = auth(U256::from(validator.chain_id() + 1), 3);
+        let oversized = auth(U256::from(u64::MAX) + U256::from(1), 4);
+        let expected = vec![
+            Authority { account: universal.recover_authority().unwrap(), nonce: 1 },
+            Authority { account: local.recover_authority().unwrap(), nonce: 2 },
+        ];
         let tx = alloy_consensus::TxEip7702 {
             chain_id: validator.chain_id(),
             authorization_list: vec![universal, foreign, local, oversized],
@@ -1963,6 +1970,90 @@ mod tests {
         );
 
         assert_eq!(validator.recover_authorities(&transaction), Some(expected));
+    }
+
+    #[reth_concurrency::test]
+    async fn spent_authorization_does_not_limit_authority() {
+        let gas_limit = 100_000;
+        let max_fee_per_gas = 10_000_000_000;
+        let authority_tx = |authority, nonce| {
+            let tx = alloy_consensus::TxEip1559 {
+                chain_id: 1,
+                nonce,
+                gas_limit,
+                max_fee_per_gas,
+                to: Address::ZERO.into(),
+                ..Default::default()
+            };
+            pooled_eip1559_tx(tx, authority)
+        };
+
+        // The authority's nonce starts at 1, so the authorization is spent either before or after
+        // its transaction is pooled.
+        for auth_nonce in [0, 1] {
+            let auth =
+                Authorization { chain_id: U256::ONE, address: Address::ZERO, nonce: auth_nonce }
+                    .into_signed(Signature::test_signature());
+            let authority = auth.recover_authority().unwrap();
+            let sponsor = Address::repeat_byte(1);
+            let provider = mock_provider();
+            provider.add_account(authority, ExtendedAccount::new(1, U256::MAX));
+            provider.add_account(sponsor, ExtendedAccount::new(0, U256::MAX));
+            let blob_store = InMemoryBlobStore::default();
+            let validator =
+                EthTransactionValidatorBuilder::new(provider.clone(), test_evm_config())
+                    .set_prague(true)
+                    .build(blob_store.clone());
+            let pool = Pool::new(
+                validator,
+                CoinbaseTipOrdering::default(),
+                blob_store,
+                Default::default(),
+            );
+
+            // Never executes because of its nonce gap.
+            let carrier = alloy_consensus::TxEip7702 {
+                chain_id: 1,
+                nonce: 1,
+                gas_limit,
+                max_fee_per_gas,
+                authorization_list: vec![auth],
+                ..Default::default()
+            };
+            let carrier = reth_ethereum_primitives::TransactionSigned::new_unhashed(
+                carrier.into(),
+                Signature::test_signature(),
+            );
+            let carrier =
+                EthPooledTransaction::new(Recovered::new_unchecked(carrier, sponsor), 200);
+            pool.add_external_transaction(carrier).await.unwrap();
+
+            let mut next_nonce = 1;
+            if auth_nonce == 1 {
+                pool.add_external_transaction(authority_tx(authority, 1)).await.unwrap();
+                let err =
+                    pool.add_external_transaction(authority_tx(authority, 2)).await.unwrap_err();
+                assert!(matches!(
+                    err.kind,
+                    PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(
+                        Eip7702PoolTransactionError::InflightTxLimitReached
+                    ))
+                ));
+
+                next_nonce = 2;
+                provider.add_account(authority, ExtendedAccount::new(next_nonce, U256::MAX));
+                pool.update_accounts(vec![ChangedAccount {
+                    address: authority,
+                    nonce: next_nonce,
+                    balance: U256::MAX,
+                }]);
+            }
+
+            for nonce in next_nonce..next_nonce + 3 {
+                pool.add_external_transaction(authority_tx(authority, nonce)).await.unwrap();
+            }
+            assert_eq!(pool.get_pending_transactions_by_sender(authority).len(), 3);
+        }
     }
 
     // <https://github.com/paradigmxyz/reth/issues/8550>

@@ -83,7 +83,7 @@ use crate::{
         AllPoolTransactions, BestTransactionsAttributes, BlockInfo, GetPooledTransactionLimit,
         NewBlobSidecar, PoolSize, PoolTransaction, PropagatedTransactions, TransactionOrigin,
     },
-    validate::{TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction},
+    validate::{Authority, TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction},
     CanonicalStateUpdate, EthPoolTransaction, PoolConfig, TransactionOrdering,
     TransactionValidator,
 };
@@ -661,7 +661,13 @@ where
                     propagate,
                     timestamp,
                     origin,
-                    authority_ids: authorities.map(|auths| self.get_sender_ids(auths)),
+                    authority_ids: authorities.map(|auths| {
+                        self.get_sender_ids(auths.iter().map(|auth| auth.account))
+                            .into_iter()
+                            .zip(auths)
+                            .map(|(account, auth)| Authority { account, nonce: auth.nonce })
+                            .collect()
+                    }),
                 };
 
                 let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
@@ -2222,7 +2228,7 @@ mod tests {
                 bytecode_hash: None,
                 transaction: ValidTransaction::Valid(tx),
                 propagate: true,
-                authorities: Some(vec![auth]),
+                authorities: Some(vec![Authority { account: auth, nonce: 0 }]),
             }],
         );
 
