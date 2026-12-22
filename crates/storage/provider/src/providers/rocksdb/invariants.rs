@@ -6,6 +6,7 @@
 
 use super::RocksDBProvider;
 use crate::StaticFileProviderFactory;
+use alloy_genesis::Genesis;
 use alloy_primitives::{
     map::{AddressSet, HashSet},
     BlockNumber,
@@ -42,6 +43,7 @@ impl RocksDBProvider {
     ///
     /// For `StoragesHistory` and `AccountsHistory`:
     /// - Uses changesets to heal stale entries when static file tip > checkpoint.
+    /// - Restores missing genesis entries when static file tip and checkpoint are both 0.
     ///
     /// # Requirements
     ///
@@ -258,6 +260,7 @@ impl RocksDBProvider {
     /// Heals the `StoragesHistory` table by removing stale entries.
     ///
     /// Returns an unwind target if static file tip is behind checkpoint (cannot heal).
+    /// If the checkpoint and the tip are both 0, restores missing genesis entries.
     /// Otherwise iterates changesets in batches to identify and unwind affected keys.
     fn heal_storages_history<Provider>(
         &self,
@@ -294,6 +297,10 @@ impl RocksDBProvider {
         }
 
         if sf_tip == checkpoint {
+            // An interrupted stage drop can leave the index cleared without its genesis entries.
+            if checkpoint == 0 && self.first::<tables::StoragesHistory>()?.is_none() {
+                self.insert_genesis_storages_history(provider.chain_spec().genesis())?;
+            }
             return Ok(None);
         }
 
@@ -305,19 +312,7 @@ impl RocksDBProvider {
             );
             self.clear::<tables::StoragesHistory>()?;
 
-            let chain_spec = provider.chain_spec();
-            let genesis = chain_spec.genesis();
-            let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-            for (addr, account) in &genesis.alloc {
-                if let Some(storage) = &account.storage {
-                    for key in storage.keys() {
-                        self.put::<tables::StoragesHistory>(
-                            StorageShardedKey::last(*addr, *key),
-                            &list,
-                        )?;
-                    }
-                }
-            }
+            self.insert_genesis_storages_history(provider.chain_spec().genesis())?;
 
             return Ok(None);
         }
@@ -371,6 +366,7 @@ impl RocksDBProvider {
     /// Heals the `AccountsHistory` table by removing stale entries.
     ///
     /// Returns an unwind target if static file tip is behind checkpoint (cannot heal).
+    /// If the checkpoint and the tip are both 0, restores missing genesis entries.
     /// Otherwise iterates changesets in batches to identify and unwind affected keys.
     fn heal_accounts_history<Provider>(
         &self,
@@ -407,6 +403,10 @@ impl RocksDBProvider {
         }
 
         if sf_tip == checkpoint {
+            // An interrupted stage drop can leave the index cleared without its genesis entries.
+            if checkpoint == 0 && self.first::<tables::AccountsHistory>()?.is_none() {
+                self.insert_genesis_accounts_history(provider.chain_spec().genesis())?;
+            }
             return Ok(None);
         }
 
@@ -418,12 +418,7 @@ impl RocksDBProvider {
             );
             self.clear::<tables::AccountsHistory>()?;
 
-            let chain_spec = provider.chain_spec();
-            let genesis = chain_spec.genesis();
-            let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-            for addr in genesis.alloc.keys() {
-                self.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
-            }
+            self.insert_genesis_accounts_history(provider.chain_spec().genesis())?;
 
             return Ok(None);
         }
@@ -472,6 +467,35 @@ impl RocksDBProvider {
         }
 
         Ok(None)
+    }
+
+    // Writes the genesis storage history in one batch, so a crash leaves all of it or none.
+    fn insert_genesis_storages_history(&self, genesis: &Genesis) -> ProviderResult<()> {
+        let list = tables::BlockNumberList::new([0]).expect("single block always fits");
+        self.write_batch(|batch| {
+            for (addr, account) in &genesis.alloc {
+                if let Some(storage) = &account.storage {
+                    for key in storage.keys() {
+                        batch.put::<tables::StoragesHistory>(
+                            StorageShardedKey::last(*addr, *key),
+                            &list,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // Writes the genesis account history in one batch, so a crash leaves all of it or none.
+    fn insert_genesis_accounts_history(&self, genesis: &Genesis) -> ProviderResult<()> {
+        let list = tables::BlockNumberList::new([0]).expect("single block always fits");
+        self.write_batch(|batch| {
+            for addr in genesis.alloc.keys() {
+                batch.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -583,7 +607,11 @@ mod tests {
 
         let result = rocksdb.heal_accounts_history(&provider).unwrap();
         assert_eq!(result, None, "AccountsHistory should return early at checkpoint 0");
-        assert_eq!(rocksdb.iter::<tables::AccountsHistory>().unwrap().count(), 0);
+        // Genesis account history entries are restored
+        assert_eq!(
+            rocksdb.iter::<tables::AccountsHistory>().unwrap().count(),
+            factory.chain_spec().genesis().alloc.len()
+        );
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -740,6 +768,16 @@ mod tests {
         assert!(
             rocksdb.iter::<tables::StoragesHistory>().unwrap().count() > 0,
             "Genesis entries should be preserved"
+        );
+
+        // A cleared table gets its genesis entries back
+        let entries =
+            rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?;
+        rocksdb.clear::<tables::StoragesHistory>()?;
+        assert_eq!(rocksdb.heal_storages_history(&provider)?, None);
+        assert_eq!(
+            rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?,
+            entries
         );
 
         Ok(())
