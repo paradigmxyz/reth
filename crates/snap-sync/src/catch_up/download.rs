@@ -29,7 +29,7 @@ pub const DEFAULT_CATCH_UP_BLOCKS: u64 = 28;
 
 /// Applies the lists of the canonical blocks after the applied one, one request at a time.
 pub struct BlockAccessListCatchUp<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Blocks asked for per request.
     max_blocks: u64,
 }
@@ -52,11 +52,6 @@ impl<C, F> BlockAccessListCatchUp<C, F> {
     pub const fn with_max_blocks(mut self, max_blocks: u64) -> Self {
         self.max_blocks = if max_blocks == 0 { 1 } else { max_blocks };
         self
-    }
-
-    /// Returns how many transactions this catch-up committed.
-    pub(crate) const fn commits(&self) -> u64 {
-        self.context.commits()
     }
 }
 

@@ -603,10 +603,10 @@ where
 
     // Transactions the downloads and the catch-up committed so far.
     const fn commits(&self) -> u64 {
-        self.accounts.commits() +
-            self.storage.commits() +
-            self.bytecode.commits() +
-            self.catch_up.commits()
+        self.accounts.context.commits() +
+            self.storage.context.commits() +
+            self.bytecode.context.commits() +
+            self.catch_up.context.commits()
     }
 
     // Whether the context reported progress before the run was cancelled.
@@ -739,6 +739,7 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::{HashMap, VecDeque},
+        iter,
         sync::Arc,
         time::Duration,
     };
@@ -1300,7 +1301,7 @@ mod tests {
         insert_chain(&factory, 11, state_root(&accounts));
         // The pivot moves from 2 to 7, but no peer serves block 3's list.
         let responses =
-            [account_range(1, &accounts, 0..1, &[key(1)])].into_iter().chain((1..=3).map(no_lists));
+            iter::once(account_range(1, &accounts, 0..1, &[key(1)])).chain((1..=3).map(no_lists));
         let (_, stalled) = scripted(&factory, responses, [3, 8]);
         let mut stalled = stalled.with_ranges_per_check(1);
         assert_eq!(stalled.run().await.unwrap(), SnapBootstrapOutcome::Stopped);

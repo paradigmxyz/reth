@@ -28,7 +28,7 @@ pub(crate) struct DownloadContext<C, F> {
     // Shared with downloads committing concurrently, so their writers take turns instead of
     // stalling in MDBX's busy retry.
     commit_lock: Option<Arc<Mutex<()>>>,
-    // Transactions committed so far, which tells the bootstrap whether a pass made progress.
+    // Transactions committed so far.
     commits: u64,
 }
 

@@ -21,7 +21,7 @@ pub const DEFAULT_CODE_HASHES: usize = 128;
 /// Code is content addressed, so a hash is requested only while no blob is stored for it, however
 /// many accounts reference it and whichever attempt fetched it.
 pub struct BytecodeDownload<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Code hashes asked for per request.
     max_hashes: usize,
 }
@@ -51,11 +51,6 @@ impl<C, F> BytecodeDownload<C, F> {
     pub(crate) fn with_commit_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
         self.context.set_commit_lock(lock);
         self
-    }
-
-    /// Returns how many transactions this download committed.
-    pub(crate) const fn commits(&self) -> u64 {
-        self.context.commits()
     }
 }
 

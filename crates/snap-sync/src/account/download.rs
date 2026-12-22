@@ -24,7 +24,7 @@ use std::{fmt, future::Future};
 /// [`Self::next`] fetches the range at the coverage cursor the store records; the caller resolves
 /// its storage and code, then [`Self::commit`] persists everything and moves the cursor.
 pub struct AccountRangeDownload<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Coverage as last read from the store; none before the first request.
     coverage: Option<AccountCoverage>,
 }
@@ -44,11 +44,6 @@ impl<C, F> AccountRangeDownload<C, F> {
     /// How far the download has got, as last read from the store.
     pub const fn coverage(&self) -> Option<AccountCoverage> {
         self.coverage
-    }
-
-    /// Returns how many transactions this download committed.
-    pub(crate) const fn commits(&self) -> u64 {
-        self.context.commits()
     }
 }
 
