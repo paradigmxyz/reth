@@ -975,12 +975,13 @@ impl PeersManager {
                     // `apply_reputation_change`.
                     if !(reputation_change.is_dropped() && (peer.is_trusted() || peer.is_static()))
                     {
-                        let reputation_change = self.reputation_weights.change(reputation_change);
                         let was_banned = peer.is_banned();
-                        peer.reputation =
-                            peer.reputation.saturating_add(reputation_change.as_i32());
-                        // Without a timed ban, the peer's reputation would never be reset.
-                        ban = !was_banned && peer.is_banned();
+                        peer.reputation = peer.reputation.saturating_add(
+                            self.reputation_weights.change(reputation_change).as_i32(),
+                        );
+                        // Without a timed ban, the peer's reputation would never be reset. Failed
+                        // dials get none, so that they don't resume whenever the ban expires.
+                        ban = reputation_change.is_dropped() && !was_banned && peer.is_banned();
                     }
                 };
 
@@ -2401,6 +2402,33 @@ mod tests {
         assert!(peers.peers.contains_key(&peer));
         peers.on_active_session_dropped(&socket_addr, &peer, &fatal);
         assert!(!peers.peers.contains_key(&peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_static_peer_failed_handshakes_stop_dials() {
+        let peer = PeerId::random();
+        let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        let mut peers = PeersManager::new(PeersConfig::test());
+        peers.add_peer_kind(peer, Some(PeerKind::Static), PeerAddr::from_tcp(socket_addr), None);
+        assert!(matches!(event!(peers), PeerAction::PeerAdded(_)));
+
+        while !peers.peers.get(&peer).unwrap().is_banned() {
+            assert!(matches!(event!(peers), PeerAction::Connect { .. }));
+            peers.on_outgoing_pending_session_dropped(
+                &socket_addr,
+                &peer,
+                &PendingSessionHandshakeError::Eth(EthStreamError::InvalidMessage(
+                    reth_eth_wire::message::MessageError::Invalid(
+                        reth_eth_wire::EthVersion::Eth68,
+                        reth_eth_wire::EthMessageID::Status,
+                    ),
+                )),
+            );
+        }
+
+        // A timed ban would reset its reputation on expiry and resume the dials.
+        assert!(!peers.ban_list.is_banned_peer(&peer));
+        assert!(poll_now(&mut peers).is_pending());
     }
 
     #[reth_concurrency::test]
