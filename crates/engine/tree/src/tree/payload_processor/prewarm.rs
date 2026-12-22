@@ -31,11 +31,14 @@ use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::keccak256;
 use evm2::evm::Database;
 use metrics::{Counter, Gauge, Histogram};
-use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    channel::mpsc::{self, channel, Receiver, Sender},
-    rayon::prelude::*,
-    thread,
+use reth_concurrency::{
+    _async::blocking_recv,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        channel::mpsc::{self, channel, Receiver, Sender},
+        rayon::prelude::*,
+        thread,
+    },
 };
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,
@@ -635,8 +638,7 @@ where
             pool.end_block();
         }
 
-        stream_rx
-            .blocking_recv()
+        blocking_recv(stream_rx)
             .expect("BAL hashed-state streaming task dropped without signaling completion");
 
         let _ = actions_tx.send(PrewarmTaskEvent::FinishedTxExecution { executed_transactions: 0 });

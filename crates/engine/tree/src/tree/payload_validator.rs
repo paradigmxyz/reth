@@ -121,9 +121,12 @@ use alloy_eip7928::{
 use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal, NumHash};
 use alloy_primitives::{map::B256Set, B256};
 use alloy_rpc_types_debug::ExecutionWitness;
-use reth_concurrency::sync::{
-    channel,
-    channel::{mpsc, Sender},
+use reth_concurrency::{
+    _async::blocking_recv,
+    sync::{
+        channel,
+        channel::{mpsc, Sender},
+    },
 };
 use reth_engine_primitives::PayloadWitnessRequests;
 use reth_evm::witness::ExecutionWitnessRecord;
@@ -814,8 +817,7 @@ where
             )
             .entered();
 
-            receipt_root_rx
-                .blocking_recv()
+            blocking_recv(receipt_root_rx)
                 .inspect_err(|_| {
                     tracing::error!(
                         target: "engine::tree::payload_validator",
