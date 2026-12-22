@@ -891,16 +891,15 @@ where
 
                     // Validate the blob. The cells a full EIP-7594 sidecar computes to check its
                     // proofs are kept, so the store does not compute them again.
-                    match transaction.validate_blob_with_cells(&sidecar, self.kzg_settings.get()) {
-                        Ok(Some(cells)) => sidecar.set_computed_cells(cells),
-                        Ok(None) => {}
-                        Err(err) => {
+                    let cells = transaction
+                        .validate_blob_with_cells(&sidecar, self.kzg_settings.get())
+                        .map_err(|err| {
                             self.validation_metrics.invalid_4844.increment(1);
-                            return Err(InvalidPoolTransactionError::Eip4844(
+                            InvalidPoolTransactionError::Eip4844(
                                 Eip4844PoolTransactionError::InvalidEip4844Blob(err),
-                            ))
-                        }
-                    }
+                            )
+                        })?;
+                    sidecar.computed_cells = cells.map(Into::into);
                     // Every blob is now present, including those rebuilt from fetched cells.
                     sidecar.availability().set_full();
                     // Record the duration of successful blob validation as histogram
@@ -2647,7 +2646,7 @@ mod tests {
         // Cells that can rebuild the blob, from the data columns, any other half or every column,
         // become the full sidecar.
         for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
-            let mut sidecar =
+            let sidecar =
                 validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
                     .unwrap()
                     .unwrap();
@@ -2655,7 +2654,7 @@ mod tests {
             assert_eq!(sidecar.as_eip7594(), Some(&full));
             assert!(sidecar.availability().is_full());
             // The cells computed to check the proofs are kept for the store.
-            assert_eq!(sidecar.take_computed_cells().as_deref(), Some(all.cells()));
+            assert_eq!(sidecar.computed_cells.as_deref(), Some(all.cells()));
         }
 
         // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
@@ -2690,7 +2689,7 @@ mod tests {
             .build(InMemoryBlobStore::default());
 
         // The mock's blob check accepts any sidecar and computes no cells.
-        let mut sidecar = validator.validate_eip4844(&mut tx).unwrap().unwrap();
-        assert_eq!(sidecar.take_computed_cells(), None);
+        let sidecar = validator.validate_eip4844(&mut tx).unwrap().unwrap();
+        assert_eq!(sidecar.computed_cells, None);
     }
 }

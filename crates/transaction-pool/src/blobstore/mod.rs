@@ -110,7 +110,7 @@ pub struct PooledBlobSidecar {
     availability: BlobCellAvailability,
     cells: Option<Arc<BlobTransactionCellSidecar>>,
     // Every cell of the full sidecar, computed by validation, so the store can serve them.
-    computed_cells: Option<Arc<[Cell]>>,
+    pub(crate) computed_cells: Option<Arc<[Cell]>>,
 }
 
 impl PooledBlobSidecar {
@@ -173,19 +173,10 @@ impl PooledBlobSidecar {
     /// to the blob store.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_computed_cells(sidecar: BlobTransactionSidecarEip7594, cells: Vec<Cell>) -> Self {
-        let mut pooled = Self::from(BlobTransactionSidecarVariant::Eip7594(sidecar));
-        pooled.set_computed_cells(cells);
-        pooled
-    }
-
-    // Keeps every cell of the full sidecar, as computed by its validation.
-    pub(crate) fn set_computed_cells(&mut self, cells: Vec<Cell>) {
-        self.computed_cells = Some(cells.into());
-    }
-
-    // Takes the cells set by `set_computed_cells` out, leaving none.
-    pub(crate) const fn take_computed_cells(&mut self) -> Option<Arc<[Cell]>> {
-        self.computed_cells.take()
+        Self {
+            computed_cells: Some(cells.into()),
+            ..BlobTransactionSidecarVariant::Eip7594(sidecar).into()
+        }
     }
 }
 
@@ -645,10 +636,9 @@ impl ComputedCells {
         Ok(cell_mask.matching_cells_from_computed_cells(&cells))
     }
 
-    /// Returns the cells and proofs of the blobs of `sidecar` matching `versioned_hashes`, by
-    /// index in `versioned_hashes`. Parity cells come from the cached cells of `tx`. Without them
-    /// only the matched blobs are computed, outside the budget and uncached, so only trusted
-    /// callers such as the engine API use this.
+    /// Returns the cells and proofs of the blobs matching `versioned_hashes`, by index in it.
+    /// Parity cells come from the cache. On a miss only the matched blobs are computed, uncached
+    /// and outside the budget, so only trusted callers such as the engine API use this.
     pub(crate) fn match_versioned_hashes(
         &self,
         tx: TxHash,
@@ -657,15 +647,19 @@ impl ComputedCells {
         cell_mask: BlobCellMask,
     ) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
         let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+        let matches = versioned_hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, requested)| {
+                Some((idx, hashes.iter().position(|hash| hash == requested)?))
+            })
+            .collect::<Vec<_>>();
         // The stores ask every sidecar they hold, and reading the cache would promote them all.
-        if !versioned_hashes.iter().any(|requested| hashes.contains(requested)) {
+        if matches.is_empty() {
             return Ok(Vec::new())
         }
-        let cached = if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
-            None
-        } else {
-            self.cache.lock().cells.get(&tx).cloned()
-        };
+        let has_parity = !cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS);
+        let cached = has_parity.then(|| self.cache.lock().cells.get(&tx).cloned()).flatten();
         let Some(cells) = cached else {
             return Ok(sidecar
                 .match_versioned_hashes_cells(versioned_hashes, cell_mask)
@@ -673,14 +667,12 @@ impl ComputedCells {
                 .collect())
         };
         // A blob without all of its cells or proofs is skipped, as alloy does.
-        Ok(versioned_hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, requested)| {
-                let blob = hashes.iter().position(|hash| hash == requested)?;
-                let range = blob * CELLS_PER_EXT_BLOB..(blob + 1) * CELLS_PER_EXT_BLOB;
-                let cells = cells.get(range.clone())?;
-                let proofs = sidecar.cell_proofs.get(range)?;
+        let (cells, _) = cells.as_chunks::<CELLS_PER_EXT_BLOB>();
+        let (proofs, _) = sidecar.cell_proofs.as_chunks::<CELLS_PER_EXT_BLOB>();
+        Ok(matches
+            .into_iter()
+            .filter_map(|(idx, blob)| {
+                let (cells, proofs) = (cells.get(blob)?, proofs.get(blob)?);
                 let found = BlobCellsAndProofsV1 {
                     blob_cells: cell_mask.selected_indices().map(|i| Some(cells[i])).collect(),
                     proofs: cell_mask.selected_indices().map(|i| Some(proofs[i])).collect(),
@@ -694,27 +686,28 @@ impl ComputedCells {
     pub(crate) fn insert_pooled(
         &self,
         tx: TxHash,
-        mut pooled: PooledBlobSidecar,
+        pooled: PooledBlobSidecar,
     ) -> BlobTransactionSidecarVariant {
-        if let Some(cells) = pooled.take_computed_cells() {
+        if let Some(cells) = pooled.computed_cells {
             self.insert(tx, cells);
         }
-        pooled.into_sidecar()
+        pooled.sidecar
     }
 
-    /// Caches every cell of `tx`.
-    pub(crate) fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
+    // Caches every cell of `tx`.
+    fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
         let cache = &mut *self.cache.lock();
         // A concurrent request may have computed them first. Empty cells add no size, so caching
         // them would escape the eviction.
-        if !cells.is_empty() && !cache.cells.contains(&tx) {
-            cache.size += size_of_val(&*cells);
-            cache.cells.insert(tx, cells);
-            while cache.size > self.max_size &&
-                let Some((_, evicted)) = cache.cells.pop_oldest()
-            {
-                cache.size -= size_of_val(&*evicted);
-            }
+        if cells.is_empty() || cache.cells.contains(&tx) {
+            return
+        }
+        cache.size += size_of_val(&*cells);
+        cache.cells.insert(tx, cells);
+        while cache.size > self.max_size &&
+            let Some((_, evicted)) = cache.cells.pop_oldest()
+        {
+            cache.size -= size_of_val(&*evicted);
         }
     }
 
