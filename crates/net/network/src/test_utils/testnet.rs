@@ -28,7 +28,7 @@ use reth_metrics::common::mpsc::memory_bounded_channel;
 use reth_network_api::{
     events::{PeerEvent, SessionInfo},
     test_utils::{PeersHandle, PeersHandleProvider},
-    NetworkEvent, NetworkEventListenerProvider, NetworkInfo, PeerKind, PeerRequest, Peers,
+    NetworkEvent, NetworkEventListenerProvider, NetworkInfo, PeerRequest, Peers,
 };
 use reth_network_p2p::error::{RequestError, RequestResult};
 use reth_network_peers::PeerId;
@@ -524,17 +524,6 @@ impl<Pool> PeerHandle<Pool> {
     /// Adds `other` to the peer set as a trusted peer, so this peer connects to it.
     pub fn add_trusted_peer<P>(&self, other: &PeerHandle<P>) {
         self.network.add_trusted_peer(*other.peer_id(), other.local_addr());
-    }
-
-    /// Adds `other` to the peer set as a basic peer, which a fatal error removes, unlike a static
-    /// or trusted peer.
-    pub fn add_basic_peer<P>(&self, other: &PeerHandle<P>) {
-        self.network.add_peer_kind(
-            *other.peer_id(),
-            Some(PeerKind::Basic),
-            other.local_addr(),
-            None,
-        );
     }
 
     /// Creates a new [`NetworkEventStream`] of this peer's network events.

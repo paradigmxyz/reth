@@ -452,7 +452,7 @@ async fn test_connect_peer_in_different_network_should_fail() {
     let [mainnet_peer, sepolia_peer] = net.peers_array();
     let mut event_stream = sepolia_peer.event_stream();
 
-    sepolia_peer.add_basic_peer(mainnet_peer);
+    sepolia_peer.add_peer(mainnet_peer);
 
     assert_eq!(event_stream.peer_added().await, Some(*mainnet_peer.peer_id()));
     assert_eq!(event_stream.peer_removed().await, Some(*mainnet_peer.peer_id()));

@@ -838,9 +838,10 @@ impl PeersManager {
 
     /// Called when an _active_ session to a peer was forcefully dropped due to an error.
     ///
-    /// Depending on whether the error is fatal, the peer will be removed from the peer set
-    /// otherwise its reputation is slashed and it is backed off at least as long as after a
-    /// graceful close. A peer tracked only until its session ends is removed from the set as well.
+    /// Depending on whether the error is fatal, the peer will be removed from the peer set, unless
+    /// it is trusted or static, otherwise its reputation is slashed and it is backed off at least
+    /// as long as after a graceful close. A peer tracked only until its session ends is removed
+    /// from the set as well.
     pub(crate) fn on_active_session_dropped(
         &mut self,
         remote_addr: &SocketAddr,
@@ -892,8 +893,11 @@ impl PeersManager {
             // issues.
             if let Entry::Occupied(mut entry) = self.peers.entry(*peer_id) {
                 self.connection_info.decr_state(entry.get().state);
-                // only remove if the peer is not trusted or static
-                if entry.get().is_trusted() || entry.get().is_static() {
+                // Trusted peers are always kept. Static peers are kept only if they had an active
+                // session, since a failed handshake means they are incompatible.
+                if entry.get().is_trusted() ||
+                    (entry.get().is_static() && reputation_change.is_dropped())
+                {
                     let peer = entry.get_mut();
                     peer.state = PeerConnectionState::Idle;
                     peer.mark_disconnected();
