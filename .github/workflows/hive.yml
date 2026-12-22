@@ -10,6 +10,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Import each RLP proposal separately so an invalid block can be replaced at the same height.
+  HIVE_REPOSITORY: Soubhik-10/hive
+  HIVE_REF: dde68f329f4158c15effd3ee20df876b6f42c45c
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -46,14 +49,10 @@ jobs:
       - name: Checkout hive tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ethereum/hive
-          ref: master
+          repository: ${{ env.HIVE_REPOSITORY }}
+          ref: ${{ env.HIVE_REF }}
           path: hivetests
           persist-credentials: false
-
-      - name: Get hive commit hash
-        id: hive-commit
-        run: echo "hash=$(cd hivetests && git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -65,7 +64,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ./hive_assets
-          key: hive-assets-hegota-${{ steps.hive-commit.outputs.hash }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff') }}
+          key: hive-assets-hegota-${{ env.HIVE_REF }}-${{ hashFiles('.github/scripts/hive/build_simulators.sh', '.github/scripts/hive/no_sim_build.diff') }}
 
       - name: Build hive assets
         if: steps.cache-hive.outputs.cache-hit != 'true'
@@ -95,6 +94,10 @@ jobs:
       fail-fast: false
       matrix:
         scenario:
+          # Match the Hegota quick RLP suite.
+          - sim: ethereum/eels/consume-rlp
+            limit: .*(7851|8141|8151|8483|fork_AmsterdamToBogotaAtTime15k).*
+
           # Split the full consumer suites by source group, including every fork variant.
           # consume-enginex
           - sim: ethereum/eels/consume-enginex
@@ -223,8 +226,8 @@ jobs:
       - name: Checkout hive tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ethereum/hive
-          ref: master
+          repository: ${{ env.HIVE_REPOSITORY }}
+          ref: ${{ env.HIVE_REF }}
           path: hivetests
           persist-credentials: false
 
