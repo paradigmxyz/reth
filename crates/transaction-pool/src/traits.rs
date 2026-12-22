@@ -857,6 +857,15 @@ pub trait TransactionPoolExt: TransactionPool {
 
     /// Maintenance function to cleanup blobs that are no longer needed.
     fn cleanup_blobs(&self);
+
+    /// Maintenance function to drop internal sender ids that are no longer needed.
+    ///
+    /// The maintenance task calls this periodically, never while it applies a state change or
+    /// account update. Does nothing by default.
+    ///
+    /// A pool that wraps [`Pool`](crate::Pool) should forward this, unless it uses sender ids of
+    /// the wrapped pool for transactions outside of it.
+    fn prune_sender_ids(&self) {}
 }
 
 /// Extension for [`TransactionPool`] that exposes the pool's underlying [`TransactionValidator`].
