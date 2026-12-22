@@ -23,7 +23,7 @@ use reth_network_p2p::{
     snap::client::SnapResponse,
 };
 use reth_network_peers::PeerId;
-use reth_network_types::ReputationChangeKind;
+use reth_network_types::{session::config::INITIAL_REQUEST_TIMEOUT, ReputationChangeKind};
 use std::{
     collections::{HashMap, VecDeque},
     ops::RangeInclusive,
@@ -223,11 +223,35 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         })
     }
 
+    /// Returns whether `snap/2` requests should stay queued because every idle peer was flagged
+    /// recently and an unflagged one is only busy.
+    ///
+    /// The busy peer answers or times out within [`INITIAL_REQUEST_TIMEOUT`]. Older flags don't
+    /// count, so peers that caught up are asked again.
+    fn awaits_busy_snap_peer(&self) -> bool {
+        let Some(best_idle) = self.next_best_peer(BestPeerRequirements::SupportsSnap) else {
+            return false
+        };
+        self.peers[&best_idle]
+            .last_bad_response
+            .is_some_and(|flagged| flagged.elapsed() < INITIAL_REQUEST_TIMEOUT) &&
+            self.peers.values().any(|peer| {
+                peer.supports_snap &&
+                    peer.last_bad_response.is_none() &&
+                    !matches!(peer.state, PeerState::Closing)
+            })
+    }
+
     /// Returns the next action to return
     fn poll_action(&mut self) -> PollAction {
-        let Some(request) =
-            std::iter::from_fn(|| self.queued_requests.pop_front()).find(|req| !req.is_canceled())
-        else {
+        let Some(request) = std::iter::from_fn(|| {
+            // Requests waiting for a busy peer keep their place without blocking those behind.
+            let next = self.queued_requests.iter().position(|req| {
+                req.is_canceled() || !req.is_snap() || !self.awaits_busy_snap_peer()
+            })?;
+            self.queued_requests.remove(next)
+        })
+        .find(|req| !req.is_canceled()) else {
             return PollAction::NoRequests
         };
         let Some(peer_id) = self.next_best_peer(request.best_peer_requirements()) else {
@@ -252,11 +276,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<FetchAction> {
         // drain buffered actions first
         loop {
-            let no_peers_available = match self.poll_action() {
-                PollAction::Ready(action) => return Poll::Ready(action),
-                PollAction::NoRequests => false,
-                PollAction::NoPeersAvailable => true,
-            };
+            if let PollAction::Ready(action) = self.poll_action() {
+                return Poll::Ready(action)
+            }
+            let mut received = false;
 
             loop {
                 // poll incoming requests
@@ -268,6 +291,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                             request.send_err_response(RequestError::UnsupportedCapability);
                             continue
                         }
+                        received = true;
 
                         match request.get_priority() {
                             Priority::High => {
@@ -292,7 +316,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 }
             }
 
-            if self.queued_requests.is_empty() || no_peers_available {
+            // Only a new request can have an idle peer now.
+            if !received {
                 return Poll::Pending
             }
         }
@@ -941,13 +966,25 @@ mod tests {
         GetAccountRangeMessage, GetByteCodesMessage, GetStorageRangesMessage, StorageData,
         StorageRangesMessage,
     };
-    use reth_network_p2p::bodies::client::BodiesClient;
+    use reth_network_p2p::{bodies::client::BodiesClient, snap::client::SnapClient};
     use std::{
         future::poll_fn,
         task::{Context, Poll},
         time::Duration,
     };
     use test_case::test_case;
+
+    // A fetcher with a busy unflagged snap peer and an idle one flagged just now, in that order.
+    fn fetcher_with_busy_and_flagged_snap_peers(
+    ) -> (StateFetcher<EthNetworkPrimitives>, PeerId, PeerId) {
+        let (mut fetcher, busy) = fetcher_with_peer();
+        let (other, flagged) = fetcher_with_peer();
+        fetcher.peers.extend(other.peers);
+        fetcher.peers.values_mut().for_each(|peer| peer.supports_snap = true);
+        fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetSnap;
+        fetcher.peers.get_mut(&flagged).unwrap().last_bad_response = Some(Instant::now());
+        (fetcher, busy, flagged)
+    }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_poll_fetcher() {
@@ -2452,6 +2489,76 @@ mod tests {
                 fetcher.poll_action(),
                 PollAction::Ready(FetchAction::BlockRequest { peer_id, .. }) if peer_id == other
             ));
+        }
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn snap_requests_wait_for_a_busy_peer_without_blocking_others() {
+        let (mut fetcher, busy, flagged) = fetcher_with_busy_and_flagged_snap_peers();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let client = fetcher.client();
+        let _snap = client.get_byte_codes(GetByteCodesMessage {
+            request_id: 1,
+            hashes: vec![],
+            response_bytes: 0,
+        });
+
+        // The flagged peer still serves other requests, sent with the held one or after it.
+        for _ in 0..2 {
+            let _bodies = client.get_block_bodies(vec![B256::ZERO]);
+            assert!(matches!(
+                fetcher.poll(&mut cx),
+                Poll::Ready(FetchAction::BlockRequest {
+                    peer_id,
+                    request: BlockRequest::GetBlockBodies(_),
+                }) if peer_id == flagged
+            ));
+            fetcher.peers.get_mut(&flagged).unwrap().state = PeerState::Idle;
+        }
+        assert!(fetcher.poll(&mut cx).is_pending());
+
+        // The held request goes to the busy peer once it has answered.
+        let served = SnapResponse::ByteCodes(ByteCodesMessage {
+            request_id: 0,
+            codes: vec![Bytes::from_static(&[1])],
+        });
+        assert!(matches!(
+            fetcher.on_snap_response(busy, Ok(served)),
+            Some(BlockResponseOutcome::Request(peer_id, BlockRequest::GetSnap(_)))
+                if peer_id == busy
+        ));
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn held_snap_requests_go_to_the_flagged_peer_once_no_better_one_is_left() {
+        for case in ["flagged", "closing", "closed", "cooled down"] {
+            let (mut fetcher, busy, flagged) = fetcher_with_busy_and_flagged_snap_peers();
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            let _snap = fetcher.client().get_byte_codes(GetByteCodesMessage {
+                request_id: 1,
+                hashes: vec![],
+                response_bytes: 0,
+            });
+            advance(INITIAL_REQUEST_TIMEOUT - Duration::from_millis(1)).await;
+            assert!(fetcher.poll(&mut cx).is_pending(), "{case}");
+
+            match case {
+                "flagged" => {
+                    let outcome = fetcher.on_snap_response(busy, Err(RequestError::Timeout));
+                    assert_eq!(outcome, None);
+                }
+                "closing" => fetcher.on_pending_disconnect(&busy),
+                "closed" => fetcher.on_session_closed(&busy),
+                _ => advance(Duration::from_millis(1)).await,
+            }
+
+            assert!(
+                matches!(
+                    fetcher.poll(&mut cx),
+                    Poll::Ready(FetchAction::BlockRequest { peer_id, .. }) if peer_id == flagged
+                ),
+                "{case}"
+            );
         }
     }
 
