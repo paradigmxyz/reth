@@ -3110,8 +3110,15 @@ mod tests {
         };
 
         // The real contracts fit into the limit for the most blocks a request can simulate, even if
-        // the RPC gas cap is lower than what they use.
-        assert_eq!(simulate(100_000, 256, StateOverride::default()).await, Ok(256));
+        // the RPC gas cap is lower than what they use and 800 builder deposits are queued. The fee
+        // for the last of those is over 100 ETH, so a real queue doesn't get much longer.
+        let queue_tail_slot = B256::with_last_byte(3);
+        let queued_deposits = StateOverride::from_iter([(
+            BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+            AccountOverride::default()
+                .with_state_diff([(queue_tail_slot, B256::from(U256::from(800)))]),
+        )]);
+        assert_eq!(simulate(100_000, 256, queued_deposits).await, Ok(256));
 
         // PUSH3 1000000 JUMPDEST PUSH1 1 SWAP1 SUB DUP1 PUSH1 4 JUMPI STOP, which uses 26M gas.
         let burner = alloy_primitives::bytes!("620f42405b600190038060045700");

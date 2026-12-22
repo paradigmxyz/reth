@@ -347,8 +347,9 @@ pub struct SystemCallGasLimiter {
 impl SystemCallGasLimiter {
     /// Creates a limiter for a request with the given RPC gas cap, where 0 means unlimited.
     ///
-    /// The limit is never below the allowance of a single system call, so a low RPC gas cap doesn't
-    /// reject blocks that only run the real system contracts.
+    /// The limit is never below the allowance of a single system call, so a low RPC gas cap leaves
+    /// room for the real system contracts. They can still exceed it if a request simulates many
+    /// blocks while their request queues are long.
     pub fn new(call_gas_limit: u64) -> Self {
         let limit =
             if call_gas_limit == 0 { u64::MAX } else { call_gas_limit.max(SYSTEM_CALL_GAS_LIMIT) };
