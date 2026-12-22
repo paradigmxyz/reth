@@ -2390,7 +2390,7 @@ mod tests {
     #[test]
     fn readmitted_blob_tx_keeps_its_sample() {
         for seed in 0..5_000 {
-            reth_concurrency::sync::Runtime::with_priority_seed(seed).run(move || {
+            reth_concurrency::sync::Runtime::with_seed(seed).run(move || {
                 let (tx, cells) = sampled_blob_transaction(BlobCellMask::from_bits(0b11));
                 let hash = *tx.hash();
                 let pool = Arc::new(PoolInner::new(

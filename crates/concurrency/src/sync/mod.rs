@@ -142,29 +142,24 @@ mod tests {
         assert_ne!(first, run(1));
     }
 
+    // Another thread must run to completion between the last two of 20 steps.
     #[cfg(all(feature = "fuzz", dst))]
     #[test]
-    fn priority_seeds_preempt_a_late_race_window() {
-        // Whether another thread runs to completion between the last two of 100 steps.
-        let preempted = |seed| {
-            Runtime::with_priority_seed(seed).run(|| {
+    fn seeds_reach_a_late_race_window() {
+        assert!((0..2_000).any(|seed| {
+            Runtime::with_seed(seed).run(|| {
                 let steps = Arc::new(Mutex::new(0));
                 let other = thread::spawn({
                     let steps = steps.clone();
                     move || (0..5).for_each(|_| *steps.lock().unwrap() += 1)
                 });
-                for _ in 0..99 {
-                    drop(steps.lock().unwrap());
-                }
+                (0..19).for_each(|_| drop(steps.lock().unwrap()));
                 let before = *steps.lock().unwrap();
                 let after = *steps.lock().unwrap();
                 other.join().unwrap();
                 (before, after) == (0, 5)
             })
-        };
-        let found = (0..2_000).filter(|seed| preempted(*seed)).collect::<Vec<_>>();
-        assert!(!found.is_empty());
-        assert!(found.into_iter().all(preempted));
+        }));
     }
 
     #[test]

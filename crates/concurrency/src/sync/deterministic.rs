@@ -254,27 +254,25 @@ impl Scheduler for ClockScheduler {
     }
 }
 
-/// Runs the highest-priority task, demoting the running one at random points.
+/// Runs the highest-priority task and demotes it at random points.
 ///
-/// Uniform choices let a short task finish long before a longer one reaches a late race window.
-/// Here one demotion is enough to run other tasks to completion inside that window. Shuttle's PCT
-/// scheduler needs earlier executions to place its demotions, while a [`Runtime`] has only one.
-///
-/// [`Runtime`]: crate::sync::Runtime
+/// One demotion lets other tasks run to completion inside a race window, which uniform random
+/// choices rarely do.
 struct PriorityScheduler {
     random: RandomScheduler,
-    priorities: HashMap<usize, u64>,
-    // The next demoted task goes below every other one.
-    lowest: u64,
-    // Mean number of contended choices between demotions.
+    priorities: HashMap<TaskId, i64>,
+    // Demoted tasks count down from zero, below every initial priority.
+    lowest: i64,
+    // Mean number of choices between demotions.
     interval: u64,
 }
 
 impl PriorityScheduler {
     fn new(seed: u64) -> Self {
         let mut random = RandomScheduler::new_from_seed(seed, 1);
+        // Race windows differ in length, so seeds demote every 4 to 512 choices.
         let interval = 4 << (random.next_u64() % 8);
-        Self { random, priorities: HashMap::default(), lowest: 1 << 63, interval }
+        Self { random, priorities: HashMap::default(), lowest: 0, interval }
     }
 }
 
@@ -289,20 +287,16 @@ impl Scheduler for PriorityScheduler {
         current: Option<TaskId>,
         yielding: bool,
     ) -> Option<TaskId> {
-        for task in tasks {
-            self.priorities
-                .entry(task.id().into())
-                .or_insert_with(|| self.random.next_u64() | 1 << 63);
-        }
         // A task that yields waits for another one, so it must not keep running.
-        if tasks.len() > 1 &&
-            let Some(current) = current &&
+        if let Some(current) = current &&
             (yielding || self.random.next_u64().is_multiple_of(self.interval))
         {
             self.lowest -= 1;
-            self.priorities.insert(current.into(), self.lowest);
+            self.priorities.insert(current, self.lowest);
         }
-        tasks.iter().map(|task| task.id()).max_by_key(|id| self.priorities[&usize::from(*id)])
+        tasks.iter().map(|task| task.id()).max_by_key(|id| {
+            *self.priorities.entry(*id).or_insert_with(|| (self.random.next_u64() >> 1) as i64)
+        })
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -322,16 +316,7 @@ pub(crate) fn now() -> i128 {
     with_clock(|clock| clock.now)
 }
 
-/// How a simulation picks the next task.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum Scheduling {
-    #[default]
-    RoundRobin,
-    Random(u64),
-    Priority(u64),
-}
-
-pub(crate) fn run<F, T>(scheduling: Scheduling, work: F) -> T
+pub(crate) fn run<F, T>(seed: Option<u64>, work: F) -> T
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -346,10 +331,9 @@ where
     let result = Arc::new(Mutex::new(None));
     let output = result.clone();
     let scheduler = ClockScheduler {
-        scheduler: match scheduling {
-            Scheduling::RoundRobin => Box::new(RoundRobinScheduler::new(1)),
-            Scheduling::Random(seed) => Box::new(RandomScheduler::new_from_seed(seed, 1)),
-            Scheduling::Priority(seed) => Box::new(PriorityScheduler::new(seed)),
+        scheduler: match seed {
+            Some(seed) => Box::new(PriorityScheduler::new(seed)),
+            None => Box::new(RoundRobinScheduler::new(1)),
         },
         clock,
     };

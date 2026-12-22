@@ -1,7 +1,7 @@
 //! Explicit entry point for a blocking workload.
 
 #[cfg(all(feature = "fuzz", dst))]
-use super::deterministic::{self, Scheduling};
+use super::deterministic;
 
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
@@ -11,7 +11,7 @@ use super::deterministic::{self, Scheduling};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Runtime {
     #[cfg(all(feature = "fuzz", dst))]
-    scheduling: Scheduling,
+    seed: Option<u64>,
 }
 
 impl Runtime {
@@ -19,28 +19,20 @@ impl Runtime {
     pub const fn new() -> Self {
         Self {
             #[cfg(all(feature = "fuzz", dst))]
-            scheduling: Scheduling::RoundRobin,
+            seed: None,
         }
     }
 
-    /// Schedules simulated threads and async tasks using a seeded random scheduler.
+    /// Schedules simulated threads and async tasks by seeded random priorities.
+    ///
+    /// A task runs until it blocks, yields, or is demoted at a random point. One that spins without
+    /// yielding can run forever.
     ///
     /// Each run starts from the same seed so a deterministic workload can replay its
     /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.
     #[cfg(all(feature = "fuzz", dst))]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { scheduling: Scheduling::Random(seed) }
-    }
-
-    /// Schedules simulated threads and async tasks by seeded random priorities.
-    ///
-    /// A task runs until it blocks, yields, or is demoted at a random point. This reaches races
-    /// that need one task to pause while others make a lot of progress, which [`Self::with_seed`]
-    /// rarely produces. Replays like [`Self::with_seed`]. A task that spins without yielding can
-    /// run forever.
-    #[cfg(all(feature = "fuzz", dst))]
-    pub const fn with_priority_seed(seed: u64) -> Self {
-        Self { scheduling: Scheduling::Priority(seed) }
+        Self { seed: Some(seed) }
     }
 
     /// Arms a one-shot crash in the current simulation, shared by all threads and async tasks.
@@ -91,7 +83,7 @@ impl Runtime {
         }
         #[cfg(all(feature = "fuzz", dst))]
         {
-            deterministic::run(self.scheduling, work)
+            deterministic::run(self.seed, work)
         }
     }
 
