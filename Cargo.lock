@@ -8250,6 +8250,7 @@ dependencies = [
  "reth-config",
  "reth-consensus",
  "reth-eth-wire-types",
+ "reth-ethereum-consensus",
  "reth-ethereum-primitives",
  "reth-metrics",
  "reth-network-p2p",
