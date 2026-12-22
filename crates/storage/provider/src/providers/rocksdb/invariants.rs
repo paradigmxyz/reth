@@ -18,7 +18,7 @@ use reth_primitives_traits::NodePrimitives;
 use reth_stages_types::StageId;
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, ChangeSetReader, DBProvider, StageCheckpointReader,
+    BlockBodyIndicesProvider, BlockHashReader, ChangeSetReader, DBProvider, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache, TransactionsProviderExt,
 };
 use reth_storage_errors::provider::ProviderResult;
@@ -298,7 +298,10 @@ impl RocksDBProvider {
 
         if sf_tip == checkpoint {
             // An interrupted stage drop can leave the index cleared without its genesis entries.
-            if checkpoint == 0 && self.first::<tables::StoragesHistory>()?.is_none() {
+            if checkpoint == 0 &&
+                self.first::<tables::StoragesHistory>()?.is_none() &&
+                stored_genesis_matches(provider)?
+            {
                 self.insert_genesis_storages_history(provider.chain_spec().genesis())?;
             }
             return Ok(None);
@@ -404,7 +407,10 @@ impl RocksDBProvider {
 
         if sf_tip == checkpoint {
             // An interrupted stage drop can leave the index cleared without its genesis entries.
-            if checkpoint == 0 && self.first::<tables::AccountsHistory>()?.is_none() {
+            if checkpoint == 0 &&
+                self.first::<tables::AccountsHistory>()?.is_none() &&
+                stored_genesis_matches(provider)?
+            {
                 self.insert_genesis_accounts_history(provider.chain_spec().genesis())?;
             }
             return Ok(None);
@@ -472,31 +478,47 @@ impl RocksDBProvider {
     // Writes the genesis storage history in one batch, so a crash leaves all of it or none.
     fn insert_genesis_storages_history(&self, genesis: &Genesis) -> ProviderResult<()> {
         let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-        self.write_batch(|batch| {
-            for (addr, account) in &genesis.alloc {
-                if let Some(storage) = &account.storage {
-                    for key in storage.keys() {
-                        batch.put::<tables::StoragesHistory>(
-                            StorageShardedKey::last(*addr, *key),
-                            &list,
-                        )?;
-                    }
+        let mut batch = self.batch();
+        for (addr, account) in &genesis.alloc {
+            if let Some(storage) = &account.storage {
+                for key in storage.keys() {
+                    batch.put::<tables::StoragesHistory>(
+                        StorageShardedKey::last(*addr, *key),
+                        &list,
+                    )?;
                 }
             }
-            Ok(())
-        })
+        }
+        // Genesis can have no storage, and a commit panics on a read-only store.
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.commit()
     }
 
     // Writes the genesis account history in one batch, so a crash leaves all of it or none.
     fn insert_genesis_accounts_history(&self, genesis: &Genesis) -> ProviderResult<()> {
         let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-        self.write_batch(|batch| {
-            for addr in genesis.alloc.keys() {
-                batch.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
-            }
-            Ok(())
-        })
+        let mut batch = self.batch();
+        for addr in genesis.alloc.keys() {
+            batch.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
+        }
+        // Genesis can have no accounts, and a commit panics on a read-only store.
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.commit()
     }
+}
+
+// Returns whether the stored genesis block is the chain spec's. Startup rejects a mismatch only
+// after the consistency check, so the check must not write another chain's genesis entries.
+fn stored_genesis_matches<Provider>(provider: &Provider) -> ProviderResult<bool>
+where
+    Provider: StaticFileProviderFactory + ChainSpecProvider,
+{
+    let stored = provider.static_file_provider().block_hash(0)?;
+    Ok(stored == Some(provider.chain_spec().genesis_hash()))
 }
 
 #[cfg(test)]
@@ -507,9 +529,12 @@ mod tests {
     use crate::{
         init::insert_genesis_history,
         providers::{rocksdb::RocksDBBuilder, static_file::StaticFileWriter},
-        test_utils::{create_test_provider_factory, create_test_provider_factory_with_chain_spec},
-        BlockWriter, DatabaseProviderFactory, RocksDBProviderFactory, StageCheckpointWriter,
-        TransactionsProvider,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+            MockNodeTypesWithDB,
+        },
+        BlockWriter, DatabaseProviderFactory, ProviderFactory, RocksDBProviderFactory,
+        StageCheckpointWriter, TransactionsProvider,
     };
     use alloy_primitives::{Address, B256, U256};
     use reth_chainspec::MAINNET;
@@ -528,6 +553,17 @@ mod tests {
     use reth_static_file_types::StaticFileSegment;
     use reth_testing_utils::generators::{self, BlockRangeParams};
     use tempfile::TempDir;
+
+    // Stores the genesis header under the given hash.
+    fn store_genesis_header(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        hash: B256,
+    ) -> ProviderResult<()> {
+        let static_files = factory.static_file_provider();
+        let mut writer = static_files.latest_writer(StaticFileSegment::Headers)?;
+        writer.append_header(factory.chain_spec().genesis_header(), &hash)?;
+        writer.commit()
+    }
 
     #[reth_concurrency::test]
     fn test_first_last_empty_rocksdb() {
@@ -594,6 +630,9 @@ mod tests {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
 
+        // The stored genesis belongs to another chain, so its entries must not be restored.
+        store_genesis_header(&factory, B256::ZERO).unwrap();
+
         // No checkpoints set — all default to 0 via unwrap_or(0).
         // RocksDB tables are empty.
         let provider = factory.database_provider_ro().unwrap();
@@ -607,11 +646,7 @@ mod tests {
 
         let result = rocksdb.heal_accounts_history(&provider).unwrap();
         assert_eq!(result, None, "AccountsHistory should return early at checkpoint 0");
-        // Genesis account history entries are restored
-        assert_eq!(
-            rocksdb.iter::<tables::AccountsHistory>().unwrap().count(),
-            factory.chain_spec().genesis().alloc.len()
-        );
+        assert_eq!(rocksdb.iter::<tables::AccountsHistory>().unwrap().count(), 0);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -770,10 +805,13 @@ mod tests {
             "Genesis entries should be preserved"
         );
 
-        // A cleared table gets its genesis entries back
+        // A cleared table gets its genesis entries back once the stored genesis matches
         let entries =
             rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?;
         rocksdb.clear::<tables::StoragesHistory>()?;
+        assert_eq!(rocksdb.heal_storages_history(&provider)?, None);
+        assert!(rocksdb.first::<tables::StoragesHistory>()?.is_none());
+        store_genesis_header(&factory, factory.chain_spec().genesis_hash())?;
         assert_eq!(rocksdb.heal_storages_history(&provider)?, None);
         assert_eq!(
             rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?,
@@ -1175,6 +1213,7 @@ mod tests {
         let provider_rw = factory.database_provider_rw().unwrap();
         insert_genesis_history(&provider_rw, factory.chain_spec().genesis.alloc.iter())?;
         provider_rw.commit()?;
+        store_genesis_header(&factory, factory.chain_spec().genesis_hash())?;
 
         let provider = factory.database_provider_ro().unwrap();
 
@@ -1187,6 +1226,23 @@ mod tests {
             rocksdb.iter::<tables::AccountsHistory>().unwrap().count() > 0,
             "Genesis entries should be preserved"
         );
+
+        // An empty store gets the same entries genesis initialization writes
+        let temp_dir = TempDir::new()?;
+        let restored = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build()?;
+        assert_eq!(restored.check_consistency(&provider)?, None);
+        assert_eq!(
+            restored.iter::<tables::AccountsHistory>()?.collect::<ProviderResult<Vec<_>>>()?,
+            rocksdb.iter::<tables::AccountsHistory>()?.collect::<ProviderResult<Vec<_>>>()?
+        );
+        drop(restored);
+
+        // Mainnet genesis has no storage, so a read-only store passes without a write
+        let read_only = RocksDBBuilder::new(temp_dir.path())
+            .with_default_tables()
+            .with_read_only(true)
+            .build()?;
+        assert_eq!(read_only.check_consistency(&provider)?, None);
 
         Ok(())
     }
