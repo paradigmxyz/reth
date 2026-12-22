@@ -169,7 +169,7 @@ fn valid_bal(address: Address) -> (Bytes, B256) {
     (Bytes::from(buf), compute_block_access_list_hash(&bal))
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn account_range_roundtrip_carries_slim_encoding_and_proof() {
     reth_tracing::init_test_tracing();
 
@@ -243,7 +243,7 @@ async fn account_range_roundtrip_carries_slim_encoding_and_proof() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn account_range_bounded_by_response_bytes_excludes_trailing_account() {
     reth_tracing::init_test_tracing();
 
@@ -308,7 +308,7 @@ async fn account_range_bounded_by_response_bytes_excludes_trailing_account() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn storage_range_roundtrip_carries_rlp_values_and_proof() {
     reth_tracing::init_test_tracing();
 
@@ -378,7 +378,7 @@ async fn storage_range_roundtrip_carries_rlp_values_and_proof() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn storage_range_empty_window_returns_boundary_slot() {
     reth_tracing::init_test_tracing();
 
@@ -445,7 +445,7 @@ async fn storage_range_empty_window_returns_boundary_slot() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn storage_ranges_multi_account_bounds_only_first_account() {
     reth_tracing::init_test_tracing();
 
@@ -551,7 +551,7 @@ async fn storage_ranges_multi_account_bounds_only_first_account() {
     assert_boundary_proof(storage_root_a, last_a.0, Some(alloy_rlp::encode(last_a.1)), &proof);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
     reth_tracing::init_test_tracing();
 
@@ -627,7 +627,7 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
     // An older root inside the retention window resolves to the account data at that root.
     // Using the real last account hash as the limit forces a hash-limit stop, so a proof is
     // still expected.
-    let response = tokio::time::timeout(
+    let response = reth_concurrency::_async::time::timeout(
         Duration::from_secs(5),
         fetch.get_account_range(request(1, retained_root, expected.last().unwrap().0)),
     )
@@ -656,7 +656,7 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
 
     // A root outside the retention window is treated like one that never existed and is
     // unresolvable, so the handler returns an empty response instead of hanging.
-    let response = tokio::time::timeout(
+    let response = reth_concurrency::_async::time::timeout(
         Duration::from_secs(5),
         fetch.get_account_range(request(2, expired_root, B256::repeat_byte(0xff))),
     )
@@ -673,7 +673,7 @@ async fn retained_and_expired_account_range_requests_resolve_without_hanging() {
     assert!(proof.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn block_access_lists_roundtrip_preserves_positions_and_request_id() {
     reth_tracing::init_test_tracing();
 
@@ -728,7 +728,7 @@ async fn block_access_lists_roundtrip_preserves_positions_and_request_id() {
     assert_eq!(header_b.block_access_list_hash, Some(keccak256(&bal_b)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn block_access_lists_roundtrip_honors_request_soft_limit() {
     reth_tracing::init_test_tracing();
 
@@ -802,7 +802,7 @@ async fn block_access_lists_roundtrip_honors_request_soft_limit() {
     assert_eq!(block_access_lists, BlockAccessLists(Vec::new()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn byte_codes_roundtrip_preserves_found_code_order() {
     reth_tracing::init_test_tracing();
 

@@ -36,7 +36,8 @@ use reth_primitives_traits::{
 use alloy_consensus::error::ValueError;
 use alloy_eips::eip4844::env_settings::KzgSettings;
 use rand::distr::weighted::WeightedIndex;
-use std::{ops::Range, sync::Arc, time::Instant, vec::IntoIter};
+use reth_concurrency::sync::time::Instant;
+use std::{ops::Range, sync::Arc, vec::IntoIter};
 
 /// A transaction pool implementation using [`MockOrdering`] for transaction ordering.
 ///
@@ -1819,7 +1820,7 @@ mod tests {
     use alloy_consensus::Transaction;
     use alloy_primitives::U256;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_mock_transaction_factory() {
         let mut factory = MockTransactionFactory::default();
 

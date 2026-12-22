@@ -15,7 +15,6 @@ use evm2::bytecode::Bytecode;
 use reth_db_api::{
     tables,
     transaction::{DbTx, DbTxMut},
-    RawKey, RawTable,
 };
 use reth_downloaders::snap::VerifiedAccountRange;
 use reth_primitives_traits::Account;
@@ -307,7 +306,7 @@ impl<T: MetadataProvider> SnapAccountStore for T {
             .map(|(_, account)| account);
         if let Some(hash) = account.map(|account| account.code_hash) &&
             hash != KECCAK256_EMPTY &&
-            self.tx_ref().get::<RawTable<tables::Bytecodes>>(RawKey::new(hash))?.is_none()
+            !self.tx_ref().contains_key::<tables::Bytecodes>(hash)?
         {
             return Err(SnapSyncError::MissingCode { hash })
         }
@@ -381,7 +380,7 @@ impl RangeDependencies {
             // Only presence matters, so stored code is not decoded.
             if account.code_hash != KECCAK256_EMPTY &&
                 available.insert(account.code_hash) &&
-                tx.get::<RawTable<tables::Bytecodes>>(RawKey::new(account.code_hash))?.is_none()
+                !tx.contains_key::<tables::Bytecodes>(account.code_hash)?
             {
                 return Err(SnapSyncError::MissingCode { hash: account.code_hash })
             }
@@ -541,7 +540,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn accounts_dependencies_and_coverage_commit_together() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -558,7 +557,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(coverage));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_partial_range_moves_the_coverage_to_its_next_key() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -573,7 +572,7 @@ mod tests {
         assert_eq!(stored_accounts(&provider), [key(1)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_proven_empty_tail_completes_the_coverage() {
         let accounts = vec![(key(1), account(1)), (key(2), account(2))];
         let (factory, write, _) = started(&accounts);
@@ -590,7 +589,7 @@ mod tests {
         assert!(stored_accounts(&provider).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_range_from_another_origin_changes_nothing() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -610,7 +609,7 @@ mod tests {
         assert_eq!(stored_accounts(&provider), [key(1)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_contract_without_its_storage_or_code_is_refused() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -637,7 +636,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(AccountCoverage::START));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn missing_code_is_named_after_contracts_whose_code_is_stored() {
         let stored_code = code();
         let missing_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01]));
@@ -666,7 +665,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(AccountCoverage::START));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn storage_and_code_are_checked_against_what_the_account_commits_to() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -696,7 +695,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(AccountCoverage::START));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_already_stored_need_not_be_supplied() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -715,7 +714,7 @@ mod tests {
         assert!(coverage.is_complete());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn starting_coverage_again_resumes_where_the_attempt_left_off() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -728,7 +727,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(committed));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_write_from_a_replaced_attempt_changes_nothing() {
         let accounts = accounts();
         let (factory, replaced, generation) = started(&accounts);
@@ -749,7 +748,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_attempt_replaces_what_an_earlier_one_left_in_the_interval() {
         let earlier = accounts();
         let current = vec![(key(1), account(9)), (FAR, account(3))];
@@ -774,7 +773,7 @@ mod tests {
         assert_eq!(first.nonce, 9);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_range_proved_against_another_root_is_refused() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -788,7 +787,7 @@ mod tests {
         assert!(stored_accounts(&provider).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_range_without_recorded_coverage_is_refused() {
         let accounts = accounts();
         let factory = hashed_factory_with_roots(&[state_root(&accounts)]);
@@ -802,7 +801,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn storage_persisted_ahead_of_the_range_commits_with_it() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -814,7 +813,7 @@ mod tests {
         provider.write_hashed_state(&leftover.into_sorted()).unwrap();
         let slots = vec![(SLOT, U256::from(7))];
         let chunk = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, None);
-        provider.commit_storage_chunk(write, B256::ZERO, chunk).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![chunk]).unwrap();
 
         let coverage =
             provider.commit_account_range(write, &range, Default::default(), bytecodes).unwrap();
@@ -824,7 +823,7 @@ mod tests {
         assert!(provider.tx_ref().get::<tables::HashedStorages>(key(1)).unwrap().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn persisted_storage_must_be_complete_and_match_the_account_root() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -836,7 +835,7 @@ mod tests {
         let slots = vec![(SLOT, U256::from(7))];
         let next = Some(B256::repeat_byte(0x66));
         let partial = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, next);
-        provider.commit_storage_chunk(write, B256::ZERO, partial).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![partial]).unwrap();
         let incomplete =
             provider.commit_account_range(write, &range, Default::default(), bytecodes.clone());
         assert!(
@@ -848,7 +847,7 @@ mod tests {
         let provider = factory.database_provider_rw().unwrap();
         let slots = vec![(SLOT, U256::from(8))];
         let wrong = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, None);
-        provider.commit_storage_chunk(write, B256::ZERO, wrong).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![wrong]).unwrap();
         let mismatched =
             provider.commit_account_range(write, &range, Default::default(), bytecodes);
         assert!(matches!(
@@ -858,7 +857,7 @@ mod tests {
         assert_eq!(provider.account_coverage(write).unwrap(), Some(AccountCoverage::START));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_record_this_build_cannot_read_is_reported() {
         let accounts = accounts();
         let (factory, write, _) = started(&accounts);
@@ -912,7 +911,7 @@ mod tests {
         Ok(remaining)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn a_repair_takes_the_pivot_account_and_scheduled_slots() {
         let accounts = accounts();
@@ -943,7 +942,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, key(2)), [(SLOT, U256::from(7))]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_account_the_pivot_lacks_is_removed_with_its_storage() {
         let accounts = accounts();
         let (factory, write) = repairing(&accounts);
@@ -958,7 +957,7 @@ mod tests {
         assert_eq!(provider.snap_repairs(write).unwrap().len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_repair_waits_for_catch_up_to_reach_the_pivot() {
         let accounts = accounts();
         let (factory, write) = repairing(&accounts);
@@ -973,7 +972,7 @@ mod tests {
         assert!(matches!(refused, Err(SnapSyncError::CatchUpBehindPivot { applied: 1, pivot: 2 })));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_attempt_starts_without_repairs() {
         let accounts = accounts();
         let (factory, _) = repairing(&accounts);

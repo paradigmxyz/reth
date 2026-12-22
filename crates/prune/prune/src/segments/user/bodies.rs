@@ -289,7 +289,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bodies_prune_through_pruner() {
         let factory = create_test_provider_factory();
         let tip = 2_499_999;
@@ -333,7 +334,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn checkpoint_reflects_deleted_files_not_target() {
         // Test that checkpoint is set to the highest deleted block, not to_block.
         // When to_block falls in the middle of an undeleted file, checkpoint should reflect
@@ -371,7 +373,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn min_block_updated_on_sync() {
         // Regression test: update_index must update min_block to prevent stale values
         // that can cause pruner to incorrectly delete static files when PruneMode::Before(0) is
@@ -486,7 +489,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bodies_with_tx_lookup_coordination() {
         // Test that bodies pruning correctly coordinates with tx lookup pruning
         // Using tip = 1_523_000 creates 4 static file jars:

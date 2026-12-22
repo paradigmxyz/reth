@@ -40,12 +40,12 @@ use std::sync::Arc;
 
 const ETH: u128 = 1_000_000_000_000_000_000;
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_eip6780_selfdestruct_osaka() -> eyre::Result<()> {
     run_selfdestruct_suite(EthereumHardfork::Osaka).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_eip6780_selfdestruct_amsterdam() -> eyre::Result<()> {
     run_selfdestruct_suite(EthereumHardfork::Amsterdam).await
 }

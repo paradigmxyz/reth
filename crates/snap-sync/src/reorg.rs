@@ -236,7 +236,7 @@ mod tests {
         DecodedBal::from_rlp_bytes(alloy_rlp::encode(Bal::from(changes)).into()).unwrap()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_canonical_pivot_orphans_nothing() {
         let (old, _) = branches();
         let (factory, write) = started(&old, 4);
@@ -247,7 +247,7 @@ mod tests {
         assert!(reorg.orphaned().is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_ancestor_is_the_last_block_both_branches_share() {
         let (old, new) = branches();
         let (factory, write) = started(&old, 4);
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(reorg.orphaned(), kept(&old.headers[3..]));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_ancestor_can_sit_just_below_the_kept_blocks() {
         let address = Address::repeat_byte(0x11);
         let old =
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(reorg.orphaned(), kept(&old.headers[1..]));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_reorg_below_the_kept_blocks_is_unrecoverable() {
         let address = Address::repeat_byte(0x11);
         let depth = KEPT_BLOCKS + 2;
@@ -287,7 +287,7 @@ mod tests {
         assert!(reorg(&factory, write).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn recovery_rewinds_catch_up_to_the_ancestor_and_refuses_old_writes() {
         let (old, new) = branches();
         let (factory, write) = started(&old, 4);
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(reorg.ancestor(), new.tip());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_pivot_reorged_meanwhile_is_refused_without_scheduling() {
         let (old, new) = branches();
         let (factory, write) = started(&old, 4);
@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(reorg(&factory, write).unwrap().ancestor(), old.block(0));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn catch_up_below_the_ancestor_stays_where_it_is() {
         let (old, new) = branches();
         let (factory, write) = started(&old, 1);
@@ -356,7 +356,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn orphaned_changes_to_downloaded_accounts_are_scheduled() {
         let (old, new) = branches();
         let (factory, write) = started(&old, 4);

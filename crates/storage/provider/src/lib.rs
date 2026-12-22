@@ -12,6 +12,10 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// Select one native library per target. Only fuzz + dst installs the simulated Env.
+#[cfg(dst)]
+extern crate rocksdb_dst as rocksdb;
+
 /// Utility functions for initializing the database.
 pub mod init;
 

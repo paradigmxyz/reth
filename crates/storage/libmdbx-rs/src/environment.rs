@@ -9,6 +9,7 @@ use crate::{
 };
 use byteorder::{ByteOrder, NativeEndian};
 use mem::size_of;
+use reth_concurrency::sync::{mpsc::sync_channel, time::sleep};
 use std::{
     ffi::CString,
     fmt::{self, Debug},
@@ -16,8 +17,7 @@ use std::{
     ops::{Bound, RangeBounds},
     path::Path,
     ptr,
-    sync::{mpsc::sync_channel, Arc},
-    thread::sleep,
+    sync::Arc,
     time::Duration,
 };
 use tracing::warn;
@@ -202,6 +202,7 @@ impl Environment {
     ///
     /// ```
     /// # use reth_libmdbx::Environment;
+    /// # let example = || {
     /// let dir = tempfile::tempdir().unwrap();
     /// let env = Environment::builder().open(dir.path()).unwrap();
     /// let info = env.info().unwrap();
@@ -211,6 +212,8 @@ impl Environment {
     /// let total_pgs = info.map_size() / stat.page_size() as usize;
     /// let pgs_in_use = last_pgno - freelist;
     /// let pgs_free = total_pgs - pgs_in_use;
+    /// # };
+    /// # reth_concurrency::sync::Runtime::new().run(example);
     /// ```
     ///
     /// Note:
@@ -511,6 +514,14 @@ impl fmt::Debug for Environment {
 pub enum PageSize {
     MinimalAcceptable,
     Set(usize),
+}
+
+/// Returns the default database page size for this system: the OS page size, limited to the page
+/// sizes MDBX supports.
+pub fn default_page_size() -> usize {
+    // SAFETY: The function has no requirements. It reads the OS page size that MDBX stored when it
+    // was loaded.
+    unsafe { ffi::mdbx_default_pagesize() }
 }
 
 /// Statistics of page operations overall of all (running, completed and aborted) transactions
@@ -984,7 +995,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_handle_slow_readers_callback() {
         static CALLED: AtomicBool = AtomicBool::new(false);
 

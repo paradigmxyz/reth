@@ -1,12 +1,12 @@
 //! Perform DNS lookups
 
 use crate::tree::has_entry_prefix;
-use dashmap::DashMap;
 pub use hickory_resolver::{net::NetError, TokioResolver};
 use hickory_resolver::{
     proto::rr::{rdata::TXT, RData, Record},
     ConnectionProvider,
 };
+use reth_concurrency::sync::dashmap::DashMap;
 use std::future::Future;
 use tracing::trace;
 
@@ -129,7 +129,7 @@ pub(crate) struct TimeoutResolver(pub(crate) std::time::Duration);
 #[cfg(test)]
 impl Resolver for TimeoutResolver {
     async fn lookup_txt(&self, _query: &str) -> Option<String> {
-        tokio::time::sleep(self.0).await;
+        reth_concurrency::_async::time::sleep(self.0).await;
         None
     }
 }
@@ -176,7 +176,7 @@ mod tests {
     async fn spawn_txt_server(strings: Vec<String>) -> SocketAddr {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let mut buf = [0u8; 512];
             while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                 let request = Message::from_bytes(&buf[..len]).unwrap();
@@ -214,7 +214,8 @@ mod tests {
         )
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn txt_entry_joins_character_strings() {
         let entry = long_branch_entry();
         let strings = character_strings(&entry);
@@ -224,7 +225,7 @@ mod tests {
         assert_eq!(txt_entry(&TXT::new(strings)), Some(entry));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lookup_txt_reads_record_split_over_character_strings() {
         let entry = long_branch_entry();
         let addr = spawn_txt_server(character_strings(&entry)).await;
@@ -238,7 +239,8 @@ mod tests {
         Record::from_rdata(Name::root(), 60, RData::TXT(TXT::new(vec![entry.to_string()])))
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn find_txt_entry_skips_unrelated_records() {
         let entry = "enrtree-root:v1 e=enr-root l=link-root seq=1 sig=signature";
         let records = [

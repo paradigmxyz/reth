@@ -122,7 +122,7 @@ impl<'a, DB> ExecutionWitnessRecord<'a, DB> {
                 .extend(state_provider.hashed_post_state(&wiped_state)?);
         }
         let (hashed_state, keys) = self.hashed_post_state();
-        let state = state_provider.witness(Default::default(), hashed_state, mode)?;
+        let state = state_provider.witness(hashed_state, mode)?;
         Ok(ExecutionWitness { state, codes, keys, ..Default::default() })
     }
 

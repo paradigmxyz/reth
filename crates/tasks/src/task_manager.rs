@@ -1,12 +1,15 @@
-//! Native Tokio task management and blocking-task integration.
+//! Selected async task management and blocking-task integration.
 
 use crate::{
     shutdown::{signal, Shutdown, Signal},
     Runtime,
 };
-use reth_concurrency::sync::{
-    atomic::{AtomicUsize, Ordering},
-    thread, time,
+use reth_concurrency::{
+    _async::{runtime::Handle, task, task::JoinHandle},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        thread, time,
+    },
 };
 use std::{
     any::Any,
@@ -15,11 +18,7 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
-use tokio::{
-    runtime::Handle,
-    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-    task::{self, JoinHandle},
-};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tracing::debug;
 
 /// A [`TaskExecutor`] is now an alias for [`Runtime`].
@@ -78,7 +77,8 @@ where
         .unwrap_or_else(|e| panic!("failed to spawn scoped thread {name:?}: {e}"))
 }
 
-/// Spawns a blocking closure on the current tokio runtime, like [`tokio::task::spawn_blocking`].
+/// Spawns a blocking closure on the current tokio runtime, like
+/// [`reth_concurrency::_async::task::spawn_blocking`].
 ///
 /// The closure is boxed first, so tokio's blocking task machinery is instantiated once per return
 /// type `R` instead of once per closure type.

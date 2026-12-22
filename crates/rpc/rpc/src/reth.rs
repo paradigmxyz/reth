@@ -176,7 +176,7 @@ where
         for block_number in start_block..start_block + block_count {
             let Some(block) = self
                 .provider()
-                .recovered_block(block_number.into(), TransactionVariant::WithHash)?
+                .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
             else {
                 if block_number == start_block {
                     return Ok(None)
@@ -312,7 +312,7 @@ where
     T: Serialize,
 {
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -346,7 +346,7 @@ async fn finalized_chain_notifications<N>(
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -449,20 +449,22 @@ struct RethApiInner<Provider, EvmConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Block, Header};
+    use alloy_consensus::{constants::ETH_TO_WEI, Block, Header};
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::Address;
     use evm2::evm::AccountInfo;
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
+    use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::Block as _;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
         BlockWriter,
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
 
-    #[test]
+    #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
         let transitions = [
             (1, None, Some(0)),      // Zero-balance creation.
@@ -548,5 +550,47 @@ mod tests {
                 (Address::with_last_byte(6), U256::ZERO),
             ])
         );
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn block_execution_outcome_at_tip() {
+        let provider = MockEthProvider::default();
+        let beneficiary = Address::with_last_byte(0x42);
+        let first = Header { number: 1, ..Default::default() };
+        let second =
+            Header { number: 2, parent_hash: first.hash_slow(), beneficiary, ..Default::default() };
+        for header in [first, second] {
+            provider.add_block(header.hash_slow(), Block { header, body: Default::default() });
+        }
+        let api = RethApi::new(
+            provider,
+            EthEvmConfig::mainnet(),
+            BlockingTaskGuard::new(1),
+            Runtime::test(),
+        );
+
+        // The default one-block request includes the mining reward.
+        let single = api.block_execution_outcome(2.into(), None).await.unwrap().unwrap();
+        assert_eq!(single.first_block(), 2);
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single.account(&beneficiary).unwrap().unwrap().balance,
+            U256::from(5 * ETH_TO_WEI)
+        );
+
+        // A batch ending past the tip returns the same single block.
+        let two = Some(U64::from(2));
+        assert_eq!(api.block_execution_outcome(2.into(), two).await.unwrap(), Some(single));
+        let batch = api.block_execution_outcome(1.into(), two).await.unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.first_block(), 1);
+        assert_eq!(api.block_execution_outcome(3.into(), two).await.unwrap(), None);
+
+        let cancel = CancelOnDrop::default();
+        drop(cancel.clone());
+        assert!(matches!(
+            api.try_block_execution_outcome(2.into(), 1, &cancel),
+            Err(EthApiError::InternalEthError)
+        ));
     }
 }

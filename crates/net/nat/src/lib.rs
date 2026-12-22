@@ -16,6 +16,7 @@ pub mod net_if;
 
 pub use net_if::{NetInterfaceError, DEFAULT_NET_IF_NAME};
 
+use reth_concurrency::_async::time;
 use std::{
     fmt,
     future::{poll_fn, Future},
@@ -150,7 +151,7 @@ impl FromStr for NatResolver {
 pub struct ResolveNatInterval {
     resolver: NatResolver,
     future: Option<Pin<Box<dyn Future<Output = Option<IpAddr>> + Send>>>,
-    interval: tokio::time::Interval,
+    interval: time::Interval,
 }
 
 impl fmt::Debug for ResolveNatInterval {
@@ -164,29 +165,26 @@ impl fmt::Debug for ResolveNatInterval {
 }
 
 impl ResolveNatInterval {
-    fn with_interval(resolver: NatResolver, mut interval: tokio::time::Interval) -> Self {
+    fn with_interval(resolver: NatResolver, mut interval: time::Interval) -> Self {
         // Resolving once is sufficient after a delay; do not replay missed attempts in a burst.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self { resolver, future: None, interval }
     }
 
     /// Creates a new [`ResolveNatInterval`] that attempts to resolve the public IP with interval of
-    /// period. See also [`tokio::time::interval`]
+    /// period. See also [`time::interval`]
     #[track_caller]
     pub fn interval(resolver: NatResolver, period: Duration) -> Self {
-        let interval = tokio::time::interval(period);
+        let interval = time::interval(period);
         Self::with_interval(resolver, interval)
     }
 
     /// Creates a new [`ResolveNatInterval`] that attempts to resolve the public IP with interval of
-    /// period with the first attempt starting at `start`. See also [`tokio::time::interval_at`]
+    /// period with the first attempt starting at `start`. See also
+    /// [`time::interval_at`]
     #[track_caller]
-    pub fn interval_at(
-        resolver: NatResolver,
-        start: tokio::time::Instant,
-        period: Duration,
-    ) -> Self {
-        let interval = tokio::time::interval_at(start, period);
+    pub fn interval_at(resolver: NatResolver, start: time::Instant, period: Duration) -> Self {
+        let interval = time::interval_at(start, period);
         Self::with_interval(resolver, interval)
     }
 
@@ -239,6 +237,13 @@ pub async fn external_ip() -> Option<IpAddr> {
 ///
 /// Network and interface resolution require an active Tokio runtime. Only
 /// [`NatResolver::ExternalIp`] and [`NatResolver::None`] are guaranteed to work without one.
+#[cfg_attr(
+    all(feature = "fuzz", dst),
+    expect(
+        clippy::disallowed_methods,
+        reason = "Operating-system interface lookup requires the native Tokio blocking pool."
+    )
+)]
 pub async fn external_addr_with(resolver: NatResolver) -> Option<IpAddr> {
     match resolver {
         NatResolver::Any | NatResolver::Upnp | NatResolver::PublicIp => resolve_external_ip().await,
@@ -269,6 +274,13 @@ pub async fn external_addr_with(resolver: NatResolver) -> Option<IpAddr> {
     }
 }
 
+#[cfg_attr(
+    all(feature = "fuzz", dst),
+    expect(
+        clippy::disallowed_methods,
+        reason = "TLS and system proxy setup requires the native Tokio blocking pool."
+    )
+)]
 async fn resolve_external_ip() -> Option<IpAddr> {
     // Client setup can read system proxy and TLS configuration. Keep it off the task polling
     // discovery; the requests themselves use async I/O and share the same client.
@@ -315,7 +327,7 @@ mod tests {
     use futures_util::FutureExt;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[ignore]
     async fn get_external_ip() {
         reth_tracing::init_test_tracing();
@@ -323,7 +335,7 @@ mod tests {
         dbg!(ip);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[ignore]
     async fn get_external_ip_interval() {
         reth_tracing::init_test_tracing();
@@ -335,7 +347,7 @@ mod tests {
         dbg!(ip);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn interval_preserves_pending_resolution() {
         let period = Duration::from_secs(5);
         let next_ip: IpAddr = "203.0.113.7".parse().unwrap();
@@ -348,19 +360,27 @@ mod tests {
             interval.future = Some(Box::pin(async move { rx.await.unwrap() }));
             assert!(interval.tick().now_or_never().is_none());
 
-            tokio::time::advance(period * 3).await;
+            time::advance(period * 3).await;
             assert!(interval.tick().now_or_never().is_none());
             tx.send(result).expect("the pending resolution must not be dropped");
             assert_eq!(interval.tick().await, result);
 
             // The next attempt waits for its interval after either success or failure.
             assert!(interval.tick().now_or_never().is_none());
-            tokio::time::advance(period).await;
+            time::advance(period).await;
             assert_eq!(interval.tick().await, Some(next_ip));
         }
     }
 
     #[test]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "This regression tests the native Tokio blocking pool and operating-system interface lookup."
+        )
+    )]
     fn netif_resolution_does_not_block_the_runtime() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

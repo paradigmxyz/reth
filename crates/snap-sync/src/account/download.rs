@@ -17,7 +17,7 @@ use reth_storage_api::{
 };
 use reth_tasks::Runtime;
 use reth_trie_common::HashedStorage;
-use std::fmt;
+use std::{fmt, future::Future};
 
 /// Downloads the account ranges an attempt still needs, one at a time in key order.
 ///
@@ -63,7 +63,7 @@ where
         let (write, root_hash, coverage) = self.active_write()?;
         self.coverage = Some(coverage);
         let Some(origin) = coverage.next() else { return Ok(None) };
-        self.request(write, root_hash, origin, MAX_HASH).await.map(Some)
+        self.request(write, root_hash, origin, MAX_HASH)?.await.map(Some)
     }
 
     /// Commits `verified` with the storage and code resolved for it, moving the cursor past it.
@@ -94,7 +94,7 @@ where
         let (write, root_hash, _) = self.active_write()?;
         let repairs = self.context.factory().database_provider_ro()?.snap_repairs(write)?;
         let Some(hashed_address) = repairs.first() else { return Ok(None) };
-        self.request(write, root_hash, hashed_address, hashed_address).await.map(Some)
+        self.request(write, root_hash, hashed_address, hashed_address)?.await.map(Some)
     }
 
     /// Commits the account `verified` repairs with the pivot's values of `slots`, returning how
@@ -112,14 +112,32 @@ where
             .await
     }
 
-    // Requests the accounts from `origin` through `limit` under `root_hash`.
-    async fn request(
+    /// Sends the request for the range following `previous`, before `previous` is committed.
+    ///
+    /// `None` when `previous` reaches the end of the keyspace. The range is fetched under the same
+    /// write, so it commits only right after `previous` and under that attempt.
+    pub fn prefetch(
+        &mut self,
+        previous: &VerifiedRange,
+    ) -> Result<
+        Option<impl Future<Output = Result<AccountRangeStep, SnapSyncError>> + use<C, F>>,
+        SnapSyncError,
+    > {
+        let Some(origin) = previous.range.next() else { return Ok(None) };
+        self.request(previous.write, previous.range.state_root(), origin, MAX_HASH).map(Some)
+    }
+
+    // Sends the request for the accounts from `origin` through `limit` under `root_hash`.
+    fn request(
         &mut self,
         write: SnapWrite,
         root_hash: B256,
         origin: B256,
         limit: B256,
-    ) -> Result<AccountRangeStep, SnapSyncError> {
+    ) -> Result<
+        impl Future<Output = Result<AccountRangeStep, SnapSyncError>> + use<C, F>,
+        SnapSyncError,
+    > {
         let request = GetAccountRangeMessage {
             request_id: self.context.next_request_id(),
             root_hash,
@@ -133,13 +151,15 @@ where
             self.context.runtime().clone(),
         )?;
 
-        Ok(match downloader.await? {
-            AccountRangeOutcome::Verified(range) => {
-                AccountRangeStep::Verified(VerifiedRange { write, range })
-            }
-            AccountRangeOutcome::Unavailable { peer_id } => {
-                AccountRangeStep::Unavailable { origin, peer_id }
-            }
+        Ok(async move {
+            Ok(match downloader.await? {
+                AccountRangeOutcome::Verified(range) => {
+                    AccountRangeStep::Verified(VerifiedRange { write, range })
+                }
+                AccountRangeOutcome::Unavailable { peer_id } => {
+                    AccountRangeStep::Unavailable { origin, peer_id }
+                }
+            })
         })
     }
 
@@ -269,7 +289,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn downloads_the_trie_in_key_order_and_stops() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -297,7 +317,7 @@ mod tests {
         assert_eq!(stored_accounts(&factory), [key(1), key(2), FAR]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unavailable_response_names_the_peer_and_leaves_the_cursor_in_place() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -324,7 +344,7 @@ mod tests {
         assert_eq!(*client.origins(), [B256::ZERO, B256::ZERO]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn the_download_continues_from_the_coverage_the_store_records() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -346,7 +366,7 @@ mod tests {
         assert_eq!(stored_accounts(&factory), [key(1), key(2), FAR]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_range_fetched_under_a_replaced_attempt_is_refused_at_commit() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -364,7 +384,7 @@ mod tests {
         assert_eq!(download.coverage(), Some(AccountCoverage::START));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn nothing_is_requested_without_an_active_attempt() {
         let (client, mut download) = download([], hashed_factory());
 
@@ -373,7 +393,7 @@ mod tests {
         assert_eq!(download.coverage(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn nothing_is_requested_without_recorded_coverage() {
         let factory = hashed_factory_with_roots(&[state_root(&accounts())]);
         let provider = factory.database_provider_rw().unwrap();
@@ -385,7 +405,7 @@ mod tests {
         assert!(client.origins().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repairs_are_fetched_one_account_at_a_time() {
         let accounts = accounts();
         let factory = started(&accounts);

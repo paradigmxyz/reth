@@ -136,6 +136,10 @@ where
                 let runner = CliRunner::try_with_runtime_config(runtime_config)?;
                 match self.runner_config.take() {
                     Some(config) => runner.with_config(config),
+                    // The node drains RPC on a shutdown request before its tasks stop.
+                    None if matches!(self.cli.command, Commands::Node(_)) => {
+                        runner.with_config(CliRunnerConfig::new().with_shutdown_request(true))
+                    }
                     None => runner,
                 }
             }
@@ -157,8 +161,9 @@ where
         // Deprioritize background threads spawned by tracing/OTel libraries.
         reth_tasks::utils::deprioritize_background_threads();
 
-        // Install the prometheus recorder to be sure to record all metrics
-        install_prometheus_recorder();
+        // Histograms keep every sample until upkeep drains them, even without a metrics endpoint.
+        let recorder = install_prometheus_recorder();
+        runner.block_on(async { recorder.spawn_upkeep() });
 
         run_commands_with::<C, Ext, Rpc, N, SubCmd>(self.cli, runner, components, launcher)
     }
@@ -266,7 +271,8 @@ mod tests {
         assert!(app.guard.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_set_runner() {
         let args = vec!["reth", "config"];
         let cli = Cli::<EthereumChainSpecParser, NoArgs>::try_parse_from(args).unwrap();

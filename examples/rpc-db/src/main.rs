@@ -40,7 +40,7 @@ use myrpc_ext::{MyRpcExt, MyRpcExtApiServer};
 // Custom rpc extension
 pub mod myrpc_ext;
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     // 1. Set up the DB
     let db_path = std::env::var("RETH_DB_PATH")?;

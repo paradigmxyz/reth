@@ -148,7 +148,8 @@ impl SessionLimits {
 mod tests {
     use super::*;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn scale_session_event_buffer() {
         let config = SessionsConfig::default().with_upscaled_event_buffer(10);
         assert_eq!(config.session_event_buffer, DEFAULT_SESSION_EVENT_BUFFER_SIZE);

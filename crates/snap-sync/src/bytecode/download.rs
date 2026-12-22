@@ -1,6 +1,7 @@
 //! Downloads the code an account range's contracts reference, committing every verified response.
 
 use crate::{common::DownloadContext, SnapBytecodeStore, SnapSyncError, VerifiedRange};
+use futures::lock::Mutex;
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{BytecodeDownloader, BytecodeOutcome};
 use reth_eth_wire_types::snap::GetByteCodesMessage;
@@ -10,7 +11,7 @@ use reth_storage_api::{
     DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Default number of code hashes asked for per request.
 pub const DEFAULT_CODE_HASHES: usize = 128;
@@ -43,6 +44,12 @@ impl<C, F> BytecodeDownload<C, F> {
     /// Returns this download asking for at most `max_hashes` code hashes per request, at least one.
     pub const fn with_max_hashes(mut self, max_hashes: usize) -> Self {
         self.max_hashes = if max_hashes == 0 { 1 } else { max_hashes };
+        self
+    }
+
+    /// Makes commits take turns with other downloads holding `lock`.
+    pub(crate) fn with_commit_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.context.set_commit_lock(lock);
         self
     }
 }
@@ -196,7 +203,7 @@ mod tests {
         provider.tx_ref().get::<tables::Bytecodes>(keccak256(code)).unwrap().is_some()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_code_is_requested_once_and_persisted_for_every_account() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -218,7 +225,7 @@ mod tests {
         assert!(coverage.is_complete());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_repair_requests_only_the_code_of_its_account() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -239,7 +246,7 @@ mod tests {
         assert_eq!(*client.code_requests(), [vec![keccak256(code(2))]]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn code_a_peer_does_not_have_stays_missing() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
@@ -271,7 +278,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn requests_ask_for_at_most_the_configured_hashes() {
         let accounts = accounts();
         let (factory, range) = started(&accounts);
