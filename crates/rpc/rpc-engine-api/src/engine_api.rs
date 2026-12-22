@@ -19,6 +19,7 @@ use alloy_rpc_types_engine::{
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
+use reth_concurrency::sync::time::SystemTime;
 use reth_engine_primitives::{
     ConsensusEngineHandle, EngineApiValidator, EngineTypes, PayloadWitnessRequest,
 };
@@ -35,10 +36,7 @@ use reth_storage_api::{
 };
 use reth_tasks::Runtime;
 use reth_transaction_pool::{BestTransactions, TransactionPool};
-use std::{
-    sync::Arc,
-    time::{Instant, SystemTime},
-};
+use std::{sync::Arc, time::Instant};
 use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
@@ -1988,6 +1986,9 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
 
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_chainspec::EthereumHardfork;
+
     type EthTestPool = Pool<
         OkValidator<EthPooledTransaction>,
         CoinbaseTipOrdering<EthPooledTransaction>,
@@ -2768,6 +2769,33 @@ mod tests {
 
         let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes())).await;
         assert_matches!(res, Ok(None));
+    }
+
+    // The host clock is long past Osaka, so the switch is only tested in simulation.
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn get_blobs_versions_switch_at_osaka() {
+        let osaka =
+            MAINNET.ethereum_fork_activation(EthereumHardfork::Osaka).as_timestamp().unwrap();
+        reth_concurrency::sync::Runtime::new()
+            .with_start_time(Duration::from_secs(osaka - 1))
+            .run_async(|| async {
+                let (_handle, api) = setup_engine_api();
+                let error_codes = async || {
+                    [
+                        api.get_blobs_v1_metered(vec![]).await.err(),
+                        api.get_blobs_v2_metered(vec![]).await.err(),
+                        api.get_blobs_v3_metered(vec![]).await.err(),
+                        api.get_blobs_v4_metered(vec![], B128::ZERO).await.err(),
+                    ]
+                    .map(|err| err.map(|err| ErrorObject::from(err).code()))
+                };
+                let unsupported = Some(UNSUPPORTED_FORK_CODE);
+
+                assert_eq!(error_codes().await, [None, unsupported, unsupported, unsupported]);
+                time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(error_codes().await, [unsupported, None, None, None]);
+            });
     }
 
     #[reth_concurrency::test]
