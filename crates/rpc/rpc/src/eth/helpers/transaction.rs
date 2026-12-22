@@ -781,7 +781,15 @@ mod tests {
 
         let mut partial: TransactionRequest = frame_tx.clone().into();
         partial.max_fee = None;
-        let priority = U256::ONE << 180;
+        partial.set_frame_priority_fee(MAX_FRAME_FEE + U256::ONE);
+        assert!(matches!(
+            eth_api.fill_transaction(partial.clone()).await.unwrap_err(),
+            EthApiError::TransactionConversionError(
+                reth_rpc_convert::TransactionConversionError::FromTxReq(err)
+            ) if err == "EIP-8141 fee fields must fit in 128 bits"
+        ));
+
+        let priority = U256::ONE << 96;
         partial.set_frame_priority_fee(priority);
         let filled = eth_api.fill_transaction(partial).await.unwrap();
         let tx = filled.tx.frame_transaction().unwrap();

@@ -19,7 +19,7 @@ mod tests {
         eip7594::{
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
-        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees, MAX_FRAME_FEE},
     };
     use alloy_primitives::{Address, B256, U256};
     use alloy_rpc_types_eth::TransactionRequest;
@@ -203,8 +203,8 @@ mod tests {
                 ..Default::default()
             }],
             fees: TransactionFees {
-                max_fee: U256::ONE << 220,
-                max_priority_fee_per_gas: U256::ONE << 180,
+                max_fee: MAX_FRAME_FEE,
+                max_priority_fee_per_gas: U256::ONE << 96,
             },
             ..Default::default()
         }
