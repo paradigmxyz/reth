@@ -733,6 +733,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     range_update_interval,
                     last_sent_latest_block: None,
                     disconnect_deadline: None,
+                    breach: None,
                 };
 
                 let supports_snap = session.conn.supports_snap();
