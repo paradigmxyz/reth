@@ -84,10 +84,7 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// addresses, e.g. an IPv6 prefix.
 pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
 
-/// Maximum number of handshake packets that fail to answer one WHOAREYOU challenge before it is
-/// dropped. A handshake packet costs two signature checks, so without a limit a flood of forged
-/// packets for one challenge would keep the service busy for the whole challenge lifetime. A few
-/// tries still keep a single forged packet from costing the node its challenge.
+/// Maximum failed handshakes for one WHOAREYOU challenge before it is dropped.
 pub(crate) const MAX_HANDSHAKE_FAILURES: u8 = 3;
 
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
@@ -599,9 +596,7 @@ impl Service {
         if self.is_node_banned(&key.0, now) {
             return
         }
-        // A forged packet from the node's socket must not cost the node its challenge, so it is
-        // removed once a packet proved to answer it, or after [`MAX_HANDSHAKE_FAILURES`] packets
-        // that did not.
+        // Removed only once a packet answers it, or after [`MAX_HANDSHAKE_FAILURES`] failures.
         let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) else {
             trace!(target: "net::discv5", src = %key.1, "dropping handshake without challenge");
             return
@@ -1199,8 +1194,8 @@ impl Service {
         self.announce(key);
     }
 
-    /// Counts a handshake packet that failed to answer the challenge of `key` after a signature
-    /// check, and drops the challenge after [`MAX_HANDSHAKE_FAILURES`] of them.
+    /// Counts a failed handshake for `key` and drops its challenge after
+    /// [`MAX_HANDSHAKE_FAILURES`].
     fn on_failed_handshake(&mut self, key: PeerKey) {
         let Some(challenge) = self.challenges.peek_mut(&key) else { return };
         challenge.failures += 1;
