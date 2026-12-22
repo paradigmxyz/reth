@@ -704,15 +704,11 @@ impl PeersManager {
         if let Some(peer) = self.peers.get_mut(peer_id) &&
             peer.state.is_pending_out()
         {
-            self.connection_info.decr_state(peer.state);
+            self.connection_info.release(peer);
             if peer.is_temporary() {
                 // a temporary peer is removed however its dial ends
-                self.peers.remove(peer_id);
-                self.queued_actions.push_back(PeerAction::PeerRemoved(*peer_id));
-                return
+                self.forget_peer(*peer_id);
             }
-            peer.state = PeerConnectionState::Idle;
-            peer.mark_disconnected();
         }
     }
 
@@ -770,38 +766,27 @@ impl PeersManager {
 
     /// Gracefully disconnected an active session
     pub(crate) fn on_active_session_gracefully_closed(&mut self, peer_id: PeerId) {
-        match self.peers.entry(peer_id) {
-            Entry::Occupied(mut entry) => {
-                trace!(target: "net::peers", ?peer_id, direction=?entry.get().state, "active session gracefully closed");
-                self.connection_info.decr_state(entry.get().state);
+        let Some(peer) = self.peers.get_mut(&peer_id) else { return };
+        trace!(target: "net::peers", ?peer_id, direction=?peer.state, "active session gracefully closed");
+        self.connection_info.release(peer);
 
-                if entry.get().is_temporary() {
-                    // this peer should be removed from the set
-                    entry.remove();
-                    self.queued_actions.push_back(PeerAction::PeerRemoved(peer_id));
-                } else {
-                    let peer = entry.get_mut();
-                    // reset the peer's state
-                    // we reset the backoff counter since we're able to establish a successful
-                    // session to that peer
-                    peer.severe_backoff_counter = 0;
-                    peer.state = PeerConnectionState::Idle;
-                    peer.mark_disconnected();
+        if peer.is_temporary() {
+            // this peer should be removed from the set
+            self.forget_peer(peer_id);
+        } else {
+            // we reset the backoff counter since we're able to establish a successful session to
+            // that peer
+            peer.severe_backoff_counter = 0;
 
-                    // but we're backing off slightly to avoid dialing the peer again right away, to
-                    // give the remote time to also properly register the closed session and clean
-                    // up and to avoid any issues with ip throttling on the remote in case this
-                    // session was terminated right away.
-                    peer.backed_off = true;
-                    self.backed_off_peers.insert(
-                        peer_id,
-                        reth_concurrency::sync::time::Instant::now() +
-                            self.incoming_ip_throttle_duration,
-                    );
-                    trace!(target: "net::peers", ?peer_id, kind=?peer.kind, duration=?self.incoming_ip_throttle_duration, "backing off on gracefully closed session");
-                }
-            }
-            Entry::Vacant(_) => return,
+            // but we're backing off slightly to avoid dialing the peer again right away, to give
+            // the remote time to also properly register the closed session and clean up and to
+            // avoid any issues with ip throttling on the remote in case this session was terminated
+            // right away.
+            trace!(target: "net::peers", ?peer_id, kind=?peer.kind, duration=?self.incoming_ip_throttle_duration, "backing off on gracefully closed session");
+            self.backoff_peer_until(
+                peer_id,
+                reth_concurrency::sync::time::Instant::now() + self.incoming_ip_throttle_duration,
+            );
         }
 
         self.fill_outbound_slots();
@@ -888,100 +873,93 @@ impl PeersManager {
 
         if err.is_fatal_protocol_error() {
             trace!(target: "net::peers", ?remote_addr, ?peer_id, %err, "fatal connection error");
-            // remove the peer to which we can't establish a connection due to protocol related
-            // issues.
-            if let Entry::Occupied(mut entry) = self.peers.entry(*peer_id) {
-                self.connection_info.decr_state(entry.get().state);
-                // only remove if the peer is not trusted
-                if entry.get().is_trusted() {
-                    let peer = entry.get_mut();
-                    peer.state = PeerConnectionState::Idle;
-                    peer.mark_disconnected();
-                } else {
-                    entry.remove();
-                    self.queued_actions.push_back(PeerAction::PeerRemoved(*peer_id));
-                    // If the error is caused by a peer that should be banned from discovery
-                    if err.merits_discovery_ban() {
-                        self.queued_actions.push_back(PeerAction::DiscoveryBanPeerId {
-                            peer_id: *peer_id,
-                            ip_addr: remote_addr.ip(),
-                        })
-                    }
-                }
-            }
-
-            // ban the peer
-            self.ban_peer(*peer_id);
+            self.on_fatal_connection_failure(remote_addr, *peer_id, err);
         } else {
-            let mut backoff_until = None;
-            let mut remove_peer = false;
-
-            if let Some(peer) = self.peers.get_mut(peer_id) {
-                if let Some(kind) = err.should_backoff() {
-                    if peer.is_trusted() || peer.is_static() {
-                        // provide a bit more leeway for trusted peers and use a lower backoff so
-                        // that we keep re-trying them after backing off shortly, but we should at
-                        // least backoff for the low duration to not violate the ip based inbound
-                        // connection throttle that peer has in place, because this peer might not
-                        // have us registered as a trusted peer.
-                        let backoff = self.backoff_durations.low;
-                        backoff_until =
-                            Some(reth_concurrency::sync::time::Instant::now() + backoff);
-                        trace!(target: "net::peers", ?peer_id, ?backoff, "backing off trusted peer");
-                    } else {
-                        // This backoff replaces any escalated one, so a later reset must not
-                        // shorten it.
-                        peer.unauthenticated_dial_failures = 0;
-                        // Increment peer.backoff_counter
-                        if kind.is_severe() {
-                            peer.severe_backoff_counter =
-                                peer.severe_backoff_counter.saturating_add(1);
-                        }
-                        trace!(target: "net::peers", ?peer_id, ?kind, severe_backoff_counter=peer.severe_backoff_counter, "backing off basic peer");
-
-                        let backoff_time =
-                            self.backoff_durations.backoff_until(kind, peer.severe_backoff_counter);
-
-                        // The peer has signaled that it is currently unable to process any more
-                        // connections, so we will hold off on attempting any new connections for a
-                        // while
-                        backoff_until = Some(backoff_time);
-                    }
-                } else {
-                    // If the error was not a backoff error, we reduce the peer's reputation
-                    let reputation_change = self.reputation_weights.change(reputation_change);
-                    peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
-                };
-
-                // a temporary peer is removed however its session ends
-                remove_peer = peer.is_temporary();
-
-                self.connection_info.decr_state(peer.state);
-                peer.state = PeerConnectionState::Idle;
-                peer.mark_disconnected();
-
-                if peer.severe_backoff_counter > self.max_backoff_count &&
-                    !peer.is_trusted() &&
-                    !peer.is_static()
-                {
-                    // mark peer for removal if it has been backoff too many times and is _not_
-                    // trusted or static
-                    remove_peer = true;
-                }
-            }
-
-            // remove peer if it has been marked for removal
-            if remove_peer {
-                trace!(target: "net", ?peer_id, "removed peer after failed connection");
-                let (peer_id, _) = self.peers.remove_entry(peer_id).expect("peer must exist");
-                self.queued_actions.push_back(PeerAction::PeerRemoved(peer_id));
-            } else if let Some(backoff_until) = backoff_until {
-                // otherwise, backoff the peer if marked as such
-                self.backoff_peer_until(*peer_id, backoff_until);
-            }
+            self.on_recoverable_connection_failure(*peer_id, err, reputation_change);
         }
 
         self.fill_outbound_slots();
+    }
+
+    // Bans a peer we can't have a connection with due to protocol related issues, and removes it
+    // unless it is trusted.
+    fn on_fatal_connection_failure(
+        &mut self,
+        remote_addr: &SocketAddr,
+        peer_id: PeerId,
+        err: impl SessionError,
+    ) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            self.connection_info.release(peer);
+            if !peer.is_trusted() {
+                self.forget_peer(peer_id);
+                // If the error is caused by a peer that should be banned from discovery
+                if err.merits_discovery_ban() {
+                    self.queued_actions.push_back(PeerAction::DiscoveryBanPeerId {
+                        peer_id,
+                        ip_addr: remote_addr.ip(),
+                    })
+                }
+            }
+        }
+
+        self.ban_peer(peer_id);
+    }
+
+    // Backs off the peer or reduces its reputation, and removes it if it is temporary or was backed
+    // off too many times.
+    fn on_recoverable_connection_failure(
+        &mut self,
+        peer_id: PeerId,
+        err: impl SessionError,
+        reputation_change: ReputationChangeKind,
+    ) {
+        let Some(peer) = self.peers.get_mut(&peer_id) else { return };
+        self.connection_info.release(peer);
+        let is_trusted_or_static = peer.is_trusted() || peer.is_static();
+
+        let backoff_until = match err.should_backoff() {
+            Some(_) if is_trusted_or_static => {
+                // provide a bit more leeway for trusted peers and use a lower backoff so that we
+                // keep re-trying them after backing off shortly, but we should at least backoff for
+                // the low duration to not violate the ip based inbound connection throttle that
+                // peer has in place, because this peer might not have us registered as a trusted
+                // peer.
+                let backoff = self.backoff_durations.low;
+                trace!(target: "net::peers", ?peer_id, ?backoff, "backing off trusted peer");
+                Some(reth_concurrency::sync::time::Instant::now() + backoff)
+            }
+            Some(kind) => {
+                // This backoff replaces any escalated one, so a later reset must not shorten it.
+                peer.unauthenticated_dial_failures = 0;
+                if kind.is_severe() {
+                    peer.severe_backoff_counter = peer.severe_backoff_counter.saturating_add(1);
+                }
+                trace!(target: "net::peers", ?peer_id, ?kind, severe_backoff_counter=peer.severe_backoff_counter, "backing off basic peer");
+
+                // The peer has signaled that it is currently unable to process any more
+                // connections, so we will hold off on attempting any new connections for a while
+                Some(self.backoff_durations.backoff_until(kind, peer.severe_backoff_counter))
+            }
+            None => {
+                // If the error was not a backoff error, we reduce the peer's reputation
+                let reputation_change = self.reputation_weights.change(reputation_change);
+                peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
+                None
+            }
+        };
+
+        // a temporary peer is removed however its session ends, other peers only if they have been
+        // backed off too many times and are _not_ trusted or static
+        if peer.is_temporary() ||
+            (peer.severe_backoff_counter > self.max_backoff_count && !is_trusted_or_static)
+        {
+            trace!(target: "net", ?peer_id, "removed peer after failed connection");
+            self.forget_peer(peer_id);
+        } else if let Some(backoff_until) = backoff_until {
+            // otherwise, backoff the peer if marked as such
+            self.backoff_peer_until(peer_id, backoff_until);
+        }
     }
 
     /// Invoked if a pending session was disconnected because there's already a connection to the
@@ -1158,6 +1136,12 @@ impl PeersManager {
                 reason: Some(DisconnectReason::DisconnectRequested),
             })
         }
+    }
+
+    // Drops the peer's entry. Its connection slot must have been released before.
+    fn forget_peer(&mut self, peer_id: PeerId) {
+        self.peers.remove(&peer_id);
+        self.queued_actions.push_back(PeerAction::PeerRemoved(peer_id));
     }
 
     /// Bans the peer indefinitely and removes it from the peer set.
@@ -1635,6 +1619,13 @@ impl ConnectionInfo {
             PeerConnectionState::DisconnectingOut | PeerConnectionState::Out => self.decr_out(),
             PeerConnectionState::PendingOut => self.decr_pending_out(),
         }
+    }
+
+    // Frees the slot held by the peer's connection, if any, and marks the peer as idle.
+    const fn release(&mut self, peer: &mut Peer) {
+        self.decr_state(peer.state);
+        peer.state = PeerConnectionState::Idle;
+        peer.mark_disconnected();
     }
 
     const fn decr_out(&mut self) {
