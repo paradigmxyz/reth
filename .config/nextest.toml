@@ -48,7 +48,9 @@ not (
   )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
+    test(=tests::banned_node_packets_are_dropped) or
     test(=tests::dropped_renewal_keeps_queued_bond_ping) or
+    test(=tests::ip_ban_removes_only_matching_nodes) or
     test(=tests::lookups_leave_reserved_pings_for_proven_renewals) or
     test(=tests::ping_buffered_keeps_unreserved_pings_queued) or
     test(=tests::proven_renewal_supersedes_queued_wrong_port) or
@@ -79,6 +81,7 @@ not (
     test(=tests::test_neighbours_exclude_unproven_nodes) or
     test(=tests::test_neighbours_from_unexpected_ip_ignored) or
     test(=tests::test_neighbours_ipv4_mapped_ip_accepted) or
+    test(=tests::test_neighbours_skip_banned_lookup_candidates) or
     test(=tests::test_neighbours_wrong_ip_replay_does_not_poison_cache) or
     test(=tests::test_no_local_in_closest) or
     test(=tests::test_on_neighbours_recursive_lookup) or
@@ -281,6 +284,7 @@ not (
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::mismatched_body_disconnects_its_sender_and_is_fetched_again) or
     test(=transactions::tests::fetched_cells_are_checked_with_the_pool_kzg_settings) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
     test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or
