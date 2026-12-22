@@ -457,7 +457,10 @@ fn insert_size(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::cells::tests::{fixture, subset},
+        blobstore::{
+            cells::tests::{fixture, subset},
+            tests::assert_serves_parity_cells,
+        },
         test_utils::{custom_kzg_settings, OkValidator},
         CoinbaseTipOrdering, EthPooledTransaction, Pool,
     };
@@ -551,26 +554,7 @@ mod tests {
         assert!(cells_and_proofs.blob_cells.iter().all(Option::is_some));
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
 
-        // Parity columns are served as alloy computes them, from the cells kept by validation if
-        // the store has them. Without them, nothing is cached.
-        let (full, all) = fixture();
-        let cell_mask = BlobCellMask::from_bits(1 | 1 << 100 | 1 << 127);
-        let mut request = full.versioned_hashes().collect::<Vec<_>>();
-        request.reverse();
-        let mut expected = vec![None; request.len()];
-        for (idx, found) in full.match_versioned_hashes_cells(&request, cell_mask).unwrap() {
-            expected[idx] = Some(found);
-        }
-        let plain = B256::random();
-        store.insert(plain, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
-        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
-        assert!(!store.inner.computed.cache.lock().cells.contains(&plain));
-
-        let tx = B256::random();
-        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
-        store.insert(tx, pooled).unwrap();
-        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
-        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
+        assert_serves_parity_cells(&store, &store.inner.computed);
     }
 
     #[reth_concurrency::test]

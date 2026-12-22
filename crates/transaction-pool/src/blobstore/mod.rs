@@ -784,6 +784,29 @@ mod tests {
     use crate::blobstore::cells::tests::{fixture, subset};
     use alloy_eips::{eip4844::Blob, eip7594::CELLS_PER_EXT_BLOB};
 
+    // Checks that `store` serves parity columns as alloy computes them, from the cells validation
+    // kept if it has them in `computed`. Without them, nothing is cached.
+    pub(super) fn assert_serves_parity_cells(store: &impl BlobStore, computed: &ComputedCells) {
+        let (full, all) = fixture();
+        let cell_mask = BlobCellMask::from_bits(1 | 1 << 100 | 1 << 127);
+        let mut request = full.versioned_hashes().collect::<Vec<_>>();
+        request.reverse();
+        let mut expected = vec![None; request.len()];
+        for (idx, found) in full.match_versioned_hashes_cells(&request, cell_mask).unwrap() {
+            expected[idx] = Some(found);
+        }
+        let plain = B256::random();
+        store.insert(plain, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
+        assert!(!computed.cache.lock().cells.contains(&plain));
+
+        let tx = B256::random();
+        let pooled = PooledBlobSidecar::with_computed_cells(full.clone(), all.cells().to_vec());
+        store.insert(tx, pooled).unwrap();
+        assert!(computed.cache.lock().cells.contains(&tx));
+        assert_eq!(store.get_by_versioned_hashes_v4(&request, cell_mask).unwrap(), expected);
+    }
+
     // A store with the sizes it counts for a cell sidecar and for the full sidecar.
     struct TestStore {
         store: Box<dyn BlobStore>,
