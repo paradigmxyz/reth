@@ -1167,6 +1167,12 @@ async fn authenticate<N: NetworkPrimitives>(
             extra_handlers,
         )
         .await
+        .unwrap_or_else(|error| PendingSessionEvent::Disconnected {
+            remote_addr,
+            session_id,
+            direction,
+            error: Some(error),
+        })
     }
     .boxed();
 

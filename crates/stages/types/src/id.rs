@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
-use std::{collections::HashMap, sync::OnceLock};
+use alloy_primitives::map::HashMap;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 /// Stage IDs for all known stages.
 ///
@@ -125,7 +127,8 @@ impl StageId {
         #[cfg(feature = "std")]
         ENCODED_STAGE_IDS
             .get_or_init(|| {
-                let mut map = HashMap::with_capacity(Self::ALL.len());
+                let mut map =
+                    HashMap::with_capacity_and_hasher(Self::ALL.len(), Default::default());
                 for stage_id in Self::ALL {
                     map.insert(stage_id, stage_id.to_string().into_bytes());
                 }
