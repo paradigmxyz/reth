@@ -110,7 +110,7 @@ pub struct PooledBlobSidecar {
     availability: BlobCellAvailability,
     cells: Option<Arc<BlobTransactionCellSidecar>>,
     // Every cell of the full sidecar, computed by validation, so the store can serve them.
-    pub(crate) computed_cells: Option<Arc<[Cell]>>,
+    pub(crate) computed_cells: Option<Arc<Vec<Cell>>>,
 }
 
 impl PooledBlobSidecar {
@@ -625,7 +625,7 @@ impl ComputedCells {
         let cells = match cached {
             Some(cells) => cells,
             None => {
-                let cells: Arc<[Cell]> = sidecar
+                let cells: Arc<Vec<Cell>> = sidecar
                     .compute_cells()
                     .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                     .into();
@@ -646,6 +646,15 @@ impl ComputedCells {
         versioned_hashes: &[B256],
         cell_mask: BlobCellMask,
     ) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
+        let compute = || {
+            sidecar
+                .match_versioned_hashes_cells(versioned_hashes, cell_mask)
+                .map(Iterator::collect)
+                .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        };
+        if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
+            return compute()
+        }
         let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
         let matches = versioned_hashes
             .iter()
@@ -658,14 +667,8 @@ impl ComputedCells {
         if matches.is_empty() {
             return Ok(Vec::new())
         }
-        let has_parity = !cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS);
-        let cached = has_parity.then(|| self.cache.lock().cells.get(&tx).cloned()).flatten();
-        let Some(cells) = cached else {
-            return Ok(sidecar
-                .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                .collect())
-        };
+        let cached = self.cache.lock().cells.get(&tx).cloned();
+        let Some(cells) = cached else { return compute() };
         // A blob without all of its cells or proofs is skipped, as alloy does.
         let (cells, _) = cells.as_chunks::<CELLS_PER_EXT_BLOB>();
         let (proofs, _) = sidecar.cell_proofs.as_chunks::<CELLS_PER_EXT_BLOB>();
@@ -695,19 +698,19 @@ impl ComputedCells {
     }
 
     // Caches every cell of `tx`.
-    fn insert(&self, tx: TxHash, cells: Arc<[Cell]>) {
+    fn insert(&self, tx: TxHash, cells: Arc<Vec<Cell>>) {
         let cache = &mut *self.cache.lock();
         // A concurrent request may have computed them first. Empty cells add no size, so caching
         // them would escape the eviction.
         if cells.is_empty() || cache.cells.contains(&tx) {
             return
         }
-        cache.size += size_of_val(&*cells);
+        cache.size += size_of_val(cells.as_slice());
         cache.cells.insert(tx, cells);
         while cache.size > self.max_size &&
             let Some((_, evicted)) = cache.cells.pop_oldest()
         {
-            cache.size -= size_of_val(&*evicted);
+            cache.size -= size_of_val(evicted.as_slice());
         }
     }
 
@@ -724,7 +727,7 @@ impl ComputedCells {
     pub(crate) fn remove(&self, tx: &TxHash) {
         let cache = &mut *self.cache.lock();
         if let Some(evicted) = cache.cells.remove(tx) {
-            cache.size -= size_of_val(&*evicted);
+            cache.size -= size_of_val(evicted.as_slice());
         }
     }
 }
@@ -746,7 +749,7 @@ impl Default for ComputedCells {
 // is full again.
 #[derive(Debug)]
 struct ComputedCache {
-    cells: LruMap<TxHash, Arc<[Cell]>, FbBuildHasher<32>>,
+    cells: LruMap<TxHash, Arc<Vec<Cell>>, FbBuildHasher<32>>,
     size: usize,
     full_at: Instant,
 }
@@ -948,7 +951,7 @@ mod tests {
         assert_eq!(computed.matching_cells(second, full, mask).unwrap(), expected);
         assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), Some(Vec::new()));
         // Caching the second again counts its size once, so it is not evicted.
-        computed.insert(second, all.cells().into());
+        computed.insert(second, all.cells().to_vec().into());
         assert_eq!(computed.matching_cells(second, &empty, mask).unwrap(), expected);
         // Empty cells are not cached.
         let third = B256::random();
@@ -966,7 +969,7 @@ mod tests {
         let (full, all) = fixture();
         let computed = ComputedCells::default();
         let tx = B256::random();
-        computed.insert(tx, all.cells().into());
+        computed.insert(tx, all.cells().to_vec().into());
         // The second blob lacks its last proof, so only the first is served.
         let mut short = full.clone();
         short.cell_proofs.pop();
@@ -982,15 +985,15 @@ mod tests {
         let computed =
             ComputedCells { max_size: 2 * size_of_val(all.cells()), ..Default::default() };
         let (oldest, newer, newest) = (B256::random(), B256::random(), B256::random());
-        computed.insert(oldest, all.cells().into());
-        computed.insert(newer, all.cells().into());
+        computed.insert(oldest, all.cells().to_vec().into());
+        computed.insert(newer, all.cells().to_vec().into());
         // A request matching none of its blobs leaves the oldest entry first to be evicted.
         let parity = BlobCellMask::from_bits(1 << 100);
         assert!(computed
             .match_versioned_hashes(oldest, full, &[B256::ZERO], parity)
             .unwrap()
             .is_empty());
-        computed.insert(newest, all.cells().into());
+        computed.insert(newest, all.cells().to_vec().into());
         let cache = computed.cache.lock();
         assert!(!cache.cells.contains(&oldest));
         assert!(cache.cells.contains(&newer));

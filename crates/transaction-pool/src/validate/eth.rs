@@ -2654,7 +2654,7 @@ mod tests {
             assert_eq!(sidecar.as_eip7594(), Some(&full));
             assert!(sidecar.availability().is_full());
             // The cells computed to check the proofs are kept for the store.
-            assert_eq!(sidecar.computed_cells.as_deref(), Some(all.cells()));
+            assert_eq!(sidecar.computed_cells.as_deref().unwrap(), all.cells());
         }
 
         // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
