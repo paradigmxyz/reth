@@ -1,8 +1,6 @@
 use crate::{Stage, StageId};
-use std::{
-    collections::HashMap,
-    fmt::{Debug, Formatter},
-};
+use alloy_primitives::map::HashMap;
+use std::fmt::{Debug, Formatter};
 
 /// Combines multiple [`Stage`]s into a single unit.
 ///

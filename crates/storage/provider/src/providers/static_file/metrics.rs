@@ -1,9 +1,9 @@
-use std::{collections::HashMap, time::Duration};
-
+use alloy_primitives::map::HashMap;
 use itertools::Itertools;
 use metrics::{Counter, Gauge, Histogram};
 use reth_metrics::Metrics;
 use reth_static_file_types::{StaticFileMap, StaticFileSegment};
+use std::time::Duration;
 use strum::{EnumIter, IntoEnumIterator};
 
 /// Metrics for the static file provider.
