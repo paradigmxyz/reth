@@ -1193,7 +1193,8 @@ async fn authenticate<N: NetworkPrimitives>(
     }
 }
 
-/// Returns an [`ECIESStream`] if it can be built.
+/// Returns an [`ECIESStream`] if it can be built. If not, returns the [`ECIESError`], which
+/// [`authenticate`] reports as [`PendingSessionEvent::Disconnected`].
 ///
 /// The stream uses the configured frame size width and rejects frames larger than the worst-case
 /// compressed size of a `p2p_max_payload_size` payload.
