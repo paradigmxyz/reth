@@ -74,6 +74,11 @@ impl BlobCellAvailability {
         BlobCellMask::from_bits((high << 64) | low)
     }
 
+    // Returns whether both handles share the same cells.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Returns true if all blob cells are available.
     pub fn is_full(&self) -> bool {
         self.get() == BlobCellMask::ALL

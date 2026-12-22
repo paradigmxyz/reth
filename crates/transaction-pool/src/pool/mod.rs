@@ -1427,19 +1427,23 @@ where
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
         let result = match blob.take_cells() {
             Some(cells) => {
+                // Only the pooled admission writes its sample, so a late write can't replace the
+                // sample of a re-admission. The pool lock keeps the tx from leaving meanwhile.
+                let pool = self.pool.read();
+                let is_pooled = pool.get(&hash).is_some_and(|tx| {
+                    tx.transaction
+                        .blob_cell_availability()
+                        .is_some_and(|availability| availability.ptr_eq(blob.availability()))
+                });
+                if !is_pooled {
+                    return
+                }
                 let mask = cells.mask();
-                self.blob_store.insert_cells(hash, Arc::unwrap_or_clone(cells)).inspect(|_| {
-                    blob.availability().set(mask);
-                    // A sample written after its tx left would stay, so it is deleted again. The
-                    // pool lock is held so that a re-admission stores its own sample afterwards.
-                    // A full sidecar is kept instead: a mined tx needs it until its block is
-                    // finalized.
-                    let pool = self.pool.read();
-                    if !pool.contains(&hash) {
-                        self.delete_blob(hash);
-                    }
-                })
+                self.blob_store
+                    .insert_cells(hash, Arc::unwrap_or_clone(cells))
+                    .inspect(|_| blob.availability().set(mask))
             }
+            // Kept even if its tx left, since a mined tx needs it until its block is finalized.
             None => self.blob_store.insert(hash, blob),
         };
         if let Err(err) = &result {
@@ -1880,6 +1884,9 @@ mod tests {
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use tokio::sync::mpsc::error::TryRecvError;
+
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::thread;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
@@ -2378,20 +2385,22 @@ mod tests {
             // added to it.
             pool.remove_transactions(vec![hash]);
             assert_eq!(pool.add_sample_cells(hash, added), None);
+            pool.delete_blob(hash);
             pool.insert_blob(hash, sample);
             assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);
         }
     }
 
-    // The first admission may still be writing its sample when the tx is removed and re-admitted.
-    // One or two seeds in a thousand pause it where dropping the pool lock would lose the sample.
+    // The first admission may still be writing its sample when the tx is removed and re-admitted
+    // with other cells, while a fetch adds more of them.
     #[cfg(all(feature = "fuzz", dst))]
     #[test]
     fn readmitted_blob_tx_keeps_its_sample() {
-        for seed in 0..5_000 {
+        for seed in 0..2_000 {
             reth_concurrency::sync::Runtime::with_seed(seed).run(move || {
-                let (tx, cells) = sampled_blob_transaction(BlobCellMask::from_bits(0b11));
+                let [(tx, first), (_, second), (_, gained)] = [0b11, 0b101, 0b1000]
+                    .map(|mask| sampled_blob_transaction(BlobCellMask::from_bits(mask)));
                 let hash = *tx.hash();
                 let pool = Arc::new(PoolInner::new(
                     OkValidator::default(),
@@ -2399,22 +2408,25 @@ mod tests {
                     InMemoryBlobStore::default(),
                     PoolConfig::default(),
                 ));
-                let first = reth_concurrency::sync::thread::spawn({
-                    let (pool, tx, cells) = (pool.clone(), tx.clone(), cells.clone());
-                    move || {
-                        let _ = add_sampled_transaction(
-                            &pool,
-                            &tx,
-                            PooledBlobSidecar::from_cells(cells),
-                        );
-                    }
+                let add = move |pool: &PoolInner<_, _, _>, cells| {
+                    let _ =
+                        add_sampled_transaction(pool, &tx, PooledBlobSidecar::from_cells(cells));
+                };
+                let admission = thread::spawn({
+                    let (pool, add) = (pool.clone(), add.clone());
+                    move || add(&pool, first)
+                });
+                let fetch = thread::spawn({
+                    let pool = pool.clone();
+                    move || pool.add_sample_cells(hash, gained)
                 });
                 pool.remove_transactions(vec![hash]);
-                let _ = add_sampled_transaction(&pool, &tx, PooledBlobSidecar::from_cells(cells));
-                first.join().unwrap();
+                add(&pool, second);
+                admission.join().unwrap();
+                fetch.join().unwrap();
 
-                let pooled = pool.get(&hash).unwrap();
                 let stored = pool.blob_store().get_cell_sidecar(hash).unwrap();
+                let pooled = pool.get(&hash).unwrap();
                 assert_eq!(
                     stored.map(|cells| cells.mask()),
                     Some(pooled.transaction.blob_cell_availability().unwrap().get()),
