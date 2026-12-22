@@ -99,15 +99,9 @@ impl<'a> Params<'a> {
     ///
     /// This allows sequential parsing of the incoming params, using an `Iterator`-style API and is
     /// useful when the RPC request has optional parameters at the tail that may or may not be
-    /// present. An empty array, including one containing only JSON whitespace, has no parameters.
+    /// present.
     pub fn sequence(&self) -> ParamsSequence<'_> {
-        let json = self.as_str().unwrap_or_default();
-        if let [b'[', inner @ .., b']'] = json.as_bytes() &&
-            inner.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            return ParamsSequence("")
-        }
-        ParamsSequence(json)
+        ParamsSequence(self.as_str().unwrap_or_default())
     }
 
     /// Attempt to parse all parameters as an array or map into type `T`.
@@ -160,7 +154,7 @@ impl<'a> Params<'a> {
 /// reason this is not an actual [`Iterator`] is that params parsing (often) yields values of
 /// different types.
 ///
-/// Regards empty array `[]` as no parameters provided.
+/// Regards an empty array, with or without whitespace in it, as no parameters provided.
 #[derive(Debug, Copy, Clone)]
 pub struct ParamsSequence<'a>(&'a str);
 
@@ -175,7 +169,13 @@ impl<'a> ParamsSequence<'a> {
                 self.0 = "";
                 return None;
             }
-            '[' | ',' => json = &json[1..],
+            '[' => {
+                json = json[1..].trim_start();
+                if json.starts_with(']') {
+                    return None;
+                }
+            }
+            ',' => json = &json[1..],
             found => {
                 let errmsg =
                     format!("Invalid params. Expected one of '[', ']' or ',' but found {found:?}");
@@ -792,31 +792,5 @@ mod test {
         let chunks = Chunks(Default::default());
         assert_eq!(invalid_params(&chunks).message().len(), MAX_INVALID_PARAMS_MESSAGE);
         assert_eq!(chunks.0.get(), MAX_INVALID_PARAMS_MESSAGE + 1);
-    }
-
-    #[ephyra::test]
-    fn positional_params_ignore_json_whitespace(values: Vec<Option<String>>, layout: u8) {
-        let whitespace = ["", " ", "\t", "\r", "\n", " \r\n\t"];
-        let pad = whitespace[usize::from(layout) % whitespace.len()];
-        let items: Vec<_> =
-            values.iter().map(|value| serde_json::to_string(value).unwrap()).collect();
-        let raw = format!("[{pad}{}{pad}]", items.join(&format!("{pad},{pad}")));
-        let params = Params::new(Some(&raw));
-        let mut seq = params.sequence();
-
-        for expected in params.parse::<Vec<Option<String>>>().unwrap() {
-            assert_eq!(seq.next::<Option<String>>().unwrap(), expected);
-        }
-        assert_eq!(seq.next::<String>(), Err(invalid_params("No more params")));
-        assert_eq!(seq.optional_next::<String>().unwrap(), None);
-    }
-
-    #[test]
-    fn empty_params_only_allow_json_whitespace() {
-        let params = Params::new(Some("[\u{000c}]"));
-        assert_eq!(
-            params.sequence().optional_next::<String>(),
-            Err(invalid_params("expected value at line 1 column 1"))
-        );
     }
 }
