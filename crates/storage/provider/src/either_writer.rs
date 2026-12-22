@@ -668,12 +668,11 @@ where
         block_number: BlockNumber,
         mut changeset: Vec<StorageBeforeTx>,
     ) -> ProviderResult<()> {
-        #[cfg(all(feature = "fuzz", dst))]
-        crate::changesets_utils::sort_by_key_for_dst(&mut changeset, |change| {
-            (change.address, change.key)
-        });
-        #[cfg(not(all(feature = "fuzz", dst)))]
-        changeset.par_sort_by_key(|change| (change.address, change.key));
+        crate::changesets_utils::sort_by_key(
+            &mut changeset,
+            |change| (change.address, change.key),
+            <[_]>::par_sort_by_key,
+        );
 
         match self {
             Self::Database(cursor) => {

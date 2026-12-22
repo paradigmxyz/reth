@@ -3590,12 +3590,11 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
                 (keccak256(address), hashed_key, storage_entry.value)
             })
             .collect::<Vec<_>>();
-        #[cfg(all(feature = "fuzz", dst))]
-        crate::changesets_utils::sort_by_key_for_dst(&mut hashed_storages, |(ha, hk, _)| {
-            (*ha, *hk)
-        });
-        #[cfg(not(all(feature = "fuzz", dst)))]
-        hashed_storages.sort_by_key(|(ha, hk, _)| (*ha, *hk));
+        crate::changesets_utils::sort_by_key(
+            &mut hashed_storages,
+            |(ha, hk, _)| (*ha, *hk),
+            <[_]>::sort_by_key,
+        );
 
         // Apply values to HashedState, and remove the account if it's None.
         let mut hashed_storage_keys: B256Map<BTreeSet<B256>> =
