@@ -14,7 +14,12 @@ use alloy_rpc_types_eth::{
     state::StateOverride,
     BlockId, BlockOverrides, BlockTransactionsKind,
 };
-use evm2::{interpreter::InstrStop, precompiles::MovePrecompileError, EvmFeatures, TxResult};
+use evm2::{
+    evm::SYSTEM_CALL_GAS_LIMIT,
+    interpreter::{InstrStop, Interpreter, Message, MessageResult},
+    precompiles::MovePrecompileError,
+    EvmFeatures, EvmTypesHost, Inspector, InspectorConfig, TxResult,
+};
 use evm2_inspectors::transfer::TransferInspector;
 use jsonrpsee_types::{error::INTERNAL_ERROR_CODE, ErrorObject};
 use reth_errors::ProviderResult;
@@ -32,7 +37,7 @@ use reth_storage_api::{
 };
 use reth_tasks::cancel::is_cancelled;
 use reth_trie_common::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher, TrieInputSorted};
-use std::{mem, sync::Arc};
+use std::{cell::Cell, mem, rc::Rc, sync::Arc};
 
 /// Fallback seconds added between simulated block timestamps when neither the user nor the chain
 /// hint provides a value.
@@ -326,6 +331,77 @@ pub fn apply_precompile_overrides(
     Ok(())
 }
 
+/// Inspector that makes all block system calls of an `eth_simulateV1` request share one gas limit.
+///
+/// Block execution gives every system call its own allowance, which is only cheap with the real
+/// system contracts. A request can replace their code, and each simulated block calls them again,
+/// so without a shared limit the gas it can spend grows with the number of blocks.
+///
+/// Clones share the remaining gas. The limit is separate from the gas of the request's calls, which
+/// keep their full RPC gas cap.
+#[derive(Debug, Clone)]
+pub struct SystemCallGasLimiter {
+    remaining: Rc<Cell<u64>>,
+}
+
+impl SystemCallGasLimiter {
+    /// Creates a limiter for a request with the given RPC gas cap, where 0 means unlimited.
+    ///
+    /// The limit is never below the allowance of a single system call, so a low RPC gas cap doesn't
+    /// reject blocks that only run the real system contracts.
+    pub fn new(call_gas_limit: u64) -> Self {
+        let limit =
+            if call_gas_limit == 0 { u64::MAX } else { call_gas_limit.max(SYSTEM_CALL_GAS_LIMIT) };
+        Self { remaining: Rc::new(Cell::new(limit)) }
+    }
+
+    /// Runs the system calls of `evm` under this limit, replacing its inspector.
+    fn install(&self, evm: &mut impl RethEvm) {
+        evm.set_inspector(self.clone());
+        evm.set_inspect_system_calls(true);
+    }
+
+    /// Returns [`EthSimulateError::GasLimitReached`] if the system calls used up the limit.
+    ///
+    /// A system call that needs more than the remaining gas halts and consumes all of it. Block
+    /// execution ignores that for some contracts, so this must be checked after every run.
+    fn ensure_not_exhausted(&self) -> Result<(), EthApiError> {
+        if self.remaining.get() == 0 {
+            return Err(EthApiError::other(EthSimulateError::GasLimitReached))
+        }
+        Ok(())
+    }
+}
+
+impl<T: EvmTypesHost> Inspector<T> for SystemCallGasLimiter {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    fn call(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        // Nested calls spend the gas of the system call itself.
+        if message.depth == 0 {
+            message.gas_limit = message.gas_limit.min(self.remaining.get());
+        }
+        None
+    }
+
+    fn call_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        if message.depth == 0 {
+            self.remaining.set(self.remaining.get().saturating_sub(result.gas.spent()));
+        }
+    }
+}
+
 /// Converts all [`TransactionRequest`]s into [`Recovered`] transactions and applies them to the
 /// given [`BlockBuilder`].
 ///
@@ -335,6 +411,11 @@ pub fn apply_precompile_overrides(
 /// The RPC gas cap is tracked as a request-wide remaining budget and caps each call before
 /// execution. This matches the spec rule `"gasLimit: blockGasLimit - soFarUsedGasInBlock"` and
 /// geth's per-call `sanitizeCall` behavior.
+///
+/// The system calls before and after the transactions run under `system_call_gas`, which is shared
+/// by all blocks of the request.
+///
+/// `trace_transfers` adds synthetic logs for ether transfers to the results of the calls.
 ///
 /// `call_nonce` returns the nonce for a call without one from the state before the call, or `None`
 /// to use the sender's account nonce.
@@ -346,6 +427,8 @@ pub fn execute_transactions<S, T, EvmTypes>(
     state_provider: impl StateProvider,
     calls: Vec<RpcTxReq<T::Network>>,
     remaining_call_gas_limit: &mut Option<u64>,
+    system_call_gas: &SystemCallGasLimiter,
+    trace_transfers: bool,
     chain_id: u64,
     simulation_state: Option<&mut SimulatedState>,
     converter: &T,
@@ -362,7 +445,20 @@ where
     if is_cancelled() {
         return Err(EthApiError::InternalEthError)
     }
-    builder.apply_pre_execution_changes()?;
+    system_call_gas.install(builder.evm_mut());
+    let pre_execution = builder.apply_pre_execution_changes();
+    system_call_gas.ensure_not_exhausted()?;
+    pre_execution?;
+
+    // The calls have their own gas limit.
+    let evm = builder.evm_mut();
+    evm.set_inspect_system_calls(false);
+    if trace_transfers {
+        // Captures transfers inside the EVM, so they are included in the logs.
+        evm.set_inspector(TransferInspector::new(false).with_logs(true));
+    } else {
+        evm.take_inspector();
+    }
 
     let mut results = Vec::with_capacity(calls.len());
     let mut cumulative_tx_gas_used: u64 = 0;
@@ -458,6 +554,7 @@ where
         block_state_gas_used = block_state_gas_used.saturating_add(gas_output.state_gas_used());
     }
 
+    system_call_gas.install(builder.evm_mut());
     let result = if let Some(simulation_state) = simulation_state {
         builder.finish_with_state_root(&state_provider, |output| {
             simulation_state
@@ -467,12 +564,13 @@ where
                 .state_root_with_updates(&state_provider)
                 .map(Some)
                 .map_err(BlockExecutionError::other)
-        })?
+        })
     } else {
-        builder.finish(NoopProvider::default(), None)?
+        builder.finish(NoopProvider::default(), None)
     };
+    system_call_gas.ensure_not_exhausted()?;
 
-    Ok((result, results))
+    Ok((result?, results))
 }
 
 /// Goes over the list of [`TransactionRequest`]s and populates missing fields trying to resolve
