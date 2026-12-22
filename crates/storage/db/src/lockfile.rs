@@ -163,8 +163,13 @@ impl ProcessUID {
 
     /// Writes `pid` and `start_time` to a file.
     fn write(&self, path: &Path) -> Result<(), StorageLockError> {
-        reth_fs_util::write(path, format!("{}\n{}", self.pid, self.start_time))
-            .map_err(StorageLockError::other)
+        // A crash leaves this file for the next worker. Keep decimal parsing independent
+        // of the host PID and timestamp lengths without changing the owner check.
+        #[cfg(all(feature = "fuzz", dst))]
+        let contents = format!("{:020}\n{:020}", self.pid, self.start_time);
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        let contents = format!("{}\n{}", self.pid, self.start_time);
+        reth_fs_util::write(path, contents).map_err(StorageLockError::other)
     }
 }
 
@@ -228,5 +233,19 @@ mod tests {
         assert!(lock_file.exists());
         drop(lock);
         assert!(!lock_file.exists());
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn fixed_width_owner_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOCKFILE_NAME);
+        for (pid, start_time) in [(1, 1), (usize::MAX, u64::MAX)] {
+            ProcessUID { pid, start_time }.write(&path).unwrap();
+            let contents = reth_fs_util::read_to_string(&path).unwrap();
+            assert_eq!(contents.lines().map(str::len).collect::<Vec<_>>(), [20, 20]);
+            let owner = ProcessUID::parse(&path).unwrap().unwrap();
+            assert_eq!((owner.pid, owner.start_time), (pid, start_time));
+        }
     }
 }
