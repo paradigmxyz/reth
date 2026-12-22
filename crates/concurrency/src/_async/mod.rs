@@ -9,7 +9,10 @@
 //! need controlled inputs; entering this runtime does not make them deterministic.
 
 use std::time::Duration;
-use tokio::sync::mpsc::{error::SendTimeoutError, Sender};
+use tokio::sync::{
+    mpsc::{error::SendTimeoutError, Sender},
+    oneshot,
+};
 
 #[cfg(all(feature = "fuzz", dst))]
 use futures as _;
@@ -62,5 +65,41 @@ pub async fn send_timeout<T>(
         };
         permit.send(value);
         Ok(())
+    }
+}
+
+/// Blocks the current thread until the channel's value arrives, or fails once its sender drops.
+///
+/// Use this instead of [`oneshot::Receiver::blocking_recv`], which parks the only OS thread in
+/// DST, so the sender never runs. Natively it is that method and panics in async contexts.
+pub fn blocking_recv<T>(receiver: oneshot::Receiver<T>) -> Result<T, oneshot::error::RecvError> {
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        receiver.blocking_recv()
+    }
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        block_on(receiver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{thread, Runtime};
+
+    #[test]
+    fn blocking_recv_lets_the_sender_run() {
+        Runtime::new().run(|| {
+            let (tx, rx) = oneshot::channel();
+            let sender = thread::spawn(move || tx.send(42).unwrap());
+            assert_eq!(blocking_recv(rx), Ok(42));
+            sender.join().unwrap();
+
+            let (tx, rx) = oneshot::channel::<()>();
+            let sender = thread::spawn(move || drop(tx));
+            assert!(blocking_recv(rx).is_err());
+            sender.join().unwrap();
+        });
     }
 }

@@ -1,7 +1,8 @@
 # Loaded only by the workspace replay gate under fuzz plus --cfg dst.
 # Native executor/time facade exports are cfg-disabled, not exempted per crate.
 # Tokio synchronization, channel stream adapters, yield_now/unconstrained, and pure
-# macros stay direct. consume_budget needs the selected scheduler for fairness.
+# macros stay direct. Tokio's blocking waits and consume_budget need the selected
+# scheduler: the former park its only OS thread, the latter is needed for fairness.
 # Native I/O still requires an explicit host boundary.
 
 disallowed-types = [
@@ -88,6 +89,17 @@ disallowed-methods = [
     { path = "tokio_util::task::TaskTracker::spawn_local_on", reason = "Use selected spawn with tracker.track_future(...); this method starts a native Tokio task." },
     { path = "tokio_util::task::TaskTracker::spawn_blocking", reason = "Use selected spawn with tracker.track_future(async move { ... }); this method uses Tokio's native blocking pool." },
     { path = "tokio_util::task::TaskTracker::spawn_blocking_on", reason = "Use selected spawn with tracker.track_future(async move { ... }); this method uses Tokio's native blocking pool." },
+    { path = "tokio::sync::oneshot::Receiver::blocking_recv", reason = "Use reth_concurrency::_async::blocking_recv; Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs." },
+    { path = "tokio::sync::mpsc::Receiver::blocking_recv", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::mpsc::Receiver::blocking_recv_many", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::mpsc::UnboundedReceiver::blocking_recv", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::mpsc::UnboundedReceiver::blocking_recv_many", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::mpsc::Sender::blocking_send", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::broadcast::Receiver::blocking_recv", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::Mutex::blocking_lock", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::Mutex::blocking_lock_owned", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::RwLock::blocking_read", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
+    { path = "tokio::sync::RwLock::blocking_write", reason = "Tokio's blocking wait parks the only OS thread in replay, so the task it waits for never runs; await it or use reth_concurrency::_async::block_on." },
 ]
 
 # join!, try_join!, and pin! need no wrapper; select! uses host RNG by default.

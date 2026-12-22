@@ -1,11 +1,14 @@
 //! BAL read-set prewarming pool.
 
 use alloy_primitives::{Address, StorageKey};
-use reth_concurrency::sync::{
-    atomic::{AtomicUsize, Ordering},
-    channel,
-    channel::{Receiver, Sender},
-    thread::{self, Builder, JoinHandle},
+use reth_concurrency::{
+    _async::blocking_recv,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        channel,
+        channel::{Receiver, Sender},
+        thread::{self, Builder, JoinHandle},
+    },
 };
 use reth_execution_cache::{CachedStateProvider, ExecutionCache, TxPoolPrewarmCacheSnapshot};
 use reth_provider::{EvmStateProvider, EvmStateProviderBox, ProviderResult};
@@ -109,8 +112,7 @@ impl BalPrewarmPool {
     /// Ends the block: every worker drops its provider (and read txn) once it has drained the warm
     /// requests queued ahead of this message.
     ///
-    /// Blocks until all workers processed the end block message. Completion uses native Tokio in
-    /// all builds, so this wait does not yield to the fuzz scheduler.
+    /// Blocks until all workers processed the end block message.
     pub fn end_block(&self) {
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(SendOnDrop { sender: Some(tx) });
@@ -120,7 +122,7 @@ impl BalPrewarmPool {
         }
 
         drop(tx);
-        rx.blocking_recv().expect("BAL prewarm pool dropped without signaling completion");
+        blocking_recv(rx).expect("BAL prewarm pool dropped without signaling completion");
     }
 
     fn send_warm(&self, target: PrewarmTarget) {
@@ -265,5 +267,23 @@ mod tests {
 
         drop(pool);
         assert_eq!(finished.load(Ordering::SeqCst), num_threads);
+    }
+
+    #[reth_concurrency::test]
+    fn end_block_waits_for_every_worker() {
+        let num_threads = 4;
+        let started = Arc::new(AtomicUsize::new(0));
+        let pool = BalPrewarmPool::new(num_threads);
+        let build: Arc<BuildProviderFn> = {
+            let started = started.clone();
+            Arc::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError::UnsupportedProvider)
+            })
+        };
+
+        pool.begin_block(build, ExecutionCache::new(1_000), None);
+        pool.end_block();
+        assert_eq!(started.load(Ordering::SeqCst), num_threads);
     }
 }

@@ -30,7 +30,10 @@ use reth_chain_state::{
     NewCanonicalChain,
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
-use reth_concurrency::{_async::time::timeout, sync::thread};
+use reth_concurrency::{
+    _async::{blocking_recv, time::timeout},
+    sync::thread,
+};
 use reth_consensus::ConsensusError;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
@@ -3626,7 +3629,7 @@ mod forkchoice_updated_tests {
             })
             .unwrap();
 
-        terminate_rx.blocking_recv().unwrap();
+        blocking_recv(terminate_rx).unwrap();
     }
 }
 
