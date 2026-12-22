@@ -924,17 +924,21 @@ where
         .or_else(|| frame_results.last())
         .map(|frame| frame.return_data.clone())
         .unwrap_or_default();
+    // Mirror the first failed frame's error, so a revert keeps code 3 next to its revert data.
+    let error = failed.map(|frame| {
+        frame.error.clone().unwrap_or_else(|| SimulateError {
+            code: SIMULATE_VM_ERROR_CODE,
+            message: "vm execution error: frame failed".into(),
+            data: None,
+        })
+    });
     SimCallResult {
         payer: Some(frame.payer),
         logs: frame_results.iter().flat_map(|frame| frame.logs.iter().cloned()).collect(),
         frame_results: Some(frame_results),
         return_data,
         status,
-        error: (!status).then(|| SimulateError {
-            code: SIMULATE_VM_ERROR_CODE,
-            message: "vm execution error: frame failed".into(),
-            data: None,
-        }),
+        error,
         gas_used,
         max_used_gas: Some(max_used_gas),
     }
@@ -1046,7 +1050,13 @@ mod tests {
         let reverted = errors[1].as_ref().unwrap();
         assert_eq!(reverted.code, SIMULATE_REVERT_CODE);
         assert!(reverted.message.starts_with("execution reverted"), "{}", reverted.message);
-        assert_eq!(reverted.data, Some(revert));
+        assert_eq!(reverted.data, Some(revert.clone()));
+        // The transaction reports the first failed frame's error.
+        let error = result.error.unwrap();
+        assert_eq!(
+            (error.code, error.message, error.data),
+            (reverted.code, reverted.message.clone(), Some(revert))
+        );
         let halted = errors[2].as_ref().unwrap();
         assert_eq!(halted.code, SIMULATE_VM_ERROR_CODE);
         assert_eq!(halted.message, "out of gas: gas required exceeds: 21000");
