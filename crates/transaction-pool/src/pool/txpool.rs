@@ -954,8 +954,11 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// Returns whether the account is delegated or has a pending delegation, which is a pooled
     /// authorization that isn't spent yet.
     ///
-    /// An authorization with a nonce below `on_chain_nonce` is spent. It can't apply anymore, but
-    /// anyone can replay it in their own transaction.
+    /// An authorization with a nonce below the account's nonce is spent. It can't apply anymore,
+    /// but anyone can replay it in their own transaction.
+    ///
+    /// The validator's `on_chain_nonce` can be older than the tracked nonce, or newer if a reorg
+    /// lowered the tracked nonce since. An authorization is only spent if it is below both.
     fn is_delegated(
         &self,
         account: SenderId,
@@ -964,7 +967,12 @@ impl<T: TransactionOrdering> TxPool<T> {
     ) -> bool {
         on_chain_code_hash.is_some_and(|hash| hash != KECCAK_EMPTY) ||
             self.all_transactions.auths.get(&account).is_some_and(|nonces| {
-                nonces.last_key_value().is_some_and(|(nonce, _)| *nonce >= on_chain_nonce)
+                let account_nonce = self
+                    .all_transactions
+                    .sender_info
+                    .get(&account)
+                    .map_or(on_chain_nonce, |info| info.state_nonce.min(on_chain_nonce));
+                nonces.last_key_value().is_some_and(|(nonce, _)| *nonce >= account_nonce)
             })
     }
 
@@ -5791,8 +5799,12 @@ mod tests {
             SenderInfo { state_nonce: 1, balance: U256::MAX },
         )]));
         assert_eq!(pool.pending_pool.iter_txs_by_sender(authority).count(), 2);
-        let err = pool.add_transaction(f.validated(tx(4)), U256::MAX, 1, None).unwrap_err();
-        assert_inflight_limit_reached(err);
+        // The second transaction was validated before the reorg.
+        for on_chain_nonce in [1, 2] {
+            let tx = f.validated(tx(4));
+            let err = pool.add_transaction(tx, U256::MAX, on_chain_nonce, None).unwrap_err();
+            assert_inflight_limit_reached(err);
+        }
     }
 
     #[reth_concurrency::test]
