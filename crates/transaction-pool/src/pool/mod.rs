@@ -2377,6 +2377,28 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn best_transactions_skip_invalid_sender_after_pruning() {
+        let pool = testing_pool();
+        let sender = Address::with_last_byte(1);
+        insert_with_state_nonce(&pool, 0, 0, true);
+        let id = pool.inner().sender_id(&sender);
+
+        let mut best = pool.best_transactions();
+        let tx = best.next().unwrap();
+        best.mark_invalid(&tx, InvalidPoolTransactionError::Underpriced);
+
+        // The sender returns with a new id while the iterator is still alive.
+        assert_eq!(pool.remove_transactions(vec![*tx.hash()]).len(), 1);
+        assign_unused_sender_ids(&pool, MAX_UNUSED_SENDER_IDS);
+        pool.prune_sender_ids();
+        insert_with_state_nonce(&pool, 0, 0, true);
+        assert_ne!(pool.inner().sender_id(&sender), id);
+
+        assert!(best.next().is_none());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sampled_blob_tx_stores_only_its_cells() {
         let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
         let cells = BlobTransactionCellSidecar::new(
