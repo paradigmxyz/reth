@@ -849,10 +849,12 @@ pub trait TransactionPoolExt: TransactionPool {
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);
 
-    /// Deletes the blob sidecar for the given transaction from the blob store
+    /// Deletes the blob sidecar for the given transaction from the blob store, unless the
+    /// transaction is in the pool.
     fn delete_blob(&self, tx: B256);
 
-    /// Deletes multiple blob sidecars from the blob store
+    /// Deletes multiple blob sidecars from the blob store, except those of transactions in the
+    /// pool.
     fn delete_blobs(&self, txs: Vec<B256>);
 
     /// Maintenance function to cleanup blobs that are no longer needed.
