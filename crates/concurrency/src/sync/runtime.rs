@@ -38,10 +38,10 @@ impl Runtime {
         Self { seed: Some(seed), ..Self::new() }
     }
 
-    /// Starts each run's simulated system clock at `since_epoch`, instead of the Unix epoch.
+    /// Starts each run's simulated clock at `since_epoch`, instead of the Unix epoch.
     ///
     /// Use this for code that compares the system time with a schedule, such as hardfork
-    /// timestamps. Monotonic time is unaffected, and native builds keep the host clock.
+    /// timestamps. Native builds keep the host clock.
     #[cfg_attr(
         not(all(feature = "fuzz", dst)),
         expect(unused_mut, unused_variables, reason = "Native time comes from the host.")
