@@ -1149,7 +1149,11 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = get_ecies_stream(stream, secret_key, direction, message_config).await?;
+        let stream = get_ecies_stream(stream, secret_key, direction, message_config)
+            .await
+            .inspect_err(|error| {
+                trace!(target: "net::session", %error, ?session_id, ?remote_addr, "ecies auth failed")
+            })?;
         let unauthed = UnauthedP2PStream::new(stream)
             .with_max_payload_size(message_config.p2p_max_payload_size);
 
