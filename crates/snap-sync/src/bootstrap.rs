@@ -415,7 +415,7 @@ where
                 }
                 CatchUpStep::Unavailable { peer_id, .. } => {
                     debug!(target: "sync::snap", ?peer_id, pivot, "Peer does not serve the pivot's block access lists");
-                    return Ok(Some(Step::Wait))
+                    return Ok(Some(Step::Unavailable))
                 }
             }
             if self.cancel.is_cancelled() {
@@ -601,9 +601,12 @@ where
         self.session.target().map(SnapGeneration::target).ok_or(SnapSyncError::NoAttempt)
     }
 
-    // Transactions the downloads committed so far.
+    // Transactions the downloads and the catch-up committed so far.
     const fn commits(&self) -> u64 {
-        self.accounts.commits() + self.storage.commits() + self.bytecode.commits()
+        self.accounts.commits() +
+            self.storage.commits() +
+            self.bytecode.commits() +
+            self.catch_up.commits()
     }
 
     // Whether the context reported progress before the run was cancelled.
@@ -1149,8 +1152,13 @@ mod tests {
         insert_chain(&factory, 8, root);
         let responses = [
             account_range(1, &accounts, 0..1, &[key(1)]),
-            // Blocks 3 through 7 carry the first account from pivot 2 to pivot 7.
-            empty_lists(1, 5),
+            // Blocks 3 through 7 carry the first account from pivot 2 to pivot 7. The two lists
+            // committed after two empty replies renew the retries, so the run never waits.
+            no_lists(1),
+            no_lists(2),
+            empty_lists(3, 2),
+            no_lists(4),
+            empty_lists(5, 3),
             account_range(2, &accounts, 1..3, &[key(2), FAR]),
         ];
         // The head moves past the advance window after the first range.
@@ -1164,7 +1172,8 @@ mod tests {
         };
         assert_eq!(pivot.number, 7);
         assert_eq!(*client.origins(), [B256::ZERO, key(2)]);
-        assert_eq!(client.block_requests().len(), 1);
+        assert_eq!(bootstrap.context.waits, 0);
+        assert_eq!(client.block_requests().len(), 5);
         let metrics = snapshot(&snapshotter);
         assert_eq!(metrics["pivot_block"], DebugValue::Gauge(7.0.into()));
         assert_eq!(metrics["applied_block"], DebugValue::Gauge(7.0.into()));
@@ -1290,7 +1299,8 @@ mod tests {
         let factory = hashed_factory();
         insert_chain(&factory, 11, state_root(&accounts));
         // The pivot moves from 2 to 7, but no peer serves block 3's list.
-        let responses = [account_range(1, &accounts, 0..1, &[key(1)]), no_lists(1)];
+        let responses =
+            [account_range(1, &accounts, 0..1, &[key(1)])].into_iter().chain((1..=3).map(no_lists));
         let (_, stalled) = scripted(&factory, responses, [3, 8]);
         let mut stalled = stalled.with_ranges_per_check(1);
         assert_eq!(stalled.run().await.unwrap(), SnapBootstrapOutcome::Stopped);

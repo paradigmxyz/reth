@@ -53,6 +53,11 @@ impl<C, F> BlockAccessListCatchUp<C, F> {
         self.max_blocks = if max_blocks == 0 { 1 } else { max_blocks };
         self
     }
+
+    /// Returns how many transactions this catch-up committed.
+    pub(crate) const fn commits(&self) -> u64 {
+        self.context.commits()
+    }
 }
 
 impl<C, F> BlockAccessListCatchUp<C, F>
