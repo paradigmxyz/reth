@@ -892,12 +892,16 @@ impl PeersManager {
     ) {
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             self.connection_info.release(peer);
-            // Trusted peers are always kept. Static peers are kept only if they had an active
-            // session, since a failed handshake means they are incompatible, and weren't already
-            // removed.
-            let keep = peer.is_trusted() ||
-                (peer.is_static() && reputation_change.is_dropped() && !peer.is_temporary());
-            if !keep {
+            // A failed handshake means a static peer is incompatible, so it is only kept if it had
+            // an active session and wasn't already removed.
+            let had_session = reputation_change.is_dropped();
+            if peer.is_trusted() || (peer.is_static() && had_session && !peer.is_temporary()) {
+                // Dials don't check the ban list, so a kept peer also waits out a backoff.
+                self.backoff_peer_until(
+                    peer_id,
+                    reth_concurrency::sync::time::Instant::now() + self.backoff_durations.low,
+                );
+            } else {
                 self.forget_peer(peer_id);
                 // If the error is caused by a peer that should be banned from discovery
                 if err.merits_discovery_ban() {
@@ -910,12 +914,6 @@ impl PeersManager {
         }
 
         self.ban_peer(peer_id);
-        // Dials don't check the ban list, so a kept trusted or static peer also waits out a
-        // backoff.
-        self.backoff_peer_until(
-            peer_id,
-            reth_concurrency::sync::time::Instant::now() + self.backoff_durations.low,
-        );
     }
 
     // Backs off the peer or reduces its reputation, and removes it if it is temporary or was backed
@@ -929,7 +927,8 @@ impl PeersManager {
         let Some(peer) = self.peers.get_mut(&peer_id) else { return };
         self.connection_info.release(peer);
         let is_trusted_or_static = peer.is_trusted() || peer.is_static();
-        let mut ban = false;
+        let had_session = reputation_change.is_dropped();
+        let was_banned = peer.is_banned();
 
         let backoff_until = match backoff {
             Some(_) if is_trusted_or_static => {
@@ -955,21 +954,15 @@ impl PeersManager {
                 Some(self.backoff_durations.backoff_until(kind, peer.severe_backoff_counter))
             }
             None => {
-                let is_dropped = reputation_change.is_dropped();
                 // If the error was not a backoff error, we reduce the peer's reputation. Trusted
                 // and static peers are exempt from `Dropped`, as in `apply_reputation_change`.
-                if !(is_dropped && is_trusted_or_static) {
-                    let was_banned = peer.is_banned();
-                    peer.reputation = peer
-                        .reputation
-                        .saturating_add(self.reputation_weights.change(reputation_change).as_i32());
-                    // Without a timed ban, the peer's reputation would never be reset. Failed dials
-                    // get none, so that they don't resume whenever the ban expires.
-                    ban = is_dropped && !was_banned && peer.is_banned();
+                if !(had_session && is_trusted_or_static) {
+                    let reputation_change = self.reputation_weights.change(reputation_change);
+                    peer.reputation = peer.reputation.saturating_add(reputation_change.as_i32());
                 }
                 // An active session closed on an error isn't redialed sooner than after a graceful
                 // close.
-                is_dropped.then(|| {
+                had_session.then(|| {
                     reth_concurrency::sync::time::Instant::now() +
                         self.incoming_ip_throttle_duration
                 })
@@ -981,7 +974,9 @@ impl PeersManager {
         let remove_peer = peer.is_temporary() ||
             (peer.severe_backoff_counter > self.max_backoff_count && !is_trusted_or_static);
 
-        if ban {
+        // Without a timed ban, the peer's reputation would never be reset. Failed dials get none,
+        // so that they don't resume whenever the ban expires.
+        if had_session && !was_banned && peer.is_banned() {
             self.ban_peer(peer_id);
         }
 
