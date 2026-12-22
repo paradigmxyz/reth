@@ -1,7 +1,7 @@
 use crate::{
     cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO, DbDupCursorRW},
     table::{DupSort, Encode, Table},
-    DatabaseError,
+    DatabaseError, RawKey, RawTable,
 };
 use std::fmt::Debug;
 
@@ -66,6 +66,13 @@ pub trait DbTx: Debug + Send {
     #[inline]
     fn prefetch(&self, _enabled: bool) -> &Self {
         self
+    }
+
+    /// Returns whether `key` is stored, without decoding its value.
+    ///
+    /// Backends can override this to avoid copying the stored bytes as well.
+    fn contains_key<T: Table>(&self, key: T::Key) -> Result<bool, DatabaseError> {
+        Ok(self.get::<RawTable<T>>(RawKey::new(key))?.is_some())
     }
 }
 

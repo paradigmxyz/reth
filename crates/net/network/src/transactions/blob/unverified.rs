@@ -5,8 +5,8 @@ use super::error::StoreError;
 use alloy_eips::{
     eip4844::{
         c_kzg::{self, CkzgError},
-        env_settings::EnvKzgSettings,
-        BlobTransactionValidationError,
+        env_settings::KzgSettings,
+        BlobTransactionValidationError, BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
     eip7594::{
         BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
@@ -93,16 +93,26 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let Some(sidecar) = tx.blob_sidecar() else { return Err(StoreError::Unsupported) };
         let Some(sidecar) = sidecar.as_eip7594() else { return Err(StoreError::Invalid) };
         let Some(hashes) = tx.blob_versioned_hashes() else { return Err(StoreError::Invalid) };
-        // The commitments are bound to the transaction hash through the versioned hashes, while
-        // the proofs are only checked against the cells.
         // Cells can't cover more blobs than a transaction carries, so such a body never finishes.
         if !sidecar.blobs.is_empty() ||
             hashes.is_empty() ||
-            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize ||
-            sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
-            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize
         {
             return Err(StoreError::Invalid)
+        }
+        // Charging the cells up front means a stored body can always get them. The sidecar is
+        // charged by blob count, so a padded mismatched one can't inflate the room its retry needs.
+        let size = tx.size() +
+            hashes.len() *
+                (BYTES_PER_COMMITMENT +
+                    CELLS_PER_EXT_BLOB * BYTES_PER_PROOF +
+                    BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
+        // The commitments are bound to the transaction hash through the versioned hashes, while
+        // the proofs are only checked against the cells.
+        if sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
+            !sidecar.versioned_hashes().eq(hashes.iter().copied())
+        {
+            return Err(StoreError::Mismatched(size))
         }
         // The pool refuses larger blob transactions, measured as it does, so such a body would only
         // take room. It isn't malformed, since another pool can be set to accept it.
@@ -115,11 +125,6 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         if self.body.is_some() {
             return Err(StoreError::Duplicate)
         }
-        // Charging the cells up front means a stored body can always get them. The transaction
-        // size leaves out the sidecar, whose proofs are most of the body.
-        let size = tx.size() +
-            sidecar.size() +
-            hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
         if size > room {
             return Err(StoreError::NoRoom(size))
         }
@@ -152,14 +157,18 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         Ok(())
     }
 
-    /// Checks the cells against the body's commitments and proofs, and attaches those at the
-    /// `keep` columns to it.
+    /// Checks the cells against the body's commitments and proofs with `settings`, and attaches
+    /// those at the `keep` columns to it.
     ///
     /// Returns the body's sender and the transaction, or on failure the body's sender if its own
     /// cells fail. This runs KZG checks, so it must run off the async threads.
-    pub(super) fn verify(mut self, keep: BlobCellMask) -> Result<(PeerId, T), Option<PeerId>> {
+    pub(super) fn verify(
+        mut self,
+        keep: BlobCellMask,
+        settings: &KzgSettings,
+    ) -> Result<(PeerId, T), Option<PeerId>> {
         let Some((peer, mut transaction)) = self.body.take() else { return Err(None) };
-        let invalid = match self.checked_sidecar(&transaction, keep) {
+        let invalid = match self.checked_sidecar(&transaction, keep, settings) {
             Ok(sidecar) => {
                 if transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar)) {
                     return Ok((peer, transaction))
@@ -172,7 +181,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let invalid = if self.replies.iter().all(|reply| reply.peer == peer) {
             invalid
         } else {
-            self.sent_invalid_cells(peer, &transaction)
+            self.sent_invalid_cells(peer, &transaction, settings)
         };
         Err(invalid.then_some(peer))
     }
@@ -183,6 +192,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         &self,
         transaction: &T,
         keep: BlobCellMask,
+        settings: &KzgSettings,
     ) -> Result<BlobTransactionCellSidecar, bool> {
         // `body` only stores bodies with an EIP-7594 sidecar.
         let metadata = transaction.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594());
@@ -190,9 +200,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             return Err(false)
         };
         let sidecar = self.merged(metadata, None).ok_or(false)?;
-        sidecar
-            .validate(hashes, EnvKzgSettings::Default.get())
-            .map_err(|err| is_peer_fault(Err(err)))?;
+        sidecar.validate(hashes, settings).map_err(|err| is_peer_fault(Err(err)))?;
         // A sample drops its random columns once checked, so they're never announced.
         let sidecar = if keep == self.mask {
             sidecar
@@ -237,16 +245,15 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     // Whether cells `peer` sent fail against its own body, checked in one batch as a peer can
     // split them over many replies. Cells from other peers may only fail because of the body's
     // proofs, so their senders aren't certainly at fault.
-    fn sent_invalid_cells(&self, peer: PeerId, transaction: &T) -> bool {
+    fn sent_invalid_cells(&self, peer: PeerId, transaction: &T, settings: &KzgSettings) -> bool {
         let Some(metadata) = transaction.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594())
         else {
             return false
         };
         let Some(hashes) = transaction.blob_versioned_hashes() else { return false };
         self.replies.iter().any(|reply| reply.peer == peer) &&
-            self.merged(metadata, Some(peer)).is_some_and(|sidecar| {
-                is_peer_fault(sidecar.validate(hashes, EnvKzgSettings::Default.get()))
-            })
+            self.merged(metadata, Some(peer))
+                .is_some_and(|sidecar| is_peer_fault(sidecar.validate(hashes, settings)))
     }
 }
 
@@ -273,10 +280,15 @@ struct CellReply {
 mod tests {
     use super::*;
     use alloy_eips::{
-        eip4844::Blob,
+        eip4844::{env_settings::EnvKzgSettings, Blob},
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
     };
-    use reth_transaction_pool::{test_utils::blob_tx_without_blobs, EthPooledTransaction};
+    use reth_transaction_pool::{
+        test_utils::{
+            blob_tx_without_blobs, blob_tx_without_blobs_with_settings, custom_kzg_settings,
+        },
+        EthPooledTransaction,
+    };
 
     #[reth_concurrency::test]
     fn body_and_cells_are_verified() {
@@ -288,7 +300,8 @@ mod tests {
         let data = cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap();
         assert_eq!(unverified.cells(PeerId::random(), BlobCellMask::DATA_COLUMNS, data), Ok(()));
         assert!(unverified.is_ready(BlobCellMask::DATA_COLUMNS));
-        let (sender, tx) = unverified.verify(BlobCellMask::DATA_COLUMNS).unwrap();
+        let (sender, tx) =
+            unverified.verify(BlobCellMask::DATA_COLUMNS, EnvKzgSettings::Default.get()).unwrap();
         assert_eq!(sender, peer);
         assert_eq!(tx.blob_cell_availability().unwrap().get(), BlobCellMask::DATA_COLUMNS);
     }
@@ -303,7 +316,7 @@ mod tests {
             unverified.body(body_sender, tx.clone(), usize::MAX, usize::MAX).unwrap();
             unverified.cells(body_sender, kept, cells.matching_cells(kept).unwrap()).unwrap();
             unverified.cells(sender, dropped, dropped_cells).unwrap();
-            unverified.verify(kept)
+            unverified.verify(kept, EnvKzgSettings::Default.get())
         };
         let (_, sampled) =
             verify(PeerId::random(), cells.matching_cells(dropped).unwrap()).unwrap();
@@ -320,13 +333,16 @@ mod tests {
         unverified
             .cells(PeerId::random(), dropped, cells.matching_cells(dropped).unwrap())
             .unwrap();
-        assert_eq!(unverified.verify(kept).unwrap_err(), Some(body_sender));
+        assert_eq!(
+            unverified.verify(kept, EnvKzgSettings::Default.get()).unwrap_err(),
+            Some(body_sender)
+        );
         // A body's sender that sent no cells isn't at fault for another peer's.
         let mut unverified = UnverifiedBlobTx::default();
         unverified.body(body_sender, tx, usize::MAX, usize::MAX).unwrap();
         unverified.cells(PeerId::random(), kept, cells.matching_cells(kept).unwrap()).unwrap();
         unverified.cells(PeerId::random(), dropped, invalid).unwrap();
-        assert_eq!(unverified.verify(kept).unwrap_err(), None);
+        assert_eq!(unverified.verify(kept, EnvKzgSettings::Default.get()).unwrap_err(), None);
     }
 
     #[test]
@@ -355,7 +371,7 @@ mod tests {
         );
         let both = BlobCellMask::from_bits(0b1111);
         assert!(unverified.is_ready(both));
-        let (_, tx) = unverified.verify(low).unwrap();
+        let (_, tx) = unverified.verify(low, EnvKzgSettings::Default.get()).unwrap();
         let sidecar = tx.blob_sidecar().and_then(PooledBlobSidecar::cells).unwrap();
         assert_eq!(sidecar.cells(), cells.matching_cells(low).unwrap());
         assert_eq!(tx.blob_cell_availability().unwrap().get(), low);
@@ -375,7 +391,21 @@ mod tests {
             unverified.body(PeerId::random(), with_blobs, usize::MAX, usize::MAX),
             Err(StoreError::Invalid)
         );
-        // Commitments must match the versioned hashes.
+        // Commitments must match the versioned hashes, and the error holds what a valid body needs.
+        let charged = UnverifiedBlobTx::default()
+            .body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX)
+            .unwrap();
+        // Extra proofs pad the body, but its retry is charged what a valid body needs.
+        let mut extra_proofs = tx.clone();
+        let mut sidecar = cells.without_blobs();
+        sidecar.cell_proofs.extend_from_within(..);
+        assert!(extra_proofs.set_blob_sidecar(PooledBlobSidecar::from(
+            BlobTransactionSidecarVariant::Eip7594(sidecar)
+        )));
+        assert_eq!(
+            unverified.body(PeerId::random(), extra_proofs, usize::MAX, usize::MAX),
+            Err(StoreError::Mismatched(charged))
+        );
         let mut wrong_commitment = tx;
         let mut sidecar = cells.without_blobs();
         sidecar.commitments[0] = Default::default();
@@ -384,7 +414,7 @@ mod tests {
         )));
         assert_eq!(
             unverified.body(PeerId::random(), wrong_commitment, usize::MAX, usize::MAX),
-            Err(StoreError::Invalid)
+            Err(StoreError::Mismatched(charged))
         );
         // A body with more blobs than a transaction can carry.
         let (too_many, _) = blob_tx_without_blobs(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
@@ -466,5 +496,20 @@ mod tests {
         assert_eq!(unverified.bytes(), size);
         // The stored reply holds no spare capacity.
         assert_eq!(unverified.replies[0].cells.capacity(), unverified.replies[0].cells.len());
+    }
+
+    #[reth_concurrency::test]
+    fn peer_fault_is_checked_with_the_given_kzg_settings() {
+        let settings = custom_kzg_settings();
+        // Its proofs only pass `settings`, as the second blob isn't zero.
+        let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
+        let body_sender = PeerId::random();
+        let mut unverified = UnverifiedBlobTx::default();
+        unverified.body(body_sender, tx, usize::MAX, usize::MAX).unwrap();
+        unverified.cells(body_sender, kept, cells.matching_cells(kept).unwrap()).unwrap();
+        unverified.cells(PeerId::random(), dropped, vec![Cell::repeat_byte(1); 2]).unwrap();
+        // The body's sender's own cells pass, so it isn't at fault for another peer's.
+        assert_eq!(unverified.verify(kept, settings.get()).unwrap_err(), None);
     }
 }

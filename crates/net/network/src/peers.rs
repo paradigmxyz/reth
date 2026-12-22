@@ -377,6 +377,10 @@ impl PeersManager {
             return Err(InboundConnectionError::IpBanned)
         }
 
+        // A connection turned away for capacity still costs a handshake to send the disconnect, so
+        // every admission attempt is rate limited.
+        self.throttle_incoming_ip(addr);
+
         // check if we even have slots for a new incoming connection
         if !self.connection_info.has_in_capacity() {
             if self.trusted_peer_ids.is_empty() {
@@ -392,9 +396,6 @@ impl PeersManager {
             let max_inbound =
                 self.trusted_peer_ids.len().max(self.connection_info.config.max_inbound);
             if self.connection_info.num_pending_in < max_inbound {
-                // Rate limit these admissions as well, otherwise a single host could keep
-                // the pending slots occupied once the inbound slots are taken.
-                self.throttle_incoming_ip(addr);
                 self.connection_info.inc_pending_in();
                 return Ok(())
             }
@@ -407,9 +408,6 @@ impl PeersManager {
         if !self.connection_info.has_in_pending_capacity() {
             return Err(InboundConnectionError::ExceedsCapacity)
         }
-
-        // apply the rate limit
-        self.throttle_incoming_ip(addr);
 
         self.connection_info.inc_pending_in();
         Ok(())
@@ -3257,10 +3255,15 @@ mod tests {
 
         peers.on_incoming_session_established(peer, addr);
 
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(168, 0, 1, 2)), 8009);
         assert_eq!(
             peers.on_incoming_pending_session(addr.ip()).unwrap_err(),
             InboundConnectionError::ExceedsCapacity
+        );
+        // The turned away IP is throttled, so it can't make the node send disconnects in a loop.
+        assert_eq!(
+            peers.on_incoming_pending_session(addr.ip()).unwrap_err(),
+            InboundConnectionError::IpBanned
         );
     }
 

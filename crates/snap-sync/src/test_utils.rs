@@ -8,7 +8,7 @@ use alloy_consensus::Header;
 use alloy_eip7928::{compute_block_access_list_hash, AccountChanges};
 use alloy_eips::{eip7928::bal::Bal, BlockNumHash};
 use alloy_primitives::{Bytes, B256, U256};
-use futures::future::{ready, Ready};
+use futures::future::{ready, Either, Ready};
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
     table::Table,
@@ -48,8 +48,11 @@ use reth_trie_common::{
 };
 use std::{
     collections::VecDeque,
+    future::Future,
     ops::Range,
+    pin::Pin,
     sync::{Mutex, MutexGuard},
+    time::Duration,
 };
 
 /// Small bounds keep header fixtures short without changing the policy's decisions.
@@ -473,7 +476,16 @@ pub(crate) struct ScriptedSnapClient {
     block_requests: Mutex<Vec<Vec<B256>>>,
     on_block_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_storage_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_account_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    // Simulated latency of every request, counted from when it is sent.
+    delay: Duration,
 }
+
+// A scripted answer, delayed when the client simulates latency.
+type ScriptedResponse = Either<
+    Ready<PeerRequestResult<SnapResponse>>,
+    Pin<Box<dyn Future<Output = PeerRequestResult<SnapResponse>> + Send + Sync>>,
+>;
 
 impl ScriptedSnapClient {
     pub(crate) fn new(
@@ -487,7 +499,15 @@ impl ScriptedSnapClient {
             block_requests: Mutex::new(Vec::new()),
             on_block_request: Mutex::new(None),
             on_storage_request: Mutex::new(None),
+            on_account_request: Mutex::new(None),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// Answers each request `delay` after it is sent.
+    pub(crate) const fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// Runs `hook` after the next BAL request is recorded, before returning its response.
@@ -499,6 +519,13 @@ impl ScriptedSnapClient {
     /// Runs `hook` after the next storage request is recorded, before returning its response.
     pub(crate) fn on_storage_request(self, hook: impl FnOnce() + Send + 'static) -> Self {
         *self.on_storage_request.lock().unwrap() = Some(Box::new(hook));
+        self
+    }
+
+    /// Runs `hook` after the next account range request is recorded, before returning its
+    /// response.
+    pub(crate) fn on_account_request(self, hook: impl FnOnce() + Send + 'static) -> Self {
+        *self.on_account_request.lock().unwrap() = Some(Box::new(hook));
         self
     }
 
@@ -522,9 +549,18 @@ impl ScriptedSnapClient {
         self.block_requests.lock().unwrap()
     }
 
-    fn next_response(&self) -> Ready<PeerRequestResult<SnapResponse>> {
+    fn next_response(&self) -> ScriptedResponse {
         let response = self.responses.lock().unwrap().pop_front();
-        ready(response.unwrap_or(Err(RequestError::ChannelClosed)))
+        let response = response.unwrap_or(Err(RequestError::ChannelClosed));
+        if self.delay.is_zero() {
+            return Either::Left(ready(response))
+        }
+        // Created here, so the delay starts when the request is sent, not when it is polled.
+        let delay = reth_concurrency::_async::time::sleep(self.delay);
+        Either::Right(Box::pin(async move {
+            delay.await;
+            response
+        }))
     }
 }
 
@@ -543,7 +579,7 @@ impl DownloadClient for ScriptedSnapClient {
 }
 
 impl SnapClient for ScriptedSnapClient {
-    type Output = Ready<PeerRequestResult<SnapResponse>>;
+    type Output = ScriptedResponse;
 
     fn get_account_range_with_priority(
         &self,
@@ -551,6 +587,9 @@ impl SnapClient for ScriptedSnapClient {
         _priority: Priority,
     ) -> Self::Output {
         self.origins.lock().unwrap().push(request.starting_hash);
+        if let Some(hook) = self.on_account_request.lock().unwrap().take() {
+            hook();
+        }
         self.next_response()
     }
 
