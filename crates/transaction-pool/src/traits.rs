@@ -519,7 +519,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Note: This removes the transactions as if they got discarded (_not_ mined).
+    /// Note: This removes the transactions as if they got discarded (_not_ mined), so their blob
+    /// sidecars are deleted too.
     ///
     /// Consumer: Utility
     fn remove_transactions(
@@ -529,7 +530,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Also removes all _dependent_ transactions.
+    /// Also removes all _dependent_ transactions, and deletes the blob sidecars of all of them.
     ///
     /// Consumer: Utility
     fn remove_transactions_and_descendants(
@@ -537,7 +538,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
-    /// Removes all transactions from the given sender
+    /// Removes all transactions from the given sender, and deletes their blob sidecars.
     ///
     /// Consumer: Utility
     fn remove_transactions_by_sender(
