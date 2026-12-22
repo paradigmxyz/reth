@@ -873,9 +873,9 @@ impl PeersManager {
 
         if err.is_fatal_protocol_error() {
             trace!(target: "net::peers", ?remote_addr, ?peer_id, %err, "fatal connection error");
-            self.on_fatal_connection_failure(remote_addr, *peer_id, err);
+            self.on_fatal_failure(remote_addr, *peer_id, err);
         } else {
-            self.on_recoverable_connection_failure(*peer_id, err, reputation_change);
+            self.on_recoverable_failure(*peer_id, err.should_backoff(), reputation_change);
         }
 
         self.fill_outbound_slots();
@@ -883,7 +883,7 @@ impl PeersManager {
 
     // Bans a peer we can't have a connection with due to protocol related issues, and removes it
     // unless it is trusted.
-    fn on_fatal_connection_failure(
+    fn on_fatal_failure(
         &mut self,
         remote_addr: &SocketAddr,
         peer_id: PeerId,
@@ -908,17 +908,17 @@ impl PeersManager {
 
     // Backs off the peer or reduces its reputation, and removes it if it is temporary or was backed
     // off too many times.
-    fn on_recoverable_connection_failure(
+    fn on_recoverable_failure(
         &mut self,
         peer_id: PeerId,
-        err: impl SessionError,
+        backoff: Option<BackoffKind>,
         reputation_change: ReputationChangeKind,
     ) {
         let Some(peer) = self.peers.get_mut(&peer_id) else { return };
         self.connection_info.release(peer);
         let is_trusted_or_static = peer.is_trusted() || peer.is_static();
 
-        let backoff_until = match err.should_backoff() {
+        let backoff_until = match backoff {
             Some(_) if is_trusted_or_static => {
                 // provide a bit more leeway for trusted peers and use a lower backoff so that we
                 // keep re-trying them after backing off shortly, but we should at least backoff for
