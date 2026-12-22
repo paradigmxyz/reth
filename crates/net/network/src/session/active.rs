@@ -1735,7 +1735,9 @@ mod tests {
                 .start_send_raw(RawCapabilityMessage { id: 0x7f, payload: vec![0xc0].into() })
                 .unwrap();
             client_stream.flush().await.unwrap();
-            let _ = client_stream.next().await;
+
+            let msg = client_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
         });
 
         let (tx, rx) = oneshot::channel();

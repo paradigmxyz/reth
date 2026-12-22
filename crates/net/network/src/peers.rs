@@ -63,8 +63,8 @@ pub struct PeersManager {
     ///
     /// Discovery limits what reaches this table instead: discv4 only announces a peer once it has
     /// answered a ping from the IP it advertised, now or in a recent bond, and DNS discovery only
-    /// yields records from the node lists it is configured with. Peers that fail with a protocol
-    /// error, or keep failing with severe backoffs, are removed.
+    /// yields records from the node lists it is configured with. Basic peers that fail with a
+    /// protocol error, or keep failing with severe backoffs, are removed.
     peers: HashMap<PeerId, Peer, FbBuildHasher<64>>,
     /// The set of trusted peer ids.
     ///
@@ -839,9 +839,8 @@ impl PeersManager {
     /// Called when an _active_ session to a peer was forcefully dropped due to an error.
     ///
     /// Depending on whether the error is fatal, the peer will be removed from the peer set, unless
-    /// it is trusted or static, otherwise its reputation is slashed and it is backed off at least
-    /// as long as after a graceful close. A peer tracked only until its session ends is removed
-    /// from the set as well.
+    /// it is trusted or static, otherwise its reputation is slashed and it is backed off. A peer
+    /// tracked only until its session ends is removed from the set as well.
     pub(crate) fn on_active_session_dropped(
         &mut self,
         remote_addr: &SocketAddr,
@@ -2366,35 +2365,49 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn test_static_peer_error_drop_keeps_reputation() {
+    async fn test_static_and_trusted_peer_error_drop_keeps_reputation() {
+        let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        for kind in [PeerKind::Static, PeerKind::Trusted] {
+            let peer = PeerId::random();
+            let mut peers = PeersManager::default();
+            peers.add_and_connect_kind(peer, kind, PeerAddr::from_tcp(socket_addr), None);
+            peers.on_active_outgoing_established(peer);
+            let reputation = BANNED_REPUTATION + 1;
+            peers.peers.get_mut(&peer).unwrap().reputation = reputation;
+
+            peers.on_active_session_dropped(
+                &socket_addr,
+                &peer,
+                &EthStreamError::InvalidMessage(reth_eth_wire::message::MessageError::Invalid(
+                    reth_eth_wire::EthVersion::Eth68,
+                    reth_eth_wire::EthMessageID::Status,
+                )),
+            );
+
+            let p = peers.peers.get(&peer).unwrap();
+            assert_eq!(p.reputation, reputation);
+            assert!(p.is_backed_off());
+            assert!(!peers.ban_list.is_banned_peer(&peer));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_static_peer_fatal_drop() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
         let mut peers = PeersManager::default();
         peers.add_and_connect_kind(peer, PeerKind::Static, PeerAddr::from_tcp(socket_addr), None);
         peers.on_active_outgoing_established(peer);
-        let reputation = BANNED_REPUTATION + 1;
-        peers.peers.get_mut(&peer).unwrap().reputation = reputation;
 
-        peers.on_active_session_dropped(
-            &socket_addr,
-            &peer,
-            &EthStreamError::InvalidMessage(reth_eth_wire::message::MessageError::Invalid(
-                reth_eth_wire::EthVersion::Eth68,
-                reth_eth_wire::EthMessageID::Status,
-            )),
-        );
-
-        let p = peers.peers.get(&peer).unwrap();
-        assert_eq!(p.reputation, reputation);
-        assert!(p.is_backed_off());
-        assert!(!peers.ban_list.is_banned_peer(&peer));
-
-        // A fatal error bans it but keeps it in the peer set.
+        // It is banned and backed off but kept in the peer set.
         let fatal =
             EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(0x80));
         peers.on_active_session_dropped(&socket_addr, &peer, &fatal);
-        assert!(peers.peers.contains_key(&peer));
+        let p = peers.peers.get(&peer).unwrap();
+        assert_eq!(p.state, PeerConnectionState::Idle);
+        assert!(p.is_backed_off());
         assert!(peers.ban_list.is_banned_peer(&peer));
+        assert_eq!(peers.connection_info.num_outbound, 0);
 
         // Once removed, it isn't kept when its session ends on a fatal error.
         peers.on_active_outgoing_established(peer);
