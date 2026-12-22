@@ -432,10 +432,10 @@ where
             let range = match self.accounts.next_repair().await? {
                 None => return Ok(None),
                 Some(AccountRangeStep::Verified(range)) => range,
-                Some(AccountRangeStep::Unavailable { .. }) => return Ok(Some(Step::Wait)),
+                Some(AccountRangeStep::Unavailable { .. }) => return Ok(Some(Step::Unavailable)),
             };
             let Some(slots) = self.storage.repair_slots(&range).await? else {
-                return Ok(Some(Step::Wait))
+                return Ok(Some(Step::Unavailable))
             };
             if let Some(step) =
                 Self::download_code(&mut self.bytecode, &range, &self.cancel).await?
@@ -1058,7 +1058,7 @@ mod tests {
         provider.schedule_snap_repairs(write, repairs).unwrap();
         provider.commit().unwrap();
         // No peer serves the repair at pivot 2 any more.
-        let (_, mut bootstrap) = scripted(&factory, [unserved_range(1)], [3]);
+        let (_, mut bootstrap) = scripted(&factory, (1..=3).map(unserved_range), [3]);
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
 
         // Once the head moves on, the pivot advances and the repair is fetched there.
@@ -1087,15 +1087,20 @@ mod tests {
         repairs.insert_account(key(2));
         provider.schedule_snap_repairs(write, repairs).unwrap();
         provider.commit().unwrap();
-        // One download fetches the repair and then the ranges, numbering both requests.
-        let responses =
-            [account_range(1, &accounts, 1..2, &[key(2)]), account_range(2, &accounts, 0..3, &[])];
+        // One download fetches the repair and then the ranges, numbering all requests. The first
+        // peer lacks the repaired account, so the next one is asked without waiting.
+        let responses = [
+            unserved_range(1),
+            account_range(2, &accounts, 1..2, &[key(2)]),
+            account_range(3, &accounts, 0..3, &[]),
+        ];
         let (client, mut bootstrap) = scripted(&factory, responses, [3]);
 
         let outcome = bootstrap.run().await.unwrap();
 
         assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }), "{outcome:?}");
-        assert_eq!(*client.origins(), [key(2), B256::ZERO]);
+        assert_eq!(bootstrap.context.waits, 0);
+        assert_eq!(*client.origins(), [key(2), key(2), B256::ZERO]);
         let provider = factory.database_provider_ro().unwrap();
         assert!(provider.snap_repairs(write).unwrap().is_empty());
     }
@@ -1773,8 +1778,9 @@ mod tests {
         let first_lists = [vec![kept], Vec::new()];
         let (attempt, _, first) = reorged(&factory, first_lists.clone());
         // Catch-up applies the first new branch, then no peer serves the repair at its pivot.
-        let responses =
-            [lists(1, &orphaned_lists(), true), lists(2, &first_lists, true), unserved_range(1)];
+        let responses = [lists(1, &orphaned_lists(), true), lists(2, &first_lists, true)]
+            .into_iter()
+            .chain((1..=3).map(unserved_range));
         let (_, mut bootstrap) = scripted(&factory, responses, [5]);
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
 
@@ -1983,13 +1989,16 @@ mod tests {
             &factory,
             [
                 account_range(1, &accounts, 0..1, &[key(1)]),
-                storage_ranges(1, &[&slots[1..]], &slots, &[key(2)]),
+                // A peer lacking the slot is passed over without waiting.
+                storage_ranges(1, &[], &[], &[]),
+                account_range(2, &accounts, 0..1, &[key(1)]),
+                storage_ranges(2, &[&slots[1..]], &slots, &[key(2)]),
                 Err(RequestError::UnsupportedCapability),
             ],
             [3],
         );
         assert_eq!(resumed.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
-        assert_eq!(*client.storage_requests(), [(vec![key(1)], key(2))]);
+        assert_eq!(*client.storage_requests(), vec![(vec![key(1)], key(2)); 2]);
         let provider = factory.database_provider_ro().unwrap();
         assert!(provider.snap_repairs(write).unwrap().is_empty());
         assert_eq!(stored_slots(&provider, key(1)), slots);
