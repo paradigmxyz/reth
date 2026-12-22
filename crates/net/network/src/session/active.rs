@@ -29,7 +29,7 @@ use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
 use reth_concurrency::_async::time::Interval;
 use reth_eth_wire::{
-    errors::{EthHandshakeError, EthStreamError},
+    errors::{EthHandshakeError, EthStreamError, P2PStreamError},
     message::{EthBroadcastMessage, MessageError},
     Capabilities, DisconnectP2P, DisconnectReason, EthMessage, EthSnapMessage, NetworkPrimitives,
     NewBlockPayload,
@@ -699,11 +699,15 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         let _ = sender.try_send(ActiveSessionMessage::BadMessage { peer_id: self.remote_peer_id });
     }
 
-    /// Report back that this session has been closed, as an error if it ended on a breach.
+    /// Reports protocol breaches and keepalive timeouts as errors after disconnecting.
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Some(error) = self.breach.take() {
             return self.close_on_error(error, cx)
         }
+        if self.conn.inner().ping_timed_out() {
+            return self.close_on_error(P2PStreamError::PingTimeout.into(), cx)
+        }
+
         trace!(target: "net::session", remote_peer_id=?self.remote_peer_id, "emitting disconnect");
         let msg = ActiveSessionMessage::Disconnected {
             peer_id: self.remote_peer_id,
@@ -1403,8 +1407,8 @@ mod tests {
     use reth_chainspec::MAINNET;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{
-        errors::P2PStreamError, handshake::EthHandshake, protocol::Protocol, BlockBodies,
-        BlockHeaders, EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,
+        handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
+        EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,
         HelloMessageWithProtocols, P2PStream, StatusBuilder, UnauthedEthStream, UnauthedP2PStream,
         UnifiedStatus,
     };
@@ -1419,7 +1423,7 @@ mod tests {
     use reth_ethereum_forks::EthereumHardfork;
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::pk2id;
-    use reth_network_types::session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT;
+    use reth_network_types::{session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT, BackoffKind};
     use secp256k1::SecretKey;
     use std::future::poll_fn;
     use tokio::{
@@ -2673,7 +2677,7 @@ mod tests {
     #[reth_concurrency::test]
     async fn keepalive_timeout_drives_disconnect_in_same_poll() {
         let mut builder = SessionBuilder::default();
-        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        let (mut session, mut client_stream) = builder.connect_idle_peer().await;
         time::pause();
 
         let drive_session = poll_fn(|cx| {
@@ -2687,6 +2691,21 @@ mod tests {
             .await
             .expect("keepalive disconnect did not complete");
         assert!(session.is_disconnecting());
+
+        let err = time::timeout(DISCONNECT_TIMEOUT, client_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.as_disconnected(), Some(DisconnectReason::PingTimeout));
+
+        let ActiveSessionMessage::ClosedOnConnectionError { error, .. } =
+            builder.active_session_rx.as_mut().try_recv().unwrap()
+        else {
+            panic!("expected an error close")
+        };
+        assert!(matches!(error, EthStreamError::P2PStreamError(P2PStreamError::PingTimeout)));
+        assert_eq!(error.should_backoff(), Some(BackoffKind::Low));
     }
 
     // This tests that a disconnect completes even if the remote keeps the connection open but

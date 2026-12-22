@@ -148,6 +148,12 @@ pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
 
+/// Number of unused sender ids the pool keeps before [`PoolInner::prune_sender_ids`] drops them.
+///
+/// The id maps take 66 bytes per slot and double once they are 7/8 full. Together with the senders
+/// of a full pool this stays below the 458,752 entries that fit into 35 MB.
+pub(crate) const MAX_UNUSED_SENDER_IDS: usize = 400_000;
+
 /// Transaction pool internals.
 pub struct PoolInner<V, T, S>
 where
@@ -235,6 +241,8 @@ where
     /// This must only be used on paths that intentionally begin tracking a sender, such as
     /// transaction insertion. Read-only lookups should prefer [`Self::sender_id`] to avoid
     /// growing the sender-id map for unknown addresses.
+    ///
+    /// The id is only stable while the pool tracks the sender, see [`Self::prune_sender_ids`].
     pub fn get_sender_id(&self, addr: Address) -> SenderId {
         self.identifiers.write().sender_id_or_create(addr)
     }
@@ -250,6 +258,25 @@ where
     /// Returns the internal [`SenderId`]s for the given addresses.
     pub fn get_sender_ids(&self, addrs: impl IntoIterator<Item = Address>) -> Vec<SenderId> {
         self.identifiers.write().sender_ids_or_create(addrs)
+    }
+
+    /// Drops the ids of senders the pool no longer tracks, once enough of them have accumulated.
+    ///
+    /// Every validated transaction assigns ids to its sender and its EIP-7702 authorities, and
+    /// these ids outlive the transaction, even if the pool rejects it.
+    pub fn prune_sender_ids(&self) {
+        // Insertion assigns ids under the pool's write lock, so while this lock is held every id
+        // that is in use is also tracked by the pool.
+        let pool = self.get_pool_data();
+        let used = pool.tracked_senders();
+        let total = self.identifiers.read().len();
+        // A sender can be tracked more than once, so this never overestimates the unused ids.
+        let unused = total.saturating_sub(used.size_hint().0);
+        if unused <= MAX_UNUSED_SENDER_IDS {
+            return
+        }
+        self.identifiers.write().retain_used(used);
+        debug!(target: "txpool", total, unused, "pruned unused sender ids");
     }
 
     /// Returns all senders in the pool
@@ -1856,6 +1883,7 @@ mod tests {
     use super::*;
     use crate::{
         blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
+        error::InvalidPoolTransactionError,
         identifier::SenderId,
         noop::MockTransactionValidator,
         test_utils::{
@@ -1879,6 +1907,7 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::PooledTransactionVariant;
+    use reth_primitives_traits::transaction::error::InvalidTransactionError;
     use tokio::sync::mpsc::error::TryRecvError;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
@@ -2245,6 +2274,127 @@ mod tests {
         assert!(test_pool.get_highest_consecutive_transaction_by_sender(sender, 0).is_none());
         assert!(test_pool.remove_transactions_by_sender(sender).is_empty());
         assert_eq!(test_pool.sender_id(&sender), None);
+    }
+
+    /// Assigns ids to `count` addresses that never have a transaction in the pool.
+    fn assign_unused_sender_ids(pool: &TestPool, count: usize) {
+        pool.inner().get_sender_ids(
+            (0..count).map(|n| Address::left_padding_from(&(n as u64 + 1000).to_be_bytes())),
+        );
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn prune_sender_ids_drops_only_untracked_senders() {
+        let pool = testing_pool();
+        let [sender, authority, rejected_sender, rejected_authority] =
+            [1, 2, 3, 4].map(Address::with_last_byte);
+        let add = |tx, authority| {
+            pool.inner()
+                .add_transactions(
+                    TransactionOrigin::External,
+                    [TransactionValidationOutcome::Valid {
+                        balance: U256::MAX,
+                        state_nonce: 0,
+                        bytecode_hash: None,
+                        transaction: ValidTransaction::Valid(tx),
+                        propagate: true,
+                        authorities: Some(vec![authority]),
+                    }],
+                )
+                .pop()
+                .unwrap()
+        };
+        add(MockTransaction::eip7702().with_sender(sender), authority).unwrap();
+        let rejected = MockTransaction::eip7702().with_sender(rejected_sender).with_max_fee(0);
+        let err = add(rejected, rejected_authority).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(0)));
+
+        let ids = || {
+            [sender, authority, rejected_sender, rejected_authority]
+                .map(|addr| pool.inner().sender_id(&addr))
+        };
+        let assigned = ids();
+        assert!(assigned.iter().all(Option::is_some));
+
+        // The two rejected addresses are unused as well, so this reaches the limit exactly.
+        assign_unused_sender_ids(&pool, MAX_UNUSED_SENDER_IDS - 2);
+        pool.prune_sender_ids();
+        assert_eq!(ids(), assigned);
+        assert_eq!(pool.inner().identifiers.read().len(), MAX_UNUSED_SENDER_IDS + 2);
+
+        assign_unused_sender_ids(&pool, MAX_UNUSED_SENDER_IDS - 1);
+        pool.prune_sender_ids();
+        assert_eq!(ids(), [assigned[0], assigned[1], None, None]);
+        assert_eq!(pool.inner().identifiers.read().len(), 2);
+        assert_eq!(pool.get_transactions_by_sender(sender).len(), 1);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn prune_sender_ids_keeps_tracked_nonces() {
+        let config = PoolConfig::default().with_enforce_tracked_nonce(true);
+        let pool = TestPool::from(TestPoolBuilder::default().with_config(config));
+        let sender = Address::with_last_byte(1);
+        insert_with_state_nonce(&pool, 0, 0, true);
+
+        // The update discards the sender's only transaction, but its nonce stays tracked.
+        pool.update_accounts(vec![ChangedAccount {
+            address: sender,
+            nonce: 1,
+            balance: U256::MAX,
+        }]);
+        assert!(pool.is_empty());
+
+        assign_unused_sender_ids(&pool, MAX_UNUSED_SENDER_IDS + 1);
+        pool.prune_sender_ids();
+        assert_eq!(pool.inner().identifiers.read().len(), 1);
+
+        let stale = MockTransaction::eip1559().with_sender(sender).with_nonce(0);
+        let err = pool
+            .inner()
+            .add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::MAX,
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::Valid(stale),
+                    propagate: true,
+                    authorities: None,
+                }],
+            )
+            .pop()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::NonceNotConsistent { tx: 0, state: 1 }
+            ))
+        ));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn best_transactions_skip_invalid_sender_after_pruning() {
+        let pool = testing_pool();
+        let sender = Address::with_last_byte(1);
+        insert_with_state_nonce(&pool, 0, 0, true);
+        let id = pool.inner().sender_id(&sender);
+
+        let mut best = pool.best_transactions();
+        let tx = best.next().unwrap();
+        best.mark_invalid(&tx, InvalidPoolTransactionError::Underpriced);
+
+        // The sender returns with a new id while the iterator is still alive.
+        assert_eq!(pool.remove_transactions(vec![*tx.hash()]).len(), 1);
+        assign_unused_sender_ids(&pool, MAX_UNUSED_SENDER_IDS);
+        pool.prune_sender_ids();
+        insert_with_state_nonce(&pool, 0, 0, true);
+        assert_ne!(pool.inner().sender_id(&sender), id);
+
+        assert!(best.next().is_none());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
