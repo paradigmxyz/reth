@@ -29,7 +29,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
     parking_lot::{RwLock, RwLockReadGuard},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
@@ -41,7 +41,7 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 /// Additional stateless validation function signature.
 ///
@@ -1662,6 +1662,13 @@ mod tests {
     use reth_primitives_traits::{Recovered, SignedTransaction};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_chainspec::EthereumHardfork;
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::thread;
+    #[cfg(all(feature = "fuzz", dst))]
+    use std::time::Duration;
+
     fn test_evm_config() -> EthEvmConfig {
         EthEvmConfig::mainnet()
     }
@@ -2663,5 +2670,29 @@ mod tests {
             ))
         ));
         assert_eq!(availability.get(), data);
+    }
+
+    // The host clock cannot be placed inside this slot, so the rule is only tested in simulation.
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn eip7594_sidecars_are_allowed_four_seconds_into_the_last_slot_before_osaka() {
+        let osaka =
+            MAINNET.ethereum_fork_activation(EthereumHardfork::Osaka).as_timestamp().unwrap();
+        let tip = osaka - 2 * SLOT_DURATION_SECS;
+        reth_concurrency::sync::Runtime::new().with_start_time(Duration::from_secs(tip + 3)).run(
+            move || {
+                let validator =
+                    EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+                        .build::<EthPooledTransaction, _>(InMemoryBlobStore::default());
+                validator
+                    .fork_tracker
+                    .tip_timestamp
+                    .store(tip, std::sync::atomic::Ordering::Relaxed);
+
+                assert!(!validator.allow_7594_sidecars());
+                thread::sleep(Duration::from_secs(1));
+                assert!(validator.allow_7594_sidecars());
+            },
+        );
     }
 }

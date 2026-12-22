@@ -1134,4 +1134,29 @@ mod tests {
         assert_eq!(builder.0.load(Ordering::SeqCst), 1);
         assert!(job.pending_block.is_none());
     }
+
+    // Durations are only exact on a clock that stands still, so this only runs in simulation.
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn job_duration_extends_to_the_payload_timestamp() {
+        const NOW: u64 = 1_800_000_000;
+        reth_concurrency::sync::Runtime::new().with_start_time(Duration::from_secs(NOW)).run(
+            || {
+                let generator = BasicPayloadJobGenerator::with_builder(
+                    MockEthProvider::default(),
+                    Runtime::test(),
+                    BasicPayloadJobGeneratorConfig::default().deadline(Duration::from_secs(12)),
+                    CountingBuilder::default(),
+                );
+
+                // A past timestamp adds nothing, and a far one adds at most three deadlines.
+                for (timestamp, expected) in [(NOW - 1, 12), (NOW + 4, 16), (NOW + 3600, 48)] {
+                    assert_eq!(
+                        generator.max_job_duration(timestamp),
+                        Duration::from_secs(expected)
+                    );
+                }
+            },
+        );
+    }
 }
