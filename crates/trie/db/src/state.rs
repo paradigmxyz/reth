@@ -1,5 +1,9 @@
 use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
-use alloy_primitives::{keccak256, map::B256Map, Address, BlockNumber, B256};
+use alloy_primitives::{
+    keccak256,
+    map::{AddressSet, B256Map, HashSet},
+    Address, BlockNumber, B256,
+};
 use reth_db_api::{
     models::{AccountBeforeTx, BlockNumberAddress},
     transaction::DbTx,
@@ -8,7 +12,7 @@ use reth_execution_errors::StateRootError;
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, StorageSettingsCache};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot};
-use std::{collections::HashSet, ops::RangeInclusive};
+use std::ops::RangeInclusive;
 use tracing::{debug, instrument};
 
 /// Extends [`StateRoot`] with operations specific for working with a database transaction.
@@ -106,10 +110,10 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
         range: RangeInclusive<BlockNumber>,
     ) -> Result<Self, ProviderError> {
         let mut accounts = Vec::new();
-        let mut seen_accounts = HashSet::new();
+        let mut seen_accounts = AddressSet::default();
         // Only keep the first (oldest) occurrence of each (address, slot) pair.
         let mut storages = B256Map::<Vec<_>>::default();
-        let mut seen_storage_keys = HashSet::new();
+        let mut seen_storage_keys = HashSet::<_>::default();
         // Rows of a block are ordered by address, so all slots of one account arrive
         // consecutively and the address hash can be reused across them.
         let mut last_address: Option<(Address, B256)> = None;
