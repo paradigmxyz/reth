@@ -1,5 +1,7 @@
 //! Explicit entry point for a blocking workload.
 
+use super::time::Duration;
+
 #[cfg(all(feature = "fuzz", dst))]
 use super::deterministic;
 
@@ -12,6 +14,8 @@ use super::deterministic;
 pub struct Runtime {
     #[cfg(all(feature = "fuzz", dst))]
     seed: Option<u64>,
+    #[cfg(all(feature = "fuzz", dst))]
+    start_time: Duration,
 }
 
 impl Runtime {
@@ -20,6 +24,8 @@ impl Runtime {
         Self {
             #[cfg(all(feature = "fuzz", dst))]
             seed: None,
+            #[cfg(all(feature = "fuzz", dst))]
+            start_time: Duration::ZERO,
         }
     }
 
@@ -29,7 +35,23 @@ impl Runtime {
     /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.
     #[cfg(all(feature = "fuzz", dst))]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { seed: Some(seed) }
+        Self { seed: Some(seed), ..Self::new() }
+    }
+
+    /// Starts each run's simulated system clock at `since_epoch`, instead of the Unix epoch.
+    ///
+    /// Use this for code that compares the system time with a schedule, such as hardfork
+    /// timestamps. Monotonic time is unaffected, and native builds keep the host clock.
+    #[cfg_attr(
+        not(all(feature = "fuzz", dst)),
+        expect(unused_mut, unused_variables, reason = "Native time comes from the host.")
+    )]
+    pub const fn with_start_time(mut self, since_epoch: Duration) -> Self {
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            self.start_time = since_epoch;
+        }
+        self
     }
 
     /// Arms a one-shot crash in the current simulation, shared by all threads and async tasks.
@@ -80,7 +102,7 @@ impl Runtime {
         }
         #[cfg(all(feature = "fuzz", dst))]
         {
-            deterministic::run(self.seed, work)
+            deterministic::run(self.seed, self.start_time, work)
         }
     }
 

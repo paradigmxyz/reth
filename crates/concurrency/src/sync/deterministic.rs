@@ -20,6 +20,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
     thread_local,
+    time::Duration,
 };
 
 #[cfg(feature = "async")]
@@ -150,6 +151,8 @@ impl Drop for Timer {
 struct Clock {
     identity: Arc<()>,
     now: i128,
+    // System time at `now == 0`, measured from the Unix epoch.
+    start_time: Duration,
     timers: Vec<TimerEntry>,
     next_timer: u64,
     driver: Option<thread::Thread>,
@@ -266,12 +269,17 @@ pub(crate) fn now() -> i128 {
     with_clock(|clock| clock.now)
 }
 
-pub(crate) fn run<F, T>(seed: Option<u64>, work: F) -> T
+/// Returns the system time at which this execution started, measured from the Unix epoch.
+pub(super) fn start_time() -> Duration {
+    with_clock(|clock| clock.start_time)
+}
+
+pub(crate) fn run<F, T>(seed: Option<u64>, start_time: Duration, work: F) -> T
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let clock = Rc::new(RefCell::new(Clock::default()));
+    let clock = Rc::new(RefCell::new(Clock { start_time, ..Default::default() }));
     CLOCK.with(|slot| {
         assert!(slot.borrow().is_none(), "Runtime::run cannot be nested");
         slot.replace(Some(clock.clone()));

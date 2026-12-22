@@ -134,11 +134,12 @@ impl SystemTime {
     /// The fixed origin of the simulated system clock.
     pub const UNIX_EPOCH: Self = Self(std::time::UNIX_EPOCH);
 
-    /// Returns the Unix epoch plus the current execution's virtual elapsed time.
+    /// Returns the current execution's start time plus its virtual elapsed time.
     ///
-    /// Panics outside [`crate::sync::Runtime::run`]. Each execution starts at the epoch.
+    /// Panics outside [`crate::sync::Runtime::run`]. Each execution starts at the epoch unless
+    /// [`crate::sync::Runtime::with_start_time`] sets another time.
     pub fn now() -> Self {
-        Self::UNIX_EPOCH + Instant::now().duration_since(Instant(0))
+        Self::UNIX_EPOCH + deterministic::start_time() + Instant::now().duration_since(Instant(0))
     }
 
     /// Returns the duration since `earlier`, or an error containing the reverse duration.
@@ -243,6 +244,27 @@ mod tests {
                 assert_eq!(future.elapsed().unwrap(), Duration::ZERO);
             });
         }
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn start_time_offsets_only_the_system_clock() {
+        let start = Duration::from_secs(1_800_000_000);
+        for runtime in [Runtime::new(), Runtime::with_seed(7)] {
+            let runtime = runtime.with_start_time(start);
+            // A second run must not continue from the first run's clock.
+            for _ in 0..2 {
+                runtime.run(move || {
+                    assert_eq!(SystemTime::now(), UNIX_EPOCH + start);
+                    assert_eq!(Instant::now(), Instant(0));
+                    let elapsed = Duration::from_secs(3);
+                    sleep(elapsed);
+                    assert_eq!(SystemTime::now(), UNIX_EPOCH + start + elapsed);
+                    assert_eq!(Instant::now(), Instant(0) + elapsed);
+                });
+            }
+        }
+        Runtime::new().run(|| assert_eq!(SystemTime::now(), UNIX_EPOCH));
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]
