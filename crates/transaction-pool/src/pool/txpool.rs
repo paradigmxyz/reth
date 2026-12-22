@@ -195,6 +195,14 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.all_transactions.txs.values().map(|tx| tx.transaction.sender()).collect()
     }
 
+    /// Returns the ids of all senders and pending EIP-7702 authorities the pool keeps state for.
+    ///
+    /// The size hint is exact. An id is returned twice if it is both a sender and an authority.
+    pub(crate) fn tracked_senders(&self) -> impl Iterator<Item = SenderId> + '_ {
+        // Every sender with a transaction has an entry in `sender_info`.
+        self.all_transactions.sender_info.keys().chain(self.all_transactions.auths.keys()).copied()
+    }
+
     /// Returns stats about the size of pool.
     pub fn size(&self) -> PoolSize {
         PoolSize {
