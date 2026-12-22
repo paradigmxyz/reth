@@ -1505,12 +1505,14 @@ mod tests {
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
                 "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
             ),
-            ("LEANXMSS_VERIFIER_ADDRESS", "0x0435cdb9d078c10dd7bf49838f916c1a260c8483"),
         ] {
             assert!(config["current"]["systemContracts"].get(name).is_none());
             for fork in ["next", "last"] {
                 assert_eq!(config[fork]["systemContracts"][name], address);
             }
+        }
+        for fork in ["next", "last"] {
+            assert!(config[fork]["systemContracts"].get("LEANXMSS_VERIFIER_ADDRESS").is_none());
         }
     }
 }

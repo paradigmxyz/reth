@@ -7,8 +7,7 @@ use alloy_eips::{
 };
 use alloy_primitives::Address;
 use evm2::evm::{
-    EmptyDB, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, LEANXMSS_VERIFIER_ADDRESS,
-    VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+    EmptyDB, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks, Head};
@@ -84,10 +83,6 @@ where
                         "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS".into(),
                     ),
                     BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
-                ),
-                (
-                    SystemContract::Other("LEANXMSS_VERIFIER_ADDRESS".into()),
-                    LEANXMSS_VERIFIER_ADDRESS,
                 ),
             ]);
         }
