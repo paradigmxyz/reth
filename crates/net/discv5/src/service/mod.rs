@@ -620,7 +620,7 @@ impl Service {
                 Some(enr) => enr,
                 None => {
                     trace!(target: "net::discv5", src = %key.1, "dropping handshake without record");
-                    return self.on_failed_handshake(key)
+                    return
                 }
             },
         };
@@ -1199,8 +1199,8 @@ impl Service {
         self.announce(key);
     }
 
-    /// Counts a handshake packet that failed to answer the challenge of `key`, and drops the
-    /// challenge after [`MAX_HANDSHAKE_FAILURES`] of them.
+    /// Counts a handshake packet that failed to answer the challenge of `key` after a signature
+    /// check, and drops the challenge after [`MAX_HANDSHAKE_FAILURES`] of them.
     fn on_failed_handshake(&mut self, key: PeerKey) {
         let Some(challenge) = self.challenges.peek_mut(&key) else { return };
         challenge.failures += 1;
