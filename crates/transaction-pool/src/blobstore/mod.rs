@@ -924,6 +924,8 @@ mod tests {
         // Caching a second one goes over the size, so the first is evicted.
         assert_eq!(computed.matching_cells(second, full, mask).unwrap(), expected);
         assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), Some(Vec::new()));
+        // Caching the second again counts its size once, so it is not evicted.
+        computed.insert(second, all.cells().into());
         assert_eq!(computed.matching_cells(second, &empty, mask).unwrap(), expected);
         // Empty cells are not cached.
         let third = B256::random();
