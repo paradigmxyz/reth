@@ -1512,11 +1512,9 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         self.ensure_no_queued_prune()?;
 
         // sort by address + storage key
-        crate::changesets_utils::sort_by_key(
-            &mut changeset,
-            |change| (change.address, change.key),
-            <[_]>::sort_by_key,
-        );
+        crate::changesets_utils::par_sort_by_key(&mut changeset, |change| {
+            (change.address, change.key)
+        });
 
         let mut count: u64 = 0;
         for change in changeset {

@@ -1,18 +1,17 @@
 //! This module contains helpful utilities related to populating changesets tables.
 
+use reth_concurrency::sync::rayon::prelude::ParallelSliceMut;
+
 mod state_reverts;
 pub use state_reverts::StorageRevertsIter;
 
-/// Use the caller's native stable sort outside simulation. Sorting large rows can branch in
-/// the standard library's scratch-buffer copies depending on allocation addresses. Sort
-/// indices instead, using input position to preserve the order of repeated storage writes.
-pub(crate) fn sort_by_key<T, K: Ord, F: Fn(&T) -> K>(
-    rows: &mut [T],
-    key: F,
-    native_sort: impl FnOnce(&mut [T], F),
-) {
+/// Stably sort changesets in parallel outside simulation. In DST, sort indices instead
+/// to avoid address-dependent branches in scratch-buffer copies of large rows. Break
+/// ties by input position to preserve the order of repeated storage writes.
+pub(crate) fn par_sort_by_key<T: Send, K: Ord>(rows: &mut [T], key: impl Fn(&T) -> K + Sync) {
     if !cfg!(all(feature = "fuzz", dst)) {
-        return native_sort(rows, key);
+        rows.par_sort_by_key(key);
+        return;
     }
 
     let mut sources: Vec<_> = (0..rows.len()).collect();
@@ -39,7 +38,7 @@ mod tests {
     #[test]
     fn preserves_repeated_writes() {
         let mut rows = [(2, 0), (1, 1), (2, 2), (0, 3), (1, 4)];
-        sort_by_key(&mut rows, |row| row.0, <[_]>::sort_by_key);
+        par_sort_by_key(&mut rows, |row| row.0);
         assert_eq!(rows, [(0, 3), (1, 1), (1, 4), (2, 0), (2, 2)]);
     }
 }
