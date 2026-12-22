@@ -134,7 +134,7 @@ mod tests {
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
-        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode},
+        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode, MAX_FRAME_FEE},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::{
@@ -1231,7 +1231,7 @@ mod tests {
                 nonce: Some(0),
                 nonce_keys: Some(vec![]),
                 gas: None,
-                max_fee: Some(U256::MAX),
+                max_fee: Some(MAX_FRAME_FEE),
                 max_priority_fee_per_gas: Some(0),
                 ..tx_req.clone()
             })
@@ -1259,7 +1259,7 @@ mod tests {
         };
         let request =
             TransactionRequest { frames: Some(vec![proof.into(), verify.into()]), ..tx_req };
-        let floor = 9_000 + 128 * 64 + 6_772 * 48;
+        let floor = 12_000 + 128 * 64 + 6_772 * 48;
         assert_eq!(estimate(request).await.unwrap(), U256::from(floor));
     }
 

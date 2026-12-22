@@ -13,7 +13,9 @@ use alloy_consensus::{
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::{eip2718::Encodable2718, eip4844::DATA_GAS_PER_BLOB, BlockId};
+use alloy_eips::{
+    eip2718::Encodable2718, eip4844::DATA_GAS_PER_BLOB, eip8141::MAX_FRAME_FEE, BlockId,
+};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
@@ -662,7 +664,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 );
             }
             if needs_budget {
-                request.as_mut().max_fee = Some(U256::MAX);
+                request.as_mut().max_fee = Some(MAX_FRAME_FEE);
             }
 
             request = self
@@ -697,7 +699,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                             U256::from(blob_gas)
                                 .saturating_mul(blob_fee)
                                 .saturating_mul(U256::from(2)),
-                        ),
+                        )
+                        .min(MAX_FRAME_FEE),
                 );
             }
             Ok(request)

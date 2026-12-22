@@ -3,7 +3,7 @@
 use super::{call::request_gas_price, Call, LoadPendingBlock};
 use crate::{AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError};
 use alloy_consensus::{Transaction, TxEip8141};
-use alloy_eips::eip8141::{FrameLimits, FrameReceipt, FrameStatus};
+use alloy_eips::eip8141::{FrameLimits, FrameReceipt, FrameStatus, MAX_FRAME_FEE};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, BlockId};
@@ -91,7 +91,7 @@ pub trait EstimateCall: Call {
         if is_frame {
             request.as_mut().gas = None;
 
-            request.as_mut().max_fee.get_or_insert(U256::MAX);
+            request.as_mut().max_fee.get_or_insert(MAX_FRAME_FEE);
             if request.as_ref().frame_priority_fee().is_none() {
                 request.as_mut().set_frame_priority_fee(U256::ZERO);
             }
@@ -379,8 +379,9 @@ pub trait EstimateCall: Call {
                 .as_ref()
                 .and_then(|block| block.gas_limit)
                 .unwrap_or_else(|| evm_env.block_env().gas_limit.to::<u64>());
+            let tx_cap = evm_env.version().tx_gas_caps().0;
             let mut combined_cap =
-                if self.call_gas_limit() == 0 { u64::MAX } else { self.call_gas_limit() };
+                if self.call_gas_limit() == 0 { tx_cap } else { self.call_gas_limit().min(tx_cap) };
             // Initial probes must fit the signed fee budget before gas limits can be refined.
             if let Some(budget) = request.as_ref().max_fee {
                 let block_overrides = overrides.block.as_ref();

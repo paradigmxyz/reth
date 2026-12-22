@@ -1831,6 +1831,9 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 ) -> Result<(), InvalidPoolTransactionError> {
     // Native frame validation owns the derived intrinsic and calldata-floor rules.
     if transaction.is_eip8141() {
+        if transaction.gas_limit() > gas_rules.version.tx_gas_caps().0 {
+            return Err(InvalidTransactionError::GasLimitTooHigh.into())
+        }
         return Ok(())
     }
 
