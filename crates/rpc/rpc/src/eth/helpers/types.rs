@@ -13,14 +13,19 @@ pub type EthRpcConverter<ChainSpec> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Transaction, TxType};
-    use alloy_primitives::{Address, B256, U256};
-    use alloy_rpc_types_eth::TransactionRequest;
-    use evm2::evm::EmptyDB;
+    use alloy_consensus::{Transaction, TxLegacy, TxType};
+    use alloy_primitives::{Address, Log, Signature, B256, U256};
+    use alloy_rpc_types_eth::{BlockTransactionsKind, TransactionRequest};
+    use evm2::{evm::EmptyDB, interpreter::InstrStop, BaseEvmTypes, TxResult};
     use reth_chainspec::MAINNET;
+    use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
     use reth_evm_ethereum::EthEvmEnv;
+    use reth_primitives_traits::RecoveredBlock;
     use reth_rpc_convert::RpcConvert;
-    use reth_rpc_eth_types::{simulate::resolve_transaction, EthApiError};
+    use reth_rpc_eth_types::{
+        simulate::{build_simulated_block, resolve_transaction},
+        EthApiError,
+    };
 
     #[test]
     fn test_resolve_transaction_empty_request() {
@@ -181,5 +186,59 @@ mod tests {
             let tx = converter.tx_env(request, &env).unwrap();
             assert_eq!(tx.effective_gas_price(Some(30)), 30);
         }
+    }
+
+    // Ethereum drops all logs of a failed transaction, but other chains can keep some in the
+    // receipt, such as the transfer of a fee paid in a token.
+    #[test]
+    fn test_simulated_block_keeps_logs_of_failed_calls() {
+        let converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
+        let tx = TransactionSigned::new_unhashed(
+            TxLegacy::default().into(),
+            Signature::test_signature(),
+        );
+        let block = Block {
+            body: BlockBody { transactions: vec![tx; 4], ..Default::default() },
+            ..Default::default()
+        };
+        let block = RecoveredBlock::new_unhashed(block, vec![Address::ZERO; 4]);
+        let results = [
+            (false, InstrStop::Revert, 2),
+            (true, InstrStop::Stop, 1),
+            (false, InstrStop::OutOfGas, 1),
+            (true, InstrStop::Stop, 1),
+        ]
+        .map(|(status, stop, logs)| TxResult::<BaseEvmTypes> {
+            status,
+            stop,
+            logs: vec![Log::default(); logs],
+            ..Default::default()
+        });
+
+        let simulated = build_simulated_block::<EthApiError, _, BaseEvmTypes>(
+            block,
+            results.to_vec(),
+            BlockTransactionsKind::Hashes,
+            &converter,
+        )
+        .unwrap();
+
+        let calls: Vec<_> = simulated
+            .calls
+            .iter()
+            .map(|call| {
+                let indices: Vec<_> = call.logs.iter().filter_map(|log| log.log_index).collect();
+                (call.status, call.error.is_some(), indices)
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (false, true, vec![0, 1]),
+                (true, false, vec![2]),
+                (false, true, vec![3]),
+                (true, false, vec![4]),
+            ]
+        );
     }
 }
