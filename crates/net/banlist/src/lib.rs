@@ -49,11 +49,19 @@ impl BanList {
     }
 
     /// Creates a new ban list that bans the given peers and ips with an optional timeout.
-    pub const fn new_with_timeout(
+    ///
+    /// IPv4-mapped IPv6 addresses are stored as IPv4, keeping the longest ban of both forms.
+    pub fn new_with_timeout(
         banned_peers: HashMap<PeerId, Option<Instant>>,
         banned_ips: HashMap<IpAddr, Option<Instant>>,
     ) -> Self {
-        Self { banned_ips, banned_peers }
+        let mut ips = HashMap::with_capacity(banned_ips.len());
+        for (ip, until) in banned_ips {
+            ips.entry(ip.to_canonical())
+                .and_modify(|current| extend_ban(current, until))
+                .or_insert(until);
+        }
+        Self { banned_ips: ips, banned_peers }
     }
 
     /// Removes all peers that are no longer banned.
@@ -104,7 +112,7 @@ impl BanList {
     /// checks the ban list to see if it contains the given ip
     #[inline]
     pub fn is_banned_ip(&self, ip: &IpAddr) -> bool {
-        self.banned_ips.contains_key(ip)
+        self.banned_ips.contains_key(&ip.to_canonical())
     }
 
     /// checks the ban list to see if it contains the given peer
@@ -115,7 +123,7 @@ impl BanList {
 
     /// Unbans the ip address
     pub fn unban_ip(&mut self, ip: &IpAddr) {
-        self.banned_ips.remove(ip);
+        self.banned_ips.remove(&ip.to_canonical());
     }
 
     /// Unbans the peer
@@ -165,6 +173,8 @@ impl BanList {
     /// This does not ban non-global IPs.
     /// An existing ban is only extended; indefinite bans remain indefinite.
     pub fn ban_ip_with(&mut self, ip: IpAddr, until: Option<Instant>) {
+        // IPv4-mapped IPv6 addresses are stored as IPv4 so both forms match one ban.
+        let ip = ip.to_canonical();
         if is_global(&ip) {
             self.banned_ips
                 .entry(ip)
@@ -182,6 +192,7 @@ fn extend_ban(current: &mut Option<Instant>, until: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
@@ -203,6 +214,24 @@ mod tests {
         assert!(banlist.is_banned_ip(&ip));
         banlist.unban_ip(&ip);
         assert!(!banlist.is_banned_ip(&ip));
+
+        let mapped = IpAddr::from(Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped());
+        banlist.ban_ip(mapped);
+        assert!(banlist.is_banned_ip(&ip));
+        assert!(banlist.is_banned_ip(&mapped));
+        banlist.unban_ip(&mapped);
+        assert!(!banlist.is_banned_ip(&ip));
+
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        // Each map iterates in its own order, so repeat to cover both.
+        for _ in 0..32 {
+            let banlist = BanList::new_with_timeout(
+                HashMap::new(),
+                HashMap::from([(mapped, None), (ip, Some(until))]),
+            );
+            assert!(banlist.is_banned_ip(&mapped));
+            assert_eq!(banlist.banned_ips, HashMap::from([(ip, None)]));
+        }
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

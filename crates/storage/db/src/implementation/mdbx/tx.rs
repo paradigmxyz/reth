@@ -411,6 +411,15 @@ impl<K: TransactionKind> DbTx for Tx<K> {
         self.prefetch.store(enabled, Ordering::Relaxed);
         self
     }
+
+    fn contains_key<T: Table>(&self, key: T::Key) -> Result<bool, DatabaseError> {
+        self.execute_with_operation_metric::<T, _>(Operation::Get, None, |tx| {
+            // Unit decoding ignores the MDBX value pointer, including dirty pages in a writer.
+            tx.get::<()>(self.get_dbi::<T>()?, key.encode().as_ref())
+                .map(|value| value.is_some())
+                .map_err(|error| DatabaseError::Read(error.into()))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -508,9 +517,16 @@ impl DbTxMut for Tx<RW> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{mdbx::DatabaseArguments, tables, DatabaseEnv, DatabaseEnvKind};
+    use super::*;
+    use crate::{
+        mdbx::DatabaseArguments, tables, test_utils::create_test_rw_db, DatabaseEnv,
+        DatabaseEnvKind,
+    };
+    use alloy_primitives::B256;
     use reth_concurrency::sync::thread::sleep;
-    use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};
+    use reth_db_api::{
+        database::Database, models::ClientVersion, transaction::DbTx, RawKey, RawTable, RawValue,
+    };
     use reth_libmdbx::MaxReadTransactionDuration;
     use reth_storage_errors::db::DatabaseError;
     use std::{sync::atomic::Ordering, time::Duration};
@@ -569,5 +585,29 @@ mod tests {
             DatabaseError::Open(err) if err == reth_libmdbx::Error::ReadTransactionTimeout.into()));
         // Backtrace is recorded.
         assert!(tx.metrics_handler.unwrap().backtrace_recorded.load(Ordering::Relaxed));
+    }
+
+    #[reth_concurrency::test]
+    fn contains_key_observes_writes_deletions_and_the_read_snapshot() {
+        let db = create_test_rw_db();
+        let hash = B256::with_last_byte(1);
+        let tx = db.tx_mut().unwrap();
+        assert!(!tx.contains_key::<tables::Bytecodes>(hash).unwrap());
+        // A value that does not decode as bytecode, since presence never reads it.
+        DbTxMut::put::<RawTable<tables::Bytecodes>>(
+            &tx,
+            RawKey::new(hash),
+            RawValue::from_vec(vec![0xff; 32]),
+        )
+        .unwrap();
+        assert!(tx.contains_key::<tables::Bytecodes>(hash).unwrap());
+        tx.commit().unwrap();
+        let snapshot = db.tx().unwrap();
+        let tx = db.tx_mut().unwrap();
+        tx.delete::<tables::Bytecodes>(hash, None).unwrap();
+        assert!(!tx.contains_key::<tables::Bytecodes>(hash).unwrap());
+        tx.commit().unwrap();
+        assert!(snapshot.contains_key::<tables::Bytecodes>(hash).unwrap());
+        assert!(!db.tx().unwrap().contains_key::<tables::Bytecodes>(hash).unwrap());
     }
 }
