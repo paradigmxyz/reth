@@ -578,6 +578,39 @@ async fn cancellation_interrupts_stalled_ecies() {
     ));
 }
 
+// A dial to the wrong identity fails the ECIES handshake on both ends.
+#[reth_concurrency::test]
+async fn ecies_failure_closes_pending_session() {
+    let (mut incoming, mut outgoing) = (session_manager(), session_manager());
+    let (_, wrong_id) = new_peer();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    outgoing.dial_outbound(listener.local_addr().unwrap(), wrong_id);
+    let (stream, addr) = listener.accept().await.unwrap();
+    incoming.on_incoming(stream, addr).unwrap();
+
+    let closed = futures::future::join(
+        futures::future::poll_fn(|cx| incoming.poll(cx, |_| None)),
+        futures::future::poll_fn(|cx| outgoing.poll(cx, |_| None)),
+    );
+    let (incoming, outgoing) =
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), closed).await.unwrap();
+    assert!(matches!(
+        incoming,
+        SessionEvent::IncomingPendingSessionClosed {
+            error: Some(PendingSessionHandshakeError::Ecies(err)),
+            ..
+        } if matches!(err.inner(), ECIESErrorImpl::TagCheckDecryptFailed)
+    ));
+    assert!(matches!(
+        outgoing,
+        SessionEvent::OutgoingPendingSessionClosed {
+            peer_id,
+            error: Some(PendingSessionHandshakeError::Ecies(_)),
+            ..
+        } if peer_id == wrong_id
+    ));
+}
+
 async fn pending_connection_pair(
 ) -> (SessionManager<EthNetworkPrimitives>, SessionManager<EthNetworkPrimitives>) {
     pending_connection_between(session_manager(), session_manager()).await
