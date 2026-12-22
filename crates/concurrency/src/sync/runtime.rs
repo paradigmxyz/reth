@@ -23,7 +23,10 @@ impl Runtime {
         }
     }
 
-    /// Schedules simulated threads and async tasks using a seeded random scheduler.
+    /// Schedules simulated threads and async tasks by seeded random priorities.
+    ///
+    /// A task runs until it blocks, yields, or is demoted at a random point. One that spins without
+    /// yielding can run forever.
     ///
     /// Each run starts from the same seed so a deterministic workload can replay its
     /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.

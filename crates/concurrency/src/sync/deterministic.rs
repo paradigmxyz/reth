@@ -254,6 +254,56 @@ impl Scheduler for ClockScheduler {
     }
 }
 
+/// Runs the highest-priority task and demotes it at random points.
+///
+/// One demotion lets other tasks run to completion inside a race window, which uniform random
+/// choices rarely do.
+struct PriorityScheduler {
+    random: RandomScheduler,
+    priorities: HashMap<TaskId, i64>,
+    // Demoted tasks count down from zero, below every initial priority.
+    lowest: i64,
+    // Mean number of choices between demotions.
+    interval: u64,
+}
+
+impl PriorityScheduler {
+    fn new(seed: u64) -> Self {
+        let mut random = RandomScheduler::new_from_seed(seed, 1);
+        // Race windows differ in length, so seeds demote every 4 to 512 choices.
+        let interval = 4 << (random.next_u64() % 8);
+        Self { random, priorities: HashMap::default(), lowest: 0, interval }
+    }
+}
+
+impl Scheduler for PriorityScheduler {
+    fn new_execution(&mut self) -> Option<Schedule> {
+        self.random.new_execution()
+    }
+
+    fn next_task(
+        &mut self,
+        tasks: &[&Task],
+        current: Option<TaskId>,
+        yielding: bool,
+    ) -> Option<TaskId> {
+        // A task that yields waits for another one, so it must not keep running.
+        if let Some(current) = current &&
+            (yielding || self.random.next_u64().is_multiple_of(self.interval))
+        {
+            self.lowest -= 1;
+            self.priorities.insert(current, self.lowest);
+        }
+        tasks.iter().map(|task| task.id()).max_by_key(|id| {
+            *self.priorities.entry(*id).or_insert_with(|| (self.random.next_u64() >> 1) as i64)
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.random.next_u64()
+    }
+}
+
 struct ResetClock;
 
 impl Drop for ResetClock {
@@ -282,7 +332,7 @@ where
     let output = result.clone();
     let scheduler = ClockScheduler {
         scheduler: match seed {
-            Some(seed) => Box::new(RandomScheduler::new_from_seed(seed, 1)),
+            Some(seed) => Box::new(PriorityScheduler::new(seed)),
             None => Box::new(RoundRobinScheduler::new(1)),
         },
         clock,

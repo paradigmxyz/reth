@@ -142,6 +142,26 @@ mod tests {
         assert_ne!(first, run(1));
     }
 
+    // Another thread must run to completion between the last two of 20 steps.
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn seeds_reach_a_late_race_window() {
+        assert!((0..2_000).any(|seed| {
+            Runtime::with_seed(seed).run(|| {
+                let steps = Arc::new(Mutex::new(0));
+                let other = thread::spawn({
+                    let steps = steps.clone();
+                    move || (0..5).for_each(|_| *steps.lock().unwrap() += 1)
+                });
+                (0..19).for_each(|_| drop(steps.lock().unwrap()));
+                let before = *steps.lock().unwrap();
+                let after = *steps.lock().unwrap();
+                other.join().unwrap();
+                (before, after) == (0, 5)
+            })
+        }));
+    }
+
     #[test]
     fn lazy_lock_initializes_once_for_racing_threads() {
         Runtime::new().run(|| {
