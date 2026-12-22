@@ -610,8 +610,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             let session_id = match &event {
                 PendingSessionEvent::Established { session_id, .. } |
                 PendingSessionEvent::Disconnected { session_id, .. } |
-                PendingSessionEvent::OutgoingConnectionError { session_id, .. } |
-                PendingSessionEvent::EciesAuthError { session_id, .. } => session_id,
+                PendingSessionEvent::OutgoingConnectionError { session_id, .. } => session_id,
             };
             // Canceled attempts must not affect a replacement session for the same peer.
             if self.remove_pending_session(session_id).is_some() {
@@ -816,30 +815,6 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 );
                 Poll::Ready(SessionEvent::OutgoingConnectionError { remote_addr, peer_id, error })
             }
-            PendingSessionEvent::EciesAuthError { remote_addr, session_id, error, direction } => {
-                trace!(
-                    target: "net::session",
-                    %error,
-                    ?session_id,
-                    ?remote_addr,
-                    "ecies auth failed"
-                );
-                match direction {
-                    Direction::Incoming => {
-                        Poll::Ready(SessionEvent::IncomingPendingSessionClosed {
-                            remote_addr,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                    Direction::Outgoing(peer_id) => {
-                        Poll::Ready(SessionEvent::OutgoingPendingSessionClosed {
-                            remote_addr,
-                            peer_id,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                }
-            }
         }
     }
 
@@ -986,7 +961,7 @@ pub enum PendingSessionHandshakeError {
     Eth(#[from] EthStreamError),
     /// The pending session failed due to an error while establishing the ECIES stream
     #[error(transparent)]
-    Ecies(ECIESError),
+    Ecies(#[from] ECIESError),
     /// Thrown when the authentication timed out
     #[error("authentication timed out")]
     Timeout,
@@ -1174,18 +1149,7 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = match get_ecies_stream(stream, secret_key, direction, message_config).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return PendingSessionEvent::EciesAuthError {
-                    remote_addr,
-                    session_id,
-                    error,
-                    direction,
-                }
-            }
-        };
-
+        let stream = get_ecies_stream(stream, secret_key, direction, message_config).await?;
         let unauthed = UnauthedP2PStream::new(stream)
             .with_max_payload_size(message_config.p2p_max_payload_size);
 
@@ -1203,12 +1167,6 @@ async fn authenticate<N: NetworkPrimitives>(
             extra_handlers,
         )
         .await
-        .unwrap_or_else(|error| PendingSessionEvent::Disconnected {
-            remote_addr,
-            session_id,
-            direction,
-            error: Some(error),
-        })
     }
     .boxed();
 
@@ -1224,13 +1182,18 @@ async fn authenticate<N: NetworkPrimitives>(
                 .await;
         }
         Either::Right((res, _)) => {
-            let _ = events.send(res).await;
+            let event = res.unwrap_or_else(|error| PendingSessionEvent::Disconnected {
+                remote_addr,
+                session_id,
+                direction,
+                error: Some(error),
+            });
+            let _ = events.send(event).await;
         }
     }
 }
 
-/// Returns an [`ECIESStream`] if it can be built. If not, send a
-/// [`PendingSessionEvent::EciesAuthError`] and returns `None`
+/// Returns an [`ECIESStream`] if it can be built.
 ///
 /// The stream uses the configured frame size width and rejects frames larger than the worst-case
 /// compressed size of a `p2p_max_payload_size` payload.
