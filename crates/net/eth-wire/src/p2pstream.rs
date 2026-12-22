@@ -2,7 +2,7 @@ use crate::{
     capability::SharedCapabilities,
     disconnect::CanDisconnect,
     errors::{P2PHandshakeError, P2PStreamError},
-    pinger::{Pinger, PingerEvent},
+    pinger::{PingState, Pinger, PingerEvent},
     protocol::ProtocolIngressLimits,
     DisconnectReason, HelloMessage, HelloMessageWithProtocols, ProtocolVersion,
 };
@@ -469,6 +469,11 @@ impl<S> P2PStream<S> {
     pub fn send_ping(&mut self) {
         self.outgoing_messages.push_back(Bytes::from_static(SNAPPY_PING_MESSAGE));
         self.needs_control_flush = true;
+    }
+
+    /// Returns whether the local keepalive timed out waiting for a pong.
+    pub const fn ping_timed_out(&self) -> bool {
+        matches!(self.pinger.state(), PingState::TimedOut)
     }
 }
 
