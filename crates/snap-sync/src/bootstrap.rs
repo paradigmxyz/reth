@@ -721,7 +721,7 @@ mod tests {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use reth_concurrency::_async::time::Instant;
     use reth_eth_wire_types::{
-        snap::{AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage},
+        snap::{AccountRangeMessage, BlockAccessListsMessage},
         BlockAccessLists,
     };
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
@@ -1483,44 +1483,39 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn unserved_code_keeps_the_range_uncommitted() {
-        let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
+        let slots = vec![(key(1), U256::from(11))];
         let code = Bytes::from_static(&[1; 4]);
         let accounts = contract_with_code(&slots, &code);
         let factory = hashed_factory();
         insert_chain(&factory, 3, state_root(&accounts));
-        let no_code = ByteCodesMessage { request_id: 1, codes: Vec::new() };
-        let (_, mut bootstrap) = scripted(
+
+        // Serve all storage so only the missing code can make the pass wait.
+        let (client, mut bootstrap) = scripted(
             &factory,
             [
                 account_range(1, &accounts, 0..1, &[]),
-                storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
-                Ok(WithPeerId::new(PeerId::random(), SnapResponse::ByteCodes(no_code))),
-                // The pass runs again, or storage asks for its continuation if it commits before
-                // the code fails, and either finds no peer, so the run waits.
+                storage_ranges(1, &[&slots], &slots, &[]),
+                byte_codes(1, &[]),
+                // The pass runs again at once and finds no peer, so the run waits.
                 Err(RequestError::UnsupportedCapability),
             ],
             [3],
         );
-
-        // The storage response in flight commits, and the run waits for a peer serving the code.
         assert_eq!(bootstrap.run().await.unwrap(), SnapBootstrapOutcome::Stopped);
         assert_eq!(bootstrap.context.waits, 1);
-        assert_eq!(stored_slots(&factory.database_provider_ro().unwrap(), key(1)), slots[..1]);
+        assert_eq!(*client.code_requests(), [vec![keccak256(&code)]]);
+        assert_eq!(stored_slots(&factory.database_provider_ro().unwrap(), key(1)), slots);
 
-        // The storage resumes after its committed slot.
+        // The account range is requested again, but its storage is already complete.
         let (client, mut resumed) = scripted(
             &factory,
-            [
-                account_range(1, &accounts, 0..1, &[]),
-                storage_ranges(1, &[&slots[1..]], &slots, &[key(2)]),
-                byte_codes(1, &[code]),
-            ],
+            [account_range(1, &accounts, 0..1, &[]), byte_codes(1, &[code])],
             [3],
         );
         let outcome = resumed.run().await.unwrap();
         assert!(matches!(outcome, SnapBootstrapOutcome::TrieRebuild { .. }));
         assert_eq!(*client.origins(), [B256::ZERO]);
-        assert_eq!(*client.storage_requests(), [(vec![key(1)], key(2))]);
+        assert!(client.storage_requests().is_empty());
     }
 
     #[reth_concurrency::test]
