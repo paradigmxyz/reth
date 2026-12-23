@@ -248,11 +248,13 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
 
     /// Returns the next action to return
     fn poll_action(&mut self) -> PollAction {
+        let hold_snap = !self.queued_requests.is_empty() && self.awaits_busy_snap_peer();
         let Some(request) = std::iter::from_fn(|| {
             // Requests waiting for a busy peer keep their place without blocking those behind.
-            let next = self.queued_requests.iter().position(|req| {
-                req.is_canceled() || !req.is_snap() || !self.awaits_busy_snap_peer()
-            })?;
+            let next = self
+                .queued_requests
+                .iter()
+                .position(|req| req.is_canceled() || !(hold_snap && req.is_snap()))?;
             self.queued_requests.remove(next)
         })
         .find(|req| !req.is_canceled()) else {
