@@ -114,7 +114,7 @@ mod tests {
     use reth_concurrency::_async::time;
     use std::{
         future::poll_fn,
-        net::{Ipv4Addr, SocketAddrV4},
+        net::{Ipv4Addr, SocketAddrV4, UdpSocket},
         pin::pin,
     };
 
@@ -134,15 +134,30 @@ mod tests {
 
     #[reth_concurrency::test(start_paused = true)]
     async fn test_accept_error_backoff() {
-        for (kind, backoff) in [
-            (io::ErrorKind::ConnectionRefused, Duration::ZERO),
-            (io::ErrorKind::ConnectionAborted, Duration::ZERO),
-            (io::ErrorKind::ConnectionReset, Duration::ZERO),
-            (io::ErrorKind::Other, ACCEPT_ERROR_BACKOFF),
+        // A udp socket with a pending datagram is ready, but every accept on it fails.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local_address = socket.local_addr().unwrap();
+        socket.send_to(&[0], local_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(socket2::Socket::from(socket).into()).unwrap();
+        let mut listener = pin!(ConnectionListener::new(listener, local_address));
+
+        let start = time::Instant::now();
+        let event = poll_fn(|cx| listener.as_mut().poll(cx)).await;
+        assert!(matches!(event, ListenerEvent::Error(_)));
+        assert_eq!(start.elapsed(), ACCEPT_ERROR_BACKOFF);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn test_connection_error_no_backoff() {
+        let start = time::Instant::now();
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
         ] {
-            let start = time::Instant::now();
             accept_error_backoff(&kind.into()).await;
-            assert_eq!(start.elapsed(), backoff, "{kind}");
         }
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }
