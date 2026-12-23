@@ -3,7 +3,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eip7928::bal::Bal;
 use alloy_primitives::BlockNumber;
 use num_traits::Zero;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::sync::time::Instant;
 use reth_config::config::ExecutionConfig;
 use reth_consensus::FullConsensus;
@@ -31,6 +31,7 @@ use std::{
     cmp::{max, Ordering},
     collections::BTreeMap,
     ops::RangeInclusive,
+    path::PathBuf,
     sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
@@ -483,7 +484,7 @@ where
                 .header_by_number(start_block)?
                 .ok_or_else(|| ProviderError::HeaderNotFound(start_block.into()))?;
 
-            let path = provider.storage_path().join("preimage");
+            let path = slot_preimages_path(provider);
             if !provider.chain_spec().is_cancun_active_at_timestamp(start_header.timestamp()) {
                 if !blocks.is_empty() && exex_state.is_none() {
                     exex_state = Some(state.clone());
@@ -641,14 +642,35 @@ where
     }
 }
 
+/// Returns the directory of the [`slot_preimages`] database.
+fn slot_preimages_path(provider: &impl StoragePath) -> PathBuf {
+    provider.storage_path().join("preimage")
+}
+
+/// Rejects an unwind from a Cancun block to a pre-Cancun block if the slot preimages needed to
+/// re-execute pre-Cancun `SELFDESTRUCT`s are gone.
+///
+/// Only hashed state needs preimages. They are kept until a batch starts in Cancun, and an unwind
+/// to genesis doesn't need the old ones because re-execution collects them again, starting with the
+/// genesis allocation.
 fn reject_cancun_boundary_unwind<Provider>(
     provider: &Provider,
     checkpoint_block: u64,
     unwind_to: u64,
 ) -> Result<(), StageError>
 where
-    Provider: HeaderProvider + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Provider: HeaderProvider
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>
+        + StorageSettingsCache
+        + StoragePath,
 {
+    if !provider.cached_storage_settings().use_hashed_state() ||
+        unwind_to == provider.chain_spec().genesis_header().number() ||
+        slot_preimages_path(provider).exists()
+    {
+        return Ok(())
+    }
+
     let checkpoint_header = provider
         .header_by_number(checkpoint_block)?
         .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
@@ -1265,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn unwind_from_cancun_to_pre_cancun_is_rejected() {
+    fn unwind_from_cancun_to_pre_cancun_requires_preimages() {
         let chain_spec = Arc::new(
             ChainSpecBuilder::mainnet()
                 .berlin_activated()
@@ -1273,6 +1295,7 @@ mod tests {
                 .build(),
         );
         let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        factory.set_storage_settings_cache(StorageSettings::v2());
         let provider = factory.database_provider_rw().unwrap();
 
         let mut rng = generators::rng();
@@ -1318,6 +1341,12 @@ mod tests {
                 ));
             }
         }
+
+        // Plain state doesn't need slot preimages.
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let input =
+            UnwindInput { checkpoint: StageCheckpoint::new(4), unwind_to: 1, bad_block: None };
+        assert_matches!(execution_stage.validate_unwind(&provider, input), Ok(()));
     }
 
     #[reth_concurrency::test]
