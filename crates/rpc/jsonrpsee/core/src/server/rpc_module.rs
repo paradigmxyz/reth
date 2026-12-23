@@ -546,10 +546,9 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
     /// method runs on tokio's blocking thread pool, so it can block its thread and perform
     /// expensive computations.
     ///
-    /// The number of calls to the method that run at once is limited, and further calls wait for
-    /// one of them to finish. The limit is shared by all clones and aliases of the method. Dropping
-    /// the request doesn't stop a handler that has started, so the call counts against the limit
-    /// until it has finished. A request that is dropped while waiting never runs its handler.
+    /// The number of calls that run at once is limited across all clones and aliases of the method,
+    /// and further calls wait. A started handler counts until it finishes, even if its request is
+    /// dropped.
     pub fn register_blocking_method<R, F>(
         &mut self,
         method_name: &'static str,
@@ -978,9 +977,8 @@ fn mock_subscription_permit() -> SubscriptionPermit {
     BoundedSubscriptions::new(1).acquire().expect("1 permit should exist; qed")
 }
 
-/// How many calls to one [blocking method](RpcModule::register_blocking_method) run at once. Calls
-/// are CPU and memory bound and each may hold a full response, and a small limit leaves most of
-/// tokio's blocking thread pool to other work.
+/// How many calls to one [blocking method](RpcModule::register_blocking_method) run at once. Each
+/// may hold a full response and occupies a thread of tokio's shared blocking pool.
 const MAX_CONCURRENT_BLOCKING_CALLS: usize = 16;
 
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]

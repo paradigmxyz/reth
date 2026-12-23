@@ -144,7 +144,7 @@ pub(crate) mod visitor;
 /// - `aliases`: list of name aliases for the RPC method as a comma separated string. Aliases are
 ///   processed ignoring the namespace, so add the complete name, including the namespace.
 /// - `blocking`: when set method execution will always spawn on a dedicated thread. Only usable
-///   with non-`async` methods. The number of calls to the method that run at once is limited, see
+///   with non-`async` methods. Concurrent calls are limited, see
 ///   `RpcModule::register_blocking_method`.
 /// - `streaming`: when set the result is sent in parts while it is produced. Only usable with
 ///   `async` methods that return `RpcResult<ResponseStream>`, see
