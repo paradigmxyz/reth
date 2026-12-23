@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
 
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockId;
@@ -9,7 +9,7 @@ use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
 };
-use reth_errors::{RethError, RethResult};
+use reth_errors::RethError;
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
@@ -62,18 +62,30 @@ where
     Provider: BlockReaderIdExt + ChangeSetReader + StateProviderFactory + 'static,
     EvmConfig: Send + Sync + 'static,
 {
-    /// Executes the future on a new blocking task.
-    async fn on_blocking_task<C, F, R>(&self, c: C) -> EthResult<R>
+    /// Executes the closure on a new blocking task once a permit is available.
+    ///
+    /// The task keeps running and holds its permit when the returned future is dropped, so long
+    /// running work in `f` should check the given [`CancelOnDrop`] to stop early.
+    async fn on_blocking_task<F, R>(&self, f: F) -> EthResult<R>
     where
-        C: FnOnce(Self) -> F,
-        F: Future<Output = EthResult<R>> + Send + 'static,
+        F: FnOnce(&Self, &CancelOnDrop) -> EthResult<R> + Send + 'static,
         R: Send + 'static,
     {
+        let permit = self
+            .inner
+            .blocking_task_guard
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| EthApiError::InternalEthError)?;
         let (tx, rx) = oneshot::channel();
         let this = self.clone();
-        let f = c(this);
+        // cancels the blocking task once the request is dropped
+        let guard = CancelOnDrop::default();
+        let cancel = guard.clone();
         self.inner.task_spawner.spawn_blocking_task(async move {
-            let res = f.await;
+            let _permit = permit;
+            let res = f(&this, &cancel);
             let _ = tx.send(res);
         });
         rx.await.map_err(|_| EthApiError::InternalEthError)?
@@ -83,10 +95,17 @@ where
     ///
     /// Missing accounts are treated as having zero balance.
     pub async fn balance_changes_in_block(&self, block_id: BlockId) -> EthResult<AddressMap<U256>> {
-        self.on_blocking_task(async move |this| this.try_balance_changes_in_block(block_id)).await
+        self.on_blocking_task(move |this, cancel| {
+            this.try_balance_changes_in_block(block_id, cancel)
+        })
+        .await
     }
 
-    fn try_balance_changes_in_block(&self, block_id: BlockId) -> EthResult<AddressMap<U256>> {
+    fn try_balance_changes_in_block(
+        &self,
+        block_id: BlockId,
+        cancel: &CancelOnDrop,
+    ) -> EthResult<AddressMap<U256>> {
         let Some(block_number) = self.provider().block_number_for_id(block_id)? else {
             return Err(EthApiError::HeaderNotFound(block_id))
         };
@@ -95,7 +114,11 @@ where
         let accounts_before = self.provider().account_block_changeset(block_number)?;
         let hash_map = accounts_before.iter().try_fold(
             AddressMap::default(),
-            |mut hash_map, account_before| -> RethResult<_> {
+            |mut hash_map, account_before| -> EthResult<_> {
+                // stop between accounts once the request is dropped
+                if cancel.is_cancelled() {
+                    return Err(EthApiError::InternalEthError)
+                }
                 let current_balance =
                     state.account_balance(&account_before.address)?.unwrap_or_default();
                 let prev_balance =
@@ -136,23 +159,10 @@ where
             )))
         }
 
-        let permit = self
-            .inner
-            .blocking_task_guard
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| EthApiError::InternalEthError)?;
-        let guard = CancelOnDrop::default();
-        let cancel = guard.clone();
-        let outcome = self
-            .on_blocking_task(async move |this| {
-                let _permit = permit;
-                this.try_block_execution_outcome(block_id, block_count, &cancel)
-            })
-            .await;
-        drop(guard);
-        outcome
+        self.on_blocking_task(move |this, cancel| {
+            this.try_block_execution_outcome(block_id, block_count, cancel)
+        })
+        .await
     }
 
     fn try_block_execution_outcome(
@@ -440,7 +450,7 @@ struct RethApiInner<Provider, EvmConfig> {
     provider: Provider,
     /// The EVM configuration used to create block executors.
     evm_config: EvmConfig,
-    /// Guard to restrict the number of concurrent block re-execution requests.
+    /// Guard to restrict the number of concurrent blocking requests.
     blocking_task_guard: BlockingTaskGuard,
     /// The type that can spawn tasks which would otherwise block.
     task_spawner: Runtime,
@@ -463,6 +473,7 @@ mod tests {
         BlockWriter,
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
+    use std::time::Duration;
 
     #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
@@ -541,8 +552,9 @@ mod tests {
             Runtime::test(),
         );
 
+        let cancel = CancelOnDrop::default();
         assert_eq!(
-            api.try_balance_changes_in_block(1.into()).unwrap(),
+            api.try_balance_changes_in_block(1.into(), &cancel).unwrap(),
             AddressMap::from_iter([
                 (Address::with_last_byte(3), U256::from(10)),
                 (Address::with_last_byte(4), U256::ZERO),
@@ -550,6 +562,48 @@ mod tests {
                 (Address::with_last_byte(6), U256::ZERO),
             ])
         );
+
+        drop(cancel.clone());
+        assert!(matches!(
+            api.try_balance_changes_in_block(1.into(), &cancel),
+            Err(EthApiError::InternalEthError)
+        ));
+    }
+
+    /// `reth_getBalanceChangesInBlock` moves its permit into the blocking task, so dropping the
+    /// request does not free the permit while that task still runs.
+    #[reth_concurrency::test]
+    async fn balance_changes_permit_stays_with_blocking_task() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, ..Default::default() };
+        let block_hash = header.hash_slow();
+        provider.add_block(block_hash, Block { header, body: Default::default() });
+        let api = RethApi::new(provider.clone(), (), BlockingTaskGuard::new(1), Runtime::test());
+
+        // The paused state lookup shows that the blocking task started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        let mut request = Box::pin(api.balance_changes_in_block(block_hash.into()));
+        reth_concurrency::_async::time::timeout(TIMEOUT, async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+
+        // The next request waits for the permit of the dropped one.
+        let mut next = Box::pin(api.balance_changes_in_block(block_hash.into()));
+        assert!(reth_concurrency::_async::time::timeout(Duration::from_millis(200), &mut next)
+            .await
+            .is_err());
+
+        resume.send(()).unwrap();
+        let changes = reth_concurrency::_async::time::timeout(TIMEOUT, next).await.unwrap();
+        assert_eq!(changes.unwrap(), AddressMap::default());
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
