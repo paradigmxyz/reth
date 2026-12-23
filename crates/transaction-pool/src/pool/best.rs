@@ -188,14 +188,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        // yield the replacement instead of the transaction it replaces
+                        if let Some(replaced) = self.all.insert(tx_id, tx.clone()) {
+                            self.independent.remove(&replaced);
                         }
-                        self.all.insert(tx_id, tx);
+                        if self.ancestor(&tx_id).is_none() {
+                            self.independent.insert(tx);
+                        }
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        // a stashed replacement can't be yielded, so keep the ready transaction
+                        if self.all.get(&tx_id).is_none_or(|tx| !self.independent.contains(tx)) {
+                            self.all.insert(tx_id, tx);
+                        }
                     }
                 }
             } else {
@@ -1185,6 +1191,44 @@ mod tests {
             assert_eq!(tx.sender_id(), first.sender_id());
             assert_ne!(tx.sender_id(), valid_new_higher_fee_tx.sender_id());
         }
+    }
+
+    #[reth_concurrency::test]
+    fn test_best_live_replacement_yields_nonce_once() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let tx = |fee| MockTransaction::eip1559().with_priority_fee(fee).with_max_fee(fee);
+
+        let other = tx(100).with_nonce(0);
+        let replaced = tx(50).with_nonce(0);
+        for tx in [
+            other.clone(),
+            tx(300).with_sender(other.sender()).with_nonce(1),
+            replaced.clone(),
+            tx(10).with_sender(replaced.sender()).with_nonce(1),
+        ] {
+            pool.add_transaction(f.validated_arc(tx), 0);
+        }
+        let mut replace = |pool: &mut PendingPool<MockOrdering>, fee| {
+            let tx = f.validated_arc(tx(fee).with_sender(replaced.sender()).with_nonce(0));
+            pool.remove_transaction(tx.id()).unwrap();
+            pool.add_transaction(tx, 0);
+        };
+        let fee = |tx: Arc<ValidPoolTransaction<MockTransaction>>| tx.max_fee_per_gas();
+
+        let mut stashed = pool.best();
+        let mut processed = pool.best();
+        assert_eq!(stashed.next().map(fee), Some(100));
+        assert_eq!(processed.next().map(fee), Some(100));
+
+        // Outbids the last yielded transaction, so the replaced one is still yielded.
+        replace(&mut pool, 200);
+        assert_eq!(stashed.map(fee).collect::<Vec<_>>(), [300, 50, 10]);
+
+        // Replaces it again, now below the last yielded transaction.
+        assert_eq!(processed.next().map(fee), Some(300));
+        replace(&mut pool, 220);
+        assert_eq!(processed.map(fee).collect::<Vec<_>>(), [220, 10]);
     }
 
     /// Reproduces the "Blob Transaction Ordering, Multiple Clients" Hive scenario.
