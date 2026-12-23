@@ -303,7 +303,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             _ = stale_eviction_interval.tick() => {
                 let queued = pool
                     .queued_transactions();
-                let mut stale_blobs = Vec::new();
                 let now = reth_concurrency::sync::time::Instant::now();
                 let stale_txs: Vec<_> = queued
                     .into_iter()
@@ -311,16 +310,10 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                         // filter stale transactions based on config
                         (tx.origin.is_external() || config.no_local_exemptions) && now - tx.timestamp > config.max_tx_lifetime
                     })
-                    .map(|tx| {
-                        if tx.is_eip4844() {
-                            stale_blobs.push(*tx.hash());
-                        }
-                        *tx.hash()
-                    })
+                    .map(|tx| *tx.hash())
                     .collect();
                 debug!(target: "txpool", count=%stale_txs.len(), "removing stale transactions");
                 pool.remove_transactions(stale_txs);
-                pool.delete_blobs(stale_blobs);
             }
             _ = prune_sender_ids_interval.tick() => pool.prune_sender_ids(),
         }

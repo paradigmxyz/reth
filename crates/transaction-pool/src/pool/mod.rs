@@ -1198,6 +1198,7 @@ where
         }
         let removed = self.pool.write().remove_transactions(hashes);
 
+        self.delete_discarded_blobs(&removed);
         self.with_event_listener(|listener| listener.discarded_many(&removed));
 
         removed
@@ -1214,6 +1215,7 @@ where
         }
         let removed = self.pool.write().remove_transactions_and_descendants(hashes);
 
+        self.delete_discarded_blobs(&removed);
         self.with_event_listener(|listener| {
             for tx in &removed {
                 listener.discarded(tx.hash());
@@ -1231,6 +1233,7 @@ where
         let Some(sender_id) = self.sender_id(&sender) else { return Vec::new() };
         let removed = self.pool.write().remove_transactions_by_sender(sender_id);
 
+        self.delete_discarded_blobs(&removed);
         self.with_event_listener(|listener| listener.discarded_many(&removed));
 
         removed
@@ -2579,8 +2582,14 @@ mod tests {
         pool.delete_blob(hash);
         assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar.clone())));
 
+        // Each removal deletes the sidecar, also after a deletion skipped it.
         pool.remove_transactions(vec![hash]);
-        pool.delete_discarded_blobs(&removed);
+        assert_eq!(pool.blob_store().get(hash).unwrap(), None);
+        add();
+        pool.remove_transactions_and_descendants(vec![hash]);
+        assert_eq!(pool.blob_store().get(hash).unwrap(), None);
+        add();
+        pool.remove_transactions_by_sender(tx.sender());
         assert_eq!(pool.blob_store().get(hash).unwrap(), None);
     }
 
