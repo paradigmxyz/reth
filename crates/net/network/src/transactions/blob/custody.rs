@@ -21,6 +21,10 @@ use tracing::error;
 /// in full, so this many reach one 93% of the time.
 pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
 
+// Each split adds two proof checks. One bad column needs six splits among 64 columns,
+// so this leaves room for isolated failures while bounding extra work across the reply.
+const MAX_SPLITS_PER_REPLY: usize = 128;
+
 /// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
 /// adds them to the stored samples once they pass the check.
 pub(crate) async fn fetch_missing_columns<P, N>(
@@ -109,6 +113,7 @@ impl SampleCells {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
         let settings = pool.kzg_settings();
+        let mut splits_left = MAX_SPLITS_PER_REPLY;
         hashes
             .into_iter()
             .zip(cells)
@@ -129,7 +134,7 @@ impl SampleCells {
                 // Only the proofs at the stored columns were checked. The body's sender may have
                 // sent a wrong proof at another column, which then fails every peer's cells, so
                 // such a column must not keep the others out. Failing columns are split in halves
-                // until the columns that pass are found.
+                // while the reply has splits left. Always check each full sample.
                 let mut columns = BlobCellMask::default();
                 let mut parts = vec![mask];
                 while let Some(part) = parts.pop() {
@@ -141,7 +146,8 @@ impl SampleCells {
                         });
                     if valid {
                         columns = columns.union(part);
-                    } else if part.count() > 1 {
+                    } else if part.count() > 1 && splits_left > 0 {
+                        splits_left -= 1;
                         let half = part.first(part.count() / 2);
                         parts.extend([half, part.difference(half)]);
                     }
@@ -400,5 +406,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt, cells);
+    }
+
+    #[reth_concurrency::test]
+    async fn split_limit_is_shared_across_samples_in_one_reply() {
+        let pool = sample_pool();
+        let kept = BlobCellMask::from_bits(1 << 70);
+        let gained = BlobCellMask::DATA_COLUMNS;
+        let mut samples = Vec::new();
+        for nonce in 0..4 {
+            samples.push(add_sample(&pool, nonce, kept, true).await);
+        }
+        let refs = samples.iter().map(|(hash, cells)| (*hash, cells)).collect::<Vec<_>>();
+        let mut response = reply(&refs, gained, gained).unwrap();
+        // Two fully invalid samples use 63 splits each. Only two splits remain for the
+        // third sample, so its last quarter stays out. The fourth passes in full.
+        for cells in &mut response.cells[..2] {
+            for cell in cells {
+                cell[0] = 0xff;
+            }
+        }
+        response.cells[2].last_mut().unwrap()[0] = 0xff;
+        SampleCells::store(&pool, response);
+        let mask =
+            |i: usize| pool.blob_store().get_cell_sidecar(samples[i].0).unwrap().unwrap().mask();
+        assert_eq!(mask(0), kept);
+        assert_eq!(mask(1), kept);
+        assert_eq!(mask(2), kept.union(gained.first(48)));
+        assert_eq!(mask(3), kept.union(gained));
+
+        // A new reply gets a fresh budget.
+        let mut response = reply(&refs[2..3], gained, gained).unwrap();
+        response.cells[0].last_mut().unwrap()[0] = 0xff;
+        SampleCells::store(&pool, response);
+        assert_eq!(mask(2), kept.union(gained.first(63)));
     }
 }
