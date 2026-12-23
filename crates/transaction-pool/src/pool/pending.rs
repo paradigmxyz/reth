@@ -168,9 +168,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         base_fee_per_blob_gas: u64,
     ) -> BestTransactionsWithFees<T> {
         let mut best = self.best();
-        // count from the end, so that no transaction added later gets the same id
-        let first_id = u64::MAX - unlocked.len() as u64;
-        for (submission_id, tx) in (first_id..u64::MAX).zip(unlocked) {
+        for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
             let priority = self.ordering.priority(&tx.transaction, base_fee);
             let tx_id = *tx.id();
@@ -806,10 +804,12 @@ impl<T: TransactionOrdering> Ord for PendingTransaction<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         // This compares by `priority` and only if two tx have the exact same priority this compares
         // the unique `submission_id`. This ensures that transactions with same priority are not
-        // equal, so they're not replaced in the set
+        // equal, so they're not replaced in the set. Unlocked transactions in a best iterator can
+        // share a `submission_id` with later ones, so the transaction id breaks that tie.
         self.priority
             .cmp(&other.priority)
             .then_with(|| other.submission_id.cmp(&self.submission_id))
+            .then_with(|| other.transaction.id().cmp(self.transaction.id()))
     }
 }
 
