@@ -357,10 +357,11 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
         self
     }
 
-    // Launches the nodes on `datadirs`, one per node, e.g. with an imported chain, instead of new
-    // ones. Disable the initial forkchoice update to keep their head.
+    // Launches the nodes on `datadirs`, one per node, which already hold a chain, instead of new
+    // ones. The nodes remove them on shutdown. Disable the initial forkchoice update to keep their
+    // head.
     #[cfg(feature = "chain-import")]
-    pub(crate) fn with_datadirs(mut self, datadirs: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_existing_datadirs(mut self, datadirs: Vec<PathBuf>) -> Self {
         self.datadirs = Some(datadirs);
         self
     }

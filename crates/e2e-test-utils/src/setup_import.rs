@@ -94,7 +94,7 @@ pub async fn setup_engine_with_chain_import(
         .with_connect_nodes(false)
         .with_initial_forkchoice(false)
         .with_restartable_nodes()
-        .with_datadirs(temp_dirs.iter().map(|dir| dir.path().to_path_buf()).collect())
+        .with_existing_datadirs(temp_dirs.iter().map(|dir| dir.path().to_path_buf()).collect())
         .build()
         .await?;
 
