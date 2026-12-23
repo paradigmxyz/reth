@@ -39,14 +39,20 @@ pub(crate) async fn fetch_missing_columns<P, N>(
     let mut missing = B256Map::from_iter(samples);
     'providers: for peer in providers {
         let mut pending = order.clone();
+        // The columns of each sample whose cells from this peer failed the check. The peer isn't
+        // asked for them again, but the next peer is, as the cells may have been wrong rather
+        // than the stored proof.
+        let mut failed = B256Map::<BlobCellMask>::default();
         loop {
-            pending.retain(|hash| missing.contains_key(hash));
+            pending.retain(|hash| {
+                missing.contains_key(hash) && asked_columns(&missing, &failed, hash).count() > 0
+            });
             let Some(first) = pending.first() else { break };
             // Samples asked the same columns share a request, as eth/72 peers only take one mask.
-            let mask = next_columns(missing[first]);
+            let mask = asked_columns(&missing, &failed, first);
             let hashes = pending
                 .iter()
-                .filter(|hash| next_columns(missing[*hash]) == mask)
+                .filter(|hash| asked_columns(&missing, &failed, hash) == mask)
                 .take(MAX_INDEXED_CELL_HASHES)
                 .copied()
                 .collect::<Vec<_>>();
@@ -59,16 +65,22 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
             let mut served = false;
+            let mut answered_all = Vec::new();
             let stored = stored.await.unwrap_or_else(|err| {
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
             });
-            for SampleCells { hash, columns } in stored {
+            for SampleCells { hash, answered, columns } in stored {
                 let Some(lacking) = missing.get_mut(&hash) else { continue };
                 // A sample that left the pool needs nothing more.
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
                 served |= rest.intersection(mask).count() == 0;
+                if mask.difference(answered).count() == 0 {
+                    answered_all.push(hash);
+                }
+                let failed = failed.entry(hash).or_default();
+                *failed = failed.union(answered.intersection(rest));
                 *lacking = rest;
                 if rest.count() == 0 {
                     missing.remove(&hash);
@@ -76,9 +88,11 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             }
             // A reply cut at the peer's limits has it asked for the rest, but only once it served
             // every column asked of a sample, at most twice per sample, so a stalling peer can't
-            // hold the fetch.
+            // hold the fetch. A sample the peer answered in full is asked of it again for its
+            // other columns, even if some cells failed, so a wrong stored proof at a data column
+            // doesn't keep the parity columns out.
             if !served {
-                pending.retain(|hash| !hashes.contains(hash));
+                pending.retain(|hash| !hashes.contains(hash) || answered_all.contains(hash));
             }
         }
         if missing.is_empty() {
@@ -98,10 +112,22 @@ const fn next_columns(lacking: BlobCellMask) -> BlobCellMask {
     }
 }
 
+// Returns the columns asked next of the sample `hash` lacking the `missing` columns, without the
+// columns the asked peer sent cells for that `failed` the check.
+fn asked_columns(
+    missing: &B256Map<BlobCellMask>,
+    failed: &B256Map<BlobCellMask>,
+    hash: &B256,
+) -> BlobCellMask {
+    next_columns(missing[hash].difference(failed.get(hash).copied().unwrap_or_default()))
+}
+
 // What a reply's cells left one sample with.
 struct SampleCells {
     // The sample's transaction.
     hash: B256,
+    // The columns the reply had cells for.
+    answered: BlobCellMask,
     // The columns the sample holds after the merge, `None` once it left the pool.
     columns: Option<BlobCellMask>,
 }
@@ -152,8 +178,15 @@ impl SampleCells {
                         parts.extend([half, part.difference(half)]);
                     }
                 }
-                let cells = with_proofs(received.matching_cells(columns)?, columns)?;
-                Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
+                let columns = if columns.count() == 0 {
+                    Some(stored.mask())
+                } else {
+                    pool.add_sample_cells(
+                        hash,
+                        with_proofs(received.matching_cells(columns)?, columns)?,
+                    )
+                };
+                Some(Self { hash, answered: mask, columns })
             })
             .collect()
     }
@@ -382,20 +415,32 @@ mod tests {
         tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
         pool.add_external_transaction(tx).await.unwrap();
 
-        // The data columns are gained, and a peer serves all of their cells.
-        let gained = BlobCellMask::DATA_COLUMNS;
-        let (sender, mut rx) = peer();
+        // Data and parity columns are gained, and honest peers serve all of their cells.
+        let parity = BlobCellMask::from_bits(0b11 << 100);
+        let gained = BlobCellMask::DATA_COLUMNS.union(parity);
+        let wrong = BlobCellMask::from_bits(1 << column);
+        let (first, mut first_rx) = peer();
+        let (second, mut second_rx) = peer();
         let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             vec![(hash, gained)],
-            vec![sender],
+            vec![first, second],
         ));
-        let response = next_request(&mut rx, &[(hash, gained)]).await;
-        response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
+        let data = BlobCellMask::DATA_COLUMNS;
+        let response = next_request(&mut first_rx, &[(hash, data)]).await;
+        response.send(reply(&[(hash, &cells)], data, data)).unwrap();
+        // The peer answered every data column, so it is asked for the parity columns too.
+        let response = next_request(&mut first_rx, &[(hash, parity)]).await;
+        response.send(reply(&[(hash, &cells)], parity, parity)).unwrap();
+        // The column that failed is asked of the next peer, and fails again.
+        let response = next_request(&mut second_rx, &[(hash, wrong)]).await;
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        response.send(reply(&[(hash, &cells)], wrong, wrong)).unwrap();
         fetch.await.unwrap();
+        assert!(matches!(second_rx.try_recv(), Err(TryRecvError::Disconnected)));
 
         // Only the column with the wrong proof is left out, so the sample is recoverable.
-        let columns = kept.union(gained.difference(BlobCellMask::from_bits(1 << column)));
+        let columns = kept.union(gained.difference(wrong));
         let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
         assert_eq!(stored.mask(), columns);
         assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
