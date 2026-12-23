@@ -144,6 +144,7 @@ impl SampleCells {
                 };
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
                 let received = with_proofs(cells, mask)?;
+                let received_at = |columns| with_proofs(received.matching_cells(columns)?, columns);
                 // Only the proofs at the stored columns were checked. The body's sender may have
                 // sent a wrong proof at another column, which then fails every peer's cells, so
                 // such a column must not keep the others out. Failing columns are split in halves
@@ -151,13 +152,7 @@ impl SampleCells {
                 let mut columns = BlobCellMask::default();
                 let mut parts = vec![mask];
                 while let Some(part) = parts.pop() {
-                    let valid = received
-                        .matching_cells(part)
-                        .and_then(|cells| with_proofs(cells, part))
-                        .is_some_and(|cells| {
-                            cells.validate(&versioned_hashes, settings.get()).is_ok()
-                        });
-                    if valid {
+                    if received_at(part)?.validate(&versioned_hashes, settings.get()).is_ok() {
                         columns = columns.union(part);
                     } else if part.count() > 1 && splits_left > 0 {
                         splits_left -= 1;
@@ -165,8 +160,7 @@ impl SampleCells {
                         parts.extend([half, part.difference(half)]);
                     }
                 }
-                let cells = with_proofs(received.matching_cells(columns)?, columns)?;
-                Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
+                Some(Self { hash, columns: pool.add_sample_cells(hash, received_at(columns)?) })
             })
             .collect()
     }
