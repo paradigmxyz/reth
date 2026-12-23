@@ -1234,7 +1234,7 @@ mod tests {
         assert_eq!(processed.next().map(fee), Some(220));
 
         // Replaces the now ready nonce 1 while a replacement of the yielded nonce 0 is stashed.
-        replace(&mut pool, 0, 230);
+        replace(&mut pool, 0, 250);
         replace(&mut pool, 1, 20);
         assert_eq!(processed.map(fee).collect::<Vec<_>>(), [20]);
     }
