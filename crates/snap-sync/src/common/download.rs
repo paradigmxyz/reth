@@ -28,6 +28,8 @@ pub(crate) struct DownloadContext<C, F> {
     // Shared with downloads committing concurrently, so their writers take turns instead of
     // stalling in MDBX's busy retry.
     commit_lock: Option<Arc<Mutex<()>>>,
+    // Transactions committed so far.
+    commits: u64,
 }
 
 impl<C, F> DownloadContext<C, F> {
@@ -39,6 +41,7 @@ impl<C, F> DownloadContext<C, F> {
             response_bytes: DEFAULT_RESPONSE_BYTES,
             request_id: 0,
             commit_lock: None,
+            commits: 0,
         }
     }
 
@@ -71,6 +74,11 @@ impl<C, F> DownloadContext<C, F> {
         self.request_id = self.request_id.wrapping_add(1);
         self.request_id
     }
+
+    /// Returns how many transactions were committed.
+    pub(crate) const fn commits(&self) -> u64 {
+        self.commits
+    }
 }
 
 impl<C, F> DownloadContext<C, F>
@@ -92,7 +100,7 @@ where
 
     /// Runs `write` in one transaction on the blocking pool, committing only if it succeeds.
     pub(crate) async fn commit<T: Send + 'static>(
-        &self,
+        &mut self,
         write: impl FnOnce(&F::ProviderRW) -> Result<T, SnapSyncError> + Send + 'static,
     ) -> Result<T, SnapSyncError> {
         let factory = self.factory.clone();
@@ -100,7 +108,8 @@ where
             Some(lock) => Some(lock.clone().lock_owned().await),
             None => None,
         };
-        self.runtime
+        let output = self
+            .runtime
             .spawn_blocking(move || -> Result<T, SnapSyncError> {
                 // Held by the blocking task, so a dropped caller cannot release it mid-write.
                 let _guard = guard;
@@ -110,7 +119,9 @@ where
                 Ok(output)
             })
             .await
-            .map_err(SnapSyncError::blocking_task)?
+            .map_err(SnapSyncError::blocking_task)??;
+        self.commits += 1;
+        Ok(output)
     }
 }
 
