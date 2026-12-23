@@ -2037,10 +2037,9 @@ mod tests {
     #[reth_concurrency::test]
     async fn moved_state_range_requests_see_rewinds_finished_since_the_last_poll() {
         let provider = MockEthProvider::default();
-        provider.set_snap_account_range(
-            vec![(B256::repeat_byte(0x01), Account::default())],
-            RangeEnd::Exhausted,
-        );
+        let hash = B256::repeat_byte(0x01);
+        provider.set_snap_account_range(vec![(hash, Account::default())], RangeEnd::Exhausted);
+        provider.set_snap_storage_root(hash, EMPTY_ROOT_HASH);
         let old_root = B256::repeat_byte(0xa1);
         provider.set_snap_state_uncached(old_root);
         let mut handler = snap_handler(provider);
@@ -2081,20 +2080,22 @@ mod tests {
         }
 
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
-        std::future::poll_fn(|cx| {
-            state_range_requests.poll(cx, client, metrics);
-            Poll::Ready(())
-        })
-        .await;
-
-        // The finished rewind's slot took the oldest queued request, leaving room for this one,
-        // which is queued or, if the lane drained meanwhile, served, but never turned away.
-        if let Ok(response) = moved.try_recv() {
-            let Ok(SnapResponse::AccountRange(range)) = response else {
-                panic!("expected an account range, got {response:?}")
-            };
-            assert_eq!(range.accounts.len(), 1);
-        }
+        // A finished rewind frees a queue slot for the moved request. Drive it to completion
+        // even when the first poll only queues it.
+        let response = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                state_range_requests.poll(cx, client, metrics);
+                Pin::new(&mut moved).poll(cx)
+            }),
+        )
+        .await
+        .expect("the moved request must be served");
+        let Ok(Ok(SnapResponse::AccountRange(range))) = response else {
+            panic!("expected an account range, got {response:?}")
+        };
+        assert_eq!(range.accounts.len(), 1);
+        assert_eq!(range.accounts[0].hash, hash);
     }
 
     #[reth_concurrency::test]
