@@ -118,25 +118,18 @@ mod tests {
         pin::pin,
     };
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn test_incoming_listener() {
-        let listener =
-            ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
-                .await
-                .unwrap();
-        let local_addr = listener.local_address();
+        let mut listener = pin!(ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            0
+        )))
+        .await
+        .unwrap());
+        let _client = TcpStream::connect(listener.local_address()).await.unwrap();
 
-        reth_concurrency::_async::task::spawn(async move {
-            let mut listener = pin!(listener);
-            match poll_fn(|cx| listener.as_mut().poll(cx)).await {
-                ListenerEvent::Incoming { .. } => {}
-                _ => {
-                    panic!("unexpected event")
-                }
-            }
-        });
-
-        let _ = TcpStream::connect(local_addr).await.unwrap();
+        let event = poll_fn(|cx| listener.as_mut().poll(cx)).await;
+        assert!(matches!(event, ListenerEvent::Incoming { .. }));
     }
 
     #[reth_concurrency::test(start_paused = true)]
