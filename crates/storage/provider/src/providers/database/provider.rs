@@ -70,9 +70,10 @@ use reth_prune_types::{
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    metadata::keys, BlockBodyIndicesProvider, BlockBodyReader, HistoryInfo, HistoryReader,
-    MetadataProvider, MetadataWriter, NodePrimitivesProvider, StateProvider, StateWriteConfig,
-    StorageChangeSetReader, StoragePath, StorageSettingsCache, WriteStateInput,
+    metadata::keys, BlockBodyIndicesProvider, BlockBodyReader, FastStateBackend, HistoryInfo,
+    HistoryReader, MetadataProvider, MetadataWriter, NodePrimitivesProvider, StateProvider,
+    StateWriteConfig, StorageChangeSetReader, StoragePath, StorageSettingsCache,
+    WriteStateInput,
 };
 use reth_storage_errors::provider::{ProviderResult, StaticFileWriterError};
 use reth_storage_overlay::OverlayManager;
@@ -234,6 +235,9 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     metrics: Arc<DatabaseProviderMetrics>,
     /// Database handle used to inspect active MDBX readers during unwind commits.
     reader_txn_tracker: Option<Arc<dyn ReaderTxnTracker>>,
+    /// Optional direct on-disk fast state backend (e.g. `EvmdbRadixStateProvider`) that
+    /// bypasses `DbTxMut`/`DbDupCursorRW` writes under `--storage.v3`.
+    fast_state: Option<Arc<dyn FastStateBackend>>,
 }
 
 impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
@@ -266,6 +270,17 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
     pub const fn with_minimum_pruning_distance(mut self, distance: u64) -> Self {
         self.minimum_pruning_distance = distance;
         self
+    }
+
+    /// Attaches an optional [`FastStateBackend`] for direct `--storage.v3` state writes.
+    pub fn with_fast_state(mut self, fast_state: Option<Arc<dyn FastStateBackend>>) -> Self {
+        self.fast_state = fast_state;
+        self
+    }
+
+    /// Returns the attached [`FastStateBackend`], if any.
+    pub const fn fast_state(&self) -> Option<&Arc<dyn FastStateBackend>> {
+        self.fast_state.as_ref()
     }
 
     /// Enable snapshot-local routing for an immutable read transaction.
@@ -414,6 +429,7 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
             reader_txn_tracker: None,
+            fast_state: None,
         }
     }
 
@@ -1112,6 +1128,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
             reader_txn_tracker: None,
+            fast_state: None,
         }
     }
 
@@ -3032,15 +3049,32 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
 
         // Write bytecode
         tracing::trace!(len = changes.contracts.len(), "Writing bytecodes");
-        self.write_bytecodes(
-            changes.contracts.into_iter().map(|(hash, bytecode)| (hash, Bytecode(bytecode))),
-        )?;
+        if self.cached_storage_settings().uses_evmdb() &&
+            let Some(fast) = self.fast_state.as_ref()
+        {
+            let bytecodes: Vec<_> = changes
+                .contracts
+                .into_iter()
+                .map(|(hash, bytecode)| (hash, Bytecode(bytecode)))
+                .collect();
+            fast.write_bytecodes_direct(&bytecodes)?;
+        } else {
+            self.write_bytecodes(
+                changes.contracts.into_iter().map(|(hash, bytecode)| (hash, Bytecode(bytecode))),
+            )?;
+        }
 
         Ok(())
     }
 
     #[instrument(level = "debug", target = "providers::db", skip_all)]
     fn write_hashed_state(&self, hashed_state: &HashedPostStateSorted) -> ProviderResult<()> {
+        if self.cached_storage_settings().uses_evmdb() &&
+            let Some(fast) = self.fast_state.as_ref()
+        {
+            return fast.apply_hashed_post_state_direct(hashed_state);
+        }
+
         // Write hashed account updates.
         let mut hashed_accounts_cursor = self.tx_ref().cursor_write::<tables::HashedAccounts>()?;
         for (hashed_address, account) in hashed_state.accounts() {

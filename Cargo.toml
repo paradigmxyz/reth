@@ -113,6 +113,7 @@ members = [
     "crates/storage/db-models/",
     "crates/storage/db/",
     "crates/storage/errors/",
+    "crates/storage/evmdb/",
     "crates/storage/libmdbx-rs/",
     "crates/storage/libmdbx-rs/mdbx-sys/",
     "crates/storage/nippy-jar/",
@@ -379,6 +380,12 @@ reth-ethereum-forks = { path = "crates/ethereum/hardforks", default-features = f
 reth-ethereum-primitives = { path = "crates/ethereum/primitives", default-features = false }
 reth-ethereum = { path = "crates/ethereum/reth" }
 reth-etl = { path = "crates/etl" }
+reth-evmdb = { path = "crates/storage/evmdb" }
+evmdb-disk = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
+evmdb-radix = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
+evmdb-trie = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
+tempodb-primitives = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
+tempodb-r3 = { git = "https://github.com/gakonst/evmdb", rev = "5ed770d47c12b4488e3a621681ceae68e059c711" }
 reth-evm = { path = "crates/evm/evm", default-features = false }
 reth-evm-ethereum = { path = "crates/ethereum/evm", default-features = false }
 reth-execution-errors = { path = "crates/evm/execution-errors", default-features = false }

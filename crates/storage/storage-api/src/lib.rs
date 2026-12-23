@@ -115,3 +115,6 @@ pub mod macros;
 
 mod evm;
 pub use evm::*;
+
+mod fast_state;
+pub use fast_state::*;

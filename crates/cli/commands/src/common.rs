@@ -86,11 +86,7 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
     /// Existing databases retain whatever settings are persisted in their
     /// metadata (checked during genesis init).
     pub fn storage_settings(&self) -> StorageSettings {
-        if self.storage.v2 {
-            StorageSettings::v2()
-        } else {
-            StorageSettings::v1()
-        }
+        self.storage.storage_settings()
     }
 
     /// Initializes environment according to [`AccessRights`] and returns an instance of
