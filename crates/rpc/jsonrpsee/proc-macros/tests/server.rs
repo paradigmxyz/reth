@@ -100,6 +100,7 @@ async fn decodes_positional_params() {
 
     assert_eq!(call(&module, "test_optional", Some("[5]")).await, result("5"));
     assert_eq!(call(&module, "test_optional", Some("[]")).await, result("null"));
+    assert_eq!(call(&module, "test_optional", Some("[ ]")).await, result("null"));
     assert_eq!(call(&module, "test_optional", None).await, result("null"));
 
     assert_eq!(call(&module, "test_noParams", None).await, result("7"));
@@ -118,6 +119,7 @@ async fn rejects_invalid_params() {
     // A required parameter is missing.
     let missing = invalid_params("No more params");
     assert_eq!(call(&module, "test_add", Some("[]")).await, missing);
+    assert_eq!(call(&module, "test_add", Some("[\t\r\n]")).await, missing);
     assert_eq!(call(&module, "test_add", None).await, missing);
     assert_eq!(call(&module, "test_count", None).await, missing);
 
@@ -125,6 +127,10 @@ async fn rejects_invalid_params() {
     assert_eq!(
         call(&module, "test_add", Some(r#"["one"]"#)).await,
         invalid_params(r#"invalid type: string \"one\", expected u64 at line 1 column 5"#)
+    );
+    assert_eq!(
+        call(&module, "test_add", Some("[\n \"one\"]")).await,
+        invalid_params(r#"invalid type: string \"one\", expected u64 at line 2 column 6"#)
     );
 
     // Parameters are positional, so objects are rejected even if every parameter is optional.
