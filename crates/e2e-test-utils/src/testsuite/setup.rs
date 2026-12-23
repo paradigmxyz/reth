@@ -12,10 +12,13 @@ use futures_util::future::BoxFuture;
 use reth_chainspec::ChainSpec;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
-#[cfg(feature = "chain-import")]
-use std::path::Path;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 use tracing::debug;
+
+#[cfg(feature = "chain-import")]
+use crate::setup_import::ChainImportResult;
+#[cfg(feature = "chain-import")]
+use std::path::Path;
 
 /// Configuration for setting up test environment
 #[derive(derive_more::Debug)]
@@ -133,13 +136,10 @@ where
             node_clients.push(crate::testsuite::NodeClient::new(rpc, auth, url));
         }
 
-        let crate::setup_import::ChainImportResult { nodes, _temp_dirs: temp_dirs, .. } =
-            import_result;
         self.stop_nodes = Some(Box::new(move || {
             Box::pin(async move {
-                stop_nodes(nodes).await?;
-                drop(temp_dirs);
-                Ok(())
+                let ChainImportResult { nodes, _temp_dirs, .. } = import_result;
+                stop_nodes(nodes).await
             })
         }));
 
@@ -216,10 +216,8 @@ where
     /// Drop every [`NodeClient`](crate::testsuite::NodeClient) of the nodes first, since it keeps
     /// their database open.
     pub async fn stop(self) -> Result<()> {
-        match self.stop_nodes {
-            Some(stop_nodes) => stop_nodes().await,
-            None => Ok(()),
-        }
+        let Some(stop_nodes) = self.stop_nodes else { return Ok(()) };
+        stop_nodes().await
     }
 
     /// Create nodes with imported chain data
@@ -228,10 +226,7 @@ where
     /// being Ethereum-specific. The generic parameter N is kept for consistency
     /// with other methods but is not used.
     #[cfg(feature = "chain-import")]
-    async fn create_nodes_with_import(
-        &self,
-        rlp_path: &Path,
-    ) -> Result<crate::setup_import::ChainImportResult> {
+    async fn create_nodes_with_import(&self, rlp_path: &Path) -> Result<ChainImportResult> {
         let chain_spec =
             self.chain_spec.clone().ok_or_else(|| eyre!("Chain specification is required"))?;
 

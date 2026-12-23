@@ -1,19 +1,12 @@
 //! Setup utilities for importing RLP chain data before starting nodes.
 
-use crate::{
-    eth_payload_attributes,
-    setup_builder::{launch_node, launch_test_node, test_node_config, LaunchArgs},
-    wallet::Wallet,
-    NodeHelperType,
-};
+use crate::{wallet::Wallet, E2ETestSetupExt, NodeHelperType};
 use eyre::WrapErr;
 use reth_chainspec::ChainSpec;
 use reth_cli_commands::import_core::{import_blocks_from_file, ImportConfig, ImportResult};
 use reth_config::Config;
 use reth_db::DatabaseEnv;
 use reth_node_api::{NodeTypesWithDBAdapter, TreeConfig};
-use reth_node_builder::sync::PipelineBackfill;
-use reth_node_core::args::StorageArgs;
 use reth_node_ethereum::EthereumNode;
 use reth_provider::{
     providers::{RocksDBProvider, StaticFileProvider},
@@ -54,10 +47,9 @@ impl std::fmt::Debug for ChainImportResult {
 /// 3. Starts the nodes with the pre-populated database
 /// 4. Returns the running nodes ready for testing
 ///
-/// The imports share a single [`Runtime::test`] runtime. The nodes are restartable, so each runs on
-/// a runtime of its own, and build payloads with [`eth_payload_attributes`] for the given chain
-/// spec. `storage_v2` selects the storage layout (`--storage.v2`) for both the imported database
-/// and the launched nodes.
+/// The nodes are launched with [`E2ETestSetupBuilder`](crate::E2ETestSetupBuilder). They are
+/// restartable and not connected to each other. `storage_v2` selects the storage layout
+/// (`--storage.v2`) for both the imported database and the launched nodes.
 ///
 /// Note: This function is currently specific to `EthereumNode` because the import process
 /// uses Ethereum-specific consensus and block format. It can be made generic in the future
@@ -74,70 +66,39 @@ pub async fn setup_engine_with_chain_import(
     rlp_path: &Path,
 ) -> eyre::Result<ChainImportResult> {
     let runtime = Runtime::test();
-    let attributes_generator = {
-        let chain_spec = chain_spec.clone();
-        Arc::new(move |timestamp| eth_payload_attributes(&chain_spec, timestamp))
-    };
-
-    // Create nodes with imported data.
-    let mut nodes = Vec::with_capacity(num_nodes);
     // Keep the temp dirs alive for the lifetime of the nodes.
     let mut temp_dirs = Vec::with_capacity(num_nodes);
 
+    // Import the chain data into the datadir of each node.
     for idx in 0..num_nodes {
-        // Create a temporary datadir for this node.
         let temp_dir = TempDir::new()?;
-        let datadir = temp_dir.path().to_path_buf();
-        debug!(target: "e2e::import", "Node {idx} datadir: {datadir:?}");
-
-        let span = span!(Level::INFO, "node", idx);
-        let node_config = test_node_config(chain_spec.clone())
-            .set_dev(is_dev)
-            .with_storage(StorageArgs { v2: storage_v2 });
-
-        // First, import the chain data into this datadir.
+        debug!(target: "e2e::import", "Node {idx} datadir: {:?}", temp_dir.path());
         import_chain(
-            &datadir,
+            temp_dir.path(),
             chain_spec.clone(),
-            node_config.storage_settings(),
+            StorageSettings { storage_v2 },
             rlp_path,
             runtime.clone(),
         )
-        .instrument(span.clone())
+        .instrument(span!(Level::INFO, "node", idx))
         .await
         .wrap_err_with(|| format!("chain import failed for node {idx}"))?;
-
-        // Now launch the node with the pre-populated datadir.
-        debug!(target: "e2e::import", "Launching node with datadir: {:?}", datadir);
-
-        let node = launch_node(
-            Arc::new(|args, database| Box::pin(launch_test_node(args, database, PipelineBackfill))),
-            LaunchArgs {
-                idx,
-                node_factory: Arc::new(|_| EthereumNode::default()),
-                node_builder_modifiers: Vec::new(),
-                node_config,
-                runtime: None,
-                tree_config: tree_config.clone(),
-                datadir,
-                attributes_generator: attributes_generator.clone(),
-                dev_payload_attributes: None,
-            },
-            true,
-            false,
-        )
-        .instrument(span)
-        .await?;
-
-        nodes.push(node);
         temp_dirs.push(temp_dir);
     }
 
-    Ok(ChainImportResult {
-        nodes,
-        wallet: Wallet::default().with_chain_id(chain_spec.chain.id()),
-        _temp_dirs: temp_dirs,
-    })
+    // Launch the nodes on the imported chain, whose head a forkchoice update to genesis would undo.
+    let (nodes, wallet) = EthereumNode::test_setup(num_nodes, chain_spec)
+        .with_dev_mode(is_dev)
+        .with_storage_v2(storage_v2)
+        .with_tree_config_modifier(move |_| tree_config.clone())
+        .with_connect_nodes(false)
+        .with_initial_forkchoice(false)
+        .with_restartable_nodes()
+        .with_datadirs(temp_dirs.iter().map(|dir| dir.path().to_path_buf()).collect())
+        .build()
+        .await?;
+
+    Ok(ChainImportResult { nodes, wallet, _temp_dirs: temp_dirs })
 }
 
 /// Helper to load forkchoice state from a JSON file
@@ -262,6 +223,7 @@ mod tests {
     use reth_chainspec::EthereumHardfork;
     use reth_db::mdbx::DatabaseArguments;
     use reth_ethereum_primitives::Block;
+    use reth_node_core::args::StorageArgs;
     use reth_primitives_traits::SealedBlock;
     use reth_provider::{BlockHashReader, BlockNumReader, BlockReaderIdExt, MetadataProvider};
     use std::path::PathBuf;
