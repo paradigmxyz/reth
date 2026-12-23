@@ -976,7 +976,8 @@ mod tests {
     };
     use test_case::test_case;
 
-    // A fetcher with a busy snap peer and an idle one that just failed, in that order.
+    // A fetcher with a busy snap peer and an idle one that just failed, in that order. The third
+    // peer is busy too but without snap, so nothing waits for it.
     fn fetcher_with_busy_and_failed_snap_peers(
     ) -> (StateFetcher<EthNetworkPrimitives>, PeerId, PeerId) {
         let (mut fetcher, busy) = fetcher_with_peer();
@@ -985,6 +986,9 @@ mod tests {
         fetcher.peers.values_mut().for_each(|peer| peer.supports_snap = true);
         fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetSnap;
         let _ = fetcher.on_snap_response(failed, Err(RequestError::Timeout));
+        let (eth_only, eth_peer) = fetcher_with_peer();
+        fetcher.peers.extend(eth_only.peers);
+        fetcher.peers.get_mut(&eth_peer).unwrap().state = PeerState::GetBlockBodies;
         (fetcher, busy, failed)
     }
 
@@ -2555,7 +2559,7 @@ mod tests {
 
     #[reth_concurrency::test(start_paused = true)]
     async fn held_snap_requests_go_to_the_failed_peer_once_no_better_one_is_left() {
-        for case in ["failed", "closing", "closed", "cooled down"] {
+        for case in ["failed", "failed before", "closing", "closed", "cooled down"] {
             let (mut fetcher, busy, failed) = fetcher_with_busy_and_failed_snap_peers();
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let _snap = fetcher.client().get_byte_codes(GetByteCodesMessage {
@@ -2570,6 +2574,9 @@ mod tests {
                 "failed" => {
                     let outcome = fetcher.on_snap_response(busy, Err(RequestError::Timeout));
                     assert_eq!(outcome, None);
+                }
+                "failed before" => {
+                    fetcher.peers.get_mut(&busy).unwrap().last_snap_failure = Some(Instant::now());
                 }
                 "closing" => fetcher.on_pending_disconnect(&busy),
                 "closed" => fetcher.on_session_closed(&busy),

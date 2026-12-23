@@ -717,6 +717,7 @@ mod tests {
         sync::{atomic::AtomicU64, Arc},
         task::Context,
     };
+    use test_case::test_case;
     use tokio::sync::mpsc;
     use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
@@ -799,8 +800,10 @@ mod tests {
     }
 
     // A held request has no waker of its own, so the response that ends its wait must dispatch it.
+    #[test_case(true; "answers empty")]
+    #[test_case(false; "disconnects")]
     #[reth_concurrency::test]
-    async fn a_held_snap_request_is_sent_when_the_awaited_peer_answers_empty() {
+    async fn a_held_snap_request_is_sent_when_the_awaited_peer(answers: bool) {
         let mut state = state();
         let client = state.fetch_client();
         let mut sessions = Vec::new();
@@ -848,10 +851,14 @@ mod tests {
         let awaited = sessions[1].try_recv().unwrap();
         assert!(sessions[0].is_empty());
 
-        answer_empty(awaited);
+        if answers {
+            answer_empty(awaited);
+        } else {
+            drop(awaited);
+        }
         assert!(state.poll(&mut cx).is_pending());
 
-        // Both are flagged now, so the one flagged longest ago is asked.
+        // No better peer is left, so the one that failed first is asked again.
         assert!(matches!(sessions[0].try_recv(), Ok(PeerRequest::GetSnap { .. })));
     }
 }
