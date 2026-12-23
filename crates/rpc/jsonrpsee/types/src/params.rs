@@ -101,13 +101,7 @@ impl<'a> Params<'a> {
     /// useful when the RPC request has optional parameters at the tail that may or may not be
     /// present.
     pub fn sequence(&self) -> ParamsSequence<'_> {
-        let json = match self.0.as_ref() {
-            // It's assumed that params is `[a,b,c]`, if empty regard as no params.
-            Some(json) if json == "[]" => "",
-            Some(json) => json,
-            None => "",
-        };
-        ParamsSequence(json)
+        ParamsSequence(self.as_str().unwrap_or_default())
     }
 
     /// Attempt to parse all parameters as an array or map into type `T`.
@@ -160,7 +154,7 @@ impl<'a> Params<'a> {
 /// reason this is not an actual [`Iterator`] is that params parsing (often) yields values of
 /// different types.
 ///
-/// Regards empty array `[]` as no parameters provided.
+/// Regards an empty array, with or without whitespace in it, as no parameters provided.
 #[derive(Debug, Copy, Clone)]
 pub struct ParamsSequence<'a>(&'a str);
 
@@ -175,6 +169,11 @@ impl<'a> ParamsSequence<'a> {
                 self.0 = "";
                 return None;
             }
+            '[' if json[1..].trim_start().starts_with(']') => {
+                self.0 = "";
+                return None;
+            }
+            // Whitespace before the value stays, since decode errors contain its position.
             '[' | ',' => json = &json[1..],
             found => {
                 let errmsg =
@@ -737,6 +736,11 @@ mod test {
         let params = Params::new(Some(r#"   []		"#));
         let mut seq = params.sequence();
         assert!(seq.optional_next::<&str>().unwrap().is_none());
+
+        let params = Params::new(Some("[ ]"));
+        let mut seq = params.sequence();
+        assert!(seq.optional_next::<&str>().unwrap().is_none());
+        assert_eq!(seq.0, "", "whitespace would be scanned again for every optional parameter");
 
         let params = Params::new(Some(r#"{}"#));
         let mut seq = params.sequence();
