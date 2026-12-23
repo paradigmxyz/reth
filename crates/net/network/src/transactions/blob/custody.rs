@@ -7,8 +7,8 @@
 //! stored proofs, and added to the stored sample, so `engine_getBlobsV4` and peers' `GetCells`
 //! serve them.
 
-use super::fetcher::REQUEST_TIMEOUT;
-use alloy_eips::{eip4844::env_settings::KzgSettings, eip7594::BlobCellMask};
+use super::{fetcher::REQUEST_TIMEOUT, verify::CellVerifier};
+use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -152,11 +152,11 @@ impl SampleCells {
                     cells,
                     mask,
                 )?;
-                let mut sample_checks = checks_left.min(MAX_EXTRA_CHECKS_PER_SAMPLE);
-                checks_left -= sample_checks;
-                let passing = passing_columns(&received, settings.get(), &mut sample_checks);
-                checks_left += sample_checks;
-                let columns = match cells_at(&received, passing) {
+                let sample_checks = checks_left.min(MAX_EXTRA_CHECKS_PER_SAMPLE);
+                let mut verifier = CellVerifier::new(received, settings.get(), sample_checks);
+                let passing = verifier.passing_columns();
+                checks_left -= sample_checks - verifier.checks_left();
+                let columns = match verifier.cells_at(passing) {
                     Some(cells) => pool.add_sample_cells(hash, cells),
                     None => Some(stored.mask()),
                 };
@@ -164,61 +164,6 @@ impl SampleCells {
             })
             .collect()
     }
-}
-
-// Returns the cells of `received` at `columns`, or `None` if there are none.
-fn cells_at(
-    received: &BlobTransactionCellSidecar,
-    columns: BlobCellMask,
-) -> Option<BlobTransactionCellSidecar> {
-    BlobTransactionCellSidecar::new(
-        received.commitments().to_vec(),
-        received.proofs().to_vec(),
-        received.matching_cells(columns)?,
-        columns,
-    )
-}
-
-// Returns the columns of `received` that pass the check, splitting failing groups while there are
-// `checks_left`. A wrong stored proof fails every peer's cells, so it must not keep the rest out.
-fn passing_columns(
-    received: &BlobTransactionCellSidecar,
-    settings: &KzgSettings,
-    checks_left: &mut usize,
-) -> BlobCellMask {
-    let versioned_hashes = received.versioned_hashes().collect::<Vec<_>>();
-    if received.validate(&versioned_hashes, settings).is_ok() {
-        return received.mask()
-    }
-    let mut passes = |columns| {
-        *checks_left = checks_left.checked_sub(1)?;
-        Some(cells_at(received, columns)?.validate(&versioned_hashes, settings).is_ok())
-    };
-    let mut passing = BlobCellMask::default();
-    // Groups known to have a failing column.
-    let mut failing = vec![received.mask()];
-    while let Some(group) = failing.pop() {
-        if group.count() == 1 {
-            continue
-        }
-        let half = group.first(group.count() / 2);
-        let rest = group.difference(half);
-        let Some(half_passes) = passes(half) else { break };
-        if half_passes {
-            // So the other half has the failing column, and needs no check.
-            passing = passing.union(half);
-            failing.push(rest);
-            continue
-        }
-        failing.push(half);
-        let Some(rest_passes) = passes(rest) else { break };
-        if rest_passes {
-            passing = passing.union(rest);
-        } else {
-            failing.push(rest);
-        }
-    }
-    passing
 }
 
 #[cfg(test)]

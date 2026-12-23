@@ -6,6 +6,7 @@ mod error;
 mod fetcher;
 mod role;
 mod unverified;
+mod verify;
 
 pub(crate) use custody::{fetch_missing_columns, MAX_CUSTODY_PROVIDERS};
 pub(crate) use error::StoreError;
