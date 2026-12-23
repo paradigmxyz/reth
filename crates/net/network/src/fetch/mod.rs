@@ -41,15 +41,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// Maximum number of concurrent Snap requests to one peer.
 ///
-/// At most [`MAX_INFLIGHT_SNAP_STATE_RANGES`] of them are account or storage ranges.
-const MAX_INFLIGHT_SNAP_REQUESTS: usize = 4;
-
-/// Maximum number of account and storage ranges among a peer's concurrent Snap requests.
-///
-/// A serving peer runs one range per requester and queues one more, so the second starts as soon
-/// as the first is served. It answers any further range empty, which the snap client reads as the
+/// At most one of them is an account or storage range. A serving peer runs one range per requester
+/// and, when it is busy or slow, answers a second one empty, which the snap client reads as the
 /// root being unavailable.
-const MAX_INFLIGHT_SNAP_STATE_RANGES: usize = 2;
+const MAX_INFLIGHT_SNAP_REQUESTS: usize = 4;
 
 /// A `snap/2` response leaving part of its request unserved is likely bad below this fraction of
 /// the byte budget. The margin covers servers estimating sizes loosely, and bounds how much a peer
@@ -825,11 +820,12 @@ impl SnapRequests {
     // Returns whether the peer can take one more request of this kind.
     fn has_room(&self, peer_id: &PeerId, requirement: &BestPeerRequirements) -> bool {
         let Some(requests) = self.inflight.get(peer_id) else { return true };
-        let ranges = || requests.iter().filter(|req| is_snap_state_range(&req.request)).count();
         requests.len() < MAX_INFLIGHT_SNAP_REQUESTS &&
             match requirement {
                 BestPeerRequirements::SupportsSnap => true,
-                BestPeerRequirements::SnapStateRange => ranges() < MAX_INFLIGHT_SNAP_STATE_RANGES,
+                BestPeerRequirements::SnapStateRange => {
+                    !requests.iter().any(|req| is_snap_state_range(&req.request))
+                }
                 _ => false,
             }
     }
@@ -1127,7 +1123,7 @@ enum BestPeerRequirements {
     EthVersion(EthVersion),
     /// Peer must have negotiated `snap/2`.
     SupportsSnap,
-    /// Peer must have negotiated `snap/2` and have room for another account or storage range.
+    /// Peer must have negotiated `snap/2` and have no account or storage range in flight.
     SnapStateRange,
 }
 
@@ -2789,7 +2785,7 @@ mod tests {
             limit_hash: B256::repeat_byte(0xff),
             response_bytes: 0,
         });
-        occupy_snap_peer(&mut fetcher, busy, range, MAX_INFLIGHT_SNAP_STATE_RANGES);
+        occupy_snap_peer(&mut fetcher, busy, range, 1);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let client = fetcher.client();
         let _range = client.get_account_range(GetAccountRangeMessage {
@@ -2805,7 +2801,7 @@ mod tests {
             response_bytes: 0,
         });
 
-        // The busy peer's range places are taken, but it still has room for the code request.
+        // The busy peer already serves a range, but it still has room for the code request.
         assert!(matches!(
             fetcher.poll(&mut cx),
             Poll::Ready(FetchAction::BlockRequest { peer_id, request: BlockRequest::GetSnap(request) })
@@ -3177,7 +3173,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn two_state_ranges_per_peer_leave_room_for_other_snap_requests() {
+    async fn one_state_range_per_peer_leaves_room_for_other_snap_requests() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
             StateFetcher::<EthNetworkPrimitives>::new(manager.handle(), Default::default());
@@ -3207,15 +3203,8 @@ mod tests {
                 limit_hash: B256::repeat_byte(0xff).into(),
                 response_bytes: 512 * 1024,
             }),
-            SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
-                request_id: 3,
-                root_hash: B256::ZERO,
-                starting_hash: B256::ZERO,
-                limit_hash: B256::repeat_byte(0xff),
-                response_bytes: 512 * 1024,
-            }),
             SnapProtocolMessage::GetByteCodes(GetByteCodesMessage {
-                request_id: 4,
+                request_id: 3,
                 hashes: vec![B256::ZERO],
                 response_bytes: 512 * 1024,
             }),
@@ -3231,8 +3220,8 @@ mod tests {
             });
         }
 
-        // The account and storage ranges take the peer's two range places, so the second account
-        // range waits while the code request behind it is sent.
+        // The account range takes the peer's range place, so the storage range waits while the
+        // code request behind it is sent.
         let sent = |action| match action {
             PollAction::Ready(FetchAction::BlockRequest {
                 request: BlockRequest::GetSnap(request),
@@ -3241,13 +3230,12 @@ mod tests {
             _ => None,
         };
         assert_eq!(sent(fetcher.poll_action()), Some(1));
-        assert_eq!(sent(fetcher.poll_action()), Some(2));
-        assert_eq!(sent(fetcher.poll_action()), Some(4));
+        assert_eq!(sent(fetcher.poll_action()), Some(3));
         assert_eq!(sent(fetcher.poll_action()), None);
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SnapStateRange), None);
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(peer));
 
-        // The finished account range frees a place for the waiting one.
+        // The finished account range frees the place for the storage range.
         let range = SnapResponse::AccountRange(AccountRangeMessage {
             request_id: 1,
             accounts: vec![],
@@ -3257,7 +3245,7 @@ mod tests {
         assert!(matches!(
             outcome,
             Some(BlockResponseOutcome::Request(_, BlockRequest::GetSnap(request)))
-                if request.request_id() == 3
+                if request.request_id() == 2
         ));
         assert_eq!(responses.remove(0).await.unwrap().unwrap().1, range);
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SnapStateRange), None);
