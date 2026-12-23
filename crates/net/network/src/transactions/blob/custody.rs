@@ -21,12 +21,11 @@ use tracing::error;
 /// in full, so this many reach one 93% of the time.
 pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
 
-// Most proof checks a reply gets to isolate failing columns, on top of one per sample. One bad
-// column among 64 takes 6 to 12, so this usually isolates one in each of the 16 one-blob samples a
-// 2 MB reply holds, and bounds the work of a lying peer.
+// Most extra checks a reply gets to isolate failing columns. One among 64 takes 6 to 12, and a
+// 2 MB reply holds 16 one-blob samples.
 const MAX_EXTRA_CHECKS_PER_REPLY: usize = 160;
 
-// Most of those checks one sample gets, so one with many wrong proofs doesn't use up the reply's.
+// Most of them one sample gets, so a fully wrong one leaves some to the others.
 const MAX_EXTRA_CHECKS_PER_SAMPLE: usize = 32;
 
 /// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
@@ -84,12 +83,9 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                     missing.remove(&hash);
                 }
             }
-            // A reply cut at the peer's limits has it asked for the rest, but only once it answered
-            // every column asked of a sample and some passed, at most twice per sample, so a
-            // stalling peer can't hold the fetch. Failing cells don't count against it, as the
-            // stored proof may be wrong. A sample the peer answered in full is asked of it again
-            // for its other columns, so a wrong proof at a data column doesn't keep the parity
-            // columns out.
+            // A peer is asked for what its reply left out only once it answered a sample in full
+            // and some cells passed, so a stalling peer can't hold the fetch. Samples it answered
+            // in full still get their other columns asked, as a failing one may have a wrong proof.
             if !served {
                 pending.retain(|hash| {
                     !hashes.contains(hash) ||
@@ -159,7 +155,6 @@ impl SampleCells {
                 let mut sample_checks = checks_left.min(MAX_EXTRA_CHECKS_PER_SAMPLE);
                 checks_left -= sample_checks;
                 let passing = passing_columns(&received, settings.get(), &mut sample_checks);
-                // The checks it didn't need are left to the other samples.
                 checks_left += sample_checks;
                 let columns = match cells_at(&received, passing) {
                     Some(cells) => pool.add_sample_cells(hash, cells),
@@ -184,9 +179,8 @@ fn cells_at(
     )
 }
 
-// Returns the columns of `received` that pass the check. Only the proofs at the stored columns were
-// checked before, so a wrong one elsewhere fails every peer's cells and must not keep the other
-// columns out. Failing groups are split in halves while the reply has `checks_left`.
+// Returns the columns of `received` that pass the check, splitting failing groups while there are
+// `checks_left`. A wrong stored proof fails every peer's cells, so it must not keep the rest out.
 fn passing_columns(
     received: &BlobTransactionCellSidecar,
     settings: &KzgSettings,
@@ -201,7 +195,7 @@ fn passing_columns(
         Some(cells_at(received, columns)?.validate(&versioned_hashes, settings).is_ok())
     };
     let mut passing = BlobCellMask::default();
-    // Every group in here is known to have a failing column.
+    // Groups known to have a failing column.
     let mut failing = vec![received.mask()];
     while let Some(group) = failing.pop() {
         if group.count() == 1 {
@@ -211,7 +205,7 @@ fn passing_columns(
         let rest = group.difference(half);
         let Some(half_passes) = passes(half) else { break };
         if half_passes {
-            // The failing column is in the other half, which needs no check of its own.
+            // So the other half has the failing column, and needs no check.
             passing = passing.union(half);
             failing.push(rest);
             continue
@@ -505,9 +499,8 @@ mod tests {
         }
         let refs = samples.iter().map(|(hash, cells)| (*hash, cells)).collect::<Vec<_>>();
         let mut response = reply(&refs, gained, gained).unwrap();
-        // Four fully wrong samples stop at their own 32 checks. Isolating the first 8 columns takes
-        // 20 and the last one 6, which leaves 6 of the 12 the first column needs. The last sample
-        // passes in full.
+        // The samples take 32 checks each four times, then 20 and 6, which leaves 6 of the 12 the
+        // seventh needs. The last one passes in full.
         let wrong = [0..64, 0..64, 0..64, 0..64, 0..8, 63..64, 0..1];
         for (sample, wrong) in wrong.into_iter().enumerate() {
             for cell in &mut response.cells[sample][wrong] {
