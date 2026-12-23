@@ -1226,12 +1226,6 @@ mod tests {
         let verifier = super::super::verify::OutputVerifier::new(target.path(), None);
         let outputs = [checksum("db/data", &data), checksum("db/other", &data)];
         assert!(verifier.verify_with_progress(&outputs, None, Some(&hashes)).unwrap());
-        assert!(
-            !verifier
-                .verify_with_progress(&[checksum("db/extra", &data)], None, Some(&hashes))
-                .unwrap(),
-            "an undeclared archive entry gets no extraction hash"
-        );
         let missing = [checksum("db/data", &data), checksum("db/missing", b"")];
         assert!(
             !verifier.verify_with_progress(&missing, None, Some(&hashes)).unwrap(),
@@ -1244,8 +1238,12 @@ mod tests {
         corrupt[7] ^= 1;
         fs::write(target.path().join("db/data"), &corrupt).unwrap();
         fs::write(target.path().join("db/other"), &corrupt).unwrap();
+        fs::write(target.path().join("db/extra"), &corrupt).unwrap();
         assert!(verifier.verify_with_progress(&outputs[..1], None, Some(&hashes)).unwrap());
         assert!(!verifier.verify_with_progress(&outputs[1..], None, Some(&hashes)).unwrap());
+        assert!(!verifier
+            .verify_with_progress(&[checksum("db/extra", &data)], None, Some(&hashes))
+            .unwrap());
 
         let mut wrong = outputs[..1].to_vec();
         wrong[0].blake3 = blake3::hash(&corrupt).to_hex().to_string();
