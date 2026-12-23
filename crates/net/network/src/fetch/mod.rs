@@ -236,7 +236,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         !peer.state.is_idle() &&
             self.queued_requests
                 .iter()
-                .any(|req| !req.is_snap() && peer.satisfies(&req.best_peer_requirements()))
+                .filter(|req| !req.is_snap() && !req.is_canceled())
+                .any(|req| peer.satisfies(&req.best_peer_requirements()))
     }
 
     /// Returns whether `peer` can take the request now.
@@ -3283,12 +3284,16 @@ mod tests {
         };
         fetcher.prepare_block_request(peer, code_request(1));
         fetcher.prepare_block_request(peer, code_request(2));
-        let (headers_tx, _headers_rx) = oneshot::channel();
-        fetcher.queued_requests.push_back(DownloadRequest::GetBlockHeaders {
+        let headers_request = |response| DownloadRequest::GetBlockHeaders {
             request: HeadersRequest::falling(1u64.into(), 1),
-            response: headers_tx,
+            response,
             priority: Priority::Normal,
-        });
+        };
+        // Nobody waits for canceled headers, so the peer still takes code requests.
+        fetcher.queued_requests.push_back(headers_request(oneshot::channel().0));
+        assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(peer));
+        let (headers_tx, _headers_rx) = oneshot::channel();
+        fetcher.queued_requests.push_back(headers_request(headers_tx));
         // A live receiver, so the queued code request is not skipped as canceled.
         let (code_tx, _code_rx) = oneshot::channel();
         fetcher.queued_requests.push_back(DownloadRequest::GetSnap {
