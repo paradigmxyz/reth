@@ -44,9 +44,7 @@ pub(crate) async fn fetch_missing_columns<P, N>(
         // than the stored proof.
         let mut failed = B256Map::<BlobCellMask>::default();
         loop {
-            pending.retain(|hash| {
-                missing.contains_key(hash) && asked_columns(&missing, &failed, hash).count() > 0
-            });
+            pending.retain(|hash| asked_columns(&missing, &failed, hash).count() > 0);
             let Some(first) = pending.first() else { break };
             // Samples asked the same columns share a request, as eth/72 peers only take one mask.
             let mask = asked_columns(&missing, &failed, first);
@@ -65,7 +63,6 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
             let mut served = false;
-            let mut answered_all = Vec::new();
             let stored = stored.await.unwrap_or_else(|err| {
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
@@ -76,9 +73,6 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
                 served |= rest.intersection(mask).count() == 0;
-                if mask.difference(answered).count() == 0 {
-                    answered_all.push(hash);
-                }
                 let failed = failed.entry(hash).or_default();
                 *failed = failed.union(answered.intersection(rest));
                 *lacking = rest;
@@ -92,7 +86,10 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             // other columns, even if some cells failed, so a wrong stored proof at a data column
             // doesn't keep the parity columns out.
             if !served {
-                pending.retain(|hash| !hashes.contains(hash) || answered_all.contains(hash));
+                pending.retain(|hash| {
+                    !hashes.contains(hash) ||
+                        asked_columns(&missing, &failed, hash).intersection(mask).count() == 0
+                });
             }
         }
         if missing.is_empty() {
@@ -119,7 +116,8 @@ fn asked_columns(
     failed: &B256Map<BlobCellMask>,
     hash: &B256,
 ) -> BlobCellMask {
-    next_columns(missing[hash].difference(failed.get(hash).copied().unwrap_or_default()))
+    let [missing, failed] = [missing, failed].map(|map| map.get(hash).copied().unwrap_or_default());
+    next_columns(missing.difference(failed))
 }
 
 // What a reply's cells left one sample with.
@@ -157,6 +155,7 @@ impl SampleCells {
                 };
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
                 let received = with_proofs(cells, mask)?;
+                let received_at = |columns| with_proofs(received.matching_cells(columns)?, columns);
                 // Only the proofs at the stored columns were checked. The body's sender may have
                 // sent a wrong proof at another column, which then fails every peer's cells, so
                 // such a column must not keep the others out. Failing columns are split in halves
@@ -164,13 +163,7 @@ impl SampleCells {
                 let mut columns = BlobCellMask::default();
                 let mut parts = vec![mask];
                 while let Some(part) = parts.pop() {
-                    let valid = received
-                        .matching_cells(part)
-                        .and_then(|cells| with_proofs(cells, part))
-                        .is_some_and(|cells| {
-                            cells.validate(&versioned_hashes, settings.get()).is_ok()
-                        });
-                    if valid {
+                    if received_at(part)?.validate(&versioned_hashes, settings.get()).is_ok() {
                         columns = columns.union(part);
                     } else if part.count() > 1 && splits_left > 0 {
                         splits_left -= 1;
@@ -178,13 +171,9 @@ impl SampleCells {
                         parts.extend([half, part.difference(half)]);
                     }
                 }
-                let columns = if columns.count() == 0 {
-                    Some(stored.mask())
-                } else {
-                    pool.add_sample_cells(
-                        hash,
-                        with_proofs(received.matching_cells(columns)?, columns)?,
-                    )
+                let columns = match received_at(columns) {
+                    Some(cells) => pool.add_sample_cells(hash, cells),
+                    None => Some(stored.mask()),
                 };
                 Some(Self { hash, answered: mask, columns })
             })
