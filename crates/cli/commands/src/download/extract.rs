@@ -360,8 +360,9 @@ struct FileHasher {
     sender: SyncSender<FileHashMessage>,
     /// Hashing thread, which returns the hashes of every completed file.
     thread: thread::JoinHandle<ExtractedHashes>,
-    /// Destination paths of the archive's declared outputs; other entries are not hashed, so
-    /// the recorded hashes are bounded by the manifest rather than the archive's entry count.
+    /// Destination paths of the archive's declared outputs. The unpack loop skips other files
+    /// through [`Self::is_declared_output`], so the recorded hashes are bounded by the manifest
+    /// rather than the archive's entry count.
     outputs: HashSet<PathBuf>,
 }
 
@@ -427,8 +428,9 @@ impl FileHasher {
             .is_some_and(|path| self.outputs.contains(&path)))
     }
 
-    /// Starts hashing `entry` if it is a regular file at a declared output path, and returns
-    /// whether it did.
+    /// Starts hashing `entry` if it is a regular file, and returns whether it did.
+    ///
+    /// The caller passes only directories and entries that [`Self::is_declared_output`] accepts.
     ///
     /// Other entries, such as links and sparse files, get no hash, so their outputs are verified
     /// by reading them back.
@@ -446,9 +448,6 @@ impl FileHasher {
         // case-insensitive filesystem, so which recorded hash it had is unknown and none is kept.
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
             self.send(FileHashMessage::ForgetAll)?;
-        }
-        if !self.outputs.contains(&path) {
-            return Ok(false)
         }
         if !is_regular_file(entry) {
             return Ok(false)
@@ -1227,6 +1226,12 @@ mod tests {
         let verifier = super::super::verify::OutputVerifier::new(target.path(), None);
         let outputs = [checksum("db/data", &data), checksum("db/other", &data)];
         assert!(verifier.verify_with_progress(&outputs, None, Some(&hashes)).unwrap());
+        assert!(
+            !verifier
+                .verify_with_progress(&[checksum("db/extra", &data)], None, Some(&hashes))
+                .unwrap(),
+            "an undeclared archive entry gets no extraction hash"
+        );
         let missing = [checksum("db/data", &data), checksum("db/missing", b"")];
         assert!(
             !verifier.verify_with_progress(&missing, None, Some(&hashes)).unwrap(),
@@ -1239,12 +1244,8 @@ mod tests {
         corrupt[7] ^= 1;
         fs::write(target.path().join("db/data"), &corrupt).unwrap();
         fs::write(target.path().join("db/other"), &corrupt).unwrap();
-        fs::write(target.path().join("db/extra"), &corrupt).unwrap();
         assert!(verifier.verify_with_progress(&outputs[..1], None, Some(&hashes)).unwrap());
         assert!(!verifier.verify_with_progress(&outputs[1..], None, Some(&hashes)).unwrap());
-        assert!(!verifier
-            .verify_with_progress(&[checksum("db/extra", &data)], None, Some(&hashes))
-            .unwrap());
 
         let mut wrong = outputs[..1].to_vec();
         wrong[0].blake3 = blake3::hash(&corrupt).to_hex().to_string();
@@ -1275,17 +1276,14 @@ mod tests {
             .verify_with_progress(&[checksum("static_files/headers", &data)], None, Some(&hashes))
             .unwrap());
 
-        // An entry that replaces a file written by an earlier entry drops the recorded hashes,
-        // whether it is hashed or not; tar writes unknown entry types as regular files. On a
-        // case-insensitive filesystem `db/DATA` replaces `db/data` as well.
-        for (path, entry_type) in
-            [("db/data", tar::EntryType::Fifo), ("db/DATA", tar::EntryType::Regular)]
+        // An unhashed entry that replaces a file written by an earlier entry drops the recorded
+        // hashes; tar writes unknown entry types as regular files.
         {
             let mut archive = tar::Builder::new(Vec::new());
             header.set_entry_type(tar::EntryType::Regular);
             archive.append_data(&mut header, "db/data", data.as_slice()).unwrap();
-            header.set_entry_type(entry_type);
-            archive.append_data(&mut header, path, corrupt.as_slice()).unwrap();
+            header.set_entry_type(tar::EntryType::Fifo);
+            archive.append_data(&mut header, "db/data", corrupt.as_slice()).unwrap();
             let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
             let target = tempfile::tempdir().unwrap();
             let hashes = extract_archive_hashed(
@@ -1298,16 +1296,11 @@ mod tests {
                 || {},
             )
             .unwrap();
-            let replaced = fs::read(target.path().join("db/data")).unwrap() == corrupt;
-            assert!(replaced || entry_type == tar::EntryType::Regular);
+            assert_eq!(fs::read(target.path().join("db/data")).unwrap(), corrupt);
             let verifier = super::super::verify::OutputVerifier::new(target.path(), None);
-            assert_eq!(
-                verifier
-                    .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
-                    .unwrap(),
-                !replaced,
-                "`{path}` replaced the hashed file: {replaced}"
-            );
+            assert!(!verifier
+                .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
+                .unwrap());
         }
 
         // An output the archive made unreadable is an error, as it is for a read-back, unless
