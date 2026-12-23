@@ -397,23 +397,25 @@ where
     {
         let mut setup = self.setup.take();
 
-        if let Some(ref mut s) = setup {
-            s.apply::<N>(&mut self.env).await?;
+        let result = async {
+            if let Some(setup) = &mut setup {
+                setup.apply::<N>(&mut self.env).await?;
+            }
+            for action in std::mem::take(&mut self.actions) {
+                action.execute(&mut self.env).await?;
+            }
+            Ok(())
         }
+        .await;
 
-        let actions = std::mem::take(&mut self.actions);
-
-        for action in actions {
-            action.execute(&mut self.env).await?;
-        }
-
-        // Close the databases before the test process exits, which can crash while RocksDB is in
-        // use. The clients in the environment keep them open.
+        // Close the databases even after an error, since the test process can crash if it exits
+        // while RocksDB is in use. The clients in the environment keep them open.
         drop(self.env);
-        if let Some(setup) = setup {
-            setup.stop().await?;
-        }
+        let stopped = match setup {
+            Some(setup) => setup.stop().await,
+            None => Ok(()),
+        };
 
-        Ok(())
+        result.and(stopped)
     }
 }
