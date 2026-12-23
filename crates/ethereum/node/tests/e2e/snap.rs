@@ -146,6 +146,21 @@ fn storage_input(slot: u64, value: u64) -> Bytes {
     (slot, value).abi_encode_params().into()
 }
 
+// Waits until the range holding `account` is committed and returns where the next one starts. The
+// next range is requested before that commit, so pausing its request does not imply it.
+async fn wait_for_committed_account(
+    client: &NodeHelperType<EthereumNode>,
+    account: B256,
+) -> eyre::Result<B256> {
+    poll_until(format!("the range of account {account} to be committed"), || async {
+        let provider = client.inner.provider.database_provider_ro()?;
+        let Some(write) = provider.active_snap_write()? else { return Ok(None) };
+        let next = provider.account_coverage(write)?.and_then(|coverage| coverage.next());
+        Ok(next.filter(|next| *next > account))
+    })
+    .await
+}
+
 #[reth_concurrency::test]
 async fn a_fresh_node_snap_syncs_to_the_head() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -223,14 +238,15 @@ async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<
         client.inner.provider.get_stage_checkpoint(StageId::Finish)?.unwrap().block_number,
         0
     );
+    bytecode.release();
+    client.sync_to(server.block_hash(CHAIN_LENGTH)).await?;
+    client.wait_for_persisted_block(CHAIN_LENGTH).await?;
+    // Storage and code download together, so the continuation can follow the paused code request.
     let contract_hash = keccak256(contract);
     assert!(control.take_requests().iter().any(|request| matches!(request,
         SnapProtocolMessage::GetStorageRanges(request)
         if request.account_hashes == [contract_hash] && request.starting_hash.unwrap_or(B256::ZERO) != B256::ZERO
     )), "contract storage must require a continuation request");
-    bytecode.release();
-    client.sync_to(server.block_hash(CHAIN_LENGTH)).await?;
-    client.wait_for_persisted_block(CHAIN_LENGTH).await?;
 
     let attempt = client.snap_attempt()?;
     assert!(attempt.is_verified());
@@ -394,16 +410,10 @@ async fn an_expired_pivot_advances_with_bals_without_restarting() -> eyre::Resul
         })
         .await?;
     downloaded.reached().await?;
-    let (attempt, origin) = {
-        let provider = client.inner.provider.database_provider_ro()?;
-        let attempt = provider.snap_attempt()?.unwrap();
-        assert_eq!(attempt.pivot().number, FINALIZED);
-        let write = provider.active_snap_write()?.unwrap();
-        let origin = provider.account_coverage(write)?.unwrap().next().unwrap();
-        assert!(origin > account_hash);
-        assert!(origin <= keccak256(recipient));
-        (attempt, origin)
-    };
+    let origin = wait_for_committed_account(&client, account_hash).await?;
+    assert!(origin <= keccak256(recipient));
+    let attempt = client.snap_attempt()?;
+    assert_eq!(attempt.pivot().number, FINALIZED);
 
     // The peer drops the old pivot state from its retention window while BALs remain served.
     server.mine([account.transfer(recipient, U256::ONE).await]).await?.ensure_success()?;
@@ -574,6 +584,7 @@ async fn a_reorged_pivot_repairs_orphaned_storage() -> eyre::Result<()> {
     let client = syncing_client(&mut server, setup).await?;
     client.update_optimistic_forkchoice(server.block_hash(INITIAL_HEAD)).await?;
     downloaded.reached().await?;
+    wait_for_committed_account(&client, contract_hash).await?;
     let attempt = client.snap_attempt()?;
     assert_eq!(attempt.pivot().number, pivot);
     // The account range after the contract is still paused.
