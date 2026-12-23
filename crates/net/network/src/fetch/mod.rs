@@ -232,12 +232,16 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     fn awaits_busy_snap_peer(&self) -> bool {
         let mut awaits = false;
         for peer in self.peers.values().filter(|peer| peer.supports_snap) {
-            match (&peer.state, peer.last_snap_failure) {
-                (PeerState::Closing, _) => {}
-                (PeerState::Idle, Some(failed)) if failed.elapsed() < INITIAL_REQUEST_TIMEOUT => {}
-                (PeerState::Idle, _) => return false,
-                (_, failure) => awaits |= failure.is_none(),
+            if matches!(peer.state, PeerState::Closing) ||
+                peer.last_snap_failure
+                    .is_some_and(|failed| failed.elapsed() < INITIAL_REQUEST_TIMEOUT)
+            {
+                continue
             }
+            if peer.state.is_idle() {
+                return false
+            }
+            awaits = true;
         }
         awaits
     }
@@ -2523,6 +2527,10 @@ mod tests {
     #[reth_concurrency::test(start_paused = true)]
     async fn snap_requests_wait_for_a_busy_peer_without_blocking_others() {
         let (mut fetcher, busy, failed) = fetcher_with_busy_and_failed_snap_peers();
+        // An old failure of the busy peer doesn't count, so it is still worth waiting for.
+        fetcher.peers.get_mut(&busy).unwrap().last_snap_failure = Some(Instant::now());
+        advance(INITIAL_REQUEST_TIMEOUT).await;
+        fetcher.peers.get_mut(&failed).unwrap().last_snap_failure = Some(Instant::now());
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let client = fetcher.client();
         let _snap = client.get_byte_codes(GetByteCodesMessage {
