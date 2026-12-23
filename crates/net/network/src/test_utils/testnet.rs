@@ -388,9 +388,8 @@ where
         Pool: 'static,
     {
         let (tx, rx) = channel(ETH_REQUEST_CHANNEL_CAPACITY);
-        self.network.set_eth_request_handler(tx.clone());
-        let mut request_handler =
-            EthRequestHandler::new(self.client.clone(), rx).with_requests_sender(&tx);
+        self.network.set_eth_request_handler(tx);
+        let mut request_handler = EthRequestHandler::new(self.client.clone(), rx);
         if let Some(pool) = &self.pool &&
             let Some(transactions) = &self.transactions_manager
         {
