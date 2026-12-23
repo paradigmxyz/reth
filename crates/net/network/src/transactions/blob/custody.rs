@@ -39,14 +39,20 @@ pub(crate) async fn fetch_missing_columns<P, N>(
     let mut missing = B256Map::from_iter(samples);
     'providers: for peer in providers {
         let mut pending = order.clone();
+        // The columns this peer's replies didn't complete, which it isn't asked for again.
+        let mut failed = B256Map::<BlobCellMask>::default();
         loop {
-            pending.retain(|hash| missing.contains_key(hash));
+            let lacking = |hash: &B256| {
+                let lacking = missing.get(hash).copied().unwrap_or_default();
+                lacking.difference(failed.get(hash).copied().unwrap_or_default())
+            };
+            pending.retain(|hash| lacking(hash).count() > 0);
             let Some(first) = pending.first() else { break };
             // Samples asked the same columns share a request, as eth/72 peers only take one mask.
-            let mask = next_columns(missing[first]);
+            let mask = next_columns(lacking(first));
             let hashes = pending
                 .iter()
-                .filter(|hash| next_columns(missing[*hash]) == mask)
+                .filter(|hash| next_columns(lacking(hash)) == mask)
                 .take(MAX_INDEXED_CELL_HASHES)
                 .copied()
                 .collect::<Vec<_>>();
@@ -56,6 +62,7 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                 continue 'providers
             }
             let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
+            let answered = reply.hashes.clone();
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
             let mut served = false;
@@ -78,7 +85,13 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             // every column asked of a sample, at most twice per sample, so a stalling peer can't
             // hold the fetch.
             if !served {
-                pending.retain(|hash| !hashes.contains(hash));
+                pending.retain(|hash| !hashes.contains(hash) || answered.contains(hash));
+                // A wrong proof fails a column's cells from every peer, so the samples it answered
+                // are still asked for their other columns.
+                for hash in hashes.into_iter().filter(|hash| answered.contains(hash)) {
+                    let columns = failed.entry(hash).or_default();
+                    *columns = columns.union(mask);
+                }
             }
         }
         if missing.is_empty() {
@@ -440,5 +453,32 @@ mod tests {
         response.cells[0].last_mut().unwrap()[0] = 0xff;
         SampleCells::store(&pool, response);
         assert_eq!(mask(2), kept.union(gained.first(63)));
+    }
+
+    #[reth_concurrency::test]
+    async fn failing_data_columns_keep_parity_columns() {
+        let pool = sample_pool();
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        let (first, first_cells) = add_sample(&pool, 0, kept, true).await;
+        let (second, _) = add_sample(&pool, 1, kept, true).await;
+        let data = BlobCellMask::from_bits(0b11 << 5);
+        let parity = BlobCellMask::from_bits(0b11 << 100);
+        let gained = data.union(parity);
+        let (sender, mut rx) = peer();
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            vec![(first, gained), (second, gained)],
+            vec![sender],
+        ));
+
+        // The first sample's data cells fail the check, so only its parity columns are asked next.
+        // The second sample isn't in the reply, so the peer isn't asked for it again.
+        let response = next_request(&mut rx, &[(first, data), (second, data)]).await;
+        response.send(reply(&[(first, &first_cells)], data, parity)).unwrap();
+        let response = next_request(&mut rx, &[(first, parity)]).await;
+        response.send(reply(&[(first, &first_cells)], parity, parity)).unwrap();
+        fetch.await.unwrap();
+        let stored = pool.blob_store().get_cell_sidecar(first).unwrap().unwrap();
+        assert_eq!(stored.mask(), kept.union(parity));
     }
 }
