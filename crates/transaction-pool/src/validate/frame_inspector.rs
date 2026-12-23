@@ -27,6 +27,7 @@ pub struct FrameValidationInspector {
     policy: FrameValidationPolicy,
     current_frame: Option<usize>,
     current_proof: bool,
+    started: bool,
     error: Option<&'static str>,
     database_error: Option<DatabaseError>,
     accounts: BTreeSet<Address>,
@@ -45,6 +46,7 @@ impl FrameValidationInspector {
             policy,
             current_frame: None,
             current_proof: false,
+            started: false,
             error: None,
             database_error: None,
             accounts: BTreeSet::new(),
@@ -64,6 +66,13 @@ impl FrameValidationInspector {
     /// Returns a state-read failure, which takes precedence over policy or execution failures.
     pub const fn database_error(&self) -> Option<&DatabaseError> {
         self.database_error.as_ref()
+    }
+
+    /// Returns `true` once any frame has started executing.
+    ///
+    /// Native protocol proofs are checked before the first frame starts.
+    pub const fn started(&self) -> bool {
+        self.started
     }
 
     /// Returns the canonical expiry deadline, if representable as a block timestamp.
@@ -200,6 +209,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 
     fn frame_start(&mut self, index: usize, frame: &Frame, host: &mut Evm<'_, T>) {
         self.current_frame = Some(index);
+        self.started = true;
         self.current_proof = frame.mode == alloy_eips::eip8141::FrameMode::Proof;
         let target = frame.target_address().unwrap_or(self.sender);
         if !host.precompiles().contains(&target) &&

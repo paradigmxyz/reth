@@ -3836,6 +3836,8 @@ mod tests {
                 true,
             ),
             (Eip8141PoolTransactionError::NotActivated.into(), false),
+            (Eip8141PoolTransactionError::ProofFailed.into(), true),
+            (Eip8141PoolTransactionError::PublicMempoolPolicy("policy").into(), false),
             (InvalidTransactionError::GasTooLow.into(), false),
         ]) {
             let hash = B256::repeat_byte(id);
