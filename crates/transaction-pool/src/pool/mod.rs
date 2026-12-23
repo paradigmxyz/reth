@@ -1463,7 +1463,7 @@ where
                     // finalized.
                     let pool = self.pool.read();
                     if !pool.contains(&hash) {
-                        self.delete_blob(hash);
+                        let _ = self.blob_store.delete(hash);
                     }
                 })
             }
@@ -1507,13 +1507,20 @@ where
         Some(held)
     }
 
-    /// Delete a blob from the blob store
+    /// Deletes a blob from the blob store, unless its transaction is pooled.
     pub fn delete_blob(&self, blob: TxHash) {
-        let _ = self.blob_store.delete(blob);
+        self.delete_blobs(vec![blob]);
     }
 
-    /// Delete all blobs from the blob store
-    pub fn delete_blobs(&self, txs: Vec<TxHash>) {
+    /// Deletes all blobs from the blob store whose transactions aren't pooled.
+    pub fn delete_blobs(&self, mut txs: Vec<TxHash>) {
+        if txs.is_empty() {
+            return
+        }
+        // The pool lock is held so that a tx re-added after it left the pool is either seen here,
+        // or stores its sidecar after this deletion.
+        let pool = self.pool.read();
+        txs.retain(|hash| !pool.contains(hash));
         let _ = self.blob_store.delete_all(txs);
     }
 
@@ -2532,6 +2539,49 @@ mod tests {
         pool.insert_blob(hash, sidecar.clone().into());
 
         assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar)));
+    }
+
+    #[reth_concurrency::test]
+    fn late_deletion_keeps_readded_sidecar() {
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3)],
+        ));
+        let pool = &TestPoolBuilder::default().pool;
+        let tx = MockTransaction::eip4844_with_sidecar(sidecar.clone());
+        let hash = *tx.get_hash();
+        let add = || {
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::MAX,
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::ValidWithSidecar {
+                        transaction: tx.clone(),
+                        sidecar: sidecar.clone().into(),
+                    },
+                    propagate: true,
+                    authorities: None,
+                }],
+            )
+            .pop()
+            .unwrap()
+            .unwrap()
+        };
+
+        // The tx is stored again before the deletions of its earlier removal run.
+        add();
+        let removed = pool.remove_transactions(vec![hash]);
+        add();
+        pool.delete_discarded_blobs(&removed);
+        pool.delete_blob(hash);
+        assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar.clone())));
+
+        pool.remove_transactions(vec![hash]);
+        pool.delete_discarded_blobs(&removed);
+        assert_eq!(pool.blob_store().get(hash).unwrap(), None);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
