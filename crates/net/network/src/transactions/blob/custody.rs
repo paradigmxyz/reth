@@ -21,6 +21,10 @@ use tracing::error;
 /// in full, so this many reach one 93% of the time.
 pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
 
+// Each split adds two proof checks. One bad column needs six splits among 64 columns,
+// so this leaves room for isolated failures while bounding extra work across the reply.
+const MAX_SPLITS_PER_REPLY: usize = 128;
+
 /// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
 /// adds them to the stored samples once they pass the check.
 pub(crate) async fn fetch_missing_columns<P, N>(
@@ -35,14 +39,18 @@ pub(crate) async fn fetch_missing_columns<P, N>(
     let mut missing = B256Map::from_iter(samples);
     'providers: for peer in providers {
         let mut pending = order.clone();
+        // The columns of each sample whose cells from this peer failed the check. The peer isn't
+        // asked for them again, but the next peer is, as the cells may have been wrong rather
+        // than the stored proof.
+        let mut failed = B256Map::<BlobCellMask>::default();
         loop {
-            pending.retain(|hash| missing.contains_key(hash));
+            pending.retain(|hash| asked_columns(&missing, &failed, hash).count() > 0);
             let Some(first) = pending.first() else { break };
             // Samples asked the same columns share a request, as eth/72 peers only take one mask.
-            let mask = next_columns(missing[first]);
+            let mask = asked_columns(&missing, &failed, first);
             let hashes = pending
                 .iter()
-                .filter(|hash| next_columns(missing[*hash]) == mask)
+                .filter(|hash| asked_columns(&missing, &failed, hash) == mask)
                 .take(MAX_INDEXED_CELL_HASHES)
                 .copied()
                 .collect::<Vec<_>>();
@@ -59,12 +67,14 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
             });
-            for SampleCells { hash, columns } in stored {
+            for SampleCells { hash, answered, columns } in stored {
                 let Some(lacking) = missing.get_mut(&hash) else { continue };
                 // A sample that left the pool needs nothing more.
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
                 served |= rest.intersection(mask).count() == 0;
+                let failed = failed.entry(hash).or_default();
+                *failed = failed.union(answered.intersection(rest));
                 *lacking = rest;
                 if rest.count() == 0 {
                     missing.remove(&hash);
@@ -72,9 +82,14 @@ pub(crate) async fn fetch_missing_columns<P, N>(
             }
             // A reply cut at the peer's limits has it asked for the rest, but only once it served
             // every column asked of a sample, at most twice per sample, so a stalling peer can't
-            // hold the fetch.
+            // hold the fetch. A sample the peer answered in full is asked of it again for its
+            // other columns, even if some cells failed, so a wrong stored proof at a data column
+            // doesn't keep the parity columns out.
             if !served {
-                pending.retain(|hash| !hashes.contains(hash));
+                pending.retain(|hash| {
+                    !hashes.contains(hash) ||
+                        asked_columns(&missing, &failed, hash).intersection(mask).count() == 0
+                });
             }
         }
         if missing.is_empty() {
@@ -94,21 +109,35 @@ const fn next_columns(lacking: BlobCellMask) -> BlobCellMask {
     }
 }
 
+// Returns the columns asked next of the sample `hash` lacking the `missing` columns, without the
+// columns the asked peer sent cells for that `failed` the check.
+fn asked_columns(
+    missing: &B256Map<BlobCellMask>,
+    failed: &B256Map<BlobCellMask>,
+    hash: &B256,
+) -> BlobCellMask {
+    let [missing, failed] = [missing, failed].map(|map| map.get(hash).copied().unwrap_or_default());
+    next_columns(missing.difference(failed))
+}
+
 // What a reply's cells left one sample with.
 struct SampleCells {
     // The sample's transaction.
     hash: B256,
+    // The columns the reply had cells for.
+    answered: BlobCellMask,
     // The columns the sample holds after the merge, `None` once it left the pool.
     columns: Option<BlobCellMask>,
 }
 
 impl SampleCells {
     // Checks the cells of `reply` against the stored samples' proofs with the pool's KZG settings,
-    // and adds them to the samples. Skips samples whose cells fail the check.
+    // and adds them to the samples. Skips the columns whose cells fail the check.
     fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
         let settings = pool.kzg_settings();
+        let mut splits_left = MAX_SPLITS_PER_REPLY;
         hashes
             .into_iter()
             .zip(cells)
@@ -116,15 +145,37 @@ impl SampleCells {
             .filter_map(|(index, (hash, cells))| {
                 let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
                 let stored = store.get_cell_sidecar(hash).ok()??;
-                let cells = BlobTransactionCellSidecar::new(
-                    stored.commitments().to_vec(),
-                    stored.proofs().to_vec(),
-                    cells,
-                    mask,
-                )?;
+                let with_proofs = |cells, mask| {
+                    BlobTransactionCellSidecar::new(
+                        stored.commitments().to_vec(),
+                        stored.proofs().to_vec(),
+                        cells,
+                        mask,
+                    )
+                };
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                cells.validate(&versioned_hashes, settings.get()).ok()?;
-                Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
+                let received = with_proofs(cells, mask)?;
+                let received_at = |columns| with_proofs(received.matching_cells(columns)?, columns);
+                // Only the proofs at the stored columns were checked. The body's sender may have
+                // sent a wrong proof at another column, which then fails every peer's cells, so
+                // such a column must not keep the others out. Failing columns are split in halves
+                // while the reply has splits left. Always check each full sample.
+                let mut columns = BlobCellMask::default();
+                let mut parts = vec![mask];
+                while let Some(part) = parts.pop() {
+                    if received_at(part)?.validate(&versioned_hashes, settings.get()).is_ok() {
+                        columns = columns.union(part);
+                    } else if part.count() > 1 && splits_left > 0 {
+                        splits_left -= 1;
+                        let half = part.first(part.count() / 2);
+                        parts.extend([half, part.difference(half)]);
+                    }
+                }
+                let columns = match received_at(columns) {
+                    Some(cells) => pool.add_sample_cells(hash, cells),
+                    None => Some(stored.mask()),
+                };
+                Some(Self { hash, answered: mask, columns })
             })
             .collect()
     }
@@ -133,6 +184,7 @@ impl SampleCells {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
     use reth_concurrency::_async::spawn;
     use reth_eth_wire::EthNetworkPrimitives;
     use reth_network_p2p::error::RequestResult;
@@ -328,5 +380,99 @@ mod tests {
         fetch.await.unwrap();
         let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
         assert_eq!(stored.mask(), kept.union(gained));
+    }
+
+    #[reth_concurrency::test]
+    async fn unchecked_proof_keeps_other_delta_columns() {
+        let pool = sample_pool();
+        let settings = pool.kzg_settings();
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        let (mut tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let hash = *tx.hash();
+        // The body's proof of the second blob at a data column the sample never checked is wrong.
+        let column = 5;
+        let mut proofs = cells.proofs().to_vec();
+        proofs[CELLS_PER_EXT_BLOB + column] = proofs[CELLS_PER_EXT_BLOB + column + 1];
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            proofs,
+            cells.matching_cells(kept).unwrap(),
+            kept,
+        )
+        .unwrap();
+        pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+        tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
+        pool.add_external_transaction(tx).await.unwrap();
+
+        // Data and parity columns are gained, and honest peers serve all of their cells.
+        let parity = BlobCellMask::from_bits(0b11 << 100);
+        let gained = BlobCellMask::DATA_COLUMNS.union(parity);
+        let wrong = BlobCellMask::from_bits(1 << column);
+        let (first, mut first_rx) = peer();
+        let (second, mut second_rx) = peer();
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            vec![(hash, gained)],
+            vec![first, second],
+        ));
+        let data = BlobCellMask::DATA_COLUMNS;
+        let response = next_request(&mut first_rx, &[(hash, data)]).await;
+        response.send(reply(&[(hash, &cells)], data, data)).unwrap();
+        // The peer answered every data column, so it is asked for the parity columns too.
+        let response = next_request(&mut first_rx, &[(hash, parity)]).await;
+        response.send(reply(&[(hash, &cells)], parity, parity)).unwrap();
+        // The column that failed is asked of the next peer, and fails again.
+        let response = next_request(&mut second_rx, &[(hash, wrong)]).await;
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        response.send(reply(&[(hash, &cells)], wrong, wrong)).unwrap();
+        fetch.await.unwrap();
+        assert!(matches!(second_rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+        // Only the column with the wrong proof is left out, so the sample is recoverable.
+        let columns = kept.union(gained.difference(wrong));
+        let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
+        assert_eq!(stored.mask(), columns);
+        assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+        let sidecar = pool.get_blob(hash).unwrap().unwrap();
+        let rebuilt = BlobTransactionCellSidecar::try_from_sidecar(
+            sidecar.as_eip7594().unwrap(),
+            settings.get(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, cells);
+    }
+
+    #[reth_concurrency::test]
+    async fn split_limit_is_shared_across_samples_in_one_reply() {
+        let pool = sample_pool();
+        let kept = BlobCellMask::from_bits(1 << 70);
+        let gained = BlobCellMask::DATA_COLUMNS;
+        let mut samples = Vec::new();
+        for nonce in 0..4 {
+            samples.push(add_sample(&pool, nonce, kept, true).await);
+        }
+        let refs = samples.iter().map(|(hash, cells)| (*hash, cells)).collect::<Vec<_>>();
+        let mut response = reply(&refs, gained, gained).unwrap();
+        // Two fully invalid samples use 63 splits each. Only two splits remain for the
+        // third sample, so its last quarter stays out. The fourth passes in full.
+        for cells in &mut response.cells[..2] {
+            for cell in cells {
+                cell[0] = 0xff;
+            }
+        }
+        response.cells[2].last_mut().unwrap()[0] = 0xff;
+        SampleCells::store(&pool, response);
+        let mask =
+            |i: usize| pool.blob_store().get_cell_sidecar(samples[i].0).unwrap().unwrap().mask();
+        assert_eq!(mask(0), kept);
+        assert_eq!(mask(1), kept);
+        assert_eq!(mask(2), kept.union(gained.first(48)));
+        assert_eq!(mask(3), kept.union(gained));
+
+        // A new reply gets a fresh budget.
+        let mut response = reply(&refs[2..3], gained, gained).unwrap();
+        response.cells[0].last_mut().unwrap()[0] = 0xff;
+        SampleCells::store(&pool, response);
+        assert_eq!(mask(2), kept.union(gained.first(63)));
     }
 }
