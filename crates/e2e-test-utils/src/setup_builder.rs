@@ -724,7 +724,7 @@ fn test_node_builder<N: NodeBuilderHelper>(
 /// A `restartable` node keeps what [`NodeTestContext::stop`] needs to stop it and launch it again
 /// with the same arguments. Unless the node `mines` in dev mode, the relaunched node receives a
 /// forkchoice update that restates the forkchoice state it loaded from disk.
-fn launch_node<N: NodeBuilderHelper>(
+pub(crate) fn launch_node<N: NodeBuilderHelper>(
     launch: NodeLauncher<N>,
     args: LaunchArgs<N>,
     restartable: bool,
@@ -805,7 +805,7 @@ async fn restate_forkchoice<N: NodeBuilderHelper>(node: &NodeHelperType<N>) -> e
 /// The datadir is removed when the returned database is dropped.
 ///
 /// [`create_test_rw_db_with_datadir`]: reth_db::test_utils::create_test_rw_db_with_datadir
-pub(crate) fn open_test_database(datadir: &Path) -> eyre::Result<TmpDB> {
+fn open_test_database(datadir: &Path) -> eyre::Result<TmpDB> {
     let path = datadir.join("db");
     let database = init_db(&path, DatabaseArguments::test())
         .wrap_err_with(|| format!("failed to open the database at {}", path.display()))?;

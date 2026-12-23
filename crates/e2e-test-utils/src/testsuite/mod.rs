@@ -407,9 +407,12 @@ where
             action.execute(&mut self.env).await?;
         }
 
-        // explicitly drop the setup to shutdown the nodes
-        // after all actions have completed
-        drop(setup);
+        // Close the databases before the test process exits, which can crash while RocksDB is in
+        // use. The clients in the environment keep them open.
+        drop(self.env);
+        if let Some(setup) = setup {
+            setup.stop().await?;
+        }
 
         Ok(())
     }

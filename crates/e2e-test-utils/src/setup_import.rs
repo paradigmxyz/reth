@@ -2,7 +2,7 @@
 
 use crate::{
     eth_payload_attributes,
-    setup_builder::{launch_test_node, open_test_database, test_node_config, LaunchArgs},
+    setup_builder::{launch_node, launch_test_node, test_node_config, LaunchArgs},
     wallet::Wallet,
     NodeHelperType,
 };
@@ -54,9 +54,10 @@ impl std::fmt::Debug for ChainImportResult {
 /// 3. Starts the nodes with the pre-populated database
 /// 4. Returns the running nodes ready for testing
 ///
-/// The import and all nodes share a single [`Runtime::test`] runtime, and the nodes build payloads
-/// with [`eth_payload_attributes`] for the given chain spec. `storage_v2` selects the storage
-/// layout (`--storage.v2`) for both the imported database and the launched nodes.
+/// The imports share a single [`Runtime::test`] runtime. The nodes are restartable, so each runs on
+/// a runtime of its own, and build payloads with [`eth_payload_attributes`] for the given chain
+/// spec. `storage_v2` selects the storage layout (`--storage.v2`) for both the imported database
+/// and the launched nodes.
 ///
 /// Note: This function is currently specific to `EthereumNode` because the import process
 /// uses Ethereum-specific consensus and block format. It can be made generic in the future
@@ -109,21 +110,21 @@ pub async fn setup_engine_with_chain_import(
         // Now launch the node with the pre-populated datadir.
         debug!(target: "e2e::import", "Launching node with datadir: {:?}", datadir);
 
-        let database = open_test_database(&datadir)?;
-        let node = launch_test_node(
+        let node = launch_node(
+            Arc::new(|args, database| Box::pin(launch_test_node(args, database, PipelineBackfill))),
             LaunchArgs {
                 idx,
                 node_factory: Arc::new(|_| EthereumNode::default()),
                 node_builder_modifiers: Vec::new(),
                 node_config,
-                runtime: Some(runtime.clone()),
+                runtime: None,
                 tree_config: tree_config.clone(),
                 datadir,
                 attributes_generator: attributes_generator.clone(),
                 dev_payload_attributes: None,
             },
-            database,
-            PipelineBackfill,
+            true,
+            false,
         )
         .instrument(span)
         .await?;
