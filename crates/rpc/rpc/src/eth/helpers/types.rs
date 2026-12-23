@@ -13,19 +13,28 @@ pub type EthRpcConverter<ChainSpec> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Transaction, TxLegacy, TxType};
+    use alloy_consensus::{Header, Transaction, TxLegacy, TxType};
+    use alloy_network::TransactionBuilder;
     use alloy_primitives::{Address, Log, Signature, B256, U256};
     use alloy_rpc_types_eth::{BlockTransactionsKind, TransactionRequest};
-    use evm2::{evm::EmptyDB, interpreter::InstrStop, BaseEvmTypes, TxResult};
+    use evm2::{
+        evm::EmptyDB,
+        interpreter::{op, InstrStop},
+        BaseEvmTypes, Inspector, TxResult,
+    };
+    use evm2_inspectors::transfer::TransferInspector;
     use reth_chainspec::MAINNET;
     use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
+    use reth_evm::{execute::BlockBuilder, ConfigureEvm, NextBlockEnvAttributes};
     use reth_evm_ethereum::EthEvmEnv;
-    use reth_primitives_traits::RecoveredBlock;
+    use reth_primitives_traits::{RecoveredBlock, SealedHeader};
     use reth_rpc_convert::RpcConvert;
+    use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
     use reth_rpc_eth_types::{
-        simulate::{build_simulated_block, resolve_transaction},
+        simulate::{build_simulated_block, execute_transactions, resolve_transaction},
         EthApiError,
     };
+    use reth_storage_api::noop::NoopProvider;
 
     #[test]
     fn test_resolve_transaction_empty_request() {
@@ -240,5 +249,34 @@ mod tests {
                 (true, false, vec![4]),
             ]
         );
+    }
+
+    // On chains with atomic batches the transfer tracer can hold logs that the EVM rolled back.
+    #[reth_concurrency::test]
+    fn test_failed_call_ignores_tracer_logs() {
+        let evm_config = EthEvmConfig::new(MAINNET.clone());
+        let parent =
+            SealedHeader::seal_slow(Header { gas_limit: 30_000_000, ..Default::default() });
+        let attributes = NextBlockEnvAttributes::build_pending_env(&parent, None);
+        let mut builder =
+            evm_config.builder_for_next_block(EmptyDB::default(), &parent, attributes).unwrap();
+        let mut inspector = TransferInspector::new(false).with_logs(true);
+        Inspector::<BaseEvmTypes>::log(&mut inspector, &Log::default(), builder.evm_mut());
+        builder.evm_mut().set_inspector(inspector);
+
+        let (_, results) = execute_transactions(
+            builder,
+            NoopProvider::default(),
+            vec![TransactionRequest::default().gas_price(0).with_deploy_code([op::INVALID])],
+            &mut None,
+            1,
+            None,
+            &EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone())),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+
+        assert!(!results[0].status);
+        assert_eq!(results[0].logs, []);
     }
 }

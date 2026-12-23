@@ -434,13 +434,15 @@ where
         })?;
 
         // The transfer tracer keeps the transaction's logs, with the synthetic transfer logs
-        // among them, outside the EVM's own logs.
+        // among them, outside the EVM's own logs. It misses the rollback of a failed batch, so a
+        // failed transaction keeps the EVM's logs.
         // SAFETY: `TransferInspector` has no lifetime parameters.
         if let Some(logs) = unsafe {
             builder
                 .evm_mut()
                 .with_inspector(|inspector: &mut TransferInspector| inspector.take_logs())
-        } && let Some(result) = results.last_mut()
+        } && let Some(result) = results.last_mut() &&
+            result.status
         {
             result.logs = logs;
         }
