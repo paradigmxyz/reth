@@ -89,10 +89,13 @@ async fn test_already_connected() {
     let [peer0, peer1, peer2] = net.peers_array();
 
     let mut listener0 = peer0.event_stream();
+    let mut listener1 = peer1.event_stream();
     let mut listener2 = peer2.event_stream();
 
     peer0.add_peer(peer1);
+    // Each side reports the session on its own, and both are counted below.
     assert_eq!(listener0.next_session_established().await, Some(*peer1.peer_id()));
+    assert_eq!(listener1.next_session_established().await, Some(*peer0.peer_id()));
 
     peer2.add_peer(peer0);
     assert_eq!(listener2.next_session_established().await, Some(*peer0.peer_id()));
