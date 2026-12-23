@@ -577,14 +577,16 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         None
     }
 
-    /// Called on a `snap/2` response from a peer.
+    /// Called on a `snap/2` response from a peer, which may answer its requests in any order.
+    ///
+    /// `index` is the place of the answered request among the peer's active ones, oldest first.
     pub(crate) fn on_snap_response(
         &mut self,
         peer_id: PeerId,
+        index: usize,
         res: RequestResult<SnapResponse>,
     ) -> Option<BlockResponseOutcome> {
-        // NetworkState delivers this peer's receivers in request order, including errors.
-        let resp = self.snap_requests.pop_oldest(peer_id)?;
+        let resp = self.snap_requests.remove(peer_id, index)?;
         // Unavailable data and short partial pages are valid answers, but another peer should serve
         // next. Missing BAL entries can also block ordered catch-up despite later lists.
         let is_failure = res.as_ref().map_or(true, |response| response.is_missing_data());
@@ -831,14 +833,14 @@ impl SnapRequests {
             }
     }
 
-    // Removes and returns the peer's oldest active request.
-    fn pop_oldest(&mut self, peer_id: PeerId) -> Option<InflightSnapRequest> {
+    // Removes and returns the peer's active request at `index`.
+    fn remove(&mut self, peer_id: PeerId, index: usize) -> Option<InflightSnapRequest> {
         let requests = self.inflight.get_mut(&peer_id)?;
-        let oldest = requests.pop_front();
+        let request = requests.remove(index);
         if requests.is_empty() {
             self.inflight.remove(&peer_id);
         }
-        oldest
+        request
     }
 
     // Records whether the peer's request sent at `sent` failed, see `update_flag`.
@@ -2556,7 +2558,7 @@ mod tests {
         );
         fetcher.peers.get_mut(&peer_id).unwrap().state = PeerState::GetSnap;
 
-        let outcome = fetcher.on_snap_response(peer_id, Ok(resp));
+        let outcome = fetcher.on_snap_response(peer_id, 0, Ok(resp));
 
         assert!(matches!(outcome, Some(BlockResponseOutcome::Request(pid, _)) if pid == peer_id));
         assert!(rx.try_recv().is_ok());
@@ -2698,13 +2700,13 @@ mod tests {
                 priority: Priority::Normal,
             });
 
-            assert_eq!(fetcher.on_snap_response(fast, Ok(response.clone())), None);
+            assert_eq!(fetcher.on_snap_response(fast, 0, Ok(response.clone())), None);
             assert_eq!(rx.await.unwrap().unwrap().1, response);
             let code = SnapResponse::ByteCodes(ByteCodesMessage {
                 request_id: 3,
                 codes: vec![Bytes::from_static(&[0xc0])],
             });
-            assert_eq!(fetcher.on_snap_response(fast, Ok(code.clone())), None);
+            assert_eq!(fetcher.on_snap_response(fast, 0, Ok(code.clone())), None);
             assert_eq!(code_rx.await.unwrap().unwrap().1, code);
             assert!(fetcher.snap_requests.failures.contains_key(&fast));
             assert_eq!(
@@ -2726,7 +2728,7 @@ mod tests {
             });
             let retry = DownloadRequest::GetSnap { request, response, priority: Priority::Normal };
             fetcher.prepare_block_request(fast, retry);
-            assert_eq!(fetcher.on_snap_response(fast, Ok(code)), None);
+            assert_eq!(fetcher.on_snap_response(fast, 0, Ok(code)), None);
             assert_eq!(fetcher.peers[&fast].last_bad_response, None);
             assert!(!fetcher.snap_requests.failures.contains_key(&fast));
         }
@@ -2769,7 +2771,7 @@ mod tests {
             codes: vec![Bytes::from_static(&[1])],
         });
         assert!(matches!(
-            fetcher.on_snap_response(busy, Ok(served)),
+            fetcher.on_snap_response(busy, 0, Ok(served)),
             Some(BlockResponseOutcome::Request(peer_id, BlockRequest::GetSnap(_)))
                 if peer_id == busy
         ));
@@ -2826,7 +2828,7 @@ mod tests {
 
             match case {
                 "failed" => {
-                    let outcome = fetcher.on_snap_response(busy, Err(RequestError::Timeout));
+                    let outcome = fetcher.on_snap_response(busy, 0, Err(RequestError::Timeout));
                     assert_eq!(outcome, None);
                 }
                 "failed before" => {
@@ -2993,7 +2995,7 @@ mod tests {
             );
             fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
 
-            fetcher.on_snap_response(fast, Ok(response.clone()));
+            fetcher.on_snap_response(fast, 0, Ok(response.clone()));
 
             assert_eq!(rx.await.unwrap().unwrap().1, response);
             let expected = if yields { other } else { fast };
@@ -3116,7 +3118,7 @@ mod tests {
                 request_id: id,
                 codes: vec![Bytes::from_static(&[0xc0])],
             });
-            let outcome = fetcher.on_snap_response(peer, Ok(response.clone()));
+            let outcome = fetcher.on_snap_response(peer, 0, Ok(response.clone()));
             if id == 1 {
                 assert!(
                     matches!(outcome, Some(BlockResponseOutcome::Request(pid, _)) if pid == peer)
@@ -3242,7 +3244,7 @@ mod tests {
             accounts: vec![],
             proof: vec![Bytes::from_static(&[0xc0])],
         });
-        let outcome = fetcher.on_snap_response(peer, Ok(range.clone()));
+        let outcome = fetcher.on_snap_response(peer, 0, Ok(range.clone()));
         assert!(matches!(
             outcome,
             Some(BlockResponseOutcome::Request(_, BlockRequest::GetSnap(request)))
@@ -3308,11 +3310,11 @@ mod tests {
 
         // The queued headers need the peer idle, so it takes no more code requests.
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), None);
-        assert!(fetcher.on_snap_response(peer, codes(1)).is_none());
+        assert!(fetcher.on_snap_response(peer, 0, codes(1)).is_none());
 
         // Once its last code request is answered, the headers go next.
         assert!(matches!(
-            fetcher.on_snap_response(peer, codes(2)),
+            fetcher.on_snap_response(peer, 0, codes(2)),
             Some(BlockResponseOutcome::Request(_, BlockRequest::GetBlockHeaders(_)))
         ));
     }

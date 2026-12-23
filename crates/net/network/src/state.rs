@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize},
         Arc,
     },
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
 };
 use tokio::sync::oneshot;
 use tracing::{debug, trace};
@@ -401,8 +401,8 @@ impl<N: NetworkPrimitives> NetworkState<N> {
 
     /// Sends The message to the peer's session and queues in a response.
     ///
-    /// The fetcher bounds concurrent requests. Receivers are retained in request order so even
-    /// out-of-order Snap replies or errors are delivered to the matching caller.
+    /// The fetcher bounds concurrent requests and tracks a peer's snap requests in the same order
+    /// as the receivers kept here, so a reply is matched to its caller by its place among them.
     fn handle_block_request(&mut self, peer_id: PeerId, request: BlockRequest) {
         if let Some(ref mut peer) = self.active_peers.get_mut(&peer_id) {
             let (request, response) = match request {
@@ -482,7 +482,9 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     /// Delegates the response result to the fetcher which may return an outcome specific
     /// instruction that needs to be handled in [`Self::on_block_response_outcome`]. This could be
     /// a follow-up request or an instruction to slash the peer's reputation.
-    fn on_eth_response(&mut self, peer: PeerId, resp: PeerResponseResult<N>) {
+    ///
+    /// `index` is the one returned by [`ActivePeer::poll_response`].
+    fn on_eth_response(&mut self, peer: PeerId, index: usize, resp: PeerResponseResult<N>) {
         let outcome = match resp {
             PeerResponseResult::BlockHeaders(res) => {
                 self.state_fetcher.on_block_headers_response(peer, res)
@@ -514,7 +516,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             PeerResponseResult::BlockAccessLists(res) => {
                 self.state_fetcher.on_block_access_lists_response(peer, res)
             }
-            PeerResponseResult::Snap(res) => self.state_fetcher.on_snap_response(peer, res),
+            PeerResponseResult::Snap(res) => self.state_fetcher.on_snap_response(peer, index, res),
             _ => None,
         };
 
@@ -559,42 +561,21 @@ impl<N: NetworkPrimitives> NetworkState<N> {
 
                 // poll all connected peers for responses
                 for (id, peer) in &mut self.active_peers {
-                    let Some(mut response) = peer
-                        .pending_response
-                        .take()
-                        .or_else(|| peer.pending_snap_responses.pop_front())
-                    else {
-                        continue
-                    };
-                    let snap = matches!(&response, PeerResponse::Snap { .. });
-                    match response.poll(cx) {
-                        Poll::Ready(res) => {
-                            // check if the error is due to a closed channel to the session
-                            if res.err().is_some_and(|err| err.is_channel_closed()) {
-                                debug!(
-                                    target: "net",
-                                    ?id,
-                                    "Request canceled, response channel from session closed."
-                                );
-                                // if the channel is closed, this means the peer session is also
-                                // closed, in which case we can invoke the
-                                // [Self::on_closed_session]
-                                // immediately, preventing followup requests and propagate the
-                                // connection dropped error
-                                closed_sessions.push(*id);
-                            } else {
-                                received_responses.push((*id, res));
-                            }
-                        }
-                        Poll::Pending => {
-                            // not ready yet, store again.
-                            if snap {
-                                peer.pending_snap_responses.push_front(response);
-                            } else {
-                                peer.pending_response = Some(response);
-                            }
-                        }
-                    };
+                    let Poll::Ready((index, res)) = peer.poll_response(cx) else { continue };
+                    // check if the error is due to a closed channel to the session
+                    if res.err().is_some_and(|err| err.is_channel_closed()) {
+                        debug!(
+                            target: "net",
+                            ?id,
+                            "Request canceled, response channel from session closed."
+                        );
+                        // if the channel is closed, this means the peer session is also closed, in
+                        // which case we can invoke the [Self::on_closed_session] immediately,
+                        // preventing followup requests and propagate the connection dropped error
+                        closed_sessions.push(*id);
+                    } else {
+                        received_responses.push((*id, index, res));
+                    }
                 }
 
                 responded |= !closed_sessions.is_empty() || !received_responses.is_empty();
@@ -607,8 +588,8 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                     break;
                 }
 
-                for (peer_id, resp) in received_responses {
-                    self.on_eth_response(peer_id, resp);
+                for (peer_id, index, resp) in received_responses {
+                    self.on_eth_response(peer_id, index, resp);
                 }
             }
 
@@ -644,6 +625,27 @@ pub(crate) struct ActivePeer<N: NetworkPrimitives> {
     pub(crate) pending_snap_responses: VecDeque<PeerResponse<N>>,
     /// Blocks we know the peer has.
     pub(crate) blocks: LruCache<B256>,
+}
+
+impl<N: NetworkPrimitives> ActivePeer<N> {
+    /// Returns the next finished response, removing its receiver.
+    ///
+    /// Snap requests may finish in any order, so the response comes with its place among the
+    /// pending ones, oldest first. It is 0 for eth requests, which are sent one at a time.
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<(usize, PeerResponseResult<N>)> {
+        if let Some(response) = &mut self.pending_response {
+            let res = ready!(response.poll(cx));
+            self.pending_response = None;
+            return Poll::Ready((0, res))
+        }
+        for (index, response) in self.pending_snap_responses.iter_mut().enumerate() {
+            if let Poll::Ready(res) = response.poll(cx) {
+                self.pending_snap_responses.remove(index);
+                return Poll::Ready((index, res))
+            }
+        }
+        Poll::Pending
+    }
 }
 
 /// Everything [`NetworkState::on_session_activated`] needs to register a newly established
@@ -718,6 +720,7 @@ mod tests {
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
+    use futures::FutureExt;
     use reth_eth_wire::{
         snap::{ByteCodesMessage, GetAccountRangeMessage, GetByteCodesMessage},
         BlockBodies, Capabilities, Capability, EthNetworkPrimitives, EthVersion,
@@ -859,31 +862,25 @@ mod tests {
             };
             replies.push((request.request_id(), response));
         }
-        // Later replies arrive first. The first request times out instead of supplying an ID.
-        // NetworkState retains each receiver and delivers them in request order to the fetcher.
-        for (id, response) in replies.into_iter().rev() {
-            let result = if id == 1 {
-                Err(RequestError::Timeout)
-            } else {
-                Ok(SnapResponse::ByteCodes(ByteCodesMessage {
-                    request_id: id,
-                    codes: vec![alloy_primitives::Bytes::from_static(&[0xc0])],
-                }))
+        // Later replies arrive first, and reach their callers while the first is still pending.
+        for expected in (2..=4).rev() {
+            let (id, response) = replies.pop().unwrap();
+            assert_eq!(id, expected);
+            let codes = ByteCodesMessage {
+                request_id: id,
+                codes: vec![alloy_primitives::Bytes::from_static(&[0xc0])],
             };
-            response.send(result).unwrap();
+            response.send(Ok(SnapResponse::ByteCodes(codes.clone()))).unwrap();
+            assert!(state.poll(&mut cx).is_pending());
+            let reply = responses.pop().unwrap().now_or_never().unwrap().unwrap().1;
+            assert_eq!(reply, SnapResponse::ByteCodes(codes));
         }
+        assert_eq!(state.active_peers[&peer].pending_snap_responses.len(), 1);
+
+        // The first request times out instead of supplying an ID.
+        replies.pop().unwrap().1.send(Err(RequestError::Timeout)).unwrap();
         assert!(state.poll(&mut cx).is_pending());
-        for (index, response) in responses.into_iter().enumerate() {
-            let result = response.await;
-            if index == 0 {
-                assert_eq!(result.unwrap_err(), RequestError::Timeout);
-            } else {
-                let SnapResponse::ByteCodes(codes) = result.unwrap().1 else {
-                    panic!("expected byte codes")
-                };
-                assert_eq!(codes.request_id, index as u64 + 1);
-            }
-        }
+        assert_eq!(responses.pop().unwrap().await.unwrap_err(), RequestError::Timeout);
         assert!(state.active_peers[&peer].pending_snap_responses.is_empty());
     }
 
