@@ -30,7 +30,7 @@ use tracing::{debug, info};
 pub const DEFAULT_RANGES_PER_CHECK: usize = 64;
 
 // Passes run again at once after a peer lacked the pivot state, before the run waits. The fetcher
-// prefers another peer for each, but only among idle ones.
+// prefers another peer for each, and waits for a busy one if every idle peer lacked state too.
 const UNAVAILABLE_RETRIES: usize = 2;
 
 /// Drives snap synchronization until its downloaded state is ready for the trie rebuild.
