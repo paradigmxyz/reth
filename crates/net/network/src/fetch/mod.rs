@@ -325,7 +325,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 }
             }
 
-            // The queued requests were just tried, so only new ones are worth another round.
+            // Only new requests are worth another round, the rest wait for the next poll.
             if !received {
                 return Poll::Pending
             }
