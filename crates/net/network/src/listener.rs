@@ -1,13 +1,18 @@
 //! Contains connection-oriented interfaces.
 
-use futures::{ready, Stream, StreamExt};
+use futures::{ready, FutureExt, Stream, StreamExt};
+use reth_concurrency::_async::time::{sleep, Sleep};
 use std::{
     io,
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
+
+/// How long the listener waits before it accepts again after a persistent accept error.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// A tcp connection listener.
 ///
@@ -19,6 +24,11 @@ pub struct ConnectionListener {
     local_address: SocketAddr,
     /// The active tcp listener for incoming connections.
     incoming: TcpListenerStream,
+    /// Set after a persistent accept error, such as running out of file descriptors.
+    ///
+    /// Such an error comes back on every accept, so the listener waits for this timer before it
+    /// accepts again. Otherwise the task that polls the listener would spin.
+    accept_backoff: Option<Pin<Box<Sleep>>>,
 }
 
 impl ConnectionListener {
@@ -31,12 +41,20 @@ impl ConnectionListener {
 
     /// Creates a new connection listener stream.
     pub(crate) const fn new(listener: TcpListener, local_address: SocketAddr) -> Self {
-        Self { local_address, incoming: TcpListenerStream { inner: listener } }
+        Self {
+            local_address,
+            incoming: TcpListenerStream { inner: listener },
+            accept_backoff: None,
+        }
     }
 
     /// Polls the type to make progress.
     pub fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ListenerEvent> {
         let this = self.get_mut();
+        if let Some(backoff) = &mut this.accept_backoff {
+            ready!(backoff.poll_unpin(cx));
+            this.accept_backoff = None;
+        }
         match ready!(this.incoming.poll_next_unpin(cx)) {
             Some(Ok((stream, remote_addr))) => {
                 if let Err(err) = stream.set_nodelay(true) {
@@ -44,11 +62,28 @@ impl ConnectionListener {
                 }
                 Poll::Ready(ListenerEvent::Incoming { stream, remote_addr })
             }
-            Some(Err(err)) => Poll::Ready(ListenerEvent::Error(err)),
+            Some(Err(err)) => {
+                this.on_accept_error(&err);
+                Poll::Ready(ListenerEvent::Error(err))
+            }
             None => {
                 Poll::Ready(ListenerEvent::ListenerClosed { local_address: this.local_address })
             }
         }
+    }
+
+    /// Starts the accept backoff if `err` does not concern only the connection being accepted.
+    fn on_accept_error(&mut self, err: &io::Error) {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused |
+                io::ErrorKind::ConnectionAborted |
+                io::ErrorKind::ConnectionReset
+        ) {
+            return
+        }
+        tracing::warn!(target: "net", %err, "Failed to accept TCP connection, retrying after backoff");
+        self.accept_backoff = Some(Box::pin(sleep(ACCEPT_ERROR_BACKOFF)));
     }
 
     /// Returns the socket address this listener listens on.
@@ -102,6 +137,7 @@ impl Stream for TcpListenerStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_concurrency::_async::time;
     use std::{
         future::poll_fn,
         net::{Ipv4Addr, SocketAddrV4},
@@ -127,5 +163,45 @@ mod tests {
         });
 
         let _ = TcpStream::connect(local_addr).await.unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn test_accept_error_backoff() {
+        let mut listener =
+            ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let _client = TcpStream::connect(listener.local_address()).await.unwrap();
+        time::pause();
+
+        // A persistent error, such as EMFILE, pauses accepting even with a pending connection.
+        listener.on_accept_error(&io::Error::other("too many open files"));
+        let mut listener = pin!(listener);
+        assert!(poll_fn(|cx| Poll::Ready(listener.as_mut().poll(cx))).await.is_pending());
+
+        time::advance(ACCEPT_ERROR_BACKOFF - Duration::from_millis(1)).await;
+        assert!(poll_fn(|cx| Poll::Ready(listener.as_mut().poll(cx))).await.is_pending());
+
+        time::advance(Duration::from_millis(1)).await;
+        match poll_fn(|cx| listener.as_mut().poll(cx)).await {
+            ListenerEvent::Incoming { .. } => {}
+            _ => panic!("unexpected event"),
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_connection_error_no_backoff() {
+        let mut listener =
+            ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            listener.on_accept_error(&io::Error::from(kind));
+            assert!(listener.accept_backoff.is_none());
+        }
     }
 }
