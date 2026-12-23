@@ -13,19 +13,76 @@ pub type EthRpcConverter<ChainSpec> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Transaction, TxLegacy, TxType};
-    use alloy_primitives::{Address, Log, Signature, B256, U256};
+    use alloy_consensus::{Header, Transaction, TxLegacy, TxType};
+    use alloy_primitives::{Address, Bytes, Log, Signature, B256, U256};
     use alloy_rpc_types_eth::{BlockTransactionsKind, TransactionRequest};
-    use evm2::{evm::EmptyDB, interpreter::InstrStop, BaseEvmTypes, TxResult};
+    use evm2::{
+        ethereum::TxEnvelope,
+        evm::{AccountInfo, EmptyDB, InMemoryDB},
+        interpreter::{Host, InstrStop, Message},
+        registry::{handler, HandlerResult, TxRegistry, TxRequest},
+        BaseEvmTypes, SpecId, TxResult,
+    };
+    use evm2_inspectors::transfer::{TransferInspector, TRANSFER_LOG_EMITTER};
     use reth_chainspec::MAINNET;
     use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
-    use reth_evm_ethereum::EthEvmEnv;
-    use reth_primitives_traits::RecoveredBlock;
+    use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
+    use reth_evm_ethereum::{factory::EvmFactory, EthEvmEnv};
+    use reth_primitives_traits::{RecoveredBlock, SealedHeader};
     use reth_rpc_convert::RpcConvert;
     use reth_rpc_eth_types::{
-        simulate::{build_simulated_block, resolve_transaction},
+        simulate::{build_simulated_block, execute_transactions, resolve_transaction},
         EthApiError,
     };
+    use reth_storage_api::noop::NoopProvider;
+
+    const FEE_TOKEN: Address = Address::repeat_byte(0xfe);
+
+    // Runs every legacy transaction as an atomic batch.
+    #[derive(Debug, Clone)]
+    struct BatchEvmFactory;
+
+    impl EvmFactory for BatchEvmFactory {
+        type Types = BaseEvmTypes;
+        type SpecId = SpecId;
+
+        fn spec_id(&self, spec: SpecId) -> SpecId {
+            spec
+        }
+
+        fn tx_registry(&self, _spec: SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
+            TxRegistry::new().with_handler(
+                0,
+                TxEnvelope::as_legacy,
+                handler(|_: &mut TxRequest<'_, '_, _, _>| Ok(()), execute_batch),
+            )
+        }
+    }
+
+    // Logs a fee, then sends 1 wei twice and rolls both transfers back if one fails.
+    fn execute_batch(
+        req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
+        _prepared: (),
+    ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+        let host = req.host;
+        host.log(Log::new_unchecked(FEE_TOKEN, vec![], Bytes::new()));
+        let checkpoint = host.state().checkpoint();
+        for _ in 0..2 {
+            let mut message = Message::<BaseEvmTypes> {
+                caller: req.tx.signer(),
+                destination: Address::with_last_byte(0xaa),
+                value: U256::ONE,
+                ..Default::default()
+            };
+            let result = host.execute_message(&mut message)?;
+            if !result.is_success() {
+                let features = host.version().features;
+                host.state_mut().rollback(checkpoint, features);
+                return Ok(TxResult::<BaseEvmTypes> { stop: result.stop, ..Default::default() })
+            }
+        }
+        Ok(TxResult::<BaseEvmTypes> { status: true, ..Default::default() })
+    }
 
     #[test]
     fn test_resolve_transaction_empty_request() {
@@ -240,5 +297,58 @@ mod tests {
                 (true, false, vec![4]),
             ]
         );
+    }
+
+    // The transfer tracer keeps the logs of a batch's succeeded calls when a later call fails.
+    #[reth_concurrency::test]
+    fn test_traced_failed_batch_keeps_receipt_logs() {
+        let sender = Address::with_last_byte(1);
+        let converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
+        let evm_config = EthEvmConfig::new_with_evm_factory(MAINNET.clone(), BatchEvmFactory);
+        let parent = SealedHeader::seal_slow(Header::default());
+        let attributes = NextBlockEnvAttributes {
+            timestamp: 1,
+            suggested_fee_recipient: Address::ZERO,
+            prev_randao: B256::ZERO,
+            gas_limit: 30_000_000,
+            parent_beacon_block_root: None,
+            withdrawals: None,
+            extra_data: Bytes::new(),
+            slot_number: None,
+        };
+
+        // With a balance of 1 wei the second transfer of the batch fails.
+        for (balance, status, emitters) in [
+            (2, true, vec![FEE_TOKEN, TRANSFER_LOG_EMITTER, TRANSFER_LOG_EMITTER]),
+            (1, false, vec![FEE_TOKEN]),
+        ] {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &sender,
+                AccountInfo { balance: U256::from(balance), ..Default::default() },
+            );
+            let evm_env = evm_config.next_evm_env(&parent, &attributes).unwrap();
+            let ctx = evm_config.context_for_next_block(&parent, attributes.clone()).unwrap();
+            let mut evm = evm_config.evm_with_env(db, evm_env.clone());
+            evm.set_inspector(TransferInspector::new(false).with_logs(true));
+
+            let (outcome, results) = execute_transactions(
+                evm_config.create_block_builder(evm, evm_env, &parent, ctx),
+                NoopProvider::default(),
+                vec![TransactionRequest::default().from(sender).to(sender).gas_price(0).nonce(0)],
+                &mut None,
+                1,
+                None,
+                &converter,
+                |_, _| Ok(None),
+            )
+            .unwrap();
+
+            assert_eq!(results[0].status, status);
+            assert_eq!(results[0].logs.iter().map(|log| log.address).collect::<Vec<_>>(), emitters);
+            // Receipts never include the synthetic transfer logs.
+            let receipt_logs = &outcome.execution_result.receipts[0].logs;
+            assert_eq!(receipt_logs.iter().map(|log| log.address).collect::<Vec<_>>(), [FEE_TOKEN]);
+        }
     }
 }
