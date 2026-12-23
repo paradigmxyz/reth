@@ -316,7 +316,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 }
             }
 
-            // Only a new request can have an idle peer now.
+            // The queued requests were just tried, so only new ones are worth another round.
             if !received {
                 return Poll::Pending
             }
