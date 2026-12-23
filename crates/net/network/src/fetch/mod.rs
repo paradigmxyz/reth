@@ -393,20 +393,20 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// Returns the first non-canceled queued request the peer can serve.
     ///
     /// This is an immediate scheduling shortcut after a successful response. It skips queued
-    /// requests whose hard requirements do not match this peer, leaving them for the regular peer
-    /// selection path.
+    /// requests whose hard requirements do not match this peer and held `snap/2` requests, leaving
+    /// them for the regular peer selection path.
     ///
     /// Caution: this expects that the peer is _not_ closed.
     fn followup_request(&mut self, peer_id: PeerId) -> Option<BlockResponseOutcome> {
-        let peer = self.peers.get_mut(&peer_id)?;
-        let req_idx = self
-            .queued_requests
-            .iter()
-            .position(|req| !req.is_canceled() && peer.satisfies(&req.best_peer_requirements()))?;
+        let peer = self.peers.get(&peer_id)?;
+        let hold_snap = self.awaits_busy_snap_peer();
+        let req_idx = self.queued_requests.iter().position(|req| {
+            !req.is_canceled() &&
+                !(hold_snap && req.is_snap()) &&
+                peer.satisfies(&req.best_peer_requirements())
+        })?;
         let req = self.queued_requests.remove(req_idx).expect("valid request index");
-
-        peer.state = req.peer_state();
-        let req = self.prepare_inflight_block_request(peer_id, req);
+        let req = self.prepare_block_request(peer_id, req);
         Some(BlockResponseOutcome::Request(peer_id, req))
     }
 
@@ -2541,7 +2541,9 @@ mod tests {
                     request: BlockRequest::GetBlockBodies(_),
                 }) if peer_id == failed
             ));
-            fetcher.peers.get_mut(&failed).unwrap().state = PeerState::Idle;
+            // Serving them doesn't make it take the held request.
+            let bodies = Ok(vec![Default::default()]);
+            assert_eq!(fetcher.on_block_bodies_response(failed, bodies), None);
         }
         assert!(fetcher.poll(&mut cx).is_pending());
 
