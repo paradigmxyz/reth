@@ -413,6 +413,8 @@ type StopNodes = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send + Syn
 // Stops `nodes` one after the other, waiting until the database of each is closed.
 async fn stop_nodes<N: NodeBuilderHelper>(nodes: Vec<NodeHelperType<N>>) -> Result<()> {
     for node in nodes {
+        // Otherwise a backfill in flight can end the engine loop before it sees the shutdown.
+        node.shutdown_engine().await?;
         node.stop().await?;
     }
     Ok(())
