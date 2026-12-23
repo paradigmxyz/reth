@@ -21,6 +21,7 @@ mod rpc_gas_cap;
 mod selfdestruct;
 mod simulate;
 mod snap;
+mod trie_keys;
 mod utils;
 mod witness;
 

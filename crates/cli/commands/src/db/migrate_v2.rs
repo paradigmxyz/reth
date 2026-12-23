@@ -94,7 +94,10 @@ impl Command {
 
         // === Phase 4: Clear trie tables and flip metadata to v2 ===
         info!(target: "reth::cli", "Writing StorageSettings v2 metadata");
-        Self::write_v2_settings(&provider_factory)?;
+        Self::write_v2_settings(
+            &provider_factory,
+            current_settings.is_some_and(|s| s.memcmp_trie_keys),
+        )?;
         info!(target: "reth::cli", "Storage settings updated to v2");
 
         // === Phase 5: Clear migrated and recomputable MDBX tables ===
@@ -369,7 +372,11 @@ impl Command {
 
     // Clears the trie tables, resets the Merkle checkpoints and writes v2 settings in one
     // transaction, so readers never decode legacy trie keys and `MerkleExecute` rebuilds the tries.
-    fn write_v2_settings<N: ProviderNodeTypes>(factory: &ProviderFactory<N>) -> eyre::Result<()> {
+    // A memcmp trie key opt-in is kept, so the rebuilt tries use memcmp keys.
+    fn write_v2_settings<N: ProviderNodeTypes>(
+        factory: &ProviderFactory<N>,
+        memcmp_trie_keys: bool,
+    ) -> eyre::Result<()> {
         let provider_rw = factory.database_provider_rw()?;
         provider_rw.tx_ref().clear::<tables::AccountsTrie>()?;
         provider_rw.tx_ref().clear::<tables::StoragesTrie>()?;
@@ -377,7 +384,9 @@ impl Command {
             provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(0))?;
         }
         provider_rw.save_stage_checkpoint_progress(StageId::MerkleExecute, vec![])?;
-        provider_rw.write_storage_settings(StorageSettings::v2())?;
+        provider_rw.write_storage_settings(
+            StorageSettings::v2().with_memcmp_trie_keys(memcmp_trie_keys),
+        )?;
         provider_rw.commit()?;
         Ok(())
     }
@@ -627,10 +636,13 @@ mod tests {
         provider_rw.save_stage_checkpoint_progress(StageId::MerkleExecute, vec![1]).unwrap();
         provider_rw.commit().unwrap();
 
-        Command::write_v2_settings(&factory).unwrap();
+        Command::write_v2_settings(&factory, true).unwrap();
 
         let provider = factory.provider().unwrap();
-        assert!(provider.storage_settings().unwrap().is_some_and(|s| s.is_v2()));
+        assert_eq!(
+            provider.storage_settings().unwrap(),
+            Some(StorageSettings::v2().with_memcmp_trie_keys(true))
+        );
         assert_eq!(provider.tx_ref().entries::<tables::AccountsTrie>().unwrap(), 0);
         assert_eq!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap(), 0);
         for stage in [StageId::MerkleExecute, StageId::MerkleUnwind] {
