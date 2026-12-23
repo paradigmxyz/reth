@@ -246,9 +246,14 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         awaits
     }
 
+    /// Returns whether queued `snap/2` requests exist and have to wait for a busy peer.
+    fn holds_snap_requests(&self) -> bool {
+        self.queued_requests.iter().any(|req| req.is_snap()) && self.awaits_busy_snap_peer()
+    }
+
     /// Returns the next action to return
     fn poll_action(&mut self) -> PollAction {
-        let hold_snap = !self.queued_requests.is_empty() && self.awaits_busy_snap_peer();
+        let hold_snap = self.holds_snap_requests();
         let Some(request) = std::iter::from_fn(|| {
             // Requests waiting for a busy peer keep their place without blocking those behind.
             let next = self
@@ -405,7 +410,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// Caution: this expects that the peer is _not_ closed.
     fn followup_request(&mut self, peer_id: PeerId) -> Option<BlockResponseOutcome> {
         let peer = self.peers.get(&peer_id)?;
-        let hold_snap = self.awaits_busy_snap_peer();
+        let hold_snap = self.holds_snap_requests();
         let req_idx = self.queued_requests.iter().position(|req| {
             !req.is_canceled() &&
                 !(hold_snap && req.is_snap()) &&
