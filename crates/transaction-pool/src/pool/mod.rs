@@ -231,15 +231,13 @@ where
     pub fn set_block_info(&self, info: BlockInfo) {
         let outcome = {
             let mut pool = self.pool.write();
-            let mut discarded = Vec::new();
-            if pool.block_info().last_seen_block_hash != info.last_seen_block_hash {
+            let discarded = if pool.block_info().last_seen_block_hash == info.last_seen_block_hash {
+                Vec::new()
+            } else {
                 let hashes = pool.frame_transaction_hashes();
-                let mut queue = self.frame_revalidation.lock();
-                for tx in pool.remove_transactions(hashes) {
-                    discarded.extend(queue.insert(tx));
-                }
-                discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
-            }
+                let withdrawn = pool.remove_transactions(hashes);
+                self.frame_revalidation.lock().withdraw(withdrawn, self.frame_revalidation_limit())
+            };
             let mut outcome = pool.set_block_info(info);
             outcome.discarded.extend(discarded);
             outcome
@@ -639,19 +637,16 @@ where
                 full_revalidation,
             );
             let mut queue = self.frame_revalidation.lock();
-            let mut discarded = Vec::new();
             for hash in &mined_transactions {
                 queue.cancel(hash);
             }
+            let mut withdrawn = Vec::new();
             if !affected.is_empty() {
                 let mined = mined_transactions.iter().copied().collect::<B256Set>();
-                for tx in pool.remove_transactions(affected) {
-                    if !mined.contains(tx.hash()) {
-                        discarded.extend(queue.insert(tx));
-                    }
-                }
+                withdrawn = pool.remove_transactions(affected);
+                withdrawn.retain(|tx| !mined.contains(tx.hash()));
             }
-            discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
+            let discarded = queue.withdraw(withdrawn, self.frame_revalidation_limit());
             let mut outcome = pool.on_canonical_state_change(
                 block_info,
                 mined_transactions,
@@ -750,12 +745,10 @@ where
         let UpdateOutcome { promoted, discarded } = {
             let mut pool = self.pool.write();
             let affected = pool.affected_frame_transactions(&dependencies, 0);
-            let mut queue = self.frame_revalidation.lock();
-            let mut discarded = Vec::new();
-            for tx in pool.remove_transactions(affected) {
-                discarded.extend(queue.insert(tx));
-            }
-            discarded.extend(queue.discard_worst(self.frame_revalidation_limit()));
+            let discarded = self
+                .frame_revalidation
+                .lock()
+                .withdraw(pool.remove_transactions(affected), self.frame_revalidation_limit());
             let mut outcome = pool.update_accounts(changed_senders);
             outcome.discarded.extend(discarded);
             outcome

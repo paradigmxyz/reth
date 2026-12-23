@@ -2,7 +2,7 @@
 
 use crate::{
     identifier::{SenderId, TransactionId},
-    ordering::satisfies_base_fee,
+    ordering::{blob_frame, satisfies_base_fee},
     pool::{best::BestTransactions, size::SizeTracker, txpool::PendingFees},
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
@@ -317,8 +317,21 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
-    /// Refresh the pending and eviction priorities of a transaction that stayed pending.
-    pub(crate) fn reprice(&mut self, id: &TransactionId, fees: PendingFees) {
+    /// Refreshes the priorities of pending blob frames after a blob-fee-only change.
+    pub(crate) fn reprice_blob_frames(&mut self, fees: PendingFees) {
+        let ids = self
+            .by_id
+            .iter()
+            .filter(|(_, tx)| blob_frame(&tx.transaction.transaction).is_some())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.reprice(&id, fees);
+        }
+    }
+
+    // Refreshes the pending and eviction priorities of a transaction that stayed pending.
+    fn reprice(&mut self, id: &TransactionId, fees: PendingFees) {
         let Some(tx) = self.by_id.get(id) else { return };
         let priority = self.ordering.priority_with_blob_fee(
             &tx.transaction.transaction,
