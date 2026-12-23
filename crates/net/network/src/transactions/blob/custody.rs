@@ -104,7 +104,7 @@ struct SampleCells {
 
 impl SampleCells {
     // Checks the cells of `reply` against the stored samples' proofs with the pool's KZG settings,
-    // and adds them to the samples. Skips samples whose cells fail the check.
+    // and adds them to the samples. Skips the columns whose cells fail the check.
     fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
@@ -116,14 +116,37 @@ impl SampleCells {
             .filter_map(|(index, (hash, cells))| {
                 let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
                 let stored = store.get_cell_sidecar(hash).ok()??;
-                let cells = BlobTransactionCellSidecar::new(
-                    stored.commitments().to_vec(),
-                    stored.proofs().to_vec(),
-                    cells,
-                    mask,
-                )?;
+                let with_proofs = |cells, mask| {
+                    BlobTransactionCellSidecar::new(
+                        stored.commitments().to_vec(),
+                        stored.proofs().to_vec(),
+                        cells,
+                        mask,
+                    )
+                };
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                cells.validate(&versioned_hashes, settings.get()).ok()?;
+                let received = with_proofs(cells, mask)?;
+                // Only the proofs at the stored columns were checked. The body's sender may have
+                // sent a wrong proof at another column, which then fails every peer's cells, so
+                // such a column must not keep the others out. Failing columns are split in halves
+                // until the columns that pass are found.
+                let mut columns = BlobCellMask::default();
+                let mut parts = vec![mask];
+                while let Some(part) = parts.pop() {
+                    let valid = received
+                        .matching_cells(part)
+                        .and_then(|cells| with_proofs(cells, part))
+                        .is_some_and(|cells| {
+                            cells.validate(&versioned_hashes, settings.get()).is_ok()
+                        });
+                    if valid {
+                        columns = columns.union(part);
+                    } else if part.count() > 1 {
+                        let half = part.first(part.count() / 2);
+                        parts.extend([half, part.difference(half)]);
+                    }
+                }
+                let cells = with_proofs(received.matching_cells(columns)?, columns)?;
                 Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
             })
             .collect()
@@ -133,6 +156,7 @@ impl SampleCells {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
     use reth_concurrency::_async::spawn;
     use reth_eth_wire::EthNetworkPrimitives;
     use reth_network_p2p::error::RequestResult;
@@ -328,5 +352,53 @@ mod tests {
         fetch.await.unwrap();
         let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
         assert_eq!(stored.mask(), kept.union(gained));
+    }
+
+    #[reth_concurrency::test]
+    async fn unchecked_proof_keeps_other_delta_columns() {
+        let pool = sample_pool();
+        let settings = pool.kzg_settings();
+        let kept = BlobCellMask::from_bits(0b1111 << 70);
+        let (mut tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
+        let hash = *tx.hash();
+        // The body's proof of the second blob at a data column the sample never checked is wrong.
+        let column = 5;
+        let mut proofs = cells.proofs().to_vec();
+        proofs[CELLS_PER_EXT_BLOB + column] = proofs[CELLS_PER_EXT_BLOB + column + 1];
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            proofs,
+            cells.matching_cells(kept).unwrap(),
+            kept,
+        )
+        .unwrap();
+        pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+        tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
+        pool.add_external_transaction(tx).await.unwrap();
+
+        // The data columns are gained, and a peer serves all of their cells.
+        let gained = BlobCellMask::DATA_COLUMNS;
+        let (sender, mut rx) = peer();
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
+            pool.clone(),
+            vec![(hash, gained)],
+            vec![sender],
+        ));
+        let response = next_request(&mut rx, &[(hash, gained)]).await;
+        response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
+        fetch.await.unwrap();
+
+        // Only the column with the wrong proof is left out, so the sample is recoverable.
+        let columns = kept.union(gained.difference(BlobCellMask::from_bits(1 << column)));
+        let stored = pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap();
+        assert_eq!(stored.mask(), columns);
+        assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+        let sidecar = pool.get_blob(hash).unwrap().unwrap();
+        let rebuilt = BlobTransactionCellSidecar::try_from_sidecar(
+            sidecar.as_eip7594().unwrap(),
+            settings.get(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, cells);
     }
 }
