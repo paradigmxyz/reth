@@ -66,8 +66,8 @@ pub struct StateFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     inflight_bals_requests: HashMap<PeerId, InflightBlockAccessListsRequest>,
     /// Currently active `GetReceipts` requests
     inflight_receipts_requests: HashMap<PeerId, InflightReceiptsRequest<N::Receipt>>,
-    /// Currently active `snap/2` requests
-    inflight_snap_requests: HashMap<PeerId, InflightSnapRequest>,
+    /// Currently active `snap/2` requests and the peers that recently failed one
+    snap_requests: SnapRequests,
     /// The list of _available_ peers for requests.
     peers: HashMap<PeerId, Peer>,
     /// The handle to the peers manager
@@ -92,7 +92,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             inflight_bodies_requests: Default::default(),
             inflight_bals_requests: Default::default(),
             inflight_receipts_requests: Default::default(),
-            inflight_snap_requests: Default::default(),
+            snap_requests: Default::default(),
             peers: Default::default(),
             peers_handle,
             num_active_peers,
@@ -124,7 +124,6 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 last_bad_response: None,
                 range_info,
                 supports_snap,
-                last_snap_failure: None,
             },
         );
     }
@@ -149,7 +148,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         if let Some(req) = self.inflight_receipts_requests.remove(peer) {
             let _ = req.response.send(Err(RequestError::ConnectionDropped));
         }
-        if let Some(req) = self.inflight_snap_requests.remove(peer) {
+        if let Some(req) = self.snap_requests.remove_peer(peer) {
             let _ = req.response.send(Err(RequestError::ConnectionDropped));
         }
     }
@@ -231,10 +230,9 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// count, so peers that caught up are asked again.
     fn awaits_busy_snap_peer(&self) -> bool {
         let mut awaits = false;
-        for peer in self.peers.values().filter(|peer| peer.supports_snap) {
+        for (peer_id, peer) in self.peers.iter().filter(|(_, peer)| peer.supports_snap) {
             if matches!(peer.state, PeerState::Closing) ||
-                peer.last_snap_failure
-                    .is_some_and(|failed| failed.elapsed() < INITIAL_REQUEST_TIMEOUT)
+                self.snap_requests.failed_recently(peer_id)
             {
                 continue
             }
@@ -395,7 +393,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             }
             DownloadRequest::GetSnap { request, response, .. } => {
                 let inflight = Request { request: request.clone(), response };
-                self.inflight_snap_requests.insert(peer_id, inflight);
+                self.snap_requests.inflight.insert(peer_id, inflight);
                 BlockRequest::GetSnap(Box::new(request))
             }
         }
@@ -534,7 +532,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         peer_id: PeerId,
         res: RequestResult<SnapResponse>,
     ) -> Option<BlockResponseOutcome> {
-        let inflight = self.inflight_snap_requests.remove(&peer_id);
+        let inflight = self.snap_requests.inflight.remove(&peer_id);
         // Unavailable data and short partial pages are valid answers, but another peer should serve
         // next. Missing BAL entries can also block ordered catch-up despite later lists.
         let is_failure = res.as_ref().map_or(true, |response| response.is_missing_data());
@@ -548,7 +546,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         }
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             peer.last_bad_response = is_likely_bad_response.then(Instant::now);
-            peer.last_snap_failure = is_failure.then(Instant::now);
+            self.snap_requests.record_response(peer_id, is_failure);
 
             if peer.state.on_request_finished() && !is_likely_bad_response {
                 return self.followup_request(peer_id)
@@ -614,9 +612,6 @@ struct Peer {
     range_info: Option<BlockRangeInfo>,
     /// Whether the connection negotiated `snap/2` and can serve [`DownloadRequest::GetSnap`].
     supports_snap: bool,
-    /// When the peer's last `snap/2` request failed or returned no data. A short page only sets
-    /// [`Self::last_bad_response`], as the peer does have the state.
-    last_snap_failure: Option<Instant>,
 }
 
 impl Peer {
@@ -755,6 +750,38 @@ struct Request<Req, Resp> {
     // TODO: this can be attached to the response in error case
     request: Req,
     response: oneshot::Sender<Resp>,
+}
+
+// Tracks `snap/2` requests per peer, apart from the state shared by all request types.
+#[derive(Debug, Default)]
+struct SnapRequests {
+    // Currently active requests.
+    inflight: HashMap<PeerId, InflightSnapRequest>,
+    // When a peer's last request failed or returned no data. Unlike `Peer::last_bad_response`,
+    // short pages don't set it and replies to other requests don't clear it.
+    failures: HashMap<PeerId, Instant>,
+}
+
+impl SnapRequests {
+    // Records whether the peer's last request failed, replacing the previous outcome.
+    fn record_response(&mut self, peer_id: PeerId, is_failure: bool) {
+        if is_failure {
+            self.failures.insert(peer_id, Instant::now());
+        } else {
+            self.failures.remove(&peer_id);
+        }
+    }
+
+    // Returns whether the peer's last request failed within `INITIAL_REQUEST_TIMEOUT`.
+    fn failed_recently(&self, peer_id: &PeerId) -> bool {
+        self.failures.get(peer_id).is_some_and(|failed| failed.elapsed() < INITIAL_REQUEST_TIMEOUT)
+    }
+
+    // Forgets a disconnected peer and returns its active request, if any.
+    fn remove_peer(&mut self, peer_id: &PeerId) -> Option<InflightSnapRequest> {
+        self.failures.remove(peer_id);
+        self.inflight.remove(peer_id)
+    }
 }
 
 impl InflightSnapRequest {
@@ -1290,7 +1317,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         let peer2 = Peer {
@@ -1302,7 +1328,6 @@ mod tests {
             last_bad_response: None,
             range_info: None,
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // With None requirement, is_better should always return false
@@ -1322,7 +1347,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without full history (earliest = 50)
@@ -1335,7 +1359,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(50, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without range info (treated as full history)
@@ -1348,7 +1371,6 @@ mod tests {
             last_bad_response: None,
             range_info: None,
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer with full history is better than peer without
@@ -1378,7 +1400,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer that doesn't cover the range (earliest too high)
@@ -1391,7 +1412,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(70, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer that covers the requested range is better than one that doesn't
@@ -1416,7 +1436,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 50, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without full history that also covers the range
@@ -1429,7 +1448,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(30, 50, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // When both cover the range, prefer none
@@ -1452,7 +1470,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 50, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without full history that also covers the range
@@ -1465,7 +1482,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(30, 50, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // When both cover the range, prefer lower start value
@@ -1488,7 +1504,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(0, 30, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without full history that also doesn't cover the range
@@ -1501,7 +1516,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(10, 30, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // When neither covers the range, prefer full history
@@ -1524,7 +1538,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(30, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without range info
@@ -1537,7 +1550,6 @@ mod tests {
             last_bad_response: None,
             range_info: None,
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without range info is not better (we prefer peers with known ranges)
@@ -1564,7 +1576,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(30, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without range info (treated as full history with unknown latest)
@@ -1577,7 +1588,6 @@ mod tests {
             last_bad_response: None,
             range_info: None,
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer with range that covers is better than peer without range info
@@ -1603,7 +1613,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(70, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer without range info (treated as full history)
@@ -1616,7 +1625,6 @@ mod tests {
             last_bad_response: None,
             range_info: None,
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer with range that doesn't cover is not better
@@ -1643,7 +1651,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(50, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer that's one block short at the start
@@ -1656,7 +1663,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(51, 100, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Peer that's one block short at the end
@@ -1669,7 +1675,6 @@ mod tests {
             last_bad_response: None,
             range_info: Some(BlockRangeInfo::new(50, 99, B256::random())),
             supports_snap: false,
-            last_snap_failure: None,
         };
 
         // Exact coverage is better than short coverage
@@ -2387,7 +2392,7 @@ mod tests {
             limit_hash: B256::ZERO,
             response_bytes: 0,
         });
-        fetcher.inflight_snap_requests.insert(peer_id, Request { request, response: tx });
+        fetcher.snap_requests.inflight.insert(peer_id, Request { request, response: tx });
         fetcher.peers.get_mut(&peer_id).unwrap().state = PeerState::GetSnap;
 
         let outcome = fetcher.on_snap_response(peer_id, Ok(resp));
@@ -2502,7 +2507,7 @@ mod tests {
                 limit_hash: B256::repeat_byte(0xff),
                 response_bytes: 1024,
             });
-            fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
+            fetcher.snap_requests.inflight.insert(fast, Request { request, response: tx });
             fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
             let (followup_tx, _followup_rx) = oneshot::channel();
             fetcher.queued_requests.push_back(DownloadRequest::GetSnap {
@@ -2535,9 +2540,9 @@ mod tests {
     async fn snap_requests_wait_for_a_busy_peer_without_blocking_others() {
         let (mut fetcher, busy, failed) = fetcher_with_busy_and_failed_snap_peers();
         // An old failure of the busy peer doesn't count, so it is still worth waiting for.
-        fetcher.peers.get_mut(&busy).unwrap().last_snap_failure = Some(Instant::now());
+        fetcher.snap_requests.record_response(busy, true);
         advance(INITIAL_REQUEST_TIMEOUT).await;
-        fetcher.peers.get_mut(&failed).unwrap().last_snap_failure = Some(Instant::now());
+        fetcher.snap_requests.record_response(failed, true);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let client = fetcher.client();
         let _snap = client.get_byte_codes(GetByteCodesMessage {
@@ -2593,10 +2598,14 @@ mod tests {
                     assert_eq!(outcome, None);
                 }
                 "failed before" => {
-                    fetcher.peers.get_mut(&busy).unwrap().last_snap_failure = Some(Instant::now());
+                    fetcher.snap_requests.record_response(busy, true);
                 }
                 "closing" => fetcher.on_pending_disconnect(&busy),
-                "closed" => fetcher.on_session_closed(&busy),
+                "closed" => {
+                    fetcher.snap_requests.record_response(busy, true);
+                    fetcher.on_session_closed(&busy);
+                    assert!(!fetcher.snap_requests.failures.contains_key(&busy));
+                }
                 _ => advance(Duration::from_millis(1)).await,
             }
 
@@ -2742,7 +2751,7 @@ mod tests {
                 });
             }
             let (tx, rx) = oneshot::channel();
-            fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
+            fetcher.snap_requests.inflight.insert(fast, Request { request, response: tx });
             fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
 
             fetcher.on_snap_response(fast, Ok(response.clone()));
