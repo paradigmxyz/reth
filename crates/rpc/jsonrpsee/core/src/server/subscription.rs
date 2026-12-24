@@ -253,7 +253,7 @@ impl PendingSubscriptionSink {
         subscribers: Subscribers,
         inner: MethodSink,
         conn: SubscriptionState<'_>,
-    ) -> (Self, impl Future<Output = MethodResponse> + Send + use<>) {
+    ) -> (Self, impl Future<Output = MethodResponse> + use<>) {
         let (subscribe, rx) = oneshot::channel();
         let uniq_sub =
             SubscriptionKey { conn_id: conn.conn_id, sub_id: conn.id_provider.next_id() };
