@@ -138,6 +138,20 @@ class ElapsedMetricsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Invalid measured duration"):
                     summary.load_elapsed_run(path, summary.parse_combined_csv(path))
 
+    def test_duplicate_block_preserves_totals_but_breaks_pairing(self):
+        path = Path(self.run_fixture("duplicate", 10_000, 1000, blocks=4))
+        path.write_text(path.read_text().replace("102,", "101,"))
+        with self.assertRaisesRegex(ValueError, "Duplicate block 101"):
+            summary.parse_combined_csv(path)
+
+    def test_unordered_distinct_blocks_are_valid(self):
+        path = Path(self.run_fixture("unordered", 10_000, 1000, blocks=4))
+        header, *rows = path.read_text().splitlines()
+        path.write_text("\n".join([header, *reversed(rows)]))
+        data = summary.parse_combined_csv(path)
+        self.assertEqual([row["block_number"] for row in data], [103, 102, 101, 100])
+        self.assertEqual(summary.load_elapsed_run(path, data)["wall_clock_s"], 1.0)
+
     def test_mismatched_report_rejected(self):
         path = self.run_fixture("bad", 10_000, 1000)
         rows = summary.parse_combined_csv(path)

@@ -70,12 +70,17 @@ def _opt_int(row: dict, key: str) -> int | None:
 def parse_combined_csv(path: str) -> list[dict]:
     """Parse combined_latency.csv into a list of per-block dicts."""
     rows = []
+    seen = set()
     with open(path) as f:
         reader = csv.DictReader(f)
         for row in reader:
+            number = int(row["block_number"])
+            if number in seen:
+                raise ValueError(f"Duplicate block {number} in {path}")
+            seen.add(number)
             rows.append(
                 {
-                    "block_number": int(row["block_number"]),
+                    "block_number": number,
                     "gas_used": int(row["gas_used"]),
                     "new_payload_latency_us": int(row["new_payload_latency"]),
                     "total_latency_us": int(row["total_latency"]),
