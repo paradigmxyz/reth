@@ -234,6 +234,11 @@ impl Interval {
     pub const fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
         self.missed_tick_behavior = behavior;
     }
+
+    /// Returns the interval between regular ticks.
+    pub const fn period(&self) -> Duration {
+        self.period
+    }
 }
 
 /// Creates a periodic timer with an immediately ready first tick.

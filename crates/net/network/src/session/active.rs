@@ -784,9 +784,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         // Keep scanning after a breach: the session may stay open, and callers such as the
         // transaction fetcher rely on the session to resolve every expired request.
         let mut breach = false;
-        // An RTT update can shorten the timeout for new requests. Never defer the next
-        // check beyond the deadline a new request would get now.
-        let next_tick = self.request_deadline();
+        // A shorter RTT estimate can give new requests earlier deadlines than any already
+        // in flight. Keep the regular tick if it comes first.
+        let next_tick = now + self.internal_request_timeout_interval.period();
         let mut next_deadline = next_tick;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
@@ -814,6 +814,16 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
 
         let current = Duration::from_millis(self.internal_request_timeout.load(Ordering::Relaxed));
         let request_timeout = calculate_new_timeout(current, elapsed);
+
+        // A new interval ticks immediately, so recheck outstanding requests even when the
+        // period is unchanged. Drop the armed timer after the last reply to avoid an idle wakeup.
+        if !self.inflight_requests.is_empty() &&
+            request_timeout == self.internal_request_timeout_interval.period()
+        {
+            self.internal_request_timeout_interval.reset_at(received);
+            return
+        }
+
         self.internal_request_timeout.store(request_timeout.as_millis() as u64, Ordering::Relaxed);
         self.internal_request_timeout_interval = request_timeout_interval(request_timeout);
     }
@@ -912,10 +922,10 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                 }
             }
 
-            let deadline = this.request_deadline();
-
+            let mut deadline = None;
             while let Poll::Ready(Some(req)) = this.internal_request_rx.poll_next_unpin(cx) {
                 progress = true;
+                let deadline = *deadline.get_or_insert_with(|| this.request_deadline());
                 this.on_internal_peer_request(req, deadline);
             }
 
@@ -1964,6 +1974,36 @@ mod tests {
         // Timed-out requests still need to trigger a protocol breach.
         let msg = time::timeout(drop_timeout, builder.active_session_rx.next()).await.unwrap();
         assert!(matches!(msg, Some(ActiveSessionMessage::ProtocolBreach { .. })));
+    }
+
+    #[reth_concurrency::test]
+    async fn unchanged_timeout_still_checks_for_protocol_breach() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _peer) = builder.connect_idle_peer().await;
+        time::pause();
+
+        // Expire the request and cross the breach threshold before the next regular tick.
+        session.protocol_breach_request_timeout = INITIAL_REQUEST_TIMEOUT;
+        let (tx, requests) = mpsc::channel(1);
+        session.internal_request_rx = ReceiverStream::new(requests).fuse();
+        let (response, mut rx) = oneshot::channel();
+        tx.try_send(PeerRequest::GetBlockBodies { request: GetBlockBodies(Vec::new()), response })
+            .unwrap();
+        assert!(futures::poll!(&mut session).is_pending());
+        time::advance(INITIAL_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut session).is_pending());
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::Timeout);
+        assert!(session.pending_message_to_session.is_none());
+
+        // An RTT sample capped at the same maximum must still trigger a check.
+        let now = Instant::now();
+        session.update_request_timeout(now - INITIAL_REQUEST_TIMEOUT, now);
+        time::advance(Duration::from_millis(10)).await;
+        assert!(futures::poll!(&mut session).is_pending());
+        assert!(matches!(
+            session.pending_message_to_session,
+            Some(ActiveSessionMessage::ProtocolBreach { .. })
+        ));
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
