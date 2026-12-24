@@ -1623,8 +1623,15 @@ where
             metric_pending_pool_imports.increment(new_txs.len() as f64);
             // The import holds the decoded transactions, including blob sidecars, until it
             // completes. Decoded access and authorization lists take several times their encoded
-            // size, so the encoded length would undercount them.
-            let bytes = new_txs.iter().map(PoolTransaction::admission_size).sum::<usize>();
+            // size, so the encoded length would undercount them. Blob transactions kept for a nonce
+            // gap retry are held twice.
+            let bytes = new_txs
+                .iter()
+                .map(|tx| {
+                    let copies = 1 + usize::from(self.importing_blob_txs.contains_key(tx.hash()));
+                    tx.admission_size() * copies
+                })
+                .sum::<usize>();
             let metric_pending_pool_imports_bytes = self.metrics.pending_pool_imports_bytes.clone();
             metric_pending_pool_imports_bytes.increment(bytes as f64);
 
@@ -3786,7 +3793,11 @@ mod tests {
             PooledTransactions(vec![pooled_blob_tx]),
             eth68_response,
         );
-        assert!(tx_manager.importing_blob_txs.contains_key(&hash));
+        let (_, kept_tx) = &tx_manager.importing_blob_txs[&hash];
+        assert_eq!(
+            tx_manager.pending_pool_imports_info.pending_pool_imports_bytes.load(Ordering::Relaxed),
+            2 * kept_tx.admission_size()
+        );
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
