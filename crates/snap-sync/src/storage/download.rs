@@ -1,8 +1,9 @@
 //! Downloads the storage of an account range's contracts, committing every verified response.
 
 use crate::{
-    common::DownloadContext, SnapAccountStore, SnapStorageStore, SnapSyncError, StorageChunk,
-    StorageProgress, VerifiedRange, MAX_HASH,
+    common::{next_key, DownloadContext},
+    SnapAccountStore, SnapStorageStore, SnapSyncError, StorageChunk, StorageProgress,
+    VerifiedRange, MAX_HASH,
 };
 use alloy_primitives::{B256, U256};
 use futures::{
@@ -218,7 +219,8 @@ where
             }
             // The response stopped inside its slice. A rest too large for one response means the
             // slices in flight are too wide as well.
-            if slices.fits(from, limit) {
+            let rest = U256::from_be_bytes(limit.0).saturating_sub(U256::from_be_bytes(from.0));
+            if rest < slices.width {
                 let request = self.prefetch(contract.clone(), from, limit, index + 1)?;
                 pending.push_front(request.map_ok(move |batch| (limit, batch)).boxed());
             } else {
@@ -372,9 +374,9 @@ impl Slices {
         let last = chunks.last()?;
         // Peers count at most 64 bytes per slot, so one that stops earlier doesn't shrink slices.
         let least = usize::try_from(response_bytes / 64).unwrap_or(usize::MAX);
-        let slots = chunks.iter().map(StorageChunk::len).sum::<usize>().max(least);
-        let next = Some(last.next()?);
-        let mut slices = Self { account: last.account(), slots, width: U256::MAX, next };
+        let slots = chunks.iter().map(|chunk| chunk.slots.len()).sum::<usize>().max(least);
+        let next = Some(last.next?);
+        let mut slices = Self { account: last.account, slots, width: U256::MAX, next };
         slices.resize(last);
         Some(slices)
     }
@@ -382,17 +384,13 @@ impl Slices {
     // Sizes later slices by the slots `chunk` held, slightly below a full response so that an
     // uneven slice still fits.
     fn resize(&mut self, chunk: &StorageChunk) {
-        if let Some(next) = chunk.next() {
-            let keys = to_uint(next).saturating_sub(to_uint(chunk.from()));
-            let width =
-                (keys / U256::from(chunk.len().max(1))).saturating_mul(U256::from(self.slots));
+        if let Some(next) = chunk.next {
+            let keys =
+                U256::from_be_bytes(next.0).saturating_sub(U256::from_be_bytes(chunk.from.0));
+            let width = (keys / U256::from(chunk.slots.len().max(1)))
+                .saturating_mul(U256::from(self.slots));
             self.width = (width - width / U256::from(16)).max(U256::ONE);
         }
-    }
-
-    // Whether the slots from `from` through `limit` fit one slice.
-    fn fits(&self, from: B256, limit: B256) -> bool {
-        to_uint(limit).saturating_sub(to_uint(from)) < self.width
     }
 }
 
@@ -402,20 +400,10 @@ impl Iterator for Slices {
 
     fn next(&mut self) -> Option<Self::Item> {
         let from = self.next?;
-        let limit = B256::from(to_uint(from).saturating_add(self.width - U256::ONE));
-        self.next = after(limit);
+        let limit = B256::from(U256::from_be_bytes(from.0).saturating_add(self.width - U256::ONE));
+        self.next = next_key(limit);
         Some((from, limit))
     }
-}
-
-// `key` as an integer.
-const fn to_uint(key: B256) -> U256 {
-    U256::from_be_bytes(key.0)
-}
-
-// The key after `key`, none past the last one.
-fn after(key: B256) -> Option<B256> {
-    to_uint(key).checked_add(U256::ONE).map(B256::from)
 }
 
 // Splits a response into per-contract chunks. Only the last contract returned can be part way
@@ -433,7 +421,7 @@ fn chunks(
         (request.account_hashes[0], request.starting_hash.unwrap_or(B256::ZERO))
     });
     // A limit is only set for a single contract.
-    let resume = resume.or_else(|| Some((first, after(limit)?)));
+    let resume = resume.or_else(|| Some((first, next_key(limit)?)));
     Ok(ranges
         .into_ranges()
         .into_iter()
