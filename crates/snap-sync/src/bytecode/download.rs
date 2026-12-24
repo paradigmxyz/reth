@@ -1,7 +1,7 @@
 //! Downloads the code an account range's contracts reference, committing every verified response.
 
 use crate::{common::DownloadContext, SnapBytecodeStore, SnapSyncError, VerifiedRange};
-use futures::lock::Mutex;
+use futures::{lock::Mutex, stream::FuturesUnordered, StreamExt};
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{BytecodeDownloader, BytecodeOutcome};
 use reth_eth_wire_types::snap::GetByteCodesMessage;
@@ -12,11 +12,15 @@ use reth_storage_api::{
 };
 use reth_tasks::Runtime;
 use std::{fmt, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 /// Default number of code hashes asked for per request.
 pub const DEFAULT_CODE_HASHES: usize = 128;
 
-/// Downloads the code an account range still needs, one request at a time.
+// Code requests in flight at once.
+const MAX_CODE_REQUESTS: usize = 4;
+
+/// Downloads the code an account range still needs, several requests at a time.
 ///
 /// Code is content addressed, so a hash is requested only while no blob is stored for it, however
 /// many accounts reference it and whichever attempt fetched it.
@@ -61,46 +65,61 @@ where
     F::Provider: MetadataProvider,
     F::ProviderRW: MetadataProvider + MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>,
 {
-    /// Requests code `range` still needs and commits the verified response.
+    /// Downloads the code `range` still needs, keeping several requests in flight and committing
+    /// each response as it arrives. Whatever a peer leaves out is requested again.
     ///
-    /// [`BytecodeStep::Complete`] once every hash it references is stored, so the range can commit
-    /// without supplying code. Whatever a peer leaves out stays missing for the next call.
-    pub async fn next(&mut self, range: &VerifiedRange) -> Result<BytecodeStep, SnapSyncError> {
+    /// Once `ended` fires it commits the next response and returns [`BytecodeStep::Committed`],
+    /// dropping the other requests.
+    pub async fn download(
+        &mut self,
+        range: &VerifiedRange,
+        ended: &CancellationToken,
+    ) -> Result<BytecodeStep, SnapSyncError> {
         let write = range.write();
         let referenced = range.range().code_hashes();
         if referenced.is_empty() {
             return Ok(BytecodeStep::Complete)
         }
-        let limit = self.max_hashes;
-        let missing = self
-            .context
-            .read(move |provider| provider.missing_code(write, &referenced, limit))
-            .await?;
-        if missing.is_empty() {
-            return Ok(BytecodeStep::Complete)
-        }
-
-        let request = GetByteCodesMessage {
-            request_id: self.context.next_request_id(),
-            hashes: missing,
-            response_bytes: self.context.response_bytes(),
-        };
-        let downloader = BytecodeDownloader::new(
-            self.context.client().clone(),
-            request,
-            self.context.runtime().clone(),
-        )
-        .expect("missing code is never empty");
-        let codes = match downloader.await? {
-            BytecodeOutcome::Verified(verified) => verified.into_codes(),
-            BytecodeOutcome::Unavailable { peer_id } => {
-                return Ok(BytecodeStep::Unavailable { peer_id })
+        let mut missing =
+            self.context.read(move |provider| provider.missing_code(write, &referenced)).await?;
+        let mut pending = FuturesUnordered::new();
+        loop {
+            while pending.len() < MAX_CODE_REQUESTS && !missing.is_empty() {
+                let batch = missing.len().min(self.max_hashes);
+                let hashes = missing.drain(..batch).collect::<Vec<_>>();
+                let request = GetByteCodesMessage {
+                    request_id: self.context.next_request_id(),
+                    hashes: hashes.clone(),
+                    response_bytes: self.context.response_bytes(),
+                };
+                let downloader = BytecodeDownloader::new(
+                    self.context.client().clone(),
+                    request,
+                    self.context.runtime().clone(),
+                )
+                .expect("batch is never empty");
+                pending.push(async move { (hashes, downloader.await) });
             }
-        };
-
-        let persisted =
-            self.context.commit(move |provider| provider.commit_bytecodes(write, codes)).await?;
-        Ok(BytecodeStep::Committed { persisted })
+            let Some((hashes, response)) = pending.next().await else {
+                return Ok(BytecodeStep::Complete)
+            };
+            let verified = match response? {
+                BytecodeOutcome::Verified(verified) => verified,
+                BytecodeOutcome::Unavailable { peer_id } => {
+                    return Ok(BytecodeStep::Unavailable { peer_id })
+                }
+            };
+            missing.extend(verified.missing(&hashes));
+            let codes = verified.into_codes();
+            // Code is content addressed, so responses commit in any order.
+            let persisted = self
+                .context
+                .commit(move |provider| provider.commit_bytecodes(write, codes))
+                .await?;
+            if ended.is_cancelled() {
+                return Ok(BytecodeStep::Committed { persisted })
+            }
+        }
     }
 }
 
@@ -113,15 +132,15 @@ impl<C, F> fmt::Debug for BytecodeDownload<C, F> {
     }
 }
 
-/// What one request of a [`BytecodeDownload`] produced.
+/// How a [`BytecodeDownload::download`] ended.
 #[derive(Debug)]
 pub enum BytecodeStep {
-    /// A response was committed, storing this many code blobs.
+    /// It stopped early, after committing a response that stored this many code blobs.
     Committed {
         /// Blobs the response supplied, at most the hashes it was asked for.
         persisted: usize,
     },
-    /// The peer held none of the requested code, so all of it stays missing.
+    /// A peer held none of the code one request asked for, so that code stays missing.
     Unavailable {
         /// Peer that answered without the code, so the retry can go elsewhere.
         peer_id: PeerId,
@@ -141,13 +160,14 @@ mod tests {
         SnapAccountStore, SnapAttemptStore,
     };
     use alloy_primitives::{keccak256, Bytes, B256};
+    use reth_concurrency::_async::time::Instant;
     use reth_db_api::{tables, transaction::DbTx};
     use reth_eth_wire_types::snap::ByteCodesMessage;
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
     use reth_network_peers::WithPeerId;
     use reth_provider::{test_utils::MockNodeTypesWithDB, ProviderFactory};
     use reth_trie_common::TrieAccount;
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     type Factory = ProviderFactory<MockNodeTypesWithDB>;
     type Download = BytecodeDownload<Arc<ScriptedSnapClient>, Factory>;
@@ -191,8 +211,15 @@ mod tests {
         (Arc::clone(&client), BytecodeDownload::new(client, factory, Runtime::test()))
     }
 
+    // Requests what `range` still needs and commits the first response.
+    async fn step(download: &mut Download, range: &VerifiedRange) -> BytecodeStep {
+        let ended = CancellationToken::new();
+        ended.cancel();
+        download.download(range, &ended).await.unwrap()
+    }
+
     async fn committed(download: &mut Download, range: &VerifiedRange) -> usize {
-        match download.next(range).await.unwrap() {
+        match step(download, range).await {
             BytecodeStep::Committed { persisted } => persisted,
             step => panic!("expected a commit, got {step:?}"),
         }
@@ -212,7 +239,7 @@ mod tests {
 
         assert_eq!(committed(&mut download, &range).await, 2);
 
-        assert!(matches!(download.next(&range).await.unwrap(), BytecodeStep::Complete));
+        assert!(matches!(step(&mut download, &range).await, BytecodeStep::Complete));
         assert_eq!(*client.code_requests(), [vec![keccak256(code(1)), keccak256(code(2))]]);
         assert!(stored(&factory, &code(1)) && stored(&factory, &code(2)));
 
@@ -235,11 +262,11 @@ mod tests {
         // Key 2 holds no code, and the contract at key 3 only proves where its range ends.
         let plain =
             VerifiedRange::new(write, verified_repair(&accounts, 1..3, key(2), &[key(2), key(3)]));
-        assert!(matches!(download.next(&plain).await.unwrap(), BytecodeStep::Complete));
+        assert!(matches!(step(&mut download, &plain).await, BytecodeStep::Complete));
         let contract =
             VerifiedRange::new(write, verified_repair(&accounts, 3..4, key(4), &[key(4)]));
         assert!(matches!(
-            download.next(&contract).await.unwrap(),
+            step(&mut download, &contract).await,
             BytecodeStep::Committed { persisted: 1 }
         ));
 
@@ -260,14 +287,15 @@ mod tests {
         ];
         let (client, mut download) = download(responses, factory.clone());
 
-        let step = download.next(&range).await.unwrap();
+        let step = step(&mut download, &range).await;
 
         assert!(matches!(step, BytecodeStep::Unavailable { peer_id } if peer_id == peer));
         assert!(!stored(&factory, &code(1)));
-        assert_eq!(committed(&mut download, &range).await, 1);
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
         // The unanswered hash is asked for again, the stored one is not.
-        assert_eq!(committed(&mut download, &range).await, 1);
-        assert!(matches!(download.next(&range).await.unwrap(), BytecodeStep::Complete));
+        assert!(matches!(step, BytecodeStep::Complete));
         assert_eq!(
             *client.code_requests(),
             [
@@ -286,10 +314,30 @@ mod tests {
         let (client, download) = download(responses, factory);
         let mut download = download.with_max_hashes(1);
 
-        committed(&mut download, &range).await;
-        committed(&mut download, &range).await;
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
 
-        assert!(matches!(download.next(&range).await.unwrap(), BytecodeStep::Complete));
+        assert!(matches!(step, BytecodeStep::Complete));
         assert_eq!(*client.code_requests(), [vec![keccak256(code(1))], vec![keccak256(code(2))]]);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn code_requests_in_flight_are_bounded() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let blobs = MAX_CODE_REQUESTS as u8 + 1;
+        let accounts: Vec<_> =
+            (1..=blobs).map(|n| (key(n.into()), contract(n.into(), &code(n)))).collect();
+        let (factory, range) = started(&accounts);
+        let responses = (1..=blobs).map(|n| byte_codes(n.into(), &[code(n)]));
+        let client = Arc::new(ScriptedSnapClient::new(responses).with_delay(DELAY));
+        let mut download =
+            BytecodeDownload::new(client, factory.clone(), Runtime::test()).with_max_hashes(1);
+        let start = Instant::now();
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        // The last blob waits for a request ahead of it to finish.
+        assert!(matches!(step, BytecodeStep::Complete));
+        assert_eq!(start.elapsed(), 2 * DELAY);
+        assert!((1..=blobs).all(|n| stored(&factory, &code(n))));
     }
 }
