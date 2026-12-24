@@ -736,8 +736,6 @@ where
     }
 
     fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
-        let request = request.map(HttpBody::new);
-
         let conn_guard = &self.inner.conn_guard;
         let conn_id = self.inner.conn_id;
 

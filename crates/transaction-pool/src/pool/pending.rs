@@ -139,6 +139,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             last_priority: None,
             skip_blobs: false,
             allow_updates_out_of_order: false,
+            submission_id_offset: 0,
         }
     }
 
@@ -168,7 +169,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
         base_fee_per_blob_gas: u64,
     ) -> BestTransactionsWithFees<T> {
         let mut best = self.best();
-        for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
+        best.submission_id_offset = unlocked.len() as u64;
+        for (submission_id, tx) in (self.submission_id..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
             let priority = self.ordering.priority(&tx.transaction, base_fee);
             let tx_id = *tx.id();

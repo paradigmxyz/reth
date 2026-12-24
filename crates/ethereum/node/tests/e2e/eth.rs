@@ -727,7 +727,7 @@ async fn test_engine_ssz_custom_engine_and_middleware() -> eyre::Result<()> {
             .with_add_ons(
                 EthereumAddOns::default()
                     .with_engine_api(reth_node_builder::rpc::NoopEngineApiBuilder::default())
-                    .layer_auth_http_middleware(middleware),
+                    .option_layer_auth_http_middleware(Some(middleware)),
             )
             .launch()
             .await?;
