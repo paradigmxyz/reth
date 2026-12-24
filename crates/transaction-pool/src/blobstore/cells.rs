@@ -95,10 +95,11 @@ pub(crate) fn add_columns(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloy_eips::{
-        eip4844::{env_settings::EnvKzgSettings, Blob},
-        eip7594::{BlobCellMask, BlobTransactionCellSidecar, BlobTransactionSidecarEip7594},
+    use crate::test_utils::blob_sidecar;
+    use alloy_eips::eip7594::{
+        BlobCellMask, BlobTransactionCellSidecar, BlobTransactionSidecarEip7594,
     };
+    use alloy_primitives::U256;
     use std::sync::OnceLock;
 
     // A full sidecar with two different blobs, and all of its cells.
@@ -106,16 +107,7 @@ pub(crate) mod tests {
     {
         static FIXTURE: OnceLock<(BlobTransactionSidecarEip7594, BlobTransactionCellSidecar)> =
             OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let mut second = Blob::default();
-            second[31] = 1;
-            let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(), second])
-                .unwrap();
-            let cells =
-                BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get())
-                    .unwrap();
-            (full, cells)
-        })
+        FIXTURE.get_or_init(|| blob_sidecar(&[U256::from(1), U256::from(2)]))
     }
 
     // Keeps only the cells at `mask`.

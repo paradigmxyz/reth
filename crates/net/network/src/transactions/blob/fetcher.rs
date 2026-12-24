@@ -1098,7 +1098,8 @@ mod tests {
         peers: &Peers,
     ) -> Vec<(PeerId, EthPooledTransaction)> {
         reth_concurrency::_async::time::timeout(
-            Duration::from_secs(10),
+            // The first check also loads the settings, which takes seconds.
+            Duration::from_secs(30),
             std::future::poll_fn(|cx| fetcher.poll(cx, peers)),
         )
         .await
@@ -1114,6 +1115,8 @@ mod tests {
         peers: &Peers,
     ) -> Vec<(PeerId, bool)> {
         let mut reported = Vec::new();
+        // Loading the settings takes seconds, which shouldn't count toward the timeout.
+        fetcher.kzg_settings.get();
         reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             // Self-waking would keep the simulator runnable and prevent its deadline advancing.
             #[cfg(all(feature = "fuzz", dst))]

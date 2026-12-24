@@ -280,12 +280,13 @@ struct CellReply {
 mod tests {
     use super::*;
     use alloy_eips::{
-        eip4844::{env_settings::EnvKzgSettings, Blob},
-        eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
+        eip4844::env_settings::EnvKzgSettings, eip7594::BlobTransactionSidecarVariant,
     };
+    use alloy_primitives::U256;
     use reth_transaction_pool::{
         test_utils::{
-            blob_tx_without_blobs, blob_tx_without_blobs_with_settings, custom_kzg_settings,
+            blob_sidecar, blob_tx_without_blobs, blob_tx_without_blobs_with_settings,
+            custom_kzg_settings,
         },
         EthPooledTransaction,
     };
@@ -383,7 +384,7 @@ mod tests {
         let mut unverified = UnverifiedBlobTx::default();
         // A body with its blobs isn't an eth/72 body.
         let mut with_blobs = tx.clone();
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default()]).unwrap();
+        let (full, _) = blob_sidecar(&[U256::ONE]);
         assert!(with_blobs.set_blob_sidecar(PooledBlobSidecar::from(
             BlobTransactionSidecarVariant::Eip7594(full)
         )));
@@ -501,7 +502,7 @@ mod tests {
     #[reth_concurrency::test]
     fn peer_fault_is_checked_with_the_given_kzg_settings() {
         let settings = custom_kzg_settings();
-        // Its proofs only pass `settings`, as the second blob isn't zero.
+        // Its proofs only pass `settings`.
         let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
         let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
         let body_sender = PeerId::random();
