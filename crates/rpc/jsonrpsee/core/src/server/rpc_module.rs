@@ -422,23 +422,11 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         Fut: Future<Output = R> + Send,
         Fun: (Fn(Params<'static>, Arc<Context>) -> Fut) + Clone + Send + Sync + 'static,
     {
-        let ctx = self.ctx.clone();
-        let size_hint = Arc::new(ResponseSizeHint::new());
-        self.methods.verify_and_insert(
-            method_name,
-            MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
-                let ctx = ctx.clone();
-                let callback = callback.clone();
-                let size_hint = size_hint.clone();
-                let params = params.into_owned();
-
-                let future = async move {
-                    let rp = callback(params, ctx).await.into_response();
-                    MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
-                };
-                future.boxed()
-            })),
-        )
+        self.register_async_method_raw(method_name, move |params, ctx| {
+            let callback = callback.clone();
+            let params = params.into_owned();
+            Ok(move || callback(params, ctx))
+        })
     }
 
     /// Similar to [`RpcModule::register_async_method`], but the callback only borrows the params:
@@ -715,27 +703,17 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
             self.methods.verify_and_insert(
                 subscribe_method_name,
                 MethodCallback::Subscription(Arc::new(move |id, params, method_sink, conn| {
-                    let uniq_sub = SubscriptionKey {
-                        conn_id: conn.conn_id,
-                        sub_id: conn.id_provider.next_id(),
-                    };
-
-                    // response to the subscription call.
-                    let (tx, rx) = oneshot::channel();
+                    let (sink, response) = PendingSubscriptionSink::new(
+                        id.into_owned(),
+                        notif_method_name,
+                        subscribers.clone(),
+                        method_sink.clone(),
+                        conn,
+                    );
                     let (accepted_tx, accepted_rx) = oneshot::channel();
 
-                    let sub_id = uniq_sub.sub_id.clone();
+                    let sub_id = sink.subscription_id();
                     let method = notif_method_name;
-
-                    let sink = PendingSubscriptionSink {
-                        inner: method_sink.clone(),
-                        method: notif_method_name,
-                        subscribers: subscribers.clone(),
-                        uniq_sub,
-                        id: id.clone().into_owned(),
-                        subscribe: tx,
-                        permit: conn.subscription_permit,
-                    };
 
                     // The subscription callback is a future from the subscription
                     // definition and not the as same when the subscription call has been
@@ -771,20 +749,14 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                         }
                     });
 
-                    let id = id.clone().into_owned();
-
                     Box::pin(async move {
-                        match rx.await {
-                            Ok(rp) => {
-                                // If the subscription was accepted then send a message
-                                // to subscription task otherwise rely on the drop impl.
-                                if rp.is_success() {
-                                    let _ = accepted_tx.send(());
-                                }
-                                rp
-                            }
-                            Err(_) => MethodResponse::error(id, ErrorCode::InternalError),
+                        let rp = response.await;
+                        // If the subscription was accepted then send a message
+                        // to subscription task otherwise rely on the drop impl.
+                        if rp.is_success() {
+                            let _ = accepted_tx.send(());
                         }
+                        rp
                     })
                 })),
             )?
@@ -856,34 +828,17 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
             self.methods.verify_and_insert(
                 subscribe_method_name,
                 MethodCallback::Subscription(Arc::new(move |id, params, method_sink, conn| {
-                    let uniq_sub = SubscriptionKey {
-                        conn_id: conn.conn_id,
-                        sub_id: conn.id_provider.next_id(),
-                    };
-
-                    // response to the subscription call.
-                    let (tx, rx) = oneshot::channel();
-
-                    let sink = PendingSubscriptionSink {
-                        inner: method_sink.clone(),
-                        method: notif_method_name,
-                        subscribers: subscribers.clone(),
-                        uniq_sub,
-                        id: id.clone().into_owned(),
-                        subscribe: tx,
-                        permit: conn.subscription_permit,
-                    };
+                    let (sink, response) = PendingSubscriptionSink::new(
+                        id.into_owned(),
+                        notif_method_name,
+                        subscribers.clone(),
+                        method_sink,
+                        conn,
+                    );
 
                     callback(params, sink, ctx.clone());
 
-                    let id = id.clone().into_owned();
-
-                    Box::pin(async move {
-                        match rx.await {
-                            Ok(rp) => rp,
-                            Err(_) => MethodResponse::error(id, ErrorCode::InternalError),
-                        }
-                    })
+                    Box::pin(response)
                 })),
             )?
         };
