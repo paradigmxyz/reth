@@ -6,7 +6,9 @@ use crate::{helpers::estimate::EstimateCall, FromEvmError, FullEthApiTypes, RpcB
 use alloy_consensus::{transaction::Transaction, BlockHeader};
 use alloy_eip7928::BlockAccessIndex;
 use alloy_eips::{
-    eip1559::calc_effective_gas_price, eip2718::Typed2718, eip2930::AccessListResult,
+    eip1559::calc_effective_gas_price,
+    eip2718::Typed2718,
+    eip2930::{AccessList, AccessListResult},
 };
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Bytes, B256, U256};
@@ -565,7 +567,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     runs += 1;
 
                     let touched = inspector.into_access_list();
-                    if touched == access_list || runs == MAX_ACCESS_LIST_RUNS {
+                    // The first run also drops requested entries that are always warm.
+                    let stable =
+                        touched == access_list || (runs > 1 && is_covered(&touched, &access_list));
+                    if stable || runs == MAX_ACCESS_LIST_RUNS {
                         let gas_used = result.result.tx_gas_used();
                         let error =
                             Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
@@ -587,6 +592,16 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             .await
         }
     }
+}
+
+// Returns whether `list` has every entry of `touched`. `list` must be sorted.
+fn is_covered(touched: &AccessList, list: &AccessList) -> bool {
+    touched.iter().all(|item| {
+        list.binary_search_by_key(&item.address, |listed| listed.address).is_ok_and(|idx| {
+            let listed = &list[idx].storage_keys;
+            item.storage_keys.iter().all(|key| listed.binary_search(key).is_ok())
+        })
+    })
 }
 
 /// Executes code on state.
