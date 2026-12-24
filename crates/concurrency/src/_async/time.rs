@@ -226,7 +226,7 @@ impl Interval {
     }
 
     /// Sets the next deadline, discarding any previously missed ticks.
-    fn reset_at(&mut self, deadline: Instant) {
+    pub fn reset_at(&mut self, deadline: Instant) {
         Pin::new(&mut self.sleep).reset(deadline);
     }
 

@@ -1,7 +1,6 @@
 //! Represents an established session.
 
 use core::sync::atomic::Ordering;
-use reth_concurrency::{_async::time, sync::time::Instant};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -27,7 +26,7 @@ use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
-use reth_concurrency::_async::time::Interval;
+use reth_concurrency::_async::time::{self, Instant, Interval};
 use reth_eth_wire::{
     errors::{EthHandshakeError, EthStreamError, P2PStreamError},
     message::{EthBroadcastMessage, MessageError},
@@ -785,6 +784,10 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         // Keep scanning after a breach: the session may stay open, and callers such as the
         // transaction fetcher rely on the session to resolve every expired request.
         let mut breach = false;
+        // An RTT update can shorten the timeout for new requests. Never defer the next
+        // check beyond the deadline a new request would get now.
+        let next_tick = self.request_deadline();
+        let mut next_deadline = next_tick;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
                 if req.is_waiting() {
@@ -793,7 +796,13 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 } else if now - req.timestamp > self.protocol_breach_request_timeout {
                     breach = true;
                 }
+            } else {
+                next_deadline = next_deadline.min(req.deadline);
             }
+        }
+
+        if next_deadline < next_tick {
+            self.internal_request_timeout_interval.reset_at(next_deadline);
         }
 
         breach
@@ -1135,7 +1144,7 @@ impl<N: NetworkPrimitives> InflightRequest<PeerRequest<N>> {
     /// Returns true if the request is timedout
     #[inline]
     fn is_timed_out(&self, now: Instant) -> bool {
-        now > self.deadline
+        now >= self.deadline
     }
 
     /// Returns true if we're still waiting for a response
@@ -1926,49 +1935,35 @@ mod tests {
         rx.await.unwrap();
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn test_request_timeout() {
         reth_tracing::init_test_tracing();
 
         let mut builder = SessionBuilder::default();
+        let (mut session, _peer) = builder.connect_idle_peer().await;
+        time::pause();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
-
-        let request_timeout = Duration::from_millis(100);
-        let drop_timeout = Duration::from_millis(1500);
-
-        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
-            let _client_stream = client_stream;
-            time::sleep(drop_timeout * 60).await;
-        });
-        reth_concurrency::_async::task::spawn(fut);
-
-        let (incoming, _) = listener.accept().await.unwrap();
-        let mut session = builder.connect_incoming(incoming).await;
-        session
-            .internal_request_timeout
-            .store(request_timeout.as_millis() as u64, Ordering::Relaxed);
+        let drop_timeout = INITIAL_REQUEST_TIMEOUT * 2;
         session.protocol_breach_request_timeout = drop_timeout;
-        session.internal_request_timeout_interval =
-            time::interval_at(time::Instant::now(), request_timeout);
-        session
-            .internal_request_timeout_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (tx, rx) = oneshot::channel();
-        let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
-        session.on_internal_peer_request(req, Instant::now());
+
+        // The second request expires halfway between the original interval ticks.
+        let gap = INITIAL_REQUEST_TIMEOUT / 2;
+        let deadline = session.request_deadline();
+        let (_, first) = dispatch_block_bodies_request(&mut session);
+        assert!(futures::poll!(&mut session).is_pending());
+        time::advance(gap).await;
+        let (_, second) = dispatch_block_bodies_request(&mut session);
         reth_concurrency::_async::spawn(session);
 
-        let err = rx.await.unwrap().unwrap_err();
-        assert_eq!(err, RequestError::Timeout);
-
-        // wait for protocol breach error
-        let msg = builder.active_session_rx.next().await.unwrap();
-        match msg {
-            ActiveSessionMessage::ProtocolBreach { .. } => {}
-            ev => unreachable!("{ev:?}"),
+        for (rx, due) in [(first, deadline), (second, deadline + gap)] {
+            let result = time::timeout_at(due + Duration::from_secs(1), rx).await.unwrap();
+            assert_eq!(result.unwrap().unwrap_err(), RequestError::Timeout);
+            assert!(Instant::now() >= due);
         }
+
+        // Timed-out requests still need to trigger a protocol breach.
+        let msg = time::timeout(drop_timeout, builder.active_session_rx.next()).await.unwrap();
+        assert!(matches!(msg, Some(ActiveSessionMessage::ProtocolBreach { .. })));
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
