@@ -286,6 +286,13 @@ unarray.opt-level = 3
 blst.opt-level = 3
 c-kzg.opt-level = 3
 secp256k1-sys.opt-level = 3
+k256.opt-level = 3
+# Dev nodes and test wallets derive a seed from a mnemonic, which compares each of its words with the
+# whole word list in constant time and then takes 2048 rounds of HMAC-SHA512.
+coins-bip39.opt-level = 3
+sha2.opt-level = 3
+# Every new HTTP client parses the root certificates of the system.
+rustls-pki-types.opt-level = 3
 # Without these, `cmake` builds MCL in Debug mode in dev builds.
 mcl_rust.opt-level = 3
 mcl_rust.debug = false
