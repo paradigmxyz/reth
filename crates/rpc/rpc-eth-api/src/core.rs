@@ -293,7 +293,7 @@ pub trait EthApi<
     /// transaction is invalid with that list, the method returns an RPC error.
     ///
     /// The transaction is rerun with the touched entries until a run touches nothing new, for at
-    /// most three runs.
+    /// most four runs.
     ///
     /// The list is an estimate and can change by the time the transaction is mined.
     /// Including the list can increase gas usage.

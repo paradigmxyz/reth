@@ -49,7 +49,7 @@ use tracing::{debug, trace};
 
 // Most calls settle in two runs. Each further run only adds entries, so the cap bounds calls whose
 // warmer runs keep reaching new accounts or slots at a few full executions.
-const MAX_ACCESS_LIST_RUNS: usize = 3;
+const MAX_ACCESS_LIST_RUNS: usize = 4;
 
 /// Result type for `eth_simulateV1` RPC method.
 pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, E>;
