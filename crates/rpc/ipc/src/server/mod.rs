@@ -6,11 +6,9 @@ use crate::{
     server::connection::{IpcConn, IpcConnDriver, JsonRpcStream},
     stream_codec::StreamCodec,
 };
-use futures_util::future::Either;
 use interprocess::local_socket::{
-    tokio::prelude::{LocalSocketListener, LocalSocketStream},
-    traits::tokio::Listener,
-    GenericFilePath, ListenerOptions, ToFsName,
+    tokio::prelude::LocalSocketStream, traits::tokio::Listener, GenericFilePath, ListenerOptions,
+    ToFsName,
 };
 use jsonrpsee::{
     core::{server::ConnectionId, TEN_MB_SIZE_BYTES},
@@ -201,13 +199,20 @@ where
 
         trace!("accepting ipc connections");
         loop {
-            match try_accept_conn(&listener, stopped).await {
-                AcceptConnection::Established { local_socket_stream, stop } => {
+            // The stop signal is polled first: a listener that keeps returning without ever pending
+            // would starve it, and the server could no longer be stopped.
+            let accepted = reth_concurrency::_async::select! {
+                biased;
+                _ = &mut stopped => break,
+                accepted = listener.accept() => accepted,
+            };
+
+            match accepted {
+                Ok(local_socket_stream) => {
                     let Some(conn_permit) = connection_guard.try_acquire() else {
                         let _ = (&local_socket_stream)
                             .write_all(b"Too many connections. Please try again later.")
                             .await;
-                        stopped = stop;
                         continue;
                     };
 
@@ -226,16 +231,12 @@ where
                         id_provider: self.id_provider.clone(),
                         local_socket_stream,
                     });
-
-                    stopped = stop;
                 }
-                AcceptConnection::Shutdown => {
-                    break;
-                }
-                AcceptConnection::Err((err, stop)) => {
+                Err(err) => {
                     tracing::error!(%err, "Failed accepting a new IPC connection");
-                    let Some(stop) = accept_error_backoff(&err, stop).await else { break };
-                    stopped = stop;
+                    if accept_error_backoff(&err, &mut stopped).await.is_none() {
+                        break
+                    }
                 }
             }
         }
@@ -249,28 +250,6 @@ where
             // Generally, messages should not be sent across this channel,
             // but we'll loop here to wait for `None` just to be on the safe side
         }
-    }
-}
-
-enum AcceptConnection<S> {
-    Shutdown,
-    Established { local_socket_stream: LocalSocketStream, stop: S },
-    Err((io::Error, S)),
-}
-
-async fn try_accept_conn<S>(listener: &LocalSocketListener, stopped: S) -> AcceptConnection<S>
-where
-    S: Future + Unpin,
-{
-    // `select` polls its first argument first and returns as soon as that one is ready, so the
-    // stop signal has to come first: with `accept` first, a listener that keeps returning without
-    // ever pending starves the stop signal and the server can no longer be stopped.
-    match futures_util::future::select(stopped, pin!(listener.accept())).await {
-        Either::Left(_) => AcceptConnection::Shutdown,
-        Either::Right((res, stop)) => match res {
-            Ok(local_socket_stream) => AcceptConnection::Established { local_socket_stream, stop },
-            Err(e) => AcceptConnection::Err((e, stop)),
-        },
     }
 }
 
@@ -634,7 +613,10 @@ pub fn dummy_name() -> String {
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use futures::{future::select, StreamExt};
+    use futures::{
+        future::{select, Either},
+        StreamExt,
+    };
     use interprocess::local_socket::traits::tokio::Stream as _;
     use jsonrpsee::{
         core::{
