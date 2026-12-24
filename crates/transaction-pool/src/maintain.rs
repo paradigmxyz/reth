@@ -24,7 +24,7 @@ use futures_util::{
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::_async::time;
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{Chain, ChangedAccount};
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
     transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
@@ -349,14 +349,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let (old_blocks, old_state) = old.inner();
                 let (new_blocks, new_state) = new.inner();
                 let new_tip = new_blocks.tip();
-                let new_first = new_blocks.first();
-                let old_first = old_blocks.first();
 
-                // check if the reorg is not canonical with the pool's block
-                if !(old_first.parent_hash() == pool_info.last_seen_block_hash ||
-                    new_first.parent_hash() == pool_info.last_seen_block_hash)
-                {
-                    // the new block points to a higher block than the oldest block in the old chain
+                let head = pool_info.last_seen_block_hash;
+                if reorg_requires_reload(&old, &new, head, !reload_accounts_fut.is_terminated()) {
                     maintained_state = MaintainedPoolState::Drifted;
                 }
 
@@ -533,6 +528,19 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             }
         }
     }
+}
+
+fn reorg_requires_reload<N: NodePrimitives>(
+    old: &Chain<N>,
+    new: &Chain<N>,
+    head: BlockHash,
+    reload_pending: bool,
+) -> bool {
+    // A pending reload can still overwrite the reorg's account updates with pre-reorg state.
+    if !reload_pending && head == old.tip().hash() {
+        return false
+    }
+    head != old.first().parent_hash() && head != new.first().parent_hash()
 }
 
 struct FinalizedBlockTracker {
@@ -918,7 +926,6 @@ mod tests {
     use alloy_primitives::{address, hex, keccak256, B256, U256};
     use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_execution_types::Chain;
     use reth_fs_util as fs;
     use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
@@ -1219,6 +1226,24 @@ mod tests {
         let reinserted = pool.get(&hash).expect("sampled transaction should be reinserted");
         assert_eq!(reinserted.transaction.blob_cell_availability().unwrap().get(), mask);
         assert!(pool.get_blob(hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn tracked_reorg_skips_sender_reload() {
+        let parent_hash = B256::repeat_byte(1);
+        let branch = |timestamp| -> Chain {
+            let header = Header { number: 1, parent_hash, timestamp, ..Default::default() };
+            let block =
+                RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, vec![]);
+            Chain::new([block], Default::default(), Default::default())
+        };
+        let old = branch(1);
+        let new = branch(2);
+
+        assert!(!reorg_requires_reload(&old, &new, old.tip().hash(), false));
+        assert!(reorg_requires_reload(&old, &new, old.tip().hash(), true));
+        assert!(reorg_requires_reload(&old, &new, new.tip().hash(), false));
+        assert!(!reorg_requires_reload(&old, &new, parent_hash, false));
     }
 
     #[test]
