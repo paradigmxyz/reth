@@ -687,7 +687,7 @@ mod tests {
             let mut gas = GasTracker::new(30_000);
             let output = provider.execute(&mut evm, &message, &mut gas).unwrap().unwrap();
             assert!(output.bytes().is_empty());
-            assert_eq!(gas.spent(), 3_000);
+            assert_eq!(gas.spent(), 2_800);
             assert!(provider.caches.is_empty());
         }
     }

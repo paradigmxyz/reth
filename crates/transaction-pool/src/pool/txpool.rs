@@ -656,6 +656,14 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.all_transactions.by_hash.get(tx_hash).cloned()
     }
 
+    /// Resolve a frame's signing ID without accepting it as a wire request for a specific witness.
+    pub(crate) fn get_by_id_or_hash(
+        &self,
+        hash: &TxHash,
+    ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
+        self.get(hash).or_else(|| self.get(self.all_transactions.frame_hashes.get(hash)?))
+    }
+
     /// Returns transactions for the multiple given hashes, if they exist.
     pub(crate) fn get_all(
         &self,
@@ -1566,6 +1574,8 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     max_account_slots: usize,
     /// _All_ transactions identified by their hash.
     by_hash: B256Map<Arc<ValidPoolTransaction<T>>>,
+    /// Frame RPC ID to full network hash. Non-frame transactions need no second entry.
+    frame_hashes: B256Map<TxHash>,
     /// _All_ transaction in the pool sorted by their sender and nonce pair.
     txs: BTreeMap<TransactionId, PoolInternalTransaction<T>>,
     /// Contains the currently known information about the senders.
@@ -2006,12 +2016,20 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.txs.range_mut(id..).take_while(|(other, _)| id.sender == other.sender)
     }
 
+    fn remove_hash(&mut self, hash: &TxHash) -> Option<Arc<ValidPoolTransaction<T>>> {
+        let tx = self.by_hash.remove(hash)?;
+        if tx.transaction.rpc_hash() != hash {
+            self.frame_hashes.remove(tx.transaction.rpc_hash());
+        }
+        Some(tx)
+    }
+
     /// Removes a transaction from the set using its hash.
     pub(crate) fn remove_transaction_by_hash(
         &mut self,
         tx_hash: &B256,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
-        let tx = self.by_hash.remove(tx_hash)?;
+        let tx = self.remove_hash(tx_hash)?;
         self.frame_reservations.remove(tx.hash());
         let internal = self.txs.remove(&tx.transaction_id)?;
         self.remove_auths(&internal);
@@ -2029,7 +2047,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         tx_id: &TransactionId,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, SubPool)> {
         let internal = self.txs.remove(tx_id)?;
-        let tx = self.by_hash.remove(internal.transaction.hash())?;
+        let tx = self.remove_hash(internal.transaction.hash())?;
         self.frame_reservations.remove(tx.hash());
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
@@ -2082,8 +2100,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.tx_decr(internal.transaction.sender_id(), internal.transaction.sender());
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
 
-        let result =
-            self.by_hash.remove(internal.transaction.hash()).map(|tx| (tx, internal.subpool));
+        let result = self.remove_hash(internal.transaction.hash()).map(|tx| (tx, internal.subpool));
 
         self.remove_auths(&internal);
 
@@ -2445,7 +2462,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 self.tx_type_counts.inc(pool_tx.transaction.transaction.ty());
                 let replaced = entry.insert(pool_tx);
                 self.tx_type_counts.dec(replaced.transaction.transaction.ty());
-                self.by_hash.remove(replaced.transaction.hash());
+                self.remove_hash(replaced.transaction.hash());
                 self.by_hash.insert(new_hash, new_transaction);
 
                 self.remove_auths(&replaced);
@@ -2455,6 +2472,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
             }
         }
 
+        if transaction.transaction.rpc_hash() != transaction.hash() {
+            self.frame_hashes.insert(*transaction.transaction.rpc_hash(), *transaction.hash());
+        }
         if let Some(auths) = &transaction.authority_ids {
             let tx_hash = transaction.hash();
             for auth in auths {
@@ -2590,6 +2610,7 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             minimal_protocol_basefee: MIN_PROTOCOL_BASE_FEE,
             block_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
             by_hash: Default::default(),
+            frame_hashes: Default::default(),
             txs: Default::default(),
             sender_info: Default::default(),
             tx_counter: Default::default(),
@@ -2849,8 +2870,6 @@ mod tests {
                 head_hash: B256::ZERO,
                 dependencies: Default::default(),
                 expires_at: None,
-
-                exclusive_payer: false,
             }))
             .unwrap();
         ValidPoolTransaction {

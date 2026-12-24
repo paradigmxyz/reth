@@ -3,7 +3,7 @@
 use super::{call::request_gas_price, Call, LoadPendingBlock};
 use crate::{AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError};
 use alloy_consensus::{Transaction, TxEip8141};
-use alloy_eips::eip8141::{FrameLimits, FrameReceipt, FrameStatus};
+use alloy_eips::eip8141::{FrameLimits, FrameReceipt, FrameStatus, MAX_FRAME_FEE};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, BlockId};
@@ -24,7 +24,7 @@ use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_types::{
     cache::db::{apply_block_overrides, apply_state_overrides},
     error::api::{FromEvmHalt, FromRevert},
-    transaction::{frame_proof_padding_gas, has_signed_frame_proofs},
+    transaction::{frame_gas_with_proofs, has_signed_frame_proofs},
     EthApiError, RpcInvalidTransactionError,
 };
 use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
@@ -91,7 +91,7 @@ pub trait EstimateCall: Call {
         if is_frame {
             request.as_mut().gas = None;
 
-            request.as_mut().max_fee.get_or_insert(U256::MAX);
+            request.as_mut().max_fee.get_or_insert(MAX_FRAME_FEE);
             if request.as_ref().frame_priority_fee().is_none() {
                 request.as_mut().set_frame_priority_fee(U256::ZERO);
             }
@@ -145,11 +145,6 @@ pub trait EstimateCall: Call {
         };
 
         let request_gas_price = request_gas_price(request.as_ref(), evm_env.block_base_fee());
-        let proof_padding_gas = frame_proof_padding_gas(
-            request.as_ref().frames.as_deref().unwrap_or_default(),
-            evm_env.version(),
-        )
-        .map_err(Self::Error::from_eth_err)?;
         let mut tx_env = self.create_txn_env(&evm_env, request, &mut db)?;
 
         // Check funds of the sender (only useful to check if transaction gas price is more than 0).
@@ -162,13 +157,9 @@ pub trait EstimateCall: Call {
         }
 
         if let Some(frame) = tx_env.frame_transaction() {
-            let gas = FrameGas::calculate(frame, evm_env.version())
-                .map_err(reth_evm::execute::map_handler_error)
-                .map_err(Self::Error::from_evm_err)?;
-            let estimated_gas = gas
-                .maximum
-                .checked_add(proof_padding_gas)
-                .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
+            let estimated_gas = frame_gas_with_proofs(frame, evm_env.version())
+                .map_err(Self::Error::from_eth_err)?
+                .maximum;
             if self.call_gas_limit() != 0 && estimated_gas > self.call_gas_limit() {
                 return Err(EthApiError::InvalidParams(
                     "frame transaction exceeds the RPC gas cap".into(),
@@ -388,8 +379,9 @@ pub trait EstimateCall: Call {
                 .as_ref()
                 .and_then(|block| block.gas_limit)
                 .unwrap_or_else(|| evm_env.block_env().gas_limit.to::<u64>());
+            let tx_cap = evm_env.version().tx_gas_caps().0;
             let mut combined_cap =
-                if self.call_gas_limit() == 0 { u64::MAX } else { self.call_gas_limit() };
+                if self.call_gas_limit() == 0 { tx_cap } else { self.call_gas_limit().min(tx_cap) };
             // Initial probes must fit the signed fee budget before gas limits can be refined.
             if let Some(budget) = request.as_ref().max_fee {
                 let block_overrides = overrides.block.as_ref();
@@ -415,11 +407,6 @@ pub trait EstimateCall: Call {
             }
             // Reserve transaction overhead and every explicit allocation before assigning defaults.
             let tx_env = self.converter().tx_env(request.clone(), &evm_env)?;
-            let proof_padding_gas = frame_proof_padding_gas(
-                request.as_ref().frames.as_deref().unwrap_or_default(),
-                evm_env.version(),
-            )
-            .map_err(Self::Error::from_eth_err)?;
             let limits = FrameLimits {
                 execution: evm_env.version().tx_gas_limit_cap.min(block_limit),
                 state: block_limit,
@@ -430,7 +417,6 @@ pub trait EstimateCall: Call {
                 evm_env.version(),
                 limits,
                 combined_cap,
-                proof_padding_gas,
             )
             .map_err(Self::Error::from_eth_err)?;
             let permit = self
@@ -482,12 +468,10 @@ pub trait EstimateCall: Call {
                     env.version(),
                     limits,
                     combined_cap,
-                    proof_padding_gas,
                 )
                 .map_err(Self::Error::from_eth_err)?;
                 let remaining = combined_cap
                     .checked_sub(gas.maximum)
-                    .and_then(|gas| gas.checked_sub(proof_padding_gas))
                     .ok_or_else(|| invalid("frame transaction exceeds the gas cap"))?;
                 let execution_count = missing.iter().filter(|(_, state)| !state).count() as u64;
                 let state_count = missing.len() as u64 - execution_count;
@@ -529,7 +513,6 @@ pub trait EstimateCall: Call {
                             env.version(),
                             limits,
                             combined_cap,
-                            proof_padding_gas,
                         )
                         .map_err(Self::Error::from_eth_err)?;
                         let frame = request
@@ -606,7 +589,6 @@ pub trait EstimateCall: Call {
                     env.version(),
                     limits,
                     combined_cap,
-                    proof_padding_gas,
                 )
                 .map_err(Self::Error::from_eth_err)?;
                 let mut evm = this.evm_config().evm_with_env(&mut db, env);
@@ -762,22 +744,15 @@ fn frame_gas_allowance(
     version: &Version,
     limits: FrameLimits,
     combined_cap: u64,
-    proof_padding_gas: u64,
 ) -> Result<(FrameGas, FrameLimits), EthApiError> {
     let invalid = || EthApiError::InvalidParams("frame transaction exceeds the gas cap".into());
-    let gas = FrameGas::calculate(tx, version)
-        .map_err(reth_evm::execute::map_handler_error)
-        .map_err(EthApiError::from)?;
-    let execution = gas
-        .intrinsic
-        .checked_add(tx.total_frame_execution_gas_limit())
-        .and_then(|gas| gas.checked_add(proof_padding_gas))
-        .ok_or_else(invalid)?;
-    let floored = gas.execution.checked_add(proof_padding_gas).ok_or_else(invalid)?;
-    if floored.checked_add(gas.state).is_none_or(|maximum| maximum > combined_cap) {
+    let gas = frame_gas_with_proofs(tx, version)?;
+    let execution =
+        gas.intrinsic.checked_add(tx.total_frame_execution_gas_limit()).ok_or_else(invalid)?;
+    if gas.maximum > combined_cap {
         return Err(invalid());
     }
-    if floored > limits.execution {
+    if gas.execution > limits.execution {
         return Err(EthApiError::InvalidParams(
             "frame transaction exceeds the execution gas cap".into(),
         ));
@@ -797,7 +772,7 @@ fn frame_gas_allowance(
                 .ok_or_else(invalid)?,
             state: limits
                 .state
-                .min(combined_cap.checked_sub(floored).ok_or_else(invalid)?)
+                .min(combined_cap.checked_sub(gas.execution).ok_or_else(invalid)?)
                 .checked_sub(gas.state)
                 .ok_or_else(invalid)?,
         },

@@ -4,8 +4,8 @@
 use super::{EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState, SpawnBlocking};
 use crate::{
     helpers::{estimate::EstimateCall, spec::SignersForRpc},
-    FromEthApiError, FromEvmError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt,
-    RpcReceipt, RpcTransaction,
+    FromEthApiError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcReceipt,
+    RpcTransaction,
 };
 use alloy_consensus::{
     transaction::{TransactionMeta, TxHashRef},
@@ -13,7 +13,9 @@ use alloy_consensus::{
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::{eip2718::Encodable2718, eip4844::DATA_GAS_PER_BLOB, BlockId};
+use alloy_eips::{
+    eip2718::Encodable2718, eip4844::DATA_GAS_PER_BLOB, eip8141::MAX_FRAME_FEE, BlockId,
+};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
@@ -28,7 +30,7 @@ use reth_primitives_traits::{
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
-    transaction::{frame_proof_padding_gas, has_signed_frame_proofs},
+    transaction::{frame_gas_with_proofs, has_signed_frame_proofs},
     utils::{binary_search, decode_raw_transaction},
     EthApiError::{self, TransactionConfirmationTimeout},
     EthResult, FillTransaction, SignError, TransactionSource,
@@ -38,8 +40,7 @@ use reth_storage_api::{
     TransactionsProvider,
 };
 use reth_transaction_pool::{
-    AddedTransactionOutcome, PoolPooledTx, PoolTransaction, PoolTx, TransactionOrigin,
-    TransactionPool,
+    PoolPooledTx, PoolTransaction, PoolTx, TransactionOrigin, TransactionPool,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -242,10 +243,11 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send {
         async move {
             // Note: this is mostly used to fetch pooled transactions so we check the pool first
-            if let Some(tx) =
-                self.pool().get_pooled_transaction_element(hash).map(|tx| tx.encoded_2718().into())
+            if let Some(pooled) = self.pool().get(&hash) &&
+                *pooled.transaction.rpc_hash() == hash &&
+                let Some(tx) = self.pool().get_pooled_transaction_element(*pooled.hash())
             {
-                return Ok(Some(tx))
+                return Ok(Some(tx.encoded_2718().into()))
             }
 
             self.spawn_blocking_io(move |ref this| {
@@ -585,8 +587,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 })?;
 
             // submit the transaction to the pool with a `Local` origin
-            let AddedTransactionOutcome { hash, .. } = self
-                .pool()
+            let hash = *pool_transaction.rpc_hash();
+            self.pool()
                 .add_transaction(TransactionOrigin::Local, pool_transaction)
                 .await
                 .map_err(Self::Error::from_eth_err)?;
@@ -662,7 +664,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 );
             }
             if needs_budget {
-                request.as_mut().max_fee = Some(U256::MAX);
+                request.as_mut().max_fee = Some(MAX_FRAME_FEE);
             }
 
             request = self
@@ -671,23 +673,15 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             if needs_budget {
                 let (evm_env, _) = self.evm_env_at(BlockId::pending()).await?;
                 let preview = self.converter().tx_env(request.clone(), &evm_env)?;
-                let proof_padding_gas = frame_proof_padding_gas(
-                    request.as_ref().frames.as_deref().unwrap_or_default(),
-                    evm_env.version(),
-                )
-                .map_err(Self::Error::from_eth_err)?;
                 // Built-in witnesses are filled after this unsigned request is returned.
-                let max_gas = evm2::ethereum::eip8141::FrameGas::calculate(
+                let max_gas = frame_gas_with_proofs(
                     preview.frame_transaction().ok_or_else(|| {
                         EthApiError::EvmCustom("missing frame transaction".into())
                     })?,
                     evm_env.version(),
                 )
-                .map_err(reth_evm::execute::map_handler_error)
-                .map_err(Self::Error::from_evm_err)?
-                .maximum
-                .checked_add(proof_padding_gas)
-                .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
+                .map_err(Self::Error::from_eth_err)?
+                .maximum;
                 let header = self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
                 let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
                 let tip = request.as_ref().frame_priority_fee().unwrap_or_default();
@@ -705,7 +699,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                             U256::from(blob_gas)
                                 .saturating_mul(blob_fee)
                                 .saturating_mul(U256::from(2)),
-                        ),
+                        )
+                        .min(MAX_FRAME_FEE),
                 );
             }
             Ok(request)
@@ -1014,9 +1009,12 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
             }
 
             // tx not found on disk, check pool
-            if let Some(tx) = self.pool().get(&hash).map(|tx| tx.transaction.clone_into_consensus())
+            if let Some(tx) = self.pool().get(&hash) &&
+                *tx.transaction.rpc_hash() == hash
             {
-                return Ok(Some(TransactionSource::Pool(tx.into())));
+                return Ok(Some(TransactionSource::Pool(
+                    tx.transaction.clone_into_consensus().into(),
+                )));
             }
 
             Ok(None)

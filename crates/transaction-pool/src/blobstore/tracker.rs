@@ -1,6 +1,7 @@
 //! Support for maintaining the blob pool.
 
-use alloy_consensus::{transaction::TxHashRef, Transaction, Typed2718};
+use crate::maintain::pool_hash;
+use alloy_consensus::{Transaction, Typed2718};
 use alloy_primitives::{BlockNumber, B256};
 use reth_execution_types::ChainBlocks;
 use reth_primitives_traits::{Block, BlockBody, SignedTransaction};
@@ -49,7 +50,7 @@ impl BlobStoreCanonTracker {
                 .transactions()
                 .iter()
                 .filter(|tx| tx.is_eip4844() || (*tx).blob_count().is_some_and(|count| count > 0))
-                .map(|tx| *tx.tx_hash());
+                .map(pool_hash);
             (*num, iter)
         });
         self.add_blocks(blob_txs);
@@ -89,6 +90,7 @@ pub enum BlobStoreUpdates {
 mod tests {
     use super::*;
     use alloy_consensus::{Header, Signed, TxEip8141};
+    use alloy_eips::Encodable2718;
     use alloy_primitives::{Sealable, Signature};
     use reth_ethereum_primitives::{Transaction, TransactionSigned};
     use reth_execution_types::Chain;
@@ -119,7 +121,8 @@ mod tests {
             TxEip8141 { blob_versioned_hashes: vec![B256::repeat_byte(1)], ..Default::default() }
                 .seal_slow(),
         );
-        let hash = *with_blobs.tx_hash();
+        let hash = with_blobs.trie_hash();
+        assert_ne!(hash, *with_blobs.tx_hash());
         let without_blobs = TransactionSigned::Eip8141(TxEip8141::default().seal_slow());
         let block = RecoveredBlock::new_sealed(
             SealedBlock::from_sealed_parts(

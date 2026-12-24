@@ -457,7 +457,11 @@ where
 {
     /// Returns a stream that yields all transaction hashes emitted by the txpool.
     fn pending_transaction_hashes_stream(&self) -> impl Stream<Item = TxHash> {
-        ReceiverStream::new(self.eth_api.pool().pending_transactions_listener())
+        ReceiverStream::new(
+            self.eth_api.pool().pending_transactions_listener_for(
+                reth_transaction_pool::TransactionListenerKind::Rpc,
+            ),
+        )
     }
 
     /// Returns a stream that yields all transactions emitted by the txpool.

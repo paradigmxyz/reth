@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-eels_tag="hegota-devnet-0"
-enginex_tag="${eels_tag}@sha256:f163ca04dfef48a7e8eb17ea17868b373351dfebdaee3ab5913411e9b8a938fb"
-wirex_tag="${eels_tag}@sha256:c24a182e6dee73dc813844f134a1a81f86af366f979280398ca0568081469bb7"
+eels_tag="hegota-devnet-1"
+rlp_tag="${eels_tag}@sha256:577ad3614e32a4e5c84640a54c59bf5261224199e6f004141231c6bff772965a"
+enginex_tag="${eels_tag}@sha256:9c94ef009bc8b3fde4c8709f19b551794beed4df270f3c2a2e5f966f69fa549c"
+wirex_tag="${eels_tag}@sha256:3e38e866bac39f6661cd33c67821ef5c8984e8f2b2808ec7e8a9d70ac040a0d0"
 stable_tag="v21.0.3"
 reorg_tag="${stable_tag}@sha256:3bad340f1f8d24809beb93b8ba06a89ca854b604d7af136ed3fec9939a0af010"
 
@@ -17,6 +18,9 @@ go build .
 
 # Run each hive command in the background for each simulator and wait
 echo "Building images"
+./hive -client reth --sim "ethereum/eels/consume-rlp" \
+    --sim.buildarg tag="${rlp_tag}" \
+    --sim.timelimit 1s || true &
 ./hive -client reth --sim "ethereum/eels/consume-enginex" \
     --sim.buildarg tag="${enginex_tag}" \
     --sim.timelimit 1s || true &
@@ -36,6 +40,7 @@ wait
 echo "Saving images"
 saving_pids=( )
 docker save hive/hiveproxy:latest -o ../hive_assets/hiveproxy.tar & saving_pids+=( $! )
+docker save hive/simulators/ethereum/eels/consume-rlp:latest -o ../hive_assets/eels_rlp.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-enginex:latest -o ../hive_assets/eels_enginex.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-wirex:latest -o ../hive_assets/eels_wirex.tar & saving_pids+=( $! )
 docker save hive/simulators/ethereum/eels/consume-reorg:latest -o ../hive_assets/eels_reorg.tar & saving_pids+=( $! )

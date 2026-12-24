@@ -14,8 +14,8 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{error::RpcPoolError, EthApiError};
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
-    error::Eip4844PoolTransactionError, AddedTransactionOutcome, EthBlobTransactionSidecar,
-    EthPoolTransaction, PoolTransaction, PoolTx,
+    error::Eip4844PoolTransactionError, EthBlobTransactionSidecar, EthPoolTransaction,
+    PoolTransaction, PoolTx,
 };
 
 impl<N, Rpc> EthTransactions for EthApi<N, Rpc>
@@ -85,6 +85,7 @@ where
                     })?;
         }
 
+        let rpc_hash = *pool_transaction.rpc_hash();
         // forward the transaction to the specific endpoint if configured.
         if let Some(client) = self.raw_tx_forwarder() {
             tracing::debug!(target: "rpc::eth", hash = %pool_transaction.hash(), "forwarding raw transaction to forwarder");
@@ -98,6 +99,8 @@ where
                     tracing::debug!(target: "rpc::eth", %err, hash=% *pool_transaction.hash(), "failed to forward raw transaction");
                 }).map_err(EthApiError::other)?;
 
+            // A forwarder may still return the witness-inclusive network hash.
+            let hash = if hash == *pool_transaction.hash() { rpc_hash } else { hash };
             // Retain tx in local tx pool after forwarding, for local RPC usage.
             let _ = self.inner.add_pool_transaction(origin, pool_transaction).await;
 
@@ -107,10 +110,9 @@ where
         // broadcast raw transaction to subscribers if there is any.
         self.broadcast_raw_transaction(tx);
 
-        let AddedTransactionOutcome { hash, .. } =
-            self.inner.add_pool_transaction(origin, pool_transaction).await?;
+        self.inner.add_pool_transaction(origin, pool_transaction).await?;
 
-        Ok(hash)
+        Ok(rpc_hash)
     }
 }
 
@@ -132,7 +134,7 @@ mod tests {
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
-        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode},
+        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode, MAX_FRAME_FEE},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::{
@@ -240,7 +242,8 @@ mod tests {
     }
 
     fn proof_frame(sender: Address, witness: &[u8]) -> Frame {
-        let mut data = vec![0; 12];
+        let mut data = vec![0; 14];
+        data[..2].fill(32);
         data.extend_from_slice(sender.as_slice());
         data.extend_from_slice(&[0; 32]);
         data.extend_from_slice(witness);
@@ -778,7 +781,15 @@ mod tests {
 
         let mut partial: TransactionRequest = frame_tx.clone().into();
         partial.max_fee = None;
-        let priority = U256::ONE << 180;
+        partial.set_frame_priority_fee(MAX_FRAME_FEE + U256::ONE);
+        assert!(matches!(
+            eth_api.fill_transaction(partial.clone()).await.unwrap_err(),
+            EthApiError::TransactionConversionError(
+                reth_rpc_convert::TransactionConversionError::FromTxReq(err)
+            ) if err == "EIP-8141 fee fields must fit in 128 bits"
+        ));
+
+        let priority = U256::ONE << 96;
         partial.set_frame_priority_fee(priority);
         let filled = eth_api.fill_transaction(partial).await.unwrap();
         let tx = filled.tx.frame_transaction().unwrap();
@@ -820,17 +831,25 @@ mod tests {
             ..Default::default()
         };
         let filled = api.fill_transaction(request.clone()).await.unwrap();
-        let signed = api
-            .sign_transaction(filled.tx.frame_transaction().unwrap().clone().into())
-            .await
-            .unwrap();
+        let unsigned = filled.tx.frame_transaction().unwrap();
+        let estimate = EthCall::estimate_gas_at(
+            &api,
+            unsigned.clone().into(),
+            BlockId::latest(),
+            EvmOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let signed = api.sign_transaction(unsigned.clone().into()).await.unwrap();
         let hash = api.send_transaction_request(request).await.unwrap();
         let pooled =
             api.pool().get(&hash).unwrap().transaction.clone().into_consensus().into_inner();
         assert_eq!(pooled.encoded_2718().as_slice(), signed.as_ref());
         let tx = pooled.frame_transaction().unwrap();
+        assert_eq!(hash, tx.signature_hash());
+        assert_eq!(estimate, U256::from(tx.gas_limit()));
         let mut input = tx.frames[0].data.to_vec();
-        input[32..64].copy_from_slice(tx.signature_hash().as_slice());
+        input[34..66].copy_from_slice(tx.signature_hash().as_slice());
         let mut gas = GasTracker::new_isolated(frame_verifiers::SECP256K1_GAS, 0);
         frame_verifiers::secp256k1(&input, &mut gas).unwrap();
         assert!(tx.frames[1].limits.execution > 0);
@@ -868,14 +887,13 @@ mod tests {
         assert_eq!(frame_tx.chain_id, 1);
         assert_eq!(frame_tx.frames[1].limits, limits);
         assert_eq!(frame_tx.frames.len(), 2);
-        assert!(frame_tx.frames[0].proof().unwrap().proof.is_empty());
+        assert_eq!(frame_tx.frames[0].data, proof_frame(address, &[]).data);
         let mut completed = frame_tx.clone();
         completed.frames[0] = proof_frame(address, &[0; 65]);
         let fee_rate = U256::from(2_000_000_000u64) + frame_tx.fees.max_priority_fee_per_gas;
         assert!(frame_tx.fees.max_fee >= U256::from(completed.gas_limit()) * fee_rate);
         let json = serde_json::to_value(&filled).unwrap();
         assert!(json["tx"].get("signatures").is_none());
-        assert_eq!(frame_tx.frames[0].data.len(), 64);
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
     }
 
@@ -1157,8 +1175,7 @@ mod tests {
         };
         let filled = api.fill_transaction(request(0)).await.unwrap();
         let frames = &filled.tx.frame_transaction().unwrap().frames;
-        assert_eq!(frames[0].data.len(), 64 + 65);
-        assert!(frames[0].data[64..].iter().all(|byte| *byte == 0));
+        assert_eq!(frames[0].data, proof_frame(sender, &[0; 65]).data);
         assert!(frames[0].limits.execution > 0);
         assert!(frames[1].limits.execution > 0);
         // A non-zero contract proof is treated as signed, so its limits must be supplied.
@@ -1222,19 +1239,36 @@ mod tests {
                 nonce: Some(0),
                 nonce_keys: Some(vec![]),
                 gas: None,
-                max_fee: Some(U256::MAX),
+                max_fee: Some(MAX_FRAME_FEE),
                 max_priority_fee_per_gas: Some(0),
                 ..tx_req.clone()
             })
             .expect("frame request should convert")
             .gas_limit();
 
-        let estimated =
-            EthCall::estimate_gas_at(&eth_api, tx_req, BlockId::latest(), EvmOverrides::default())
-                .await
-                .expect("frame gas estimation should succeed");
+        let estimate = |request| {
+            EthCall::estimate_gas_at(&eth_api, request, BlockId::latest(), EvmOverrides::default())
+        };
+        assert_eq!(estimate(tx_req.clone()).await.unwrap(), U256::from(expected));
 
-        assert_eq!(estimated, U256::from(expected));
+        // The completed frames have 128 ordinary RLP bytes and 6,772 signature bytes.
+        let proof = Frame {
+            mode: FrameMode::Proof,
+            target: alloy_eips::eip8141::LEANSPHINCS_VERIFIER.into(),
+            limits: FrameLimits { execution: 23_600, state: 0 },
+            data: [&[40, 40][..], &[1; 40], &[0; 40]].concat().into(),
+            ..Default::default()
+        };
+        let verify = Frame {
+            mode: FrameMode::Verify,
+            flags: 3,
+            limits: FrameLimits { execution: 10_000, state: 0 },
+            ..Default::default()
+        };
+        let request =
+            TransactionRequest { frames: Some(vec![proof.into(), verify.into()]), ..tx_req };
+        let floor = 12_000 + 128 * 64 + 6_772 * 48;
+        assert_eq!(estimate(request).await.unwrap(), U256::from(floor));
     }
 
     #[reth_concurrency::test]
@@ -1465,17 +1499,20 @@ mod tests {
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x0000a087e18201adfab5f03b33cb571f7e158344",
+                "0x8874c93c00294137fc7f76089058d1cdf40a8483",
             ),
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+                "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
             ),
         ] {
             assert!(config["current"]["systemContracts"].get(name).is_none());
             for fork in ["next", "last"] {
                 assert_eq!(config[fork]["systemContracts"][name], address);
             }
+        }
+        for fork in ["next", "last"] {
+            assert!(config[fork]["systemContracts"].get("LEANXMSS_VERIFIER_ADDRESS").is_none());
         }
     }
 }
