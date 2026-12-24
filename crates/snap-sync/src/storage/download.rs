@@ -39,7 +39,7 @@ pub const DEFAULT_STORAGE_REQUESTS: usize = 4;
 ///
 /// Responses commit in contract order, so a download resumes from the persisted progress. At most
 /// [`DEFAULT_STORAGE_REQUESTS`] are requested ahead of their commits. A contract too large for one
-/// response is split into slices requested the same way.
+/// response is split into slices requested the same way, with the same limit of their own.
 pub struct StorageRangeDownload<C, F> {
     pub(crate) context: DownloadContext<C, F>,
     // Contracts asked for per request.
@@ -81,6 +81,9 @@ impl<C, F> StorageRangeDownload<C, F> {
     }
 
     /// Returns this download keeping at most `max_requests` requests in flight, at least one.
+    ///
+    /// The slices of a large contract count separately from later contracts already requested, so
+    /// up to `2 * max_requests - 1` requests are in flight while one downloads.
     pub const fn with_max_requests(mut self, max_requests: usize) -> Self {
         self.max_requests = if max_requests == 0 { 1 } else { max_requests };
         self
