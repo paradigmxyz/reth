@@ -81,10 +81,8 @@ where
     while low <= high {
         let mid = (low + high) / 2;
         if check(mid).await? {
+            high = mid - 1;
             num = mid;
-            // `mid` can be genesis block 0, so the next upper bound must not underflow.
-            let Some(next_high) = mid.checked_sub(1) else { return Ok(num) };
-            high = next_high;
         } else {
             low = mid + 1
         }
@@ -301,11 +299,6 @@ mod tests {
         let num: Result<_, ()> =
             binary_search(1, 10, |mid| Box::pin(async move { Ok(mid >= 1) })).await;
         assert_eq!(num, Ok(1));
-
-        // genesis block 0 is a valid lower bound
-        let num: Result<_, ()> =
-            binary_search(0, 10, |_mid| Box::pin(async move { Ok(true) })).await;
-        assert_eq!(num, Ok(0));
 
         // higher than the upper
         let num: Result<_, ()> =

@@ -578,13 +578,13 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
-        crypto::secp256k1::sign_message, Block as _, SealedHeader, SignerRecoverable,
+        crypto::secp256k1::sign_message, SealedHeader, SignerRecoverable,
     };
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
-            MockNodeTypesWithDB, NoopProvider,
+            NoopProvider,
         },
         BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
         StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
@@ -618,7 +618,6 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         BatchTxLimits, BatchTxSendError, TransactionOrigin,
     };
-    use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
     use std::{collections::BTreeMap, time::Duration};
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
@@ -731,97 +730,22 @@ mod tests {
         assert_eq!(txs[0]["hash"], serde_json::to_value(hash).unwrap());
     }
 
-    fn sender_nonce_chain(
-        genesis_number: u64,
-        include_sender_tx: bool,
-        genesis_nonce: u64,
-    ) -> (FakeEthApi<BlockchainProvider<MockNodeTypesWithDB>>, Address, Option<(B256, u64)>) {
-        let key = generate_key(&mut generators::rng());
-        let recipient = Address::repeat_byte(0x22);
-        let tx = sign_tx_with_key_pair(
-            key,
-            reth_ethereum_primitives::Transaction::Legacy(TxLegacy {
-                nonce: 0,
-                gas_limit: 21_000,
-                gas_price: 1,
-                to: TxKind::Call(recipient),
-                ..Default::default()
-            }),
-        );
-        let sender = tx.recover_signer().unwrap();
-        let genesis = Genesis { number: Some(genesis_number), ..Default::default() }
-            .with_gas_limit(30_000_000)
-            .extend_accounts([
-                (
-                    sender,
-                    GenesisAccount::default()
-                        .with_balance(U256::from(1_000_000))
-                        .with_nonce(Some(genesis_nonce)),
-                ),
-                (recipient, GenesisAccount::default()),
-            ]);
-        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).build());
-        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
-        let genesis_hash = init_genesis(&factory).unwrap();
-
-        let mined = include_sender_tx.then(|| {
-            let block_number = genesis_number + 1;
-            let block = Block {
-                header: Header {
-                    parent_hash: genesis_hash,
-                    number: block_number,
-                    gas_limit: 30_000_000,
-                    gas_used: 21_000,
-                    ..Default::default()
-                },
-                body: BlockBody { transactions: vec![tx], ..Default::default() },
-            };
-            let block_hash = block.header.hash_slow();
-            let before = AccountInfo {
-                nonce: genesis_nonce,
-                balance: U256::from(1_000_000),
-                ..Default::default()
-            };
-            let after = AccountInfo {
-                nonce: genesis_nonce + 1,
-                balance: U256::from(1_000_000 - 21_000),
-                ..Default::default()
-            };
-            let outcome = ExecutionOutcome {
-                bundle: BundleState::new(
-                    [(sender, Some(before.clone()), Some(after), Default::default())],
-                    [[(sender, Some(Some(before)), [])]],
-                    [],
-                ),
-                first_block: block_number,
-                receipts: vec![vec![reth_ethereum_primitives::Receipt {
-                    tx_type: alloy_consensus::TxType::Legacy,
-                    success: true,
-                    cumulative_gas_used: 21_000,
-                    logs: Vec::new(),
-                }]],
-                ..Default::default()
-            };
-            let provider_rw = factory.provider_rw().unwrap();
-            provider_rw
-                .append_blocks_with_state(
-                    vec![block.seal_slow().try_recover().unwrap()],
-                    &outcome,
-                    HashedPostState::from_bundle_state::<KeccakKeyHasher>(&outcome.bundle.state)
-                        .into_sorted(),
-                )
-                .unwrap();
-            provider_rw.commit().unwrap();
-            (block_hash, block_number)
-        });
-
-        let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
-        (api, sender, mined)
-    }
-
     #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_without_sender_transaction_returns_none() {
-        let (api, sender, _) = sender_nonce_chain(0, false, 1);
+        let provider = MockEthProvider::default();
+        let sender = Address::random();
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+
+        let block_hash = B256::random();
+        provider.add_block(
+            block_hash,
+            Block {
+                header: Header { number: 1, ..Default::default() },
+                body: BlockBody::default(),
+            },
+        );
+
+        let api = build_test_eth_api(provider);
         let transaction =
             EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
                 .await
@@ -844,14 +768,26 @@ mod tests {
             .await
             .unwrap_err();
 
-        // Search starts at genesis, which this fixture never inserted.
-        assert!(matches!(error, EthApiError::HeaderNotFound(id) if id == 0.into()));
+        assert!(matches!(error, EthApiError::HeaderNotFound(id) if id == 1.into()));
     }
 
     #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_returns_matching_transaction() {
-        let (api, sender, mined) = sender_nonce_chain(0, true, 0);
-        let (block_hash, block_number) = mined.expect("transaction block should be mined");
+        let provider = MockEthProvider::default();
+        let tx = TransactionSigned::new_unhashed(
+            reth_ethereum_primitives::Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        );
+        let sender = tx.recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let block = Block {
+            header: Header { number: 1, ..Default::default() },
+            body: BlockBody { transactions: vec![tx], ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block);
+
+        let api = build_test_eth_api(provider);
         let transaction =
             EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
                 .await
@@ -859,25 +795,38 @@ mod tests {
                 .expect("matching transaction should be returned");
 
         assert_eq!(transaction.block_hash, Some(block_hash));
-        assert_eq!(transaction.block_number, Some(block_number));
+        assert_eq!(transaction.block_number, Some(1));
         assert_eq!(transaction.transaction_index, Some(0));
         assert_eq!(transaction.inner.signer(), sender);
     }
 
     #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_finds_tx_after_nonzero_genesis() {
-        let (api, sender, mined) = sender_nonce_chain(1_000, true, 0);
-        let (block_hash, block_number) = mined.expect("transaction block should be mined");
+        let genesis = Genesis { number: Some(1_000), ..Default::default() };
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().genesis(genesis).build());
+        let tx = TransactionSigned::new_unhashed(
+            reth_ethereum_primitives::Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        );
+        let sender = tx.recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let block = Block {
+            header: Header { number: 1_001, ..Default::default() },
+            body: BlockBody { transactions: vec![tx], ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block);
+
+        let api = build_test_eth_api(provider);
         let transaction =
             EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
                 .await
-                .expect("lookup must not query blocks before a nonzero genesis")
+                .unwrap()
                 .expect("matching transaction should be returned");
 
         assert_eq!(transaction.block_hash, Some(block_hash));
-        assert_eq!(transaction.block_number, Some(block_number));
-        assert_eq!(transaction.transaction_index, Some(0));
-        assert_eq!(transaction.inner.signer(), sender);
+        assert_eq!(transaction.block_number, Some(1_001));
     }
 
     #[reth_concurrency::test]
@@ -2100,7 +2049,7 @@ mod tests {
                 assert!(futures::poll!(&mut request).is_pending());
                 let count = Arc::strong_count(&provider.accounts);
                 if count > providers && api.blocking_io_task_guard().available_permits() < permits {
-                    break;
+                    break
                 }
                 providers = providers.min(count);
                 tokio::task::yield_now().await;

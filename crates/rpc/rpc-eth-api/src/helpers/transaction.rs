@@ -439,10 +439,9 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 return Ok(None);
             }
 
+            // The genesis block, which is not always block 0, contains no transactions.
+            let low = self.provider().chain_spec().genesis_header().number() + 1;
             let high = self.provider().best_block_number().map_err(Self::Error::from_eth_err)?;
-            // Genesis is not always block 0, and the matching transaction may be in the genesis
-            // block itself.
-            let low = self.provider().chain_spec().genesis_header().number();
 
             // Perform a binary search over the block range to find the block in which the sender's
             // nonce reached the requested nonce.
