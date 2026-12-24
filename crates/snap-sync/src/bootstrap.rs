@@ -1675,7 +1675,8 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn committed_storage_or_code_renews_the_retries() {
-        let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
+        let [first, second] = [B256::repeat_byte(0x11), B256::repeat_byte(0x22)];
+        let slots = vec![(first, U256::from(11)), (second, U256::from(12))];
         let mut with_storage = vec![(key(1), account(1))];
         with_storage[0].1.storage_root = storage_root_of(&slots);
         let codes = [Bytes::from_static(&[1; 4]), Bytes::from_static(&[2; 4])];
@@ -1686,9 +1687,9 @@ mod tests {
         // Half of the storage or code commits after two empty ranges, then a third empty reply
         // ends the pass.
         let storage = [
-            storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
+            storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, first]),
             storage_ranges(2, &[], &[], &[]),
-            storage_ranges(3, &[&slots[1..]], &slots, &[key(2)]),
+            storage_ranges(3, &[&slots[1..]], &slots, &[second]),
         ];
         let code = [byte_codes(1, &codes[..1]), byte_codes(2, &[]), byte_codes(3, &codes[1..])];
         for (accounts, [half, empty, rest]) in [(with_storage, storage), (with_code, code)] {

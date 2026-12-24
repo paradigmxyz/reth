@@ -70,6 +70,26 @@ impl StorageChunk {
     ) -> Self {
         Self { account, storage_root, from, slots, next }
     }
+
+    // Hashed address of the contract.
+    pub(crate) const fn account(&self) -> B256 {
+        self.account
+    }
+
+    // Slot the chunk was requested from.
+    pub(crate) const fn from(&self) -> B256 {
+        self.from
+    }
+
+    // Number of slots in the chunk.
+    pub(crate) const fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    // Slot the storage continues at, or none once the trie is exhausted.
+    pub(crate) const fn next(&self) -> Option<B256> {
+        self.next
+    }
 }
 
 /// How far the contracts of the account range being downloaded have their storage persisted.
