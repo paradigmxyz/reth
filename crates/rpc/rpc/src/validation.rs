@@ -43,7 +43,7 @@ use reth_rpc_server_types::result::{internal_rpc_err, invalid_params_rpc_err};
 use reth_storage_api::{
     BlockReaderIdExt, HashedPostStateProvider, StateProvider, StateProviderFactory,
 };
-use reth_tasks::{cancel::is_cancelled, CancelOnDrop, Runtime};
+use reth_tasks::Runtime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, thread::available_parallelism};
@@ -144,14 +144,13 @@ where
         self.metrics.cached_reads_skipped.increment(1);
     }
 
-    /// Runs the validation on a blocking task.
+    /// Runs the validation on a blocking task once a permit is available.
     ///
-    /// At most as many validations as available cores run at once, because the work is CPU bound.
-    /// A permit is acquired before the blocking task is spawned, so queued requests do not occupy
-    /// a blocking thread.
+    /// Validations are CPU bound, so at most as many run at once as there are available cores.
+    /// Requests that wait for a permit don't occupy a blocking thread.
     ///
-    /// If the request is dropped, the validation is skipped when it has not started, stopped when
-    /// it waits for the cached reads, and otherwise stopped after the block was executed.
+    /// The validation is skipped if the request is dropped before it starts and stopped at its next
+    /// suspension point if the request is dropped while it runs. It holds its permit until then.
     async fn spawn_validation<F>(&self, validation: F) -> RpcResult<()>
     where
         F: Future<Output = Result<(), ValidationApiError>> + Send + 'static,
@@ -162,32 +161,18 @@ where
             .acquire_owned()
             .await
             .map_err(|_| internal_rpc_err("Validation permits closed"))?;
-
         let (mut tx, rx) = oneshot::channel();
-        let cancel = CancelOnDrop::default();
-        let request = cancel.clone();
-        let handle = self.task_spawner.handle().clone();
 
-        self.task_spawner.spawn_blocking_task_fn(move || {
-            // Held until the validation finishes.
+        self.task_spawner.spawn_blocking_task(async move {
             let _permit = permit;
-            // The scope has to wrap `block_on`, because the validation runs while it polls.
-            let result = cancel.scope(|| {
-                handle.block_on(async {
-                    reth_concurrency::_async::select! {
-                        biased;
-                        _ = tx.closed() => None,
-                        result = validation => Some(result),
-                    }
-                })
-            });
-            if let Some(result) = result {
-                let _ = tx.send(result.map_err(ErrorObject::from));
-            }
+            let result = reth_concurrency::_async::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = validation => result.map_err(ErrorObject::from),
+            };
+            let _ = tx.send(result);
         });
 
-        // Cancels the validation once the request is dropped.
-        let _request = request;
         rx.await.map_err(|_| internal_rpc_err("Internal blocking task error"))?
     }
 }
@@ -284,11 +269,6 @@ where
 
             let result = executor.execute_one(&block)?;
 
-            // Nobody waits for the result of a dropped request, so skip the remaining work.
-            if is_cancelled() {
-                return Err(ValidationApiError::Cancelled)
-            }
-
             // The executor rebuilds the block access list whenever the block header contains a
             // BAL hash. Comparing the rebuilt hash against the header post execution also
             // commits to the submitted access list, because the header's BAL hash is derived
@@ -323,6 +303,10 @@ where
             block.gas_limit().saturating_mul(MAX_CACHED_READS_BLOCKS),
         )
         .await;
+
+        // Block execution doesn't suspend, so this lets `spawn_validation` stop the validation of a
+        // dropped request before the remaining checks and the state root.
+        tokio::task::yield_now().await;
 
         self.consensus.validate_block_post_execution(
             &block,
@@ -858,8 +842,6 @@ pub enum ValidationApiError {
     InvalidBlockAccessList(alloy_rlp::Error),
     #[error("block accesses blacklisted address: {_0}")]
     Blacklist(Address),
-    #[error("validation cancelled")]
-    Cancelled,
     #[error(transparent)]
     Blob(#[from] BlobTransactionValidationError),
     #[error(transparent)]
@@ -889,7 +871,6 @@ impl From<ValidationApiError> for ErrorObject<'static> {
             ValidationApiError::MissingLatestBlock |
             ValidationApiError::MissingParentBlock |
             ValidationApiError::BlockTooOld |
-            ValidationApiError::Cancelled |
             ValidationApiError::Provider(_) => internal_rpc_err(error.to_string()),
             ValidationApiError::Execution(err) => match err {
                 error @ BlockExecutionError::Validation(_) => {
@@ -936,15 +917,9 @@ mod tests {
     use reth_payload_primitives::NewPayloadError;
     use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
     use reth_provider::test_utils::MockEthProvider;
-    use reth_tasks::{cancel::is_cancelled, Runtime};
+    use reth_tasks::Runtime;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc, Arc,
-        },
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::oneshot;
 
     fn test_execution_payload() -> ExecutionPayload {
@@ -1434,86 +1409,63 @@ mod tests {
         assert_eq!(cache.reads.accounts.len(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn spawn_validation_waits_for_a_permit() {
         let api = test_validation_api(MockEthProvider::default());
-        let permits = api.validation_permits.available_permits();
-        let held = api.validation_permits.clone().acquire_many_owned(permits as u32).await.unwrap();
+        let permits = api.validation_permits.available_permits() as u32;
+        let held = api.validation_permits.acquire_many(permits).await.unwrap();
 
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
+        let (started_tx, started_rx) = oneshot::channel();
         let mut request = Box::pin(api.spawn_validation(async move {
-            flag.store(true, Ordering::SeqCst);
+            started_tx.send(()).unwrap();
             Ok(())
         }));
+        reth_concurrency::_async::time::timeout(Duration::from_millis(100), &mut request)
+            .await
+            .unwrap_err();
 
-        // The request stays queued as long as all permits are taken.
-        tokio::time::timeout(Duration::from_millis(100), &mut request).await.unwrap_err();
-        assert!(!ran.load(Ordering::SeqCst));
-
-        // A dropped request that is still queued never starts its validation.
+        // A request that is dropped while it waits for a permit never starts its validation.
         drop(request);
         drop(held);
+        started_rx.await.unwrap_err();
         api.spawn_validation(async { Ok(()) }).await.unwrap();
-        assert!(!ran.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn spawn_validation_cancels_when_the_request_is_dropped() {
-        let api = test_validation_api(MockEthProvider::default());
-        let (started_tx, started_rx) = oneshot::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    /// The validation of a dropped request holds its permit while it executes the block. It then
+    /// keeps the reads of the execution and skips the state root.
+    #[reth_concurrency::test]
+    async fn dropped_validation_stops_after_execution() {
+        let (provider, block, mut message) = payment_free_submission();
+        message.value = U256::ZERO;
+        let parent_hash = block.parent_hash();
+        let registered_gas_limit = block.gas_limit();
+        let api = test_validation_api(provider.clone());
+        let permits = api.validation_permits.available_permits();
 
-        let request = tokio::spawn({
+        let (started_tx, started_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = reth_concurrency::sync::mpsc::channel();
+        let request = api.spawn_validation({
             let api = api.clone();
             async move {
-                api.spawn_validation(async move {
-                    started_tx.send(()).unwrap();
-                    // Blocks without yielding, like block execution.
-                    release_rx.recv().unwrap();
-                    cancelled_tx.send(is_cancelled()).unwrap();
-                    Ok(())
-                })
-                .await
+                started_tx.send(()).unwrap();
+                // Blocks without suspending, like block execution.
+                resume_rx.recv().unwrap();
+                api.validate_message_against_block(block, message, registered_gas_limit, None).await
             }
         });
+        // Drops the request while its validation runs.
+        reth_concurrency::_async::select! {
+            _ = request => panic!("validation finished before its request was dropped"),
+            _ = started_rx => {}
+        }
+        assert_eq!(api.validation_permits.available_permits(), permits - 1);
 
-        started_rx.await.unwrap();
-        request.abort();
-        request.await.unwrap_err();
-        release_tx.send(()).unwrap();
+        // All permits are available again once the validation stopped.
+        resume_tx.send(()).unwrap();
+        let _permits = api.validation_permits.acquire_many(permits as u32).await.unwrap();
 
-        assert!(cancelled_rx.await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn spawn_validation_stops_waiting_for_cached_reads_when_the_request_is_dropped() {
-        let api = test_validation_api(MockEthProvider::default());
-        let cache = api.cached_state.write().await;
-        let (started_tx, started_rx) = oneshot::channel();
-        let (done_tx, done_rx) = oneshot::channel();
-
-        let request = tokio::spawn({
-            let api = api.clone();
-            async move {
-                api.clone()
-                    .spawn_validation(async move {
-                        started_tx.send(()).unwrap();
-                        api.cached_reads(B256::ZERO).await;
-                        done_tx.send(()).unwrap();
-                        Ok(())
-                    })
-                    .await
-            }
-        });
-
-        started_rx.await.unwrap();
-        request.abort();
-        request.await.unwrap_err();
-        drop(cache);
-
-        // The validation is dropped instead of resuming once the cached reads are free.
-        done_rx.await.unwrap_err();
+        assert_eq!(api.cached_state.read().await.head, parent_hash);
+        // The mock provider removes a state root from this list whenever it computes one.
+        assert_eq!(provider.state_roots.lock().len(), 1);
     }
 }
