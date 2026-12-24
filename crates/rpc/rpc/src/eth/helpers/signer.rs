@@ -4,7 +4,7 @@ use alloy_dyn_abi::TypedData;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{map::AddressMap, Address, Signature, B256};
 use alloy_signer::SignerSync;
-use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
+use alloy_signer_local::{MnemonicBuilder, PrivateKeySigner};
 use reth_rpc_convert::SignableTxRequest;
 use reth_rpc_eth_api::helpers::{signer::Result, EthSigner};
 use reth_rpc_eth_types::SignError;
@@ -48,13 +48,9 @@ impl DevSigner {
     ) -> Vec<Box<dyn EthSigner<T, TxReq> + 'static>> {
         let mut signers = Vec::with_capacity(num as usize);
 
-        for i in 0..num {
-            let sk = MnemonicBuilder::<English>::default()
-                .phrase(mnemonic)
-                .index(i)
-                .expect("invalid derivation path")
-                .build()
-                .expect("failed to build signer from mnemonic");
+        // Iterating derives the seed, the slow part, only once.
+        for sk in MnemonicBuilder::from_phrase(mnemonic).into_iter().take(num as usize) {
+            let sk = sk.expect("failed to build signer from mnemonic");
 
             let address = sk.address();
             let addresses = vec![address];
@@ -118,7 +114,7 @@ impl<T: Decodable2718, TxReq: SignableTxRequest<T>> EthSigner<T, TxReq> for DevS
 mod tests {
     use super::*;
     use alloy_consensus::Transaction;
-    use alloy_primitives::{Bytes, TxKind, U256};
+    use alloy_primitives::{address, Bytes, TxKind, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
     use reth_ethereum_primitives::TransactionSigned;
 
@@ -269,5 +265,22 @@ mod tests {
         assert!(txn_signed.is_ok());
 
         assert_eq!(Bytes::from(message), txn_signed.unwrap().input().0);
+    }
+
+    #[test]
+    fn mnemonic_signers_use_consecutive_indices() {
+        let signers = DevSigner::from_mnemonic::<TransactionSigned, TransactionRequest>(
+            "test test test test test test test test test test test junk",
+            3,
+        );
+        let accounts = signers.iter().flat_map(|signer| signer.accounts()).collect::<Vec<_>>();
+        assert_eq!(
+            accounts,
+            [
+                address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+                address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
+                address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
+            ]
+        );
     }
 }
