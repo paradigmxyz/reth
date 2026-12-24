@@ -911,6 +911,10 @@ where
     fn cleanup_blobs(&self) {
         self.pool.cleanup_blobs()
     }
+
+    fn prune_sender_ids(&self) {
+        self.pool.prune_sender_ids()
+    }
 }
 
 impl<V, T, S> ValidatingPool for Pool<V, T, S>

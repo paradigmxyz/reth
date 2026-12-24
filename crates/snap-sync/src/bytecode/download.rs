@@ -21,7 +21,7 @@ pub const DEFAULT_CODE_HASHES: usize = 128;
 /// Code is content addressed, so a hash is requested only while no blob is stored for it, however
 /// many accounts reference it and whichever attempt fetched it.
 pub struct BytecodeDownload<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Code hashes asked for per request.
     max_hashes: usize,
 }

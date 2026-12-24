@@ -1,6 +1,6 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
-    identifier::{SenderId, TransactionId},
+    identifier::TransactionId,
     pool::pending::PendingTransaction,
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
@@ -9,7 +9,6 @@ use alloy_primitives::map::AddressSet;
 use core::fmt;
 use imbl::OrdMap;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashSet;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -102,7 +101,9 @@ pub struct BestTransactions<T: TransactionOrdering> {
     /// then can be moved from the `all` set to the `independent` set.
     pub(crate) independent: BTreeSet<PendingTransaction<T>>,
     /// There might be the case where a yielded transactions is invalid, this will track it.
-    pub(crate) invalid: FxHashSet<SenderId>,
+    ///
+    /// Tracks addresses because a sender's id can change while this iterator is alive.
+    pub(crate) invalid: AddressSet,
     /// Used to receive any new pending transactions that have been added to the pool after this
     /// iterator was static filtered
     ///
@@ -126,7 +127,7 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         tx: &Arc<ValidPoolTransaction<T::Transaction>>,
         _kind: InvalidPoolTransactionError,
     ) {
-        self.invalid.insert(tx.sender_id());
+        self.invalid.insert(tx.sender());
     }
 
     /// Returns the ancestor the given transaction, the transaction with `nonce - 1`.
@@ -212,10 +213,9 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             self.add_new_transactions();
             // Remove the next independent tx with the highest priority
             let best = self.pop_best()?;
-            let sender_id = best.transaction.sender_id();
 
             // skip transactions for which sender was marked as invalid
-            if self.invalid.contains(&sender_id) {
+            if self.invalid.contains(best.transaction.sender_ref()) {
                 debug!(
                     target: "txpool",
                     "[{:?}] skipping invalid transaction",

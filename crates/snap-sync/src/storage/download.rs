@@ -39,7 +39,7 @@ pub const DEFAULT_STORAGE_REQUESTS: usize = 4;
 /// Responses commit in contract order, so a download resumes from the persisted progress. At most
 /// [`DEFAULT_STORAGE_REQUESTS`] are requested ahead of their commits.
 pub struct StorageRangeDownload<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Contracts asked for per request.
     max_accounts: usize,
     // Scheduled slots fetched again per repair batch.

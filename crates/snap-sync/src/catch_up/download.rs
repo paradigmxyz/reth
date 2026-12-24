@@ -29,7 +29,7 @@ pub const DEFAULT_CATCH_UP_BLOCKS: u64 = 28;
 
 /// Applies the lists of the canonical blocks after the applied one, one request at a time.
 pub struct BlockAccessListCatchUp<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Blocks asked for per request.
     max_blocks: u64,
 }

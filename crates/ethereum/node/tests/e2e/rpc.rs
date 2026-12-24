@@ -762,6 +762,7 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Osaka)
+        .with_restartable_nodes()
         .with_rpc_modifier(|rpc| rpc.with_force_blob_sidecar_upcasting())
         .build_single()
         .await?;
@@ -817,6 +818,9 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("block hash mismatch"), "{err}");
+
+    // Close the database first: the process can crash if it exits while RocksDB is in use.
+    node.stop().await?;
 
     Ok(())
 }

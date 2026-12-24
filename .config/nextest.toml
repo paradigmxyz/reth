@@ -221,6 +221,7 @@ not (
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_4_tx_gossip_disabled) or
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_5_trusted_peer_trusted_policy) or
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_6_untrusted_peer_trusted_policy) or
+    test(=listener::tests::test_accept_error_backoff) or
     test(=listener::tests::test_incoming_listener) or
     test(=manager::tests::inbound_replacement_refreshes_pending_connection_metrics) or
     test(=manager::tests::incoming_handshake_failure_refreshes_pending_connection_metrics) or
