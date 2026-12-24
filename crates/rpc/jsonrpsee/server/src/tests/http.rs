@@ -28,7 +28,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -37,19 +37,21 @@ use crate::{
     middleware::rpc::RpcServiceBuilder, BatchRequestConfig, RegisterMethodError, RpcModule,
     ServerBuilder, ServerConfig, ServerHandle,
 };
-use jsonrpsee_core::RpcResult;
+use jsonrpsee_core::{server::ResponseStream, RpcResult};
 use jsonrpsee_test_utils::{
     helpers::*,
-    mocks::{Id, StatusCode},
+    mocks::{Id, StatusCode, WebSocketTestClient},
     TimeoutFutureExt,
 };
-use jsonrpsee_types::ErrorObjectOwned;
+use jsonrpsee_types::{ErrorCode, ErrorObjectOwned};
 use serde_json::Value as JsonValue;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::Notify,
 };
+use tracing::{subscriber::DefaultGuard, Level};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 use super::helpers::{MyAppError, TestContext};
 
@@ -57,6 +59,26 @@ fn init_logger() {
     let _ = tracing_subscriber::FmtSubscriber::builder()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
+}
+
+/// Records the level of every warning and error.
+#[derive(Clone, Default)]
+struct Faults(Arc<Mutex<Vec<Level>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for Faults {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let level = *event.metadata().level();
+        if level <= Level::WARN {
+            self.0.lock().unwrap().push(level);
+        }
+    }
+}
+
+/// Records on the current thread, which also runs the server of a `current_thread` test.
+fn record_faults() -> (Faults, DefaultGuard) {
+    let faults = Faults::default();
+    let subscriber = tracing_subscriber::registry().with(faults.clone());
+    (faults, tracing::subscriber::set_default(subscriber))
 }
 
 async fn server() -> (SocketAddr, ServerHandle) {
@@ -184,7 +206,7 @@ async fn single_method_call_with_multiple_params_of_different_types() {
 async fn single_method_call_with_faulty_params_returns_err() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
     let uri = to_http_uri(addr);
-    let expected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params","data":"invalid type: string \"this should be a number\", expected u64 at line 1 column 26"}}"#;
+    let expected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid type: string \"this should be a number\", expected u64 at line 1 column 26"}}"#;
 
     let req = r#"{"jsonrpc":"2.0","method":"add", "params":["this should be a number"],"id":1}"#;
     let response = http_request(req.into(), uri).with_default_timeout().await.unwrap().unwrap();
@@ -544,12 +566,18 @@ async fn can_set_the_max_request_body_size() {
 
 #[tokio::test]
 async fn can_set_the_max_response_size() {
+    let (faults, _guard) = record_faults();
     let addr = "127.0.0.1:0";
     // Set the max response size to 100 bytes
     let config = ServerConfig::builder().max_response_body_size(100).build();
     let server = ServerBuilder::with_config(config).build(addr).await.unwrap();
     let mut module = RpcModule::new(());
     module.register_method("anything", |_p, _cx| "a".repeat(101)).unwrap();
+    module
+        .register_streaming_method("stream_error", |_, _| async move {
+            Err(ErrorObjectOwned::owned(1, "a".repeat(101), None::<()>))
+        })
+        .unwrap();
     let addr = server.local_addr().unwrap();
     let uri = to_http_uri(addr);
     let handle = server.start(module);
@@ -559,6 +587,14 @@ async fn can_set_the_max_response_size() {
     let response =
         http_request(req.into(), uri.clone()).with_default_timeout().await.unwrap().unwrap();
     assert_eq!(response.body, oversized_response(Id::Num(1), 100));
+
+    // Oversized error of a streaming method.
+    let req = r#"{"jsonrpc":"2.0", "method":"stream_error", "id":1}"#;
+    let response =
+        http_request(req.into(), uri.clone()).with_default_timeout().await.unwrap().unwrap();
+    assert_eq!(response.body, oversized_response(Id::Num(1), 100));
+    // The client learns about the limit from the response, so it isn't a server fault.
+    assert_eq!(*faults.0.lock().unwrap(), Vec::<Level>::new());
 
     handle.stop().unwrap();
     handle.stopped().await;
@@ -1022,6 +1058,165 @@ async fn rpc_middleware_is_built_once_per_connection() {
         assert_eq!(responses.matches("HTTP/1.1 200 OK").count(), 2);
         assert_eq!(built.load(Ordering::SeqCst), connections);
     }
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+/// First part of the streaming methods, `[` and a number past the 1 MiB that the server buffers.
+fn first_part() -> String {
+    format!("[{}", "1".repeat(1024 * 1024))
+}
+
+/// Starts a server with `stream_parts`, which sends [`first_part`], waits for `release`, and then
+/// sends `,2]`, and `stream_fails`, which sends [`first_part`] and then fails.
+async fn streaming_server(release: Arc<Notify>) -> (SocketAddr, ServerHandle) {
+    let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut module = RpcModule::new(release);
+    module
+        .register_streaming_method("stream_parts", |_, release| async move {
+            RpcResult::Ok(ResponseStream::new(move |sink| async move {
+                sink.send(first_part().into()).map_err(|_| ErrorCode::InternalError)?;
+                release.notified().await;
+                sink.send(",2]".into()).map_err(|_| ErrorCode::InternalError)
+            }))
+        })
+        .unwrap();
+    module
+        .register_streaming_method("stream_fails", |_, _| async move {
+            RpcResult::Ok(ResponseStream::new(move |sink| async move {
+                sink.send(first_part().into()).map_err(|_| ErrorCode::InternalError)?;
+                Err(ErrorCode::InternalError)
+            }))
+        })
+        .unwrap();
+    (addr, server.start(module))
+}
+
+/// Sends a call to `method` with HTTP `version` on a raw connection, so the test sees the framing.
+async fn raw_call(addr: SocketAddr, version: &str, method: &str) -> TcpStream {
+    let mut client = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
+    let body = format!(r#"{{"jsonrpc":"2.0","method":"{method}","id":1}}"#);
+    let request = format!(
+        "POST / {version}\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+         connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).with_default_timeout().await.unwrap().unwrap();
+    client
+}
+
+/// Reads from `client` until the bytes read so far contain `needle`.
+async fn read_until(client: &mut TcpStream, response: &mut Vec<u8>, needle: &[u8]) {
+    while !response.windows(needle.len()).any(|window| window == needle) {
+        let mut buf = [0; 1024];
+        let n = client.read(&mut buf).with_default_timeout().await.unwrap().unwrap();
+        assert_ne!(n, 0, "connection closed before {:?}", String::from_utf8_lossy(needle));
+        response.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[tokio::test]
+async fn http_streaming_method_sends_parts_as_produced() {
+    init_logger();
+    let release = Arc::new(Notify::new());
+    let (addr, handle) = streaming_server(release.clone()).await;
+
+    let mut client = raw_call(addr, "HTTP/1.1", "stream_parts").await;
+    let mut response = Vec::new();
+    // The first part arrives while the producer still waits, in a chunk of its own after the
+    // envelope.
+    read_until(&mut client, &mut response, b"\r\n[1").await;
+    let head = String::from_utf8(response.clone()).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
+
+    release.notify_one();
+    client.read_to_end(&mut response).with_default_timeout().await.unwrap().unwrap();
+    let body_start = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+    let body = String::from_utf8(response[body_start..].to_vec()).unwrap();
+    let chunks: Vec<_> = body.split("\r\n").collect();
+    // Chunks alternate between their size and their data, and the body ends with an empty chunk.
+    let data: String = chunks.iter().skip(1).step_by(2).copied().collect();
+    assert_eq!(data, format!(r#"{{"jsonrpc":"2.0","id":1,"result":{},2]}}"#, first_part()));
+    assert!(body.ends_with("\r\n0\r\n\r\n"), "{body}");
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_streaming_method_aborts_after_failure() {
+    init_logger();
+    let (addr, handle) = streaming_server(Arc::new(Notify::new())).await;
+
+    let mut client = raw_call(addr, "HTTP/1.1", "stream_fails").await;
+    let mut response = Vec::new();
+    // hyper closes the connection without the empty chunk that ends a complete body. It may not
+    // flush the parts before that either, and a reset is a valid way to close it too.
+    let _ = client.read_to_end(&mut response).with_default_timeout().await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(!response.ends_with("0\r\n\r\n"), "{response}");
+
+    // HTTP/1.0 can't show the abort, so it gets the error instead.
+    let mut client = raw_call(addr, "HTTP/1.0", "stream_fails").await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).with_default_timeout().await.unwrap().unwrap();
+    let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#;
+    let length = format!("content-length: {}\r\n", error.len());
+    assert!(response.contains(&length) && response.ends_with(error), "{response}");
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test]
+async fn streamed_failure_is_an_error_in_batches_and_over_ws() {
+    init_logger();
+    let (addr, handle) = streaming_server(Arc::new(Notify::new())).await;
+    let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#;
+
+    // A batch entry and a WebSocket response are sent whole, so a failure past the bytes the
+    // server buffers is still an error.
+    let req = r#"[{"jsonrpc":"2.0","method":"stream_fails","id":1}]"#;
+    let response =
+        http_request(req.into(), to_http_uri(addr)).with_default_timeout().await.unwrap().unwrap();
+    assert_eq!(response.body, format!("[{error}]"));
+
+    let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
+    let req = r#"{"jsonrpc":"2.0","method":"stream_fails","id":1}"#;
+    let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();
+    assert_eq!(response, error);
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test]
+async fn truncated_request_body_is_rejected_as_malformed() {
+    let (faults, _guard) = record_faults();
+    let (addr, handle) = server().with_default_timeout().await.unwrap();
+
+    // The client closes its side before it sent the declared length.
+    let mut client = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
+    client
+        .write_all(
+            b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+              content-length: 100\r\n\r\n{",
+        )
+        .with_default_timeout()
+        .await
+        .unwrap()
+        .unwrap();
+    client.shutdown().with_default_timeout().await.unwrap().unwrap();
+
+    let mut response = String::new();
+    client.read_to_string(&mut response).with_default_timeout().await.unwrap().unwrap();
+    assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body, parse_error(Id::Null));
+    assert_eq!(*faults.0.lock().unwrap(), Vec::<Level>::new());
 
     handle.stop().unwrap();
     handle.stopped().with_default_timeout().await.unwrap();

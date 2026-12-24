@@ -7,6 +7,7 @@ use reth_errors::RethError;
 use reth_evm::{database::StateProviderDatabase, BlockExecutor, ConfigureEvm};
 use reth_rpc_eth_types::{error::FromEthApiError, EthApiError};
 use reth_storage_api::{StateProvider, StateProviderFactory};
+use reth_tasks::cancel::is_cancelled;
 use std::sync::Arc;
 
 use crate::{
@@ -60,6 +61,9 @@ pub trait GetBlockAccessList: Trace + LoadBlock {
                 executor.enable_block_access_list_builder();
                 executor.apply_pre_execution_changes().map_err(Self::Error::from_eth_err)?;
                 for block_tx in block.transactions_recovered() {
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into())
+                    }
                     executor.execute_transaction(block_tx).map_err(Self::Error::from_eth_err)?;
                 }
                 let (_, bal) = executor

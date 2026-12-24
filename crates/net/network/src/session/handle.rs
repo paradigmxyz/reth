@@ -5,7 +5,6 @@ use crate::{
     session::{active::BroadcastItemCounter, conn::EthRlpxConnection, Direction, SessionId},
     PendingSessionHandshakeError,
 };
-use reth_ecies::ECIESError;
 use reth_eth_wire::{
     errors::EthStreamError, Capabilities, DisconnectReason, EthVersion, NetworkPrimitives,
     UnifiedStatus,
@@ -333,17 +332,6 @@ pub enum PendingSessionEvent<N: NetworkPrimitives> {
         peer_id: PeerId,
         /// The error that caused the outgoing connection failure
         error: io::Error,
-    },
-    /// Thrown when authentication via ECIES failed.
-    EciesAuthError {
-        /// The remote node's socket address
-        remote_addr: SocketAddr,
-        /// The internal identifier for the disconnected session
-        session_id: SessionId,
-        /// The error that caused the ECIES session to fail
-        error: ECIESError,
-        /// The direction of the session, either `Inbound` or `Outgoing`
-        direction: Direction,
     },
 }
 

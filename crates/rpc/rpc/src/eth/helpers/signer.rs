@@ -131,7 +131,7 @@ mod tests {
         DevSigner { addresses, accounts, nonce_lock: Default::default() }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sign_type_data() {
         let eip_712_example = r#"{
             "types": {
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(sig, expected)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_signer() {
         let message = b"Test message";
         let signer = build_signer();
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(sig, expected)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sign_transaction() {
         let message = b"Test message";
         let signer = build_signer();

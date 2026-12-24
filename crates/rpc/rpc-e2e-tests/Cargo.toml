@@ -39,3 +39,9 @@ tokio.workspace = true
 [[test]]
 name = "e2e_testsuite"
 path = "tests/e2e-testsuite/main.rs"
+
+[features]
+fuzz = [
+    "reth-e2e-test-utils/fuzz",
+    "reth-node-ethereum/fuzz",
+]

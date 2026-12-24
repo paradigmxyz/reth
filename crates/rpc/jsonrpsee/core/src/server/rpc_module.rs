@@ -45,7 +45,7 @@ use crate::{
             IntoSubscriptionCloseResponse, PendingSubscriptionSink, Subscribers,
             SubscriptionCloseResponse, SubscriptionKey, SubscriptionPermit, SubscriptionState,
         },
-        MethodResponse, ResponsePayload, ResponseSizeHint, LOG_TARGET,
+        MethodResponse, ResponsePayload, ResponseSizeHint, ResponseStream, LOG_TARGET,
     },
 };
 use futures_util::{future::BoxFuture, FutureExt};
@@ -54,7 +54,7 @@ use jsonrpsee_types::{
     Id, Params, Request, SubscriptionId as RpcSubscriptionId,
 };
 use rustc_hash::FxHashMap;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use super::{sub_err_to_json, IntoResponse};
 
@@ -296,7 +296,7 @@ impl Methods {
             }
         };
 
-        let rp = response.into_json();
+        let rp = response.buffer().await.into_json();
         tracing::trace!(target: LOG_TARGET, "[Methods::inner_call] Method: {}, response: {}", method, rp);
 
         (rp, rx)
@@ -502,10 +502,53 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         )
     }
 
+    /// Register a new asynchronous RPC method whose result is sent in parts while it is produced.
+    ///
+    /// The callback returns a [`ResponseStream`] whose producer the transport polls while it sends
+    /// the response. The first 1 MiB of the result is buffered, so a smaller result is answered as
+    /// a whole. After that, HTTP sends each part as soon as it is produced. WebSocket, IPC,
+    /// in-process calls and batch entries wait for the whole result, see
+    /// [`MethodResponse::buffer`].
+    ///
+    /// The response size limit applies to the whole result. A result that fails or exceeds the
+    /// limit within its first 1 MiB is answered with a JSON-RPC error. Once HTTP has sent a part,
+    /// it aborts the response instead.
+    pub fn register_streaming_method<Fun, Fut>(
+        &mut self,
+        method_name: &'static str,
+        callback: Fun,
+    ) -> Result<&mut MethodCallback, RegisterMethodError>
+    where
+        Fut: Future<Output = Result<ResponseStream, ErrorObjectOwned>> + Send,
+        Fun: (Fn(Params<'static>, Arc<Context>) -> Fut) + Clone + Send + Sync + 'static,
+    {
+        let ctx = self.ctx.clone();
+        self.methods.verify_and_insert(
+            method_name,
+            MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
+                let ctx = ctx.clone();
+                let callback = callback.clone();
+                let params = params.into_owned();
+
+                let future = async move {
+                    match callback(params, ctx).await {
+                        Ok(stream) => MethodResponse::stream(id, stream, max_response_size).await,
+                        Err(err) => MethodResponse::bounded_error(id, err, max_response_size),
+                    }
+                };
+                future.boxed()
+            })),
+        )
+    }
+
     /// Register a new **blocking** synchronous RPC method, which computes the response with the
     /// given callback. Unlike the regular [`register_method`](RpcModule::register_method), this
     /// method runs on tokio's blocking thread pool, so it can block its thread and perform
     /// expensive computations.
+    ///
+    /// The number of calls that run at once is limited across all clones and aliases of the method,
+    /// and further calls wait. A started handler counts until it finishes, even if its request is
+    /// dropped.
     pub fn register_blocking_method<R, F>(
         &mut self,
         method_name: &'static str,
@@ -518,26 +561,33 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
     {
         let ctx = self.ctx.clone();
         let size_hint = Arc::new(ResponseSizeHint::new());
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCKING_CALLS));
         self.methods.verify_and_insert(
             method_name,
             MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
                 let ctx = ctx.clone();
                 let callback = callback.clone();
                 let size_hint = size_hint.clone();
+                let permits = permits.clone();
                 let error_id = id.clone();
                 let params = params.into_owned();
 
-                tokio::task::spawn_blocking(move || {
-                    let rp = callback(params, ctx).into_response();
-                    MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
-                })
-                .map(|result| {
-                    result.unwrap_or_else(|err| {
+                let future = async move {
+                    // The semaphore is never closed, so this always holds a permit.
+                    let permit = permits.acquire_owned().await;
+                    reth_concurrency::_async::task::spawn_blocking(move || {
+                        // Owned by the job, which keeps running if the request is dropped.
+                        let _permit = permit;
+                        let rp = callback(params, ctx).into_response();
+                        MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
                         tracing::error!(target: LOG_TARGET, "Join error for blocking RPC method: {:?}", err);
                         MethodResponse::error(error_id, ErrorObject::from(ErrorCode::InternalError))
                     })
-                })
-                .boxed()
+                };
+                future.boxed()
             })),
         )
     }
@@ -694,7 +744,7 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                     // This runs until the subscription callback has completed.
                     let sub_fut = callback(params.into_owned(), sink, ctx.clone());
 
-                    tokio::spawn(async move {
+                    reth_concurrency::_async::spawn(async move {
                         // This will wait for the subscription future to be resolved
                         let response = match futures_util::future::try_join(
                             sub_fut.map(|f| Ok(f)),
@@ -766,12 +816,12 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
     ///             // the return value will be "ignored" as it's not
     ///             // allowed to send out any further notifications on
     ///             // on the subscription.
-    ///             tokio::spawn(pending.reject(ErrorObjectOwned::from(e)));
+    ///             reth_concurrency::_async::spawn(pending.reject(ErrorObjectOwned::from(e)));
     ///             return;
     ///         }
     ///     };
     ///
-    ///     tokio::spawn(async move {
+    ///     reth_concurrency::_async::spawn(async move {
     ///         // Mark the subscription is accepted after the params has been parsed successful.
     ///         // This is actually responds the underlying RPC method call and may fail if the
     ///         // connection is closed.
@@ -925,4 +975,129 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
 
 fn mock_subscription_permit() -> SubscriptionPermit {
     BoundedSubscriptions::new(1).acquire().expect("1 permit should exist; qed")
+}
+
+/// How many calls to one [blocking method](RpcModule::register_blocking_method) run at once. Each
+/// may hold a full response and occupies a thread of tokio's shared blocking pool.
+const MAX_CONCURRENT_BLOCKING_CALLS: usize = 16;
+
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{sync::RwLock, time::timeout};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn blocking_method_limits_concurrent_calls() {
+        let gate = Arc::new(RwLock::new(()));
+        let closed = gate.clone().write_owned().await;
+        let (methods, mut started) = blocking_module(gate);
+
+        let calls = (0..MAX_CONCURRENT_BLOCKING_CALLS * 2)
+            .map(|call| tokio::spawn(block(methods.clone(), call)))
+            .collect::<Vec<_>>();
+        for _ in 0..MAX_CONCURRENT_BLOCKING_CALLS {
+            timeout(TIMEOUT, started.recv()).await.unwrap().unwrap();
+        }
+        // The remaining calls wait while the limit is reached.
+        assert!(timeout(Duration::from_millis(200), started.recv()).await.is_err());
+
+        drop(closed);
+        for (call, task) in calls.into_iter().enumerate() {
+            assert_eq!(timeout(TIMEOUT, task).await.unwrap().unwrap(), response(call));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_blocking_calls_count_against_limit() {
+        let gate = Arc::new(RwLock::new(()));
+        let closed = gate.clone().write_owned().await;
+        let (methods, mut started) = blocking_module(gate);
+
+        for call in 0..MAX_CONCURRENT_BLOCKING_CALLS {
+            // Polling once starts the handler, then the request is dropped.
+            assert!(block(methods.clone(), call).now_or_never().is_none());
+            assert_eq!(timeout(TIMEOUT, started.recv()).await.unwrap(), Some(call));
+        }
+        let call = MAX_CONCURRENT_BLOCKING_CALLS;
+        let waiting = tokio::spawn(block(methods, call));
+        assert!(timeout(Duration::from_millis(200), started.recv()).await.is_err());
+
+        drop(closed);
+        assert_eq!(timeout(TIMEOUT, waiting).await.unwrap().unwrap(), response(call));
+    }
+
+    #[tokio::test]
+    async fn dropped_waiting_blocking_call_never_runs() {
+        let gate = Arc::new(RwLock::new(()));
+        let closed = gate.clone().write_owned().await;
+        let (methods, mut started) = blocking_module(gate);
+
+        let running = (0..MAX_CONCURRENT_BLOCKING_CALLS)
+            .map(|call| tokio::spawn(block(methods.clone(), call)))
+            .collect::<Vec<_>>();
+        for _ in 0..MAX_CONCURRENT_BLOCKING_CALLS {
+            timeout(TIMEOUT, started.recv()).await.unwrap().unwrap();
+        }
+        // Polling once makes the call wait for a permit, then the request is dropped.
+        let dropped = MAX_CONCURRENT_BLOCKING_CALLS;
+        assert!(block(methods.clone(), dropped).now_or_never().is_none());
+
+        drop(closed);
+        for task in running {
+            timeout(TIMEOUT, task).await.unwrap().unwrap();
+        }
+        let next = dropped + 1;
+        assert_eq!(timeout(TIMEOUT, block(methods, next)).await.unwrap(), response(next));
+
+        // Every job holds the sender, so the channel ends once all of them have finished.
+        assert_eq!(timeout(TIMEOUT, started.recv()).await.unwrap(), Some(next));
+        assert_eq!(timeout(TIMEOUT, started.recv()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn panicking_blocking_call_releases_permit() {
+        let mut module = RpcModule::new(());
+        module
+            .register_blocking_method("panic", |_, _| -> () { panic!("requested panic") })
+            .unwrap();
+
+        for _ in 0..=MAX_CONCURRENT_BLOCKING_CALLS {
+            let request = r#"{"jsonrpc":"2.0","method":"panic","id":1}"#;
+            let (response, _) =
+                timeout(TIMEOUT, module.raw_json_request(request, 1)).await.unwrap().unwrap();
+            assert_eq!(
+                response,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#
+            );
+        }
+    }
+
+    /// Returns a module whose `block` method sends its param once the handler starts, then blocks
+    /// until the gate can be read and returns the param.
+    fn blocking_module(gate: Arc<RwLock<()>>) -> (Methods, mpsc::UnboundedReceiver<usize>) {
+        let (started_tx, started_rx) = mpsc::unbounded_channel();
+        let mut module = RpcModule::new((started_tx, gate));
+        module
+            .register_blocking_method("block", |params, ctx| {
+                let call = params.one::<usize>().unwrap();
+                ctx.0.send(call).unwrap();
+                drop(ctx.1.blocking_read());
+                call
+            })
+            .unwrap();
+        (module.into(), started_rx)
+    }
+
+    async fn block(methods: Methods, call: usize) -> String {
+        let request =
+            format!(r#"{{"jsonrpc":"2.0","method":"block","params":[{call}],"id":{call}}}"#);
+        methods.raw_json_request(&request, 1).await.unwrap().0
+    }
+
+    fn response(call: usize) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{call},"result":{call}}}"#)
+    }
 }

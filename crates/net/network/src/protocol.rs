@@ -125,6 +125,11 @@ pub struct RlpxSubProtocols {
 }
 
 impl RlpxSubProtocols {
+    /// Returns `true` if no protocol was added.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.protocols.is_empty()
+    }
+
     /// Adds a new protocol.
     pub fn push(&mut self, protocol: impl IntoRlpxSubProtocol) {
         self.protocols.push(protocol.into_rlpx_sub_protocol());

@@ -29,6 +29,7 @@ use std::{sync::Arc, time::Duration};
 use crate::{
     tests::helpers::{deser_call, init_logger, server_with_context},
     types::SubscriptionId,
+    utils::SHUTDOWN_GRACE_PERIOD,
     BatchRequestConfig, RegisterMethodError, RpcModule, ServerBuilder, ServerConfig,
 };
 use jsonrpsee_core::{server::SendTimeoutError, traits::IdProvider, SubscriptionError};
@@ -357,7 +358,7 @@ async fn single_method_call_with_params_works() {
 async fn single_method_call_with_faulty_params_returns_err() {
     let addr = server().await;
     let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
-    let expected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params","data":"invalid type: string \"should be a number\", expected u64 at line 1 column 21"}}"#;
+    let expected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid type: string \"should be a number\", expected u64 at line 1 column 21"}}"#;
 
     let req = r#"{"jsonrpc":"2.0","method":"add", "params":["should be a number"],"id":1}"#;
     let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();
@@ -1902,4 +1903,21 @@ async fn ws_pings_before_request_are_answered() {
 
     handle.stop().unwrap();
     handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ws_stop_does_not_wait_for_call_past_grace_period() {
+    init_logger();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (handle, addr) = server_with_infinite_call(tx, ServerConfig::default()).await;
+
+    let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
+    let req = r#"{"jsonrpc":"2.0","method":"infinite_call","id":1}"#;
+    client.send(req).with_default_timeout().await.unwrap().unwrap();
+    rx.recv().with_default_timeout().await.unwrap().unwrap();
+
+    // The client stays connected and the call never returns.
+    handle.stop().unwrap();
+    handle.stopped().with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap();
 }

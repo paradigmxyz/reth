@@ -327,6 +327,7 @@ mod tests {
         FoldWhile::{Continue, Done},
         Itertools,
     };
+    use reth_concurrency::sync::thread::sleep;
     use reth_db_api::{models::StorageSettings, tables};
     use reth_provider::{
         DBProvider, DatabaseProviderFactory, PruneCheckpointReader, RocksDBProviderFactory,
@@ -340,7 +341,7 @@ mod tests {
     use reth_static_file_types::{StaticFileSegment, DEFAULT_BLOCKS_PER_STATIC_FILE};
     use reth_storage_api::StorageSettingsCache;
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
-    use std::{ops::Sub, thread::sleep, time::Duration};
+    use std::{ops::Sub, time::Duration};
 
     #[test]
     fn prune_transaction_zero_after_empty_genesis() {
@@ -449,7 +450,8 @@ mod tests {
         assert_eq!(db.table::<tables::TransactionHashNumbers>().unwrap(), vec![(hashes[1], 1)]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -695,7 +697,8 @@ mod tests {
         assert_eq!(result, SegmentOutput::not_done(PruneInterruptReason::Timeout, None));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_rocksdb() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -811,7 +814,8 @@ mod tests {
     /// 1. Some transactions have already been pruned (checkpoint at tx 5)
     /// 2. The deleted entries limit is exhausted before any new deletions
     /// 3. The checkpoint should NOT advance to the next start position
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_rocksdb_zero_deleted_checkpoint() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

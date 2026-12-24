@@ -225,8 +225,8 @@ impl<C: ChainSpecParser> Command<C> {
         // `RocksDB` writes are not part of the MDBX transaction. Clear the `RocksDB` index only
         // after the checkpoint reset commits: if the command stops before the index is rebuilt,
         // the startup consistency check sees checkpoint 0 and clears the stale index. Write the
-        // genesis history back after the clear: if the changeset tip is still 0, the startup check
-        // returns before it reseeds genesis, and live persistence does not rebuild the index.
+        // genesis history back after the clear, so the index is complete without a restart. If the
+        // command stops in between, the startup check restores the genesis entries.
         if storage_v2 {
             let rocksdb = tool.provider_factory.rocksdb_provider();
             match self.stage {

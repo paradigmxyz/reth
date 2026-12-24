@@ -10,13 +10,14 @@ use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use serde_json::Value;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Result<()> {
     for (fork, is_amsterdam) in
         [(EthereumHardfork::Cancun, false), (EthereumHardfork::Amsterdam, true)]
     {
         let chain_spec = test_chain_spec(fork);
         let (node, _) = EthereumNode::test_setup(1, chain_spec.clone())
+            .with_restartable_nodes()
             .with_rpc_modifier(|rpc| {
                 rpc.with_http_api(RpcModuleSelection::from_iter([RethRpcModule::Testing]))
             })
@@ -53,12 +54,15 @@ async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Res
                 assert_eq!(block.header.hash_slow(), block_hash);
             }
         }
+
+        // Close the database first: the process can crash if it exits while RocksDB is in use.
+        node.stop().await?;
     }
 
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn testing_rpc_commit_block_works() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Amsterdam);
     let (node, _) = EthereumNode::test_setup(1, chain_spec.clone())

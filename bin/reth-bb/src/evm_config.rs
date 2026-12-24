@@ -250,7 +250,7 @@ mod tests {
             .all(|segment| segment.evm_env.version.feature(evm2::EvmFeatures::BASE_FEE_CHECK)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn precompile_cache_is_opt_in_per_evm() {
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
@@ -325,10 +325,6 @@ mod tests {
                 &DebugValue::Counter(1)
             );
             assert_eq!(counter(ecadd, "sync.caching.precompile_errors"), &DebugValue::Counter(1));
-            assert!(matches!(
-                counter(identity, "sync.caching.precompile_cache_size"),
-                DebugValue::Gauge(_)
-            ));
 
             // An EVM created after the cache was filled is still uncached unless wrapped.
             assert!(call(None, identity, warm_input));

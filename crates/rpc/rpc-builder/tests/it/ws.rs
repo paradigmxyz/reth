@@ -1,5 +1,6 @@
 #![allow(unreachable_pub)]
 //! `WebSocket` subscription tests for `eth_subscribe` / `eth_unsubscribe`
+#![cfg(not(all(feature = "fuzz", dst)))]
 
 use crate::utils::{launch_ws, test_address, test_rpc_builder};
 use alloy_provider::{Provider, ProviderBuilder};
@@ -13,6 +14,9 @@ use reth_provider::{
     providers::BlockchainProvider,
     test_utils::{create_test_provider_factory, NoopProvider},
 };
+use reth_rpc_builder::{
+    RpcModuleBuilder, RpcServerConfig, RpcServerHandle, TransportRpcModuleConfig,
+};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use reth_tasks::Runtime;
 use reth_tokio_util::EventSender;
@@ -23,10 +27,6 @@ use reth_transaction_pool::{
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::Instant;
-
-use reth_rpc_builder::{
-    RpcModuleBuilder, RpcServerConfig, RpcServerHandle, TransportRpcModuleConfig,
-};
 
 /// Helper to launch a WS server with the Eth module.
 async fn launch_ws_eth() -> RpcServerHandle {
@@ -304,11 +304,13 @@ async fn test_eth_subscribe_syncing_releases_permit_on_unsubscribe() {
 async fn ws_call(client: &mut WebSocketTestClient, method: &str, params: Value) -> Value {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let response =
-        tokio::time::timeout(Duration::from_secs(5), client.send_request_text(request.to_string()))
-            .await
-            .expect("timed out waiting for WebSocket response")
-            .unwrap();
+    let response = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        client.send_request_text(request.to_string()),
+    )
+    .await
+    .expect("timed out waiting for WebSocket response")
+    .unwrap();
     serde_json::from_str(&response).unwrap()
 }
 
@@ -326,11 +328,14 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let baseline = metrics.num_alive_tasks();
 
-    // Raw `eth_subscribe` calls: alloy neither deduplicates nor unsubscribes them, so the server
-    // keeps one task per call until the connection closes.
-    let client = handle.ws_client().await.unwrap();
-    for _ in 0..SUBSCRIPTIONS {
-        let _: Value = client.request("eth_subscribe", ("syncing",)).await.unwrap();
+    // A raw client, because alloy unsubscribes subscriptions it doesn't route, so the server keeps
+    // one task per call until the connection closes.
+    let mut client = WebSocketTestClient::new(handle.ws_local_addr().unwrap()).await.unwrap();
+    for id in 0..SUBSCRIPTIONS {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "eth_subscribe", "params": ["syncing"],
+        });
+        client.send(request.to_string()).await.unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() < baseline + SUBSCRIPTIONS && Instant::now() < deadline {

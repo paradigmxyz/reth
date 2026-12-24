@@ -295,6 +295,14 @@ fn unpack_archive<R: Read>(
         if !is_managed_snapshot_path(&path, directory) {
             continue
         }
+        // A manifest-backed archive installs only its declared files, so it cannot add a config
+        // or overwrite files another archive already verified.
+        if !directory &&
+            let Some(hasher) = hasher &&
+            !hasher.borrow().is_declared_output(&entry, target_dir, static_files_dir)?
+        {
+            continue
+        }
         let hashing = match hasher {
             Some(hasher) => {
                 hasher.borrow_mut().start_entry(&entry, target_dir, static_files_dir)?
@@ -352,8 +360,9 @@ struct FileHasher {
     sender: SyncSender<FileHashMessage>,
     /// Hashing thread, which returns the hashes of every completed file.
     thread: thread::JoinHandle<ExtractedHashes>,
-    /// Destination paths of the archive's declared outputs; other entries are not hashed, so
-    /// the recorded hashes are bounded by the manifest rather than the archive's entry count.
+    /// Destination paths of the archive's declared outputs. The unpack loop skips other files
+    /// through [`Self::is_declared_output`], so the recorded hashes are bounded by the manifest
+    /// rather than the archive's entry count.
     outputs: HashSet<PathBuf>,
 }
 
@@ -408,11 +417,23 @@ impl FileHasher {
         }
     }
 
-    /// Starts hashing `entry` if it is a regular file at a declared output path, and returns
-    /// whether it did.
+    /// Returns whether `entry` extracts to one of the archive's declared output paths.
+    fn is_declared_output<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        target_dir: &Path,
+        static_files_dir: Option<&Path>,
+    ) -> Result<bool> {
+        Ok(entry_destination_path(entry, target_dir, static_files_dir)?
+            .is_some_and(|path| self.outputs.contains(&path)))
+    }
+
+    /// Starts hashing `entry` if it is a regular file, and returns whether it did.
     ///
-    /// Other entries, such as links, sparse files and undeclared paths, get no hash, so their
-    /// outputs are verified by reading them back.
+    /// The caller passes only directories and entries that [`Self::is_declared_output`] accepts.
+    ///
+    /// Other entries, such as links and sparse files, get no hash, so their outputs are verified
+    /// by reading them back.
     fn start_entry<R: Read>(
         &mut self,
         entry: &tar::Entry<'_, R>,
@@ -427,9 +448,6 @@ impl FileHasher {
         // case-insensitive filesystem, so which recorded hash it had is unknown and none is kept.
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
             self.send(FileHashMessage::ForgetAll)?;
-        }
-        if !self.outputs.contains(&path) {
-            return Ok(false)
         }
         if !is_regular_file(entry) {
             return Ok(false)
@@ -551,7 +569,8 @@ fn unpack_static_file<R: Read>(
     if is_regular_file(entry) {
         return write_regular_file(entry, &dest, &root)
     }
-    entry.unpack(dest)?;
+    // Only directories are left. The archive's mode is not applied, see `unpack_entry`.
+    fs::create_dir_all(dest)?;
     Ok(())
 }
 
@@ -652,6 +671,13 @@ fn unpack_entry<R: Read>(
             let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
         {
             write_regular_file(entry, &dest, target_dir)?;
+            Ok(true)
+        } else if (entry.header().entry_type().is_dir() || is_legacy_tar_directory(entry)) &&
+            let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
+        {
+            // `tar` would apply the archive's mode even to an existing directory, so an archive
+            // could make the database directory writable by anyone or unreadable.
+            fs::create_dir_all(dest)?;
             Ok(true)
         } else {
             Ok(entry.unpack_in(target_dir)?)
@@ -1174,8 +1200,12 @@ mod tests {
         header.set_cksum();
         archive.append_data(&mut header, "./db/data", data.as_slice()).unwrap();
         archive.append_data(&mut header, "db/extra", data.as_slice()).unwrap();
+        archive.append_data(&mut header, "reth.toml", data.as_slice()).unwrap();
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
         let target = tempfile::tempdir().unwrap();
+        // Another archive already installed and verified `db/extra`.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        fs::write(target.path().join("db/extra"), b"verified").unwrap();
 
         let hashes = extract_archive_hashed(
             tar.as_slice(),
@@ -1187,6 +1217,9 @@ mod tests {
             || {},
         )
         .unwrap();
+        // Entries the manifest does not declare are not installed, nor do they overwrite files.
+        assert_eq!(fs::read(target.path().join("db/extra")).unwrap(), b"verified");
+        assert!(!target.path().join("reth.toml").exists());
 
         // A file the archive did not write has no extraction hash, so it is read back.
         fs::write(target.path().join("db/other"), &data).unwrap();
@@ -1200,7 +1233,7 @@ mod tests {
         );
 
         // Corrupt the files on disk: the extracted declared file keeps its extraction hash, while
-        // the other file and the undeclared entry are read back and see the corruption.
+        // files the archive did not write are read back and see the corruption.
         let mut corrupt = data.clone();
         corrupt[7] ^= 1;
         fs::write(target.path().join("db/data"), &corrupt).unwrap();
@@ -1241,17 +1274,14 @@ mod tests {
             .verify_with_progress(&[checksum("static_files/headers", &data)], None, Some(&hashes))
             .unwrap());
 
-        // An entry that replaces a file written by an earlier entry drops the recorded hashes,
-        // whether it is hashed or not; tar writes unknown entry types as regular files. On a
-        // case-insensitive filesystem `db/DATA` replaces `db/data` as well.
-        for (path, entry_type) in
-            [("db/data", tar::EntryType::Fifo), ("db/DATA", tar::EntryType::Regular)]
+        // An unhashed entry that replaces a file written by an earlier entry drops the recorded
+        // hashes; tar writes unknown entry types as regular files.
         {
             let mut archive = tar::Builder::new(Vec::new());
             header.set_entry_type(tar::EntryType::Regular);
             archive.append_data(&mut header, "db/data", data.as_slice()).unwrap();
-            header.set_entry_type(entry_type);
-            archive.append_data(&mut header, path, corrupt.as_slice()).unwrap();
+            header.set_entry_type(tar::EntryType::Fifo);
+            archive.append_data(&mut header, "db/data", corrupt.as_slice()).unwrap();
             let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
             let target = tempfile::tempdir().unwrap();
             let hashes = extract_archive_hashed(
@@ -1264,16 +1294,11 @@ mod tests {
                 || {},
             )
             .unwrap();
-            let replaced = fs::read(target.path().join("db/data")).unwrap() == corrupt;
-            assert!(replaced || entry_type == tar::EntryType::Regular);
+            assert_eq!(fs::read(target.path().join("db/data")).unwrap(), corrupt);
             let verifier = super::super::verify::OutputVerifier::new(target.path(), None);
-            assert_eq!(
-                verifier
-                    .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
-                    .unwrap(),
-                !replaced,
-                "`{path}` replaced the hashed file: {replaced}"
-            );
+            assert!(!verifier
+                .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
+                .unwrap());
         }
 
         // An output the archive made unreadable is an error, as it is for a read-back, unless
@@ -1454,6 +1479,10 @@ mod tests {
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
 
         let target = tempfile::tempdir().unwrap();
+        // An existing directory keeps its permissions rather than taking the entry's mode.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        std::fs::set_permissions(target.path().join("db"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         assert!(extract_archive_raw(
             tar.as_slice(),
             CompressionFormat::Zstd,
@@ -1462,7 +1491,8 @@ mod tests {
             None,
         )
         .unwrap());
-        assert!(target.path().join("db").is_dir());
+        let mode = std::fs::metadata(target.path().join("db")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
     }
 
@@ -1648,6 +1678,7 @@ mod tests {
         directory.set_mode(0o755);
         directory.set_cksum();
         archive.append_data(&mut directory, "./static_files/", std::io::empty()).unwrap();
+        archive.append_data(&mut directory, "./static_files/nested/", std::io::empty()).unwrap();
         for path in ["./static_files/nested/headers", "db/data"] {
             let mut header = tar::Header::new_gnu();
             header.set_size(4);
@@ -1669,9 +1700,14 @@ mod tests {
             };
             let target = tempfile::tempdir().unwrap();
             let custom = tempfile::tempdir().unwrap();
+            let nested = custom.path().join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
             extract_archive_raw(bytes.as_slice(), format, target.path(), Some(custom.path()), None)
                 .unwrap();
             assert_eq!(fs::read(custom.path().join("nested/headers")).unwrap(), b"data");
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
             assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
             assert!(!target.path().join("static_files").exists());
         }

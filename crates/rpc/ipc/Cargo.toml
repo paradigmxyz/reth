@@ -12,6 +12,7 @@ description = "IPC support for reth"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # async/net
 futures.workspace = true
 tokio = { workspace = true, features = ["net", "time", "rt-multi-thread"] }
@@ -33,3 +34,9 @@ serde.workspace = true
 reth-tracing.workspace = true
 rand.workspace = true
 serde_json.workspace = true
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]
