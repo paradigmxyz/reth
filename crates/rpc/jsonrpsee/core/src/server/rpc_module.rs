@@ -425,7 +425,8 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         self.register_async_method_raw(method_name, move |params, ctx| {
             let callback = callback.clone();
             let params = params.into_owned();
-            Ok(move || callback(params, ctx))
+            // Keep the callback's captures alive until its future completes.
+            Ok(move || async move { callback(params, ctx).await })
         })
     }
 
@@ -1028,6 +1029,28 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#
             );
         }
+    }
+
+    #[tokio::test]
+    async fn async_call_keeps_callback_alive_until_completion() {
+        let mut module = RpcModule::new(());
+        let resource = Arc::new(());
+        let weak = Arc::downgrade(&resource);
+        let MethodCallback::Async(call) = module
+            .register_async_method("check", move |_, _| {
+                let resource = Arc::downgrade(&resource);
+                async move { resource.upgrade().is_some() }
+            })
+            .unwrap()
+        else {
+            panic!("expected an async method");
+        };
+
+        let response = call(Id::Number(1), Params::new(None), ConnectionId::IN_PROCESS, usize::MAX);
+        // Only the in-flight call should keep the captured resource alive.
+        drop(module);
+        assert_eq!(response.await.into_json(), r#"{"jsonrpc":"2.0","id":1,"result":true}"#);
+        assert!(weak.upgrade().is_none());
     }
 
     /// Returns a module whose `block` method sends its param once the handler starts, then blocks
