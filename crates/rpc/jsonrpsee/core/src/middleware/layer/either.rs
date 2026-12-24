@@ -24,12 +24,7 @@
 // IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-//! [`tower::util::Either`] but
-//! adjusted to satisfy the trait bound [`RpcServiceT].
-//!
-//! NOTE: This is introduced because it doesn't
-//! work to implement tower::Layer for
-//! external types such as future::Either.
+//! [`RpcServiceT`] for [`tower::util::Either`].
 
 use crate::{
     middleware::{Batch, Notification, RpcServiceT},
@@ -37,30 +32,7 @@ use crate::{
 };
 use jsonrpsee_types::Request;
 
-/// [`tower::util::Either`] but
-/// adjusted to satisfy the trait bound [`RpcServiceT].
-#[derive(Clone, Debug)]
-pub enum Either<A, B> {
-    /// One type of backing [`RpcServiceT`].
-    Left(A),
-    /// The other type of backing [`RpcServiceT`].
-    Right(B),
-}
-
-impl<S, A, B> tower::Layer<S> for Either<A, B>
-where
-    A: tower::Layer<S>,
-    B: tower::Layer<S>,
-{
-    type Service = Either<A::Service, B::Service>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        match self {
-            Either::Left(layer) => Either::Left(layer.layer(inner)),
-            Either::Right(layer) => Either::Right(layer.layer(inner)),
-        }
-    }
-}
+pub use tower::util::Either;
 
 impl<A, B> RpcServiceT for Either<A, B>
 where

@@ -57,7 +57,7 @@ server = [
     "tokio/sync",
     "tokio/macros",
     "tokio/time",
-    "tower",
+    "tower/util",
     "pin-project",
 ]
 
