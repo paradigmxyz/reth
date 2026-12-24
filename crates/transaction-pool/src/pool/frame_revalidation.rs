@@ -92,6 +92,18 @@ impl<T: PoolTransaction> FrameRevalidationQueue<T> {
         }
     }
 
+    // Queues withdrawn frames, then discards the oldest entries over `limit`. Returns every
+    // transaction that leaves the pool for good.
+    pub(super) fn withdraw(
+        &mut self,
+        txs: impl IntoIterator<Item = Arc<ValidPoolTransaction<T>>>,
+        limit: SubPoolLimit,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        let mut discarded = txs.into_iter().filter_map(|tx| self.insert(tx)).collect::<Vec<_>>();
+        discarded.extend(self.discard_worst(limit));
+        discarded
+    }
+
     pub(super) fn discard_worst(
         &mut self,
         limit: SubPoolLimit,

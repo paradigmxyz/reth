@@ -1,10 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
+    hash::{BuildHasher, Hash, RandomState},
     sync::Arc,
 };
 
 use alloy_primitives::{
-    map::{AddressMap, B256Map, B256Set},
+    map::{AddressMap, B256Map, B256Set, Entry, HashMap},
     Address, TxHash, B256, U256,
 };
 
@@ -80,7 +81,8 @@ pub struct FrameReservations {
     payer: AddressMap<PayerUsage>,
     accounts: AddressMap<B256Set>,
     code: AddressMap<B256Set>,
-    storage: HashMap<(Address, U256), B256Set>,
+    // Keeps std's randomly keyed SipHash for these peer-chosen storage keys.
+    storage: HashMap<(Address, U256), B256Set, RandomState>,
     storage_address: AddressMap<B256Set>,
     expiry: BTreeMap<u64, B256Set>,
     signers: AddressMap<B256Set>,
@@ -216,46 +218,20 @@ impl FrameReservations {
                 self.payer.remove(&m.payer);
             }
         }
-        for a in m.dependencies.accounts.iter().copied().chain([m.sender, m.payer]) {
-            if let Some(s) = self.accounts.get_mut(&a) {
-                s.remove(&hash);
-                if s.is_empty() {
-                    self.accounts.remove(&a);
-                }
-            }
-        }
-        for a in &m.dependencies.code {
-            if let Some(s) = self.code.get_mut(a) {
-                s.remove(&hash);
-                if s.is_empty() {
-                    self.code.remove(a);
-                }
-            }
-        }
-        for s in &m.dependencies.storage {
-            if let Some(v) = self.storage.get_mut(s) {
-                v.remove(&hash);
-                if v.is_empty() {
-                    self.storage.remove(s);
-                }
-            }
-        }
-        for a in m.dependencies.storage.iter().map(|(address, _)| *address) {
-            if let Some(v) = self.storage_address.get_mut(&a) {
-                v.remove(&hash);
-                if v.is_empty() {
-                    self.storage_address.remove(&a);
-                }
-            }
-        }
-        for signer in &m.dependencies.signers {
-            if let Some(hashes) = self.signers.get_mut(&signer.address) {
-                hashes.remove(&hash);
-                if hashes.is_empty() {
-                    self.signers.remove(&signer.address);
-                }
-            }
-        }
+        let dependencies = &m.dependencies;
+        unindex(
+            &mut self.accounts,
+            dependencies.accounts.iter().copied().chain([m.sender, m.payer]),
+            &hash,
+        );
+        unindex(&mut self.code, dependencies.code.iter().copied(), &hash);
+        unindex(&mut self.storage, dependencies.storage.iter().copied(), &hash);
+        unindex(
+            &mut self.storage_address,
+            dependencies.storage.iter().map(|(address, _)| *address),
+            &hash,
+        );
+        unindex(&mut self.signers, dependencies.signers.iter().map(|signer| signer.address), &hash);
         if let Some(t) = m.expires_at &&
             let Some(v) = self.expiry.get_mut(&t)
         {
@@ -269,10 +245,6 @@ impl FrameReservations {
     /// Returns indexed frame usage for a payer.
     pub fn payer_usage(&self, payer: &Address) -> PayerUsage {
         self.payer.get(payer).copied().unwrap_or_default()
-    }
-    /// Returns the total indexed frame-cost exposure for a payer.
-    pub fn payer_exposure(&self, payer: &Address) -> U256 {
-        self.payer_usage(payer).frame_cost
     }
     /// Returns reservations affected by changed state or expiration.
     pub fn affected(&self, changed: &FrameDependencies, timestamp: u64) -> B256Set {
@@ -344,6 +316,22 @@ fn signer_permission_may_have_changed(state: &evm2::block::BundleState, address:
     !matches!((permitted(old), permitted(new)), (Some(old), Some(new)) if old == new)
 }
 
+// Removes `hash` from the set indexed under each key, dropping sets that become empty.
+fn unindex<K: Hash + Eq, S: BuildHasher>(
+    index: &mut HashMap<K, B256Set, S>,
+    keys: impl IntoIterator<Item = K>,
+    hash: &TxHash,
+) {
+    for key in keys {
+        if let Entry::Occupied(mut hashes) = index.entry(key) &&
+            hashes.get_mut().remove(hash) &&
+            hashes.get().is_empty()
+        {
+            hashes.remove();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,7 +376,7 @@ mod tests {
         let mut y = m(2, 0, 1, 1);
         y.payer_balance = U256::MAX;
         assert_eq!(put(&mut r, 2, y), Err("payer cost overflow"));
-        assert_eq!(r.payer_exposure(&Address::repeat_byte(1)), U256::MAX);
+        assert_eq!(r.payer_usage(&Address::repeat_byte(1)).frame_cost, U256::MAX);
     }
 
     #[test]
@@ -402,7 +390,7 @@ mod tests {
             put(&mut r, 3, m(1, 1, 2, 1)),
             Err("sender already has a pending frame transaction")
         );
-        assert_eq!(r.payer_exposure(&Address::repeat_byte(1)), U256::from(3));
+        assert_eq!(r.payer_usage(&Address::repeat_byte(1)).frame_cost, U256::from(3));
         assert_eq!(r.hashes().count(), 1);
     }
 
@@ -463,7 +451,7 @@ mod tests {
             ),
             Err("payer balance exceeded")
         );
-        assert_eq!(r.payer_exposure(&Address::repeat_byte(1)), U256::from(3));
+        assert_eq!(r.payer_usage(&Address::repeat_byte(1)).frame_cost, U256::from(3));
         x.payer = Address::repeat_byte(2);
         r.replace(
             B256::repeat_byte(2),
@@ -473,7 +461,7 @@ mod tests {
             B256::ZERO,
         )
         .unwrap();
-        assert_eq!(r.payer_exposure(&Address::repeat_byte(1)), U256::ZERO);
+        assert_eq!(r.payer_usage(&Address::repeat_byte(1)).frame_cost, U256::ZERO);
     }
     #[test]
     fn removal_and_affected_expiry() {
@@ -486,7 +474,7 @@ mod tests {
         assert!(r.affected(&FrameDependencies::default(), 6).contains(&B256::repeat_byte(1)));
         r.remove(&B256::repeat_byte(1));
         r.remove(&B256::repeat_byte(1));
-        assert_eq!(r.payer_exposure(&Address::repeat_byte(1)), U256::ZERO);
+        assert_eq!(r.payer_usage(&Address::repeat_byte(1)).frame_cost, U256::ZERO);
     }
 
     #[test]
