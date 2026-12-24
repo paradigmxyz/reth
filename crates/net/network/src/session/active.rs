@@ -1962,48 +1962,45 @@ mod tests {
         let (_, first) = dispatch_block_bodies_request(&mut session);
         assert!(futures::poll!(&mut session).is_pending());
         time::advance(gap).await;
-        let (_, second) = dispatch_block_bodies_request(&mut session);
-        reth_concurrency::_async::spawn(session);
+        let (tx, requests) = mpsc::channel(1);
+        session.internal_request_rx = ReceiverStream::new(requests).fuse();
+        let (response, second) = oneshot::channel();
+        tx.try_send(PeerRequest::GetBlockBodies { request: GetBlockBodies(Vec::new()), response })
+            .unwrap();
 
-        for (rx, due) in [(first, deadline), (second, deadline + gap)] {
-            let result = time::timeout_at(due + Duration::from_secs(1), rx).await.unwrap();
+        for (mut rx, due) in [(first, deadline), (second, deadline + gap)] {
+            let response = poll_fn(|cx| {
+                assert!(Pin::new(&mut session).poll(cx).is_pending());
+                Pin::new(&mut rx).poll(cx)
+            });
+            let result = time::timeout_at(due + Duration::from_secs(1), response).await.unwrap();
             assert_eq!(result.unwrap().unwrap_err(), RequestError::Timeout);
             assert!(Instant::now() >= due);
         }
 
-        // Timed-out requests still need to trigger a protocol breach.
-        let msg = time::timeout(drop_timeout, builder.active_session_rx.next()).await.unwrap();
-        assert!(matches!(msg, Some(ActiveSessionMessage::ProtocolBreach { .. })));
-    }
-
-    #[reth_concurrency::test]
-    async fn unchanged_timeout_still_checks_for_protocol_breach() {
-        let mut builder = SessionBuilder::default();
-        let (mut session, _peer) = builder.connect_idle_peer().await;
-        time::pause();
-
-        // Expire the request and cross the breach threshold before the next regular tick.
-        session.protocol_breach_request_timeout = INITIAL_REQUEST_TIMEOUT;
-        let (tx, requests) = mpsc::channel(1);
-        session.internal_request_rx = ReceiverStream::new(requests).fuse();
-        let (response, mut rx) = oneshot::channel();
-        tx.try_send(PeerRequest::GetBlockBodies { request: GetBlockBodies(Vec::new()), response })
-            .unwrap();
-        assert!(futures::poll!(&mut session).is_pending());
-        time::advance(INITIAL_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
-        assert!(futures::poll!(&mut session).is_pending());
-        assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::Timeout);
-        assert!(session.pending_message_to_session.is_none());
-
-        // An RTT sample capped at the same maximum must still trigger a check.
+        // Cross the breach threshold before the next regular tick. An RTT sample capped at
+        // the same maximum must still trigger an immediate check of the timed-out requests.
+        time::advance(gap + Duration::from_secs(1)).await;
         let now = Instant::now();
         session.update_request_timeout(now - INITIAL_REQUEST_TIMEOUT, now);
         time::advance(Duration::from_millis(10)).await;
         assert!(futures::poll!(&mut session).is_pending());
-        assert!(matches!(
-            session.pending_message_to_session,
-            Some(ActiveSessionMessage::ProtocolBreach { .. })
-        ));
+        reth_concurrency::_async::spawn(session);
+        let msg =
+            time::timeout(Duration::from_secs(1), builder.active_session_rx.next()).await.unwrap();
+        assert!(matches!(msg, Some(ActiveSessionMessage::ProtocolBreach { .. })));
+    }
+
+    #[reth_concurrency::test]
+    async fn request_timeout_interval_keeps_period_after_reset() {
+        time::pause();
+        let mut interval = request_timeout_interval(INITIAL_REQUEST_TIMEOUT);
+        let start = interval.tick().await;
+        let deadline = start + INITIAL_REQUEST_TIMEOUT / 2;
+        interval.reset_at(deadline);
+        assert_eq!(interval.tick().await, deadline);
+        assert_eq!(interval.period(), INITIAL_REQUEST_TIMEOUT);
+        assert_eq!(interval.tick().await, deadline + INITIAL_REQUEST_TIMEOUT);
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
