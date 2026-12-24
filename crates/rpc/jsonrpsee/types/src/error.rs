@@ -26,7 +26,7 @@
 
 use std::{convert::Infallible, fmt};
 
-use serde::{de::Deserializer, ser::Serializer, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::borrow::{Borrow, Cow as StdCow};
 use thiserror::Error;
@@ -181,7 +181,8 @@ pub const TOO_BIG_BATCH_REQUEST_MSG: &str = "The batch request was too large";
 pub const TOO_BIG_BATCH_RESPONSE_MSG: &str = "The batch response was too large";
 
 /// JSONRPC error code
-#[derive(Error, Debug, PartialEq, Eq, Copy, Clone)]
+#[derive(Error, Debug, PartialEq, Eq, Copy, Clone, Deserialize, Serialize)]
+#[serde(from = "i32", into = "i32")]
 pub enum ErrorCode {
     /// Invalid JSON was received by the server.
     /// An error occurred on the server while parsing the JSON text.
@@ -248,6 +249,7 @@ impl From<i32> for ErrorCode {
             OVERSIZED_REQUEST_CODE => OversizedRequest,
             INVALID_REQUEST_CODE => InvalidRequest,
             METHOD_NOT_FOUND_CODE => MethodNotFound,
+            SERVER_IS_BUSY_CODE => ServerIsBusy,
             INVALID_PARAMS_CODE => InvalidParams,
             INTERNAL_ERROR_CODE => InternalError,
             code => ServerError(code),
@@ -255,69 +257,41 @@ impl From<i32> for ErrorCode {
     }
 }
 
-impl<'a> serde::Deserialize<'a> for ErrorCode {
-    fn deserialize<D>(deserializer: D) -> Result<ErrorCode, D::Error>
-    where
-        D: Deserializer<'a>,
-    {
-        let code: i32 = Deserialize::deserialize(deserializer)?;
-        Ok(ErrorCode::from(code))
+impl From<ErrorCode> for i32 {
+    fn from(code: ErrorCode) -> Self {
+        code.code()
     }
 }
 
-impl serde::Serialize for ErrorCode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_i32(self.code())
-    }
+// Error for exceeding `limit`.
+fn limit_exceeded(code: i32, message: &str, limit: impl fmt::Display) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(code, message, Some(format!("Exceeded max limit of {limit}")))
 }
 
 /// Helper to get a `JSON-RPC` error object when the maximum number of subscriptions have been
 /// exceeded.
 pub fn reject_too_many_subscriptions(limit: u32) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(
-        TOO_MANY_SUBSCRIPTIONS_CODE,
-        TOO_MANY_SUBSCRIPTIONS_MSG,
-        Some(format!("Exceeded max limit of {limit}")),
-    )
+    limit_exceeded(TOO_MANY_SUBSCRIPTIONS_CODE, TOO_MANY_SUBSCRIPTIONS_MSG, limit)
 }
 
 /// Helper to get a `JSON-RPC` error object when the maximum request size limit have been exceeded.
 pub fn reject_too_big_request(limit: u32) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(
-        OVERSIZED_REQUEST_CODE,
-        OVERSIZED_REQUEST_MSG,
-        Some(format!("Exceeded max limit of {limit}")),
-    )
+    limit_exceeded(OVERSIZED_REQUEST_CODE, OVERSIZED_REQUEST_MSG, limit)
 }
 
 /// Helper to get a `JSON-RPC` error object when the maximum batch request size have been exceeded.
 pub fn reject_too_big_batch_request(limit: usize) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(
-        TOO_BIG_BATCH_REQUEST_CODE,
-        TOO_BIG_BATCH_REQUEST_MSG,
-        Some(format!("Exceeded max limit of {limit}")),
-    )
+    limit_exceeded(TOO_BIG_BATCH_REQUEST_CODE, TOO_BIG_BATCH_REQUEST_MSG, limit)
 }
 
 /// Helper to get a `JSON-RPC` error object when the maximum batch response size have been exceeded.
 pub fn reject_too_big_batch_response(limit: usize) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(
-        TOO_BIG_BATCH_RESPONSE_CODE,
-        TOO_BIG_BATCH_RESPONSE_MSG,
-        Some(format!("Exceeded max limit of {limit}")),
-    )
+    limit_exceeded(TOO_BIG_BATCH_RESPONSE_CODE, TOO_BIG_BATCH_RESPONSE_MSG, limit)
 }
 
 /// Helper to get a `JSON-RPC` error object when the maximum response size has been exceeded.
 pub fn reject_too_big_response(limit: usize) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(
-        OVERSIZED_RESPONSE_CODE,
-        OVERSIZED_RESPONSE_MSG,
-        Some(format!("Exceeded max limit of {limit}")),
-    )
+    limit_exceeded(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, limit)
 }
 
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
@@ -374,5 +348,10 @@ mod tests {
         let data = serde_json::value::to_raw_value(&"not vegan").unwrap();
         let ser = serde_json::to_string(&ErrorObject::owned(-32699, "food", Some(data))).unwrap();
         assert_eq!(exp, ser);
+    }
+
+    #[test]
+    fn server_is_busy_code_round_trips() {
+        assert_eq!(ErrorCode::from(ErrorCode::ServerIsBusy.code()), ErrorCode::ServerIsBusy);
     }
 }
