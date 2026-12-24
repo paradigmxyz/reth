@@ -74,7 +74,7 @@ use alloy_eips::{
     },
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -519,7 +519,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Note: This removes the transactions as if they got discarded (_not_ mined).
+    /// Note: This removes the transactions as if they got discarded (_not_ mined), so their blob
+    /// sidecars are deleted too.
     ///
     /// Consumer: Utility
     fn remove_transactions(
@@ -529,7 +530,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Also removes all _dependent_ transactions.
+    /// Also removes all _dependent_ transactions, and deletes the blob sidecars of all of them.
     ///
     /// Consumer: Utility
     fn remove_transactions_and_descendants(
@@ -537,7 +538,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
-    /// Removes all transactions from the given sender
+    /// Removes all transactions from the given sender, and deletes their blob sidecars.
     ///
     /// Consumer: Utility
     fn remove_transactions_by_sender(
@@ -849,14 +850,25 @@ pub trait TransactionPoolExt: TransactionPool {
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);
 
-    /// Deletes the blob sidecar for the given transaction from the blob store
+    /// Deletes the blob sidecar for the given transaction from the blob store, unless the
+    /// transaction is in the pool.
     fn delete_blob(&self, tx: B256);
 
-    /// Deletes multiple blob sidecars from the blob store
+    /// Deletes multiple blob sidecars from the blob store, except those of transactions in the
+    /// pool.
     fn delete_blobs(&self, txs: Vec<B256>);
 
     /// Maintenance function to cleanup blobs that are no longer needed.
     fn cleanup_blobs(&self);
+
+    /// Maintenance function to drop internal sender ids that are no longer needed.
+    ///
+    /// The maintenance task calls this periodically, never while it applies a state change or
+    /// account update. Does nothing by default.
+    ///
+    /// A pool that wraps [`Pool`](crate::Pool) should forward this, unless it uses sender ids of
+    /// the wrapped pool for transactions outside of it.
+    fn prune_sender_ids(&self) {}
 }
 
 /// Extension for [`TransactionPool`] that exposes the pool's underlying [`TransactionValidator`].
@@ -1673,6 +1685,19 @@ pub trait EthPoolTransaction: PoolTransaction {
         blob: &BlobTransactionSidecarVariant,
         settings: &KzgSettings,
     ) -> Result<(), BlobTransactionValidationError>;
+
+    /// Like [`Self::validate_blob`], and also returns every cell of a full EIP-7594 sidecar if
+    /// they were computed, so the blob store can serve them without computing them again.
+    ///
+    /// Defaults to [`Self::validate_blob`] with no cells. A type that overrides
+    /// [`Self::validate_blob`] must override this too to keep the cells.
+    fn validate_blob_with_cells(
+        &self,
+        blob: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        self.validate_blob(blob, settings).map(|()| None)
+    }
 }
 
 /// The default [`PoolTransaction`] for the [Pool](crate::Pool) for Ethereum.
@@ -2051,6 +2076,19 @@ impl EthPoolTransaction for EthPooledTransaction {
         match self.transaction.inner().as_eip4844() {
             Some(tx) => tx.tx().validate_blob(sidecar, settings),
             _ => Err(BlobTransactionValidationError::NotBlobTransaction(self.ty())),
+        }
+    }
+
+    fn validate_blob_with_cells(
+        &self,
+        sidecar: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        match (self.transaction.inner().as_eip4844(), sidecar.as_eip7594()) {
+            (Some(tx), Some(full)) => {
+                full.validate_and_compute_cells(&tx.tx().blob_versioned_hashes, settings).map(Some)
+            }
+            _ => self.validate_blob(sidecar, settings).map(|()| None),
         }
     }
 }

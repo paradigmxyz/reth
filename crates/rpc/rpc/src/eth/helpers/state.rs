@@ -84,7 +84,7 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         TransactionOrigin, TransactionPool,
     };
-    use std::{future::Future, sync::Arc};
+    use std::{future::Future, sync::Arc, time::Duration};
     use tokio::sync::{Mutex, Semaphore};
 
     fn noop_eth_api() -> EthApi<
@@ -143,6 +143,34 @@ mod tests {
         let address = Address::random();
         let account = eth_api.get_account(address, Default::default()).await.unwrap();
         assert!(account.is_none());
+    }
+
+    /// `eth_getAccount` computes a storage root, so it waits for a proof permit like
+    /// `eth_getProof`.
+    #[reth_concurrency::test]
+    async fn test_get_account_waits_for_proof_permit() {
+        let address = Address::random();
+        let provider = MockEthProvider::default();
+        provider.extend_accounts(AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(1, U256::from(1337)),
+        )]));
+        provider.add_block(B256::ZERO, Block::default());
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let eth_api = EthApi::builder(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .proof_permits(1)
+            .build();
+
+        let held = eth_api.acquire_owned_tracing().await.unwrap();
+        let mut account = Box::pin(eth_api.get_account(address, BlockId::latest()));
+        let waited =
+            reth_concurrency::_async::time::timeout(Duration::from_millis(200), &mut account).await;
+        assert!(waited.is_err());
+        drop(held);
+
+        let account = account.await.unwrap().unwrap();
+        assert_eq!(account.nonce, 1);
+        assert_eq!(account.balance, U256::from(1337));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

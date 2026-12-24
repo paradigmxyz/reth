@@ -44,6 +44,12 @@ use tracing::{debug, error, info, trace, warn};
 /// Maximum amount of time non-executable transaction are queued.
 pub const MAX_QUEUED_TRANSACTION_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 
+/// How often to check for unused sender ids.
+///
+/// Short enough to keep the id maps below 140 MB even if the default validation tasks do nothing
+/// but recover new addresses, about 140k per second.
+const PRUNE_SENDER_IDS_INTERVAL: Duration = Duration::from_secs(10);
+
 // How many saved transactions are restored at once, bounding the blob sidecars held in memory.
 const BACKUP_RESTORE_BATCH_SIZE: usize = 32;
 
@@ -187,6 +193,10 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
     // eviction interval for stale non local txs
     let mut stale_eviction_interval = time::interval(config.max_tx_lifetime);
 
+    // interval for dropping unused sender ids, independent of new blocks because rejected
+    // transactions also create ids
+    let mut prune_sender_ids_interval = time::interval(PRUNE_SENDER_IDS_INTERVAL);
+
     // toggle for the first notification
     let mut first_event = true;
 
@@ -293,7 +303,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             _ = stale_eviction_interval.tick() => {
                 let queued = pool
                     .queued_transactions();
-                let mut stale_blobs = Vec::new();
                 let now = reth_concurrency::sync::time::Instant::now();
                 let stale_txs: Vec<_> = queued
                     .into_iter()
@@ -301,17 +310,12 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                         // filter stale transactions based on config
                         (tx.origin.is_external() || config.no_local_exemptions) && now - tx.timestamp > config.max_tx_lifetime
                     })
-                    .map(|tx| {
-                        if tx.is_eip4844() {
-                            stale_blobs.push(*tx.hash());
-                        }
-                        *tx.hash()
-                    })
+                    .map(|tx| *tx.hash())
                     .collect();
                 debug!(target: "txpool", count=%stale_txs.len(), "removing stale transactions");
                 pool.remove_transactions(stale_txs);
-                pool.delete_blobs(stale_blobs);
             }
+            _ = prune_sender_ids_interval.tick() => pool.prune_sender_ids(),
         }
         // handle the result of the account reload
         match reloaded {
@@ -901,6 +905,7 @@ mod tests {
     use crate::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
+        pool::MAX_UNUSED_SENDER_IDS,
         test_utils::{blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
@@ -1113,6 +1118,41 @@ mod tests {
         let hash = *transaction.hash();
         let added = txpool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         assert_eq!(added.hash, hash);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn unused_sender_ids_are_pruned_without_new_blocks() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let blob_store = InMemoryBlobStore::default();
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .build::<EthPooledTransaction, _>(blob_store.clone());
+        let pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+        let maintain = maintain_transaction_pool(
+            provider,
+            pool.clone(),
+            futures::stream::pending::<CanonStateNotification>(),
+            Runtime::test(),
+            MaintainPoolConfig::default(),
+        );
+
+        let sender = Address::ZERO;
+        let assign_ids = async {
+            // The first check runs right away, so only a later one can drop these ids.
+            time::sleep(Duration::from_secs(1)).await;
+            pool.inner().get_sender_ids(
+                (0..=MAX_UNUSED_SENDER_IDS as u64)
+                    .map(|n| Address::left_padding_from(&n.to_be_bytes())),
+            );
+            assert!(pool.inner().sender_id(&sender).is_some());
+            time::sleep(PRUNE_SENDER_IDS_INTERVAL).await;
+        };
+        reth_concurrency::_async::select! {
+            _ = maintain => unreachable!("event stream never ends"),
+            _ = assign_ids => {}
+        }
+        assert_eq!(pool.inner().sender_id(&sender), None);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

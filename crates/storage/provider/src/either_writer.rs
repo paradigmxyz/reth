@@ -668,7 +668,9 @@ where
         block_number: BlockNumber,
         mut changeset: Vec<StorageBeforeTx>,
     ) -> ProviderResult<()> {
-        changeset.par_sort_by_key(|change| (change.address, change.key));
+        crate::changesets_utils::par_sort_by_key(&mut changeset, |change| {
+            (change.address, change.key)
+        });
 
         match self {
             Self::Database(cursor) => {

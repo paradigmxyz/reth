@@ -379,6 +379,7 @@ where
             return
         }
 
+        self.sweep_cancelled_fetches();
         self.pending_fetches.push_back(fetch);
         self.spawn_pending_fetches();
     }
@@ -390,7 +391,37 @@ where
                 return
             };
 
-            self.spawn_fetch(fetch, permit);
+            // Skip the provider read when every caller has gone away.
+            if self.has_live_consumers(fetch) {
+                self.spawn_fetch(fetch, permit);
+            }
+        }
+    }
+
+    // Removes queued fetches whose callers have all gone away, once the queue is full.
+    //
+    // Cancelled callers release their RPC permit, so only this bounds their fetches. Reserving
+    // room for as many pushes as live fetches keeps sweeps amortized O(1) per fetch.
+    fn sweep_cancelled_fetches(&mut self) {
+        if self.pending_fetches.len() < self.pending_fetches.capacity() {
+            return
+        }
+        let mut pending = core::mem::take(&mut self.pending_fetches);
+        pending.retain(|fetch| self.has_live_consumers(*fetch));
+        pending.reserve(pending.len());
+        self.pending_fetches = pending;
+    }
+
+    // Drops closed consumers ahead of the first live one and returns whether any caller waits.
+    fn has_live_consumers(&mut self, fetch: CacheFetch) -> bool {
+        match fetch {
+            CacheFetch::Block(hash) => {
+                self.full_block_cache.has_live_queued(&hash, |tx| !tx.is_closed())
+            }
+            CacheFetch::Receipts(hash) => {
+                self.receipts_cache.has_live_queued(&hash, |tx| !tx.is_closed())
+            }
+            CacheFetch::Bal(hash) => self.bal_cache.has_live_queued(&hash, |tx| !tx.is_closed()),
         }
     }
 
@@ -625,7 +656,10 @@ where
                             }
 
                             // block is not in the cache, request it if this is the first consumer
-                            if this.full_block_cache.queue(block_hash, response_tx) {
+                            if this
+                                .full_block_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Block(block_hash));
                             }
                         }
@@ -639,7 +673,10 @@ where
                             }
 
                             // block is not in the cache, request it if this is the first consumer
-                            if this.receipts_cache.queue(block_hash, response_tx) {
+                            if this
+                                .receipts_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Receipts(block_hash));
                             }
                         }
@@ -649,7 +686,10 @@ where
                                 continue
                             }
 
-                            if this.bal_cache.queue(block_hash, response_tx) {
+                            if this
+                                .bal_cache
+                                .queue_live(block_hash, response_tx, |tx| !tx.is_closed())
+                            {
                                 this.queue_fetch(CacheFetch::Bal(block_hash));
                             }
                         }
@@ -1314,18 +1354,92 @@ mod tests {
             EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
         );
         let permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let (live_tx, _live_rx) = oneshot::channel();
+        let (later_tx, _later_rx) = oneshot::channel();
 
-        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0x01)));
-        service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0x02)));
+        for (byte, tx) in [(0x01, cancelled_tx), (0x02, live_tx), (0x03, later_tx)] {
+            let block_hash = B256::repeat_byte(byte);
+            service.bal_cache.queue(block_hash, tx);
+            service.queue_fetch(CacheFetch::Bal(block_hash));
+        }
+        drop(cancelled_rx);
 
-        assert_eq!(service.pending_fetches.len(), 2);
+        assert_eq!(service.pending_fetches.len(), 3);
 
         drop(permit);
         service.spawn_pending_fetches();
 
-        started_rx.recv_timeout(Duration::from_secs(1)).expect("first fetch started");
+        // The cancelled fetch is dropped without a read, so the live one takes the only slot.
+        started_rx.recv_timeout(Duration::from_secs(1)).expect("live fetch started");
         assert_eq!(service.pending_fetches.len(), 1);
+        assert!(!service.bal_cache.has_live_queued(&B256::repeat_byte(0x01), |_| true));
         release_tx.send(()).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn cancelled_fetches_are_swept_from_pending_queue() {
+        let (_cache, mut service) = EthStateCache::<EthPrimitives>::create(
+            TestBalProvider::default(),
+            Runtime::test(),
+            EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
+        );
+        let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let _live_rxs = (1..16)
+            .map(|byte| {
+                let (live_tx, live_rx) = oneshot::channel();
+                service.bal_cache.queue(B256::repeat_byte(byte), live_tx);
+                service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(byte)));
+                live_rx
+            })
+            .collect::<Vec<_>>();
+
+        // Queue cancelled misses behind the live ones until one sweep shrinks the queue.
+        let mut swept = false;
+        for i in 0..64u64 {
+            let len = service.pending_fetches.len();
+            let block_hash = B256::from(U256::from(i));
+            service.bal_cache.queue(block_hash, oneshot::channel().0);
+            service.queue_fetch(CacheFetch::Bal(block_hash));
+            if swept {
+                // Right after a sweep, the next cancelled miss must not sweep the queue again.
+                assert_eq!(service.pending_fetches.len(), len + 1);
+                break
+            }
+            swept = service.pending_fetches.len() <= len;
+        }
+        assert!(swept);
+        for (fetch, byte) in service.pending_fetches.iter().zip(1..16) {
+            assert!(matches!(fetch, CacheFetch::Bal(hash) if *hash == B256::repeat_byte(byte)));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn cancelled_duplicate_misses_are_pruned() {
+        let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
+            TestBalProvider::default(),
+            Runtime::test(),
+            EthStateCacheConfig { max_concurrent_db_requests: 1, ..Default::default() },
+        );
+        let _permit = service.rate_limiter.clone().try_acquire_owned().unwrap();
+        let block_hash = B256::repeat_byte(0x01);
+        let (live_tx, mut live_rx) = oneshot::channel();
+        cache.to_service.send(CacheAction::GetBal { block_hash, response_tx: live_tx }).unwrap();
+        // Stay under tokio's coop budget so a single poll drains every request.
+        for _ in 0..100 {
+            let response_tx = oneshot::channel().0;
+            cache.to_service.send(CacheAction::GetBal { block_hash, response_tx }).unwrap();
+        }
+        let waker = Waker::from(Arc::new(WakeCounter::default()));
+        assert!(Pin::new(&mut service).poll(&mut Context::from_waker(&waker)).is_pending());
+
+        // Pruning keeps the queue small and the live caller in it.
+        let queued = service.bal_cache.remove(&block_hash).unwrap();
+        assert!(queued.len() <= 4, "{} consumers queued", queued.len());
+        for tx in queued {
+            let _ = tx.send(Ok(None));
+        }
+        assert!(live_rx.try_recv().unwrap().unwrap().is_none());
     }
 
     #[cfg(not(all(feature = "fuzz", dst)))]

@@ -889,13 +889,17 @@ where
                         }
                     }
 
-                    // validate the blob
-                    if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
-                        self.validation_metrics.invalid_4844.increment(1);
-                        return Err(InvalidPoolTransactionError::Eip4844(
-                            Eip4844PoolTransactionError::InvalidEip4844Blob(err),
-                        ))
-                    }
+                    // Validate the blob. The cells a full EIP-7594 sidecar computes to check its
+                    // proofs are kept, so the store does not compute them again.
+                    let cells = transaction
+                        .validate_blob_with_cells(&sidecar, self.kzg_settings.get())
+                        .map_err(|err| {
+                            self.validation_metrics.invalid_4844.increment(1);
+                            InvalidPoolTransactionError::Eip4844(
+                                Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                            )
+                        })?;
+                    sidecar.computed_cells = cells.map(Into::into);
                     // Every blob is now present, including those rebuilt from fetched cells.
                     sidecar.availability().set_full();
                     // Record the duration of successful blob validation as histogram
@@ -1640,7 +1644,7 @@ mod tests {
     use crate::{
         blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
         error::PoolErrorKind,
-        test_utils::TransactionBuilder,
+        test_utils::{MockTransaction, TransactionBuilder},
         traits::PoolTransaction,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
@@ -1652,7 +1656,10 @@ mod tests {
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
         eip4844::{c_kzg, env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
+            CELLS_PER_EXT_BLOB,
+        },
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -2646,6 +2653,8 @@ mod tests {
             assert_eq!(sidecar.cells(), None);
             assert_eq!(sidecar.as_eip7594(), Some(&full));
             assert!(sidecar.availability().is_full());
+            // The cells computed to check the proofs are kept for the store.
+            assert_eq!(sidecar.computed_cells.as_deref().unwrap(), all.cells());
         }
 
         // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
@@ -2663,5 +2672,24 @@ mod tests {
             ))
         ));
         assert_eq!(availability.get(), data);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn validate_blob_follows_the_pool_transaction() {
+        // A wrong cell proof, which only the transaction type's own blob check could accept.
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let mut full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
+        full.cell_proofs[0] = full.cell_proofs[1];
+        let mut tx =
+            MockTransaction::eip4844_with_sidecar(BlobTransactionSidecarVariant::Eip7594(full));
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_osaka(true)
+            .build(InMemoryBlobStore::default());
+
+        // The mock's blob check accepts any sidecar and computes no cells.
+        let sidecar = validator.validate_eip4844(&mut tx).unwrap().unwrap();
+        assert_eq!(sidecar.computed_cells, None);
     }
 }
