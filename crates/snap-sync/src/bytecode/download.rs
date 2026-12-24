@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 /// Default number of code hashes asked for per request.
 pub const DEFAULT_CODE_HASHES: usize = 128;
 
-/// Default number of code requests in flight.
-pub const DEFAULT_CODE_REQUESTS: usize = 4;
+// Code requests in flight at once.
+const MAX_CODE_REQUESTS: usize = 4;
 
-/// Downloads the code an account range still needs, at most [`DEFAULT_CODE_REQUESTS`] at once.
+/// Downloads the code an account range still needs, several requests at a time.
 ///
 /// Code is content addressed, so a hash is requested only while no blob is stored for it, however
 /// many accounts reference it and whichever attempt fetched it.
@@ -28,8 +28,6 @@ pub struct BytecodeDownload<C, F> {
     pub(crate) context: DownloadContext<C, F>,
     // Code hashes asked for per request.
     max_hashes: usize,
-    // Requests in flight.
-    max_requests: usize,
 }
 
 impl<C, F> BytecodeDownload<C, F> {
@@ -38,7 +36,6 @@ impl<C, F> BytecodeDownload<C, F> {
         Self {
             context: DownloadContext::new(client, factory, runtime),
             max_hashes: DEFAULT_CODE_HASHES,
-            max_requests: DEFAULT_CODE_REQUESTS,
         }
     }
 
@@ -51,12 +48,6 @@ impl<C, F> BytecodeDownload<C, F> {
     /// Returns this download asking for at most `max_hashes` code hashes per request, at least one.
     pub const fn with_max_hashes(mut self, max_hashes: usize) -> Self {
         self.max_hashes = if max_hashes == 0 { 1 } else { max_hashes };
-        self
-    }
-
-    /// Returns this download keeping at most `max_requests` requests in flight, at least one.
-    pub const fn with_max_requests(mut self, max_requests: usize) -> Self {
-        self.max_requests = if max_requests == 0 { 1 } else { max_requests };
         self
     }
 
@@ -93,7 +84,7 @@ where
             self.context.read(move |provider| provider.missing_code(write, &referenced)).await?;
         let mut pending = FuturesUnordered::new();
         loop {
-            while pending.len() < self.max_requests && !missing.is_empty() {
+            while pending.len() < MAX_CODE_REQUESTS && !missing.is_empty() {
                 let batch = missing.len().min(self.max_hashes);
                 let hashes = missing.drain(..batch).collect::<Vec<_>>();
                 let request = GetByteCodesMessage {
@@ -137,7 +128,6 @@ impl<C, F> fmt::Debug for BytecodeDownload<C, F> {
         f.debug_struct("BytecodeDownload")
             .field("context", &self.context)
             .field("max_hashes", &self.max_hashes)
-            .field("max_requests", &self.max_requests)
             .finish()
     }
 }
@@ -218,11 +208,10 @@ mod tests {
         factory: Factory,
     ) -> (Arc<ScriptedSnapClient>, Download) {
         let client = Arc::new(ScriptedSnapClient::new(responses));
-        let download = BytecodeDownload::new(Arc::clone(&client), factory, Runtime::test());
-        (client, download.with_max_requests(1))
+        (Arc::clone(&client), BytecodeDownload::new(client, factory, Runtime::test()))
     }
 
-    // Sends one request for what `range` still needs and commits its response.
+    // Requests what `range` still needs and commits the first response.
     async fn step(download: &mut Download, range: &VerifiedRange) -> BytecodeStep {
         let ended = CancellationToken::new();
         ended.cancel();
@@ -325,30 +314,30 @@ mod tests {
         let (client, download) = download(responses, factory);
         let mut download = download.with_max_hashes(1);
 
-        committed(&mut download, &range).await;
-        committed(&mut download, &range).await;
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
 
-        assert!(matches!(step(&mut download, &range).await, BytecodeStep::Complete));
+        assert!(matches!(step, BytecodeStep::Complete));
         assert_eq!(*client.code_requests(), [vec![keccak256(code(1))], vec![keccak256(code(2))]]);
     }
 
     #[reth_concurrency::test(start_paused = true)]
     async fn code_requests_in_flight_are_bounded() {
         const DELAY: Duration = Duration::from_millis(100);
-        let accounts: Vec<_> = (1..=5).map(|n| (key(n), contract(n, &code(n as u8)))).collect();
+        let blobs = MAX_CODE_REQUESTS as u8 + 1;
+        let accounts: Vec<_> =
+            (1..=blobs).map(|n| (key(n.into()), contract(n.into(), &code(n)))).collect();
         let (factory, range) = started(&accounts);
-        let responses = (1..=5).map(|id| byte_codes(id, &[code(id as u8)]));
+        let responses = (1..=blobs).map(|n| byte_codes(n.into(), &[code(n)]));
         let client = Arc::new(ScriptedSnapClient::new(responses).with_delay(DELAY));
-        let mut download = BytecodeDownload::new(client, factory.clone(), Runtime::test())
-            .with_max_hashes(1)
-            .with_max_requests(2);
+        let mut download =
+            BytecodeDownload::new(client, factory.clone(), Runtime::test()).with_max_hashes(1);
         let start = Instant::now();
 
         let step = download.download(&range, &CancellationToken::new()).await.unwrap();
 
-        // Two requests in flight fetch five blobs in three round trips.
+        // The last blob waits for a request ahead of it to finish.
         assert!(matches!(step, BytecodeStep::Complete));
-        assert_eq!(start.elapsed(), 3 * DELAY);
-        assert!((1..=5).all(|n| stored(&factory, &code(n))));
+        assert_eq!(start.elapsed(), 2 * DELAY);
+        assert!((1..=blobs).all(|n| stored(&factory, &code(n))));
     }
 }
