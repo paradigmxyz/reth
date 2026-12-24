@@ -66,8 +66,8 @@ type Checked<T> = Result<(PeerId, T), (PeerId, bool)>;
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
 
 /// Most pending transactions one peer's announcements can add, so it can't fill the fetcher alone:
-/// filling it takes 4096 / 64 = 64 peers.
-const MAX_PENDING_PER_PEER: usize = 64;
+/// filling it takes 4096 / 512 = 8 peers.
+const MAX_PENDING_PER_PEER: usize = 512;
 
 /// Most bytes held for stored bodies, each charged with the cells it still needs. A transaction
 /// takes about 0.9 MiB with the default 128 KiB input limit (6 blobs × 64 columns × 2 KiB cells,
