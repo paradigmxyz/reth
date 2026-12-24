@@ -1722,10 +1722,15 @@ where
     }
 
     /// Queues the blob transactions whose cells passed their check, each with the peer that sent
-    /// its body, skipping those with an import already in flight.
+    /// its body, skipping known bad transactions and imports already in flight.
     fn import_verified_blob_transactions(&mut self, verified: Vec<(PeerId, Pool::Transaction)>) {
         let mut txs = Vec::with_capacity(verified.len());
         for (peer_id, tx) in verified {
+            // Another import may have failed while the cells were being checked.
+            if self.bad_imports.contains(tx.hash()) {
+                continue
+            }
+
             // An import of the same transaction already in flight decides it, as in
             // `import_transactions`, so each import keeps its own peer.
             if let Entry::Vacant(entry) = self.transactions_by_peers.entry(*tx.hash()) {
@@ -3762,6 +3767,19 @@ mod tests {
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn verified_blob_skips_a_transaction_rejected_during_cell_checks() {
+        let (mut manager, _network) = new_tx_manager().await;
+        let tx = MockTransaction::eip4844().next();
+        let hash = *tx.hash();
+        manager.bad_imports.insert(hash);
+
+        manager.import_verified_blob_transactions(vec![(PeerId::ZERO, tx)]);
+        assert!(manager.pool_imports.is_empty());
+        assert!(!manager.transactions_by_peers.contains_key(&hash));
+        assert!(!manager.importing_blob_txs.contains_key(&hash));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn blob_txs_checked_together_are_imported_in_nonce_order() {
         let (mut tx_manager, _network) = new_tx_manager().await;
         let first = MockTransaction::eip4844();
@@ -3836,6 +3854,8 @@ mod tests {
                 true,
             ),
             (Eip8141PoolTransactionError::NotActivated.into(), false),
+            (Eip8141PoolTransactionError::ProofFailed.into(), true),
+            (Eip8141PoolTransactionError::PublicMempoolPolicy("policy").into(), false),
             (InvalidTransactionError::GasTooLow.into(), false),
         ]) {
             let hash = B256::repeat_byte(id);

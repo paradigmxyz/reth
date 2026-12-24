@@ -266,6 +266,9 @@ pub enum Eip8141PoolTransactionError {
     /// The current head has not activated EIP-8141 yet.
     #[error("EIP-8141 is not activated")]
     NotActivated,
+    /// A native protocol proof failed verification.
+    #[error("EIP-8141 protocol proof failed")]
+    ProofFailed,
 }
 
 /// Represents errors that can happen when validating transactions for the pool
@@ -466,7 +469,8 @@ impl InvalidPoolTransactionError {
                 Eip7702PoolTransactionError::AuthorityReserved => false,
             },
             Self::Eip8141(eip8141_err) => match eip8141_err {
-                Eip8141PoolTransactionError::InvalidTransaction(_) => true,
+                Eip8141PoolTransactionError::InvalidTransaction(_) |
+                Eip8141PoolTransactionError::ProofFailed => true,
                 Eip8141PoolTransactionError::PublicMempoolValidationUnavailable |
                 Eip8141PoolTransactionError::PublicMempoolPolicy(_) |
                 Eip8141PoolTransactionError::NotActivated => false,
