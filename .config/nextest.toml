@@ -444,7 +444,16 @@ not (
   )) or
   (binary_id(=reth-e2e-test-utils) and (
     test(=setup_import::tests::test_import_blocks_and_reopen) or
-    test(=setup_import::tests::test_import_with_node_integration)
+    test(=setup_import::tests::test_import_with_node_integration) or
+    test(=teardown::tests::directly_launched_nodes_are_closed_when_the_test_ends) or
+    test(=teardown::tests::launches_use_the_runtime_of_the_node) or
+    test(=teardown::tests::nodes_are_closed_during_a_backfill) or
+    test(=teardown::tests::nodes_are_closed_when_the_test_ends) or
+    test(=teardown::tests::nodes_are_closed_when_the_test_fails) or
+    test(=teardown::tests::nodes_are_shut_down_if_their_launch_fails) or
+    test(=teardown::tests::restarted_nodes_are_closed_when_the_test_ends) or
+    test(=teardown::tests::shut_down_drops_tasks_that_ignore_the_shutdown_signal) or
+    test(=teardown::tests::shut_down_waits_for_blocking_tasks_of_a_failed_launch)
   )) or
   binary_id(=reth-e2e-test-utils::e2e_testsuite) or
   binary_id(=reth-e2e-test-utils::rocksdb) or

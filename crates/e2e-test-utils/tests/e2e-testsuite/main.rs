@@ -77,9 +77,7 @@ async fn test_apply_with_import() -> Result<()> {
     let mut assert_new_tip = AssertChainTip::new(15);
     assert_new_tip.execute(&mut env).await?;
 
-    // The clients in the environment keep the database open.
-    drop(env);
-    setup.stop().await
+    Ok(())
 }
 
 #[reth_concurrency::test]

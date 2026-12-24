@@ -45,7 +45,6 @@ use reth_provider::{
 };
 use reth_snap_sync::{SnapAccountStore, SnapAttemptStore, SnapStorageStore, DEFAULT_HEAD_DISTANCE};
 use reth_stages_types::StageId;
-use reth_tasks::Runtime;
 use std::time::Duration;
 
 // Blocks the serving node builds: more than the backfill threshold of 32 blocks, and few enough
@@ -81,11 +80,6 @@ const INCREMENTER_INIT_CODE: Bytes = bytes!("675f546001015f55005f5260086018f3");
 
 // A node on `fork` that serves snap/2 from the storage layout snap writes, and picks its backfill
 // from `--snap.v2` like `reth node` does.
-fn snap_setup(fork: EthereumHardfork, runtime: Runtime) -> E2ETestSetupBuilder<EthereumNode> {
-    snap_node(fork).with_runtime(runtime)
-}
-
-// A setup without a shared runtime can also launch restartable nodes.
 fn snap_node(fork: EthereumHardfork) -> E2ETestSetupBuilder<EthereumNode> {
     EthereumNode::test_setup_for(fork)
         .with_storage_v2(true)
@@ -101,12 +95,11 @@ fn snap_node(fork: EthereumHardfork) -> E2ETestSetupBuilder<EthereumNode> {
 async fn serving_and_syncing(
     fork: EthereumHardfork,
 ) -> eyre::Result<(NodeHelperType<EthereumNode>, NodeHelperType<EthereumNode>)> {
-    let runtime = Runtime::test();
-    let (mut server, _) = snap_setup(fork, runtime.clone()).build_single().await?;
+    let (mut server, _) = snap_node(fork).build_single().await?;
     let mut rng = StdRng::seed_from_u64(1);
     advance_with_random_transactions(&mut server, CHAIN_LENGTH as usize, &mut rng, true).await?;
 
-    let client = syncing_client(&mut server, snap_setup(fork, runtime)).await?;
+    let client = syncing_client(&mut server, snap_node(fork)).await?;
     Ok((server, client))
 }
 
@@ -206,9 +199,7 @@ async fn a_chain_before_amsterdam_syncs_with_the_staged_pipeline() -> eyre::Resu
 #[reth_concurrency::test]
 async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-    let runtime = Runtime::test();
-    let (mut server, wallet) =
-        snap_setup(EthereumHardfork::Amsterdam, runtime.clone()).build_single().await?;
+    let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
     let mut account = wallet.account(0).with_fees(2_000_000_000, 1_000_000_000);
 
     let contract = account.next_contract_address();
@@ -224,7 +215,7 @@ async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<
     let bytecode = control.pause_on(move |request| {
         matches!(request, SnapProtocolMessage::GetByteCodes(request) if request.hashes.contains(&code_hash))
     });
-    let setup = snap_setup(EthereumHardfork::Amsterdam, runtime).with_snap_control(&control);
+    let setup = snap_node(EthereumHardfork::Amsterdam).with_snap_control(&control);
     let client = syncing_client(&mut server, setup).await?;
     let status = client
         .engine
@@ -273,8 +264,7 @@ async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<
 #[reth_concurrency::test]
 async fn a_completed_snap_sync_survives_restart() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-    let runtime = Runtime::test();
-    let (mut server, _) = snap_setup(EthereumHardfork::Amsterdam, runtime).build_single().await?;
+    let (mut server, _) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
     server.advance_blocks(CHAIN_LENGTH).await?;
     let control = SnapControl::default();
     let setup =
@@ -534,10 +524,8 @@ async fn a_download_resumes_when_its_only_peer_returns() -> eyre::Result<()> {
 #[reth_concurrency::test]
 async fn a_reorged_pivot_repairs_orphaned_storage() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-    let runtime = Runtime::test();
-    let (mut server, wallet) =
-        snap_setup(EthereumHardfork::Amsterdam, runtime.clone()).build_single().await?;
-    let (mut fork, _) = snap_setup(EthereumHardfork::Amsterdam, runtime).build_single().await?;
+    let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
+    let (mut fork, _) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
     server.set_finality(Finality::Keep);
     fork.set_finality(Finality::Keep);
     // Choose a contract early in the trie so some account ranges remain after it is downloaded.
@@ -669,9 +657,7 @@ async fn a_reorged_pivot_repairs_orphaned_storage() -> eyre::Result<()> {
 #[reth_concurrency::test]
 async fn a_fresh_node_executes_blocks_after_an_optimistic_snap_pivot() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-    let runtime = Runtime::test();
-    let (mut server, wallet) =
-        snap_setup(EthereumHardfork::Amsterdam, runtime.clone()).build_single().await?;
+    let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
     let mut account = wallet.account(0);
 
     let contract = account.next_contract_address();
@@ -692,8 +678,7 @@ async fn a_fresh_node_executes_blocks_after_an_optimistic_snap_pivot() -> eyre::
     assert_eq!(server.current_forkchoice_state()?.finalized_block_hash, pivot.hash());
     assert_ne!(pivot.state_root, head.state_root);
 
-    let client =
-        syncing_client(&mut server, snap_setup(EthereumHardfork::Amsterdam, runtime)).await?;
+    let client = syncing_client(&mut server, snap_node(EthereumHardfork::Amsterdam)).await?;
 
     // sync_to would finalize the head too, removing the blocks the pipeline must execute.
     let state = ForkchoiceState {

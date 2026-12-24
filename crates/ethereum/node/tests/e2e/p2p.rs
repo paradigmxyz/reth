@@ -7,7 +7,8 @@ use futures::StreamExt;
 use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{
-    test_chain_spec, transaction::TransactionTestContext, wait::poll_until, E2ETestSetupExt,
+    launch_node, test_chain_spec, transaction::TransactionTestContext, wait::poll_until,
+    E2ETestSetupExt,
 };
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_ethereum_primitives::EthPrimitives;
@@ -18,14 +19,12 @@ use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::SealedBlock;
 use reth_provider::{test_utils::MockEthProvider, StageCheckpointReader};
 use reth_stages_types::StageId;
-use reth_tasks::Runtime;
 use std::{net::UdpSocket, sync::Arc, time::Duration};
 
 #[reth_concurrency::test]
 async fn can_launch_with_net_if_and_shared_discovery_port() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let runtime = Runtime::test();
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
 
     let discovery_port = unused_udp_port();
@@ -39,11 +38,10 @@ async fn can_launch_with_net_if_and_shared_discovery_port() -> eyre::Result<()> 
     network.discovery.discv5_port_ipv6 = None;
 
     let node_config = NodeConfig::test().with_chain(chain_spec).with_network(network);
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     assert!(node.network.discv4().is_some());
     assert!(node.network.discv5().is_some());
@@ -391,11 +389,8 @@ async fn test_tx_propagation() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Prague);
 
     // Setup 10 nodes
-    let (mut nodes, wallet) = EthereumNode::test_setup(10, chain_spec)
-        .with_connect_nodes(false)
-        .with_restartable_nodes()
-        .build()
-        .await?;
+    let (mut nodes, wallet) =
+        EthereumNode::test_setup(10, chain_spec).with_connect_nodes(false).build().await?;
     let mut account = wallet.account(0);
 
     // Connect all nodes to the first one
@@ -419,11 +414,6 @@ async fn test_tx_propagation() -> eyre::Result<()> {
     // Wait until all nodes have the transaction
     for node in &nodes {
         node.wait_for_pooled([tx_hash]).await?;
-    }
-
-    // Close each database before process exit can run libmdbx's global destructor.
-    for node in nodes {
-        node.stop().await?;
     }
 
     Ok(())

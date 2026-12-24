@@ -77,9 +77,6 @@ async fn restart_keeps_persisted_chain() -> eyre::Result<()> {
         assert_eq!(block.number(), 3);
         assert_eq!(block.parent_hash(), head);
         assert!(block.body().transactions().any(|tx| *tx.hash() == pending_tx_hash));
-
-        // Close the database first: the process can crash if it exits while RocksDB is in use.
-        node.stop().await?;
     }
 
     Ok(())
