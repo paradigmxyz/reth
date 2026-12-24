@@ -1918,7 +1918,7 @@ async fn ws_stop_does_not_wait_for_call_past_grace_period() {
     rx.recv().with_default_timeout().await.unwrap().unwrap();
 
     // The client stays connected and the call never returns.
-    // Skip the grace period. Pausing earlier would fire timeouts while the sockets are waiting.
+    // Pause only for shutdown so Tokio can't fast-forward timeouts during socket setup.
     tokio::time::pause();
     handle.stop().unwrap();
     handle.stopped().with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap();
