@@ -267,6 +267,9 @@ impl RocksDBBuilder {
             // corrected upstream it selects "except histogram or timers", which also keeps the
             // tickers and drops the timers.
             options.set_statistics_level(StatsLevel::ExceptHistogramOrTimers);
+            // Nothing reads the history of the statistics that RocksDB keeps in memory, and a
+            // process that exits while a task updates it can crash.
+            options.set_stats_persist_period_sec(0);
         }
 
         options
