@@ -226,13 +226,18 @@ impl Interval {
     }
 
     /// Sets the next deadline, discarding any previously missed ticks.
-    fn reset_at(&mut self, deadline: Instant) {
+    pub fn reset_at(&mut self, deadline: Instant) {
         Pin::new(&mut self.sleep).reset(deadline);
     }
 
     /// Selects how the interval schedules the next deadline after missed ticks.
     pub const fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
         self.missed_tick_behavior = behavior;
+    }
+
+    /// Returns the interval between regular ticks.
+    pub const fn period(&self) -> Duration {
+        self.period
     }
 }
 
