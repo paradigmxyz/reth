@@ -55,7 +55,8 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
     /// `ConnectionDropped`, which will be handled when the dropped connection is cleaned up.
     ///
     /// [`RequestError::ConnectionDropped`] should be ignored here because this is already handled
-    /// when the dropped connection is handled.
+    /// when the dropped connection is handled. It is also used for requests that didn't fit in a
+    /// full session channel, which is not the peer's fault.
     ///
     /// [`RequestError::UnsupportedCapability`] is also used for locally rejected optional requests,
     /// which should not affect peer reputation.

@@ -20,7 +20,7 @@ use reth_eth_wire::{
 };
 use reth_ethereum_forks::ForkId;
 use reth_network_api::{DiscoveredEvent, DiscoveryEvent, PeerRequest, PeerRequestSender};
-use reth_network_p2p::receipts::client::ReceiptsResponse;
+use reth_network_p2p::{error::RequestError, receipts::client::ReceiptsResponse};
 use reth_network_peers::PeerId;
 use reth_network_types::{PeerAddr, PeerKind};
 use reth_primitives_traits::Block;
@@ -35,7 +35,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use tracing::{debug, trace};
 
 /// Cache limit of blocks to keep track of for a single peer.
@@ -454,7 +454,12 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                     (request, response)
                 }
             };
-            let _ = peer.request_tx.to_session_tx.try_send(request);
+            // A dropped request would read as a closed session, although this one is only busy.
+            if let Err(TrySendError::Full(request)) =
+                peer.request_tx.to_session_tx.try_send(request)
+            {
+                request.send_err_response(RequestError::ConnectionDropped);
+            }
             peer.pending_response = Some(response);
         }
     }
@@ -699,6 +704,7 @@ mod tests {
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
+    use futures::FutureExt;
     use reth_eth_wire::{
         snap::{ByteCodesMessage, GetByteCodesMessage},
         BlockBodies, Capabilities, Capability, EthNetworkPrimitives, EthVersion,
@@ -797,6 +803,36 @@ mod tests {
         let resp = client.get_block_bodies(vec![B256::random()]).await;
         assert!(resp.is_err());
         assert_eq!(resp.unwrap_err(), RequestError::ConnectionDropped);
+    }
+
+    // The session is only busy, so the request it has no place for fails without losing the peer.
+    #[reth_concurrency::test]
+    async fn a_full_session_channel_fails_the_request_and_keeps_the_peer() {
+        let mut state = state();
+        let client = state.fetch_client();
+        let peer = PeerId::random();
+        let (tx, mut session) = mpsc::channel(1);
+        let taken = tx.clone().try_reserve_owned().unwrap();
+        state.on_session_activated(SessionActivation {
+            peer,
+            capabilities: capabilities(),
+            version: EthVersion::Eth67,
+            status: Arc::default(),
+            request_tx: PeerRequestSender::new(peer, tx),
+            timeout: Arc::new(AtomicU64::new(1)),
+            range_info: None,
+            supports_snap: false,
+        });
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let rejected = client.get_block_bodies(vec![B256::ZERO]);
+        assert!(state.poll(&mut cx).is_pending());
+        assert_eq!(rejected.now_or_never().unwrap().unwrap_err(), RequestError::ConnectionDropped);
+
+        // Once the session has room again, the peer takes the next request.
+        drop(taken);
+        let _next = client.get_block_bodies(vec![B256::ZERO]);
+        assert!(state.poll(&mut cx).is_pending());
+        assert!(matches!(session.try_recv(), Ok(PeerRequest::GetBlockBodies { .. })));
     }
 
     // A held request has no waker of its own, so the response that ends its wait must dispatch it.
