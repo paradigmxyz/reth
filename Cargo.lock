@@ -9081,7 +9081,6 @@ version = "2.12.1"
 dependencies = [
  "bytes",
  "futures",
- "futures-util",
  "interprocess",
  "jsonrpsee",
  "pin-project",
