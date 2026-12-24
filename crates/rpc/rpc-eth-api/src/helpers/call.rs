@@ -47,8 +47,7 @@ use std::fmt;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
 
-// Most calls settle in two runs. Each further run only adds entries, so the cap bounds calls whose
-// warmer runs keep reaching new accounts or slots at a few full executions.
+// Most calls settle in two runs. The cap bounds calls that keep reaching new accounts or slots.
 const MAX_ACCESS_LIST_RUNS: usize = 4;
 
 /// Result type for `eth_simulateV1` RPC method.
@@ -550,9 +549,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // Like geth, rerun with the touched entries until a run touches nothing new, since
-                // a warmer run has more gas left and can reach further. The returned gas and error
-                // always come from the run with the returned list.
+                // Rerun with the touched entries until a run touches nothing new, since a warmer
+                // run can reach further. The returned gas and error always come from the run with
+                // the returned list.
                 let mut access_list = initial.normalized();
                 let mut runs = 0;
                 loop {
