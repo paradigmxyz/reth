@@ -1959,8 +1959,9 @@ where
         let initially_syncing = this.network.is_initially_syncing();
 
         // Import blob transactions whose cells passed their check.
-        if !initially_syncing &&
-            this.has_capacity_for_pending_pool_imports() &&
+        if initially_syncing {
+            this.blob_fetcher.pause();
+        } else if this.has_capacity_for_pending_pool_imports() &&
             let Poll::Ready(checked) = this.blob_fetcher.poll(cx, &this.peers)
         {
             let mut verified = Vec::with_capacity(checked.len());

@@ -148,6 +148,8 @@ pub(crate) struct BlobFetcher<T> {
     kzg_settings: EnvKzgSettings,
     // Wakes the transaction manager at the earliest outstanding body refetch deadline.
     refetch_timer: Option<Pin<Box<Sleep>>>,
+    // Whether fetching waits for the initial sync to end.
+    paused: bool,
     metrics: BlobFetcherMetrics,
 }
 
@@ -175,6 +177,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             max_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
             kzg_settings: EnvKzgSettings::Default,
             refetch_timer: None,
+            paused: false,
             metrics: Default::default(),
         }
     }
@@ -417,6 +420,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
+    /// Pauses fetching until the next [`Self::poll`], which restarts the time each pending
+    /// transaction has left.
+    pub(crate) const fn pause(&mut self) {
+        self.paused = true;
+    }
+
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
     /// Returns the checks that finished: each transaction whose cells passed with the peer that
@@ -427,6 +436,11 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         cx: &mut Context<'_>,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
     ) -> Poll<Vec<Checked<T>>> {
+        if std::mem::take(&mut self.paused) {
+            let now = Instant::now();
+            self.pending.values_mut().for_each(|pending| pending.created = now);
+        }
+
         let mut checked = Vec::new();
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
@@ -1050,7 +1064,10 @@ mod tests {
     };
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
-    use reth_network_p2p::error::RequestResult;
+    use reth_network_p2p::{
+        error::RequestResult,
+        sync::{NetworkSyncUpdater, SyncState},
+    };
     use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
         blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
@@ -2306,6 +2323,23 @@ mod tests {
         assert_eq!(fetcher.expire(now), 0);
         assert_eq!(fetcher.expire(now + PENDING_TTL), 1);
         assert!(fetcher.pending.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn initial_sync_does_not_expire_announced_fetches() {
+        let (mut manager, network) = new_tx_manager().await;
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let hash = B256::random();
+        network.handle().update_sync_state(SyncState::Syncing);
+        manager.blob_fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+
+        // The sync ends after the fetch would have expired.
+        manager.blob_fetcher.pending.get_mut(&hash).unwrap().created -= PENDING_TTL;
+        manager.blob_fetcher.last_expiry -= EXPIRY_INTERVAL;
+        network.handle().update_sync_state(SyncState::Idle);
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+        assert!(manager.blob_fetcher.pending.contains_key(&hash));
     }
 
     #[reth_concurrency::test]
