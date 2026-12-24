@@ -197,19 +197,8 @@ where
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(rename = "Response", bound(deserialize = "T: Deserialize<'de>"))]
-        struct Members<'a, T> {
-            jsonrpc: Option<TwoPointZero>,
-            #[serde(default, deserialize_with = "deserialize_present")]
-            result: Option<T>,
-            #[serde(borrow, default, deserialize_with = "deserialize_present")]
-            error: Option<ErrorObject<'a>>,
-            #[serde(borrow)]
-            id: Id<'a>,
-        }
-
-        let Members { jsonrpc, result, error, id } = Members::deserialize(deserializer)?;
+        let ResponseMembers { jsonrpc, result, error, id } =
+            ResponseMembers::deserialize(deserializer)?;
         let payload = match (result, error) {
             (Some(result), None) => ResponsePayload::success(result),
             (None, Some(err)) => ResponsePayload::Error(err),
@@ -221,6 +210,19 @@ where
 
         Ok(Response { jsonrpc, payload, id })
     }
+}
+
+// Members of a [`Response`], of which exactly one of `result` and `error` must be present.
+#[derive(Deserialize)]
+#[serde(rename = "Response", bound(deserialize = "T: Deserialize<'de>"))]
+struct ResponseMembers<'a, T> {
+    jsonrpc: Option<TwoPointZero>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    result: Option<T>,
+    #[serde(borrow, default, deserialize_with = "deserialize_present")]
+    error: Option<ErrorObject<'a>>,
+    #[serde(borrow)]
+    id: Id<'a>,
 }
 
 // Only runs for a member that is present, so `null` is a value and not a missing member.
