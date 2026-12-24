@@ -6,9 +6,7 @@ use crate::{helpers::estimate::EstimateCall, FromEvmError, FullEthApiTypes, RpcB
 use alloy_consensus::{transaction::Transaction, BlockHeader};
 use alloy_eip7928::BlockAccessIndex;
 use alloy_eips::{
-    eip1559::calc_effective_gas_price,
-    eip2718::Typed2718,
-    eip2930::{AccessList, AccessListResult},
+    eip1559::calc_effective_gas_price, eip2718::Typed2718, eip2930::AccessListResult,
 };
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Bytes, B256, U256};
@@ -550,11 +548,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
                 // Rerun with the touched entries until a run touches nothing new, since a warmer
-                // run can reach further. The returned gas and error always come from the run with
-                // the returned list.
+                // run can reach further.
                 let mut access_list = initial.normalized();
-                let mut runs = 0;
-                loop {
+                let mut run = 1;
+                let result = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
                     // EIP-7702 authorities are warmed during authorization processing, so listing
                     // them would only add access list cost.
@@ -563,44 +560,36 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     let (inspector, result) = evm
                         .transact_with_inspector(&tx_env, inspector)
                         .map_err(Self::Error::from_evm_err)?;
-                    runs += 1;
+                    let mut touched = inspector.into_access_list();
 
-                    let touched = inspector.into_access_list();
-                    // The first run also drops requested entries that are always warm.
-                    let stable =
-                        touched == access_list || (runs > 1 && is_covered(&touched, &access_list));
-                    if stable || runs == MAX_ACCESS_LIST_RUNS {
-                        let gas_used = result.result.tx_gas_used();
-                        let error =
-                            Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
-                                .err()
-                                .map(|e| e.to_string());
-                        return Ok(AccessListResult {
-                            access_list,
-                            gas_used: U256::from(gas_used),
-                            error,
-                        })
+                    // The first run drops requested entries that are always warm, later runs only
+                    // add entries.
+                    if run > 1 {
+                        touched.0.extend_from_slice(&access_list);
+                        touched.normalize();
                     }
-
+                    if touched == access_list || run == MAX_ACCESS_LIST_RUNS {
+                        break result.result
+                    }
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
+
                     access_list = touched;
-                }
+                    run += 1;
+                };
+
+                // Gas and error come from the run with the returned list.
+                let gas_used = result.tx_gas_used();
+                let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
+                    .err()
+                    .map(|e| e.to_string());
+
+                Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
             })
             .await
         }
     }
-}
-
-// Returns whether `list` has every entry of `touched`. `list` must be sorted.
-fn is_covered(touched: &AccessList, list: &AccessList) -> bool {
-    touched.iter().all(|item| {
-        list.binary_search_by_key(&item.address, |listed| listed.address).is_ok_and(|idx| {
-            let listed = &list[idx].storage_keys;
-            item.storage_keys.iter().all(|key| listed.binary_search(key).is_ok())
-        })
-    })
 }
 
 /// Executes code on state.
