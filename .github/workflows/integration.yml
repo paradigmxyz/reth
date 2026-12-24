@@ -74,13 +74,15 @@ jobs:
           cache-targets: false
           cache-bin: false
           cache-on-failure: true
+      # With a `kind(test)` filter, nextest would also build all other test binaries, only to skip
+      # them. The `reth-eth-wire` features are required by its `fuzz_roundtrip` test.
       - name: Run tests
         run: |
           cargo nextest run \
             --no-fail-fast \
-            --locked --features "asm-keccak" \
-            --workspace --exclude ef-tests \
-            -E "kind(test) and not binary(e2e_testsuite)"
+            --locked --features "asm-keccak,reth-eth-wire/arbitrary,reth-eth-wire/serde" \
+            --workspace --exclude ef-tests --test '*' \
+            -E "not binary(e2e_testsuite)"
 
   integration-success:
     name: integration success
