@@ -546,24 +546,19 @@ where
         }
     }
 
-    // Commits code responses until `range`'s code is stored. `Some` ends early, stopping between
-    // responses once `ended` fires.
+    // Commits code responses until `range`'s code is stored, several in flight. `Some` ends early,
+    // after the response that follows `ended` firing.
     async fn download_code(
         bytecode: &mut BytecodeDownload<C, F>,
         range: &VerifiedRange,
         ended: &CancellationToken,
     ) -> Result<Option<Step>, SnapSyncError> {
-        loop {
-            match bytecode.next(range).await? {
-                BytecodeStep::Complete => return Ok(None),
-                BytecodeStep::Committed { .. } => {}
-                BytecodeStep::Unavailable { peer_id, .. } => {
-                    debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's code");
-                    return Ok(Some(Step::Unavailable))
-                }
-            }
-            if ended.is_cancelled() {
-                return Ok(Some(Step::Stop))
+        match bytecode.download(range, ended).await? {
+            BytecodeStep::Complete => Ok(None),
+            BytecodeStep::Committed { .. } => Ok(Some(Step::Stop)),
+            BytecodeStep::Unavailable { peer_id } => {
+                debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's code");
+                Ok(Some(Step::Unavailable))
             }
         }
     }

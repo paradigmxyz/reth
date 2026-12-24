@@ -32,7 +32,9 @@ pub use attempt::{SnapAttemptStore, SnapWrite};
 pub use bootstrap::{
     SnapBootstrap, SnapBootstrapOutcome, SnapSyncContext, DEFAULT_RANGES_PER_CHECK,
 };
-pub use bytecode::{BytecodeDownload, BytecodeStep, SnapBytecodeStore, DEFAULT_CODE_HASHES};
+pub use bytecode::{
+    BytecodeDownload, BytecodeStep, SnapBytecodeStore, DEFAULT_CODE_HASHES, DEFAULT_CODE_REQUESTS,
+};
 pub use catch_up::{
     BalStateUpdate, BlockAccessListCatchUp, CatchUpProgress, CatchUpStep, DownloadedAccount,
     SnapCatchUpStore, DEFAULT_BAL_RESPONSE_BYTES, DEFAULT_CATCH_UP_BLOCKS,
