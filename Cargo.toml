@@ -451,9 +451,9 @@ reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
 reth-zstd-compressors = { version = "0.9.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "cba0d8c15b3ccb989e6ecca7311bbf49e21cc76c", default-features = false }
-evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "cba0d8c15b3ccb989e6ecca7311bbf49e21cc76c", default-features = false }
-evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "cba0d8c15b3ccb989e6ecca7311bbf49e21cc76c", default-features = false }
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "a146d3534c610d035d8800f7980fcb75a1858bd2", default-features = false }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "a146d3534c610d035d8800f7980fcb75a1858bd2", default-features = false }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "a146d3534c610d035d8800f7980fcb75a1858bd2", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.8.1"
@@ -686,42 +686,42 @@ ipnet = "2.11"
 
 [patch.crates-io]
 # reth-core
-reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "084928c1655c86bd76edc2959064a5e0c39d67dd" }
-reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "084928c1655c86bd76edc2959064a5e0c39d67dd" }
-reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "084928c1655c86bd76edc2959064a5e0c39d67dd" }
-reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "084928c1655c86bd76edc2959064a5e0c39d67dd" }
-reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "084928c1655c86bd76edc2959064a5e0c39d67dd" }
+reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "603466cf7f1e8c96b365fc305c51a77dd449bca0" }
+reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "603466cf7f1e8c96b365fc305c51a77dd449bca0" }
+reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "603466cf7f1e8c96b365fc305c51a77dd449bca0" }
+reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "603466cf7f1e8c96b365fc305c51a77dd449bca0" }
+reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "603466cf7f1e8c96b365fc305c51a77dd449bca0" }
 
-alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-contract = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
+alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-contract = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
 alloy-eip7928 = { git = "https://github.com/Rimeeeeee/eips", rev = "f95280dda9c7cebea02fc6fe9c783a2780443e13" }
 alloy-eip8141 = { git = "https://github.com/Rimeeeeee/eips", rev = "f95280dda9c7cebea02fc6fe9c783a2780443e13" }
-alloy-eips = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-genesis = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-json-rpc = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-network = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-network-primitives = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-node-bindings = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-provider = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-pubsub = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-client = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-admin = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-anvil = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-beacon = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-debug = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-engine = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-eth = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-mev = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-trace = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-rpc-types-txpool = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-serde = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-signer = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-signer-local = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-transport = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-transport-http = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-transport-ipc = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-transport-ws = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
+alloy-eips = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-genesis = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-json-rpc = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-network = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-network-primitives = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-node-bindings = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-provider = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-pubsub = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-client = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-admin = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-anvil = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-beacon = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-debug = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-engine = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-eth = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-mev = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-trace = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-rpc-types-txpool = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-serde = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-signer = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-signer-local = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-transport = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-transport-http = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-transport-ipc = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-transport-ws = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
+alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "0fb9c05dafc92af0f3ac7836c8ba0d685894c111" }
