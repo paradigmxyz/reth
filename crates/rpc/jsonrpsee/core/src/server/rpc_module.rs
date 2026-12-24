@@ -422,11 +422,9 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         Fut: Future<Output = R> + Send,
         Fun: (Fn(Params<'static>, Arc<Context>) -> Fut) + Clone + Send + Sync + 'static,
     {
-        self.register_async_method_raw(method_name, move |params, ctx| {
-            let callback = callback.clone();
+        self.register_async_method_inner(method_name, move |params, ctx| {
             let params = params.into_owned();
-            // Keep the callback's captures alive until its future completes.
-            Ok(move || async move { callback(params, ctx).await })
+            Ok((callback.clone(), move |callback: &Fun| callback(params, ctx)))
         })
     }
 
@@ -464,13 +462,34 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         Call: FnOnce() -> Fut + Send + 'static,
         Fun: Fn(Params<'_>, Arc<Context>) -> Result<Call, ErrorObjectOwned> + Send + Sync + 'static,
     {
+        self.register_async_method_inner(method_name, move |params, ctx| {
+            let call = callback(params, ctx)?;
+            Ok(((), move |_: &()| call()))
+        })
+    }
+
+    fn register_async_method_inner<Prepare, Guard, Call, Fut>(
+        &mut self,
+        method_name: &'static str,
+        prepare: Prepare,
+    ) -> Result<&mut MethodCallback, RegisterMethodError>
+    where
+        Prepare: Fn(Params<'_>, Arc<Context>) -> Result<(Guard, Call), ErrorObjectOwned>
+            + Send
+            + Sync
+            + 'static,
+        Guard: Send + 'static,
+        Call: FnOnce(&Guard) -> Fut + Send + 'static,
+        Fut: Future + Send,
+        Fut::Output: IntoResponse + 'static,
+    {
         let ctx = self.ctx.clone();
         let size_hint = Arc::new(ResponseSizeHint::new());
         self.methods.verify_and_insert(
             method_name,
             MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
-                let call = match callback(params, ctx.clone()) {
-                    Ok(call) => call,
+                let (guard, call) = match prepare(params, ctx.clone()) {
+                    Ok(prepared) => prepared,
                     Err(err) => {
                         let rp = ResponsePayload::<()>::error(err);
                         let rp =
@@ -483,7 +502,8 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                 // The call's future is created inside the boxed future, so it is built in place
                 // instead of being moved into the box.
                 let future = async move {
-                    let rp = call().await.into_response();
+                    // The response serializer may still need the callback's captures.
+                    let rp = call(&guard).await.into_response();
                     MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
                 };
                 future.boxed()
@@ -940,7 +960,8 @@ const MAX_CONCURRENT_BLOCKING_CALLS: usize = 16;
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use serde::{Serialize, Serializer};
+    use std::{sync::Weak, time::Duration};
     use tokio::{sync::RwLock, time::timeout};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1033,13 +1054,25 @@ mod tests {
 
     #[tokio::test]
     async fn async_call_keeps_callback_alive_until_completion() {
+        #[derive(Clone)]
+        struct Resource(Weak<()>);
+
+        impl Serialize for Resource {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bool(self.0.upgrade().is_some())
+            }
+        }
+
         let mut module = RpcModule::new(());
         let resource = Arc::new(());
         let weak = Arc::downgrade(&resource);
         let MethodCallback::Async(call) = module
             .register_async_method("check", move |_, _| {
                 let resource = Arc::downgrade(&resource);
-                async move { resource.upgrade().is_some() }
+                async move {
+                    assert!(resource.upgrade().is_some());
+                    Some(Resource(resource))
+                }
             })
             .unwrap()
         else {
