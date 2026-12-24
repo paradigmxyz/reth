@@ -554,7 +554,9 @@ mod tests {
     };
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_network::TransactionBuilder;
-    use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256, U64};
+    use alloy_primitives::{
+        bytes, map::B256Map, Address, Bytes, Signature, TxKind, B256, U256, U64,
+    };
     use alloy_rpc_types::FeeHistory;
     use alloy_rpc_types_eth::{
         error::EthRpcErrorCode,
@@ -2200,10 +2202,22 @@ mod tests {
         }
     }
 
-    // Sends the generated list back and checks that the result stays the same.
     async fn create_access_list_for_code(
         code: &'static [u8],
         gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
+        let state_override = StateOverride::from_iter([(
+            Address::repeat_byte(0xaa),
+            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
+        )]);
+        create_access_list_with_override(state_override, gas_limit, 30_000).await
+    }
+
+    // Calls 0xaa..aa, then sends the generated list back and checks that the result stays the same.
+    async fn create_access_list_with_override(
+        state_override: StateOverride,
+        gas_limit: u64,
+        gas_cap: u64,
     ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
@@ -2216,15 +2230,10 @@ mod tests {
         );
         let sender = Address::repeat_byte(0x11);
         provider.add_account(sender, ExtendedAccount::new(7, U256::MAX));
-        let contract = Address::repeat_byte(0xaa);
-        let state_override = StateOverride::from_iter([(
-            contract,
-            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
-        )]);
-        let api = build_test_eth_api_with_gas_cap(provider, 30_000);
+        let api = build_test_eth_api_with_gas_cap(provider, gas_cap);
         let mut request = TransactionRequest::default()
             .with_from(sender)
-            .with_to(contract)
+            .with_to(Address::repeat_byte(0xaa))
             .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
@@ -2335,6 +2344,52 @@ mod tests {
             ])
         );
         assert_eq!(result.gas_used, U256::from(21_000 + 2 * 2_400 + 1_900 + 129));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_completes_stipend_call_to_proxy() {
+        // CALL(gas: 2300, to: 0xbb), revert on failure.
+        let caller = bytes!("6000600060006000600060bb6108fcf160185760006000fd5b00");
+        // DELEGATECALL(to: SLOAD(0)), revert on failure.
+        let proxy = bytes!("60006000600060006000545af460155760006000fd5b00");
+        // SLOAD(1); SLOAD(2); STOP.
+        let implementation = bytes!("60015460025400");
+
+        // Each run has enough gas for one more cold access, so the fourth is the first to succeed.
+        let state_override = StateOverride::from_iter([
+            (
+                Address::repeat_byte(0xaa),
+                AccountOverride { code: Some(caller), ..Default::default() },
+            ),
+            (
+                Address::with_last_byte(0xbb),
+                AccountOverride {
+                    code: Some(proxy),
+                    state_diff: Some(B256Map::from_iter([(
+                        B256::ZERO,
+                        B256::with_last_byte(0xcc),
+                    )])),
+                    ..Default::default()
+                },
+            ),
+            (
+                Address::with_last_byte(0xcc),
+                AccountOverride { code: Some(implementation), ..Default::default() },
+            ),
+        ]);
+        let result =
+            create_access_list_with_override(state_override, 100_000, 100_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![
+                AccessListItem {
+                    address: Address::with_last_byte(0xbb),
+                    storage_keys: (0..3).map(B256::with_last_byte).collect(),
+                },
+                AccessListItem { address: Address::with_last_byte(0xcc), storage_keys: vec![] },
+            ])
+        );
     }
 
     #[reth_concurrency::test]
