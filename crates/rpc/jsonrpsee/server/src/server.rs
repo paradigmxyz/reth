@@ -43,9 +43,9 @@ use crate::{
         ws::{is_upgrade_request, upgrade_response, BackgroundTaskParams},
     },
     utils::{
-        accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
-        PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT, SHUTDOWN_GRACE_PERIOD,
+        accept_error_backoff, no_request_within, NotifyOnRequest, PermitBody, WriteTimeoutIo,
+        DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL, DEFAULT_REQUEST_BODY_READ_TIMEOUT,
+        DEFAULT_WRITE_TIMEOUT, SHUTDOWN_GRACE_PERIOD,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
@@ -1033,13 +1033,13 @@ where
 {
     // Single request or notification
     if is_single {
-        if let Ok(req) = serde_json::from_slice::<Request<'_>>(body) {
-            catch_call_panic(req.id(), || rpc_service.call(req)).await
-        } else if let Ok(notif) = deserialize_notification(body) {
-            rpc_service.notification(notif).await
-        } else {
-            let (id, code) = prepare_error(body);
-            MethodResponse::error(id, ErrorObject::from(code))
+        match serde_json::from_slice::<Message<'_>>(body).map(BatchEntry::from) {
+            Ok(BatchEntry::Call(req)) => catch_call_panic(req.id(), || rpc_service.call(req)).await,
+            Ok(BatchEntry::Notification(notif)) => rpc_service.notification(notif).await,
+            Err(_) => {
+                let (id, code) = prepare_error(body);
+                MethodResponse::error(id, ErrorObject::from(code))
+            }
         }
     }
     // Batch of requests.
@@ -1102,27 +1102,42 @@ fn parse_batch(body: &[u8], max_len: usize) -> Result<Batch<'_>, MethodResponse>
 
 /// Classifies a raw batch entry as a call, a notification or an invalid request.
 fn parse_batch_entry(call: &JsonRawValue) -> Result<BatchEntry<'_>, BatchEntryErr<'_>> {
-    // The derived `Deserialize` impls below also accept a JSON array holding the fields in
-    // order, so only objects may reach them.
+    // The derived `Deserialize` impl below also accepts a JSON array holding the fields in
+    // order, so only objects may reach it.
     if !call.get().starts_with('{') {
         return Err(BatchEntryErr::new(Id::Null, ErrorCode::InvalidRequest.into()));
     }
 
-    if let Ok(req) = serde_json::from_str(call.get()) {
-        Ok(BatchEntry::Call(req))
-    } else if let Ok(notif) = deserialize_notification(call.get().as_bytes()) {
-        Ok(BatchEntry::Notification(notif))
-    } else {
-        let id = match serde_json::from_str::<jsonrpsee_types::InvalidRequest>(call.get()) {
-            Ok(err) => err.id,
-            Err(_) => Id::Null,
-        };
+    serde_json::from_str::<Message<'_>>(call.get()).map(BatchEntry::from).map_err(|_| {
+        let (id, code) = prepare_error(call.get().as_bytes());
+        BatchEntryErr::new(id, code.into())
+    })
+}
 
-        Err(BatchEntryErr::new(id, ErrorCode::InvalidRequest.into()))
+/// A call if it has an `id`, a notification otherwise.
+#[derive(Deserialize)]
+struct Message<'a> {
+    jsonrpc: TwoPointZero,
+    #[serde(borrow, default, deserialize_with = "deserialize_present_id")]
+    id: Option<Id<'a>>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow)]
+    params: Option<&'a JsonRawValue>,
+}
+
+impl<'a> From<Message<'a>> for BatchEntry<'a> {
+    fn from(message: Message<'a>) -> Self {
+        let Message { jsonrpc, id, method, params } = message;
+        let params = params.map(Cow::Borrowed);
+        match id {
+            Some(id) => Self::Call(Request { jsonrpc, id, method, params }),
+            None => Self::Notification(Notification::new(method, params)),
+        }
     }
 }
 
-/// A valid batch entry: a call if it has an `id`, a notification otherwise.
+/// A [`Message`] without unknown members.
 ///
 /// Unknown members use the raw pass, which validates UTF-8 even in ignored values.
 #[derive(Deserialize)]
@@ -1140,11 +1155,7 @@ struct ValidBatchEntry<'a> {
 impl<'a> From<ValidBatchEntry<'a>> for BatchEntry<'a> {
     fn from(entry: ValidBatchEntry<'a>) -> Self {
         let ValidBatchEntry { jsonrpc, id, method, params } = entry;
-        let params = params.map(Cow::Borrowed);
-        match id {
-            Some(id) => Self::Call(Request { jsonrpc, id, method, params }),
-            None => Self::Notification(Notification::new(method, params)),
-        }
+        Message { jsonrpc, id, method, params }.into()
     }
 }
 
