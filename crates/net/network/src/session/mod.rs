@@ -610,8 +610,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             let session_id = match &event {
                 PendingSessionEvent::Established { session_id, .. } |
                 PendingSessionEvent::Disconnected { session_id, .. } |
-                PendingSessionEvent::OutgoingConnectionError { session_id, .. } |
-                PendingSessionEvent::EciesAuthError { session_id, .. } => session_id,
+                PendingSessionEvent::OutgoingConnectionError { session_id, .. } => session_id,
             };
             // Canceled attempts must not affect a replacement session for the same peer.
             if self.remove_pending_session(session_id).is_some() {
@@ -734,6 +733,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     range_update_interval,
                     last_sent_latest_block: None,
                     disconnect_deadline: None,
+                    breach: None,
                 };
 
                 let supports_snap = session.conn.supports_snap();
@@ -815,30 +815,6 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     "connection refused"
                 );
                 Poll::Ready(SessionEvent::OutgoingConnectionError { remote_addr, peer_id, error })
-            }
-            PendingSessionEvent::EciesAuthError { remote_addr, session_id, error, direction } => {
-                trace!(
-                    target: "net::session",
-                    %error,
-                    ?session_id,
-                    ?remote_addr,
-                    "ecies auth failed"
-                );
-                match direction {
-                    Direction::Incoming => {
-                        Poll::Ready(SessionEvent::IncomingPendingSessionClosed {
-                            remote_addr,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                    Direction::Outgoing(peer_id) => {
-                        Poll::Ready(SessionEvent::OutgoingPendingSessionClosed {
-                            remote_addr,
-                            peer_id,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                }
             }
         }
     }
@@ -983,10 +959,10 @@ pub enum SessionEvent<N: NetworkPrimitives> {
 pub enum PendingSessionHandshakeError {
     /// The pending session failed due to an error while establishing the `eth` stream
     #[error(transparent)]
-    Eth(EthStreamError),
+    Eth(#[from] EthStreamError),
     /// The pending session failed due to an error while establishing the ECIES stream
     #[error(transparent)]
-    Ecies(ECIESError),
+    Ecies(#[from] ECIESError),
     /// Thrown when the authentication timed out
     #[error("authentication timed out")]
     Timeout,
@@ -1174,18 +1150,11 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = match get_ecies_stream(stream, secret_key, direction, message_config).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return PendingSessionEvent::EciesAuthError {
-                    remote_addr,
-                    session_id,
-                    error,
-                    direction,
-                }
-            }
-        };
-
+        let stream = get_ecies_stream(stream, secret_key, direction, message_config)
+            .await
+            .inspect_err(|error| {
+                trace!(target: "net::session", %error, ?session_id, ?remote_addr, "ecies auth failed")
+            })?;
         let unauthed = UnauthedP2PStream::new(stream)
             .with_max_payload_size(message_config.p2p_max_payload_size);
 
@@ -1218,13 +1187,19 @@ async fn authenticate<N: NetworkPrimitives>(
                 .await;
         }
         Either::Right((res, _)) => {
-            let _ = events.send(res).await;
+            let event = res.unwrap_or_else(|error| PendingSessionEvent::Disconnected {
+                remote_addr,
+                session_id,
+                direction,
+                error: Some(error),
+            });
+            let _ = events.send(event).await;
         }
     }
 }
 
-/// Returns an [`ECIESStream`] if it can be built. If not, send a
-/// [`PendingSessionEvent::EciesAuthError`] and returns `None`
+/// Returns an [`ECIESStream`] if it can be built. If not, returns the [`ECIESError`], which
+/// [`authenticate`] reports as [`PendingSessionEvent::Disconnected`].
 ///
 /// The stream uses the configured frame size width and rejects frames larger than the worst-case
 /// compressed size of a `p2p_max_payload_size` payload.
@@ -1264,24 +1239,15 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     mut status: UnifiedStatus,
     fork_filter: ForkFilter,
     mut extra_handlers: RlpxSubProtocolHandlers,
-) -> PendingSessionEvent<N> {
+) -> Result<PendingSessionEvent<N>, PendingSessionHandshakeError> {
     // Add extra protocols to the hello message
     extra_handlers.retain(|handler| hello.try_add_protocol(handler.protocol()).is_ok());
 
     let authenticated_peer_id = stream.inner().remote_id();
 
     // conduct the p2p rlpx handshake and return the rlpx authenticated stream
-    let (mut p2p_stream, their_hello) = match stream.handshake(hello).await {
-        Ok(stream_res) => stream_res,
-        Err(err) => {
-            return PendingSessionEvent::Disconnected {
-                remote_addr,
-                session_id,
-                direction,
-                error: Some(PendingSessionHandshakeError::Eth(err.into())),
-            }
-        }
-    };
+    let (mut p2p_stream, their_hello) =
+        stream.handshake(hello).await.map_err(EthStreamError::from)?;
 
     // The ECIES handshake proved possession of this key, so it is the only trustworthy identity of
     // the connection. Everything the peer states in `Hello` is unauthenticated.
@@ -1292,14 +1258,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     if their_hello.id != authenticated_peer_id {
         let _ = p2p_stream.disconnect(DisconnectReason::UnexpectedHandshakeIdentity).await;
 
-        return PendingSessionEvent::Disconnected {
-            remote_addr,
-            session_id,
-            direction,
-            error: Some(PendingSessionHandshakeError::UnexpectedHandshakeIdentity(
-                GotExpected { got: their_hello.id, expected: authenticated_peer_id }.into(),
-            )),
-        }
+        return Err(PendingSessionHandshakeError::UnexpectedHandshakeIdentity(
+            GotExpected { got: their_hello.id, expected: authenticated_peer_id }.into(),
+        ))
     }
 
     // if we have extra handlers, check if it must be supported by the remote
@@ -1318,28 +1279,14 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 authenticated_peer_id,
             ) == OnNotSupported::Disconnect
             {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::UnsupportedExtraCapability),
-                };
+                return Err(PendingSessionHandshakeError::UnsupportedExtraCapability)
             }
         }
     }
 
     // Ensure we negotiated mandatory eth protocol
-    let eth_version = match p2p_stream.shared_capabilities().eth_version() {
-        Ok(version) => version,
-        Err(err) => {
-            return PendingSessionEvent::Disconnected {
-                remote_addr,
-                session_id,
-                direction,
-                error: Some(PendingSessionHandshakeError::Eth(err.into())),
-            }
-        }
-    };
+    let eth_version =
+        p2p_stream.shared_capabilities().eth_version().map_err(EthStreamError::from)?;
 
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
@@ -1349,49 +1296,27 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         // if the hello handshake was successful we can try status handshake
 
         // perform the eth protocol handshake
-        match handshake
+        let their_status = handshake
             .handshake(&mut p2p_stream, status, fork_filter.clone(), HANDSHAKE_TIMEOUT)
-            .await
-        {
-            Ok(their_status) => {
-                let eth_stream =
-                    EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
-                (eth_stream.into(), their_status)
-            }
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        }
+            .await?;
+        let eth_stream =
+            EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
+        (eth_stream.into(), their_status)
     } else if p2p_stream.shared_capabilities().is_exact_eth_snap_v2() {
         // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream, the only one that
         // serves `snap/2`. It is deliberately not routed through the satellite multiplexer, see
         // <https://github.com/paradigmxyz/reth/pull/25752>. Built-in `snap/2` combined with other
         // subprotocols is rejected at startup and on registration, so a session that negotiated
         // `snap/2` always shares exactly these two capabilities.
-        match EthSnapStream::handshake(
+        let (stream, their_status) = EthSnapStream::handshake(
             p2p_stream,
             status,
             fork_filter,
             handshake,
             eth_max_message_size,
         )
-        .await
-        {
-            Ok((stream, their_status)) => (stream.into(), their_status),
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        }
+        .await?;
+        (stream.into(), their_status)
     } else {
         let mut multiplex_stream = RlpxProtocolMultiplexer::new(p2p_stream);
         let (protocol_start, protocol_ready) = watch::channel(false);
@@ -1421,20 +1346,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 .expect("remaining handler capability was negotiated");
         }
 
-        let (multiplex_stream, their_status) = match multiplex_stream
+        let (multiplex_stream, their_status) = multiplex_stream
             .into_eth_satellite_stream(status, fork_filter, handshake, eth_max_message_size)
-            .await
-        {
-            Ok((multiplex_stream, their_status)) => (multiplex_stream, their_status),
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        };
+            .await?;
         protocol_start.send_replace(true);
 
         (multiplex_stream.into(), their_status)
@@ -1447,7 +1361,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     // `port` field is effectively deprecated, so we treat 0 value as a missing port.
     let peer_listen_port = (their_hello.port != 0).then_some(their_hello.port);
 
-    PendingSessionEvent::Established {
+    Ok(PendingSessionEvent::Established {
         session_id,
         remote_addr,
         local_addr,
@@ -1458,5 +1372,5 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         direction,
         client_id: their_hello.client_version,
         peer_listen_port,
-    }
+    })
 }

@@ -1,6 +1,7 @@
 //! Downloads the code an account range's contracts reference, committing every verified response.
 
 use crate::{common::DownloadContext, SnapBytecodeStore, SnapSyncError, VerifiedRange};
+use futures::lock::Mutex;
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{BytecodeDownloader, BytecodeOutcome};
 use reth_eth_wire_types::snap::GetByteCodesMessage;
@@ -10,7 +11,7 @@ use reth_storage_api::{
     DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Default number of code hashes asked for per request.
 pub const DEFAULT_CODE_HASHES: usize = 128;
@@ -20,7 +21,7 @@ pub const DEFAULT_CODE_HASHES: usize = 128;
 /// Code is content addressed, so a hash is requested only while no blob is stored for it, however
 /// many accounts reference it and whichever attempt fetched it.
 pub struct BytecodeDownload<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Code hashes asked for per request.
     max_hashes: usize,
 }
@@ -43,6 +44,12 @@ impl<C, F> BytecodeDownload<C, F> {
     /// Returns this download asking for at most `max_hashes` code hashes per request, at least one.
     pub const fn with_max_hashes(mut self, max_hashes: usize) -> Self {
         self.max_hashes = if max_hashes == 0 { 1 } else { max_hashes };
+        self
+    }
+
+    /// Makes commits take turns with other downloads holding `lock`.
+    pub(crate) fn with_commit_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.context.set_commit_lock(lock);
         self
     }
 }

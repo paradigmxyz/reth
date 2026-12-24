@@ -84,6 +84,9 @@ pub(crate) const MAX_CHALLENGES: u32 = 1000;
 /// addresses, e.g. an IPv6 prefix.
 pub(crate) const MAX_CHALLENGES_PER_SUBNET: usize = 16;
 
+/// Maximum failed handshakes for one WHOAREYOU challenge before it is dropped.
+pub(crate) const MAX_HANDSHAKE_FAILURES: u8 = 3;
+
 /// Maximum number of our requests in flight, including requests waiting for a handshake.
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 1024;
 
@@ -593,8 +596,7 @@ impl Service {
         if self.is_node_banned(&key.0, now) {
             return
         }
-        // A forged packet from the node's socket must not cost the node its challenge, so it is
-        // removed only once the packet proved to answer it.
+        // Removed only once a packet answers it, or after [`MAX_HANDSHAKE_FAILURES`] failures.
         let Some(challenge) = self.challenges.peek(&key).filter(|c| c.expires > now) else {
             trace!(target: "net::discv5", src = %key.1, "dropping handshake without challenge");
             return
@@ -604,7 +606,7 @@ impl Service {
             Some(Ok(enr)) if enr.node_id() == key.0 => Some(enr),
             Some(_) => {
                 trace!(target: "net::discv5", src = %key.1, "dropping handshake with invalid record");
-                return
+                return self.on_failed_handshake(key)
             }
         };
         let enr = match (record, &challenge.enr) {
@@ -629,20 +631,20 @@ impl Service {
             Ok(session) => session,
             Err(err) => {
                 trace!(target: "net::discv5", src = %key.1, %err, "handshake failed");
-                return
+                return self.on_failed_handshake(key)
             }
         };
         let Ok(plaintext) =
             session.decrypt_in_place(packet.nonce, packet.authenticated_data, packet.ciphertext)
         else {
             trace!(target: "net::discv5", src = %key.1, "failed to decrypt handshake message");
-            return
+            return self.on_failed_handshake(key)
         };
         let message = match Message::decode(plaintext) {
             Ok(message) => message,
             Err(err) => {
                 trace!(target: "net::discv5", src = %key.1, %err, "invalid handshake message");
-                return
+                return self.on_failed_handshake(key)
             }
         };
         self.challenges.remove(&key);
@@ -1192,6 +1194,17 @@ impl Service {
         self.announce(key);
     }
 
+    /// Counts a failed handshake for `key` and drops its challenge after
+    /// [`MAX_HANDSHAKE_FAILURES`].
+    fn on_failed_handshake(&mut self, key: PeerKey) {
+        let Some(challenge) = self.challenges.peek_mut(&key) else { return };
+        challenge.failures += 1;
+        if challenge.failures >= MAX_HANDSHAKE_FAILURES {
+            trace!(target: "net::discv5", src = %key.1, "too many failed handshakes, dropping challenge");
+            self.challenges.remove(&key);
+        }
+    }
+
     /// Answers an undecryptable message packet with a WHOAREYOU, resending the pending one, unless
     /// its subnet was sent [`MAX_CHALLENGES_PER_SUBNET`] in the current window.
     fn send_challenge(&mut self, now: Instant, key: PeerKey, nonce: &MessageNonce) {
@@ -1236,8 +1249,10 @@ impl Service {
             (data, packet)
         });
         trace!(target: "net::discv5", src = %key.1, "sent WHOAREYOU");
-        self.challenges
-            .insert(key, Challenge { packet, data, enr, expires: now + REQUEST_TIMEOUT });
+        self.challenges.insert(
+            key,
+            Challenge { packet, data, enr, expires: now + REQUEST_TIMEOUT, failures: 0 },
+        );
     }
 
     /// Sends a message on an established session, dropping it if there is none.
@@ -1907,6 +1922,8 @@ struct Challenge {
     enr: Option<Enr<SecretKey>>,
     /// When the challenge expires.
     expires: Instant,
+    /// Number of handshake packets that failed to answer it.
+    failures: u8,
 }
 
 /// The fields of a received handshake packet.

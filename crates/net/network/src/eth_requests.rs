@@ -131,6 +131,13 @@ const MAX_HEADERS_RESERVE: usize = 64;
 /// many fit and this only caps the estimate for tiny blocks.
 const MAX_BLOCKS_RESERVE: usize = 16;
 
+/// Maximum number of received requests queued until their peer's turn.
+///
+/// A session lets five requests wait, so sessions stay below this at the default peer limits and
+/// every poll empties the channel. Queued requests are cut to their serving limits, at most 32KB
+/// of hashes each, so a full queue holds about 32MB.
+const MAX_QUEUED_REQUESTS: usize = 1024;
+
 /// Manages eth related requests on top of the p2p network.
 ///
 /// This can be spawned to another task and is supposed to be run as background service.
@@ -143,6 +150,8 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     cell_source: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
+    /// Received requests waiting to be served, grouped by peer in the order peers take turns.
+    queued_requests: VecDeque<(PeerId, VecDeque<IncomingEthRequest<N>>)>,
     /// Metrics for the eth request handler.
     metrics: EthRequestHandlerMetrics,
     /// `snap/2` range requests running or waiting off the handler task.
@@ -157,6 +166,7 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
             client,
             cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
+            queued_requests: VecDeque::new(),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
@@ -168,6 +178,25 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
     pub(crate) fn with_cell_source(mut self, cell_source: Box<dyn CellSource>) -> Self {
         self.cell_source = Some(cell_source);
         self
+    }
+
+    /// Takes the next request to serve from the peer whose turn it is.
+    ///
+    /// Requests whose response nobody awaits, such as those of closed sessions, are dropped without
+    /// taking a turn.
+    fn next_queued_request(&mut self) -> Option<IncomingEthRequest<N>> {
+        while let Some((peer_id, mut requests)) = self.queued_requests.pop_front() {
+            while let Some(request) = requests.pop_front() {
+                if request.is_closed() {
+                    continue
+                }
+                if !requests.is_empty() {
+                    self.queued_requests.push_back((peer_id, requests));
+                }
+                return Some(request)
+            }
+        }
+        None
     }
 }
 
@@ -705,13 +734,31 @@ where
         // them and queued requests keep their turn.
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
+        // Requests are served one per peer in turn rather than in arrival order, so a peer's
+        // request waits behind at most one request of every other peer.
+        let mut queued =
+            this.queued_requests.iter().map(|(_, requests)| requests.len()).sum::<usize>();
+        while queued < MAX_QUEUED_REQUESTS &&
+            let Poll::Ready(Some(mut incoming)) = this.incoming_requests.poll_next_unpin(cx)
+        {
+            incoming.truncate();
+            let peer_id = incoming.peer_id();
+            match this.queued_requests.iter_mut().find(|(peer, _)| *peer == peer_id) {
+                Some((_, requests)) => requests.push_back(incoming),
+                None => this.queued_requests.push_back((peer_id, VecDeque::from([incoming]))),
+            }
+            queued += 1;
+        }
+        // The channel may hold more requests then, but has no waker registered for them.
+        let queue_full = queued >= MAX_QUEUED_REQUESTS;
+
         let mut acc = Duration::ZERO;
         let maybe_more_incoming_requests = metered_poll_nested_stream_with_budget!(
             acc,
             "net::eth",
             "Incoming eth requests stream",
             DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS,
-            this.incoming_requests.poll_next_unpin(cx),
+            Poll::Ready(this.next_queued_request()),
             |incoming| {
                 match incoming {
                     IncomingEthRequest::GetBlockHeaders { peer_id, request, response } => {
@@ -752,7 +799,7 @@ where
         this.state_range_requests.poll(cx, &this.client, &this.metrics);
 
         // stream is fully drained and import futures pending
-        if maybe_more_incoming_requests {
+        if maybe_more_incoming_requests || queue_full {
             // make sure we're woken up again
             cx.waker().wake_by_ref();
         }
@@ -1295,6 +1342,72 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
     },
 }
 
+impl<N: NetworkPrimitives> IncomingEthRequest<N> {
+    /// Returns the peer that sent the request.
+    const fn peer_id(&self) -> PeerId {
+        match self {
+            Self::GetBlockHeaders { peer_id, .. } |
+            Self::GetBlockBodies { peer_id, .. } |
+            Self::GetNodeData { peer_id, .. } |
+            Self::GetReceipts { peer_id, .. } |
+            Self::GetReceipts69 { peer_id, .. } |
+            Self::GetReceipts70 { peer_id, .. } |
+            Self::GetBlockAccessLists { peer_id, .. } |
+            Self::GetCells { peer_id, .. } |
+            Self::GetSnap { peer_id, .. } => *peer_id,
+        }
+    }
+
+    /// Returns whether nobody awaits the response anymore, e.g. because the session closed.
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::GetBlockHeaders { response, .. } => response.is_closed(),
+            Self::GetBlockBodies { response, .. } => response.is_closed(),
+            Self::GetNodeData { response, .. } => response.is_closed(),
+            Self::GetReceipts { response, .. } => response.is_closed(),
+            Self::GetReceipts69 { response, .. } => response.is_closed(),
+            Self::GetReceipts70 { response, .. } => response.is_closed(),
+            Self::GetBlockAccessLists { response, .. } => response.is_closed(),
+            Self::GetCells { response, .. } => response.is_closed(),
+            Self::GetSnap { response, .. } => response.is_closed(),
+        }
+    }
+
+    /// Releases the requested hashes past the serving limit, which are never read, along with the
+    /// allocation the peer sized.
+    fn truncate(&mut self) {
+        let (hashes, limit) = match self {
+            Self::GetBlockBodies { request, .. } => (&mut request.0, MAX_BODIES_SERVE),
+            Self::GetNodeData { request, .. } => (&mut request.0, 0),
+            Self::GetReceipts { request, .. } | Self::GetReceipts69 { request, .. } => {
+                (&mut request.0, MAX_RECEIPTS_SERVE)
+            }
+            Self::GetReceipts70 { request, .. } => (&mut request.block_hashes, MAX_RECEIPTS_SERVE),
+            Self::GetBlockAccessLists { request, .. } => {
+                (&mut request.0, MAX_BLOCK_ACCESS_LISTS_SERVE)
+            }
+            Self::GetCells { request, .. } => (&mut request.hashes, MAX_CELLS_SERVE),
+            Self::GetSnap { request, .. } => match request {
+                SnapProtocolMessage::GetStorageRanges(request) => {
+                    (&mut request.account_hashes, MAX_STORAGE_RANGE_ACCOUNTS_SERVE)
+                }
+                SnapProtocolMessage::GetByteCodes(request) => {
+                    (&mut request.hashes, MAX_BYTE_CODES_SERVE)
+                }
+                SnapProtocolMessage::GetBlockAccessLists(request) => {
+                    (&mut request.block_hashes, MAX_BLOCK_ACCESS_LISTS_SERVE)
+                }
+                _ => return,
+            },
+            Self::GetBlockHeaders { .. } => return,
+        };
+        if hashes.len() > limit {
+            hashes.truncate(limit);
+            hashes.shrink_to_fit();
+        }
+    }
+}
+
 /// Source of the blob cells an [`EthRequestHandler`] serves to peers.
 pub(crate) trait CellSource: fmt::Debug + Send + Sync {
     /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
@@ -1377,6 +1490,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             Arc,
         },
+        task::{Wake, Waker},
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -2037,10 +2151,9 @@ mod tests {
     #[reth_concurrency::test]
     async fn moved_state_range_requests_see_rewinds_finished_since_the_last_poll() {
         let provider = MockEthProvider::default();
-        provider.set_snap_account_range(
-            vec![(B256::repeat_byte(0x01), Account::default())],
-            RangeEnd::Exhausted,
-        );
+        let hash = B256::repeat_byte(0x01);
+        provider.set_snap_account_range(vec![(hash, Account::default())], RangeEnd::Exhausted);
+        provider.set_snap_storage_root(hash, EMPTY_ROOT_HASH);
         let old_root = B256::repeat_byte(0xa1);
         provider.set_snap_state_uncached(old_root);
         let mut handler = snap_handler(provider);
@@ -2081,20 +2194,22 @@ mod tests {
         }
 
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
-        std::future::poll_fn(|cx| {
-            state_range_requests.poll(cx, client, metrics);
-            Poll::Ready(())
-        })
-        .await;
-
-        // The finished rewind's slot took the oldest queued request, leaving room for this one,
-        // which is queued or, if the lane drained meanwhile, served, but never turned away.
-        if let Ok(response) = moved.try_recv() {
-            let Ok(SnapResponse::AccountRange(range)) = response else {
-                panic!("expected an account range, got {response:?}")
-            };
-            assert_eq!(range.accounts.len(), 1);
-        }
+        // A finished rewind frees a queue slot for the moved request. Drive it to completion
+        // even when the first poll only queues it.
+        let response = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                state_range_requests.poll(cx, client, metrics);
+                Pin::new(&mut moved).poll(cx)
+            }),
+        )
+        .await
+        .expect("the moved request must be served");
+        let Ok(Ok(SnapResponse::AccountRange(range))) = response else {
+            panic!("expected an account range, got {response:?}")
+        };
+        assert_eq!(range.accounts.len(), 1);
+        assert_eq!(range.accounts[0].hash, hash);
     }
 
     #[reth_concurrency::test]
@@ -2940,5 +3055,148 @@ mod tests {
             }))
             .unwrap()
             .into()
+    }
+
+    #[reth_concurrency::test]
+    async fn handler_wakes_itself_while_requests_wait_behind_a_full_queue() {
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let request = |response| IncomingEthRequest::GetNodeData {
+            peer_id: PeerId::repeat_byte(1),
+            request: GetNodeData(Vec::new()),
+            response,
+        };
+        let (incoming_tx, incoming_rx) = mpsc::channel(1);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(
+            MockEthProvider::default(),
+            incoming_rx,
+        );
+        // Closed requests are dropped without using the budget, so one poll clears the queue.
+        handler.queued_requests.push_back((
+            PeerId::repeat_byte(1),
+            std::iter::repeat_with(|| request(oneshot::channel().0))
+                .take(MAX_QUEUED_REQUESTS)
+                .collect(),
+        ));
+        let (response, mut waiting) = oneshot::channel();
+        incoming_tx.try_send(request(response)).unwrap();
+
+        let waker = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(&Waker::from(waker.clone())));
+
+        assert!(handler.queued_requests.is_empty());
+        assert!(waiting.try_recv().is_err());
+        assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(waiting.try_recv().is_ok());
+    }
+
+    #[reth_concurrency::test]
+    async fn requests_of_closed_sessions_take_no_turn() {
+        let (incoming_tx, incoming_rx) = mpsc::channel(16);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(
+            MockEthProvider::default(),
+            incoming_rx,
+        );
+        let send = |peer| {
+            let (response, rx) = oneshot::channel();
+            incoming_tx
+                .try_send(IncomingEthRequest::GetNodeData {
+                    peer_id: PeerId::repeat_byte(peer),
+                    request: GetNodeData(Vec::new()),
+                    response,
+                })
+                .unwrap();
+            rx
+        };
+        for peer in 1..=4 {
+            drop(send(peer));
+        }
+        // The last closed peer reconnected and sent another request.
+        let mut reconnected = send(4);
+        let mut other = send(5);
+
+        // One poll serves two requests.
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+
+        assert!(reconnected.try_recv().is_ok());
+        assert!(other.try_recv().is_ok());
+    }
+
+    #[reth_concurrency::test]
+    async fn queued_request_releases_hashes_past_the_serving_limit() {
+        let (incoming_tx, incoming_rx) = mpsc::channel(3);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(
+            MockEthProvider::default(),
+            incoming_rx,
+        );
+        let mut responses = Vec::new();
+        for _ in 0..3 {
+            let (response, rx) = oneshot::channel();
+            incoming_tx
+                .try_send(IncomingEthRequest::GetBlockBodies {
+                    peer_id: PeerId::repeat_byte(1),
+                    request: GetBlockBodies(vec![B256::ZERO; MAX_BODIES_SERVE * 2]),
+                    response,
+                })
+                .unwrap();
+            responses.push(rx);
+        }
+
+        // One poll serves two of the requests.
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(responses.iter_mut().filter_map(|rx| rx.try_recv().ok()).count(), 2);
+
+        let (_, mut requests) = handler.queued_requests.pop_front().unwrap();
+        let Some(IncomingEthRequest::GetBlockBodies { request, .. }) = requests.pop_front() else {
+            panic!("no queued bodies request")
+        };
+        assert_eq!(request.0.capacity(), MAX_BODIES_SERVE);
+    }
+
+    #[reth_concurrency::test]
+    async fn queued_peer_is_served_before_another_peers_backlog() {
+        let provider = MockEthProvider::default();
+        let hash = insert_receipts_block(&provider, 1, vec![receipt_with_data(1)]);
+        let (incoming_tx, incoming_rx) = mpsc::channel(16);
+        let mut handler = EthRequestHandler::<_, EthNetworkPrimitives>::new(provider, incoming_rx);
+        let mut busy = Vec::new();
+        for _ in 0..5 {
+            let (response, rx) = oneshot::channel();
+            incoming_tx
+                .try_send(IncomingEthRequest::GetReceipts {
+                    peer_id: PeerId::repeat_byte(1),
+                    request: GetReceipts(vec![hash]),
+                    response,
+                })
+                .unwrap();
+            busy.push(rx);
+        }
+        let (response, mut headers) = oneshot::channel();
+        incoming_tx
+            .try_send(IncomingEthRequest::GetBlockHeaders {
+                peer_id: PeerId::repeat_byte(2),
+                request: GetBlockHeaders {
+                    start_block: hash.into(),
+                    limit: 1,
+                    skip: 0,
+                    direction: HeadersDirection::Rising,
+                },
+                response,
+            })
+            .unwrap();
+
+        // One poll serves `DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS` requests: one per peer.
+        let _ = Pin::new(&mut handler).poll(&mut Context::from_waker(Waker::noop()));
+
+        assert_eq!(headers.try_recv().unwrap().unwrap().0.len(), 1);
+        assert_eq!(busy.iter_mut().filter_map(|rx| rx.try_recv().ok()).count(), 1);
     }
 }

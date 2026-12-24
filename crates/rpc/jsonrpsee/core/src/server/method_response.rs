@@ -249,11 +249,12 @@ impl MethodResponse {
                 Self { json, success_or_error, kind }
             }
             Err(err) => {
-                tracing::error!(target: LOG_TARGET, "Error serializing response: {:?}", err);
-
+                // The writer only fails once the response exceeds the size limit.
                 if err.is_io() {
+                    tracing::debug!(target: LOG_TARGET, max_response_size, "Response is too big");
                     Self::error(id, reject_too_big_response(max_response_size))
                 } else {
+                    tracing::error!(target: LOG_TARGET, "Error serializing response: {:?}", err);
                     let err = ErrorCode::InternalError;
                     let payload = ResponsePayload::<()>::error(err);
                     let json = serde_json::to_string(&Response::new(payload, id))

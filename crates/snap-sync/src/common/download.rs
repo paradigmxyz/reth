@@ -5,9 +5,10 @@
 
 use crate::SnapSyncError;
 use alloy_primitives::B256;
+use futures::lock::Mutex;
 use reth_storage_api::{DBProvider, DatabaseProviderFactory};
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Default soft response limit for snap requests, matching common peer limits.
 pub const DEFAULT_RESPONSE_BYTES: u64 = 512 * 1024;
@@ -24,11 +25,28 @@ pub(crate) struct DownloadContext<C, F> {
     response_bytes: u64,
     // Distinguishes responses to reissued requests.
     request_id: u64,
+    // Shared with downloads committing concurrently, so their writers take turns instead of
+    // stalling in MDBX's busy retry.
+    commit_lock: Option<Arc<Mutex<()>>>,
+    // Transactions committed so far.
+    commits: u64,
 }
 
 impl<C, F> DownloadContext<C, F> {
     pub(crate) const fn new(client: C, factory: F, runtime: Runtime) -> Self {
-        Self { client, factory, runtime, response_bytes: DEFAULT_RESPONSE_BYTES, request_id: 0 }
+        Self {
+            client,
+            factory,
+            runtime,
+            response_bytes: DEFAULT_RESPONSE_BYTES,
+            request_id: 0,
+            commit_lock: None,
+            commits: 0,
+        }
+    }
+
+    pub(crate) fn set_commit_lock(&mut self, lock: Arc<Mutex<()>>) {
+        self.commit_lock = Some(lock);
     }
 
     pub(crate) const fn client(&self) -> &C {
@@ -56,6 +74,11 @@ impl<C, F> DownloadContext<C, F> {
         self.request_id = self.request_id.wrapping_add(1);
         self.request_id
     }
+
+    /// Returns how many transactions were committed.
+    pub(crate) const fn commits(&self) -> u64 {
+        self.commits
+    }
 }
 
 impl<C, F> DownloadContext<C, F>
@@ -77,19 +100,28 @@ where
 
     /// Runs `write` in one transaction on the blocking pool, committing only if it succeeds.
     pub(crate) async fn commit<T: Send + 'static>(
-        &self,
+        &mut self,
         write: impl FnOnce(&F::ProviderRW) -> Result<T, SnapSyncError> + Send + 'static,
     ) -> Result<T, SnapSyncError> {
         let factory = self.factory.clone();
-        self.runtime
+        let guard = match &self.commit_lock {
+            Some(lock) => Some(lock.clone().lock_owned().await),
+            None => None,
+        };
+        let output = self
+            .runtime
             .spawn_blocking(move || -> Result<T, SnapSyncError> {
+                // Held by the blocking task, so a dropped caller cannot release it mid-write.
+                let _guard = guard;
                 let provider = factory.database_provider_rw()?;
                 let output = write(&provider)?;
                 provider.commit()?;
                 Ok(output)
             })
             .await
-            .map_err(SnapSyncError::blocking_task)?
+            .map_err(SnapSyncError::blocking_task)??;
+        self.commits += 1;
+        Ok(output)
     }
 }
 

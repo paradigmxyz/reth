@@ -221,6 +221,7 @@ not (
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_4_tx_gossip_disabled) or
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_5_trusted_peer_trusted_policy) or
     test(=eth_requests::tests::builder_request_handler_serves_cells_from_the_pool::test_case_6_untrusted_peer_trusted_policy) or
+    test(=listener::tests::test_accept_error_backoff) or
     test(=listener::tests::test_incoming_listener) or
     test(=manager::tests::inbound_replacement_refreshes_pending_connection_metrics) or
     test(=manager::tests::incoming_handshake_failure_refreshes_pending_connection_metrics) or
@@ -240,17 +241,20 @@ not (
     test(=session::active::tests::snap_response_to_eth_request_is_penalized) or
     test(=session::active::tests::test_disconnect) or
     test(=session::active::tests::test_disconnect_completes_when_remote_stops_reading) or
+    test(=session::active::tests::test_invalid_block_range_disconnects_with_protocol_breach) or
     test(=session::active::tests::test_invalid_message_disconnects_with_protocol_breach) or
     test(=session::active::tests::test_keep_alive) or
     test(=session::active::tests::test_request_timeout) or
     test(=session::active::tests::test_send_at_capacity) or
     test(=session::active::tests::test_send_many_messages) or
+    test(=session::active::tests::test_unknown_subprotocol_message_closes_on_fatal_error) or
     test(=session::active::tests::test_unsolicited_response_disconnects_with_protocol_breach) or
     test(=session::active::tests::unknown_snap_response_is_penalized) or
     test(=session::active::tests::wrong_type_eth_response_is_penalized) or
     test(=session::active::tests::wrong_type_snap_response_is_rejected) or
     test(=session::tests::canceled_completed_dial_sends_disconnect) or
     test(=session::tests::cancellation_interrupts_stalled_ecies) or
+    test(=session::tests::ecies_failure_closes_pending_session) or
     test(=session::tests::extra_protocol_waits_for_status_handshake) or
     test(=session::tests::frame_over_payload_limit_is_rejected_at_header) or
     test(=session::tests::inbound_capacity_rejection_preserves_outbound_attempt) or
@@ -282,6 +286,7 @@ not (
     test(=transactions::tests::custody_expansion_asks_a_bounded_number_of_peers) or
     test(=transactions::tests::custody_expansion_fetches_the_delta_columns_of_pooled_samples) or
     test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
+    test(=transactions::tests::mismatched_body_disconnects_its_sender_and_is_fetched_again) or
     test(=transactions::tests::fetched_cells_are_checked_with_the_pool_kzg_settings) or
     test(=transactions::tests::pending_import_bytes_count_decoded_access_lists) or
     test(=transactions::tests::propagation_skips_known_transactions_evicted_in_the_same_batch) or

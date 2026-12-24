@@ -7,6 +7,7 @@
 )]
 
 use crate::sync::{thread::ThreadCompletion, time::Instant};
+use alloy_primitives::map::HashMap;
 use shuttle::{
     scheduler::{RandomScheduler, RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
@@ -14,7 +15,6 @@ use shuttle::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,

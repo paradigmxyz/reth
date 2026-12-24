@@ -545,6 +545,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                 }
             }
 
+            let mut responded = false;
             loop {
                 // need to buffer results here to make borrow checker happy
                 let mut closed_sessions = Vec::new();
@@ -579,6 +580,8 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                     };
                 }
 
+                responded |= !closed_sessions.is_empty() || !received_responses.is_empty();
+
                 for peer in closed_sessions {
                     self.on_session_closed(peer)
                 }
@@ -598,8 +601,9 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             }
 
             // We need to poll again in case we have received any responses because they may have
-            // triggered follow-up requests.
-            if self.queued_messages.is_empty() {
+            // triggered follow-up requests, or left a queued request without the peer it waited
+            // for.
+            if self.queued_messages.is_empty() && !responded {
                 return Poll::Pending
             }
         }
@@ -695,16 +699,25 @@ mod tests {
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
-    use reth_eth_wire::{BlockBodies, Capabilities, Capability, EthNetworkPrimitives, EthVersion};
+    use reth_eth_wire::{
+        snap::{ByteCodesMessage, GetByteCodesMessage},
+        BlockBodies, Capabilities, Capability, EthNetworkPrimitives, EthVersion,
+    };
     use reth_ethereum_primitives::BlockBody;
     use reth_network_api::PeerRequestSender;
-    use reth_network_p2p::{bodies::client::BodiesClient, error::RequestError};
+    use reth_network_p2p::{
+        bodies::client::BodiesClient,
+        error::RequestError,
+        snap::client::{SnapClient, SnapResponse},
+    };
     use reth_network_peers::PeerId;
     use reth_storage_api::noop::NoopProvider;
     use std::{
         future::poll_fn,
         sync::{atomic::AtomicU64, Arc},
+        task::Context,
     };
+    use test_case::test_case;
     use tokio::sync::mpsc;
     use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
@@ -784,5 +797,68 @@ mod tests {
         let resp = client.get_block_bodies(vec![B256::random()]).await;
         assert!(resp.is_err());
         assert_eq!(resp.unwrap_err(), RequestError::ConnectionDropped);
+    }
+
+    // A held request has no waker of its own, so the response that ends its wait must dispatch it.
+    #[test_case(true; "answers empty")]
+    #[test_case(false; "disconnects")]
+    #[reth_concurrency::test]
+    async fn a_held_snap_request_is_sent_when_the_awaited_peer(answers: bool) {
+        let mut state = state();
+        let client = state.fetch_client();
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let peer = PeerId::random();
+            let (tx, session_rx) = mpsc::channel(1);
+            state.on_session_activated(SessionActivation {
+                peer,
+                capabilities: capabilities(),
+                version: EthVersion::Eth67,
+                status: Arc::default(),
+                request_tx: PeerRequestSender::new(peer, tx),
+                timeout: Arc::new(AtomicU64::new(1)),
+                range_info: None,
+                supports_snap: true,
+            });
+            sessions.push(session_rx);
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let request = || {
+            client.get_byte_codes(GetByteCodesMessage {
+                request_id: 1,
+                hashes: vec![],
+                response_bytes: 0,
+            })
+        };
+        let answer_empty = |request| {
+            let PeerRequest::GetSnap { response, .. } = request else {
+                panic!("not a snap request")
+            };
+            let empty = ByteCodesMessage { request_id: 1, codes: vec![] };
+            response.send(Ok(SnapResponse::ByteCodes(empty))).unwrap();
+        };
+
+        // The first peer asked answers empty, so the second one gets the next request.
+        let _first = request();
+        assert!(state.poll(&mut cx).is_pending());
+        if sessions[0].is_empty() {
+            sessions.swap(0, 1);
+        }
+        answer_empty(sessions[0].try_recv().unwrap());
+        assert!(state.poll(&mut cx).is_pending());
+        let (_second, _held) = (request(), request());
+        assert!(state.poll(&mut cx).is_pending());
+        let awaited = sessions[1].try_recv().unwrap();
+        assert!(sessions[0].is_empty());
+
+        if answers {
+            answer_empty(awaited);
+        } else {
+            drop(awaited);
+        }
+        assert!(state.poll(&mut cx).is_pending());
+
+        // No better peer is left, so the one that failed first is asked again.
+        assert!(matches!(sessions[0].try_recv(), Ok(PeerRequest::GetSnap { .. })));
     }
 }
