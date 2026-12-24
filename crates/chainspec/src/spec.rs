@@ -885,22 +885,46 @@ impl From<Genesis> for ChainSpec {
         let paris_block_and_final_difficulty =
             genesis.config.terminal_total_difficulty.and_then(|ttd| {
                 let fork_block = genesis.config.merge_netsplit_block;
-                let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
-                    spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
-                });
+                // Loading a known spec parses its genesis and computes the state root. Compare the
+                // constants of the chains in `from_chain_id` first, so that only their own genesis
+                // loads the spec.
+                let known = match NamedChain::try_from(genesis.config.chain_id) {
+                    Ok(C::Mainnet) => Some((
+                        ChainHardforks::from(EthereumHardfork::mainnet()),
+                        MAINNET_GENESIS_HASH,
+                    )),
+                    Ok(C::Sepolia) => {
+                        Some((EthereumHardfork::sepolia().into(), SEPOLIA_GENESIS_HASH))
+                    }
+                    Ok(C::Holesky) => {
+                        Some((EthereumHardfork::holesky().into(), HOLESKY_GENESIS_HASH))
+                    }
+                    Ok(C::Hoodi) => Some((EthereumHardfork::hoodi().into(), HOODI_GENESIS_HASH)),
+                    // Only the spec knows the dev genesis hash. Load it if the rest matches.
+                    Ok(C::Dev) if ttd.is_zero() && fork_block.is_none() => {
+                        Some((DEV_HARDFORKS.clone(), DEV.genesis_hash()))
+                    }
+                    _ => None,
+                }
+                .filter(|(forks, _)| forks.fork(EthereumHardfork::Paris).ttd() == Some(ttd));
                 // Sepolia's netsplit follows the Merge. Respect an explicitly changed netsplit.
                 let transition = known
                     .as_ref()
-                    .filter(|spec| {
-                        spec.hardforks.fork_block(EthereumHardfork::Paris) == fork_block &&
-                            spec.genesis_hash() == genesis_header.hash()
+                    .filter(|(forks, genesis_hash)| {
+                        forks.fork_block(EthereumHardfork::Paris) == fork_block &&
+                            *genesis_hash == genesis_header.hash()
                     })
+                    .and_then(|_| Self::from_chain_id(genesis.config.chain_id))
                     .and_then(|spec| spec.paris_block_and_final_difficulty)
                     .or_else(|| fork_block.map(|block| (block, ttd)));
                 // Shadow forks can omit the netsplit block but use a known network's merge height.
                 let activation_block_number = transition
                     .map(|(block, _)| block)
-                    .or_else(|| known.and_then(|spec| spec.paris_block()))
+                    .or_else(|| {
+                        known.and_then(|(forks, _)| {
+                            forks.fork(EthereumHardfork::Paris).block_number()
+                        })
+                    })
                     .unwrap_or_default();
                 hardforks.insert(
                     EthereumHardfork::Paris,
