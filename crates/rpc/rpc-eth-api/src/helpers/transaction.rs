@@ -1,7 +1,10 @@
 //! Database access for `eth_` transaction RPC methods. Loads transaction and receipt data w.r.t.
 //! network.
 
-use super::{EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState, SpawnBlocking};
+use super::{
+    bal::can_trace_with_bal, EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState,
+    SpawnBlocking,
+};
 use crate::{
     helpers::{estimate::EstimateCall, spec::SignersForRpc},
     FromEthApiError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcReceipt,
@@ -934,6 +937,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     /// block access list, if any.
     ///
     /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
+    /// It is also not returned for blocks before Cancun, because traces can't start from it.
     #[expect(clippy::type_complexity)]
     fn transaction_and_block_and_maybe_bal(
         &self,
@@ -964,7 +968,10 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
                 .get_recovered_block_and_maybe_bal(block_hash)
                 .await
                 .map_err(Self::Error::from_eth_err)?;
-            Ok(block_and_bal.map(|(block, bal)| (transaction, block, bal)))
+            Ok(block_and_bal.map(|(block, bal)| {
+                let bal = bal.filter(|_| can_trace_with_bal(self.provider(), block.timestamp()));
+                (transaction, block, bal)
+            }))
         }
     }
 }

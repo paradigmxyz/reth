@@ -2581,7 +2581,9 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn debug_trace_transaction_counts_pruned_logs() {
-        let provider = MockEthProvider::default();
+        // Cached BALs are only used from Cancun on.
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().cancun_activated().build());
         let target = Address::with_last_byte(0x42);
         provider.add_account(
             target,
@@ -2603,7 +2605,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let tx_hash = *transactions[1].tx_hash();
-        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let header = Header {
+            number: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        };
         let block_hash = header.hash_slow();
         provider.add_block(
             block_hash,
@@ -2828,5 +2838,90 @@ mod tests {
 
         guard.close();
         assert_eq!(api.raw_block(id).await.unwrap_err(), EthApiError::InternalEthError.into());
+    }
+
+    #[reth_concurrency::test]
+    async fn cached_bal_is_not_used_before_cancun() {
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().shanghai_activated().build());
+        // Destroys itself, or returns slot 5 if it is called with data.
+        let contract = bytes!("36600657" "33ff" "5b60055460005260206000f3");
+        // Deploys the contract.
+        let init_code = [&bytes!("71")[..], &contract, &bytes!("6000526012600ef3")].concat();
+        // Creates the contract with `CREATE2`.
+        let factory_code =
+            [&bytes!("7a")[..], &init_code, &bytes!("6000526000601b60056000f500")].concat();
+        let factory = Address::with_last_byte(0x42);
+        let target = factory.create2_from_code(B256::ZERO, &init_code);
+        provider.extend_accounts([
+            (factory, ExtendedAccount::new(1, U256::ZERO).with_bytecode(factory_code.into())),
+            (
+                target,
+                ExtendedAccount::new(1, U256::ZERO)
+                    .with_bytecode(contract)
+                    .extend_storage([(B256::with_last_byte(5), U256::from(5))]),
+            ),
+        ]);
+        let key = generate_key(&mut generators::rng());
+        let calls = [(target, Bytes::new()), (factory, Bytes::new()), (target, bytes!("01"))];
+        let transactions = (0..)
+            .zip(calls)
+            .map(|(nonce, (to, input))| {
+                sign_tx_with_key_pair(
+                    key,
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        gas_limit: 200_000,
+                        to: to.into(),
+                        input,
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tx_hash = *transactions[2].tx_hash();
+        let header = Header {
+            number: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            ..Default::default()
+        };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions, ..Default::default() } },
+        );
+        let api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .modify_eth_state_cache_config(|config| config.cache_computed_bals = true)
+        .build();
+        api.get_block_access_list(block_hash.into()).await.unwrap().unwrap();
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
+
+        let debug = DebugApi::new(
+            api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let trace = debug
+            .debug_trace_transaction(tx_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        // The same call on the state before the third transaction.
+        let call = TransactionRequest::default().to(target).input(bytes!("01").into());
+        let opts = GethDebugTracingCallOptions::default().with_tx_index(2);
+        let call_trace = debug.debug_trace_call(call, Some(block_hash.into()), opts).await.unwrap();
+
+        // The first two transactions destroy the contract and create it again, so slot 5 is zero.
+        for trace in [trace, call_trace] {
+            let DebugTrace::RawDefault(frame) = trace else { panic!("expected raw struct logs") };
+            assert_eq!(frame.return_value, Bytes::from(B256::ZERO));
+            assert!(!frame.failed);
+        }
     }
 }
