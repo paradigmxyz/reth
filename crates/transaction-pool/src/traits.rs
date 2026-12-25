@@ -86,7 +86,7 @@ use alloy_rlp::{length_of_length, Header};
 use futures_util::{ready, Stream};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
-use reth_execution_types::{ChainBlocks, ChangedAccount};
+use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::{Block, InMemorySize, Recovered, SealedBlock, SignedTransaction};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,6 +99,8 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::mpsc::Receiver;
+
+pub use reth_execution_types::ChainBlocks;
 
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
@@ -847,10 +849,8 @@ pub trait TransactionPoolExt: TransactionPool {
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
 
-    /// Applies a commit or reorg with the blocks that contain `update.mined_transactions`.
-    ///
-    /// The default forwards to [`Self::on_canonical_state_change`]. Pools that emit mined
-    /// events should use `blocks` to report each transaction's inclusion block.
+    /// Applies a commit or reorg with blocks matching `update.mined_transactions` in order.
+    /// Defaults to [`Self::on_canonical_state_change`]. Forward this hook for inclusion hashes.
     fn on_canonical_state_change_with_blocks(
         &self,
         update: CanonicalStateUpdate<'_, Self::Block>,

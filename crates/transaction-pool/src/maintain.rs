@@ -913,14 +913,11 @@ mod tests {
     use crate::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        pool::MAX_UNUSED_SENDER_IDS,
-        test_utils::{
-            blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
-            TransactionBuilder,
-        },
+        pool::{FullTransactionEvent::Mined, TransactionEvent, MAX_UNUSED_SENDER_IDS},
+        test_utils::{self, blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
-        CoinbaseTipOrdering, EthPooledTransaction, FullTransactionEvent, Pool, TransactionEvent,
-        TransactionOrigin, TransactionValidationTaskExecutor,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
+        TransactionValidationTaskExecutor,
     };
     use alloy_consensus::{Header, SignableTransaction};
     use alloy_eips::{
@@ -1235,31 +1232,26 @@ mod tests {
     async fn mined_events_use_the_inclusion_block() {
         let provider = MockEthProvider::default().with_genesis_block();
         let genesis = provider.chain_spec().genesis_hash();
-        let block = |number, parent_hash, tx: Option<&MockTransaction>| {
+        let block = |number, parent_hash, txs| {
             let header = Header { number, parent_hash, ..Default::default() };
-            RecoveredBlock::from(alloy_consensus::Block::from_transactions(
-                header,
-                tx.map(PoolTransaction::clone_into_consensus),
-            ))
+            RecoveredBlock::from(alloy_consensus::Block::from_transactions(header, txs))
         };
-        let tx = MockTransaction::eip1559();
-        let other = MockTransaction::eip1559();
-        let first = block(1, genesis, Some(&tx));
-        let second = block(2, first.hash(), Some(&other));
-        let tip = block(3, second.hash(), None);
-        let first_hash = first.hash();
-        let second_hash = second.hash();
-        let tip_hash = tip.hash();
-        let new: Arc<Chain> =
-            Arc::new(Chain::new([first, second, tip], Default::default(), Default::default()));
-        let old =
-            Arc::new(Chain::new([block(1, genesis, None)], Default::default(), Default::default()));
+        let [tx, extra, other] = std::array::from_fn(|_| test_utils::MockTransaction::eip1559());
+        let first =
+            block(1, genesis, vec![tx.clone_into_consensus(), extra.clone_into_consensus()]);
+        let second = block(2, first.hash(), vec![other.clone_into_consensus()]);
+        let tip = block(3, second.hash(), vec![]);
+        let blocks = [first, second, tip];
+        let [first, second, tip] = blocks.each_ref().map(|block| block.hash());
+        let new: Arc<Chain> = Arc::new(Chain::new(blocks, Default::default(), Default::default()));
+        let old_tip = block(1, genesis, vec![]);
+        let old = Arc::new(Chain::new([old_tip], Default::default(), Default::default()));
 
         for event in [
             CanonStateNotification::Commit { new: new.clone() },
             CanonStateNotification::Reorg { old, new },
         ] {
-            let pool = testing_pool();
+            let pool = test_utils::testing_pool();
             let hash = pool.add_external_transaction(tx.clone()).await.unwrap().hash;
             let mut single = pool.transaction_event_listener(hash).unwrap();
             let mut all = pool.all_transactions_event_listener();
@@ -1272,16 +1264,11 @@ mod tests {
             );
             time::timeout(Duration::from_secs(10), maintain).await.unwrap();
 
-            assert_eq!(pool.block_info().last_seen_block_hash, tip_hash);
+            assert_eq!(pool.block_info().last_seen_block_hash, tip);
             assert!(pool.get(&hash).is_none());
-            assert_eq!(
-                single.next().now_or_never(),
-                Some(Some(TransactionEvent::Mined(first_hash)))
-            );
-            for expected in [(hash, first_hash), (*other.hash(), second_hash)] {
-                let Some(Some(FullTransactionEvent::Mined { tx_hash, block_hash })) =
-                    all.next().now_or_never()
-                else {
+            assert_eq!(single.next().now_or_never(), Some(Some(TransactionEvent::Mined(first))));
+            for expected in [(hash, first), (*extra.hash(), first), (*other.hash(), second)] {
+                let Some(Some(Mined { tx_hash, block_hash })) = all.next().now_or_never() else {
                     panic!("missing mined event")
                 };
                 assert_eq!((tx_hash, block_hash), expected);

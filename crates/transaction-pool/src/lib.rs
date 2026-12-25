@@ -278,7 +278,6 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub use imbl::OrdMap;
-pub use reth_execution_types::ChainBlocks;
 
 pub use crate::{
     batcher::{BatchTxLimits, BatchTxProcessor, BatchTxRequest, BatchTxSendError, BatchTxSender},
@@ -902,7 +901,11 @@ where
         update: CanonicalStateUpdate<'_, Self::Block>,
         blocks: &ChainBlocks<'_, Self::Block>,
     ) {
-        self.pool.on_canonical_state_change_with_blocks(update, Some(blocks));
+        // Match the order of ChainBlocks::transaction_hashes_vec without rereading transactions.
+        let inclusion_hashes = blocks
+            .iter()
+            .flat_map(|(_, block)| std::iter::repeat_n(block.hash(), block.transaction_count()));
+        self.pool.on_canonical_state_change_with_inclusion_hashes(update, inclusion_hashes);
     }
 
     fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
