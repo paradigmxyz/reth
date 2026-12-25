@@ -330,7 +330,7 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
 ///
 /// ### Peer Tracking
 ///
-/// - Maintains per-peer transaction cache (default: 10,240 entries)
+/// - Maintains per-peer transaction cache (default: 4,096 entries)
 /// - Prevents duplicate imports and enables efficient propagation
 ///
 /// ### Bad Transaction Handling
