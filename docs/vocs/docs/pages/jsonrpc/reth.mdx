@@ -164,6 +164,8 @@ Subscribe to finalized chain notifications. Committed chain notifications are bu
 
 Blocks that were reverted by a reorg before they were finalized are dropped from the buffer, so subscribers only ever see the finalized chain.
 
+The buffer holds at most 1024 chain segments. If the chain does not finalize for longer, the oldest segments are dropped and are not emitted when finality resumes.
+
 Like other subscription methods, this returns the ID of the subscription, which is then used in all events subsequently.
 
 To unsubscribe from finalized chain notifications, call `reth_unsubscribeFinalizedChainNotifications` with the subscription ID.

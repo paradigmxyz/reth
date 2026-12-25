@@ -58,6 +58,8 @@ pub trait RethApi {
     ///
     /// Buffers committed chain notifications and emits them once a new finalized block is received.
     /// Each notification contains all committed chain segments up to the finalized block.
+    /// The buffer is bounded: if the chain does not finalize for a long time, the oldest segments
+    /// are dropped and never emitted.
     #[subscription(
         name = "subscribeFinalizedChainNotifications",
         unsubscribe = "unsubscribeFinalizedChainNotifications",
