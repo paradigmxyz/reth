@@ -208,7 +208,7 @@ where
                     return Ok(StorageRangeStep::Unavailable { peer_id })
                 }
             };
-            slices.resize(&chunks[0]);
+            slices.resize(&chunks, limit);
             let progress = self
                 .context
                 .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
@@ -363,6 +363,8 @@ enum StorageBatch {
 struct Slices {
     // Hashed address of the contract.
     account: B256,
+    // Slots that fit in a response of any peer.
+    least: usize,
     // Slots aimed for per slice.
     slots: usize,
     // Keys per slice.
@@ -375,23 +377,30 @@ impl Slices {
     // Slices for the contract a response left part way through, if it did.
     fn after(chunks: &[StorageChunk], response_bytes: u64) -> Option<Self> {
         let last = chunks.last()?;
-        // Peers count at most 64 bytes per slot, so one that stops earlier doesn't shrink slices.
-        let least = usize::try_from(response_bytes / 64).unwrap_or(usize::MAX);
-        let slots = chunks.iter().map(|chunk| chunk.slots.len()).sum::<usize>().max(least);
         let next = Some(last.next?);
-        let mut slices = Self { account: last.account, slots, width: U256::MAX, next };
-        slices.resize(last);
+        // Peers count at most 64 bytes per slot, so one that stops earlier doesn't shrink slices.
+        // At least two, as an empty slice counts as one slot and has to widen later ones.
+        let least = usize::try_from(response_bytes / 64).unwrap_or(usize::MAX).max(2);
+        let mut slices =
+            Self { account: last.account, least, slots: least, width: U256::MAX, next };
+        slices.resize(chunks, MAX_HASH);
         Some(slices)
     }
 
-    // Sizes later slices by the slots `chunk` held, slightly below a full response so that an
-    // uneven slice still fits.
-    fn resize(&mut self, chunk: &StorageChunk) {
-        if let Some(next) = chunk.next {
-            let keys =
-                U256::from_be_bytes(next.0).saturating_sub(U256::from_be_bytes(chunk.from.0));
-            let width = (keys / U256::from(chunk.slots.len().max(1)))
-                .saturating_mul(U256::from(self.slots));
+    // Sizes later slices by the response to a request through `limit`, slightly below a full one so
+    // that an uneven slice still fits.
+    fn resize(&mut self, chunks: &[StorageChunk], limit: B256) {
+        if let Some(last) = chunks.last() &&
+            let Some(next) = last.next
+        {
+            // A response that stops before its limit is full.
+            if next <= limit {
+                let slots = chunks.iter().map(|chunk| chunk.slots.len()).sum::<usize>();
+                self.slots = slots.max(self.least);
+            }
+            let keys = U256::from_be_bytes(next.0).saturating_sub(U256::from_be_bytes(last.from.0));
+            let width =
+                (keys / U256::from(last.slots.len().max(1))).saturating_mul(U256::from(self.slots));
             self.width = (width - width / U256::from(16)).max(U256::ONE);
         }
     }
@@ -986,6 +995,39 @@ mod tests {
         let origins: Vec<_> = client.storage_requests().iter().map(|(_, from)| *from).collect();
         assert_eq!(origins, [B256::ZERO, high(0x30), high(0xe4), high(0x50), high(0xc8)]);
         assert_eq!(slots_of(&factory, key(1)), slots);
+    }
+
+    // A response to a request from `from` that holds `slots` slots and continues at `next`.
+    fn response(from: B256, slots: u64, next: B256) -> [StorageChunk; 1] {
+        let slots = (0..slots).map(|slot| (key(slot), U256::ONE)).collect();
+        [StorageChunk::new(key(1), B256::ZERO, from, slots, Some(next))]
+    }
+
+    #[reth_concurrency::test]
+    fn slices_aim_for_the_slots_of_the_last_full_response() {
+        let mut slices = Slices::after(&response(B256::ZERO, 8, high(0x20)), 2 * 64).unwrap();
+        let (from, limit) = slices.next().unwrap();
+        assert_eq!((from, next_key(limit)), (high(0x20), Some(high(0x3e))));
+
+        // Another peer fits half as many slots, so later slices hold half the keys.
+        slices.resize(&response(from, 4, high(0x30)), limit);
+        let (from, limit) = slices.next().unwrap();
+        assert_eq!((from, next_key(limit)), (high(0x3e), Some(high(0x4d))));
+
+        // One that finishes its slice says nothing about what fits.
+        slices.resize(&response(from, 3, high(0x4d)), limit);
+        assert_eq!(slices.slots, 4);
+    }
+
+    #[reth_concurrency::test]
+    fn an_empty_slice_widens_later_ones() {
+        let mut slices = Slices::after(&response(B256::ZERO, 1, high(0x10)), 1).unwrap();
+        let (from, limit) = slices.next().unwrap();
+        let width = slices.width;
+
+        slices.resize(&response(from, 0, next_key(limit).unwrap()), limit);
+
+        assert!(slices.width > width);
     }
 
     #[reth_concurrency::test]
