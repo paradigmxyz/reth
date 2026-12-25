@@ -4,7 +4,7 @@
 //! in one transaction on the blocking pool.
 
 use crate::SnapSyncError;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use futures::lock::Mutex;
 use reth_storage_api::{DBProvider, DatabaseProviderFactory};
 use reth_tasks::Runtime;
@@ -15,6 +15,11 @@ pub const DEFAULT_RESPONSE_BYTES: u64 = 512 * 1024;
 
 /// Inclusive upper bound covering the full trie keyspace.
 pub const MAX_HASH: B256 = B256::repeat_byte(0xff);
+
+// The key after `key`, none past the last one.
+pub(crate) fn next_key(key: B256) -> Option<B256> {
+    U256::from_be_bytes(key.0).checked_add(U256::ONE).map(B256::from)
+}
 
 /// Client, database and request settings a domain download sends and commits through.
 pub(crate) struct DownloadContext<C, F> {

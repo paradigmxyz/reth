@@ -1,15 +1,16 @@
 //! Downloads the storage of an account range's contracts, committing every verified response.
 
 use crate::{
-    common::DownloadContext, SnapAccountStore, SnapStorageStore, SnapSyncError, StorageChunk,
-    StorageProgress, VerifiedRange, MAX_HASH,
+    common::{next_key, DownloadContext},
+    SnapAccountStore, SnapStorageStore, SnapSyncError, StorageChunk, StorageProgress,
+    VerifiedRange, MAX_HASH,
 };
 use alloy_primitives::{B256, U256};
 use futures::{
     future::{join_all, BoxFuture},
     lock::Mutex,
     stream::FuturesOrdered,
-    StreamExt,
+    FutureExt, StreamExt, TryFutureExt,
 };
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{
@@ -37,7 +38,8 @@ pub const DEFAULT_STORAGE_REQUESTS: usize = 4;
 /// Downloads the storage an account range's contracts still need, and repaired slots again.
 ///
 /// Responses commit in contract order, so a download resumes from the persisted progress. At most
-/// [`DEFAULT_STORAGE_REQUESTS`] are requested ahead of their commits.
+/// [`DEFAULT_STORAGE_REQUESTS`] are requested ahead of their commits. A contract too large for one
+/// response is split into slices requested the same way, with the same limit of their own.
 pub struct StorageRangeDownload<C, F> {
     pub(crate) context: DownloadContext<C, F>,
     // Contracts asked for per request.
@@ -79,6 +81,9 @@ impl<C, F> StorageRangeDownload<C, F> {
     }
 
     /// Returns this download keeping at most `max_requests` requests in flight, at least one.
+    ///
+    /// The slices of a large contract count separately from later contracts already requested, so
+    /// up to `2 * max_requests - 1` requests are in flight while one downloads.
     pub const fn with_max_requests(mut self, max_requests: usize) -> Self {
         self.max_requests = if max_requests == 0 { 1 } else { max_requests };
         self
@@ -128,7 +133,7 @@ where
                 let from = progress.resume_at(accounts[next].0).expect("contract is incomplete");
                 let end = progress.request_end(accounts, next, from, self.max_accounts);
                 let batch = contracts.range(next..end).expect("positions are inside the batch");
-                pending.push_back(self.prefetch(batch, from, end)?);
+                pending.push_back(self.prefetch(batch, from, MAX_HASH, end)?);
                 next = end;
             }
             let Some(response) = pending.next().await else {
@@ -140,12 +145,19 @@ where
                     return Ok(StorageRangeStep::Unavailable { peer_id })
                 }
             };
+            let slices = Slices::after(&chunks, self.context.response_bytes());
             progress = self
                 .context
                 .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
                 .await?;
             if ended.is_cancelled() {
                 return Ok(StorageRangeStep::Committed(progress))
+            }
+            if let Some(slices) = slices {
+                progress = match self.download_slices(range, slices, ended).await? {
+                    StorageRangeStep::Committed(progress) if !ended.is_cancelled() => progress,
+                    step => return Ok(step),
+                };
             }
             // A response ends at its first unserved contract, which goes before later batches.
             if let Some(first) =
@@ -156,17 +168,78 @@ where
                     progress.request_end(accounts, first, from, self.max_accounts).min(end);
                 let batch =
                     contracts.range(first..request_end).expect("positions are inside the batch");
-                pending.push_front(self.prefetch(batch, from, end)?);
+                pending.push_front(self.prefetch(batch, from, MAX_HASH, end)?);
             }
         }
     }
 
-    // Requests `batch` from slot `from`, splitting the verified response into chunks. `end` is
-    // where the batch this request belongs to ends.
+    // Downloads the rest of a contract as consecutive slices, several in flight, committing them in
+    // slot order. Returns the progress once the contract is complete or `ended` fires.
+    async fn download_slices(
+        &mut self,
+        range: &VerifiedRange,
+        mut slices: Slices,
+        ended: &CancellationToken,
+    ) -> Result<StorageRangeStep, SnapSyncError>
+    where
+        C::Output: Send,
+    {
+        let (write, origin) = (range.write(), range.origin());
+        let contracts = range.range().storage_batch();
+        let index = contracts
+            .accounts()
+            .iter()
+            .position(|(account, _)| *account == slices.account)
+            .expect("slices belong to a contract in the range");
+        let contract = contracts.range(index..index + 1).expect("position is inside the batch");
+        let mut pending = FuturesOrdered::new();
+        loop {
+            while pending.len() < self.max_requests &&
+                let Some((from, limit)) = slices.next()
+            {
+                let request = self.prefetch(contract.clone(), from, limit, index + 1)?;
+                pending.push_back(request.map_ok(move |batch| (limit, batch)).boxed());
+            }
+            let (limit, response) =
+                pending.next().await.expect("an incomplete contract has a slice in flight")?;
+            let chunks = match response {
+                StorageBatch::Verified { chunks, .. } => chunks,
+                StorageBatch::Unavailable { peer_id } => {
+                    return Ok(StorageRangeStep::Unavailable { peer_id })
+                }
+            };
+            slices.resize(&chunks, limit);
+            let progress = self
+                .context
+                .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
+                .await?;
+            let Some(from) = progress.resume_at(slices.account).filter(|_| !ended.is_cancelled())
+            else {
+                return Ok(StorageRangeStep::Committed(progress))
+            };
+            if from > limit {
+                continue
+            }
+            // The response stopped inside its slice. A rest too large for one response means the
+            // slices in flight are too wide as well.
+            let rest = U256::from_be_bytes(limit.0).saturating_sub(U256::from_be_bytes(from.0));
+            if rest < slices.width {
+                let request = self.prefetch(contract.clone(), from, limit, index + 1)?;
+                pending.push_front(request.map_ok(move |batch| (limit, batch)).boxed());
+            } else {
+                pending.clear();
+                slices.next = Some(from);
+            }
+        }
+    }
+
+    // Requests `batch` from slot `from` through `limit`, splitting the verified response into
+    // chunks. `end` is where the batch this request belongs to ends.
     fn prefetch<'a>(
         &mut self,
         batch: VerifiedAccountBatch<'a>,
         from: B256,
+        limit: B256,
         end: usize,
     ) -> Result<BoxFuture<'a, Result<StorageBatch, SnapSyncError>>, SnapSyncError>
     where
@@ -178,7 +251,7 @@ where
             root_hash: batch.state_root(),
             account_hashes: batch.accounts().iter().map(|(account, _)| *account).collect(),
             starting_hash: from.into(),
-            limit_hash: MAX_HASH.into(),
+            limit_hash: limit.into(),
             response_bytes: self.context.response_bytes(),
         };
         let downloader = StorageRangeDownloader::new(
@@ -190,7 +263,7 @@ where
         Ok(Box::pin(async move {
             Ok(match downloader.await? {
                 StorageRangeOutcome::Verified(ranges) => {
-                    StorageBatch::Verified { end, chunks: chunks(ranges, batch, from)? }
+                    StorageBatch::Verified { end, chunks: chunks(ranges, batch, from, limit)? }
                 }
                 StorageRangeOutcome::Unavailable { peer_id } => {
                     StorageBatch::Unavailable { peer_id }
@@ -284,18 +357,83 @@ enum StorageBatch {
     Unavailable { peer_id: PeerId },
 }
 
+// Splits the unserved slots of one large contract into slices that each fit a response.
+//
+// Slot keys are hashes, so the slots a response held tell how many the next keys hold.
+struct Slices {
+    // Hashed address of the contract.
+    account: B256,
+    // Slots that fit in a response of any peer.
+    least: usize,
+    // Slots aimed for per slice.
+    slots: usize,
+    // Keys per slice.
+    width: U256,
+    // First slot not requested yet, none once the last slice is.
+    next: Option<B256>,
+}
+
+impl Slices {
+    // Slices for the contract a response left part way through, if it did.
+    fn after(chunks: &[StorageChunk], response_bytes: u64) -> Option<Self> {
+        let last = chunks.last()?;
+        let next = Some(last.next?);
+        // Peers count at most 64 bytes per slot, so one that stops earlier doesn't shrink slices.
+        // At least two, as an empty slice counts as one slot and has to widen later ones.
+        let least = usize::try_from(response_bytes / 64).unwrap_or(usize::MAX).max(2);
+        let mut slices =
+            Self { account: last.account, least, slots: least, width: U256::MAX, next };
+        slices.resize(chunks, MAX_HASH);
+        Some(slices)
+    }
+
+    // Sizes later slices by the response to a request through `limit`, slightly below a full one so
+    // that an uneven slice still fits.
+    fn resize(&mut self, chunks: &[StorageChunk], limit: B256) {
+        if let Some(last) = chunks.last() &&
+            let Some(next) = last.next
+        {
+            // A response that stops before its limit is full.
+            if next <= limit {
+                let slots = chunks.iter().map(|chunk| chunk.slots.len()).sum::<usize>();
+                self.slots = slots.max(self.least);
+            }
+            let keys = U256::from_be_bytes(next.0).saturating_sub(U256::from_be_bytes(last.from.0));
+            let width =
+                (keys / U256::from(last.slots.len().max(1))).saturating_mul(U256::from(self.slots));
+            self.width = (width - width / U256::from(16)).max(U256::ONE);
+        }
+    }
+}
+
+impl Iterator for Slices {
+    // First and last slot of a slice.
+    type Item = (B256, B256);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let from = self.next?;
+        let limit = B256::from(U256::from_be_bytes(from.0).saturating_add(self.width - U256::ONE));
+        self.next = next_key(limit);
+        Some((from, limit))
+    }
+}
+
 // Splits a response into per-contract chunks. Only the last contract returned can be part way
-// through, and it continues where a follow-up request would resume.
+// through, and it continues where a follow-up request would resume or after `limit`.
 fn chunks(
     ranges: VerifiedStorageRanges,
     batch: VerifiedAccountBatch<'_>,
     from: B256,
+    limit: B256,
 ) -> Result<Vec<StorageChunk>, SnapSyncError> {
     let roots: Vec<B256> =
         batch.accounts().iter().map(|(_, account)| account.storage_root).collect();
+    let first = batch.accounts()[0].0;
     let resume = ranges.follow_up(0, batch)?.map(|(request, _)| {
         (request.account_hashes[0], request.starting_hash.unwrap_or(B256::ZERO))
     });
+    // A limit is only set for a single contract.
+    let resume = resume.or_else(|| Some((first, next_key(limit)?)));
     Ok(ranges
         .into_ranges()
         .into_iter()
@@ -323,7 +461,7 @@ mod tests {
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::U256;
-    use futures::future::{select, Either};
+    use futures::future::{join, select, Either};
     use reth_concurrency::_async::time::{sleep, Instant};
     use reth_eth_wire_types::snap::StorageRangesMessage;
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
@@ -344,6 +482,15 @@ mod tests {
 
     fn small() -> Vec<(B256, U256)> {
         vec![(key(9), U256::from(19))]
+    }
+
+    // Slots spread evenly over the key space, at 0x10.., 0x30.. up to 0xf0..
+    fn spread() -> Vec<(B256, U256)> {
+        (0..8u8).map(|n| (high(0x10 + 0x20 * n), U256::from(n + 1))).collect()
+    }
+
+    fn high(byte: u8) -> B256 {
+        B256::right_padding_from(&[byte])
     }
 
     fn contract(nonce: u64, slots: &[(B256, U256)]) -> TrieAccount {
@@ -743,13 +890,13 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn a_partial_contract_continues_before_a_prefetched_later_one() {
-        let accounts = accounts();
+        let (large, small) = (spread(), small());
+        let accounts = [(key(2), contract(2, &large)), (key(3), contract(3, &small))];
         let (factory, range) = started(&accounts);
-        let (large, small) = (large(), small());
         let responses = [
-            storage_ranges(1, &[&large[..1]], &large, &[B256::ZERO, key(1)]),
+            storage_ranges(1, &[&large[..1]], &large, &[B256::ZERO, high(0x10)]),
             storage_ranges(2, &[&small], &small, &[]),
-            storage_ranges(3, &[&large[1..]], &large, &[key(2), key(3)]),
+            storage_ranges(3, &[&large[1..]], &large, &[high(0x30), high(0xf0)]),
         ];
         let (client, download) = download(responses, factory.clone());
         let mut download = download.with_max_accounts(1).with_max_requests(2);
@@ -760,10 +907,127 @@ mod tests {
         assert!(matches!(step, StorageRangeStep::Complete));
         assert_eq!(
             *client.storage_requests(),
-            [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO), (vec![key(2)], key(2))]
+            [(vec![key(2)], B256::ZERO), (vec![key(3)], B256::ZERO), (vec![key(2)], high(0x30))]
         );
         assert_eq!(slots_of(&factory, key(2)), large);
         assert_eq!(slots_of(&factory, key(3)), small);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn a_large_contract_is_fetched_in_slices() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let slots = spread();
+        let accounts = [(key(1), contract(1, &slots))];
+        let (factory, range) = started(&accounts);
+        let responses = [
+            storage_ranges(1, &[&slots[..2]], &slots, &[B256::ZERO, high(0x30)]),
+            // Stops inside its slice, which a follow-up finishes.
+            storage_ranges(2, &[&slots[2..3]], &slots, &[high(0x50)]),
+            // Peers serve one slot past the limit.
+            storage_ranges(3, &[&slots[5..8]], &slots, &[high(0x9b), high(0xf0)]),
+            storage_ranges(4, &[&slots[7..]], &slots, &[high(0xe6), high(0xf0)]),
+            storage_ranges(5, &[&slots[3..5]], &slots, &[high(0x70), high(0x90)]),
+        ];
+        let client = Arc::new(ScriptedSnapClient::new(responses).with_delay(DELAY));
+        let mut download =
+            StorageRangeDownload::new(Arc::clone(&client), factory.clone(), Runtime::test())
+                .with_response_bytes(2 * 64);
+        let start = Instant::now();
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        assert!(matches!(step, StorageRangeStep::Complete));
+        let origins: Vec<_> = client.storage_requests().iter().map(|(_, from)| *from).collect();
+        assert_eq!(origins, [B256::ZERO, high(0x50), high(0x9b), high(0xe6), high(0x70)]);
+        assert_eq!(start.elapsed(), 3 * DELAY);
+        assert_eq!(slots_of(&factory, key(1)), slots);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn a_download_ended_between_slices_stays_resumable() {
+        const DELAY: Duration = Duration::from_millis(100);
+        let slots = spread();
+        let accounts = [(key(1), contract(1, &slots))];
+        let (factory, range) = started(&accounts);
+        let responses = [
+            storage_ranges(1, &[&slots[..2]], &slots, &[B256::ZERO, high(0x30)]),
+            storage_ranges(2, &[&slots[2..5]], &slots, &[high(0x50), high(0x90)]),
+        ];
+        let client = ScriptedSnapClient::new(responses).with_delay(DELAY);
+        let mut download =
+            StorageRangeDownload::new(Arc::new(client), factory.clone(), Runtime::test())
+                .with_response_bytes(2 * 64);
+        let ended = CancellationToken::new();
+        let end = async {
+            sleep(DELAY * 3 / 2).await;
+            ended.cancel();
+        };
+
+        let (step, ()) = join(download.download(&range, &ended), end).await;
+
+        // The slice in flight still commits, and the next pass continues after its limit.
+        let StorageRangeStep::Committed(progress) = step.unwrap() else {
+            panic!("expected a commit")
+        };
+        assert_eq!(progress.resume_at(key(1)), Some(high(0x9b)));
+        assert_eq!(slots_of(&factory, key(1)), slots[..5]);
+    }
+
+    #[reth_concurrency::test]
+    async fn slices_too_wide_for_a_response_are_split_again() {
+        let slots = spread();
+        let accounts = [(key(1), contract(1, &slots))];
+        let (factory, range) = started(&accounts);
+        let responses = [
+            storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, high(0x10)]),
+            storage_ranges(2, &[&slots[1..2]], &slots, &[high(0x30)]),
+            storage_ranges(3, &[&slots[7..]], &slots, &[high(0xe4), high(0xf0)]),
+            storage_ranges(4, &[&slots[2..6]], &slots, &[high(0x50), high(0xb0)]),
+            storage_ranges(5, &[&slots[6..]], &slots, &[high(0xc8), high(0xf0)]),
+        ];
+        let (client, download) = download(responses, factory.clone());
+        let mut download = download.with_max_requests(2).with_response_bytes(4 * 64);
+
+        let step = download.download(&range, &CancellationToken::new()).await.unwrap();
+
+        // The first slice held fewer slots than its keys suggested, so both are requested again.
+        assert!(matches!(step, StorageRangeStep::Complete));
+        let origins: Vec<_> = client.storage_requests().iter().map(|(_, from)| *from).collect();
+        assert_eq!(origins, [B256::ZERO, high(0x30), high(0xe4), high(0x50), high(0xc8)]);
+        assert_eq!(slots_of(&factory, key(1)), slots);
+    }
+
+    // A response to a request from `from` that holds `slots` slots and continues at `next`.
+    fn response(from: B256, slots: u64, next: B256) -> [StorageChunk; 1] {
+        let slots = (0..slots).map(|slot| (key(slot), U256::ONE)).collect();
+        [StorageChunk::new(key(1), B256::ZERO, from, slots, Some(next))]
+    }
+
+    #[reth_concurrency::test]
+    fn slices_aim_for_the_slots_of_the_last_full_response() {
+        let mut slices = Slices::after(&response(B256::ZERO, 8, high(0x20)), 2 * 64).unwrap();
+        let (from, limit) = slices.next().unwrap();
+        assert_eq!((from, next_key(limit)), (high(0x20), Some(high(0x3e))));
+
+        // Another peer fits half as many slots, so later slices hold half the keys.
+        slices.resize(&response(from, 4, high(0x30)), limit);
+        let (from, limit) = slices.next().unwrap();
+        assert_eq!((from, next_key(limit)), (high(0x3e), Some(high(0x4d))));
+
+        // One that finishes its slice says nothing about what fits.
+        slices.resize(&response(from, 3, high(0x4d)), limit);
+        assert_eq!(slices.slots, 4);
+    }
+
+    #[reth_concurrency::test]
+    fn an_empty_slice_widens_later_ones() {
+        let mut slices = Slices::after(&response(B256::ZERO, 1, high(0x10)), 1).unwrap();
+        let (from, limit) = slices.next().unwrap();
+        let width = slices.width;
+
+        slices.resize(&response(from, 0, next_key(limit).unwrap()), limit);
+
+        assert!(slices.width > width);
     }
 
     #[reth_concurrency::test]

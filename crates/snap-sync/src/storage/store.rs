@@ -3,7 +3,10 @@
 //! Progress is tied to the attempt and the range, and survives pivot moves: catch-up carries the
 //! persisted slots forward with block access lists, and downloads resume at the new root.
 
-use crate::{common::SnapRecord, SnapAccountStore, SnapAttemptStore, SnapSyncError, SnapWrite};
+use crate::{
+    common::{next_key, SnapRecord},
+    SnapAccountStore, SnapAttemptStore, SnapSyncError, SnapWrite,
+};
 use alloy_primitives::{B256, U256};
 use reth_db_api::{
     cursor::DbDupCursorRO,
@@ -48,15 +51,15 @@ pub trait SnapStorageStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageChunk {
     // Hashed address of the contract.
-    account: B256,
+    pub(super) account: B256,
     // Root the slots were proved against.
     storage_root: B256,
     // Slot the chunk was requested from.
-    from: B256,
+    pub(super) from: B256,
     // Non-zero slots in key order.
-    slots: Vec<(B256, U256)>,
+    pub(super) slots: Vec<(B256, U256)>,
     // Slot the storage continues at, or none once the trie is exhausted.
-    next: Option<B256>,
+    pub(super) next: Option<B256>,
 }
 
 impl StorageChunk {
@@ -295,9 +298,7 @@ impl<T: MetadataProvider> SnapStorageStore for T {
             if chunk.next.is_none() {
                 // Skipped accounts have empty storage at this pivot. Clear earlier attempts' slots
                 // before the completion watermark makes them eligible for reuse and BAL updates.
-                let start = complete.map_or(Some(origin), |account| {
-                    U256::from_be_bytes(account.0).checked_add(U256::ONE).map(B256::from)
-                });
+                let start = complete.map_or(Some(origin), next_key);
                 if let Some(start) = start {
                     self.remove::<tables::HashedStorages>(start..chunk.account)?;
                 }
