@@ -10,7 +10,8 @@
 
 type PeerId = alloy_primitives::B512;
 
-use std::{collections::HashMap, net::IpAddr, str::FromStr, time::Instant};
+use reth_concurrency::sync::time::Instant;
+use std::{collections::HashMap, net::IpAddr, str::FromStr};
 
 /// Determines whether or not the IP is globally routable.
 /// Should be replaced with [`IpAddr::is_global`](std::net::IpAddr::is_global) once it is stable.
@@ -48,11 +49,19 @@ impl BanList {
     }
 
     /// Creates a new ban list that bans the given peers and ips with an optional timeout.
-    pub const fn new_with_timeout(
+    ///
+    /// IPv4-mapped IPv6 addresses are stored as IPv4, keeping the longest ban of both forms.
+    pub fn new_with_timeout(
         banned_peers: HashMap<PeerId, Option<Instant>>,
         banned_ips: HashMap<IpAddr, Option<Instant>>,
     ) -> Self {
-        Self { banned_ips, banned_peers }
+        let mut ips = HashMap::with_capacity(banned_ips.len());
+        for (ip, until) in banned_ips {
+            ips.entry(ip.to_canonical())
+                .and_modify(|current| extend_ban(current, until))
+                .or_insert(until);
+        }
+        Self { banned_ips: ips, banned_peers }
     }
 
     /// Removes all peers that are no longer banned.
@@ -103,7 +112,7 @@ impl BanList {
     /// checks the ban list to see if it contains the given ip
     #[inline]
     pub fn is_banned_ip(&self, ip: &IpAddr) -> bool {
-        self.banned_ips.contains_key(ip)
+        self.banned_ips.contains_key(&ip.to_canonical())
     }
 
     /// checks the ban list to see if it contains the given peer
@@ -114,7 +123,7 @@ impl BanList {
 
     /// Unbans the ip address
     pub fn unban_ip(&mut self, ip: &IpAddr) {
-        self.banned_ips.remove(ip);
+        self.banned_ips.remove(&ip.to_canonical());
     }
 
     /// Unbans the peer
@@ -164,6 +173,8 @@ impl BanList {
     /// This does not ban non-global IPs.
     /// An existing ban is only extended; indefinite bans remain indefinite.
     pub fn ban_ip_with(&mut self, ip: IpAddr, until: Option<Instant>) {
+        // IPv4-mapped IPv6 addresses are stored as IPv4 so both forms match one ban.
+        let ip = ip.to_canonical();
         if is_global(&ip) {
             self.banned_ips
                 .entry(ip)
@@ -181,8 +192,10 @@ fn extend_ban(current: &mut Option<Instant>, until: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn can_ban_unban_peer() {
         let peer = PeerId::repeat_byte(1);
         let mut banlist = BanList::default();
@@ -192,7 +205,8 @@ mod tests {
         assert!(!banlist.is_banned_peer(&peer));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn can_ban_unban_ip() {
         let ip = IpAddr::from([1, 1, 1, 1]);
         let mut banlist = BanList::default();
@@ -200,9 +214,28 @@ mod tests {
         assert!(banlist.is_banned_ip(&ip));
         banlist.unban_ip(&ip);
         assert!(!banlist.is_banned_ip(&ip));
+
+        let mapped = IpAddr::from(Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped());
+        banlist.ban_ip(mapped);
+        assert!(banlist.is_banned_ip(&ip));
+        assert!(banlist.is_banned_ip(&mapped));
+        banlist.unban_ip(&mapped);
+        assert!(!banlist.is_banned_ip(&ip));
+
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        // Each map iterates in its own order, so repeat to cover both.
+        for _ in 0..32 {
+            let banlist = BanList::new_with_timeout(
+                HashMap::new(),
+                HashMap::from([(mapped, None), (ip, Some(until))]),
+            );
+            assert!(banlist.is_banned_ip(&mapped));
+            assert_eq!(banlist.banned_ips, HashMap::from([(ip, None)]));
+        }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn cannot_ban_non_global() {
         let mut ip = IpAddr::from([0, 0, 0, 0]);
         let mut banlist = BanList::default();
@@ -226,7 +259,8 @@ mod tests {
         assert!(!banlist.is_banned_ip(&ip));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn bans_only_extend_until_explicitly_removed() {
         let now = Instant::now();
         let later = now + std::time::Duration::from_secs(60);
@@ -334,7 +368,8 @@ impl Default for IpFilter {
 mod ip_filter_tests {
     use super::*;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_allow_all_filter() {
         let filter = IpFilter::allow_all();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -343,7 +378,8 @@ mod ip_filter_tests {
         assert!(!filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_single_network_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -353,7 +389,8 @@ mod ip_filter_tests {
         assert!(filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_multiple_networks_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16,10.0.0.0/8").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -363,7 +400,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&IpAddr::from([8, 8, 8, 8])));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_ipv6_filter() {
         let filter = IpFilter::from_cidr_string("2001:db8::/32").unwrap();
         let ipv6_in_range: IpAddr = "2001:db8::1".parse().unwrap();
@@ -373,7 +411,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&ipv6_out_range));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mixed_ipv4_ipv6_filter() {
         let filter = IpFilter::from_cidr_string("192.168.0.0/16,2001:db8::/32").unwrap();
 
@@ -386,21 +425,24 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&ipv6_out_range));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_empty_string() {
         let filter = IpFilter::from_cidr_string("").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
         assert!(!filter.has_restrictions());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_invalid_cidr() {
         assert!(IpFilter::from_cidr_string("invalid").is_err());
         assert!(IpFilter::from_cidr_string("192.168.0.0/33").is_err());
         assert!(IpFilter::from_cidr_string("192.168.0.0,10.0.0.0").is_err());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_whitespace_handling() {
         let filter = IpFilter::from_cidr_string(" 192.168.0.0/16 , 10.0.0.0/8 ").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
@@ -408,7 +450,8 @@ mod ip_filter_tests {
         assert!(!filter.is_allowed(&IpAddr::from([172, 16, 0, 1])));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_single_ip_as_cidr() {
         let filter = IpFilter::from_cidr_string("192.168.1.100/32").unwrap();
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 100])));

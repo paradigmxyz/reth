@@ -28,7 +28,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -50,6 +50,8 @@ use tokio::{
     net::TcpStream,
     sync::Notify,
 };
+use tracing::{subscriber::DefaultGuard, Level};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 use super::helpers::{MyAppError, TestContext};
 
@@ -57,6 +59,26 @@ fn init_logger() {
     let _ = tracing_subscriber::FmtSubscriber::builder()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
+}
+
+/// Records the level of every warning and error.
+#[derive(Clone, Default)]
+struct Faults(Arc<Mutex<Vec<Level>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for Faults {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let level = *event.metadata().level();
+        if level <= Level::WARN {
+            self.0.lock().unwrap().push(level);
+        }
+    }
+}
+
+/// Records on the current thread, which also runs the server of a `current_thread` test.
+fn record_faults() -> (Faults, DefaultGuard) {
+    let faults = Faults::default();
+    let subscriber = tracing_subscriber::registry().with(faults.clone());
+    (faults, tracing::subscriber::set_default(subscriber))
 }
 
 async fn server() -> (SocketAddr, ServerHandle) {
@@ -544,6 +566,7 @@ async fn can_set_the_max_request_body_size() {
 
 #[tokio::test]
 async fn can_set_the_max_response_size() {
+    let (faults, _guard) = record_faults();
     let addr = "127.0.0.1:0";
     // Set the max response size to 100 bytes
     let config = ServerConfig::builder().max_response_body_size(100).build();
@@ -570,6 +593,8 @@ async fn can_set_the_max_response_size() {
     let response =
         http_request(req.into(), uri.clone()).with_default_timeout().await.unwrap().unwrap();
     assert_eq!(response.body, oversized_response(Id::Num(1), 100));
+    // The client learns about the limit from the response, so it isn't a server fault.
+    assert_eq!(*faults.0.lock().unwrap(), Vec::<Level>::new());
 
     handle.stop().unwrap();
     handle.stopped().await;
@@ -1163,6 +1188,35 @@ async fn streamed_failure_is_an_error_in_batches_and_over_ws() {
     let req = r#"{"jsonrpc":"2.0","method":"stream_fails","id":1}"#;
     let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();
     assert_eq!(response, error);
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test]
+async fn truncated_request_body_is_rejected_as_malformed() {
+    let (faults, _guard) = record_faults();
+    let (addr, handle) = server().with_default_timeout().await.unwrap();
+
+    // The client closes its side before it sent the declared length.
+    let mut client = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
+    client
+        .write_all(
+            b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+              content-length: 100\r\n\r\n{",
+        )
+        .with_default_timeout()
+        .await
+        .unwrap()
+        .unwrap();
+    client.shutdown().with_default_timeout().await.unwrap().unwrap();
+
+    let mut response = String::new();
+    client.read_to_string(&mut response).with_default_timeout().await.unwrap().unwrap();
+    assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body, parse_error(Id::Null));
+    assert_eq!(*faults.0.lock().unwrap(), Vec::<Level>::new());
 
     handle.stop().unwrap();
     handle.stopped().with_default_timeout().await.unwrap();

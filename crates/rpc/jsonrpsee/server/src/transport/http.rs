@@ -51,7 +51,7 @@ where
             let read = read_body(&parts.headers, body, max_request_size);
             let read = async {
                 match request_body_read_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, read).await,
+                    Some(timeout) => reth_concurrency::_async::time::timeout(timeout, read).await,
                     None => Ok(read.await),
                 }
             };
@@ -60,8 +60,10 @@ where
                 Ok(Err(HttpError::TooLarge)) => return response::too_large(max_request_size),
                 Ok(Err(HttpError::Malformed)) => return response::malformed(),
                 Ok(Err(HttpError::Stream(e))) => {
-                    tracing::warn!(target: LOG_TARGET, "Internal error reading request body: {}", e);
-                    return response::internal_error();
+                    // The body comes from the connection, so the client sent it incompletely or
+                    // the connection failed.
+                    tracing::debug!(target: LOG_TARGET, "Could not read request body: {}", e);
+                    return response::malformed();
                 }
                 Err(_elapsed) => return response::request_timeout(parts.version),
             };
@@ -211,7 +213,7 @@ pub mod response {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;

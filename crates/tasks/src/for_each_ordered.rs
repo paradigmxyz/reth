@@ -26,8 +26,8 @@ pub trait ForEachOrdered: IndexedParallelIterator {
     /// The calling thread blocks (via a condvar, or a scheduled channel under `fuzz` plus `--cfg
     /// dst`) while waiting for the next item to become ready. It does **not** participate in
     /// rayon's work-stealing while blocked. With the native backend, invoke this from a dedicated
-    /// blocking thread (e.g. via [`tokio::task::spawn_blocking`]) rather than the rayon thread
-    /// pool. With `fuzz` plus `--cfg dst`, invoke this inside
+    /// blocking thread (e.g. via [`reth_concurrency::_async::task::spawn_blocking`]) rather than
+    /// the rayon thread pool. With `fuzz` plus `--cfg dst`, invoke this inside
     /// [`reth_concurrency::sync::Runtime::run`] or one of its selected threads, not directly from a
     /// Tokio blocking worker.
     fn for_each_ordered<F>(self, f: F)
@@ -215,9 +215,6 @@ mod tests {
     };
     use std::{cell::Cell, rc::Rc};
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::sync::Barrier;
-
     #[reth_concurrency::test]
     fn preserves_order() {
         let input: Vec<u64> = (0..1000).collect();
@@ -246,6 +243,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[reth_concurrency::test]
     fn slow_early_items_still_delivered_in_order() {
+        use std::sync::Barrier;
+
         let barrier = Barrier::new(2);
         let n = 64usize;
         let input: Vec<usize> = (0..n).collect();
@@ -413,6 +412,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[reth_concurrency::test]
     fn concurrent_panic_and_drop_no_leak() {
+        use std::sync::Barrier;
+
         // Ensure items produced before a panic are all dropped.
         static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
         static PRODUCED: AtomicUsize = AtomicUsize::new(0);

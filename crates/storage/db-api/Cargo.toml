@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 # reth
 reth-codecs.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-db-models = { workspace = true, features = ["serde", "reth-codec"] }
 reth-ethereum-primitives = { workspace = true, features = ["serde", "reth-codec"] }
 reth-primitives-traits = { workspace = true, features = ["serde", "reth-codec"] }
@@ -60,6 +61,7 @@ proptest.workspace = true
 proptest-arbitrary-interop.workspace = true
 
 [features]
+fuzz = ["reth-concurrency/fuzz", "reth-trie-common/fuzz"]
 test-utils = [
     "arbitrary",
     "reth-primitives-traits/test-utils",

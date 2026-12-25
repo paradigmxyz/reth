@@ -55,7 +55,8 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
     /// `ConnectionDropped`, which will be handled when the dropped connection is cleaned up.
     ///
     /// [`RequestError::ConnectionDropped`] should be ignored here because this is already handled
-    /// when the dropped connection is handled.
+    /// when the dropped connection is handled. It is also used for requests that didn't fit in a
+    /// full session channel, which is not the peer's fault.
     ///
     /// [`RequestError::UnsupportedCapability`] is also used for locally rejected optional requests,
     /// which should not affect peer reputation.
@@ -153,9 +154,6 @@ pub enum DownloadError {
     /// Received an invalid tip.
     #[display("received invalid tip: {_0}")]
     InvalidTip(GotExpectedBoxed<B256>),
-    /// Received a tip with an invalid tip number.
-    #[display("received invalid tip number: {_0}")]
-    InvalidTipNumber(GotExpected<u64>),
     /// Received a response to a request with unexpected start block
     #[display("headers response starts at unexpected block: {_0}")]
     HeadersResponseStartBlockMismatch(GotExpected<u64>),

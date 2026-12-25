@@ -7,9 +7,9 @@
 //! Task results still use Tokio oneshot channels.
 
 use crate::metrics::WorkerThreadMetrics;
-use dashmap::DashMap;
 use reth_concurrency::sync::{
     atomic::{AtomicUsize, Ordering},
+    dashmap::DashMap,
     thread,
     time::Instant,
 };
@@ -21,6 +21,8 @@ use tokio::sync::mpsc;
 
 #[cfg(all(feature = "fuzz", dst))]
 use reth_concurrency::sync::channel;
+#[cfg(all(feature = "fuzz", dst))]
+use std::hash::{BuildHasherDefault, DefaultHasher};
 
 type BoxedTask = Box<dyn FnOnce() + Send + 'static>;
 
@@ -184,7 +186,7 @@ pub(crate) struct WorkerMap {
     #[cfg(not(all(feature = "fuzz", dst)))]
     workers: DashMap<&'static str, WorkerThread>,
     #[cfg(all(feature = "fuzz", dst))]
-    workers: DashMap<&'static str, Arc<WorkerThread>>,
+    workers: DashMap<&'static str, Arc<WorkerThread>, BuildHasherDefault<DefaultHasher>>,
 }
 
 impl Default for WorkerMap {
@@ -196,7 +198,7 @@ impl Default for WorkerMap {
 impl WorkerMap {
     /// Creates a new empty `WorkerMap`.
     pub(crate) fn new() -> Self {
-        Self { workers: DashMap::new() }
+        Self { workers: DashMap::default() }
     }
 
     /// Returns the canonical worker without retaining map locks across scheduled operations.

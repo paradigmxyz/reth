@@ -136,6 +136,10 @@ where
                 let runner = CliRunner::try_with_runtime_config(runtime_config)?;
                 match self.runner_config.take() {
                     Some(config) => runner.with_config(config),
+                    // The node drains RPC on a shutdown request before its tasks stop.
+                    None if matches!(self.cli.command, Commands::Node(_)) => {
+                        runner.with_config(CliRunnerConfig::new().with_shutdown_request(true))
+                    }
                     None => runner,
                 }
             }
@@ -267,7 +271,8 @@ mod tests {
         assert!(app.guard.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_set_runner() {
         let args = vec!["reth", "config"];
         let cli = Cli::<EthereumChainSpecParser, NoArgs>::try_parse_from(args).unwrap();

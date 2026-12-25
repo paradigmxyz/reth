@@ -4,11 +4,11 @@ use crate::blobstore::{
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::B256Map, B256};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use std::sync::Arc;
 
 /// An in-memory blob store.
@@ -33,7 +33,7 @@ impl InMemoryBlobStore {
         }
         let mut missing_count = result.len();
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (_, blob_sidecar) in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -82,12 +82,14 @@ impl InMemoryBlobStore {
         }
         let mut missing_count = result.len();
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (tx, blob_sidecar) in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
-                {
+                for (hash_idx, match_result) in self.inner.computed.match_versioned_hashes(
+                    tx,
+                    blob_sidecar,
+                    versioned_hashes,
+                    cell_mask,
+                )? {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
                         missing_count -= 1;
@@ -130,7 +132,7 @@ struct InMemoryBlobStoreInner {
 }
 
 type BlobStoreSnapshot =
-    (Vec<Arc<BlobTransactionSidecarVariant>>, Vec<(B256, Arc<BlobTransactionCellSidecar>)>);
+    (Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, Vec<(B256, Arc<BlobTransactionCellSidecar>)>);
 
 impl InMemoryBlobStoreInner {
     // Returns the sidecar of `tx`, rebuilding it from cells if needed.
@@ -149,7 +151,7 @@ impl InMemoryBlobStoreInner {
     // Holds `store` while reading `cells`, so a promotion between the two maps is not missed.
     fn snapshot(&self) -> BlobStoreSnapshot {
         let store = self.store.read();
-        let sidecars = store.values().cloned().collect();
+        let sidecars = store.iter().map(|(tx, sidecar)| (*tx, Arc::clone(sidecar))).collect();
         let cells = self.cells.read().iter().map(|(tx, cells)| (*tx, Arc::clone(cells))).collect();
         (sidecars, cells)
     }
@@ -173,11 +175,12 @@ impl PartialEq for InMemoryBlobStoreInner {
 
 impl BlobStore for InMemoryBlobStore {
     fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+        let data = self.inner.computed.insert_pooled(tx, data);
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = self.inner.remove_cells(&mut cells, &tx);
         self.inner.size_tracker.sub_size(sub);
-        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data.into_sidecar()));
+        self.inner.size_tracker.add_size(insert_size(&mut store, tx, data));
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
     }
@@ -186,13 +189,17 @@ impl BlobStore for InMemoryBlobStore {
         if txs.is_empty() {
             return Ok(())
         }
+        let txs = txs
+            .into_iter()
+            .map(|(tx, data)| (tx, self.inner.computed.insert_pooled(tx, data)))
+            .collect::<Vec<_>>();
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let mut total_add = 0;
         let mut total_sub = 0;
         for (tx, data) in txs {
             total_sub += self.inner.remove_cells(&mut cells, &tx);
-            let add = insert_size(&mut store, tx, data.into_sidecar());
+            let add = insert_size(&mut store, tx, data);
             total_add += add;
         }
         self.inner.size_tracker.sub_size(total_sub);
@@ -362,7 +369,7 @@ impl BlobStore for InMemoryBlobStore {
             return Ok(result)
         }
         let (blob_sidecars, cells) = self.inner.snapshot();
-        for blob_sidecar in blob_sidecars {
+        for (_, blob_sidecar) in blob_sidecars {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -416,6 +423,14 @@ impl BlobStore for InMemoryBlobStore {
     fn blobs_len(&self) -> usize {
         self.inner.size_tracker.blobs_len()
     }
+
+    fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.inner.rebuilt.set_kzg_settings(settings)
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
+    }
 }
 
 /// Removes the given blob from the store and returns the size of the blob that was removed.
@@ -441,7 +456,14 @@ fn insert_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::cells::tests::{fixture, subset};
+    use crate::{
+        blobstore::{
+            cells::tests::{fixture, subset},
+            tests::assert_serves_parity_cells,
+        },
+        test_utils::{custom_kzg_settings, OkValidator},
+        CoinbaseTipOrdering, EthPooledTransaction, Pool,
+    };
     use alloy_consensus::BlobTransactionSidecar;
     use alloy_eips::{
         eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
@@ -449,11 +471,7 @@ mod tests {
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
         let blob = Blob::default();
@@ -483,7 +501,7 @@ mod tests {
         (BlobTransactionSidecarVariant::Eip4844(sidecar), versioned_hash)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_has_blobs_returns_ordered_availability() {
         let store = InMemoryBlobStore::default();
 
@@ -496,7 +514,7 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&request).unwrap(), vec![true, false, true, true]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_returns_partial_results() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash, expected) = eip7594_single_blob_sidecar();
@@ -516,7 +534,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v4_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -535,9 +553,11 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs.len(), 2);
         assert!(cells_and_proofs.blob_cells.iter().all(Option::is_some));
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
+
+        assert_serves_parity_cells(&store, &store.inner.computed);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_cells_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -560,7 +580,7 @@ mod tests {
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_deletes_drop_computed_cells() {
         let store = InMemoryBlobStore::default();
         let (sidecar, _, _) = eip7594_single_blob_sidecar();
@@ -579,7 +599,7 @@ mod tests {
         assert!(store.inner.computed.cache.lock().cells.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_rebuilds_a_shared_blob_once() {
         let store = InMemoryBlobStore::default();
         let (_, all) = fixture();
@@ -592,7 +612,7 @@ mod tests {
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v1_preserves_order_and_duplicates() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash) = eip4844_single_blob_sidecar();
@@ -609,7 +629,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_empty_lookups_do_not_lock_the_store() {
         let store = InMemoryBlobStore::default();
         let store_guard = store.inner.store.write();
@@ -635,6 +655,8 @@ mod tests {
         completed.unwrap();
     }
 
+    // Relies on parking_lot's timed write lock, which the simulated lock does not provide.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn mem_snapshot_keeps_promoted_cells() {
         let store = InMemoryBlobStore::default();
@@ -652,7 +674,7 @@ mod tests {
         let cells_guard = store.inner.cells.write();
         let reader = store.clone();
         let lookup = thread::spawn(move || reader.inner.snapshot());
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         while Arc::strong_count(&sidecar) == references && start.elapsed() < Duration::from_secs(5)
         {
             thread::yield_now();
@@ -675,7 +697,7 @@ mod tests {
         assert_eq!(&*captured_cells, &half);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_new_sample_replaces_earlier_cells() {
         let store = InMemoryBlobStore::default();
         let tx = B256::random();
@@ -691,5 +713,37 @@ mod tests {
         assert_eq!(store.get_cell_sidecar(tx).unwrap().map(|cells| cells.mask()), Some(new_mask));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
+    }
+
+    #[reth_concurrency::test]
+    fn pool_rebuilds_blobs_with_validator_kzg_settings() {
+        let settings = custom_kzg_settings();
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(vec![blob], settings.get())
+                .unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings.get()).unwrap();
+        // Every other column, so the blobs and proofs must be rebuilt.
+        let mask = BlobCellMask::from_bits(u128::MAX / 3);
+        let half = BlobTransactionCellSidecar::new(
+            all.commitments().to_vec(),
+            all.proofs().to_vec(),
+            all.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+        let store = InMemoryBlobStore::default();
+        let tx = B256::random();
+        store.insert_cells(tx, half).unwrap();
+        let validator =
+            OkValidator::<EthPooledTransaction>::default().with_kzg_settings(settings.clone());
+        let _pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), store.clone(), Default::default());
+        assert_eq!(store.kzg_settings(), settings);
+        assert_eq!(
+            store.get(tx).unwrap().unwrap(),
+            Arc::new(BlobTransactionSidecarVariant::Eip7594(full))
+        );
     }
 }

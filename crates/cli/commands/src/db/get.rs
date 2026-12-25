@@ -25,8 +25,7 @@ use reth_provider::{
     StaticFileProviderFactory,
 };
 use reth_static_file_types::StaticFileSegment;
-use reth_storage_api::{StorageChangeSetReader, StorageSettingsCache};
-use reth_trie_db::TrieTableAdapter;
+use reth_storage_api::StorageChangeSetReader;
 use tracing::error;
 
 /// The arguments for the `reth db get` command
@@ -135,19 +134,7 @@ impl Command {
         match self.subcommand {
             Subcommand::Mdbx { table, key, subkey, end_key, end_subkey, raw } => {
                 let viewer = GetValueViewer { tool, key, subkey, end_key, end_subkey, raw };
-                match table {
-                    tables::Tables::AccountsTrie => {
-                        reth_trie_db::with_adapter!(tool.provider_factory, |A| {
-                            viewer.view::<<A as TrieTableAdapter>::AccountTrieTable>()
-                        })
-                    }
-                    tables::Tables::StoragesTrie => {
-                        reth_trie_db::with_adapter!(tool.provider_factory, |A| {
-                            viewer.view_dupsort::<<A as TrieTableAdapter>::StorageTrieTable>()
-                        })
-                    }
-                    _ => table.view(&viewer),
-                }?;
+                tool.view_table(table, &viewer)?;
             }
             Subcommand::Rocksdb { table, key, block, storage_key, all_shards, raw } => {
                 get_rocksdb(tool, table, &key, block, storage_key.as_deref(), all_shards, raw)?;
@@ -181,6 +168,7 @@ impl Command {
                     let changesets = provider.storage_changeset(key.block_number())?;
                     let serializable: Vec<_> = changesets
                         .into_iter()
+                        .filter(|(addr, _)| addr.address() == key.address())
                         .map(|(addr, entry)| {
                             let se: reth_primitives_traits::StorageEntry = entry;
                             (addr, se)

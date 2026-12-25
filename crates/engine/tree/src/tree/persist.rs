@@ -6,14 +6,12 @@ use crate::{
         error::AdvancePersistenceError, payload_validator::EngineValidator, EngineApiTreeHandler,
         WaitForCaches, CHANGESET_CACHE_RETENTION_BLOCKS,
     },
+    FastInstant as Instant,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockNumHash, NumHash};
 use alloy_primitives::B256;
-use reth_concurrency::sync::{
-    channel::{self, TryRecvError},
-    time::FastInstant as Instant,
-};
+use reth_concurrency::sync::channel::{self, TryRecvError};
 use reth_engine_primitives::{ConsensusEngineEvent, SlowBlockInfo};
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;

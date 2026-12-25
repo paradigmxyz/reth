@@ -1,6 +1,6 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
-    identifier::{SenderId, TransactionId},
+    identifier::TransactionId,
     pool::pending::PendingTransaction,
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
@@ -9,7 +9,6 @@ use alloy_primitives::map::AddressSet;
 use core::fmt;
 use imbl::OrdMap;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashSet;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -102,7 +101,9 @@ pub struct BestTransactions<T: TransactionOrdering> {
     /// then can be moved from the `all` set to the `independent` set.
     pub(crate) independent: BTreeSet<PendingTransaction<T>>,
     /// There might be the case where a yielded transactions is invalid, this will track it.
-    pub(crate) invalid: FxHashSet<SenderId>,
+    ///
+    /// Tracks addresses because a sender's id can change while this iterator is alive.
+    pub(crate) invalid: AddressSet,
     /// Used to receive any new pending transactions that have been added to the pool after this
     /// iterator was static filtered
     ///
@@ -117,6 +118,8 @@ pub struct BestTransactions<T: TransactionOrdering> {
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
     pub(crate) allow_updates_out_of_order: bool,
+    /// Added to the submission ids of live updates, which follow the unlocked transactions.
+    pub(crate) submission_id_offset: u64,
 }
 
 impl<T: TransactionOrdering> BestTransactions<T> {
@@ -126,7 +129,7 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         tx: &Arc<ValidPoolTransaction<T::Transaction>>,
         _kind: InvalidPoolTransactionError,
     ) {
-        self.invalid.insert(tx.sender_id());
+        self.invalid.insert(tx.sender());
     }
 
     /// Returns the ancestor the given transaction, the transaction with `nonce - 1`.
@@ -141,7 +144,8 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     fn try_recv(&mut self) -> Option<IncomingTransaction<T>> {
         loop {
             match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(tx) => {
+                Ok(mut tx) => {
+                    tx.submission_id = tx.submission_id.wrapping_add(self.submission_id_offset);
                     if !self.allow_updates_out_of_order &&
                         let Some(last_priority) = &self.last_priority &&
                         &tx.priority > last_priority
@@ -187,14 +191,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        // a replacement is ready if the transaction it replaces was
+                        let replaced = self.all.insert(tx_id, tx.clone());
+                        if replaced.is_some_and(|tx| self.independent.remove(&tx)) ||
+                            self.ancestor(&tx_id).is_none()
+                        {
+                            self.independent.insert(tx);
                         }
-                        self.all.insert(tx_id, tx);
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        // a stashed replacement can't be yielded, so keep the ready transaction
+                        if self.all.get(&tx_id).is_none_or(|tx| !self.independent.contains(tx)) {
+                            self.all.insert(tx_id, tx);
+                        }
                     }
                 }
             } else {
@@ -212,10 +222,9 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             self.add_new_transactions();
             // Remove the next independent tx with the highest priority
             let best = self.pop_best()?;
-            let sender_id = best.transaction.sender_id();
 
             // skip transactions for which sender was marked as invalid
-            if self.invalid.contains(&sender_id) {
+            if self.invalid.contains(best.transaction.sender_ref()) {
                 debug!(
                     target: "txpool",
                     "[{:?}] skipping invalid transaction",
@@ -490,7 +499,7 @@ mod tests {
         BestTransactions, Priority,
     };
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_iter() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -516,7 +525,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -536,7 +545,7 @@ mod tests {
         assert_eq!(best.size_hint(), (0, Some(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_fees_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -554,7 +563,7 @@ mod tests {
         assert_eq!(best.size_hint(), (0, Some(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transaction_filter_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -575,7 +584,7 @@ mod tests {
         assert_eq!(filter.size_hint(), (0, Some(0)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_prioritized_senders_size_hint() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -600,7 +609,7 @@ mod tests {
         assert_eq!(best.size_hint(), (5, Some(5)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_iter_invalid() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -627,7 +636,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_iter_invalid() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -654,7 +663,7 @@ mod tests {
         assert!(Iterator::next(&mut best).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_base_fee_satisfied() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -683,7 +692,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_base_fee_violated() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -708,7 +717,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_blob_fee_satisfied() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -746,7 +755,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_blob_fee_violated() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -772,7 +781,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_mixed_fees() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -813,7 +822,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_add_transaction_with_next_nonce() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -859,7 +868,7 @@ mod tests {
         assert!(best.independent.contains(&pending_tx));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_add_transaction_with_ancestor() {
         // Initialize a new PendingPool with default MockOrdering and MockTransactionFactory
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -929,7 +938,7 @@ mod tests {
         assert!(!best.independent.contains(&pending_tx2));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_filter_trait_object() {
         // Initialize a new PendingPool with default MockOrdering and MockTransactionFactory
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -959,7 +968,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_prioritized_senders() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1004,7 +1013,7 @@ mod tests {
         assert_eq!(top_of_block_tx2.sender(), prioritized_tx2.sender());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_no_blob_fee_required() {
         // Tests transactions without blob fees where base fees are checked.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1035,7 +1044,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_with_fees_iter_mix_of_blob_and_non_blob_transactions() {
         // Tests mixed scenarios with both blob and non-blob transactions.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1070,7 +1079,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_with_skipping_blobs() {
         // Tests the skip_blobs functionality to ensure blob transactions are skipped.
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1097,7 +1106,7 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_no_updates() {
         // Tests the no_updates functionality to ensure it properly clears the
         // new_transaction_receiver.
@@ -1126,7 +1135,7 @@ mod tests {
         assert!(best.new_transaction_receiver.is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_yields_updates_after_empty() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut best = pool.best();
@@ -1143,7 +1152,7 @@ mod tests {
         assert_eq!(*best.next().expect("new transaction should be yielded").hash(), expected_hash);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_update_transaction_priority() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1187,11 +1196,78 @@ mod tests {
         }
     }
 
+    #[reth_concurrency::test]
+    fn test_best_live_replacement_yields_nonce_once() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let tx = |fee| MockTransaction::eip1559().with_priority_fee(fee).with_max_fee(fee);
+
+        let other = tx(100).with_nonce(0);
+        let replaced = tx(50).with_nonce(0);
+        for tx in [
+            other.clone(),
+            tx(300).with_sender(other.sender()).with_nonce(1),
+            replaced.clone(),
+            tx(10).with_sender(replaced.sender()).with_nonce(1),
+        ] {
+            pool.add_transaction(f.validated_arc(tx), 0);
+        }
+        let mut replace = |pool: &mut PendingPool<MockOrdering>, nonce, fee| {
+            let tx = f.validated_arc(tx(fee).with_sender(replaced.sender()).with_nonce(nonce));
+            pool.remove_transaction(tx.id()).unwrap();
+            pool.add_transaction(tx, 0);
+        };
+        let fee = |tx: Arc<ValidPoolTransaction<MockTransaction>>| tx.max_fee_per_gas();
+
+        let mut stashed = pool.best();
+        let mut processed = pool.best();
+        assert_eq!(stashed.next().map(fee), Some(100));
+        assert_eq!(processed.next().map(fee), Some(100));
+
+        // Outbids the last yielded transaction, so the replaced one is still yielded.
+        replace(&mut pool, 0, 200);
+        assert_eq!(stashed.map(fee).collect::<Vec<_>>(), [300, 50, 10]);
+
+        // Replaces it again, now below the last yielded transaction.
+        assert_eq!(processed.next().map(fee), Some(300));
+        replace(&mut pool, 0, 220);
+        assert_eq!(processed.next().map(fee), Some(220));
+
+        // Replaces the now ready nonce 1 while a replacement of the yielded nonce 0 is stashed.
+        replace(&mut pool, 0, 250);
+        replace(&mut pool, 1, 20);
+        assert_eq!(processed.map(fee).collect::<Vec<_>>(), [20]);
+    }
+
+    #[reth_concurrency::test]
+    fn test_best_live_replacement_keeps_unlocked_transaction() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let tx = |fee| MockTransaction::eip1559().with_priority_fee(fee).with_max_fee(fee);
+
+        // The same priority as the unlocked transaction, but added after it.
+        let parent = f.validated_arc(tx(10).with_nonce(0));
+        let child = f.validated_arc(tx(10).with_sender(parent.sender()).with_nonce(1));
+        let replacement = f.validated_arc(tx(11).with_sender(parent.sender()).with_nonce(1));
+
+        let unlocked = f.validated_arc(tx(10));
+        let mut best = pool.best_with_unlocked_and_attributes(vec![unlocked.clone()], 0, 0);
+        best.allow_updates_out_of_order();
+
+        pool.add_transaction(parent.clone(), 0);
+        pool.add_transaction(child.clone(), 0);
+        pool.remove_transaction(child.id()).unwrap();
+        pool.add_transaction(replacement.clone(), 0);
+
+        let yielded = std::iter::from_fn(|| best.next()).map(|tx| *tx.hash()).collect::<Vec<_>>();
+        assert_eq!(yielded, [*unlocked.hash(), *parent.hash(), *replacement.hash()]);
+    }
+
     /// Reproduces the "Blob Transaction Ordering, Multiple Clients" Hive scenario.
     ///
     /// Sender A contributes 5-blob transactions while sender B contributes 1-blob transactions.
     /// A single payload build should be able to fill the block with 6 blobs total (5+1).
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_transaction_ordering_multiple_clients_shape() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();

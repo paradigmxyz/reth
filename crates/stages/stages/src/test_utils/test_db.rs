@@ -21,7 +21,8 @@ use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_primitives_traits::{Account, SealedBlock, SealedHeader, StorageEntry};
 use reth_provider::{
     providers::{
-        RocksDBProvider, StaticFileProvider, StaticFileProviderRWRefMut, StaticFileWriter,
+        RocksDBProvider, StaticFileProvider, StaticFileProviderBuilder, StaticFileProviderRWRefMut,
+        StaticFileWriter,
     },
     test_utils::MockNodeTypesWithDB,
     DatabaseProviderFactory, EitherWriter, HistoryWriter, ProviderError, ProviderFactory,
@@ -75,6 +76,29 @@ impl TestStageDB {
                 create_test_rw_db_with_path(path),
                 MAINNET.clone(),
                 StaticFileProvider::read_write(static_dir_path).unwrap(),
+                RocksDBProvider::builder(rocksdb_dir_path).with_default_tables().build().unwrap(),
+                OverlayManager::default(),
+                reth_tasks::Runtime::test(),
+            )
+            .expect("failed to create test provider factory"),
+        }
+    }
+
+    /// Creates a [`TestStageDB`] whose static files hold `blocks_per_file` blocks each.
+    pub fn with_blocks_per_file(blocks_per_file: u64) -> Self {
+        let (static_dir, static_dir_path) = create_test_static_files_dir();
+        let (rocksdb_dir, rocksdb_dir_path) = create_test_rocksdb_dir();
+
+        Self {
+            temp_static_files_dir: static_dir,
+            temp_rocksdb_dir: rocksdb_dir,
+            factory: ProviderFactory::new(
+                create_test_rw_db(),
+                MAINNET.clone(),
+                StaticFileProviderBuilder::read_write(static_dir_path)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .unwrap(),
                 RocksDBProvider::builder(rocksdb_dir_path).with_default_tables().build().unwrap(),
                 OverlayManager::default(),
                 reth_tasks::Runtime::test(),

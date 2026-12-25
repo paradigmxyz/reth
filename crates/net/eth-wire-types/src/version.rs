@@ -48,10 +48,10 @@ pub enum EthVersion {
 }
 
 impl EthVersion {
-    /// The latest known eth version
+    /// The latest eth version advertised by default. eth/72 is opt-in.
     pub const LATEST: Self = Self::Eth71;
 
-    /// All known eth versions
+    /// The eth versions advertised by default, newest first. eth/72 is opt-in.
     pub const ALL_VERSIONS: &'static [Self] =
         &[Self::Eth71, Self::Eth70, Self::Eth69, Self::Eth68, Self::Eth67, Self::Eth66];
 
@@ -223,7 +223,7 @@ impl From<EthVersion> for &'static str {
 }
 
 /// `RLPx` `p2p` protocol version
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[add_arbitrary_tests(rlp)]

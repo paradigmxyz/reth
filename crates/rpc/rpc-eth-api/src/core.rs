@@ -5,7 +5,8 @@ use crate::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
     simulate::parse_simulate_payload,
-    BoundedCallMany, BoundedRewardPercentiles, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, BoundedProofTargets, BoundedRewardPercentiles, BoundedStorageKeys,
+    BoundedStorageRequests, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -21,7 +22,7 @@ use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_primitives_traits::TxTy;
 use reth_rpc_convert::RpcTxReq;
-use reth_rpc_eth_types::{EthCapabilities, FillTransaction};
+use reth_rpc_eth_types::{EthApiError, EthCapabilities, FillTransaction};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use std::collections::HashMap;
 use tracing::trace;
@@ -193,7 +194,10 @@ pub trait EthApi<
     ) -> RpcResult<Option<T>>;
 
     /// Returns all transactions in the local pending pool.
-    #[method(name = "pendingTransactions")]
+    ///
+    /// Converting and serializing the whole pending subpool scales with its size, so the call runs
+    /// on the blocking pool instead of an async worker.
+    #[method(name = "pendingTransactions", blocking)]
     fn pending_transactions(&self) -> RpcResult<Vec<T>>;
 
     /// Returns the receipt of a transaction by transaction hash.
@@ -217,7 +221,7 @@ pub trait EthApi<
     #[method(name = "getStorageValues")]
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>>;
 
@@ -284,13 +288,12 @@ pub trait EthApi<
     /// An access list contains all storage slots and addresses touched by the transaction, except
     /// for the sender account and the chain's precompiles.
     ///
-    /// It returns list of addresses and storage keys used by the transaction, plus the gas
-    /// consumed when the access list is added. That is, it gives you the list of addresses and
-    /// storage keys that will be used by that transaction, plus the gas consumed if the access
-    /// list is included. Like `eth_estimateGas`, this is an estimation; the list could change
-    /// when the transaction is actually mined. Adding an accessList to your transaction does
-    /// not necessary result in lower gas usage compared to a transaction without an access
-    /// list.
+    /// Both `gasUsed` and any execution `error` describe the transaction run with the
+    /// returned access list, even if the initial run reverted or ran out of gas. If the
+    /// transaction is invalid with that list, the method returns an RPC error.
+    ///
+    /// The list is an estimate and can change by the time the transaction is mined.
+    /// Including the list can increase gas usage.
     #[method(name = "createAccessList")]
     async fn create_access_list(
         &self,
@@ -415,7 +418,7 @@ pub trait EthApi<
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse>;
 
@@ -423,7 +426,7 @@ pub trait EthApi<
     #[method(name = "getMultiProof")]
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>>;
 
@@ -718,11 +721,11 @@ where
     /// Handler for: `eth_getStorageValues`
     async fn storage_values(
         &self,
-        requests: HashMap<Address, Vec<JsonStorageKey>>,
+        requests: BoundedStorageRequests,
         block_number: Option<BlockId>,
     ) -> RpcResult<HashMap<Address, Vec<B256>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_getStorageValues");
-        Ok(EthState::storage_values(self, requests, block_number).await?)
+        Ok(EthState::storage_values(self, requests.0, block_number).await?)
     }
 
     /// Handler for: `eth_getTransactionCount`
@@ -764,11 +767,12 @@ where
     ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<T::NetworkTypes>>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_simulateV1");
         // Decoding allocates a request per simulated call, so it runs under the same permit as
-        // the simulation.
-        let _permit = self.tracing_task_guard().clone().acquire_owned().await;
+        // the simulation, which moves it into the blocking task.
+        let permit =
+            self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
         let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
         let payload = parse_simulate_payload(payload, max_blocks)?;
-        Ok(EthCall::simulate_v1(self, payload, block_number).await?)
+        Ok(EthCall::simulate_v1_with_permit(self, payload, block_number, permit).await?)
     }
 
     /// Handler for: `eth_call`
@@ -966,21 +970,21 @@ where
     async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<JsonStorageKey>,
+        keys: BoundedStorageKeys,
         block_number: Option<BlockId>,
     ) -> RpcResult<EIP1186AccountProofResponse> {
         trace!(target: "rpc::eth", ?address, ?keys, ?block_number, "Serving eth_getProof");
-        Ok(EthState::get_proof(self, address, keys, block_number)?.await?)
+        Ok(EthState::get_proof(self, address, keys.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getMultiProof`
     async fn get_multi_proof(
         &self,
-        targets: Vec<(Address, Vec<B256>)>,
+        targets: BoundedProofTargets,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<EIP1186AccountProofResponse>> {
         trace!(target: "rpc::eth", ?targets, ?block_number, "Serving eth_getMultiProof");
-        Ok(EthState::get_multi_proof(self, targets, block_number)?.await?)
+        Ok(EthState::get_multi_proof(self, targets.0, block_number)?.await?)
     }
 
     /// Handler for: `eth_getAccountInfo`

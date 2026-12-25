@@ -139,6 +139,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
             last_priority: None,
             skip_blobs: false,
             allow_updates_out_of_order: false,
+            submission_id_offset: 0,
         }
     }
 
@@ -168,7 +169,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
         base_fee_per_blob_gas: u64,
     ) -> BestTransactionsWithFees<T> {
         let mut best = self.best();
-        for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
+        best.submission_id_offset = unlocked.len() as u64;
+        for (submission_id, tx) in (self.submission_id..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
             let priority = self.ordering.priority(&tx.transaction, base_fee);
             let tx_id = *tx.id();
@@ -906,7 +908,7 @@ mod tests {
     use alloy_primitives::Address;
     use std::collections::HashSet;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_basefee() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -924,7 +926,7 @@ mod tests {
         assert!(pool.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_basefee_descendant() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -964,7 +966,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_basefee_tracks_highest_nonce_of_partially_removed_sender() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -993,7 +995,7 @@ mod tests {
         assert_eq!(pool.independent_transactions[&b0.sender_id()].transaction.nonce(), b0.nonce());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_blobfee_tracks_highest_nonce_of_partially_removed_sender() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1017,7 +1019,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn evict_worst() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1040,7 +1042,7 @@ mod tests {
         assert_eq!(removed[0].hash(), t.hash());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn correct_independent_descendants() {
         // this test ensures that we set the right highest nonces set for each sender
         let mut f = MockTransactionFactory::default();
@@ -1088,7 +1090,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_by_sender() {
         // This test ensures that transactions are removed from the pending pool by sender.
         let mut f = MockTransactionFactory::default();
@@ -1173,7 +1175,7 @@ mod tests {
         assert_eq!(pending, expected_pending);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_by_size() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1200,7 +1202,7 @@ mod tests {
         assert_eq!(pool.size(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_skips_local_heads_ranked_below_non_local() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1230,7 +1232,7 @@ mod tests {
         assert_eq!(pool.len(), num_locals + 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_removes_non_local_head_above_local_tx() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1251,7 +1253,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn remove_to_limit_merges_local_and_non_local_heads() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1287,7 +1289,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_follows_updates_of_highest_nonces() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1360,7 +1362,7 @@ mod tests {
         assert_eq!(removed[0].id(), i0.id());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn local_config_change_rebuilds_eviction_order() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1394,7 +1396,7 @@ mod tests {
         assert_eq!(removed[0].id(), local.id());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn built_eviction_order_follows_local_addresses() {
         let mut f = MockTransactionFactory::default();
         let limit = |max_txs| SubPoolLimit { max_txs, max_size: usize::MAX };
@@ -1435,7 +1437,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/12340>
-    #[test]
+    #[reth_concurrency::test]
     fn test_eligible_updates_promoted() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1494,7 +1496,7 @@ mod tests {
         assert!(pool.all().next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_add_remove_transaction() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1512,7 +1514,7 @@ mod tests {
         assert_eq!(pool.len(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_reorder_on_basefee_update() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1539,7 +1541,7 @@ mod tests {
         assert!(!pool.contains(tx1.id()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "transaction already included")]
     fn test_handle_duplicates() {
@@ -1556,7 +1558,7 @@ mod tests {
         pool.add_transaction(tx, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_update_blob_fee() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1577,7 +1579,7 @@ mod tests {
         assert!(!pool.contains(tx1.id()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn removing_the_lowest_nonce_past_a_gap_keeps_the_next_one_independent() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1597,7 +1599,7 @@ mod tests {
         assert_eq!(pool.best().next().map(|tx| *tx.id()), Some(*v2.id()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn update_blob_fee_keeps_transactions_that_satisfy_the_fee() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1614,7 +1616,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn local_senders_tracking() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1663,7 +1665,7 @@ mod tests {
         assert!(pool.get_txs_by_sender(sender_c).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_non_highest_keeps_highest() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1681,7 +1683,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_cascade_removal_recomputes_highest() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());
@@ -1703,7 +1705,7 @@ mod tests {
         pool.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_only_tx_clears_highest() {
         let mut f = MockTransactionFactory::default();
         let mut pool = PendingPool::new(MockOrdering::default());

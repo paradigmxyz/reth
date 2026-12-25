@@ -9,7 +9,6 @@ use evm2::bytecode::Bytecode;
 use reth_db_api::{
     tables,
     transaction::{DbTx, DbTxMut},
-    RawKey, RawTable,
 };
 use reth_storage_api::{DBProvider, MetadataProvider, StateWriter};
 use reth_trie_common::bundle_state::StateChangeset;
@@ -19,14 +18,8 @@ use reth_trie_common::bundle_state::StateChangeset;
 /// Blanket-implemented over the node's writers, so code joins the caller's transaction and commits
 /// with whatever else that transaction carries.
 pub trait SnapBytecodeStore {
-    /// Returns the first `limit` of `hashes` that are not stored yet, so the scan a request costs
-    /// is bounded by what it can ask for.
-    fn missing_code(
-        &self,
-        write: SnapWrite,
-        hashes: &[B256],
-        limit: usize,
-    ) -> Result<Vec<B256>, SnapSyncError>
+    /// Returns those of `hashes` that are not stored yet, in the order given.
+    fn missing_code(&self, write: SnapWrite, hashes: &[B256]) -> Result<Vec<B256>, SnapSyncError>
     where
         Self: DBProvider;
 
@@ -42,23 +35,15 @@ pub trait SnapBytecodeStore {
 }
 
 impl<T: MetadataProvider> SnapBytecodeStore for T {
-    fn missing_code(
-        &self,
-        write: SnapWrite,
-        hashes: &[B256],
-        limit: usize,
-    ) -> Result<Vec<B256>, SnapSyncError>
+    fn missing_code(&self, write: SnapWrite, hashes: &[B256]) -> Result<Vec<B256>, SnapSyncError>
     where
         Self: DBProvider,
     {
         self.authorize_snap_write(write)?;
         let mut missing = Vec::new();
         for hash in hashes {
-            if missing.len() == limit {
-                break
-            }
             // Only presence matters, so stored code is not decoded.
-            if self.tx_ref().get::<RawTable<tables::Bytecodes>>(RawKey::new(*hash))?.is_none() {
+            if !self.tx_ref().contains_key::<tables::Bytecodes>(*hash)? {
                 missing.push(*hash);
             }
         }
@@ -133,7 +118,7 @@ mod tests {
         provider.tx_ref().get::<tables::Bytecodes>(keccak256(code)).unwrap().is_some()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn one_blob_answers_every_account_sharing_its_hash() {
         let shared = code(1);
         let accounts = vec![
@@ -147,7 +132,7 @@ mod tests {
         let referenced =
             verified_range(&accounts, 0..accounts.len(), B256::ZERO, &[]).code_hashes();
 
-        let missing = provider.missing_code(write, &referenced, usize::MAX).unwrap();
+        let missing = provider.missing_code(write, &referenced).unwrap();
 
         assert_eq!(missing, [keccak256(&shared), keccak256(code(2))]);
         assert_eq!(
@@ -155,14 +140,11 @@ mod tests {
             1
         );
         // The shared blob answers both accounts, leaving only the other contract's code.
-        assert_eq!(
-            provider.missing_code(write, &referenced, usize::MAX).unwrap(),
-            [keccak256(code(2))]
-        );
+        assert_eq!(provider.missing_code(write, &referenced).unwrap(), [keccak256(code(2))]);
         assert!(is_stored(&provider, &shared));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_that_does_not_hash_to_its_requested_hash_is_refused() {
         let wanted = code(1);
         let accounts = vec![(key(1), contract(1, &wanted))];
@@ -175,13 +157,13 @@ mod tests {
         assert!(
             matches!(refused, Err(SnapSyncError::CodeMismatch { expected, .. }) if expected == hash)
         );
-        assert_eq!(provider.missing_code(write, &[hash], usize::MAX).unwrap(), [hash]);
+        assert_eq!(provider.missing_code(write, &[hash]).unwrap(), [hash]);
         assert!(!is_stored(&provider, &wanted));
     }
 
     // A delegation is exactly 23 bytes, but EIP-3541 only bars the prefix from London onwards, so
     // an older account can reference shorter code that starts with it.
-    #[test]
+    #[reth_concurrency::test]
     fn delegation_shaped_code_that_predates_eip_3541_is_kept_as_legacy_code() {
         let historical = bytes!("ef0100");
         let accounts = vec![(key(1), contract(1, &historical))];
@@ -193,10 +175,10 @@ mod tests {
 
         let stored = provider.tx_ref().get::<tables::Bytecodes>(hash).unwrap().unwrap();
         assert_eq!(stored.original_bytes(), historical);
-        assert!(provider.missing_code(write, &[hash], usize::MAX).unwrap().is_empty());
+        assert!(provider.missing_code(write, &[hash]).unwrap().is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn code_is_refused_once_the_attempt_no_longer_owns_the_state() {
         let wanted = code(1);
         let accounts = vec![(key(1), contract(1, &wanted))];
@@ -208,7 +190,7 @@ mod tests {
 
         assert!(matches!(refused, Err(SnapSyncError::StaleWrite { .. })));
         assert!(matches!(
-            provider.missing_code(write, &[keccak256(&wanted)], usize::MAX),
+            provider.missing_code(write, &[keccak256(&wanted)]),
             Err(SnapSyncError::StaleWrite { .. })
         ));
         assert!(!is_stored(&provider, &wanted));

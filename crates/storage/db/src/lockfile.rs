@@ -8,7 +8,7 @@ use std::{
     process,
     sync::{Arc, OnceLock},
 };
-use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+use sysinfo::{ProcessRefreshKind, System};
 
 /// File lock name.
 const LOCKFILE_NAME: &str = "lock";
@@ -129,7 +129,7 @@ impl ProcessUID {
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[pid2]),
             true,
-            ProcessRefreshKind::nothing(),
+            ProcessRefreshKind::nothing().without_tasks(),
         );
         system.process(pid2).map(|process| Self { pid, start_time: process.start_time() })
     }
@@ -158,11 +158,7 @@ impl ProcessUID {
 
     /// Whether a process with this `pid` and `start_time` exists.
     fn is_active(&self) -> bool {
-        System::new_with_specifics(
-            RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
-        )
-        .process(self.pid.into())
-        .is_some_and(|p| p.start_time() == self.start_time)
+        Self::new(self.pid).is_some_and(|p| p.start_time == self.start_time)
     }
 
     /// Writes `pid` and `start_time` to a file.

@@ -11,17 +11,14 @@ use metrics::Metrics;
 mod error;
 pub use error::{WalError, WalResult};
 
-use std::{
-    path::Path,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc,
-    },
-};
+use std::{path::Path, sync::Arc};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use parking_lot::{RwLock, RwLockReadGuard};
+use reth_concurrency::sync::{
+    atomic::{AtomicU32, Ordering},
+    parking_lot::{RwLock, RwLockReadGuard},
+};
 use reth_exex_types::ExExNotification;
 use tracing::{debug, instrument};
 
@@ -283,7 +280,7 @@ mod tests {
             .collect()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_wal() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -542,7 +539,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_finalize_with_sparse_file_ids() -> eyre::Result<()> {
         let mut rng = generators::rng();
 

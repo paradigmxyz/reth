@@ -24,7 +24,7 @@ use std::{
 };
 use tracing::trace;
 
-// Blocks of a finished range download, or the header that proved its start number wrong.
+// Blocks of a finished range download, or the header that proved the requested branch invalid.
 type BlockRangeResult<B> =
     Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
 
@@ -54,7 +54,7 @@ pub enum DownloadAction {
 pub enum DownloadOutcome<B: Block> {
     /// Downloaded blocks with optional block access list data.
     Blocks(Vec<SealedBlockWithAccessList<B>>),
-    /// A range download ended because its start header is not at the requested block number.
+    /// A range download ended because a header it requested by hash is at the wrong block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
     /// New download started.
     NewDownloadStarted {
@@ -486,7 +486,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_range_request() {
         const TOTAL_BLOCKS: usize = 10;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);
@@ -528,7 +528,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_deduplicates_range_requests() {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
         let start = client.highest_block().unwrap().num_hash();
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(block_downloader.inflight_block_range_requests.len(), 4);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_set_request() {
         const TOTAL_BLOCKS: usize = 2;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);
@@ -588,7 +588,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_range_request_with_access_lists() {
         const TOTAL_BLOCKS: usize = 4;
         let chain_spec = Arc::new(
@@ -649,7 +649,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_clear_request() {
         const TOTAL_BLOCKS: usize = 10;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);
@@ -688,7 +688,8 @@ mod tests {
         assert_eq!(block_downloader.inflight_full_block_requests.len(), 0);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn block_downloader_range_request_start_number_mismatch() {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
         let tip = client.highest_block().expect("there should be blocks here");
@@ -711,7 +712,8 @@ mod tests {
         assert!(block_downloader.inflight_block_range_requests.is_empty());
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn block_downloader_single_block_range_request() {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
         let tip = client.highest_block().expect("there should be blocks here");

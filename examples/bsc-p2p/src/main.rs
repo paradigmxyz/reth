@@ -37,7 +37,7 @@ mod chainspec;
 mod handshake;
 mod upgrade_status;
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() {
     let _ = RethTracer::new()
         .with_stdout(LayerInfo::new(
@@ -73,7 +73,7 @@ async fn main() {
     let net_handle = net_manager.handle().clone();
     let mut events = net_handle.event_listener();
 
-    tokio::spawn(net_manager);
+    reth_concurrency::_async::spawn(net_manager);
 
     while let Some(evt) = events.next().await {
         match evt {

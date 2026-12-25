@@ -49,7 +49,7 @@ const CALL_METHODS: [CallMethod; 9] = [
 const SHAPES: [Shape; 4] =
     [Shape::ExplicitGas, Shape::BlockGasLimit, Shape::GasPriceWithOverrides, Shape::GasPrice];
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rpc_methods_respect_gas_cap() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -147,6 +147,39 @@ async fn rpc_methods_respect_gas_cap() -> eyre::Result<()> {
     observed.push(("debug_intermediateRoots bad block".to_owned(), outcome));
 
     similar_asserts::assert_eq!(observed, expected_outcomes());
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn call_bundle_preserves_block_gas_limit() -> eyre::Result<()> {
+    let (node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_gas_cap = 100_000;
+            rpc
+        })
+        .build_single()
+        .await?;
+    let client = node.rpc_client().expect("node serves HTTP");
+    let mut account = wallet.account(0).with_gas_limit(80_000);
+    // Init code that returns GASLIMIT as a 32-byte word.
+    let code = bytes!("455f5260205ff3");
+    let tx = account.deploy(code.clone()).await;
+    let mut bundle = json!({"txs": [tx], "blockNumber": 1, "stateBlockNumber": "latest"});
+    let parent_limit = node.inner.chain_spec().genesis_header().gas_limit;
+    let mut overridden = bundle.clone();
+    overridden["gasLimit"] = json!(90_000);
+    for (request, expected) in [(&bundle, parent_limit), (&overridden, 90_000)] {
+        let response = client.request::<_, Value>("eth_callBundle", (request,)).await?;
+        assert_eq!(response["results"][0]["value"], format!("0x{expected:064x}"));
+    }
+
+    // Each transaction fits the RPC gas cap on its own.
+    bundle["txs"] = json!([tx, account.deploy(code).await]);
+    let error = client.request::<_, Value>("eth_callBundle", (bundle,)).await.unwrap_err();
+    assert_eq!(
+        rejected(error)?,
+        Outcome::Rejected("bundle gas exceeds the block gas limit of 100000".into())
+    );
     Ok(())
 }
 
@@ -463,7 +496,7 @@ fn expected_outcomes() -> Vec<(String, Outcome)> {
         ("trace_rawTransaction", Outcome::Rejected("intrinsic gas too high".to_owned())),
         (
             "eth_callBundle gasLimit=None",
-            Outcome::Rejected("bundle gas exceeds the block gas limit of 50000000".to_owned()),
+            Outcome::Rejected("bundle gas exceeds the block gas limit of 30000000".to_owned()),
         ),
         (
             "eth_callBundle gasLimit=Some(1099511627776)",

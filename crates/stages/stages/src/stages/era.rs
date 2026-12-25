@@ -355,7 +355,7 @@ mod tests {
     use std::{fs::File, path::PathBuf};
     use test_runner::EraTestRunner;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_era_range_ends_below_target() {
         let era_cap = 2;
         let target = 20000;
@@ -442,7 +442,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn convert_decodes_ere_files() {
         let mut rng = generators::rng();
         let blocks = random_block_range(

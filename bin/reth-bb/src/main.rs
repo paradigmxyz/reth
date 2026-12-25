@@ -222,6 +222,14 @@ where
 // ---------------------------------------------------------------------------
 
 fn main() {
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
+
+    reth_concurrency::Runtime::new().run(run);
+}
+
+fn run() {
     #[cfg(feature = "jit")]
     match reth_node_ethereum::node::maybe_run_jit_helper() {
         Ok(std::ops::ControlFlow::Break(())) => return,
