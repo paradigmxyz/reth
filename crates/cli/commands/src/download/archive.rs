@@ -35,16 +35,25 @@ const DOWNLOAD_CACHE_DIR: &str = ".download-cache";
 const EXTRACTION_READ_BUFFER_SIZE: usize = 1 << 20;
 
 /// Runs all planned modular archive downloads for one command invocation.
+///
+/// When `resumable` is true, archives download to the cache directory first. Otherwise they
+/// stream directly into the extractor.
 pub(crate) async fn run_modular_downloads(
     planned_downloads: CheckedDownloads,
     target_dir: &Path,
     static_files_dir: Option<&Path>,
+    resumable: bool,
     download_concurrency: usize,
     cancel_token: CancellationToken,
     retry_backoff: Option<Duration>,
 ) -> Result<()> {
-    let download_cache_dir = target_dir.join(DOWNLOAD_CACHE_DIR);
-    fs::create_dir_all(&download_cache_dir)?;
+    let download_cache_dir = if resumable {
+        let dir = target_dir.join(DOWNLOAD_CACHE_DIR);
+        fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
 
     let shared = SharedProgress::new(
         planned_downloads.total_download_size,
@@ -61,7 +70,7 @@ pub(crate) async fn run_modular_downloads(
     let ctx = ArchiveProcessContext::new(
         target_dir.to_path_buf(),
         static_files_dir.map(Path::to_path_buf),
-        Some(download_cache_dir),
+        download_cache_dir,
         session,
     );
 
