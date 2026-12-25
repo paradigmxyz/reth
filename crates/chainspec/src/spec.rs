@@ -889,10 +889,7 @@ impl From<Genesis> for ChainSpec {
                 // constants of the chains in `from_chain_id` first, so that only their own genesis
                 // loads the spec.
                 let known = match NamedChain::try_from(genesis.config.chain_id) {
-                    Ok(C::Mainnet) => Some((
-                        ChainHardforks::from(EthereumHardfork::mainnet()),
-                        MAINNET_GENESIS_HASH,
-                    )),
+                    Ok(C::Mainnet) => Some((mainnet_hardforks, MAINNET_GENESIS_HASH)),
                     Ok(C::Sepolia) => {
                         Some((EthereumHardfork::sepolia().into(), SEPOLIA_GENESIS_HASH))
                     }
@@ -900,7 +897,8 @@ impl From<Genesis> for ChainSpec {
                         Some((EthereumHardfork::holesky().into(), HOLESKY_GENESIS_HASH))
                     }
                     Ok(C::Hoodi) => Some((EthereumHardfork::hoodi().into(), HOODI_GENESIS_HASH)),
-                    // Only the spec knows the dev genesis hash. Load it if the rest matches.
+                    // Alloy's `DEV_GENESIS_HASH` is outdated, so only the spec knows the dev
+                    // genesis hash. Load it if the rest matches.
                     Ok(C::Dev) if ttd.is_zero() && fork_block.is_none() => {
                         Some((DEV_HARDFORKS.clone(), DEV.genesis_hash()))
                     }
@@ -2559,6 +2557,7 @@ Post-merge hard forks (timestamp based):
             b256!("0x1fc027d65f820d3eef441ebeec139ebe09e471cf98516dce7b5643ccb27f418c");
         let hash = chainspec.genesis_hash();
         assert_eq!(hash, expected_hash);
+        assert_eq!(chainspec.paris_block_and_final_difficulty, None);
     }
 
     #[test]
