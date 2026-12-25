@@ -2018,7 +2018,10 @@ where
                 this.import_next_nonce_gapped(*hash, None);
             }
             maybe_more_pending_txns |= this.pool_imports.len() > imports;
-            this.on_new_pending_transactions(new_txs);
+            duration_metered_exec!(
+                this.on_new_pending_transactions(new_txs),
+                poll_durations.acc_imported_txns
+            );
         }
 
         // Dispatch only below the soft import limit. Each request is capped independently;
@@ -2772,6 +2775,7 @@ mod tests {
     use alloy_primitives::{address, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
     use futures::{task::noop_waker_ref, FutureExt};
+    use metrics::{atomics::AtomicU64, Gauge};
     use reth_chainspec::MIN_TRANSACTION_GAS;
     use reth_concurrency::sync::time::Instant;
     use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
@@ -4862,5 +4866,27 @@ mod tests {
             }))
             .unwrap();
         poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
+    }
+
+    #[reth_concurrency::test]
+    async fn time_spent_propagating_is_recorded() {
+        let validator = OkValidator::default().set_propagate_transactions(true);
+        let (mut tx_manager, _network) = new_eth_tx_manager(validator).await;
+        let recorded = Arc::new(AtomicU64::new(0));
+        tx_manager.metrics.acc_duration_poll_imported_transactions =
+            Gauge::from_arc(recorded.clone());
+        let peer_id = PeerId::random();
+        let (peer, _requests) = new_mock_session(peer_id, EthVersion::Eth68);
+        tx_manager.peers.insert(peer_id, peer);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(tx_manager.poll_unpin(&mut cx).is_pending());
+        assert_eq!(f64::from_bits(recorded.load(Ordering::Relaxed)), 0.0);
+
+        let tx = gen_eip1559_pooled_with_nonce(&mut TransactionGenerator::new(rand::rng()), 0);
+        let hash = *tx.hash();
+        tx_manager.pool.add_external_transaction(tx).await.unwrap();
+        assert!(tx_manager.poll_unpin(&mut cx).is_pending());
+        assert!(tx_manager.peers[&peer_id].seen_transactions.contains(&hash));
+        assert!(f64::from_bits(recorded.load(Ordering::Relaxed)) > 0.0);
     }
 }

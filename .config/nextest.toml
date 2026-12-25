@@ -304,7 +304,8 @@ not (
     test(=transactions::tests::test_relaxed_filter_ignores_unknown_tx_types) or
     test(=transactions::tests::test_session_closed_cleans_transaction_peer_state) or
     test(=transactions::tests::test_truncated_hash_announcement_not_marked_seen) or
-    test(=transactions::tests::test_tx_broadcasts_through_two_syncs)
+    test(=transactions::tests::test_tx_broadcasts_through_two_syncs) or
+    test(=transactions::tests::time_spent_propagating_is_recorded)
   )) or
   (binary_id(=reth-network-peers) and (
     test(=trusted_peer::tests::test_resolve_dns_node_record)
