@@ -13,7 +13,7 @@ use aes::{
     cipher::{BlockCipherEncrypt, KeyInit},
     Aes256Enc,
 };
-use alloy_primitives::{Keccak256, B128, B256};
+use alloy_primitives::{Keccak256, B128, B256, KECCAK256_EMPTY};
 
 /// [`Ethereum MAC`](https://github.com/ethereum/devp2p/blob/master/rlpx.md#mac) state.
 ///
@@ -30,40 +30,85 @@ pub struct MAC {
     /// once here instead of on every header/body update.
     aes: Aes256Enc,
     hasher: Keccak256,
+    /// First 128 bits of the current keccak256 hash.
+    ///
+    /// Kept because the tag of a frame's body is also an input of the next frame's header tag.
+    digest: B128,
 }
 
 impl MAC {
     /// Initialize the MAC with the given secret
     pub fn new(secret: B256) -> Self {
-        Self { aes: Aes256Enc::new((&secret.0).into()), hasher: Keccak256::new() }
+        Self {
+            aes: Aes256Enc::new((&secret.0).into()),
+            hasher: Keccak256::new(),
+            digest: B128::from_slice(&KECCAK256_EMPTY[..16]),
+        }
     }
 
     /// Update the internal keccak256 hasher with the given data
     pub fn update(&mut self, data: &[u8]) {
-        self.hasher.update(data)
+        self.hasher.update(data);
+        self.digest = B128::from_slice(&self.hasher.clone().finalize()[..16]);
     }
 
     /// Accumulate the given header bytes into the MAC's internal state.
     pub fn update_header(&mut self, data: &[u8; 16]) {
-        let mut encrypted = self.digest();
+        let mut encrypted = self.digest;
 
         self.aes.encrypt_block((&mut encrypted.0).into());
-        self.hasher.update(encrypted ^ B128::from(data));
+        self.update((encrypted ^ B128::from(data)).as_slice());
     }
 
     /// Accumulate the given message body into the MAC's internal state.
     pub fn update_body(&mut self, data: &[u8]) {
-        self.hasher.update(data);
-        let prev = self.digest();
+        self.update(data);
+        let prev = self.digest;
         let mut encrypted = prev;
 
         self.aes.encrypt_block((&mut encrypted.0).into());
-        self.hasher.update(encrypted ^ prev);
+        self.update((encrypted ^ prev).as_slice());
     }
 
-    /// Produce a digest by finalizing the internal keccak256 hasher and returning the first 128
-    /// bits.
-    pub fn digest(&self) -> B128 {
-        B128::from_slice(&self.hasher.clone().finalize()[..16])
+    /// Returns the first 128 bits of the keccak256 hash over all data so far.
+    pub const fn digest(&self) -> B128 {
+        self.digest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::keccak256;
+
+    #[test]
+    fn frame_tags_match_spec() {
+        let secret = B256::repeat_byte(1);
+        let aes = Aes256Enc::new((&secret.0).into());
+        let digest = |hashed: &[u8]| B128::from_slice(&keccak256(hashed)[..16]);
+        let encrypt = |mut block: B128| {
+            aes.encrypt_block((&mut block.0).into());
+            block
+        };
+
+        let mut mac = MAC::new(secret);
+        let mut hashed = Vec::new();
+        assert_eq!(mac.digest(), digest(&hashed));
+        mac.update(b"init");
+        hashed.extend(b"init");
+        for byte in 2..5 {
+            let header = [byte; 16];
+            let seed = encrypt(digest(&hashed)) ^ B128::from(header);
+            hashed.extend(seed);
+            mac.update_header(&header);
+            assert_eq!(mac.digest(), digest(&hashed));
+
+            let body = [byte; 32];
+            hashed.extend(body);
+            let seed = encrypt(digest(&hashed)) ^ digest(&hashed);
+            hashed.extend(seed);
+            mac.update_body(&body);
+            assert_eq!(mac.digest(), digest(&hashed));
+        }
     }
 }
