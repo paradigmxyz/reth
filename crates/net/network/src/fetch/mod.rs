@@ -278,11 +278,11 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             // instead of waiting for future peer churn.
             if self.should_fail_fast(&request) {
                 request.send_err_response(RequestError::UnsupportedCapability);
-            } else {
-                // no peer matches this request's requirements; requeue at the back so other
-                // queued requests get a chance on the next poll instead of head-of-line blocking.
-                self.queued_requests.push_back(request);
+                return PollAction::RequestFailed
             }
+            // no peer matches this request's requirements; requeue at the back so other
+            // queued requests get a chance on the next poll instead of head-of-line blocking.
+            self.queued_requests.push_back(request);
             return PollAction::NoPeersAvailable
         };
 
@@ -295,8 +295,11 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<FetchAction> {
         // drain buffered actions first
         loop {
-            if let PollAction::Ready(action) = self.poll_action() {
-                return Poll::Ready(action)
+            match self.poll_action() {
+                PollAction::Ready(action) => return Poll::Ready(action),
+                // Connected peers may still serve the next one.
+                PollAction::RequestFailed => continue,
+                PollAction::NoRequests | PollAction::NoPeersAvailable => {}
             }
             let mut received = false;
 
@@ -670,6 +673,8 @@ enum PollAction {
     Ready(FetchAction),
     NoRequests,
     NoPeersAvailable,
+    /// A queued request failed, because no connected peer can serve it anymore.
+    RequestFailed,
 }
 
 /// Everything [`StateFetcher::new_active_peer`] needs to register a newly connected peer.
@@ -2927,6 +2932,22 @@ mod tests {
         assert_eq!(poll_snap_request(&mut fetcher), Some((second, message)));
         fetcher.on_session_closed(&second);
         assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::ConnectionDropped);
+    }
+
+    #[reth_concurrency::test]
+    async fn failed_snap_requests_do_not_hold_up_those_behind() {
+        let (mut fetcher, [idle, busy]) = fetcher_with_snap_peers();
+        fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetBlockBodies;
+        let (message, mut rx) = request_byte_code(&fetcher);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((idle, message)));
+        assert_eq!(fetcher.on_snap_response(idle, Ok(byte_codes(1, 0, 0).1)), None);
+        let (next, _next_rx) = request_byte_code(&fetcher);
+        assert_eq!(poll_snap_request(&mut fetcher), None);
+
+        // Both waited for the busy peer, but the idle one may have what the second one asks for.
+        fetcher.on_session_closed(&busy);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((idle, next)));
+        assert_eq!(rx.try_recv().unwrap().unwrap().split(), (idle, byte_codes(1, 0, 0).1));
     }
 
     #[reth_concurrency::test]
