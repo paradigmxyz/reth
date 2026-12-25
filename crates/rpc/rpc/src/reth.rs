@@ -368,8 +368,46 @@ async fn finalized_chain_notifications<N>(
 
     loop {
         reth_concurrency::_async::select! {
+            // A pending finalized block is handled before a pending commit. A commit into a full
+            // buffer then cannot drop a notification that this finalized block covers.
+            biased;
             _ = sink.closed() => {
                 break
+            }
+            maybe_finalized = finalized_stream.next() => {
+                let Some(finalized_header) = maybe_finalized else { break };
+                let finalized_num = finalized_header.number();
+
+                let mut committed = Vec::new();
+                buffered.retain(|n| {
+                    if *n.committed().range().end() <= finalized_num {
+                        committed.push(n.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                if committed.is_empty() {
+                    continue;
+                }
+
+                committed.sort_by_key(|n| *n.committed().range().start());
+
+                let msg = match SubscriptionMessage::new(
+                    sink.method_name(),
+                    sink.subscription_id(),
+                    &committed,
+                ) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
+                        break
+                    }
+                };
+                if sink.send(msg).await.is_err() {
+                    break;
+                }
             }
             maybe_canon = canon_stream.next() => {
                 let Some(notification) = maybe_canon else { break };
@@ -413,41 +451,6 @@ async fn finalized_chain_notifications<N>(
                         blocks = ?dropped.committed().range(),
                         "Dropped the oldest buffered chain notification before it was finalized"
                     );
-                }
-            }
-            maybe_finalized = finalized_stream.next() => {
-                let Some(finalized_header) = maybe_finalized else { break };
-                let finalized_num = finalized_header.number();
-
-                let mut committed = Vec::new();
-                buffered.retain(|n| {
-                    if *n.committed().range().end() <= finalized_num {
-                        committed.push(n.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                if committed.is_empty() {
-                    continue;
-                }
-
-                committed.sort_by_key(|n| *n.committed().range().start());
-
-                let msg = match SubscriptionMessage::new(
-                    sink.method_name(),
-                    sink.subscription_id(),
-                    &committed,
-                ) {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
-                        break
-                    }
-                };
-                if sink.send(msg).await.is_err() {
-                    break;
                 }
             }
         }
@@ -696,7 +699,7 @@ mod tests {
         let (_, mut notifications) =
             module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 1).await.unwrap();
 
-        let headers = (1..=UNFINALIZED as u64)
+        let headers = (1..=UNFINALIZED as u64 + 1)
             .map(|number| Header { number, ..Default::default() })
             .collect::<Vec<_>>();
         let chains = headers
@@ -710,7 +713,8 @@ mod tests {
                 ))
             })
             .collect::<Vec<_>>();
-        for chain in &chains {
+        let (next_chain, chains) = chains.split_last().unwrap();
+        for chain in chains {
             canon_tx.send(CanonStateNotification::Commit { new: chain.clone() }).unwrap();
         }
         while !canon_tx.is_empty() {
@@ -721,8 +725,11 @@ mod tests {
         let buffered = chains.iter().filter(|chain| Arc::strong_count(chain) > 1).count();
         assert_eq!(buffered, MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS);
 
-        // Finality emits the newest chains in order, without the dropped oldest ones.
-        finalized_tx.send(headers.last().cloned().map(SealedHeader::seal_slow)).unwrap();
+        // Finality emits the newest chains in order, without the dropped oldest ones. A commit
+        // that is pending together with the finalized block does not drop one more chain.
+        let finalized = headers[UNFINALIZED - 1].clone();
+        finalized_tx.send(Some(SealedHeader::seal_slow(finalized))).unwrap();
+        canon_tx.send(CanonStateNotification::Commit { new: next_chain.clone() }).unwrap();
         let notification =
             serde_json::from_str::<serde_json::Value>(&notifications.recv().await.unwrap())
                 .unwrap();
