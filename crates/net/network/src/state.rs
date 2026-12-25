@@ -79,6 +79,10 @@ impl Deref for BlockNumReader {
 pub struct NetworkState<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// All active peers and their state.
     active_peers: HashMap<PeerId, ActivePeer<N>, FbBuildHasher<64>>,
+    /// The response receivers for currently active requests, at most one per active peer.
+    ///
+    /// Separate from the active peers, because most of them have no request in flight.
+    pending_responses: HashMap<PeerId, PeerResponse<N>, FbBuildHasher<64>>,
     /// Manages connections to peers.
     peers_manager: PeersManager,
     /// Buffered messages until polled.
@@ -109,6 +113,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         let state_fetcher = StateFetcher::new(peers_manager.handle(), num_active_peers);
         Self {
             active_peers: Default::default(),
+            pending_responses: Default::default(),
             peers_manager,
             queued_messages: Default::default(),
             client,
@@ -181,7 +186,6 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                 best_hash: status.blockhash,
                 version,
                 request_tx,
-                pending_response: None,
                 blocks: LruCache::new(PEER_BLOCK_CACHE_LIMIT),
             },
         );
@@ -192,6 +196,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     /// This will remove the peer from the available set of peers and close all inflight requests.
     pub(crate) fn on_session_closed(&mut self, peer: PeerId) {
         self.active_peers.remove(&peer);
+        self.pending_responses.remove(&peer);
         self.state_fetcher.on_session_closed(&peer);
     }
 
@@ -403,7 +408,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     /// Caution: this will replace an already pending response. It's the responsibility of the
     /// caller to select the peer.
     fn handle_block_request(&mut self, peer_id: PeerId, request: BlockRequest) {
-        if let Some(ref mut peer) = self.active_peers.get_mut(&peer_id) {
+        if let Some(peer) = self.active_peers.get(&peer_id) {
             let (request, response) = match request {
                 BlockRequest::GetBlockHeaders(request) => {
                     let (response, rx) = oneshot::channel();
@@ -460,7 +465,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             {
                 request.send_err_response(RequestError::ConnectionDropped);
             }
-            peer.pending_response = Some(response);
+            self.pending_responses.insert(peer_id, response);
         }
     }
 
@@ -556,34 +561,27 @@ impl<N: NetworkPrimitives> NetworkState<N> {
                 let mut closed_sessions = Vec::new();
                 let mut received_responses = Vec::new();
 
-                // poll all connected peers for responses
-                for (id, peer) in &mut self.active_peers {
-                    let Some(mut response) = peer.pending_response.take() else { continue };
-                    match response.poll(cx) {
-                        Poll::Ready(res) => {
-                            // check if the error is due to a closed channel to the session
-                            if res.err().is_some_and(|err| err.is_channel_closed()) {
-                                debug!(
-                                    target: "net",
-                                    ?id,
-                                    "Request canceled, response channel from session closed."
-                                );
-                                // if the channel is closed, this means the peer session is also
-                                // closed, in which case we can invoke the
-                                // [Self::on_closed_session]
-                                // immediately, preventing followup requests and propagate the
-                                // connection dropped error
-                                closed_sessions.push(*id);
-                            } else {
-                                received_responses.push((*id, res));
-                            }
-                        }
-                        Poll::Pending => {
-                            // not ready yet, store again.
-                            peer.pending_response = Some(response);
-                        }
-                    };
-                }
+                // poll all pending responses and keep those that aren't ready yet
+                self.pending_responses.retain(|id, response| {
+                    let Poll::Ready(res) = response.poll(cx) else { return true };
+                    // check if the error is due to a closed channel to the session
+                    if res.err().is_some_and(|err| err.is_channel_closed()) {
+                        debug!(
+                            target: "net",
+                            ?id,
+                            "Request canceled, response channel from session closed."
+                        );
+                        // if the channel is closed, this means the peer session is also
+                        // closed, in which case we can invoke the
+                        // [Self::on_closed_session]
+                        // immediately, preventing followup requests and propagate the
+                        // connection dropped error
+                        closed_sessions.push(*id);
+                    } else {
+                        received_responses.push((*id, res));
+                    }
+                    false
+                });
 
                 responded |= !closed_sessions.is_empty() || !received_responses.is_empty();
 
@@ -626,8 +624,6 @@ pub(crate) struct ActivePeer<N: NetworkPrimitives> {
     pub(crate) version: EthVersion,
     /// A communication channel directly to the session task.
     pub(crate) request_tx: PeerRequestSender<PeerRequest<N>>,
-    /// The response receiver for a currently active request to that peer.
-    pub(crate) pending_response: Option<PeerResponse<N>>,
     /// Blocks we know the peer has.
     pub(crate) blocks: LruCache<B256>,
 }
@@ -733,6 +729,7 @@ mod tests {
         let handle = peers.handle();
         NetworkState {
             active_peers: Default::default(),
+            pending_responses: Default::default(),
             peers_manager: Default::default(),
             queued_messages: Default::default(),
             client: BlockNumReader(Box::new(NoopProvider::default())),
@@ -896,5 +893,39 @@ mod tests {
 
         // No better peer is left, so the one that failed first is asked again.
         assert!(matches!(sessions[0].try_recv(), Ok(PeerRequest::GetSnap { .. })));
+    }
+
+    // The response channel of a closed session must not end the peer's next session.
+    #[reth_concurrency::test]
+    async fn a_reconnected_peer_outlives_the_request_of_its_closed_session() {
+        let mut state = state();
+        let client = state.fetch_client();
+        let peer = PeerId::random();
+        let activate = |state: &mut NetworkState<_>| {
+            let (tx, session) = mpsc::channel(1);
+            state.on_session_activated(SessionActivation {
+                peer,
+                capabilities: capabilities(),
+                version: EthVersion::Eth67,
+                status: Arc::default(),
+                request_tx: PeerRequestSender::new(peer, tx),
+                timeout: Arc::new(AtomicU64::new(1)),
+                range_info: None,
+                supports_snap: false,
+            });
+            session
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        let mut closed = activate(&mut state);
+        let _response = client.get_block_bodies(vec![B256::ZERO]);
+        assert!(state.poll(&mut cx).is_pending());
+        let request = closed.try_recv().unwrap();
+        state.on_session_closed(peer);
+
+        let _session = activate(&mut state);
+        drop(request);
+        assert!(state.poll(&mut cx).is_pending());
+        assert!(state.active_peers.contains_key(&peer));
     }
 }
