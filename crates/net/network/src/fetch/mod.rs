@@ -3350,6 +3350,9 @@ mod tests {
                 Some(expected)
             );
 
+            // Short pages come faster than full ones, which would then look overdue.
+            assert_eq!(fetcher.snap_requests.reply_time.is_none(), yields);
+
             // It has the state, so requests don't wait for the other peer once that one is busy.
             fetcher.peers.get_mut(&other).unwrap().state = PeerState::GetSnap;
             let (message, _rx) = request_byte_code(&fetcher);
