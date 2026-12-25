@@ -43,13 +43,6 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// `eth_estimateGas` and the `eth_getLogs` queries that read from the provider.
     fn blocking_io_task_guard(&self) -> &Arc<Semaphore>;
 
-    /// Returns the total number of permits of the blocking IO request semaphore.
-    ///
-    /// This is the configured size of the semaphore, not the number of permits that are free at
-    /// the time of the call. [`acquire_weighted_blocking_io`](Self::acquire_weighted_blocking_io)
-    /// divides it by the weight of a request.
-    fn max_blocking_io_requests(&self) -> usize;
-
     /// Acquires a permit from the tracing task semaphore.
     ///
     /// This should be used for __CPU heavy__ operations like `debug_traceTransaction`,
@@ -116,9 +109,13 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// For example, if the semaphore has 256 total permits and `weight=10`, then at most 10
     /// concurrent requests of this type are allowed.
     ///
+    /// `total_permits` is the size that the semaphore was built with, not the number of permits
+    /// that are free at the time of the call. A request never takes more than this number.
+    ///
     /// The permits acquired per request is calculated as `total_permits / weight`, with an
-    /// adjustment: if this result is even, we add 1 to ensure that `weight - 1` permits are
-    /// always available for other tasks, preventing complete semaphore exhaustion.
+    /// adjustment: if `total_permits` is a multiple of `weight`, we add 1 to ensure that
+    /// `weight - 1` permits are always available for other tasks, preventing complete semaphore
+    /// exhaustion.
     ///
     /// This should be used to explicitly limit concurrent requests based on their expected
     /// resource consumption:
@@ -133,7 +130,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// ```ignore
     /// // For a heavy request, use higher weight to limit concurrency
     /// let weight = 20; // Allow at most 20 concurrent requests of this type
-    /// let _permit = self.acquire_weighted_blocking_io(weight).await?;
+    /// let _permit = self.acquire_weighted_blocking_io(weight, max_blocking_io_requests).await?;
     /// ```
     ///
     /// This helps prevent resource exhaustion from concurrent expensive operations while allowing
@@ -143,8 +140,9 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     fn acquire_weighted_blocking_io(
         &self,
         weight: u32,
+        total_permits: usize,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
-        let total_permits = self.max_blocking_io_requests().max(1) as u32;
+        let total_permits = u32::try_from(total_permits).unwrap_or(u32::MAX).max(1);
         let weight = weight.max(1);
         let mut permits_to_acquire = (total_permits / weight).max(1);
 
@@ -152,8 +150,12 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         // concurrent requests are running, at least `weight - 1` permits remain available
         // for other tasks
         if total_permits.is_multiple_of(weight) {
-            permits_to_acquire += 1;
+            permits_to_acquire = permits_to_acquire.saturating_add(1);
         }
+
+        // A request for more permits than the semaphore holds never resolves, and every later
+        // request waits behind it.
+        let permits_to_acquire = permits_to_acquire.min(total_permits);
 
         self.blocking_io_task_guard().clone().acquire_many_owned(permits_to_acquire)
     }

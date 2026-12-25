@@ -210,11 +210,6 @@ where
     fn blocking_io_task_guard(&self) -> &std::sync::Arc<tokio::sync::Semaphore> {
         self.inner.blocking_io_request_semaphore()
     }
-
-    #[inline]
-    fn max_blocking_io_requests(&self) -> usize {
-        self.inner.max_blocking_io_requests()
-    }
 }
 
 /// Container type `EthApi`
@@ -533,12 +528,6 @@ where
     #[inline]
     pub const fn blocking_io_request_semaphore(&self) -> &Arc<Semaphore> {
         &self.blocking_io_request_semaphore
-    }
-
-    /// Returns the total number of permits of the blocking IO request semaphore.
-    #[inline]
-    pub const fn max_blocking_io_requests(&self) -> usize {
-        self.settings.max_blocking_io_requests
     }
 
     /// Returns whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format.
@@ -3108,11 +3097,18 @@ mod tests {
         .max_blocking_io_requests(16)
         .build();
 
-        let idle = api.acquire_weighted_blocking_io(4).await.unwrap().num_permits();
+        let idle = api.acquire_weighted_blocking_io(4, 16).await.unwrap().num_permits();
         assert_eq!(idle, 5);
 
+        // A weight of 0 or 1 takes every permit, and does not ask for more than exist.
+        for weight in [0, 1] {
+            let all =
+                futures::FutureExt::now_or_never(api.acquire_weighted_blocking_io(weight, 16));
+            assert_eq!(all.unwrap().unwrap().num_permits(), 16);
+        }
+
         let _held = api.acquire_many_owned_blocking_io(8).await.unwrap();
-        let loaded = api.acquire_weighted_blocking_io(4).await.unwrap();
+        let loaded = api.acquire_weighted_blocking_io(4, 16).await.unwrap();
         assert_eq!(loaded.num_permits(), idle);
     }
 }

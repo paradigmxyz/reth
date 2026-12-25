@@ -371,10 +371,6 @@ mod tests {
         fn blocking_io_task_guard(&self) -> &Arc<Semaphore> {
             self.inner.blocking_io_task_guard()
         }
-
-        fn max_blocking_io_requests(&self) -> usize {
-            self.inner.max_blocking_io_requests()
-        }
     }
 
     impl LoadPendingBlock for CustomPendingState {
