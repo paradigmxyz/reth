@@ -554,6 +554,18 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.basefee_pool.len() + self.queued_pool.len() + self.blob_pool.len()
     }
 
+    /// Returns an iterator over all transactions that can be propagated, pending ones first.
+    pub(crate) fn propagatable_transactions_iter(
+        &self,
+    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
+        self.pending_pool
+            .all()
+            .chain(self.basefee_pool.all())
+            .chain(self.blob_pool.all())
+            .chain(self.queued_pool.all())
+            .filter(|tx| tx.propagate)
+    }
+
     /// Returns queued and pending transactions for the specified sender
     pub fn queued_and_pending_txs_by_sender(
         &self,

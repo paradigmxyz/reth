@@ -429,7 +429,7 @@ where
         out
     }
 
-    /// Returns only the first `max` transactions in the pool that can be propagated.
+    /// Returns up to `max` transactions in the pool that can be propagated, pending ones first.
     pub fn pooled_transactions_max(
         &self,
         max: usize,
@@ -440,7 +440,7 @@ where
 
         let pool = self.get_pool_data();
         let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).cloned());
+        out.extend(pool.propagatable_transactions_iter().take(max));
         out
     }
 
@@ -507,24 +507,18 @@ where
         );
     }
 
-    /// Extends the given vector with only the first `max` transactions in the pool that can be
-    /// propagated.
+    /// Extends the given vector with up to `max` transactions in the pool that can be propagated,
+    /// pending ones first.
     pub fn append_pooled_transactions_max(
         &self,
         max: usize,
         out: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
-        out.extend(
-            self.get_pool_data()
-                .all()
-                .transactions_iter()
-                .filter(|tx| tx.propagate)
-                .take(max)
-                .cloned(),
-        );
+        out.extend(self.get_pool_data().propagatable_transactions_iter().take(max));
     }
 
-    /// Returns only the first `max` hashes of transactions in the pool that can be propagated.
+    /// Returns up to `max` hashes of transactions in the pool that can be propagated, pending ones
+    /// first.
     pub fn pooled_transactions_hashes_max(&self, max: usize) -> Vec<TxHash> {
         if max == 0 {
             return Vec::new();
@@ -532,9 +526,7 @@ where
 
         let pool = self.get_pool_data();
         let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(
-            pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).map(|tx| *tx.hash()),
-        );
+        out.extend(pool.propagatable_transactions_iter().take(max).map(|tx| *tx.hash()));
         out
     }
 
@@ -2838,5 +2830,46 @@ mod tests {
         assert_eq!(pool.pool_size().total, 0);
         assert!(pool.pool.event_listener.read().is_empty());
         assert!(!pool.pool.has_event_listeners());
+    }
+
+    #[reth_concurrency::test]
+    async fn limited_pooled_transactions_start_with_pending() {
+        let pool = testing_pool();
+        pool.set_block_info(BlockInfo {
+            pending_basefee: 100,
+            pending_blob_fee: Some(100),
+            ..Default::default()
+        });
+        let tx = || MockTransaction::eip1559().with_max_fee(100);
+        pool.add_transaction(TransactionOrigin::Private, tx()).await.unwrap();
+        let mut pending = B256Set::default();
+        for _ in 0..10 {
+            let txs = vec![
+                tx().with_max_fee(99),
+                MockTransaction::eip4844().with_max_fee(100).with_blob_fee(99),
+                tx().with_nonce(1),
+                tx(),
+            ];
+            pending.insert(*txs[3].get_hash());
+            for result in pool.add_transactions(TransactionOrigin::External, txs).await {
+                result.unwrap();
+            }
+        }
+        let size = pool.pool_size();
+        assert_eq!((size.pending, size.basefee, size.blob, size.queued), (11, 10, 10, 10));
+
+        let set = |hashes: Vec<TxHash>| hashes.into_iter().collect::<B256Set>();
+        assert_eq!(set(pool.pooled_transaction_hashes_max(10)), pending);
+        let all = pool.pooled_transaction_hashes_max(50);
+        assert_eq!(all.len(), 40);
+        assert_eq!(set(all), set(pool.pooled_transaction_hashes()));
+
+        let hashes = pool.pooled_transaction_hashes_max(25);
+        assert_eq!(hashes.len(), 25);
+        let mut appended = Vec::new();
+        pool.pool.append_pooled_transactions_max(25, &mut appended);
+        for txs in [pool.pooled_transactions_max(25), appended] {
+            assert!(txs.iter().map(|tx| tx.hash()).eq(&hashes));
+        }
     }
 }

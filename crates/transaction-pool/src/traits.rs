@@ -326,7 +326,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// Consumer: P2P
     fn pooled_transaction_hashes(&self) -> Vec<TxHash>;
 
-    /// Returns only the first `max` hashes of transactions in the pool.
+    /// Returns up to `max` hashes of transactions in the pool that are allowed to be propagated,
+    /// pending transactions first.
     ///
     /// Consumer: P2P
     fn pooled_transaction_hashes_max(&self, max: usize) -> Vec<TxHash>;
@@ -344,7 +345,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// Consumer: P2P
     fn pooled_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
-    /// Returns only the first `max` transactions in the pool.
+    /// Returns up to `max` transactions in the pool that are allowed to be propagated, pending
+    /// transactions first.
     ///
     /// Consumer: P2P
     fn pooled_transactions_max(
