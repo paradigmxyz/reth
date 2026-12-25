@@ -42,7 +42,7 @@ use reth_network_api::{PeerRequest, RequestMessage};
 use reth_network_p2p::{error::RequestError, snap::client::SnapResponse};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
-use reth_primitives_traits::Block;
+use reth_primitives_traits::{Block, SignedTransaction};
 use rustc_hash::FxHashMap;
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
@@ -345,6 +345,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 self.try_emit_broadcast(PeerMessage::NewBlock(block)).into()
             }
             EthMessage::Transactions(msg) => {
+                hash_transactions(&msg);
                 self.try_emit_broadcast(PeerMessage::ReceivedTransaction(msg)).into()
             }
             EthMessage::NewPooledTransactionHashes66(msg) => {
@@ -372,6 +373,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 on_request!(req, PooledTransactions, GetPooledTransactions)
             }
             EthMessage::PooledTransactions(resp) => {
+                hash_transactions(&resp.message);
                 on_response!(resp, GetPooledTransactions)
             }
             EthMessage::GetNodeData(req) => {
@@ -1404,6 +1406,16 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
         if remaining > 0 {
             self.count.decrement(remaining as f64);
         }
+    }
+}
+
+/// Computes the hashes of received transactions, which cache them on first use.
+///
+/// One transactions manager task handles the transactions of all sessions, so the hashes are
+/// computed on the session tasks.
+fn hash_transactions<T: SignedTransaction>(transactions: &[T]) {
+    for tx in transactions {
+        let _ = tx.tx_hash();
     }
 }
 
