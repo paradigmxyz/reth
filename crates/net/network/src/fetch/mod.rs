@@ -134,6 +134,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// Invoked when an active session was closed.
     ///
     /// This cancels also inflight request and sends an error to the receiver.
+    /// Queued snap and optional BAL requests fail too once no connected peer can serve them.
     pub(crate) fn on_session_closed(&mut self, peer: &PeerId) {
         self.peers.remove(peer);
         if let Some(req) = self.inflight_headers_requests.remove(peer) {
@@ -151,6 +152,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         if let Some(req) = self.snap_requests.remove_peer(peer) {
             let _ = req.response.send(Err(RequestError::ConnectionDropped));
         }
+        self.fail_unsupported_requests();
     }
 
     /// Updates the block information for the peer.
@@ -172,6 +174,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         if let Some(peer) = self.peers.get_mut(peer_id) {
             peer.state = PeerState::Closing;
         }
+        self.fail_unsupported_requests();
     }
 
     /// Returns the best idle peer for the request.
@@ -251,34 +254,39 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
 
     /// Returns the next action to return
     fn poll_action(&mut self) -> PollAction {
-        let hold_snap = self.holds_snap_requests();
-        let Some(request) = std::iter::from_fn(|| {
-            // Requests waiting for a busy peer keep their place without blocking those behind.
-            let next = self
-                .queued_requests
-                .iter()
-                .position(|req| req.is_canceled() || !(hold_snap && req.is_snap()))?;
-            self.queued_requests.remove(next)
-        })
-        .find(|req| !req.is_canceled()) else {
+        if self.queued_requests.is_empty() {
             return PollAction::NoRequests
-        };
-        let Some(peer_id) = self.next_best_peer(request.best_peer_requirements()) else {
-            // Optional BAL/snap requests can lose their capable peer while queued; complete them
-            // instead of waiting for future peer churn.
-            if self.should_fail_fast(&request) {
-                request.send_err_response(RequestError::UnsupportedCapability);
-            } else {
-                // no peer matches this request's requirements; requeue at the back so other
-                // queued requests get a chance on the next poll instead of head-of-line blocking.
-                self.queued_requests.push_back(request);
-            }
+        }
+
+        // Spares the search below while every peer is busy.
+        if !self.peers.values().any(|peer| peer.state.is_idle()) {
             return PollAction::NoPeersAvailable
-        };
+        }
 
-        let request = self.prepare_block_request(peer_id, request);
+        let mut hold_snap = self.holds_snap_requests();
+        let mut hold_bals = false;
+        let mut position = 0;
+        while let Some(req) = self.queued_requests.get(position) {
+            if req.is_canceled() {
+                self.queued_requests.remove(position);
+                continue
+            }
+            if !(hold_snap && req.is_snap()) &&
+                !(hold_bals && req.is_bal()) &&
+                let Some(peer_id) = self.next_best_peer(req.best_peer_requirements())
+            {
+                let req = self.queued_requests.remove(position).expect("valid request index");
+                let request = self.prepare_block_request(peer_id, req);
+                return PollAction::Ready(FetchAction::BlockRequest { peer_id, request })
+            }
+            // It keeps its place without blocking those behind. Others of its kind need the same
+            // capability, so they aren't worth another search.
+            hold_snap |= req.is_snap();
+            hold_bals |= req.is_bal();
+            position += 1;
+        }
 
-        PollAction::Ready(FetchAction::BlockRequest { peer_id, request })
+        PollAction::NoPeersAvailable
     }
 
     /// Advance the state the syncer
@@ -310,7 +318,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                                     .queued_requests
                                     .iter()
                                     .position(|req| req.is_normal_priority())
-                                    .unwrap_or(0);
+                                    .unwrap_or(self.queued_requests.len());
                                 self.queued_requests.insert(pos, request);
                             }
                             Priority::Normal => {
@@ -329,6 +337,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             if !received {
                 return Poll::Pending
             }
+            // The queue only grows here, so canceled requests can't pile up.
+            self.queued_requests.retain(|req| !req.is_canceled());
         }
     }
 
@@ -344,6 +354,22 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     fn should_fail_fast(&self, request: &DownloadRequest<N>) -> bool {
         (request.is_optional_bal() && !self.has_eth71_peer()) ||
             (request.is_snap() && !self.has_snap_peer())
+    }
+
+    /// Fails optional BAL/snap requests that lost their capable peer while queued, instead of
+    /// letting them wait for future peer churn.
+    ///
+    /// Has to run whenever a peer is removed or starts closing, because polling doesn't check this.
+    fn fail_unsupported_requests(&mut self) {
+        let mut position = 0;
+        while let Some(req) = self.queued_requests.get(position) {
+            if self.should_fail_fast(req) {
+                let req = self.queued_requests.remove(position).expect("valid request index");
+                req.send_err_response(RequestError::UnsupportedCapability);
+            } else {
+                position += 1;
+            }
+        }
     }
 
     /// Handles a new request to a peer.
@@ -906,6 +932,11 @@ impl<N: NetworkPrimitives> DownloadRequest<N> {
         self.get_priority().is_normal()
     }
 
+    /// Returns `true` if this is a BAL request.
+    const fn is_bal(&self) -> bool {
+        matches!(self, Self::GetBlockAccessLists { .. })
+    }
+
     /// Returns `true` if this is an optional BAL request.
     const fn is_optional_bal(&self) -> bool {
         matches!(self, Self::GetBlockAccessLists { requirement: BalRequirement::Optional, .. })
@@ -998,7 +1029,7 @@ mod tests {
     use crate::{peers::PeersManager, PeersConfig};
     use alloy_consensus::Header;
     use alloy_primitives::{Bytes, B512, U256};
-    use futures::task::noop_waker;
+    use futures::task::{noop_waker, noop_waker_ref};
     use reth_concurrency::_async::time::advance;
     use reth_eth_wire::Capability;
     use reth_eth_wire_types::snap::{
@@ -1006,7 +1037,10 @@ mod tests {
         GetAccountRangeMessage, GetByteCodesMessage, GetStorageRangesMessage, StorageData,
         StorageRangesMessage,
     };
-    use reth_network_p2p::{bodies::client::BodiesClient, snap::client::SnapClient};
+    use reth_network_p2p::{
+        block_access_lists::client::BlockAccessListsClient, bodies::client::BodiesClient,
+        snap::client::SnapClient,
+    };
     use std::{
         future::poll_fn,
         task::{Context, Poll},
@@ -2831,5 +2865,154 @@ mod tests {
         let outcome = fetcher.on_block_bodies_response(peer_id, Ok(vec![Default::default()]));
         let expected = BlockRequest::GetBlockBodies(GetBlockBodies(vec![key(4)]));
         assert_eq!(outcome, Some(BlockResponseOutcome::Request(peer_id, expected)));
+
+        // An idle peer doesn't get it either, and the next poll drops it.
+        let outcome = fetcher.on_block_bodies_response(peer_id, Ok(vec![Default::default()]));
+        assert_eq!(outcome, None);
+        assert!(fetcher.poll(&mut Context::from_waker(&waker)).is_pending());
+        assert!(fetcher.queued_requests.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn canceled_requests_do_not_pile_up_while_every_peer_is_busy() {
+        let (mut fetcher, _) = fetcher_with_peer();
+        let client = fetcher.client();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let _inflight = client.get_block_body(key(0));
+        assert!(fetcher.poll(&mut cx).is_ready());
+
+        for n in 1..=3 {
+            let _canceled_next_round = client.get_block_body(key(n));
+            assert!(fetcher.poll(&mut cx).is_pending());
+            assert_eq!(fetcher.queued_requests.len(), 1);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn queued_requests_keep_their_order_while_every_peer_is_busy() {
+        let (mut fetcher, peer_id) = fetcher_with_peer();
+        let client = fetcher.client();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let _inflight = client.get_block_body(key(0));
+        assert!(fetcher.poll(&mut cx).is_ready());
+
+        let _queued = [
+            (1, Priority::High),
+            (2, Priority::High),
+            (4, Priority::Normal),
+            (5, Priority::Normal),
+            (3, Priority::High),
+        ]
+        .map(|(n, priority)| client.get_block_bodies_with_priority(vec![key(n)], priority));
+        for _ in 0..3 {
+            assert!(fetcher.poll(&mut cx).is_pending());
+        }
+
+        for n in 1..=5 {
+            let outcome = fetcher.on_block_bodies_response(peer_id, Ok(vec![Default::default()]));
+            let expected = BlockRequest::GetBlockBodies(GetBlockBodies(vec![key(n)]));
+            assert_eq!(outcome, Some(BlockResponseOutcome::Request(peer_id, expected)));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn requests_no_idle_peer_can_serve_keep_their_place_without_blocking_others() {
+        let (mut fetcher, peer_id) = fetcher_with_peer();
+        let client = fetcher.client();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // Both need an eth/71 peer.
+        let _waiting = [(0, Priority::High), (1, Priority::Normal)].map(|(n, priority)| {
+            client.get_block_access_lists_with_priority_and_requirement(
+                vec![key(n)],
+                priority,
+                BalRequirement::Mandatory,
+            )
+        });
+        let _body = client.get_block_bodies_with_priority(vec![key(2)], Priority::High);
+
+        let Poll::Ready(FetchAction::BlockRequest { request, .. }) = fetcher.poll(&mut cx) else {
+            panic!("expected a body request")
+        };
+        assert_eq!(request, BlockRequest::GetBlockBodies(GetBlockBodies(vec![key(2)])));
+        let outcome = fetcher.on_block_bodies_response(peer_id, Ok(vec![Default::default()]));
+        assert_eq!(outcome, None);
+        assert!(fetcher.poll(&mut cx).is_pending());
+
+        fetcher.peers.get_mut(&peer_id).unwrap().capabilities =
+            Arc::new(vec![Capability::from(EthVersion::Eth71)].into());
+        let Poll::Ready(FetchAction::BlockRequest { request, .. }) = fetcher.poll(&mut cx) else {
+            panic!("expected a block access list request")
+        };
+        assert_eq!(request, BlockRequest::GetBlockAccessLists(GetBlockAccessLists(vec![key(0)])));
+    }
+
+    #[reth_concurrency::test]
+    async fn waiting_requests_do_not_hold_back_those_that_need_another_capability() {
+        for snap_waits in [false, true] {
+            let (mut fetcher, idle) = fetcher_with_peer();
+            let (others, busy) = fetcher_with_peer();
+            fetcher.peers.extend(others.peers);
+            fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetBlockBodies;
+            // Snap requests aren't held for a peer that failed one.
+            fetcher.snap_requests.record_response(busy, true);
+            let (snap_peer, bal_peer) = if snap_waits { (busy, idle) } else { (idle, busy) };
+            fetcher.peers.get_mut(&snap_peer).unwrap().supports_snap = true;
+            fetcher.peers.get_mut(&bal_peer).unwrap().capabilities =
+                Arc::new(vec![Capability::from(EthVersion::Eth71)].into());
+
+            let client = fetcher.client();
+            let bal = || {
+                client.get_block_access_lists_with_requirement(
+                    vec![key(0)],
+                    BalRequirement::Mandatory,
+                )
+            };
+            let _first = (!snap_waits).then(bal);
+            let _snap = client.get_byte_codes(GetByteCodesMessage {
+                request_id: 1,
+                hashes: vec![],
+                response_bytes: 0,
+            });
+            let _last = snap_waits.then(bal);
+
+            let mut cx = Context::from_waker(noop_waker_ref());
+            let Poll::Ready(FetchAction::BlockRequest { peer_id, request }) = fetcher.poll(&mut cx)
+            else {
+                panic!("expected the second request")
+            };
+            assert_eq!(peer_id, idle);
+            assert_eq!(matches!(request, BlockRequest::GetBlockAccessLists(_)), snap_waits);
+            assert_eq!(fetcher.queued_requests.len(), 1);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn queued_requests_fail_once_their_last_capable_peer_is_lost() {
+        for lose_peer in [StateFetcher::on_session_closed, StateFetcher::on_pending_disconnect] {
+            let (mut fetcher, peer_id) = fetcher_with_peer();
+            let peer = fetcher.peers.get_mut(&peer_id).unwrap();
+            peer.capabilities = Arc::new(vec![Capability::from(EthVersion::Eth71)].into());
+            peer.supports_snap = true;
+            let client = fetcher.client();
+            let mut cx = Context::from_waker(noop_waker_ref());
+            let _inflight = client.get_block_body(key(0));
+            assert!(fetcher.poll(&mut cx).is_ready());
+
+            let _body = client.get_block_body(key(1));
+            let bal = client
+                .get_block_access_lists_with_requirement(vec![key(1)], BalRequirement::Optional);
+            let snap = client.get_byte_codes(GetByteCodesMessage {
+                request_id: 1,
+                hashes: vec![],
+                response_bytes: 0,
+            });
+            assert!(fetcher.poll(&mut cx).is_pending());
+            assert_eq!(fetcher.queued_requests.len(), 3);
+
+            lose_peer(&mut fetcher, &peer_id);
+            assert_eq!(fetcher.queued_requests.len(), 1);
+            assert_eq!(bal.await.unwrap_err(), RequestError::UnsupportedCapability);
+            assert_eq!(snap.await.unwrap_err(), RequestError::UnsupportedCapability);
+        }
     }
 }

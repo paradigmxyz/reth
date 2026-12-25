@@ -5,7 +5,7 @@ pub enum Priority {
     #[default]
     Normal,
 
-    /// Queued from the front for download requests.
+    /// Queued ahead of all normal download requests.
     High,
 }
 
