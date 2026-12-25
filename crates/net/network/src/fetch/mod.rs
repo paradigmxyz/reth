@@ -611,16 +611,15 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             is_likely_bad_response |= res
                 .as_ref()
                 .is_ok_and(|response| inflight.request.is_short_partial_response(response));
-            let is_usable = match &res {
-                Ok(response) if response.is_unusable() => {
+            let is_usable = res.as_ref().is_ok_and(|response| !response.is_unusable());
+            if !is_usable {
+                inflight.request.unavailable.push(peer_id);
+                if let Ok(response) = &res {
                     trace!(target: "net::snap", ?peer_id, "Peer lacks the requested snap data");
-                    inflight.request.unavailable.push(peer_id);
                     inflight.request.last_unusable =
                         Some(Box::new((peer_id, response.clone()).into()));
-                    false
                 }
-                res => res.is_ok(),
-            };
+            }
 
             // Without a usable response, a second peer may still answer.
             if is_usable || inflight.peers.is_empty() {
@@ -628,10 +627,15 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 if !is_likely_bad_response {
                     self.snap_requests.record_reply_time(asked.elapsed());
                 }
-                let has_untried_peer = self.snap_peers(&request).any(|(id, _)| *id != peer_id);
+                let has_untried_peer = self.snap_peers(&request).next().is_some();
                 match res {
                     Ok(_) if !is_usable && has_untried_peer => {
-                        self.queued_requests.push_front(DownloadRequest::GetSnap(request));
+                        // Ahead of new requests, but behind retries.
+                        let next = self.queued_requests.iter().position(|r| r.is_normal_priority());
+                        self.queued_requests.insert(
+                            next.unwrap_or(self.queued_requests.len()),
+                            DownloadRequest::GetSnap(request),
+                        );
                     }
                     // Retrying would only ask peers again that lack the data.
                     Err(err) if !has_untried_peer => {
@@ -933,9 +937,10 @@ pub(crate) struct SnapRequest {
     message: SnapProtocolMessage,
     response: oneshot::Sender<PeerRequestResult<SnapResponse>>,
     priority: Priority,
-    /// Peers that answered without usable data, which aren't asked again.
+    /// Peers that failed or answered without usable data, which aren't asked again.
     unavailable: Vec<PeerId>,
-    /// The last of these answers, which completes the request once no peer is left to ask.
+    /// The last answer without usable data, which completes the request once no peer is left to
+    /// ask.
     last_unusable: Option<Box<WithPeerId<SnapResponse>>>,
 }
 
@@ -2911,6 +2916,29 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn unavailable_snap_data_is_requested_after_retries_but_before_new_requests() {
+        let (mut fetcher, [first, busy]) = fetcher_with_snap_peers();
+        fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetBlockBodies;
+        let (message, _rx) = request_byte_code(&fetcher);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((first, message.clone())));
+        let (new_message, _new_rx) = request_byte_code(&fetcher);
+        let (retry, _) = byte_codes(1, 1, 1);
+        let (response, _retry_rx) = oneshot::channel();
+        let request = SnapRequest::new(retry.clone(), response, Priority::High);
+        fetcher.download_requests_tx.send(DownloadRequest::GetSnap(request)).unwrap();
+        assert_eq!(poll_snap_request(&mut fetcher), None);
+        assert_eq!(fetcher.on_snap_response(first, Ok(byte_codes(1, 0, 0).1)), None);
+
+        let mut next = fetcher.on_block_bodies_response(busy, Ok(vec![Default::default()]));
+        for message in [retry, message, new_message] {
+            let request = BlockRequest::GetSnap(message.into());
+            assert_eq!(next, Some(BlockResponseOutcome::Request(busy, request)));
+            next = fetcher.on_snap_response(busy, Ok(byte_codes(1, 1, 1).1));
+        }
+        assert_eq!(next, None);
+    }
+
+    #[reth_concurrency::test]
     async fn block_access_lists_before_a_gap_complete_the_request() {
         let (mut fetcher, [first, _second]) = fetcher_with_snap_peers();
         let (message, mut rx) = request_byte_code(&fetcher);
@@ -3042,11 +3070,14 @@ mod tests {
         assert_eq!(fetcher.peers[&first].last_bad_response.is_some(), is_bad);
     }
 
-    #[test_case(Err(RequestError::Timeout); "failed")]
-    #[test_case(Ok(byte_codes(1, 0, 0).1); "lacks the data")]
+    #[test_case(Err(RequestError::Timeout), Err(RequestError::Timeout); "both fail")]
+    #[test_case(Err(RequestError::Timeout), Ok(byte_codes(1, 0, 0).1); "one fails, then one lacks it")]
+    #[test_case(Ok(byte_codes(1, 0, 0).1), Err(RequestError::Timeout); "one lacks it, then one fails")]
+    #[test_case(Ok(byte_codes(1, 0, 0).1), Ok(byte_codes(1, 0, 0).1); "both lack it")]
     #[reth_concurrency::test(start_paused = true)]
-    async fn overdue_snap_requests_wait_for_the_other_peer_if_one(
+    async fn overdue_snap_requests_wait_for_the_other_peer(
         result: RequestResult<SnapResponse>,
+        last_result: RequestResult<SnapResponse>,
     ) {
         for first_answers in [true, false] {
             let (mut fetcher, [first, second]) = fetcher_with_snap_peers();
@@ -3060,9 +3091,11 @@ mod tests {
             assert_eq!(poll_snap_request(&mut fetcher), None);
             assert_eq!(rx.try_recv().unwrap_err(), TryRecvError::Empty);
 
-            // Nobody else is left to ask, so its answer is final.
-            assert_eq!(fetcher.on_snap_response(other, result.clone()), None);
-            assert_eq!(rx.try_recv().unwrap().map(|response| response.into_data()), result);
+            // Nobody else is left to ask, so the caller gets the last response, or an error if
+            // there was none.
+            assert_eq!(fetcher.on_snap_response(other, last_result.clone()), None);
+            let expected = result.clone().or_else(|_| last_result.clone());
+            assert_eq!(rx.try_recv().unwrap().map(|response| response.into_data()), expected);
             assert_eq!(fetcher.snap_requests.reply_time, None);
         }
     }
