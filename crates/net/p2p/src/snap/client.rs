@@ -86,8 +86,8 @@ impl From<SnapResponse> for SnapProtocolMessage {
 
 /// The snap sync downloader client
 ///
-/// Peers differ in the state they hold, so a request only completes with an unusable response, see
-/// [`SnapResponse::is_unusable`], once no connected peer is left to ask.
+/// Peers differ in the state they hold, so a request only completes with an error or an unusable
+/// response, see [`SnapResponse::is_unusable`], once no connected peer is left to ask.
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait SnapClient: DownloadClient {
     /// The output future type for snap requests

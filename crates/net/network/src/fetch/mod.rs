@@ -22,7 +22,7 @@ use reth_network_p2p::{
     receipts::client::ReceiptsResponse,
     snap::client::SnapResponse,
 };
-use reth_network_peers::{PeerId, WithPeerId};
+use reth_network_peers::PeerId;
 use reth_network_types::{session::config::INITIAL_REQUEST_TIMEOUT, ReputationChangeKind};
 use std::{
     collections::{HashMap, VecDeque},
@@ -147,8 +147,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     ///
     /// Invoked when an active session was closed.
     ///
-    /// This cancels also inflight request and sends an error to the receiver, unless another peer
-    /// works on the same request.
+    /// This cancels also inflight request and sends an error to the receiver. A `snap/2` request
+    /// goes to another peer instead if one is left to ask.
     pub(crate) fn on_session_closed(&mut self, peer: &PeerId) {
         self.peers.remove(peer);
         if let Some(req) = self.inflight_headers_requests.remove(peer) {
@@ -163,9 +163,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         if let Some(req) = self.inflight_receipts_requests.remove(peer) {
             let _ = req.response.send(Err(RequestError::ConnectionDropped));
         }
-        if let Some(req) = self.snap_requests.remove_peer(peer) {
-            let _ = req.response.send(Err(RequestError::ConnectionDropped));
-        }
+        self.on_snap_response(*peer, Err(RequestError::ConnectionDropped));
+        self.snap_requests.failures.remove(peer);
     }
 
     /// Updates the block information for the peer.
@@ -592,8 +591,9 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
 
     /// Called on a `snap/2` response from a peer.
     ///
-    /// Peers differ in the state they hold, so a request goes back to the queue on a response
-    /// without usable data. The caller only receives one once no connected peer is left to ask.
+    /// Peers differ in the state they hold, so a request goes back to the queue after an error or a
+    /// response without usable data. The caller only learns of it once no connected peer is left to
+    /// ask.
     pub(crate) fn on_snap_response(
         &mut self,
         peer_id: PeerId,
@@ -611,39 +611,20 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             is_likely_bad_response |= res
                 .as_ref()
                 .is_ok_and(|response| inflight.request.is_short_partial_response(response));
-            let is_usable = res.as_ref().is_ok_and(|response| !response.is_unusable());
-            if !is_usable {
-                inflight.request.unavailable.push(peer_id);
-                if let Ok(response) = &res {
-                    trace!(target: "net::snap", ?peer_id, "Peer lacks the requested snap data");
-                    inflight.request.last_unusable =
-                        Some(Box::new((peer_id, response.clone()).into()));
-                }
-            }
-
-            // Without a usable response, a second peer may still answer.
-            if is_usable || inflight.peers.is_empty() {
+            if res.as_ref().is_ok_and(|response| !response.is_unusable()) {
                 let request = self.snap_requests.inflight.remove(index).request;
+                let _ = request.response.send(res.map(|response| (peer_id, response).into()));
                 if !is_likely_bad_response {
                     self.snap_requests.record_reply_time(asked.elapsed());
                 }
-                let has_untried_peer = self.snap_peers(&request).next().is_some();
-                match res {
-                    Ok(_) if !is_usable && has_untried_peer => {
-                        // Ahead of new requests, but behind retries.
-                        let next = self.queued_requests.iter().position(|r| r.is_normal_priority());
-                        self.queued_requests.insert(
-                            next.unwrap_or(self.queued_requests.len()),
-                            DownloadRequest::GetSnap(request),
-                        );
-                    }
-                    // Retrying would only ask peers again that lack the data.
-                    Err(err) if !has_untried_peer => {
-                        DownloadRequest::<N>::GetSnap(request).send_err_response(err);
-                    }
-                    res => {
-                        let _ = request.response.send(res.map(|r| (peer_id, r).into()));
-                    }
+            } else {
+                let err = res.as_ref().err();
+                trace!(target: "net::snap", ?peer_id, ?err, "Peer didn't serve the snap request");
+                inflight.request.record_failure(peer_id, res);
+                // Otherwise a second peer may still answer.
+                if inflight.peers.is_empty() {
+                    let request = self.snap_requests.inflight.remove(index).request;
+                    self.pass_on_snap_request(request);
                 }
             }
         }
@@ -659,6 +640,19 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             }
         }
         None
+    }
+
+    /// Queues a `snap/2` request again that a peer failed to serve, or completes it with that
+    /// failure if no connected peer is left to ask.
+    fn pass_on_snap_request(&mut self, request: SnapRequest) {
+        let request = DownloadRequest::GetSnap(request);
+        if self.should_fail_fast(&request) {
+            request.send_err_response(RequestError::UnsupportedCapability);
+        } else {
+            // Ahead of new requests, but behind the retries of callers.
+            let next = self.queued_requests.iter().position(|req| req.is_normal_priority());
+            self.queued_requests.insert(next.unwrap_or(self.queued_requests.len()), request);
+        }
     }
 
     /// Returns a new [`FetchClient`] that can send requests to this type.
@@ -912,14 +906,6 @@ impl SnapRequests {
     fn failed_recently(&self, peer_id: &PeerId) -> bool {
         self.failures.get(peer_id).is_some_and(|failed| failed.elapsed() < INITIAL_REQUEST_TIMEOUT)
     }
-
-    // Forgets a disconnected peer and returns its active request, if any that no other peer works
-    // on too.
-    fn remove_peer(&mut self, peer_id: &PeerId) -> Option<SnapRequest> {
-        self.failures.remove(peer_id);
-        let (index, _) = self.finish(peer_id)?;
-        self.inflight[index].peers.is_empty().then(|| self.inflight.remove(index).request)
-    }
 }
 
 /// A `snap/2` request that peers are working on.
@@ -939,9 +925,8 @@ pub(crate) struct SnapRequest {
     priority: Priority,
     /// Peers that failed or answered without usable data, which aren't asked again.
     unavailable: Vec<PeerId>,
-    /// The last answer without usable data, which completes the request once no peer is left to
-    /// ask.
-    last_unusable: Option<Box<WithPeerId<SnapResponse>>>,
+    /// What completes the request once no peer is left to ask, see [`Self::record_failure`].
+    last_failure: Option<Box<PeerRequestResult<SnapResponse>>>,
 }
 
 impl SnapRequest {
@@ -951,7 +936,18 @@ impl SnapRequest {
         response: oneshot::Sender<PeerRequestResult<SnapResponse>>,
         priority: Priority,
     ) -> Self {
-        Self { message, response, priority, unavailable: Vec::new(), last_unusable: None }
+        Self { message, response, priority, unavailable: Vec::new(), last_failure: None }
+    }
+
+    /// Records that a peer failed or answered without usable data.
+    ///
+    /// Such an answer takes precedence over errors, because the caller would retry those and only
+    /// ask peers again that lack the data.
+    fn record_failure(&mut self, peer_id: PeerId, res: RequestResult<SnapResponse>) {
+        self.unavailable.push(peer_id);
+        if res.is_ok() || !self.last_failure.as_ref().is_some_and(|last| last.is_ok()) {
+            self.last_failure = Some(Box::new(res.map(|response| (peer_id, response).into())));
+        }
     }
 
     fn best_peer_requirements(&self) -> BestPeerRequirements {
@@ -1091,17 +1087,17 @@ impl<N: NetworkPrimitives> DownloadRequest<N> {
         }
     }
 
-    /// Sends an error response to the waiting caller.
+    /// Sends an error response to the waiting caller. A `snap/2` request completes with its last
+    /// failure instead, if it had any.
     fn send_err_response(self, err: RequestError) {
         let _ = match self {
             Self::GetBlockHeaders { response, .. } => response.send(Err(err)).ok(),
             Self::GetBlockBodies { response, .. } => response.send(Err(err)).ok(),
             Self::GetBlockAccessLists { response, .. } => response.send(Err(err)).ok(),
             Self::GetReceipts { response, .. } => response.send(Err(err)).ok(),
-            Self::GetSnap(request) => request
-                .response
-                .send(request.last_unusable.map(|response| *response).ok_or(err))
-                .ok(),
+            Self::GetSnap(request) => {
+                request.response.send(request.last_failure.map_or(Err(err), |last| *last)).ok()
+            }
         };
     }
 
@@ -1177,6 +1173,7 @@ mod tests {
         StorageRangesMessage,
     };
     use reth_network_p2p::{bodies::client::BodiesClient, snap::client::SnapClient};
+    use reth_network_peers::WithPeerId;
     use std::{
         future::poll_fn,
         task::{Context, Poll},
@@ -2852,8 +2849,13 @@ mod tests {
     #[test_case(&[Ok(0), Ok(0), Ok(0)], Ok(2); "none has it")]
     #[test_case(&[Ok(0), Ok(0), Err(RequestError::Timeout)], Ok(1); "the last one fails")]
     #[test_case(
-        &[Ok(0), Err(RequestError::Timeout)], Err(RequestError::Timeout);
-        "one fails before the last one is asked"
+        &[Ok(0), Err(RequestError::Timeout), Ok(1)], Ok(2);
+        "one fails and the last one has it"
+    )]
+    #[test_case(
+        &[Err(RequestError::Timeout), Err(RequestError::Timeout), Err(RequestError::BadResponse)],
+        Err(RequestError::BadResponse);
+        "all fail"
     )]
     #[reth_concurrency::test]
     async fn unavailable_snap_data_is_requested_from_each_peer_once(
@@ -2913,6 +2915,18 @@ mod tests {
             assert_eq!(poll_snap_request(&mut fetcher), None);
             assert_eq!(rx.try_recv().unwrap().unwrap().split(), (idle, byte_codes(1, 0, 0).1));
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn snap_requests_go_to_another_peer_once_a_session_closes() {
+        let (mut fetcher, [first, second]) = fetcher_with_snap_peers();
+        let (message, mut rx) = request_byte_code(&fetcher);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((first, message.clone())));
+        fetcher.on_session_closed(&first);
+        assert_eq!(rx.try_recv().unwrap_err(), TryRecvError::Empty);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((second, message)));
+        fetcher.on_session_closed(&second);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::ConnectionDropped);
     }
 
     #[reth_concurrency::test]
