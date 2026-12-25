@@ -364,6 +364,10 @@ impl<T: TransactionOrdering> TxPool<T> {
                 // With the lower base fee they gain ENOUGH_FEE_CAP_BLOCK, so we can set the bit and
                 // insert directly into Pending (skip generic routing).
                 let current_base_fee = self.all_transactions.pending_fees.base_fee;
+
+                // Transactions that stay in Pending can now pay a higher tip.
+                self.pending_pool.reprioritize(current_base_fee);
+
                 self.basefee_pool.enforce_basefee_with(current_base_fee, |tx| {
                     // Update transaction state — guaranteed Pending by the invariants above
                     let subpool = {
@@ -3211,6 +3215,48 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 1, "Fee decrease should promote tx");
         assert_eq!(pool.basefee_pool.len(), 0);
         assert_eq!(outcome.promoted.len(), 1, "Should report promotion from fee update");
+    }
+
+    #[reth_concurrency::test]
+    fn test_basefee_decrease_reprioritizes_pending() {
+        let mut tx_factory = MockTransactionFactory::default();
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit { max_txs: 1, max_size: usize::MAX },
+            ..Default::default()
+        };
+        let mut pool = TxPool::new(MockOrdering::default(), config);
+
+        let mut block_info = pool.block_info();
+        block_info.pending_basefee = 90;
+        pool.set_block_info(block_info);
+
+        // Pays a tip of 10 at a base fee of 90, but the full 50 at a base fee of 40.
+        let capped = MockTransaction::eip1559().with_max_fee(100).with_priority_fee(50);
+        // Pays a tip of 20 at both base fees.
+        let uncapped = MockTransaction::eip1559().with_max_fee(1_000).with_priority_fee(20);
+        for tx in [&capped, &uncapped] {
+            let validated = tx_factory.validated(tx.clone());
+            pool.add_transaction(validated, U256::MAX, 0, None).unwrap();
+        }
+        let best = |pool: &TxPool<MockOrdering>| {
+            pool.best_transactions().map(|tx| *tx.hash()).collect::<Vec<_>>()
+        };
+        assert_eq!(best(&pool), [*uncapped.get_hash(), *capped.get_hash()]);
+
+        block_info.pending_basefee = 40;
+        pool.on_canonical_state_change(
+            block_info,
+            vec![],
+            FxHashMap::default(),
+            PoolUpdateKind::Commit,
+        );
+        assert_eq!(best(&pool), [*capped.get_hash(), *uncapped.get_hash()]);
+
+        // The eviction order must use the new tips as well.
+        let discarded = pool.discard_worst();
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].hash(), uncapped.get_hash());
+        pool.assert_invariants();
     }
 
     #[reth_concurrency::test]
