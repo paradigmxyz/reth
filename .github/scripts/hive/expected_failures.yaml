@@ -28,14 +28,6 @@ engine-auth: []
 # entry covers both the `-bal_withheld` and the `-bal_served` run of an Amsterdam fixture.
 eels/consume-enginex:
   - &engine_x_failures
-    # The engine API times out or becomes unreachable while reth executes the deep CREATE2
-    # recursion.
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Cancun-blockchain_test_engine_x_from_state_test--g0]-reth
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Cancun-blockchain_test_engine_x_from_state_test--g1]-reth
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Cancun-blockchain_test_engine_x_from_state_test--g2]-reth
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Prague-blockchain_test_engine_x_from_state_test--g0]-reth
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Prague-blockchain_test_engine_x_from_state_test--g1]-reth
-    - tests/ported_static/stCreate2/test_create2_recursive.py::test_create2_recursive[fork_Prague-blockchain_test_engine_x_from_state_test--g2]-reth
     # reth reports TransactionException.INVALID_SIGNATURE_VRS where the fixture expects
     # TransactionException.INSUFFICIENT_ACCOUNT_FUNDS or
     # TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW.
