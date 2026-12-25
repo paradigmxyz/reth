@@ -386,22 +386,24 @@ impl Account {
 
         let mut storage_cursor = tx.cursor_dup_read::<tables::PlainStorageState>()?;
         for (slot, value) in &self.storage {
-            if let Some(entry) = storage_cursor.seek_by_key_subkey(address, B256::from(*slot))? {
-                if U256::from_be_bytes(entry.key.0) == *slot {
-                    assert_equal(
-                        *value,
-                        entry.value,
-                        &format!("Storage for slot {slot:?} does not match"),
-                    )?;
-                } else {
+            let key = B256::from(*slot);
+            let stored = storage_cursor
+                .seek_by_key_subkey(address, key)?
+                .filter(|entry| entry.key == key)
+                .map(|entry| entry.value);
+            match stored {
+                Some(stored) => assert_equal(
+                    *value,
+                    stored,
+                    &format!("Storage for slot {slot:?} does not match"),
+                )?,
+                // Zero slots are not stored, so a missing slot reads as zero.
+                None if value.is_zero() => {}
+                None => {
                     return Err(Error::Assertion(format!(
                         "Slot {slot:?} is missing from the database. Expected {value:?}"
                     )))
                 }
-            } else {
-                return Err(Error::Assertion(format!(
-                    "Slot {slot:?} is missing from the database. Expected {value:?}"
-                )))
             }
         }
 
@@ -803,10 +805,12 @@ mod tests {
     use alloy_eips::eip4844::VERSIONED_HASH_VERSION_KZG;
     use alloy_primitives::Signature;
     use reth_chainspec::EthChainSpec;
+    use reth_db::test_utils::create_test_rw_db;
+    use reth_db_api::{transaction::DbTxMut, Database};
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_evm::{database::StateProviderDatabase, ConfigureEvm, Evm, EvmEnv};
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{SignedTransaction, StorageEntry};
     use reth_provider::{
         test_utils::{ExtendedAccount, MockEthProvider},
         StateProvider,
@@ -1115,5 +1119,38 @@ mod tests {
 
         let res = serde_json::from_str::<Vec<Transaction>>(test);
         assert!(res.is_ok(), "Failed to deserialize transaction with error: {res:?}");
+    }
+
+    #[test]
+    fn assert_db_reads_missing_slot_as_zero() {
+        let address = Address::with_last_byte(1);
+        let db = create_test_rw_db();
+        let tx = db.tx_mut().unwrap();
+        tx.put::<tables::PlainAccountState>(address, Default::default()).unwrap();
+        tx.put::<tables::PlainStorageState>(
+            address,
+            StorageEntry::new(B256::with_last_byte(2), U256::from(5)),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let tx = db.tx().unwrap();
+        let account = |storage: &[(u64, u64)]| Account {
+            storage: storage.iter().map(|(k, v)| (U256::from(*k), U256::from(*v))).collect(),
+            ..Default::default()
+        };
+
+        // Slot 1 sorts before the stored slot and slot 3 after it. Both are missing.
+        account(&[(1, 0), (2, 5), (3, 0)]).assert_db(address, &tx).unwrap();
+        for (storage, expected) in [
+            ((1, 7), "Slot 1 is missing from the database. Expected 7"),
+            ((3, 7), "Slot 3 is missing from the database. Expected 7"),
+            ((2, 0), "Storage for slot 2 does not match\n  left `0`,\n right `5`"),
+        ] {
+            let Err(Error::Assertion(message)) = account(&[storage]).assert_db(address, &tx) else {
+                panic!("expected an assertion error for {storage:?}");
+            };
+            assert_eq!(message, expected);
+        }
     }
 }
