@@ -1034,23 +1034,14 @@ fn blocking_download_and_extract(
         ensure_execution_files(installed)?;
         session.record_archive_output_complete(file_path.metadata()?.len());
         Ok(())
-    } else if let Some(request_limiter) = request_limiter {
-        download_and_extract(
-            url,
-            format,
-            target_dir,
-            static_files_dir,
-            DownloadSession::new(None, Some(request_limiter), cancel_token)
-                .with_retry_backoff(retry_backoff),
-        )
     } else if resumable {
-        let session =
-            DownloadSession::new(None, Some(DownloadRequestLimiter::new(1)), cancel_token)
-                .with_retry_backoff(retry_backoff);
+        let request_limiter = request_limiter.unwrap_or_else(|| DownloadRequestLimiter::new(1));
+        let session = DownloadSession::new(None, Some(request_limiter), cancel_token)
+            .with_retry_backoff(retry_backoff);
         download_and_extract(url, format, target_dir, static_files_dir, session)
     } else {
-        let session =
-            DownloadSession::new(None, None, cancel_token).with_retry_backoff(retry_backoff);
+        let session = DownloadSession::new(None, request_limiter, cancel_token)
+            .with_retry_backoff(retry_backoff);
         let installed =
             streaming_download_and_extract(url, format, target_dir, static_files_dir, &session)?;
         ensure_execution_files(installed)?;
@@ -1618,6 +1609,40 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "Snapshot archive contains no execution files");
         assert!(!target.path().join("archive.tar.zst").exists());
+    }
+
+    /// `--resumable=false` streams the archive, also with the request limiter that the CLI passes.
+    #[test]
+    fn legacy_download_streams_when_not_resumable() {
+        let responses = ["first", "second"].map(|data| {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            archive.append_data(&mut header, "db/data", data.as_bytes()).unwrap();
+            let compressed = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                compressed.len()
+            );
+            &*[headers.as_bytes(), &compressed].concat().leak()
+        });
+        let url = spawn_response_server(responses.to_vec());
+        let target = tempfile::tempdir().unwrap();
+
+        blocking_download_and_extract(
+            &url,
+            target.path(),
+            None,
+            false,
+            Some(DownloadRequestLimiter::new(1)),
+            CancellationToken::new(),
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+        // A streamed download sends one request. A resumable download probes the server first, so
+        // it extracts a later response.
+        assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"first");
     }
 
     #[test]
