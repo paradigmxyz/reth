@@ -1,6 +1,11 @@
 use crate::{
-    config::NetworkMode, error, message::PeerMessage, protocol::RlpxSubProtocol,
-    swarm::NetworkConnectionState, transactions::TransactionsHandle, FetchClient,
+    config::NetworkMode,
+    error,
+    message::{NewBlockMessage, PeerMessage},
+    protocol::RlpxSubProtocol,
+    swarm::NetworkConnectionState,
+    transactions::TransactionsHandle,
+    FetchClient,
 };
 use alloy_primitives::B256;
 use enr::Enr;
@@ -141,7 +146,8 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
     /// Instead they are sent to the node by CL and can be requested over devp2p.
     /// Broadcasting new blocks is considered a protocol violation.
     pub fn announce_block(&self, block: N::NewBlockPayload, hash: B256) {
-        self.send_message(NetworkHandleMessage::AnnounceBlock(block, hash))
+        let msg = NewBlockMessage { hash, block: Arc::new(block) };
+        self.send_message(NetworkHandleMessage::AnnounceBlock(msg))
     }
 
     /// Sends a [`PeerRequest`] to the given peer's session.
@@ -607,7 +613,7 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     /// Unbans a peer.
     UnbanPeer(PeerId),
     /// Broadcasts an event to announce a new block to all nodes.
-    AnnounceBlock(N::NewBlockPayload, B256),
+    AnnounceBlock(NewBlockMessage<N::NewBlockPayload>),
     /// Sends a list of transactions to the given peer.
     SendTransaction {
         /// The ID of the peer to which the transactions are sent.
