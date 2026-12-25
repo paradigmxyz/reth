@@ -4195,6 +4195,9 @@ mod tests {
         assert!(state.pin_cached_trie_reverts()?);
         let pinned = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
         assert_eq!(pinned.items, range.items);
+        let pinned =
+            state.storage_range(hashed_address, B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
+        assert_eq!(pinned, Some(storage_range));
 
         Ok(())
     }
