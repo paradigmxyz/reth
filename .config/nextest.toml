@@ -433,6 +433,7 @@ not (
     test(=init::tests::dump_state_v2_validates_both_genesis_changeset_segments_before_resetting) or
     test(=init::tests::fail_init_inconsistent_db) or
     test(=init::tests::init_genesis_history) or
+    test(=init::tests::init_genesis_keeps_invalid_eip7702_designator_code) or
     test(=init::tests::init_genesis_v2_unaligned_changeset_writers_resume_after_reopen) or
     test(=init::tests::init_genesis_v2_unaligned_changesets_unwind_to_genesis_after_reopen) or
     test(=init::tests::init_state_v2_rejects_import_at_existing_non_genesis_changeset_tip) or

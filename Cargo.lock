@@ -8095,6 +8095,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-genesis",
  "alloy-primitives",
+ "evm2",
  "eyre",
  "memchr",
  "reth-chainspec",
