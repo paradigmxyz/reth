@@ -221,6 +221,10 @@ pub enum Eip4844PoolTransactionError {
     /// Thrown if blob transaction has an EIP-7594 style sidecar but EIP-7594 support is disabled.
     #[error("eip-7594 sidecar disallowed")]
     Eip7594SidecarDisallowed,
+    /// Thrown if a blob transaction fetched as cells keeps no cells at all, so there is nothing
+    /// to store.
+    #[error("too few eip-7594 cells")]
+    TooFewEip7594Cells,
 }
 
 /// Represents all errors that can happen when validating transactions for the pool for EIP-7702
@@ -420,7 +424,8 @@ impl InvalidPoolTransactionError {
                     }
                     Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka |
                     Eip4844PoolTransactionError::UnexpectedEip7594SidecarBeforeOsaka |
-                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed => {
+                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed |
+                    Eip4844PoolTransactionError::TooFewEip7594Cells => {
                         // for now we do not want to penalize peers for broadcasting different
                         // sidecars
                         false

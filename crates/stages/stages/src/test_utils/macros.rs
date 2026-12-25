@@ -3,7 +3,7 @@ macro_rules! stage_test_suite {
 
          paste::item! {
             /// Check that the execution is short-circuited if the database is empty.
-            #[tokio::test]
+            #[reth_concurrency::test]
             async fn [< execute_empty_db_ $name>] () {
                 // Set up the runner
                 let runner = $runner::default();
@@ -28,7 +28,7 @@ macro_rules! stage_test_suite {
             }
 
             // Run the complete stage execution flow.
-            #[tokio::test]
+            #[reth_concurrency::test]
             async fn [< execute_ $name>] () {
                 let (target, current_checkpoint) = (500, 100);
 
@@ -63,7 +63,7 @@ macro_rules! stage_test_suite {
             }
 
             // Check that unwind does not panic on no new entries within the input range.
-            #[tokio::test]
+            #[reth_concurrency::test]
             async fn [< unwind_no_new_entries_ $name>] () {
                 // Set up the runner
                 let mut runner = $runner::default();
@@ -92,7 +92,7 @@ macro_rules! stage_test_suite {
             }
 
             // Run complete execute and unwind flow.
-            #[tokio::test]
+            #[reth_concurrency::test]
             async fn [< unwind_ $name>] () {
                 let (target, current_checkpoint) = (500, 100);
 
@@ -159,7 +159,7 @@ macro_rules! stage_test_suite_ext {
 
         paste::item! {
             /// Check that the execution is short-circuited if the target was already reached.
-            #[tokio::test]
+            #[reth_concurrency::test]
             async fn [< execute_already_reached_target_ $name>] () {
                 let current_checkpoint = 1000;
 

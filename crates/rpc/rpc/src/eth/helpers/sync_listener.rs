@@ -115,20 +115,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn completes_immediately_if_not_syncing() {
         let network = TestNetwork { syncing: Arc::new(AtomicBool::new(false)) };
         let fut = SyncListener::new(network, stream::pending::<()>());
         fut.await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn resolves_when_syncing_stops() {
         let syncing = Arc::new(AtomicBool::new(true));
         let network = TestNetwork { syncing: syncing.clone() };
         let (tx, rx) = unbounded_channel();
         let listener = SyncListener::new(network, UnboundedReceiverStream::new(rx));
-        let handle = tokio::spawn(listener);
+        let handle = reth_concurrency::_async::spawn(listener);
 
         syncing.store(false, Ordering::Relaxed);
         let _ = tx.send(());

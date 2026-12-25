@@ -167,12 +167,7 @@ impl<L> RpcServiceBuilder<L> {
         self,
         layer: Option<T>,
     ) -> RpcServiceBuilder<Stack<layer::Either<T, Identity>, L>> {
-        let layer = if let Some(layer) = layer {
-            layer::Either::Left(layer)
-        } else {
-            layer::Either::Right(Identity::new())
-        };
-        RpcServiceBuilder(self.0.layer(layer))
+        RpcServiceBuilder(self.0.option_layer(layer))
     }
 
     /// Add a new layer `T` to the [`RpcServiceBuilder`].

@@ -29,7 +29,7 @@ reth-evm.workspace = true
 reth-eth-wire.workspace = true
 reth-eth-wire-types.workspace = true
 reth-ecies.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-transaction-pool.workspace = true
 reth-storage-api.workspace = true
@@ -45,7 +45,6 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp = { workspace = true, features = ["derive"] }
 enr = { workspace = true, features = ["serde", "rust-secp256k1"] }
-discv5.workspace = true
 
 # reth-ethereum
 reth-ethereum-primitives.workspace = true
@@ -67,7 +66,6 @@ metrics.workspace = true
 
 # misc
 auto_impl.workspace = true
-aquamarine.workspace = true
 tracing.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
@@ -79,6 +77,7 @@ itertools.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-discv4 = { workspace = true, features = ["test-utils"] }
 
@@ -109,6 +108,10 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 fuzz = [
+    "reth-net-banlist/fuzz",
+    "reth-network-types/fuzz",
+    "reth-discv5/fuzz",
+    "reth-net-nat/fuzz",
     "reth-tasks/fuzz",
     "reth-concurrency/fuzz",
     "reth-evm-ethereum?/fuzz",
@@ -116,6 +119,11 @@ fuzz = [
     "reth-network/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-discv4/fuzz",
+    "reth-dns-discovery/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 serde = [
     "dep:serde",
@@ -128,7 +136,6 @@ serde = [
     "alloy-eips/serde",
     "alloy-primitives/serde",
     "alloy-trie/serde",
-    "discv5/serde",
     "parking_lot/serde",
     "rand/serde",
     "smallvec/serde",
@@ -147,6 +154,7 @@ serde = [
     "alloy-eip7928/serde",
 ]
 test-utils = [
+    "enr/k256",
     "reth-transaction-pool/test-utils",
     "reth-network-types/test-utils",
     "reth-chainspec/test-utils",
@@ -160,7 +168,6 @@ test-utils = [
     "dep:reth-evm-ethereum",
     "reth-evm-ethereum?/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
     "reth-stages-types/test-utils",
     "reth-trie/test-utils",
     "reth-evm/test-utils",

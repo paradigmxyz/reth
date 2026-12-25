@@ -8,7 +8,7 @@
 
 use crate::{
     metrics::{IncCounterOnDrop, TaskExecutorMetrics},
-    shutdown::{GracefulShutdown, GracefulShutdownGuard, Shutdown},
+    shutdown::{signal, GracefulShutdown, GracefulShutdownGuard, Shutdown, Signal},
     wait_for_shutdown_progress,
     worker_map::WorkerMap,
     PanickedTaskError, TaskEvent, TaskManager,
@@ -17,16 +17,21 @@ use futures_util::{
     future::{select, BoxFuture},
     Future, FutureExt, TryFutureExt,
 };
-use reth_concurrency::sync::{
-    atomic::{AtomicUsize, Ordering},
-    parking_lot, thread,
-    time::{Duration, Instant},
-    Mutex,
+use reth_concurrency::{
+    _async::{
+        runtime::{Handle, Runtime as TokioRuntime},
+        task::JoinHandle,
+    },
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        parking_lot, thread,
+        time::{Duration, Instant},
+        Mutex,
+    },
 };
 use std::{num::NonZeroUsize, pin::pin, sync::Arc};
-use tokio::{runtime::Handle, sync::mpsc::UnboundedSender, task::JoinHandle};
-use tracing::{debug, error, Span};
-use tracing_futures::Instrument;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{debug, error, Instrument, Span};
 
 #[cfg(feature = "rayon")]
 use crate::pool::{build_pool_with_panic_handler, BlockingTaskGuard, BlockingTaskPool, WorkerPool};
@@ -35,8 +40,6 @@ use reth_concurrency::sync::{
     rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder},
     thread::available_parallelism,
 };
-
-use tokio::runtime::Runtime as TokioRuntime;
 
 /// Default thread keep-alive duration for the tokio runtime.
 pub const DEFAULT_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -246,6 +249,13 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     /// Set the tokio configuration.
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "replacing a native Tokio handle requires running its destructor"
+        )
+    )]
     pub fn with_tokio(mut self, tokio: TokioConfig) -> Self {
         self.tokio = tokio;
         self
@@ -294,6 +304,12 @@ struct RuntimeInner {
     handle: Handle,
     /// Receiver of the shutdown signal.
     on_shutdown: Shutdown,
+    /// Fires when the command is asked to stop, before the shutdown signal.
+    on_shutdown_request: Shutdown,
+    /// Sender of [`RuntimeInner::on_shutdown_request`], taken when it fires.
+    shutdown_request: Mutex<Option<Signal>>,
+    /// Whether [`Runtime::on_shutdown_request`] was called, so the command acts on the request.
+    shutdown_request_awaited: AtomicBool,
     /// Sender half for sending task events to the [`TaskManager`].
     task_events_tx: UnboundedSender<TaskEvent>,
     /// Task executor metrics.
@@ -346,6 +362,7 @@ impl Drop for RuntimeInner {
     fn drop(&mut self) {
         // The last handle can belong to an async task, including one running on this runtime.
         // Without explicit shutdown, let blocking tasks finish in the background in that case.
+        #[cfg(not(all(feature = "fuzz", dst)))]
         if Handle::try_current().is_ok() &&
             let Some(runtime) = self.tokio_runtime.get_mut().unwrap().take()
         {
@@ -466,13 +483,17 @@ impl Runtime {
 impl Runtime {
     /// Creates a lightweight [`Runtime`] for tests with minimal thread pools.
     ///
-    /// If called from within a tokio runtime (e.g. `#[tokio::test]`), attaches to the existing
-    /// handle to avoid shutdown panics when the test runtime is dropped.
+    /// If called from within a tokio runtime (e.g. `#[reth_concurrency::test]`), attaches to the
+    /// existing handle to avoid shutdown panics when the test runtime is dropped.
     pub fn test() -> Self {
+        #[cfg(not(all(feature = "fuzz", dst)))]
         let config = match Handle::try_current() {
             Ok(handle) => Self::test_config().with_tokio(TokioConfig::existing_handle(handle)),
             Err(_) => Self::test_config(),
         };
+        #[cfg(all(feature = "fuzz", dst))]
+        let config =
+            Self::test_config().with_tokio(TokioConfig::existing_handle(Handle::current()));
         RuntimeBuilder::new(config).build().expect("failed to build test Runtime")
     }
 
@@ -516,22 +537,53 @@ impl Runtime {
         &self.0.on_shutdown
     }
 
+    /// Returns a future that resolves once [`Runtime::request_shutdown`] is called.
+    ///
+    /// The request comes before the shutdown signal, so the command can stop components that
+    /// depend on spawned tasks while those tasks still run.
+    pub fn on_shutdown_request(&self) -> Shutdown {
+        self.0.shutdown_request_awaited.store(true, Ordering::Relaxed);
+        self.0.on_shutdown_request.clone()
+    }
+
+    /// Asks the command to stop, ahead of the shutdown signal, and returns whether it listens for
+    /// the request through [`Runtime::on_shutdown_request`].
+    pub fn request_shutdown(&self) -> bool {
+        if let Some(request) = self.0.shutdown_request.lock().unwrap().take() {
+            request.fire();
+        }
+        self.0.shutdown_request_awaited.load(Ordering::Relaxed)
+    }
+
     /// Spawns a future on the tokio runtime depending on the [`TaskKind`].
     fn spawn_on_rt<F>(&self, fut: F, task_kind: TaskKind) -> JoinHandle<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match task_kind {
-            TaskKind::Default => self.0.handle.spawn(fut),
+            TaskKind::Default => spawn_async(&self.0.handle, fut),
             TaskKind::Blocking => {
-                let handle = self.0.handle.clone();
-                self.0.handle.spawn_blocking(move || handle.block_on(fut))
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    let handle = self.0.handle.clone();
+                    self.0.handle.spawn_blocking(move || handle.block_on(fut))
+                }
+                #[cfg(all(feature = "fuzz", dst))]
+                reth_concurrency::_async::spawn(fut)
             }
         }
     }
 
     /// Spawns a regular task depending on the given [`TaskKind`].
     fn spawn_task_as(&self, fut: BoxFuture<'static, ()>, task_kind: TaskKind) -> JoinHandle<()> {
+        self.spawn_on_rt(self.regular_task(fut, &task_kind), task_kind)
+    }
+
+    fn regular_task(
+        &self,
+        fut: BoxFuture<'static, ()>,
+        task_kind: &TaskKind,
+    ) -> impl Future<Output = ()> + use<> {
         match task_kind {
             TaskKind::Default => self.0.metrics.inc_regular_tasks(),
             TaskKind::Blocking => self.0.metrics.inc_regular_blocking_tasks(),
@@ -543,15 +595,11 @@ impl Runtime {
             TaskKind::Blocking => self.0.metrics.finished_regular_blocking_tasks_total.clone(),
         };
 
-        let task = {
-            async move {
-                let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
-                let _ = select(on_shutdown, fut).await;
-            }
+        async move {
+            let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
+            let _ = select(on_shutdown, fut).await;
         }
-        .in_current_span();
-
-        self.spawn_on_rt(task, task_kind)
+        .in_current_span()
     }
 
     /// Spawns the task onto the runtime.
@@ -576,6 +624,17 @@ impl Runtime {
         self.spawn_task_as(fut.boxed(), TaskKind::Blocking)
     }
 
+    /// Spawns a shutdown-aware blocking task whose result is delivered separately.
+    pub fn spawn_blocking_task_detached(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        self.spawn_blocking_task(fut);
+        #[cfg(all(feature = "fuzz", dst))]
+        self.spawn_blocking_task(async move {
+            // Detached cache workers report a panic through their response drop guard.
+            let _ = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
+        });
+    }
+
     /// Spawns a blocking closure directly on the tokio runtime, bypassing shutdown
     /// awareness. Useful for raw CPU-bound work.
     pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
@@ -585,7 +644,12 @@ impl Runtime {
     {
         // Erases the closure type so tokio's blocking task machinery is instantiated once per `R`
         // instead of once per closure.
-        self.0.handle.spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            self.0.handle.spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
+        }
+        #[cfg(all(feature = "fuzz", dst))]
+        reth_concurrency::_async::spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
     }
 
     /// Spawns a blocking closure onto the runtime.
@@ -600,14 +664,28 @@ impl Runtime {
     where
         F: FnOnce() + Send + 'static,
     {
+        self.spawn_blocking(self.instrument_blocking_task(func))
+    }
+
+    /// Submits a blocking closure whose caller receives its result separately. Dropping
+    /// the request or firing shutdown leaves the closure running. Simulation runs it on
+    /// an independent logical thread in the current execution.
+    pub fn spawn_blocking_task_fn_detached(&self, func: impl FnOnce() + Send + 'static) {
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        self.spawn_blocking_task_fn(func);
+        #[cfg(all(feature = "fuzz", dst))]
+        thread::spawn(self.instrument_blocking_task(func));
+    }
+
+    fn instrument_blocking_task<F: FnOnce()>(&self, func: F) -> impl FnOnce() + use<F> {
         self.0.metrics.inc_regular_blocking_tasks();
         let finished_counter = self.0.metrics.finished_regular_blocking_tasks_total.clone();
         let span = Span::current();
-        self.spawn_blocking(move || {
+        move || {
             let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
             let _enter = span.enter();
             func()
-        })
+        }
     }
 
     /// Moves the given value to a dedicated background thread for deallocation.
@@ -715,7 +793,7 @@ impl Runtime {
     {
         let on_shutdown = self.0.on_shutdown.clone();
         let fut = f(on_shutdown);
-        self.0.handle.spawn(fut.boxed().in_current_span())
+        spawn_async(&self.0.handle, fut.boxed().in_current_span())
     }
 
     /// Spawns a critical task depending on the given [`TaskKind`].
@@ -776,7 +854,8 @@ impl Runtime {
     /// The given future resolves as soon as the [`Shutdown`] signal is received.
     ///
     /// If this task panics, the [`TaskManager`] is notified. The thread is native outside DST;
-    /// under `fuzz` plus `--cfg dst`, Tokio futures are not driven by the synchronous scheduler.
+    /// under `fuzz` plus `--cfg dst`, the future runs on a logical thread using selected
+    /// primitives.
     pub fn spawn_critical_os_thread<F>(
         &self,
         thread_name: &'static str,
@@ -796,6 +875,7 @@ impl Runtime {
         fut: BoxFuture<'static, ()>,
     ) -> thread::JoinHandle<()> {
         self.0.metrics.inc_critical_tasks();
+        #[cfg(not(all(feature = "fuzz", dst)))]
         let handle = self.0.handle.clone();
         let panicked_tasks_tx = self.0.task_events_tx.clone();
         let on_shutdown = self.0.on_shutdown.clone();
@@ -820,8 +900,13 @@ impl Runtime {
         thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                let _guard = handle.enter();
-                handle.block_on(task);
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    let _guard = handle.enter();
+                    handle.block_on(task);
+                }
+                #[cfg(all(feature = "fuzz", dst))]
+                shuttle::future::block_on(task);
             })
             .unwrap_or_else(|e| panic!("failed to spawn critical OS thread {thread_name:?}: {e}"))
     }
@@ -840,7 +925,7 @@ impl Runtime {
     ///     // await the shutdown signal
     ///     let guard = shutdown.await;
     ///     // do work before exiting the program
-    ///     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    ///     reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
     ///     // allow graceful shutdown
     ///     drop(guard);
     /// });
@@ -879,7 +964,7 @@ impl Runtime {
             .map(drop)
             .in_current_span();
 
-        self.0.handle.spawn(task)
+        spawn_async(&self.0.handle, task)
     }
 
     /// This spawns a regular task onto the runtime.
@@ -895,7 +980,7 @@ impl Runtime {
     ///     // await the shutdown signal
     ///     let guard = shutdown.await;
     ///     // do work before exiting the program
-    ///     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    ///     reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
     ///     // allow graceful shutdown
     ///     drop(guard);
     /// });
@@ -912,7 +997,7 @@ impl Runtime {
             self.0.on_shutdown.clone(),
             GracefulShutdownGuard::new(Arc::clone(&self.0.graceful_tasks)),
         );
-        self.0.handle.spawn(f(on_shutdown).boxed())
+        spawn_async(&self.0.handle, f(on_shutdown).boxed())
     }
 
     /// Sends a request to the `TaskManager` to initiate a graceful shutdown.
@@ -948,11 +1033,25 @@ impl Runtime {
     /// Shuts down the owned tokio runtime for all clones, waiting at most `timeout` for blocking
     /// tasks. Externally supplied runtimes are left running.
     ///
-    /// Panics if called from an async context while an owned runtime remains.
+    /// Natively, panics if called from an async context while an owned runtime remains.
+    /// In DST, waits for graceful tasks and releases the runtime view; the outer execution
+    /// retains ownership of the scheduler.
     pub fn shutdown_timeout(self, timeout: Duration) {
-        let runtime = self.0.tokio_runtime.lock().unwrap().take();
-        if let Some(runtime) = runtime {
-            runtime.shutdown_timeout(timeout);
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let runtime = self.0.tokio_runtime.lock().unwrap().take();
+            if let Some(runtime) = runtime {
+                runtime.shutdown_timeout(timeout);
+            }
+        }
+        // DST runtimes are views, not independently owned schedulers. Graceful tasks must
+        // finish before the outer execution returns.
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            let runtime = self.0.tokio_runtime.lock().unwrap().take();
+            if let Some(_runtime) = runtime {
+                self.graceful_shutdown_with_timeout(timeout);
+            }
         }
     }
 
@@ -997,15 +1096,20 @@ impl RuntimeBuilder {
 
         let (owned_runtime, handle) = match &config.tokio {
             TokioConfig::Owned { worker_threads, thread_keep_alive, thread_name } => {
-                let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder
-                    .enable_all()
-                    .thread_keep_alive(*thread_keep_alive)
-                    .thread_name(*thread_name);
-
-                if let Some(threads) = worker_threads {
-                    builder.worker_threads(*threads);
+                let mut builder = reth_concurrency::_async::runtime::Builder::new_multi_thread();
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    builder
+                        .enable_all()
+                        .thread_keep_alive(*thread_keep_alive)
+                        .thread_name(*thread_name);
+                    if let Some(threads) = worker_threads {
+                        builder.worker_threads(*threads);
+                    }
                 }
+                // The outer deterministic execution owns scheduling, not a native worker pool.
+                #[cfg(all(feature = "fuzz", dst))]
+                let _ = (worker_threads, thread_keep_alive, thread_name);
 
                 let runtime = builder.build()?;
                 let h = runtime.handle().clone();
@@ -1114,7 +1218,7 @@ impl RuntimeBuilder {
             )
         };
 
-        let task_manager_handle = handle.spawn(async move {
+        let task_manager_handle = spawn_async(&handle, async move {
             let result = task_manager.await;
             if let Err(ref err) = result {
                 debug!("{err}");
@@ -1124,10 +1228,14 @@ impl RuntimeBuilder {
 
         let tokio_runtime = Mutex::new(owned_runtime);
         let task_manager_handle = Mutex::new(Some(task_manager_handle));
+        let (shutdown_request, on_shutdown_request) = signal();
         let inner = RuntimeInner {
             tokio_runtime,
             handle,
             on_shutdown,
+            on_shutdown_request,
+            shutdown_request: Mutex::new(Some(shutdown_request)),
+            shutdown_request_awaited: AtomicBool::new(false),
             task_events_tx,
             metrics: Default::default(),
             graceful_tasks,
@@ -1165,15 +1273,26 @@ impl RuntimeBuilder {
     }
 }
 
+fn spawn_async<F>(handle: &Handle, future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        handle.spawn(future)
+    }
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        let _ = handle;
+        reth_concurrency::_async::spawn(future)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use crate::test_utils;
-
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::{future, sync::mpsc};
-    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_concurrency::sync::mpsc;
     use tokio::sync::oneshot;
 
     #[test]
@@ -1196,7 +1315,7 @@ mod tests {
         assert!(matches!(config.tokio, TokioConfig::Owned { worker_threads: Some(2), .. }));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cpu_cores_override_preserves_existing_tokio_runtime() {
         let runtime = TokioRuntime::new().unwrap();
         let config = RuntimeConfig::default()
@@ -1213,6 +1332,7 @@ mod tests {
         )
         .build()
         .unwrap();
+        #[cfg(not(all(feature = "fuzz", dst)))]
         assert_eq!(runtime.handle().metrics().num_workers(), 5);
         assert_eq!(runtime.cpu_pool().current_num_threads(), 5);
         assert_eq!(
@@ -1242,7 +1362,7 @@ mod tests {
         assert_eq!(config.rayon.default_thread_count(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_runtime_config_existing_handle() {
         let rt = TokioRuntime::new().unwrap();
         let config =
@@ -1322,6 +1442,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn last_runtime_clone_can_drop_on_its_worker() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let task_runtime = runtime.clone();
@@ -1341,6 +1463,9 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_with_live_runtime_clones() {
+        use crate::test_utils;
+        use std::future;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let retained = runtime.clone();
@@ -1368,6 +1493,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_preserves_external_runtime() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(
                 Runtime::test_config().with_tokio(TokioConfig::existing_handle(Handle::current())),
@@ -1444,5 +1571,45 @@ mod tests {
         assert_eq!(runtime.proof_account_worker_pool().current_num_threads(), 2);
         assert_eq!(runtime.prewarming_pool().current_num_threads(), 2);
         assert_eq!(runtime.state_trie_overlay_worker_pool().current_num_threads(), 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn service_can_release_a_blocking_worker() {
+        let runtime = Runtime::test();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let service = runtime.spawn_critical_task("release worker", async move {
+            started_rx.await.unwrap();
+            release_tx.send(()).unwrap();
+        });
+        runtime.spawn_blocking_task_detached(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx.await.unwrap();
+        service.await.unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn signal_tasks_run_in_async_tests() {
+        let runtime = Runtime::test();
+        let (signal_tx, signal_rx) = oneshot::channel();
+        let (graceful_tx, graceful_rx) = oneshot::channel();
+        let (critical_tx, critical_rx) = oneshot::channel();
+
+        runtime.spawn_with_signal(|_| async move { signal_tx.send(()).unwrap() });
+        runtime
+            .spawn_with_graceful_shutdown_signal(|_| async move { graceful_tx.send(()).unwrap() });
+        runtime.spawn_critical_with_graceful_shutdown_signal("critical", |_| async move {
+            critical_tx.send(()).unwrap()
+        });
+
+        signal_rx.await.unwrap();
+        graceful_rx.await.unwrap();
+        critical_rx.await.unwrap();
     }
 }

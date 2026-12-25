@@ -24,7 +24,7 @@ use reth_provider::{DatabaseProviderFactory, MetadataProvider, StorageSettings};
 use tempfile::TempDir;
 use tracing::debug;
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_apply_with_import() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -77,10 +77,12 @@ async fn test_apply_with_import() -> Result<()> {
     let mut assert_new_tip = AssertChainTip::new(15);
     assert_new_tip.execute(&mut env).await?;
 
-    Ok(())
+    // The clients in the environment keep the database open.
+    drop(env);
+    setup.stop().await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_assert_mine_block() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -113,7 +115,7 @@ async fn test_testsuite_assert_mine_block() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_produce_blocks() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -132,7 +134,7 @@ async fn test_testsuite_produce_blocks() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_create_fork() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -151,7 +153,7 @@ async fn test_testsuite_create_fork() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_reorg_with_tagging() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -182,7 +184,7 @@ async fn test_testsuite_reorg_with_tagging() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_deep_reorg() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -223,7 +225,7 @@ async fn test_testsuite_deep_reorg() -> Result<()> {
 /// - Block production can happen on different nodes
 /// - Chain tips can be compared between nodes
 /// - Node-specific state is properly tracked
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testsuite_multinode_block_production() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -255,7 +257,7 @@ async fn test_testsuite_multinode_block_production() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_setup_builder_with_custom_tree_config() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -272,7 +274,7 @@ async fn test_setup_builder_with_custom_tree_config() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_setup_builder_with_storage_v2() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -293,7 +295,7 @@ async fn test_setup_builder_with_storage_v2() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_setup_builder_with_attributes_generator() -> Result<()> {
     reth_tracing::init_test_tracing();
 

@@ -9,14 +9,18 @@
 
 use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlayStateProvider};
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{map::B256Map, BlockNumber, B256};
+use alloy_primitives::{
+    map::{B256Map, HashMap},
+    BlockNumber, B256,
+};
 // Shared with native database unwind and engine persistence; those callers are not simulated.
 use parking_lot::RwLock;
+use reth_lru::LruMap;
 use reth_metrics::{
     metrics::{Counter, Gauge},
     Metrics,
 };
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
@@ -25,12 +29,16 @@ use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::trie_cursor::{InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory};
 use reth_trie_common::updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted};
 use reth_trie_db::{DatabaseTrieCursorFactory, TrieTableAdapter};
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::RangeInclusive,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 use tracing::{debug, warn};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use parking_lot::Mutex;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::{parking_lot::Mutex, time::Instant};
 
 #[cfg(test)]
 use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
@@ -160,12 +168,23 @@ where
     Ok(TrieUpdatesSorted::new(account_nodes, storage_tries))
 }
 
+/// Maximum number of ranges retained for anchors that peers choose, since keys change with every
+/// persisted `Finish` and small ranges would otherwise pile up under [`MAX_BOUNDED_RANGE_NODES`].
+const MAX_BOUNDED_RANGES: u32 = 8;
+
+/// Most trie nodes retained across the ranges for anchors that peers choose, about 400 MB at the
+/// ~200 bytes a node took in measurements. On mainnet this binds before the count.
+const MAX_BOUNDED_RANGE_NODES: usize = 2_000_000;
+
 /// Thread-safe changeset cache.
 ///
 /// The `RwLock` enables concurrent reads while ensuring exclusive access for writes.
 #[derive(Debug)]
 pub(crate) struct ChangesetCache {
     inner: RwLock<ChangesetCacheInner>,
+    /// Reverts of the ranges peers chose most recently. Kept apart from `inner`, which only evicts
+    /// by block number, so peers can't grow it.
+    bounded_ranges: Mutex<BoundedRanges>,
 }
 
 impl Default for ChangesetCache {
@@ -180,7 +199,10 @@ impl ChangesetCache {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     pub(crate) fn new() -> Self {
-        Self { inner: RwLock::new(ChangesetCacheInner::new()) }
+        Self {
+            inner: RwLock::new(ChangesetCacheInner::new()),
+            bounded_ranges: Mutex::new(BoundedRanges::new(MAX_BOUNDED_RANGE_NODES)),
+        }
     }
 
     /// Evicts changesets for blocks below the given block number.
@@ -321,6 +343,259 @@ impl ChangesetCache {
                 format!("block hash not found for block number {}", end_block),
             ))
         })?;
+        if let Some(accumulated_reverts) =
+            self.get_cached_range(provider, range, end_block_hash, write_reverts_to_cache)?
+        {
+            return Ok(accumulated_reverts)
+        }
+
+        warn!(
+            target: "trie::changeset_cache",
+            start_block,
+            end_block,
+            "Changeset cache MISS in range, falling back to aggregate DB-based computation"
+        );
+
+        let finish_builder = finish_builder();
+        let finish_state = finish_builder.parent_state().cloned();
+        let overlay = finish_builder.with_no_reverts().build_state_trie_overlay_at_frontiers(
+            provider,
+            partial_state_trie,
+            finish,
+            true,
+        )?;
+
+        // Forward updates are a best-effort optimization to speed up compute_range_trie_changesets,
+        // missing blocks do not affect correctness.
+        let mut forward_updates = finish_state
+            .iter()
+            .flat_map(|state| state.chain())
+            .take_while(|state| state.number() >= start_block)
+            .map(|state| (state.number(), state.block_ref().trie_updates()))
+            .collect::<Vec<_>>();
+        forward_updates.reverse();
+
+        let state_trie_provider = OverlayStateProvider::<&P, N>::new_with_state_trie(
+            provider,
+            overlay,
+            provider.cached_storage_settings().is_v2(),
+        );
+
+        // Reverts for the blocks above the range rebuild the trie at its end. Reuse them from the
+        // cache, so walking a reorg down one block at a time rewinds each block once rather than
+        // rewinding every block above it again.
+        let suffix_reverts = if end_block < finish.number {
+            let suffix_range = (end_block + 1)..=finish.number;
+            let suffix_reverts = match self.get_cached_range(
+                provider,
+                suffix_range.clone(),
+                finish.hash,
+                write_reverts_to_cache,
+            )? {
+                Some(suffix_reverts) => suffix_reverts,
+                None => {
+                    let suffix_reverts =
+                        Arc::new(crate::changesets::compute_range_trie_changesets(
+                            provider,
+                            &state_trie_provider,
+                            &forward_updates,
+                            suffix_range,
+                            finish.number,
+                        )?);
+                    if write_reverts_to_cache {
+                        self.inner.write().insert(
+                            ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash),
+                            Arc::clone(&suffix_reverts),
+                        );
+                    }
+                    suffix_reverts
+                }
+            };
+            Some(suffix_reverts)
+        } else {
+            None
+        };
+
+        let accumulated_reverts =
+            Arc::new(crate::changesets::compute_range_trie_changesets_with_suffix(
+                provider,
+                &state_trie_provider,
+                &forward_updates,
+                start_block..=end_block,
+                finish.number,
+                suffix_reverts.as_deref(),
+            )?);
+
+        let elapsed = timer.elapsed();
+
+        let num_account_nodes = accumulated_reverts.account_nodes_ref().len();
+        let num_storage_tries = accumulated_reverts.storage_tries_ref().len();
+
+        debug!(
+            target: "trie::changeset_cache",
+            ?elapsed,
+            start_block,
+            end_block,
+            ?end_block_hash,
+            num_blocks = end_block.saturating_sub(start_block).saturating_add(1),
+            num_account_nodes,
+            num_storage_tries,
+            "Finished accumulating trie reverts for block range"
+        );
+
+        if write_reverts_to_cache {
+            self.inner.write().insert(
+                ChangesetRangeKey::new(start_block, end_block, end_block_hash),
+                Arc::clone(&accumulated_reverts),
+            );
+        }
+
+        Ok(accumulated_reverts)
+    }
+
+    /// Like [`Self::get_or_compute_range`] for a `range` ending at `finish`, but retains the
+    /// reverts in the bounded set instead of the shared cache.
+    pub(crate) fn get_or_compute_bounded_range<N, P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        finish_builder: impl Fn() -> OverlayBuilder<N>,
+    ) -> ProviderResult<Arc<TrieUpdatesSorted>>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        if let Some(accumulated_reverts) = self.cached_bounded_range(
+            provider,
+            &range,
+            partial_state_trie,
+            finish,
+            u64::MAX,
+            &finish_builder,
+        )? {
+            return Ok(accumulated_reverts)
+        }
+        let accumulated_reverts = self.get_or_compute_range(
+            provider,
+            range.clone(),
+            partial_state_trie,
+            finish,
+            false,
+            finish_builder,
+        )?;
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
+        self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
+        Ok(accumulated_reverts)
+    }
+
+    /// Returns the reverts of `range` ending at `finish` from the bounded set or the engine's, or
+    /// extends a retained prefix by blocks the engine holds or at most `max_extension` others.
+    pub(crate) fn cached_bounded_range<N, P>(
+        &self,
+        provider: &P,
+        range: &RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        max_extension: u64,
+        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+    ) -> ProviderResult<Option<Arc<TrieUpdatesSorted>>>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), finish.hash);
+        if let Some(accumulated_reverts) = self.bounded_ranges.lock().ranges.get(&key) {
+            return Ok(Some(Arc::clone(accumulated_reverts)))
+        }
+        let shared = self.inner.read().get(&key);
+        if let Some(accumulated_reverts) = shared {
+            self.bounded_ranges.lock().insert(key, Arc::clone(&accumulated_reverts));
+            return Ok(Some(accumulated_reverts))
+        }
+        // Persistence moves `finish` past a retained range, so extend it by the newly persisted
+        // blocks rather than rewinding every block of the range again.
+        let Some((older_key, older)) = self.bounded_prefix(provider, range)? else {
+            return Ok(None)
+        };
+        // The engine retains recently persisted blocks, so only a suffix it lacks is bounded.
+        let suffix_blocks = (older_key.end_block + 1)..=*range.end();
+        let suffix =
+            match self.get_cached_range(provider, suffix_blocks.clone(), finish.hash, false)? {
+                Some(suffix) => suffix,
+                None if *range.end() - older_key.end_block > max_extension => return Ok(None),
+                None => self.get_or_compute_range(
+                    provider,
+                    suffix_blocks,
+                    partial_state_trie,
+                    finish,
+                    false,
+                    finish_builder,
+                )?,
+            };
+        // `merge_slice` gives precedence to earlier items, so pass the older range first.
+        let accumulated_reverts = Arc::new(TrieUpdatesSorted::merge_slice(&[older, suffix]));
+        let mut bounded_ranges = self.bounded_ranges.lock();
+        bounded_ranges.remove(&older_key);
+        bounded_ranges.insert(key, Arc::clone(&accumulated_reverts));
+        Ok(Some(accumulated_reverts))
+    }
+
+    // Returns the longest retained range that starts with `range` and ends at a canonical block
+    // inside it. After a reorg, stale ranges can end at the same height, so each is checked.
+    fn bounded_prefix<P: BlockNumReader>(
+        &self,
+        provider: &P,
+        range: &RangeInclusive<BlockNumber>,
+    ) -> ProviderResult<Option<(ChangesetRangeKey, Arc<TrieUpdatesSorted>)>> {
+        let mut candidates = self
+            .bounded_ranges
+            .lock()
+            .ranges
+            .iter()
+            .filter(|(key, _)| key.start_block == *range.start() && key.end_block < *range.end())
+            .map(|(key, reverts)| (*key, Arc::clone(reverts)))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(key.end_block));
+        for (key, reverts) in candidates {
+            if provider.block_hash(key.end_block)? == Some(key.end_block_hash) {
+                return Ok(Some((key, reverts)))
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the trie reverts for `range` when the cache can serve them without computing.
+    ///
+    /// Tries the range itself, then the range one block shorter at its start plus that block,
+    /// then every block of the range one by one. Retains a range it assembled when
+    /// `write_reverts_to_cache` is set.
+    fn get_cached_range<P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        end_block_hash: B256,
+        write_reverts_to_cache: bool,
+    ) -> ProviderResult<Option<Arc<TrieUpdatesSorted>>>
+    where
+        P: BlockNumReader,
+    {
+        let start_block = *range.start();
+        let end_block = *range.end();
+        let timer = Instant::now();
         let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
 
         if let Some(accumulated_reverts) = self.inner.read().get(&range_key) {
@@ -336,7 +611,35 @@ impl ChangesetCache {
                 "Changeset cache HIT for block range"
             );
 
-            return Ok(accumulated_reverts)
+            return Ok(Some(accumulated_reverts))
+        }
+
+        // A range assembled while walking a reorg down usually extends the one assembled for the
+        // block above it by a single block.
+        if start_block < end_block {
+            let start_block_hash = block_hash_or_err(provider, start_block)?;
+            let newer_key = ChangesetRangeKey::new(start_block + 1, end_block, end_block_hash);
+            let start_key = ChangesetRangeKey::single(start_block, start_block_hash);
+            let inner = self.inner.read();
+            if let Some(newer) = inner.peek(&newer_key) &&
+                let Some(oldest) = inner.peek(&start_key)
+            {
+                drop(inner);
+                // `merge_slice` gives precedence to earlier items, so pass the oldest first.
+                let accumulated_reverts =
+                    Arc::new(TrieUpdatesSorted::merge_slice(&[oldest, newer]));
+                debug!(
+                    target: "trie::changeset_cache",
+                    elapsed = ?timer.elapsed(),
+                    start_block,
+                    end_block,
+                    "Extended cached trie reverts by one block"
+                );
+                if write_reverts_to_cache {
+                    self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
+                }
+                return Ok(Some(accumulated_reverts))
+            }
         }
 
         let mut cached_reverts =
@@ -348,12 +651,7 @@ impl ChangesetCache {
             let block_hash = if block_number == end_block {
                 end_block_hash
             } else {
-                provider.block_hash(block_number)?.ok_or_else(|| {
-                    ProviderError::other(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("block hash not found for block number {}", block_number),
-                    ))
-                })?
+                block_hash_or_err(provider, block_number)?
             };
 
             debug!(
@@ -395,72 +693,24 @@ impl ChangesetCache {
             if write_reverts_to_cache {
                 self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
             }
-            return Ok(accumulated_reverts)
+            return Ok(Some(accumulated_reverts))
         }
 
-        warn!(
-            target: "trie::changeset_cache",
-            start_block,
-            end_block,
-            "Changeset cache MISS in range, falling back to aggregate DB-based computation"
-        );
-
-        let finish_builder = finish_builder();
-        let finish_state = finish_builder.parent_state().cloned();
-        let overlay = finish_builder.with_no_reverts().build_state_trie_overlay_at_frontiers(
-            provider,
-            partial_state_trie,
-            finish,
-            true,
-        )?;
-
-        // Forward updates are a best-effort optimization to speed up compute_range_trie_changesets,
-        // missing blocks do not affect correctness.
-        let mut forward_updates = finish_state
-            .iter()
-            .flat_map(|state| state.chain())
-            .take_while(|state| state.number() >= start_block)
-            .map(|state| (state.number(), state.block_ref().trie_updates()))
-            .collect::<Vec<_>>();
-        forward_updates.reverse();
-
-        let state_trie_provider = OverlayStateProvider::<&P, N>::new_with_state_trie(
-            provider,
-            overlay,
-            provider.cached_storage_settings().is_v2(),
-        );
-
-        let accumulated_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
-            provider,
-            &state_trie_provider,
-            &forward_updates,
-            start_block..=end_block,
-            finish.number,
-        )?);
-
-        let elapsed = timer.elapsed();
-
-        let num_account_nodes = accumulated_reverts.account_nodes_ref().len();
-        let num_storage_tries = accumulated_reverts.storage_tries_ref().len();
-
-        debug!(
-            target: "trie::changeset_cache",
-            ?elapsed,
-            start_block,
-            end_block,
-            ?end_block_hash,
-            num_blocks = end_block.saturating_sub(start_block).saturating_add(1),
-            num_account_nodes,
-            num_storage_tries,
-            "Finished accumulating trie reverts for block range"
-        );
-
-        if write_reverts_to_cache {
-            self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
-        }
-
-        Ok(accumulated_reverts)
+        Ok(None)
     }
+}
+
+/// Returns the canonical hash of `block_number`, or an error when it is unknown.
+fn block_hash_or_err<P: BlockNumReader>(
+    provider: &P,
+    block_number: BlockNumber,
+) -> ProviderResult<B256> {
+    provider.block_hash(block_number)?.ok_or_else(|| {
+        ProviderError::other(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("block hash not found for block number {}", block_number),
+        ))
+    })
 }
 
 /// Cache key for one contiguous range of canonical trie changesets.
@@ -482,6 +732,46 @@ impl ChangesetRangeKey {
 
     const fn single(block_number: BlockNumber, block_hash: B256) -> Self {
         Self::new(block_number, block_number, block_hash)
+    }
+}
+
+// Reverts of the ranges peers chose, bounded both in count and in trie nodes.
+#[derive(Debug)]
+struct BoundedRanges {
+    ranges: LruMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>,
+    // Trie nodes held across `ranges`.
+    nodes: usize,
+    max_nodes: usize,
+}
+
+impl BoundedRanges {
+    fn new(max_nodes: usize) -> Self {
+        Self { ranges: LruMap::new(MAX_BOUNDED_RANGES), nodes: 0, max_nodes }
+    }
+
+    // Retains `reverts`, evicting the least recently used ranges until it fits. A range over the
+    // whole budget isn't retained, so one peer-chosen root can't flush every other range.
+    fn insert(&mut self, key: ChangesetRangeKey, reverts: Arc<TrieUpdatesSorted>) {
+        self.remove(&key);
+        let nodes = reverts.total_len();
+        if nodes > self.max_nodes {
+            return
+        }
+        while self.nodes + nodes > self.max_nodes &&
+            let Some((_, evicted)) = self.ranges.pop_oldest()
+        {
+            self.nodes -= evicted.total_len();
+        }
+        if let Some((_, evicted)) = self.ranges.insert(key, reverts) {
+            self.nodes -= evicted.total_len();
+        }
+        self.nodes += nodes;
+    }
+
+    fn remove(&mut self, key: &ChangesetRangeKey) {
+        if let Some(removed) = self.ranges.remove(key) {
+            self.nodes -= removed.total_len();
+        }
     }
 }
 
@@ -549,7 +839,11 @@ impl ChangesetCacheInner {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     fn new() -> Self {
-        Self { entries: HashMap::new(), range_starts: BTreeMap::new(), metrics: Default::default() }
+        Self {
+            entries: HashMap::default(),
+            range_starts: BTreeMap::new(),
+            metrics: Default::default(),
+        }
     }
 
     fn get(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
@@ -565,6 +859,11 @@ impl ChangesetCacheInner {
         }
     }
 
+    /// Returns the entry for `key` without counting a hit or miss.
+    fn peek(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
+        self.entries.get(key).cloned()
+    }
+
     fn insert(&mut self, key: ChangesetRangeKey, changesets: Arc<TrieUpdatesSorted>) {
         debug!(
             target: "trie::changeset_cache",
@@ -577,6 +876,21 @@ impl ChangesetCacheInner {
 
         if is_new_entry {
             self.range_starts.entry(key.start_block).or_default().push(key);
+        }
+
+        // A multi-block range supersedes the range one block shorter at its start, which a reorg
+        // walking down would otherwise leave behind for every block. Single-block entries stay.
+        if key.start_block + 1 < key.end_block {
+            let superseded =
+                ChangesetRangeKey::new(key.start_block + 1, key.end_block, key.end_block_hash);
+            if self.entries.remove(&superseded).is_some() &&
+                let Some(keys) = self.range_starts.get_mut(&superseded.start_block)
+            {
+                keys.retain(|k| *k != superseded);
+                if keys.is_empty() {
+                    self.range_starts.remove(&superseded.start_block);
+                }
+            }
         }
 
         // Update size metric
@@ -660,7 +974,10 @@ mod tests {
     };
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
     use reth_storage_api::{StageCheckpointWriter, TrieWriter};
-    use reth_trie::{BranchNodeCompact, Nibbles, SortedTrieData, StateRoot};
+    use reth_trie::{
+        hashed_cursor::HashedPostStateCursorFactory, BranchNodeCompact, Nibbles, SortedTrieData,
+        StateRoot,
+    };
 
     // Helper function to create empty TrieUpdatesSorted for testing
     fn create_test_changesets() -> Arc<TrieUpdatesSorted> {
@@ -772,33 +1089,47 @@ mod tests {
         let mut cumulative_state_revert_prev = cumulative_state_revert.clone();
         cumulative_state_revert_prev.extend_ref_and_sort(&individual_state_revert);
 
-        type DbStateRoot<'a, TX, A> =
-            StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-
         let input_prev = TrieInputSorted::new(
             Arc::default(),
             Arc::new(cumulative_state_revert_prev.clone()),
             cumulative_state_revert_prev.construct_prefix_sets(),
         );
-        let cumulative_trie_updates_prev =
-            DbStateRoot::<_, A>::overlay_root_from_nodes_with_updates(
-                provider.tx_ref(),
-                input_prev,
-            )
-            .unwrap()
-            .1
-            .into_sorted();
+        let cumulative_trie_updates_prev = StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                &input_prev.nodes,
+            ),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &input_prev.state,
+            ),
+        )
+        .with_prefix_sets(input_prev.prefix_sets.freeze())
+        .root_with_updates()
+        .unwrap()
+        .1
+        .into_sorted();
 
         let input = TrieInputSorted::new(
             Arc::new(cumulative_trie_updates_prev.clone()),
             Arc::new(cumulative_state_revert),
             individual_state_revert.construct_prefix_sets(),
         );
-        let trie_updates =
-            DbStateRoot::<_, A>::overlay_root_from_nodes_with_updates(provider.tx_ref(), input)
-                .unwrap()
-                .1
-                .into_sorted();
+        let trie_updates = StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                &input.nodes,
+            ),
+            HashedPostStateCursorFactory::new(
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                &input.state,
+            ),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()
+        .unwrap()
+        .1
+        .into_sorted();
 
         let db_cursor_factory = DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref());
         let state_provider_factory =
@@ -1111,7 +1442,7 @@ mod tests {
 
         let end = 2;
         for range in [1..=end, end + 1..=end] {
-            let result = reth_trie_db::compute_range_trie_changesets(
+            let result = crate::changesets::compute_range_trie_changesets(
                 &*provider,
                 &state_trie_provider,
                 &[(3, Arc::clone(&base_nodes))],
@@ -1166,7 +1497,7 @@ mod tests {
                 empty_overlay(),
                 provider.cached_storage_settings().is_v2(),
             );
-        let result = reth_trie_db::compute_range_trie_changesets(
+        let result = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1178,7 +1509,7 @@ mod tests {
         assert!(!nodes.is_empty());
         assert!(nodes.iter().all(|(_, node)| node.is_none()));
 
-        let first = reth_trie_db::compute_range_trie_changesets(
+        let first = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1186,7 +1517,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let second = reth_trie_db::compute_range_trie_changesets(
+        let second = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1199,7 +1530,7 @@ mod tests {
         assert_eq!(result, merged);
         let forward = [(1, Arc::new(second.clone())), (2, Arc::new(first.clone()))];
         assert_eq!(
-            reth_trie_db::compute_range_trie_changesets(
+            crate::changesets::compute_range_trie_changesets(
                 &*provider,
                 &state_trie_provider,
                 &forward,
@@ -1224,7 +1555,7 @@ mod tests {
             provider.cached_storage_settings().is_v2(),
         );
         let at_first =
-            reth_trie_db::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
+            crate::changesets::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
                 .unwrap();
         assert_eq!(first, at_first);
     }
@@ -1350,7 +1681,7 @@ mod tests {
                 overlay,
                 provider.cached_storage_settings().is_v2(),
             );
-        let actual = reth_trie_db::compute_range_trie_changesets(
+        let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1385,7 +1716,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(*block_changesets, legacy_compute_block_trie_changesets(&*provider, 2));
-        assert_eq!(cache.inner.read().entries.len(), 2);
+        // Block 3's reverts were computed to rebuild the trie at block 2, and are kept for the
+        // next block down.
+        assert_eq!(cache.inner.read().entries.len(), 3);
+        assert!(cache
+            .inner
+            .read()
+            .entries
+            .contains_key(&ChangesetRangeKey::single(3, finish.hash)));
     }
 
     #[reth_concurrency::test]
@@ -1454,7 +1792,7 @@ mod tests {
                 overlay,
                 provider.cached_storage_settings().is_v2(),
             );
-        let actual = reth_trie_db::compute_range_trie_changesets(
+        let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1626,5 +1964,250 @@ mod tests {
         assert!(get_test_changesets(&cache, hash_10b, 10).is_none());
         assert!(get_test_changesets(&cache, hash_10c, 10).is_none());
         assert!(get_test_changesets(&cache, hash_20, 20).is_some());
+    }
+
+    // Persistence moving `Finish` extends a retained bounded range by the new blocks, oldest
+    // reverts first, and the result matches a cold calculation of the whole range.
+    #[reth_concurrency::test]
+    fn bounded_range_extends_after_persistence() {
+        let factory = create_test_provider_factory();
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(0..4).collect::<Vec<_>>();
+        let address = Address::with_last_byte(1);
+        let hashed_address = keccak256(address);
+        let (removed, replaced) = (Nibbles::from_nibbles([1]), Nibbles::from_nibbles([2]));
+        let node = BranchNodeCompact::new(0b0001, 0, 0, vec![], None);
+        let newer_node = BranchNodeCompact::new(0b0011, 0, 0, vec![], None);
+        let storage_updates = |storage_nodes| {
+            TrieUpdatesSorted::new(
+                vec![],
+                B256Map::from_iter([(hashed_address, StorageTrieUpdatesSorted { storage_nodes })]),
+            )
+        };
+        let block_2_updates =
+            Arc::new(storage_updates(vec![(removed, None), (replaced, Some(node.clone()))]));
+        // Block 3 changes a node block 2 set, so the older range's revert must win the merge.
+        let block_3_updates = Arc::new(storage_updates(vec![(replaced, Some(newer_node))]));
+        let provider_rw = factory.provider_rw().unwrap();
+        for block in &blocks {
+            provider_rw.insert_block(block.recovered_block()).unwrap();
+        }
+        provider_rw
+            .write_trie_updates_sorted(&storage_updates(vec![(removed, Some(node.clone()))]))
+            .unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::AccountChangeSets>(1, AccountBeforeTx { address, info: None })
+            .unwrap();
+        provider_rw
+            .save_stage_checkpoint(
+                StageId::Finish,
+                StageCheckpoint::new(2)
+                    .with_finish_stage_checkpoint(FinishCheckpoint { partial_state_trie: Some(1) }),
+            )
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
+        for (block, updates) in [
+            (&blocks[1], Arc::new(storage_updates(vec![(removed, Some(node))]))),
+            (&blocks[2], Arc::clone(&block_2_updates)),
+            (&blocks[3], Arc::clone(&block_3_updates)),
+        ] {
+            in_memory_state_writer.insert_executed(ExecutedBlock::new(
+                Arc::clone(&block.recovered_block),
+                Arc::clone(&block.execution_output),
+                SortedTrieData::new(Arc::default(), updates),
+            ));
+        }
+        let cache = manager.changeset_cache();
+        let before = factory.provider().unwrap();
+        let (before_frontier, before_finish) = database_state_frontiers(&before).unwrap();
+        let compute_before = || {
+            cache
+                .get_or_compute_bounded_range(
+                    &before,
+                    1..=2,
+                    before_frontier,
+                    before_finish,
+                    || manager.overlay_builder(before_finish.hash),
+                )
+                .unwrap()
+        };
+        compute_before();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw.write_trie_updates_sorted(&block_2_updates).unwrap();
+        provider_rw.write_trie_updates_sorted(&block_3_updates).unwrap();
+        provider_rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(3)).unwrap();
+        provider_rw.commit().unwrap();
+        let after = factory.provider().unwrap();
+        let (frontier, finish) = database_state_frontiers(&after).unwrap();
+        let extended = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        let cold = cache
+            .get_or_compute_range(&after, 1..=3, frontier, finish, false, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(extended, cold);
+        assert_eq!(
+            cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![ChangesetRangeKey::new(1, 3, finish.hash)]
+        );
+        // The next request for the range is served from the bounded set as is.
+        let repeated = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&repeated, &extended));
+
+        // A retained range ending at a block that is no longer canonical is not extended.
+        let mut bounded_ranges = cache.bounded_ranges.lock();
+        *bounded_ranges = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        bounded_ranges.insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
+        drop(bounded_ranges);
+        let rebuilt = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(rebuilt, cold);
+
+        // After a reorg a stale range can end at the same height as a canonical one. Used last, it
+        // is checked first, and the canonical range behind it is still extended.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        cache
+            .bounded_ranges
+            .lock()
+            .insert(ChangesetRangeKey::new(1, 2, B256::random()), Arc::default());
+        let extended = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(extended, cold);
+        assert!(!cache
+            .bounded_ranges
+            .lock()
+            .ranges
+            .iter()
+            .any(|(key, _)| *key == ChangesetRangeKey::new(1, 2, before_finish.hash)));
+
+        // Pinning extends a retained prefix by at most `max_extension` blocks.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let pin = |max_extension| {
+            cache
+                .cached_bounded_range(&after, &(1..=3), frontier, finish, max_extension, || {
+                    manager.overlay_builder(finish.hash)
+                })
+                .unwrap()
+        };
+        assert_eq!(pin(0), None);
+        assert_eq!(pin(1), Some(cold.clone()));
+        // Blocks the engine retains extend it whatever their number.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        cache
+            .get_or_compute_range(&after, 3..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert_eq!(pin(0), Some(cold));
+
+        // The engine's exact range is reused instead of extending a retained prefix.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        compute_before();
+        let shared = cache
+            .get_or_compute_range(&after, 1..=3, frontier, finish, true, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        let reused = cache
+            .get_or_compute_bounded_range(&after, 1..=3, frontier, finish, || {
+                manager.overlay_builder(finish.hash)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&reused, &shared));
+        // It's pinned even when no prefix of it is retained.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        assert!(pin(0).is_some_and(|pinned| Arc::ptr_eq(&pinned, &shared)));
+
+        // An overlay built with bounded caching retains the reverts it computes there.
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .with_bounded_trie_revert_caching()
+            .build_state_trie_overlay_at_frontiers(&after, frontier, finish, true)
+            .unwrap();
+        assert_eq!(
+            cache.bounded_ranges.lock().ranges.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![ChangesetRangeKey::new(1, 3, finish.hash)]
+        );
+
+        // A builder pins cached reverts, so its overlay computes none once they're evicted.
+        let mut builder = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .with_bounded_trie_revert_caching();
+        assert!(builder.pin_cached_trie_reverts(&after).unwrap());
+        *cache.bounded_ranges.lock() = BoundedRanges::new(MAX_BOUNDED_RANGE_NODES);
+        let pinned =
+            builder.build_state_trie_overlay_at_frontiers(&after, frontier, finish, true).unwrap();
+        assert!(cache.bounded_ranges.lock().ranges.is_empty());
+        let rewound = manager
+            .overlay_builder(blocks[0].recovered_block().hash())
+            .without_trie_revert_caching()
+            .build_state_trie_overlay_at_frontiers(&after, frontier, finish, true)
+            .unwrap();
+        assert!(!rewound.input().nodes.storage_tries_ref().is_empty());
+        assert_eq!(pinned.input().nodes, rewound.input().nodes);
+    }
+
+    // The bounded ranges evict the least recently used ones until the newest fits in the node
+    // budget, and never retain one larger than the budget.
+    #[test]
+    fn bounded_ranges_evict_to_node_budget() {
+        let reverts = |nodes: u8| {
+            Arc::new(TrieUpdatesSorted::new(
+                (0..nodes).map(|n| (Nibbles::from_nibbles([n >> 4, n & 0xf]), None)).collect(),
+                B256Map::default(),
+            ))
+        };
+        let key = |block| ChangesetRangeKey::single(block, B256::ZERO);
+        let state = |ranges: &BoundedRanges| {
+            (ranges.ranges.iter().map(|(key, _)| key.end_block).collect::<Vec<_>>(), ranges.nodes)
+        };
+        let mut ranges = BoundedRanges::new(10);
+        for block in 1..=3 {
+            ranges.insert(key(block), reverts(4));
+        }
+        assert_eq!(state(&ranges), (vec![3, 2], 8));
+
+        // Replacing a range counts only its new nodes.
+        ranges.insert(key(2), reverts(1));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
+
+        // A range over the budget isn't retained, so it evicts nothing.
+        ranges.insert(key(4), reverts(12));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
+
+        ranges.insert(key(4), reverts(2));
+        assert_eq!(state(&ranges), (vec![4, 2, 3], 7));
+        ranges.remove(&key(4));
+        assert_eq!(state(&ranges), (vec![2, 3], 5));
+
+        // Past the range limit the oldest range is evicted and its nodes uncounted.
+        for block in 0..=MAX_BOUNDED_RANGES as u64 {
+            ranges.insert(key(block), reverts(1));
+        }
+        assert_eq!(
+            state(&ranges),
+            ((1..=MAX_BOUNDED_RANGES as u64).rev().collect(), MAX_BOUNDED_RANGES as usize)
+        );
     }
 }

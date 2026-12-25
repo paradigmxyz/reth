@@ -125,7 +125,8 @@ impl From<EngineApiError> for jsonrpsee_types::error::ErrorObject<'static> {
                     VersionSpecificValidationError::BlockAccessListNotSupported |
                     VersionSpecificValidationError::NoBlockAccessListPostAmsterdam |
                     VersionSpecificValidationError::NoSlotNumberPostAmsterdam |
-                    VersionSpecificValidationError::SlotNumberNotSupported,
+                    VersionSpecificValidationError::SlotNumberNotSupported |
+                    VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam,
                 ),
             ) |
             EngineApiError::UnexpectedRequestsHash => {

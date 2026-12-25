@@ -84,8 +84,8 @@ struct RunArgs {
 struct BlockTestArgs {
     #[command(flatten)]
     run: RunArgs,
-    /// Never deliver a block's access list, so every block executes without one, as a block
-    /// received without its list does.
+    /// Never deliver a block's access list, so it is not checked against the header, as for a
+    /// block received without its list.
     #[arg(long)]
     bal_withhold: bool,
 }

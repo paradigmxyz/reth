@@ -9,6 +9,7 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-engine-primitives = { workspace = true, features = ["std"] }
@@ -25,7 +26,6 @@ alloy-primitives = { workspace = true, features = ["getrandom"] }
 alloy-rpc-types-engine.workspace = true
 
 # async
-tokio.workspace = true
 tokio-stream.workspace = true
 futures-util.workspace = true
 
@@ -35,3 +35,10 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+fuzz = [
+    "reth-payload-builder/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-concurrency/fuzz",
+]

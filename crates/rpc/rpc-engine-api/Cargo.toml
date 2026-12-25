@@ -12,6 +12,7 @@ description = "Implementation of Engine API"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-rpc-api.workspace = true
@@ -46,6 +47,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+serde_json.workspace = true
 reth-ethereum-engine-primitives.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-ethereum-primitives.workspace = true
@@ -57,3 +60,15 @@ reth-node-ethereum.workspace = true
 reth-tasks = { workspace = true, features = ["test-utils"] }
 
 assert_matches.workspace = true
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-provider/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "jsonrpsee-types/fuzz",
+]

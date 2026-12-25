@@ -14,11 +14,13 @@ use crate::{
 use alloy_consensus::{transaction::TransactionMeta, BlockHeader};
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, BlockHash, BlockNumber, Bytes, TxHash, TxNumber, B256};
+use itertools::Itertools;
 use reth_chain_state::{
     CanonicalInMemoryState, ExecutedBlock, ForkChoiceNotifications, ForkChoiceSubscriptions,
     PersistedBlockNotifications, PersistedBlockSubscriptions,
 };
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::time::Instant;
 use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress, StoredBlockBodyIndices};
 use reth_execution_types::{ExecutionOutcome, RecoveredBlockAndExecutionOutput};
 use reth_node_types::{BlockTy, HeaderTy, NodeTypes, NodeTypesWithDB, ReceiptTy, TxTy};
@@ -38,13 +40,12 @@ use reth_storage_overlay::{OverlayStateProvider, OwnedProvider};
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedCursorFactory},
     metrics::TrieRootMetrics,
-    proof::{Proof, StorageProof},
-    MultiProofTargets, StorageRoot, TrieType,
+    proof_v2::MultiProofCalculator,
+    ProofV2Target, StorageRoot, TrieType,
 };
 use std::{
     ops::{RangeBounds, RangeInclusive},
     sync::Arc,
-    time::Instant,
 };
 use tracing::trace;
 
@@ -172,31 +173,38 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
             return Ok(None)
         }
 
-        // The canonical chain in memory when the transaction opened holds the newest blocks.
-        let in_memory_block = provider
-            .head_block()
+        // Both sources use the same window from this snapshot's canonical head.
+        let in_memory_head = provider.head_block();
+        let head = in_memory_head.map_or(finish.block_number, |block| block.number());
+        let oldest = head.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
+        let in_memory_block = in_memory_head
             .into_iter()
             .flat_map(|head| head.chain())
+            .take_while(|block| block.number() >= oldest)
             .find(|state| state.state_root() == state_root)
             .map(|state| state.hash());
         let block_hash = match in_memory_block {
             Some(block_hash) => block_hash,
             None => {
-                let Some(block_hash) =
-                    retained_block_hash::<N>(database_provider, finish.block_number, state_root)?
+                let Some(block_hash) = retained_block_hash::<N>(
+                    database_provider,
+                    oldest..=finish.block_number.min(head),
+                    state_root,
+                )?
                 else {
                     return Ok(None)
                 };
                 block_hash
             }
         };
-        // Peers choose the root, so its reverts stay out of the cache the engine shares.
+        // Peers choose the root, so its reverts go to a bounded cache, not the one the engine
+        // shares.
         Ok(Some(Box::new(HistoricalStateRangeView {
             provider: provider.into_overlay_provider(
                 self.database
                     .overlay_manager()
                     .overlay_builder(block_hash)
-                    .without_trie_revert_caching(),
+                    .with_bounded_trie_revert_caching(),
             ),
         })))
     }
@@ -233,10 +241,9 @@ struct HistoricalStateRangeView<N: ProviderNodeTypes> {
 }
 
 impl<N: ProviderNodeTypes> StateRangeProviderFactory for BlockchainProvider<N> {
-    /// Resolves a retained canonical state root into a pinned range view, preferring a still
-    /// in-memory block over the persisted-history fallback. Resolves nothing while a snap attempt
-    /// is unverified, since no root describes its partially downloaded state, or while the
-    /// `Execution` checkpoint is ahead of `Finish`.
+    /// Resolves a state root from the most recent canonical blocks into a pinned range view,
+    /// preferring an in-memory block over the persisted-history fallback. Resolves nothing while
+    /// a snap attempt is unverified or while the `Execution` checkpoint is ahead of `Finish`.
     fn state_range_provider(&self, state_root: B256) -> ProviderResult<Option<StateRangeView>> {
         self.state_range_view(self.consistent_provider()?, state_root)
     }
@@ -332,13 +339,17 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
     }
 
     fn account_range_proof(&self, keys: &[B256]) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = Proof::new(&self.provider, &self.provider)
-            .multiproof(MultiProofTargets::accounts(keys.iter().copied()))?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .account_multiproof(keys.iter().copied().map(ProofV2Target::new).collect())?;
         Ok(multiproof
-            .account_subtree
-            .into_nodes_sorted()
             .into_iter()
-            .map(|(_, bytes)| bytes)
+            .sorted_unstable_by_key(|node| node.path)
+            .map(|node| alloy_rlp::encode(node.node).into())
             .collect())
     }
 
@@ -347,22 +358,28 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
         hashed_address: B256,
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = StorageProof::new_hashed(&self.provider, &self.provider, hashed_address)
-            .storage_multiproof(keys.iter().copied().collect())?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .storage_multiproof(hashed_address, keys.iter().copied())?;
         Ok(multiproof.subtree.into_nodes_sorted().into_iter().map(|(_, bytes)| bytes).collect())
+    }
+
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        self.provider.pin_cached_trie_reverts()
     }
 }
 
-/// Returns the hash of the canonical block with `state_root` among those retained up to `finish`,
-/// as seen by `provider`.
+/// Returns the newest persisted block hash with `state_root` in the supplied canonical range.
 fn retained_block_hash<N: ProviderNodeTypes>(
     provider: &StateRangeDbProvider<N>,
-    finish: BlockNumber,
+    range: RangeInclusive<BlockNumber>,
     state_root: B256,
 ) -> ProviderResult<Option<B256>> {
-    let oldest = finish.saturating_sub(SNAPSHOT_STATE_RETENTION - 1);
-
-    for number in (oldest..=finish).rev() {
+    for number in range.rev() {
         let Some(header) = provider.sealed_header(number)? else { continue };
         if header.state_root() == state_root {
             return Ok(Some(header.hash()))
@@ -1944,7 +1961,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canon_state_subscriptions() -> eyre::Result<()> {
         let (factory, in_memory_state_writer) =
             create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
@@ -3556,10 +3573,22 @@ mod tests {
         assert!(!account_proof.is_empty());
         assert_eq!(keccak256(&account_proof[0]), state_root);
 
+        assert_eq!(state.account_range_proof(&[])?, vec![account_proof[0].clone()]);
+
         let storage_root = state.storage_root_by_hash(hashed_address)?;
         let storage_proof = state.storage_range_proof(hashed_address, &[hashed_slot])?;
         assert!(!storage_proof.is_empty());
         assert_eq!(keccak256(&storage_proof[0]), storage_root);
+        assert_eq!(state.storage_range_proof(hashed_address, &[])?, vec![storage_proof[0].clone()]);
+
+        let (empty_factory, _) = test_provider_factory_with_genesis()?;
+        let empty_provider = BlockchainProvider::new(empty_factory)?;
+        let empty_state = empty_provider.state_range_provider(EMPTY_ROOT_HASH)?.unwrap();
+        assert_eq!(empty_state.account_range_proof(&[])?, vec![Bytes::from_static(&[0x80])]);
+        assert_eq!(
+            empty_state.storage_range_proof(hashed_address, &[])?,
+            vec![Bytes::from_static(&[0x80])]
+        );
 
         Ok(())
     }
@@ -4145,8 +4174,13 @@ mod tests {
         // Resolving the anchor root must revert the later account and storage changes; state B
         // must not leak into the response.
         let provider = BlockchainProvider::new(factory)?;
-        let state =
+        let mut state =
             provider.state_range_provider(anchor_root)?.expect("retained root must resolve");
+        // Only the anchor, below Finish, needs reverts, which no read has cached yet.
+        assert!(!state.pin_cached_trie_reverts()?);
+        let mut tip =
+            provider.state_range_provider(state_b_root)?.expect("Finish root must resolve");
+        assert!(tip.pin_cached_trie_reverts()?);
         let range = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
         assert_eq!(range.items, vec![(hashed_address, account_a)]);
 
@@ -4154,6 +4188,13 @@ mod tests {
             .storage_range(hashed_address, B256::ZERO, B256::repeat_byte(0xff), 10_000)?
             .expect("account must have storage");
         assert_eq!(storage_range.items, vec![(hashed_slot, value_a)]);
+
+        // The read cached the anchor's reverts, so a new view pins them and reads the same state.
+        let mut state =
+            provider.state_range_provider(anchor_root)?.expect("retained root must resolve");
+        assert!(state.pin_cached_trie_reverts()?);
+        let pinned = state.account_range(B256::ZERO, B256::repeat_byte(0xff), 10_000)?;
+        assert_eq!(pinned.items, range.items);
 
         Ok(())
     }

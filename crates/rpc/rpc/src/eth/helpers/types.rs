@@ -13,16 +13,30 @@ pub type EthRpcConverter<ChainSpec> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Transaction, TxType};
+    use alloy_consensus::{Header, Transaction, TxLegacy, TxType};
     use alloy_eips::eip7702::Authorization;
-    use alloy_primitives::{Address, Signature, B256, U256};
-    use alloy_rpc_types_eth::TransactionRequest;
-    use evm2::evm::EmptyDB;
+    use alloy_network::TransactionBuilder;
+    use alloy_primitives::{Address, Log, Signature, B256, U256};
+    use alloy_rpc_types_eth::{BlockTransactionsKind, TransactionRequest};
+    use evm2::{
+        evm::EmptyDB,
+        interpreter::{op, InstrStop},
+        BaseEvmTypes, Inspector, TxResult,
+    };
+    use evm2_inspectors::transfer::TransferInspector;
     use jsonrpsee_types::error::INVALID_PARAMS_CODE;
     use reth_chainspec::MAINNET;
+    use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
+    use reth_evm::{execute::BlockBuilder, ConfigureEvm, NextBlockEnvAttributes};
     use reth_evm_ethereum::EthEvmEnv;
+    use reth_primitives_traits::{RecoveredBlock, SealedHeader};
     use reth_rpc_convert::RpcConvert;
-    use reth_rpc_eth_types::{simulate::resolve_transaction, EthApiError};
+    use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
+    use reth_rpc_eth_types::{
+        simulate::{build_simulated_block, execute_transactions, resolve_transaction},
+        EthApiError,
+    };
+    use reth_storage_api::noop::NoopProvider;
 
     #[test]
     fn test_resolve_transaction_empty_request() {
@@ -98,6 +112,40 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_transaction_gas_price_sets_typed_fee_caps() {
+        let mut db = EmptyDB::default();
+        let rpc_converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
+
+        let request = TransactionRequest {
+            to: Some(Address::repeat_byte(0xaa).into()),
+            gas_price: Some(7),
+            ..Default::default()
+        };
+
+        for (request, tx_type) in [
+            (
+                TransactionRequest { authorization_list: Some(vec![]), ..request.clone() },
+                TxType::Eip7702,
+            ),
+            (
+                TransactionRequest {
+                    max_fee_per_blob_gas: Some(1),
+                    blob_versioned_hashes: Some(vec![B256::repeat_byte(1)]),
+                    ..request
+                },
+                TxType::Eip4844,
+            ),
+        ] {
+            let result =
+                resolve_transaction(request, 21000, 0, 1, false, &mut db, &rpc_converter).unwrap();
+
+            assert_eq!(result.tx_type(), tx_type);
+            assert_eq!(result.max_fee_per_gas(), 7);
+            assert_eq!(result.max_priority_fee_per_gas(), Some(7));
+        }
+    }
+
+    #[test]
     fn test_resolve_transaction_wraps_max_nonce_when_nonce_check_disabled() {
         let mut db = EmptyDB::default();
         let rpc_converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
@@ -169,5 +217,88 @@ mod tests {
             let tx = converter.tx_env(request, &env).unwrap();
             assert_eq!(tx.effective_gas_price(Some(30)), 30);
         }
+    }
+
+    // Ethereum drops all logs of a failed transaction, but other chains can keep some in the
+    // receipt, such as the transfer of a fee paid in a token.
+    #[test]
+    fn test_simulated_block_keeps_logs_of_failed_calls() {
+        let converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
+        let tx = TransactionSigned::new_unhashed(
+            TxLegacy::default().into(),
+            Signature::test_signature(),
+        );
+        let block = Block {
+            body: BlockBody { transactions: vec![tx; 4], ..Default::default() },
+            ..Default::default()
+        };
+        let block = RecoveredBlock::new_unhashed(block, vec![Address::ZERO; 4]);
+        let results = [
+            (false, InstrStop::Revert, 2),
+            (true, InstrStop::Stop, 1),
+            (false, InstrStop::OutOfGas, 1),
+            (true, InstrStop::Stop, 1),
+        ]
+        .map(|(status, stop, logs)| TxResult::<BaseEvmTypes> {
+            status,
+            stop,
+            logs: vec![Log::default(); logs],
+            ..Default::default()
+        });
+
+        let simulated = build_simulated_block::<EthApiError, _, BaseEvmTypes>(
+            block,
+            results.to_vec(),
+            BlockTransactionsKind::Hashes,
+            &converter,
+        )
+        .unwrap();
+
+        let calls: Vec<_> = simulated
+            .calls
+            .iter()
+            .map(|call| {
+                let indices: Vec<_> = call.logs.iter().filter_map(|log| log.log_index).collect();
+                (call.status, call.error.is_some(), indices)
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (false, true, vec![0, 1]),
+                (true, false, vec![2]),
+                (false, true, vec![3]),
+                (true, false, vec![4]),
+            ]
+        );
+    }
+
+    // On chains with atomic batches the transfer tracer can hold logs that the EVM rolled back.
+    #[reth_concurrency::test]
+    fn test_failed_call_ignores_tracer_logs() {
+        let evm_config = EthEvmConfig::new(MAINNET.clone());
+        let parent =
+            SealedHeader::seal_slow(Header { gas_limit: 30_000_000, ..Default::default() });
+        let attributes = NextBlockEnvAttributes::build_pending_env(&parent, None);
+        let mut builder =
+            evm_config.builder_for_next_block(EmptyDB::default(), &parent, attributes).unwrap();
+        let mut inspector = TransferInspector::new(false).with_logs(true);
+        Inspector::<BaseEvmTypes>::log(&mut inspector, &Log::default(), builder.evm_mut());
+        builder.evm_mut().set_inspector(inspector);
+
+        let (_, results) = execute_transactions(
+            builder,
+            NoopProvider::default(),
+            vec![TransactionRequest::default().gas_price(0).with_deploy_code([op::INVALID])],
+            &mut None,
+            1,
+            None,
+            &EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone())),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+
+        assert!(!results[0].status);
+        assert_eq!(results[0].logs, []);
     }
 }

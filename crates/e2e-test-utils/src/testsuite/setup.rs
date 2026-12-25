@@ -3,22 +3,25 @@
 use crate::{
     testsuite::{actions::expect_fcu_valid, Environment},
     wait::{poll_until, poll_until_with, PollOpts},
-    E2ETestSetupExt, NodeBuilderHelper,
+    E2ETestSetupExt, NodeBuilderHelper, NodeHelperType,
 };
 use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadAttributes};
 use eyre::{eyre, Result};
+use futures_util::future::BoxFuture;
 use reth_chainspec::ChainSpec;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
-#[cfg(feature = "chain-import")]
-use std::path::Path;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use tracing::debug;
 
+#[cfg(feature = "chain-import")]
+use crate::setup_import::ChainImportResult;
+#[cfg(feature = "chain-import")]
+use std::path::Path;
+
 /// Configuration for setting up test environment
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub struct Setup<I> {
     /// Chain specification to use
     pub chain_spec: Option<Arc<ChainSpec>>,
@@ -26,8 +29,9 @@ pub struct Setup<I> {
     pub network: NetworkSetup,
     /// Engine tree configuration
     pub tree_config: TreeConfig,
-    /// Shutdown channel to stop nodes when setup is dropped
-    shutdown_tx: Option<mpsc::Sender<()>>,
+    // Owns the launched nodes and stops them when called. Dropping it only drops the nodes.
+    #[debug(skip)]
+    stop_nodes: Option<StopNodes>,
     /// Is this setup in dev mode
     pub is_dev: bool,
     /// Whether to use v2 storage mode (hashed keys, static file changesets, rocksdb history).
@@ -36,10 +40,6 @@ pub struct Setup<I> {
     pub storage_v2: bool,
     /// Tracks instance generic.
     _phantom: PhantomData<I>,
-    /// Holds the import result to keep nodes alive when using imported chain
-    /// This is stored as an option to avoid lifetime issues with `tokio::spawn`
-    #[cfg(feature = "chain-import")]
-    import_result_holder: Option<crate::setup_import::ChainImportResult>,
     /// Path to RLP file to import during setup
     pub import_rlp_path: Option<std::path::PathBuf>,
 }
@@ -50,22 +50,11 @@ impl<I> Default for Setup<I> {
             chain_spec: None,
             network: NetworkSetup::default(),
             tree_config: TreeConfig::default(),
-            shutdown_tx: None,
+            stop_nodes: None,
             is_dev: true,
             storage_v2: StorageArgs::default().v2,
             _phantom: Default::default(),
-            #[cfg(feature = "chain-import")]
-            import_result_holder: None,
             import_rlp_path: None,
-        }
-    }
-}
-
-impl<I> Drop for Setup<I> {
-    fn drop(&mut self) {
-        // Send shutdown signal if the channel exists
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.try_send(());
         }
     }
 }
@@ -147,9 +136,12 @@ where
             node_clients.push(crate::testsuite::NodeClient::new(rpc, auth, url));
         }
 
-        // Store the import result to keep nodes alive
-        // They will be dropped when the Setup is dropped
-        self.import_result_holder = Some(import_result);
+        self.stop_nodes = Some(Box::new(move || {
+            Box::pin(async move {
+                let ChainImportResult { nodes, _temp_dirs, .. } = import_result;
+                stop_nodes(nodes).await
+            })
+        }));
 
         // Finalize setup - this will wait for nodes and initialize states
         self.finalize_setup(env, node_clients, true).await
@@ -184,9 +176,6 @@ where
         let chain_spec =
             self.chain_spec.clone().ok_or_else(|| eyre!("Chain specification is required"))?;
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
-        self.shutdown_tx = Some(shutdown_tx);
-
         let tree_config = self.tree_config.clone();
 
         let result = N::test_setup(
@@ -199,6 +188,7 @@ where
         .with_dev_mode(self.is_dev)
         .with_storage_v2(self.storage_v2)
         .with_connect_nodes(self.network.connect_nodes)
+        .with_restartable_nodes()
         .build()
         .await;
 
@@ -210,14 +200,7 @@ where
                     node_clients.push(node.to_node_client()?);
                 }
 
-                // spawn a separate task just to handle the shutdown
-                tokio::spawn(async move {
-                    // keep nodes in scope to ensure they're not dropped
-                    let _nodes = nodes;
-                    // Wait for shutdown signal
-                    let _ = shutdown_rx.recv().await;
-                    // nodes will be dropped here when the test completes
-                });
+                self.stop_nodes = Some(Box::new(move || Box::pin(stop_nodes(nodes))));
             }
             Err(e) => {
                 return Err(eyre!("Failed to setup nodes: {}", e));
@@ -228,16 +211,22 @@ where
         self.finalize_setup(env, node_clients, false).await
     }
 
+    /// Stops the launched nodes and waits until their databases are closed.
+    ///
+    /// Drop every [`NodeClient`](crate::testsuite::NodeClient) of the nodes first, since it keeps
+    /// their database open.
+    pub async fn stop(self) -> Result<()> {
+        let Some(stop_nodes) = self.stop_nodes else { return Ok(()) };
+        stop_nodes().await
+    }
+
     /// Create nodes with imported chain data
     ///
     /// Note: Currently this only supports `EthereumNode` due to the import process
     /// being Ethereum-specific. The generic parameter N is kept for consistency
     /// with other methods but is not used.
     #[cfg(feature = "chain-import")]
-    async fn create_nodes_with_import(
-        &self,
-        rlp_path: &Path,
-    ) -> Result<crate::setup_import::ChainImportResult> {
+    async fn create_nodes_with_import(&self, rlp_path: &Path) -> Result<ChainImportResult> {
         let chain_spec =
             self.chain_spec.clone().ok_or_else(|| eyre!("Chain specification is required"))?;
 
@@ -416,4 +405,17 @@ impl NetworkSetup {
     pub const fn multi_node_unconnected(count: usize) -> Self {
         Self { node_count: count, connect_nodes: false }
     }
+}
+
+// Stops the nodes it owns when called. A closure, since a boxed future would not be `Sync`.
+type StopNodes = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+// Stops `nodes` one after the other, waiting until the database of each is closed.
+async fn stop_nodes<N: NodeBuilderHelper>(nodes: Vec<NodeHelperType<N>>) -> Result<()> {
+    for node in nodes {
+        // Otherwise a backfill in flight can end the engine loop before it sees the shutdown.
+        node.shutdown_engine().await?;
+        node.stop().await?;
+    }
+    Ok(())
 }

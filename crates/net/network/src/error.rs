@@ -63,6 +63,15 @@ pub enum NetworkError {
     /// See also [`DnsResolver`](reth_dns_discovery::DnsResolver::from_system_conf)
     #[error("failed to configure DNS resolver: {0}")]
     DnsResolver(#[from] NetError),
+    /// The configured hello message cannot be used for sessions.
+    #[error("invalid local hello message")]
+    InvalidHello(#[from] P2PHandshakeError),
+    /// Built-in `snap/2` is enabled together with other `RLPx` subprotocols.
+    ///
+    /// `snap/2` is only served on connections that share nothing but `eth` and `snap/2`, so a
+    /// session that also shares another subprotocol would negotiate `snap/2` without serving it.
+    #[error("built-in snap/2 cannot be combined with other RLPx subprotocols")]
+    SnapWithSubprotocols,
 }
 
 impl NetworkError {
@@ -152,30 +161,16 @@ impl SessionError for EthStreamError {
                         P2PStreamError::EmptyProtocolMessage |
                         P2PStreamError::ParseSharedCapability(_) |
                         P2PStreamError::CapabilityNotShared |
+                        // `UselessPeer` is not fatal here: peer rotation sends it to healthy
+                        // peers on established sessions.
                         P2PStreamError::Disconnected(
-                            DisconnectReason::UselessPeer |
-                                DisconnectReason::IncompatibleP2PProtocolVersion |
+                            DisconnectReason::IncompatibleP2PProtocolVersion |
                                 DisconnectReason::ProtocolBreach
                         ) |
                         P2PStreamError::MismatchedProtocolVersion { .. }
                 )
             }
-            Self::EthHandshakeError(err) => {
-                #[expect(clippy::match_same_arms)]
-                match err {
-                    EthHandshakeError::NoResponse => {
-                        // this happens when the conn simply stalled
-                        false
-                    }
-                    EthHandshakeError::InvalidFork(_) => {
-                        // this can occur when the remote or our node is running an outdated client,
-                        // we shouldn't treat this as fatal, because the node can come back online
-                        // with an updated version any time
-                        false
-                    }
-                    _ => true,
-                }
-            }
+            Self::EthHandshakeError(_) => self.merits_discovery_ban(),
             _ => false,
         }
     }
@@ -188,13 +183,13 @@ impl SessionError for EthStreamError {
         if let Some(err) = self.as_disconnected() {
             return match err {
                 DisconnectReason::TooManyPeers |
+                DisconnectReason::UselessPeer |
                 DisconnectReason::AlreadyConnected |
                 DisconnectReason::PingTimeout |
                 DisconnectReason::DisconnectRequested |
                 DisconnectReason::TcpSubsystemError => Some(BackoffKind::Low),
 
                 DisconnectReason::ProtocolBreach |
-                DisconnectReason::UselessPeer |
                 DisconnectReason::IncompatibleP2PProtocolVersion |
                 DisconnectReason::NullNodeIdentity |
                 DisconnectReason::ClientQuitting |
@@ -268,18 +263,12 @@ impl SessionError for PendingSessionHandshakeError {
 
     fn is_fatal_protocol_error(&self) -> bool {
         match self {
-            Self::Eth(eth) => eth.is_fatal_protocol_error(),
-            Self::Ecies(err) => matches!(
-                err.inner(),
-                ECIESErrorImpl::TagCheckDecryptFailed |
-                    ECIESErrorImpl::TagCheckHeaderFailed |
-                    ECIESErrorImpl::TagCheckBodyFailed |
-                    ECIESErrorImpl::InvalidAuthData |
-                    ECIESErrorImpl::InvalidAckData |
-                    ECIESErrorImpl::InvalidHeader |
-                    ECIESErrorImpl::Secp256k1(_) |
-                    ECIESErrorImpl::InvalidHandshake { .. }
-            ),
+            // During session setup, `UselessPeer` means the remote has no use for us at all.
+            Self::Eth(eth) => {
+                eth.is_fatal_protocol_error() ||
+                    eth.as_disconnected() == Some(DisconnectReason::UselessPeer)
+            }
+            Self::Ecies(_) => self.merits_discovery_ban(),
             Self::Timeout => false,
             Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => true,
         }
@@ -335,6 +324,21 @@ mod tests {
         ));
 
         assert!(err.is_fatal_protocol_error());
+
+        // Peer rotation sends `UselessPeer` on established sessions.
+        let err = EthStreamError::P2PStreamError(P2PStreamError::Disconnected(
+            DisconnectReason::UselessPeer,
+        ));
+        assert!(!err.is_fatal_protocol_error());
+        assert!(PendingSessionHandshakeError::Eth(err).is_fatal_protocol_error());
+    }
+
+    #[test]
+    fn ecies_unreadable_stream_is_not_banned() {
+        let err = PendingSessionHandshakeError::Ecies(ECIESErrorImpl::UnreadableStream.into());
+
+        assert!(!err.is_fatal_protocol_error());
+        assert!(!err.merits_discovery_ban());
     }
 
     #[test]
@@ -344,6 +348,11 @@ mod tests {
         ));
 
         assert_eq!(err.as_disconnected(), Some(DisconnectReason::TooManyPeers));
+        assert_eq!(err.should_backoff(), Some(BackoffKind::Low));
+
+        let err = EthStreamError::P2PStreamError(P2PStreamError::Disconnected(
+            DisconnectReason::UselessPeer,
+        ));
         assert_eq!(err.should_backoff(), Some(BackoffKind::Low));
 
         let err = EthStreamError::P2PStreamError(P2PStreamError::HandshakeError(
@@ -375,6 +384,14 @@ mod tests {
         assert!(!oversized.is_protocol_breach());
         assert!(!oversized.is_fatal_protocol_error());
         assert_eq!(oversized.should_backoff(), Some(BackoffKind::Medium));
+
+        let oversized_eth =
+            EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+                capability: reth_eth_wire::Capability::eth_68(),
+                message_size: 5,
+                max_size: 4,
+            });
+        assert!(oversized_eth.is_protocol_breach());
 
         let full = EthStreamError::P2PStreamError(P2PStreamError::SubprotocolInboundBufferFull {
             capability,
