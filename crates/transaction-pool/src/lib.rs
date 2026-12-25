@@ -278,6 +278,7 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub use imbl::OrdMap;
+pub use reth_execution_types::ChainBlocks;
 
 pub use crate::{
     batcher::{BatchTxLimits, BatchTxProcessor, BatchTxRequest, BatchTxSendError, BatchTxSender},
@@ -894,6 +895,14 @@ where
 
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>) {
         self.pool.on_canonical_state_change(update);
+    }
+
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        self.pool.on_canonical_state_change_with_blocks(update, Some(blocks));
     }
 
     fn update_accounts(&self, accounts: Vec<ChangedAccount>) {

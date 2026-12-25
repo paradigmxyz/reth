@@ -94,7 +94,7 @@ use alloy_primitives::{
     Address, TxHash, B256,
 };
 use reth_eth_wire_types::HandleMempoolData;
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{ChainBlocks, ChangedAccount};
 
 use alloy_eips::{
     eip2718::Encodable2718,
@@ -109,7 +109,7 @@ use reth_concurrency::sync::{
     parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::Instant,
 };
-use reth_primitives_traits::Recovered;
+use reth_primitives_traits::{BlockBody, Recovered};
 use rustc_hash::FxHashMap;
 use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
@@ -606,6 +606,14 @@ where
 
     /// Updates the entire pool after a new block was executed.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
+        self.on_canonical_state_change_with_blocks(update, None);
+    }
+
+    pub(crate) fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, V::Block>,
+        blocks: Option<&ChainBlocks<'_, V::Block>>,
+    ) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
@@ -628,7 +636,7 @@ where
         self.delete_discarded_blobs(outcome.discarded.iter());
 
         // notify listeners about updates
-        self.notify_on_new_state(outcome);
+        self.notify_on_new_state(outcome, blocks);
     }
 
     /// Performs account updates on the pool.
@@ -974,7 +982,11 @@ where
     }
 
     /// Notifies transaction listeners about changes once a block was processed.
-    fn notify_on_new_state(&self, outcome: OnNewCanonicalStateOutcome<T::Transaction>) {
+    fn notify_on_new_state(
+        &self,
+        outcome: OnNewCanonicalStateOutcome<T::Transaction>,
+        blocks: Option<&ChainBlocks<'_, V::Block>>,
+    ) {
         trace!(target: "txpool", promoted=outcome.promoted.len(), discarded= outcome.discarded.len() ,"notifying listeners on state change");
 
         // notify about promoted pending transactions - emit hashes
@@ -1009,8 +1021,17 @@ where
 
         // broadcast specific transaction events
         self.with_event_listener(|listener| {
-            for tx in &mined {
-                listener.mined(tx, block_hash);
+            if let Some(blocks) = blocks {
+                for (_, block) in blocks.iter() {
+                    let hash = block.hash();
+                    for tx in block.body().transaction_hashes_iter() {
+                        listener.mined(tx, hash);
+                    }
+                }
+            } else {
+                for tx in &mined {
+                    listener.mined(tx, block_hash);
+                }
             }
             for tx in &promoted {
                 listener.pending(tx.hash(), None);

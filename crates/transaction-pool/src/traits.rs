@@ -86,7 +86,7 @@ use alloy_rlp::{length_of_length, Header};
 use futures_util::{ready, Stream};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{ChainBlocks, ChangedAccount};
 use reth_primitives_traits::{Block, InMemorySize, Recovered, SealedBlock, SignedTransaction};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -846,6 +846,18 @@ pub trait TransactionPoolExt: TransactionPool {
     /// finalized, its sidecar is removed from the blob store. This ensures that in case of a reorg,
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
+
+    /// Applies a commit or reorg with the blocks that contain `update.mined_transactions`.
+    ///
+    /// The default forwards to [`Self::on_canonical_state_change`]. Pools that emit mined
+    /// events should use `blocks` to report each transaction's inclusion block.
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        _blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        self.on_canonical_state_change(update);
+    }
 
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);
