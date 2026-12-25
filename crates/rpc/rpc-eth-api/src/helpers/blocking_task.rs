@@ -43,6 +43,13 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// `eth_estimateGas` and the `eth_getLogs` queries that read from the provider.
     fn blocking_io_task_guard(&self) -> &Arc<Semaphore>;
 
+    /// Returns the total number of permits of the blocking IO request semaphore.
+    ///
+    /// This is the configured size of the semaphore, not the number of permits that are free at
+    /// the time of the call. [`acquire_weighted_blocking_io`](Self::acquire_weighted_blocking_io)
+    /// divides it by the weight of a request.
+    fn max_blocking_io_requests(&self) -> usize;
+
     /// Acquires a permit from the tracing task semaphore.
     ///
     /// This should be used for __CPU heavy__ operations like `debug_traceTransaction`,
@@ -137,8 +144,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         &self,
         weight: u32,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
-        let guard = self.blocking_io_task_guard();
-        let total_permits = guard.available_permits().max(1) as u32;
+        let total_permits = self.max_blocking_io_requests().max(1) as u32;
         let weight = weight.max(1);
         let mut permits_to_acquire = (total_permits / weight).max(1);
 
@@ -149,7 +155,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
             permits_to_acquire += 1;
         }
 
-        guard.clone().acquire_many_owned(permits_to_acquire)
+        self.blocking_io_task_guard().clone().acquire_many_owned(permits_to_acquire)
     }
 
     /// Executes the future on a new blocking task.
