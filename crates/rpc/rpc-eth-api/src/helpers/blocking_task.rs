@@ -103,55 +103,6 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         self.blocking_io_task_guard().clone().acquire_many_owned(n)
     }
 
-    /// Acquires permits from the blocking IO request semaphore based on a calculated weight.
-    ///
-    /// The weight determines the maximum number of concurrent requests of this type that can run.
-    /// For example, if the semaphore has 256 total permits and `weight=10`, then at most 10
-    /// concurrent requests of this type are allowed.
-    ///
-    /// The permits acquired per request is calculated as `total_permits / weight`, with an
-    /// adjustment: if this result is even, we add 1 to ensure that `weight - 1` permits are
-    /// always available for other tasks, preventing complete semaphore exhaustion.
-    ///
-    /// This should be used to explicitly limit concurrent requests based on their expected
-    /// resource consumption:
-    ///
-    /// - **Block range queries**: Higher weight for larger ranges (fewer concurrent requests)
-    /// - **Complex calls**: Higher weight for expensive operations
-    /// - **Batch operations**: Higher weight for larger batches
-    /// - **Historical queries**: Higher weight for deeper history lookups
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// // For a heavy request, use higher weight to limit concurrency
-    /// let weight = 20; // Allow at most 20 concurrent requests of this type
-    /// let _permit = self.acquire_weighted_blocking_io(weight).await?;
-    /// ```
-    ///
-    /// This helps prevent resource exhaustion from concurrent expensive operations while allowing
-    /// many cheap operations to run in parallel.
-    ///
-    /// See also [`Semaphore::acquire_many_owned`](`tokio::sync::Semaphore::acquire_many_owned`).
-    fn acquire_weighted_blocking_io(
-        &self,
-        weight: u32,
-    ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
-        let guard = self.blocking_io_task_guard();
-        let total_permits = guard.available_permits().max(1) as u32;
-        let weight = weight.max(1);
-        let mut permits_to_acquire = (total_permits / weight).max(1);
-
-        // If total_permits divides evenly by weight, add 1 to ensure that when `weight`
-        // concurrent requests are running, at least `weight - 1` permits remain available
-        // for other tasks
-        if total_permits.is_multiple_of(weight) {
-            permits_to_acquire += 1;
-        }
-
-        guard.clone().acquire_many_owned(permits_to_acquire)
-    }
-
     /// Executes the future on a new blocking task.
     ///
     /// Note: This is expected for futures that are dominated by blocking IO operations, for tracing
