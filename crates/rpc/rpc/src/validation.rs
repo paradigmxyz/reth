@@ -46,8 +46,8 @@ use reth_storage_api::{
 use reth_tasks::Runtime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use tokio::sync::{oneshot, RwLock};
+use std::{sync::Arc, thread::available_parallelism};
+use tokio::sync::{oneshot, RwLock, Semaphore};
 use tracing::warn;
 
 mod blob_cache;
@@ -91,6 +91,9 @@ where
             cached_state: Default::default(),
             validated_blobs: Default::default(),
             task_spawner,
+            validation_permits: Arc::new(Semaphore::new(
+                available_parallelism().map_or(1, usize::from),
+            )),
             sender_recovery_cache,
             metrics: Default::default(),
         });
@@ -141,17 +144,27 @@ where
         self.metrics.cached_reads_skipped.increment(1);
     }
 
-    /// Runs the validation on a blocking task.
+    /// Runs the validation on a blocking task once a permit is available.
     ///
-    /// The validation is skipped if the request is dropped before it starts and stopped if the
-    /// request is dropped while the validation waits for the cached reads.
+    /// Validations are CPU bound, so at most as many run at once as there are available cores.
+    /// Requests that wait for a permit don't occupy a blocking thread.
+    ///
+    /// The validation is skipped if the request is dropped before it starts and stopped at its next
+    /// suspension point if the request is dropped while it runs. It holds its permit until then.
     async fn spawn_validation<F>(&self, validation: F) -> RpcResult<()>
     where
         F: Future<Output = Result<(), ValidationApiError>> + Send + 'static,
     {
+        let permit = self
+            .validation_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| internal_rpc_err("Validation permits closed"))?;
         let (mut tx, rx) = oneshot::channel();
 
         self.task_spawner.spawn_blocking_task(async move {
+            let _permit = permit;
             let result = reth_concurrency::_async::select! {
                 biased;
                 _ = tx.closed() => return,
@@ -290,6 +303,10 @@ where
             block.gas_limit().saturating_mul(MAX_CACHED_READS_BLOCKS),
         )
         .await;
+
+        // Block execution doesn't suspend, so this lets `spawn_validation` stop the validation of a
+        // dropped request before the remaining checks and the state root.
+        tokio::task::yield_now().await;
 
         self.consensus.validate_block_post_execution(
             &block,
@@ -701,6 +718,8 @@ pub struct ValidationApiInner<Provider, E: ConfigureEvm, T: PayloadTypes> {
     validated_blobs: BlobValidationCache,
     /// Task spawner for blocking operations
     task_spawner: Runtime,
+    /// Bounds the number of validations that run concurrently.
+    validation_permits: Arc<Semaphore>,
     /// Cache of recovered transaction senders shared with transaction ingress and payload
     /// execution, if enabled.
     sender_recovery_cache: Option<SenderRecoveryCache>,
@@ -900,7 +919,8 @@ mod tests {
     use reth_provider::test_utils::MockEthProvider;
     use reth_tasks::Runtime;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::oneshot;
 
     fn test_execution_payload() -> ExecutionPayload {
         ExecutionPayload::V1(ExecutionPayloadV1 {
@@ -1387,5 +1407,65 @@ mod tests {
         let cache = api.cached_reads(head).await;
         assert_eq!(cache.gas, 20);
         assert_eq!(cache.reads.accounts.len(), 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn spawn_validation_waits_for_a_permit() {
+        let api = test_validation_api(MockEthProvider::default());
+        let permits = api.validation_permits.available_permits() as u32;
+        let held = api.validation_permits.acquire_many(permits).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let mut request = Box::pin(api.spawn_validation(async move {
+            started_tx.send(()).unwrap();
+            Ok(())
+        }));
+        reth_concurrency::_async::time::timeout(Duration::from_millis(100), &mut request)
+            .await
+            .unwrap_err();
+
+        // A request that is dropped while it waits for a permit never starts its validation.
+        drop(request);
+        drop(held);
+        started_rx.await.unwrap_err();
+        api.spawn_validation(async { Ok(()) }).await.unwrap();
+    }
+
+    /// The validation of a dropped request holds its permit while it executes the block. It then
+    /// keeps the reads of the execution and skips the state root.
+    #[reth_concurrency::test]
+    async fn dropped_validation_stops_after_execution() {
+        let (provider, block, mut message) = payment_free_submission();
+        message.value = U256::ZERO;
+        let parent_hash = block.parent_hash();
+        let registered_gas_limit = block.gas_limit();
+        let api = test_validation_api(provider.clone());
+        let permits = api.validation_permits.available_permits();
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = reth_concurrency::sync::mpsc::channel();
+        let request = api.spawn_validation({
+            let api = api.clone();
+            async move {
+                started_tx.send(()).unwrap();
+                // Blocks without suspending, like block execution.
+                resume_rx.recv().unwrap();
+                api.validate_message_against_block(block, message, registered_gas_limit, None).await
+            }
+        });
+        // Drops the request while its validation runs.
+        reth_concurrency::_async::select! {
+            _ = request => panic!("validation finished before its request was dropped"),
+            _ = started_rx => {}
+        }
+        assert_eq!(api.validation_permits.available_permits(), permits - 1);
+
+        // All permits are available again once the validation stopped.
+        resume_tx.send(()).unwrap();
+        let _permits = api.validation_permits.acquire_many(permits as u32).await.unwrap();
+
+        assert_eq!(api.cached_state.read().await.head, parent_hash);
+        // The mock provider removes a state root from this list whenever it computes one.
+        assert_eq!(provider.state_roots.lock().len(), 1);
     }
 }
