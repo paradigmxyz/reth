@@ -11,12 +11,13 @@ use reth_node_core::args::TxPoolArgs;
 use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::Recovered;
 use reth_provider::{BlockNumReader, CanonStateSubscriptions};
+use reth_rpc_server_types::RpcModuleSelection;
 use reth_transaction_pool::{
     blobstore::InMemoryBlobStore, test_utils::OkValidator, BlockInfo, CoinbaseTipOrdering,
     EthPooledTransaction, Pool, PoolTransaction, TransactionOrigin, TransactionPool,
     TransactionPoolExt,
 };
-use std::{sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 #[reth_concurrency::test]
 async fn rpc_enforces_minimum_priority_fee() -> eyre::Result<()> {
@@ -299,5 +300,54 @@ async fn advance_until_pool_drained_mines_pending_transactions() -> eyre::Result
     assert!(node.advance_until_pool_drained().await?.is_empty());
     assert_eq!(node.inner.provider.best_block_number()?, head);
 
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn debug_clear_txpool_is_ipc_only_outside_dev() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_rpc_modifier(|mut rpc| {
+            // HTTP and WS on the same address share one server with the HTTP modules, so WS gets
+            // another address to serve its own modules.
+            rpc.ws_addr = Ipv4Addr::UNSPECIFIED.into();
+            rpc.with_ws().with_ws_api(RpcModuleSelection::All)
+        })
+        .build_single()
+        .await?;
+    let tx = wallet.account(0).transfer(Address::ZERO, U256::from(1)).await;
+    let hash = node.rpc.inject_tx(tx).await?;
+
+    let handle = node.inner.rpc_server_handle();
+    for client in [handle.http_client().unwrap(), handle.ws_client().await.unwrap()] {
+        let err = client.request_noparams::<()>("debug_clearTxpool").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "server returned an error response: error code -32601: Method not found"
+        );
+    }
+    assert!(node.inner.pool.contains(&hash));
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn debug_clear_txpool_empties_pool_in_dev() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_dev_mode(true)
+        .build_single()
+        .await?;
+    let tx = wallet.account(0).transfer(Address::ZERO, U256::from(1)).await;
+    let hash = node.rpc.inject_tx(tx).await?;
+
+    node.inner
+        .rpc_server_handle()
+        .http_client()
+        .unwrap()
+        .request_noparams::<()>("debug_clearTxpool")
+        .await?;
+    assert!(!node.inner.pool.contains(&hash));
     Ok(())
 }
