@@ -13,6 +13,7 @@ const ITHACA_ERA_INDEX_URL: &str = "https://era.ithaca.xyz/era1/index.html";
 // The response containing one file that the fake client will return when the index Url is requested
 const GENESIS_ITHACA_INDEX_RESPONSE: &[u8] = b"<a href=\"https://era.ithaca.xyz/era1/mainnet-00000-5ec1ffb8.era1\">mainnet-00000-5ec1ffb8.era1</a>";
 
+mod ere;
 mod genesis;
 mod history;
 

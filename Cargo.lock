@@ -8580,6 +8580,7 @@ dependencies = [
  "reth-static-file-types",
  "reth-storage-api",
  "tempfile",
+ "test-case",
  "tokio-util",
  "tracing",
 ]
