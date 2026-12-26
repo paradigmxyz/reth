@@ -683,3 +683,9 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "739c4a26de15e9137143a5ed710723a3eec59a8d" }
