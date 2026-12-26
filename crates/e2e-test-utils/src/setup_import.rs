@@ -19,14 +19,12 @@ use std::{path::Path, sync::Arc};
 use tempfile::TempDir;
 use tracing::{debug, info, span, Instrument, Level};
 
-/// Setup result containing nodes and temporary directories that must be kept alive
+/// Setup result containing the nodes
 pub struct ChainImportResult {
     /// The nodes that were created
     pub nodes: Vec<NodeHelperType<EthereumNode>>,
     /// The wallet for testing
     pub wallet: Wallet,
-    /// Temporary directories that must be kept alive for the duration of the test
-    pub _temp_dirs: Vec<TempDir>,
 }
 
 impl std::fmt::Debug for ChainImportResult {
@@ -34,7 +32,6 @@ impl std::fmt::Debug for ChainImportResult {
         f.debug_struct("ChainImportResult")
             .field("nodes", &self.nodes.len())
             .field("wallet", &self.wallet)
-            .field("temp_dirs", &self._temp_dirs.len())
             .finish()
     }
 }
@@ -47,9 +44,9 @@ impl std::fmt::Debug for ChainImportResult {
 /// 3. Starts the nodes with the pre-populated database
 /// 4. Returns the running nodes ready for testing
 ///
-/// The nodes are launched with [`E2ETestSetupBuilder`](crate::E2ETestSetupBuilder). They are
-/// restartable and not connected to each other. `storage_v2` selects the storage layout
-/// (`--storage.v2`) for both the imported database and the launched nodes.
+/// The nodes are launched with [`E2ETestSetupBuilder`](crate::E2ETestSetupBuilder). They are not
+/// connected to each other. `storage_v2` selects the storage layout (`--storage.v2`) for both the
+/// imported database and the launched nodes.
 ///
 /// Note: This function is currently specific to `EthereumNode` because the import process
 /// uses Ethereum-specific consensus and block format. It can be made generic in the future
@@ -66,7 +63,6 @@ pub async fn setup_engine_with_chain_import(
     rlp_path: &Path,
 ) -> eyre::Result<ChainImportResult> {
     let runtime = Runtime::test();
-    // Keep the temp dirs alive for the lifetime of the nodes.
     let mut temp_dirs = Vec::with_capacity(num_nodes);
 
     // Import the chain data into the datadir of each node.
@@ -93,12 +89,12 @@ pub async fn setup_engine_with_chain_import(
         .with_tree_config_modifier(move |_| tree_config.clone())
         .with_connect_nodes(false)
         .with_initial_forkchoice(false)
-        .with_restartable_nodes()
-        .with_existing_datadirs(temp_dirs.iter().map(|dir| dir.path().to_path_buf()).collect())
+        // The nodes remove their datadirs.
+        .with_existing_datadirs(temp_dirs.into_iter().map(TempDir::keep).collect())
         .build()
         .await?;
 
-    Ok(ChainImportResult { nodes, wallet, _temp_dirs: temp_dirs })
+    Ok(ChainImportResult { nodes, wallet })
 }
 
 /// Helper to load forkchoice state from a JSON file
