@@ -753,10 +753,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         peer_id: PeerId,
         msg: NewPooledTransactionHashes,
     ) {
-        // If the node is initially syncing, ignore transactions
-        if self.network.is_initially_syncing() {
-            return
-        }
+        // Kept during initial sync: peers announce their pool only once per session.
         if self.network.tx_gossip_disabled() {
             return
         }
@@ -930,8 +927,8 @@ where
     /// and won't need to request it.
     fn on_new_pending_transactions(&mut self, hashes: Vec<TxHash>) {
         // We intentionally do not gate this on initial sync.
-        // During initial sync we skip importing tx announcements from peers in
-        // `on_new_pooled_transaction_hashes`, so transactions reaching this path are local.
+        // During initial sync announced transactions are not fetched, see `poll`, so
+        // transactions reaching this path are local.
         if self.network.tx_gossip_disabled() {
             return
         }
@@ -1585,6 +1582,11 @@ where
                     Err(_) => has_bad_transactions = true,
                 }
             }
+        } else {
+            // Earlier peers send the blobs with the body, so they're retried after a nonce gap too.
+            let blob_txs =
+                new_txs.extract_if(.., |tx| tx.is_eip4844()).map(|tx| (peer_id, tx)).collect();
+            self.import_verified_blob_transactions(blob_txs);
         }
 
         // Record the transactions as seen by the peer
@@ -1631,8 +1633,15 @@ where
             metric_pending_pool_imports.increment(new_txs.len() as f64);
             // The import holds the decoded transactions, including blob sidecars, until it
             // completes. Decoded access and authorization lists take several times their encoded
-            // size, so the encoded length would undercount them.
-            let bytes = new_txs.iter().map(PoolTransaction::admission_size).sum::<usize>();
+            // size, so the encoded length would undercount them. Blob transactions kept for a nonce
+            // gap retry are held twice.
+            let bytes = new_txs
+                .iter()
+                .map(|tx| {
+                    let copies = 1 + usize::from(self.importing_blob_txs.contains_key(tx.hash()));
+                    tx.admission_size() * copies
+                })
+                .sum::<usize>();
             let metric_pending_pool_imports_bytes = self.metrics.pending_pool_imports_bytes.clone();
             metric_pending_pool_imports_bytes.increment(bytes as f64);
 
@@ -1702,6 +1711,21 @@ where
             self.import_verified_blob_transactions(vec![(peer_id, *tx)]);
         } else {
             self.nonce_gapped_blob_txs.insert((sender, nonce), (peer_id, tx));
+            self.trim_nonce_gapped_blob_txs();
+        }
+    }
+
+    // Drops the oldest blob transactions waiting for a nonce until they fit their byte budget.
+    fn trim_nonce_gapped_blob_txs(&mut self) {
+        let mut kept_bytes = self
+            .nonce_gapped_blob_txs
+            .iter()
+            .map(|(_, (_, kept_tx))| kept_tx.admission_size())
+            .sum::<usize>();
+        while kept_bytes > MAX_NONCE_GAPPED_BLOB_TXS_BYTES &&
+            let Some((_, (_, oldest_tx))) = self.nonce_gapped_blob_txs.pop_oldest()
+        {
+            kept_bytes -= oldest_tx.admission_size();
         }
     }
 
@@ -1726,8 +1750,8 @@ where
         }
     }
 
-    /// Queues the blob transactions whose cells passed their check, each with the peer that sent
-    /// its body, skipping those with an import already in flight.
+    /// Queues blob transactions with their blobs, each with the peer that sent its body, skipping
+    /// those with an import already in flight.
     fn import_verified_blob_transactions(&mut self, verified: Vec<(PeerId, Pool::Transaction)>) {
         let mut txs = Vec::with_capacity(verified.len());
         for (peer_id, tx) in verified {
@@ -1931,8 +1955,13 @@ where
             |event| this.on_fetch_event(event),
         );
 
+        // Announcements queued during initial sync are fetched once it ends.
+        let initially_syncing = this.network.is_initially_syncing();
+
         // Import blob transactions whose cells passed their check.
-        if this.has_capacity_for_pending_pool_imports() &&
+        if initially_syncing {
+            this.blob_fetcher.pause();
+        } else if this.has_capacity_for_pending_pool_imports() &&
             let Poll::Ready(checked) = this.blob_fetcher.poll(cx, &this.peers)
         {
             let mut verified = Vec::with_capacity(checked.len());
@@ -2028,7 +2057,10 @@ where
                 // Peers whose session channel was full are retried on the next poll, which any
                 // other event triggers.
                 let budget = this.remaining_pool_import_capacity();
-                if budget > 0 && this.transaction_fetcher.dispatch(&this.peers, budget) > 0 {
+                if !initially_syncing &&
+                    budget > 0 &&
+                    this.transaction_fetcher.dispatch(&this.peers, budget) > 0
+                {
                     // poll the fetcher again so the new inflight requests register their wakers
                     maybe_more_tx_fetch_events = true;
                 }
@@ -3521,12 +3553,13 @@ mod tests {
         let pool = testing_pool();
 
         let transactions_manager_config = config.transactions_manager_config.clone();
-        let (_network_handle, _network, mut tx_manager, _) = NetworkManager::new(config)
+        let (network_handle, _network, mut tx_manager, _) = NetworkManager::new(config)
             .await
             .unwrap()
             .into_builder()
             .transactions(pool.clone(), transactions_manager_config)
             .split_with_handle();
+        network_handle.update_sync_state(SyncState::Syncing);
 
         let peer_id_1 = PeerId::repeat_byte(1);
         let eth_version = EthVersion::Eth66;
@@ -3579,6 +3612,16 @@ mod tests {
                 txs_hashes.clone(),
             )),
         });
+
+        // An announcement during initial sync is kept, and fetched once the sync ends.
+        poll_fn(|cx| {
+            let _ = tx_manager.poll_unpin(cx);
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 1);
+        assert!(to_mock_session_rx.try_recv().is_err());
+        network_handle.update_sync_state(SyncState::Idle);
 
         // advance the transaction manager future to send the request
         poll_fn(|cx| {
@@ -3793,6 +3836,50 @@ mod tests {
 
         tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second)]);
         assert!(tx_manager.importing_blob_txs.is_empty());
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn blob_txs_kept_for_a_nonce_gap_stay_within_their_byte_budget() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let mut older_gapped_tx = MockTransaction::eip4844().next();
+        older_gapped_tx.set_size(MAX_NONCE_GAPPED_BLOB_TXS_BYTES / 2 + 1);
+        let mut newer_gapped_tx = older_gapped_tx.next();
+        newer_gapped_tx.set_size(MAX_NONCE_GAPPED_BLOB_TXS_BYTES / 2 + 1);
+
+        tx_manager.on_blob_nonce_gap(PeerId::ZERO, Box::new(older_gapped_tx));
+        tx_manager.on_blob_nonce_gap(PeerId::ZERO, Box::new(newer_gapped_tx.clone()));
+        assert_eq!(tx_manager.nonce_gapped_blob_txs.len(), 1);
+        assert!(tx_manager
+            .nonce_gapped_blob_txs
+            .peek(&(newer_gapped_tx.sender(), newer_gapped_tx.nonce()))
+            .is_some());
+    }
+
+    #[reth_concurrency::test]
+    async fn fetched_blob_tx_with_blobs_is_kept_for_a_nonce_gap_retry() {
+        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
+        network.handle().update_sync_state(SyncState::Idle);
+        let (mut tx, _) = blob_tx_without_blobs_at(1, 1);
+        let hash = *tx.hash();
+        let EthBlobTransactionSidecar::Present(sidecar) = tx.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let pooled_blob_tx =
+            tx.try_into_pooled_eip4844(Arc::new(sidecar.sidecar().clone())).unwrap().into_inner();
+
+        // An eth/68 response carries the blobs, and nonce 0 isn't pooled yet.
+        let eth68_response =
+            TransactionSource::Response { version: EthVersion::Eth68, client_version: "".into() };
+        tx_manager.import_transactions(
+            PeerId::ZERO,
+            PooledTransactions(vec![pooled_blob_tx]),
+            eth68_response,
+        );
+        let (_, kept_tx) = &tx_manager.importing_blob_txs[&hash];
+        assert_eq!(
+            tx_manager.pending_pool_imports_info.pending_pool_imports_bytes.load(Ordering::Relaxed),
+            2 * kept_tx.admission_size()
+        );
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]

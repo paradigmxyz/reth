@@ -55,8 +55,12 @@ pub mod tx_manager {
     pub const DEFAULT_MAX_COUNT_BAD_IMPORTS: u32 = 100 * 1024 / 32;
 
     /// Most verified blob transactions to keep while they wait for an earlier nonce of their
-    /// sender, about 30 MiB with 6 blobs each.
-    pub const MAX_NONCE_GAPPED_BLOB_TXS: u32 = 32;
+    /// sender, within [`MAX_NONCE_GAPPED_BLOB_TXS_BYTES`].
+    pub const MAX_NONCE_GAPPED_BLOB_TXS: u32 = 256;
+
+    /// Most bytes of blob transactions kept while they wait for an earlier nonce, about 32
+    /// transactions with 6 blobs each.
+    pub const MAX_NONCE_GAPPED_BLOB_TXS_BYTES: usize = 32 * 1024 * 1024;
 
     /// Default memory limit (in bytes) for the channel between
     /// [`NetworkManager`](crate::NetworkManager) and
