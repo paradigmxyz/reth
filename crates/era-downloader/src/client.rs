@@ -434,7 +434,9 @@ async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::StatusCode;
     use std::{
+        io::{Read, Write},
         path::PathBuf,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -485,8 +487,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_rejects_http_error_status() {
-        use std::io::{Read, Write};
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         std::thread::spawn(move || {
@@ -497,7 +497,11 @@ mod tests {
                 .unwrap();
         });
 
-        assert!(HttpClient::get(&Client::new(), url).await.is_err());
+        let err = HttpClient::get(&Client::new(), url).await.err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     #[test]
