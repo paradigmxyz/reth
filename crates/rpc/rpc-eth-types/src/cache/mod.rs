@@ -222,14 +222,22 @@ impl<N: NodePrimitives> EthStateCache<N> {
         block_hash: B256,
     ) -> ProviderResult<Option<(Arc<RecoveredBlock<N::Block>>, Option<Arc<DecodedBal<Arc<EvmBal>>>>)>>
     {
+        let bal = self.get_cached_bal(block_hash);
+        let block = self.get_recovered_block(block_hash);
+        let (bal, block) = futures::join!(bal, block);
+
+        let bal = bal?;
+        Ok(block?.map(|block| (block, bal)))
+    }
+
+    /// Returns the evm2 BAL for the block hash if it is cached, without fetching it.
+    pub async fn get_cached_bal(
+        &self,
+        block_hash: B256,
+    ) -> ProviderResult<Option<Arc<DecodedBal<Arc<EvmBal>>>>> {
         let (response_tx, rx) = oneshot::channel();
         let _ = self.to_service.send(CacheAction::GetCachedBal { block_hash, response_tx });
-
-        let block = self.get_recovered_block(block_hash);
-        let (block, bal) = futures::join!(block, rx);
-
-        let bal = bal.map_err(|_| CacheServiceUnavailable)?.map(|cached| cached.0);
-        Ok(block?.map(|block| (block, bal)))
+        Ok(rx.await.map_err(|_| CacheServiceUnavailable)?.map(|cached| cached.0))
     }
 
     /// Retrieves receipts and blocks from cache if block is in the cache, otherwise only receipts.
