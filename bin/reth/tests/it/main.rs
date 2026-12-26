@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 use alloy_node_bindings::Reth;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{hex, Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
 use reth_db::{
@@ -543,6 +543,26 @@ fn import_era_help() {
 fn export_era_help() {
     let stdout = reth_ok(&["export-era", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
+}
+
+#[test]
+fn export_era_defaults_start_at_custom_genesis() {
+    let mut genesis =
+        serde_json::from_str::<serde_json::Value>(&reth_ok(&["dump-genesis", "--chain", "dev"]))
+            .unwrap();
+    genesis["number"] = "0x2710".into();
+    let chain = genesis.to_string();
+    let chain_spec = chain_value_parser(&chain).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+
+    reth_ok(&["init", "--chain", &chain, "--datadir", datadir]);
+    reth_ok(&["export-era", "--chain", &chain, "--datadir", datadir, "--file-type", "ere"]);
+
+    let hash = hex::encode(&chain_spec.genesis_hash()[..4]);
+    let file_name = format!("{}-00001-{hash}-noproofs.ere", chain_spec.chain);
+    let file = dir.path().join("ere-export").join(file_name);
+    assert!(file.is_file(), "expected {file:?} for genesis block 10000");
 }
 
 #[test]
