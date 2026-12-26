@@ -61,8 +61,10 @@ impl NodeArena {
     }
 
     /// Removes the node at `idx`, returning it if the slot was occupied.
+    // Aeneas (see `aeneas/`) cannot translate `?` on an `Option<&mut _>`.
+    #[allow(clippy::question_mark)]
     pub(super) fn remove(&mut self, idx: Index) -> Option<ArenaSparseNode> {
-        let slot = self.nodes.get_mut(idx.get())?;
+        let Some(slot) = self.nodes.get_mut(idx.get()) else { return None };
         if matches!(slot, ArenaSparseNode::Free) {
             return None;
         }
@@ -90,19 +92,15 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
+    /// Returns the number of slots, occupied or free: every [`Index`] handed out is below it.
+    pub(super) const fn slots(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Iterates over the occupied slots.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes
             .iter()
-            .enumerate()
-            .filter(|(_, node)| !matches!(node, ArenaSparseNode::Free))
-            .map(|(idx, node)| (Index(idx as u32), node))
-    }
-
-    /// Iterates mutably over the occupied slots.
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (Index, &mut ArenaSparseNode)> + '_ {
-        self.nodes
-            .iter_mut()
             .enumerate()
             .filter(|(_, node)| !matches!(node, ArenaSparseNode::Free))
             .map(|(idx, node)| (Index(idx as u32), node))
@@ -164,71 +162,98 @@ impl NodeArena {
     /// Sparse tables are compacted and their branch child references rewritten, so a live tail
     /// slot cannot retain an arbitrarily large table. Other tables keep their slot indices.
     pub(super) fn sweep_blinded(&mut self, marks: BlindedMarks) {
+        // Drop the empty words at the end. Within the last nonempty word, keep everything
+        // through its highest set bit.
         let words = marks.words;
-        let end = words
-            .iter()
-            .rposition(|word| *word != 0)
-            .map_or(0, |idx| idx * WORD_BITS + WORD_BITS - words[idx].leading_zeros() as usize);
+        let mut word_count = words.len();
+        while word_count > 0 && words[word_count - 1] == 0 {
+            word_count -= 1;
+        }
+        let end = if word_count == 0 {
+            0
+        } else {
+            word_count * WORD_BITS - words[word_count - 1].leading_zeros() as usize
+        };
         debug_assert!(end <= self.blinded.len(), "marked slot outside the side table");
         self.blinded.truncate(end);
         self.blinded_free.clear();
 
-        let words = &words[..end.div_ceil(WORD_BITS)];
-        let live_count = words.iter().map(|word| word.count_ones() as usize).sum::<usize>();
-        if end > 0 && live_count <= end / 4 {
-            // A slot's new index is the number of marked slots before it. Store one prefix
-            // count per bitmap word instead of allocating a mapping for every old slot.
-            let mut offsets = Vec::with_capacity(words.len());
-            let mut next = 0;
-            for (idx, &word) in words.iter().enumerate() {
-                offsets.push(next as u32);
-                let mut marked = word;
-                while marked != 0 {
-                    let slot = idx * WORD_BITS + marked.trailing_zeros() as usize;
-                    self.blinded.swap(next, slot);
-                    next += 1;
-                    marked &= marked - 1;
-                }
-            }
-            self.blinded.truncate(next);
-            for (_, node) in self.iter_mut() {
-                if let ArenaSparseNode::Branch(branch) = node {
-                    for child in &mut branch.children {
-                        if let Some(slot) = child.blinded_slot() {
-                            let word = slot as usize / WORD_BITS;
-                            let bit = slot as usize % WORD_BITS;
-                            debug_assert_ne!(words[word] & (1 << bit), 0, "unmarked child");
-                            let preceding = words[word] & ((1 << bit) - 1);
-                            *child = BranchChild::blinded(offsets[word] + preceding.count_ones());
-                        }
-                    }
-                }
-            }
-            shrink_excess_capacity(&mut self.blinded);
-            shrink_excess_capacity(&mut self.blinded_free);
-            return;
+        let words = &words[..word_count];
+        let mut live_count = 0;
+        let mut idx = 0;
+        while idx < words.len() {
+            live_count += words[idx].count_ones() as usize;
+            idx += 1;
         }
 
-        // Push high to low so that `insert_blinded` hands the lowest slot out first and the tail
-        // of the table keeps draining.
-        let word_count = end.div_ceil(WORD_BITS);
-        for (idx, word) in words[..word_count].iter().enumerate().rev() {
+        if end > 0 && live_count <= end / 4 {
+            self.compact_blinded(words);
+        } else {
+            self.collect_unmarked(words, end);
+        }
+        shrink_excess_capacity(&mut self.blinded);
+        shrink_excess_capacity(&mut self.blinded_free);
+    }
+
+    /// Pack live references at the front and rewrite their handles by rank.
+    fn compact_blinded(&mut self, words: &[u64]) {
+        // Store one prefix count per word rather than a mapping for every old slot.
+        let mut offsets = Vec::with_capacity(words.len());
+        let mut next = 0;
+        let mut idx = 0;
+        while idx < words.len() {
+            offsets.push(next as u32);
+            let mut marked = words[idx];
+            while marked != 0 {
+                let slot = idx * WORD_BITS + marked.trailing_zeros() as usize;
+                self.blinded.swap(next, slot);
+                next += 1;
+                marked &= marked - 1;
+            }
+            idx += 1;
+        }
+        self.blinded.truncate(next);
+
+        let mut i = 0;
+        while i < self.nodes.len() {
+            if let ArenaSparseNode::Branch(branch) = &mut self.nodes[i] {
+                let mut d = 0;
+                while d < branch.children.len() {
+                    if let Some(slot) = branch.children[d].blinded_slot() {
+                        let word = slot as usize / WORD_BITS;
+                        let bit = slot % u64::BITS;
+                        debug_assert_ne!(words[word] & (1 << bit), 0, "unmarked child");
+                        let preceding = words[word] & ((1 << bit) - 1);
+                        branch.children[d] =
+                            BranchChild::blinded(offsets[word] + preceding.count_ones());
+                    }
+                    d += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Push high to low so that `insert_blinded` hands the lowest slot out first and the tail
+    /// of the table keeps draining.
+    fn collect_unmarked(&mut self, words: &[u64], end: usize) {
+        let tail_bits = (end % WORD_BITS) as u32;
+        let mut idx = words.len();
+        while idx > 0 {
+            idx -= 1;
             // The last word covers only the slots below `end`.
-            let covered = if idx + 1 == word_count && end % WORD_BITS != 0 {
-                (1 << (end % WORD_BITS)) - 1
+            let covered = if idx + 1 == words.len() && tail_bits != 0 {
+                (1 << tail_bits) - 1
             } else {
                 u64::MAX
             };
-            let mut unmarked = !word & covered;
+            let mut unmarked = !words[idx] & covered;
             while unmarked != 0 {
                 let bit = u64::BITS - 1 - unmarked.leading_zeros();
                 unmarked ^= 1 << bit;
                 self.blinded_free.push(idx as u32 * u64::BITS + bit);
             }
         }
-
-        shrink_excess_capacity(&mut self.blinded);
-        shrink_excess_capacity(&mut self.blinded_free);
     }
 }
 
@@ -288,12 +313,12 @@ impl BlindedMarks {
     ///
     /// Panics if `child` is revealed.
     pub(super) fn mark(&mut self, child: BranchChild) {
-        let slot = child.blinded_slot().expect("child is revealed") as usize;
-        let idx = slot / WORD_BITS;
+        let slot = child.blinded_slot().expect("child is revealed");
+        let idx = slot as usize / WORD_BITS;
         if idx >= self.words.len() {
             self.words.resize(idx + 1, 0);
         }
-        self.words[idx] |= 1 << (slot % WORD_BITS);
+        self.words[idx] |= 1 << (slot % u64::BITS);
     }
 }
 
@@ -575,6 +600,33 @@ mod tests {
         next.sweep_blinded(marks);
         assert_eq!(next.blinded(child), &rlp);
         assert_eq!(next.blinded.len(), 1);
+    }
+
+    #[test]
+    fn sweeping_at_the_density_cutoff_with_a_full_last_word() {
+        // The last live slot ends a bitmap word exactly. The third word is all zero.
+        for live in [32, 33] {
+            let mut src = NodeArena::new();
+            let slots: Vec<_> = (0..192u8)
+                .map(|byte| src.insert_blinded(RlpNode::word_rlp(&B256::repeat_byte(byte))))
+                .collect();
+            let mut dst = NodeArena::new();
+            let mut marks = dst.adopt_blinded(&mut src);
+            for &child in &slots[..live - 1] {
+                marks.mark(child);
+            }
+            marks.mark(slots[127]);
+            let root = dst.insert(branch([slots[127], slots[0]]));
+            dst.sweep_blinded(marks);
+
+            // At one quarter the references are packed; one more mark keeps their indices.
+            let end = if live == 32 { live } else { 128 };
+            assert_eq!(dst.blinded.len(), end);
+            assert_eq!(dst.blinded_free.len(), end - live);
+            let tail = dst[root].branch_ref().children[0];
+            assert_eq!(tail.blinded_slot(), Some((end - 1) as u32));
+            assert_eq!(dst.blinded(tail), &RlpNode::word_rlp(&B256::repeat_byte(127)));
+        }
     }
 
     #[test]
