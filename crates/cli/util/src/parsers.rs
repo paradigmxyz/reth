@@ -26,10 +26,10 @@ pub fn parse_duration_from_secs(arg: &str) -> eyre::Result<Duration, std::num::P
 pub fn parse_duration_from_secs_or_ms(
     arg: &str,
 ) -> eyre::Result<Duration, std::num::ParseIntError> {
-    if arg.ends_with("ms") {
-        arg.trim_end_matches("ms").parse().map(Duration::from_millis)
-    } else if arg.ends_with('s') {
-        arg.trim_end_matches('s').parse().map(Duration::from_secs)
+    if let Some(millis) = arg.strip_suffix("ms") {
+        millis.parse().map(Duration::from_millis)
+    } else if let Some(seconds) = arg.strip_suffix('s') {
+        seconds.parse().map(Duration::from_secs)
     } else {
         arg.parse().map(Duration::from_secs)
     }
@@ -149,6 +149,7 @@ pub fn parse_ether_value(value: &str) -> eyre::Result<u128> {
 mod tests {
     use super::*;
     use rand::Rng;
+    use std::num::IntErrorKind;
 
     #[test]
     fn parse_socket_addresses() {
@@ -186,6 +187,11 @@ mod tests {
         assert_eq!(seconds, Duration::from_secs(5));
 
         assert!(parse_duration_from_secs_or_ms("5ns").is_err());
+
+        for value in ["5ss", "5msms"] {
+            let error = parse_duration_from_secs_or_ms(value).unwrap_err();
+            assert_eq!(error.kind(), &IntErrorKind::InvalidDigit);
+        }
     }
 
     #[test]
