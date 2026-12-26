@@ -9,7 +9,7 @@ use reth_era::{common::file_ops::FileReader, ere::file::EreReader};
 use reth_era_utils::{EraBlockWriter, Ere, ExportBlock};
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
 
-use crate::{EraTestDownloader, HOODI, MAINNET};
+use crate::{EraTestDownloader, HOODI, MAINNET, SEPOLIA};
 
 // Helper function to export the blocks of a specific file and compare both files
 async fn test_ere_file_export(
@@ -19,7 +19,12 @@ async fn test_ere_file_export(
 ) -> eyre::Result<()> {
     let nimbus = downloader.open_ere_file(filename, network).await?.group;
 
-    let mut total_difficulty = U256::ZERO;
+    // Start from the total difficulty before the first block. Post-merge files carry none.
+    let first = &nimbus.blocks[0];
+    let mut total_difficulty = match &first.total_difficulty {
+        Some(td) => td.value - first.header.decode_header()?.difficulty,
+        None => U256::ZERO,
+    };
     let mut blocks = Vec::with_capacity(nimbus.blocks.len());
     for block in &nimbus.blocks {
         let header = block.header.decode_header()?;
@@ -71,6 +76,17 @@ async fn test_ere_file_export(
 async fn test_export_matches_nimbus_mainnet(filename: &str) -> eyre::Result<()> {
     let downloader = EraTestDownloader::new().await?;
     test_ere_file_export(&downloader, filename, MAINNET).await
+}
+
+#[test_case::test_case("sepolia-00000-8e3e7dc9.ere"; "ere_export_sepolia_0_premerge")]
+#[test_case::test_case("sepolia-00088-b60d6c25.ere"; "ere_export_sepolia_88_premerge")]
+#[test_case::test_case("sepolia-00177-db555dec.ere"; "ere_export_sepolia_177_merge")]
+#[test_case::test_case("sepolia-00182-959852e5.ere"; "ere_export_sepolia_182_postmerge")]
+#[reth_concurrency::test(flavor = "multi_thread")]
+#[ignore = "download intensive"]
+async fn test_export_matches_nimbus_sepolia(filename: &str) -> eyre::Result<()> {
+    let downloader = EraTestDownloader::new().await?;
+    test_ere_file_export(&downloader, filename, SEPOLIA).await
 }
 
 #[test_case::test_case("hoodi-00000-6fac6299.ere"; "ere_export_hoodi_0_pos_genesis")]
