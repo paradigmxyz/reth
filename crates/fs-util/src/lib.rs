@@ -358,6 +358,7 @@ where
 
     // fsync() directory
     if let Some(parent) = file_path.parent() {
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
         OpenOptions::new()
             .read(true)
             .open(parent)
