@@ -298,6 +298,8 @@ mcl_rust.opt-level = 3
 mcl_rust.debug = false
 # `cc` builds C++ with full `-g` when `debug` is on, making `librocksdb.a` 854 MiB instead of 180 MiB.
 librocksdb-sys.debug = false
+# AES and keccak are generic, so they are compiled at the opt-level of the crate that uses them.
+reth-ecies.opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
