@@ -559,10 +559,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 // in the first run and only adds entries after that.
                 let result = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
-                    let result;
-                    (inspector, result) = evm
+                    let (used_inspector, result) = evm
                         .transact_with_inspector(&tx_env, inspector)
                         .map_err(Self::Error::from_evm_err)?;
+                    inspector = used_inspector;
 
                     let touched = inspector.access_list();
                     if touched == access_list || run == MAX_ACCESS_LIST_RUNS {
