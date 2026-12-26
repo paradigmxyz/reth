@@ -193,6 +193,32 @@ fn db_list_trie_rows_across_storage_layouts() {
 }
 
 #[test]
+fn db_list_raw_returns_stored_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let address = Address::with_last_byte(1);
+    let slot = B256::with_last_byte(2);
+    // A leading zero survives in MDBX but is removed when the value is re-encoded.
+    let raw = [slot.as_slice(), &[0, 0x21]].concat();
+    init_db(dir.path().join("db"), DatabaseArguments::test())
+        .unwrap()
+        .update(|tx| {
+            tx.put::<RawDupSort<PlainStorageState>>(address.into(), RawValue::from_vec(raw.clone()))
+        })
+        .unwrap()
+        .unwrap();
+
+    let args =
+        ["db", "--chain", "dev", "--datadir", datadir, "list", "PlainStorageState", "--json"];
+    let rows = reth_ok(&[args.as_slice(), &["--raw"]].concat());
+    assert_eq!(serde_json::from_str::<Value>(&rows).unwrap(), json!([[address, raw]]));
+
+    let rows = reth_ok(&args);
+    let decoded = StorageEntry::new(slot, U256::from(0x21));
+    assert_eq!(serde_json::from_str::<Value>(&rows).unwrap(), json!([[address, decoded]]));
+}
+
+#[test]
 fn db_get_static_file_storage_changesets_by_address() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path().to_str().unwrap();
