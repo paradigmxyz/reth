@@ -3100,6 +3100,10 @@ mod tests {
         let idle = api.acquire_weighted_blocking_io(4).await.unwrap().num_permits();
         assert_eq!(idle, 5);
 
+        // 16 / 6 rounds down to 2 permits, which lets 8 requests run at the same time.
+        let rounded = api.acquire_weighted_blocking_io(6).await.unwrap().num_permits();
+        assert_eq!(rounded, 3);
+
         // A weight of 0 or 1 takes every permit, and does not ask for more than exist.
         for weight in [0, 1] {
             let all = futures::FutureExt::now_or_never(api.acquire_weighted_blocking_io(weight));

@@ -114,10 +114,9 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// with. It is not the number of permits that are free at the time of the call. A request
     /// never takes more than this number.
     ///
-    /// The permits acquired per request is calculated as `total_permits / weight`, with an
-    /// adjustment: if `total_permits` is a multiple of `weight`, we add 1 to ensure that
-    /// `weight - 1` permits are always available for other tasks, preventing complete semaphore
-    /// exhaustion.
+    /// The permits acquired per request is calculated as `total_permits / weight + 1`, capped at
+    /// `total_permits`. With this number, no more than `weight` requests of this type hold
+    /// permits at the same time.
     ///
     /// This should be used to explicitly limit concurrent requests based on their expected
     /// resource consumption:
@@ -147,18 +146,13 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
             .unwrap_or(u32::MAX)
             .max(1);
         let weight = weight.max(1);
-        let mut permits_to_acquire = (total_permits / weight).max(1);
 
-        // If total_permits divides evenly by weight, add 1 to ensure that when `weight`
-        // concurrent requests are running, at least `weight - 1` permits remain available
-        // for other tasks
-        if total_permits.is_multiple_of(weight) {
-            permits_to_acquire = permits_to_acquire.saturating_add(1);
-        }
-
-        // A request for more permits than the semaphore holds never resolves, and every later
-        // request waits behind it.
-        let permits_to_acquire = permits_to_acquire.min(total_permits);
+        // One permit more than the quotient. The quotient alone lets more than `weight` requests
+        // run when it rounds down, and lets `weight` requests take every permit when it is exact.
+        //
+        // The result is capped at the total: a request for more permits than the semaphore holds
+        // never resolves, and every later request waits behind it.
+        let permits_to_acquire = (total_permits / weight).saturating_add(1).min(total_permits);
 
         self.blocking_io_task_guard().clone().acquire_many_owned(permits_to_acquire)
     }
