@@ -284,6 +284,8 @@ pub enum ProofType {
     BlockProofHistoricalSummariesCapella = 2,
     /// Deneb-era proof against historical summaries
     BlockProofHistoricalSummariesDeneb = 3,
+    /// Gloas-era proof against historical summaries
+    BlockProofHistoricalSummariesGloas = 4,
 }
 
 impl ProofType {
@@ -294,6 +296,7 @@ impl ProofType {
             1 => Some(Self::BlockProofHistoricalRoots),
             2 => Some(Self::BlockProofHistoricalSummariesCapella),
             3 => Some(Self::BlockProofHistoricalSummariesDeneb),
+            4 => Some(Self::BlockProofHistoricalSummariesGloas),
             _ => None,
         }
     }
@@ -883,10 +886,11 @@ mod tests {
             ProofType::BlockProofHistoricalRoots,
             ProofType::BlockProofHistoricalSummariesCapella,
             ProofType::BlockProofHistoricalSummariesDeneb,
+            ProofType::BlockProofHistoricalSummariesGloas,
         ] {
             assert_eq!(ProofType::from_byte(ty.as_byte()), Some(ty));
         }
-        assert_eq!(ProofType::from_byte(4), None);
+        assert_eq!(ProofType::from_byte(5), None);
     }
 
     #[test]
