@@ -67,6 +67,16 @@ pub trait TrieCursor {
     fn seek(&mut self, key: Nibbles)
         -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError>;
 
+    /// Move the cursor to the next entry `>= key` when the caller knows no stored trie nodes
+    /// were skipped since the previous cursor read. Defaults to [`Self::seek`].
+    #[inline]
+    fn seek_contiguous(
+        &mut self,
+        key: Nibbles,
+    ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        self.seek(key)
+    }
+
     /// Move the cursor to the next key.
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError>;
 

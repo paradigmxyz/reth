@@ -236,6 +236,23 @@ where
             .map(|value| (A::account_key_to_nibbles(&value.0), value.1)))
     }
 
+    fn seek_contiguous(
+        &mut self,
+        key: Nibbles,
+    ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        match self.0.next()? {
+            Some((found_key, node)) => {
+                let found_nibbles = A::account_key_to_nibbles(&found_key);
+                if found_nibbles >= key {
+                    Ok(Some((found_nibbles, node)))
+                } else {
+                    self.seek(key)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
         Ok(self.0.next()?.map(|value| (A::account_key_to_nibbles(&value.0), value.1)))
     }
@@ -256,13 +273,15 @@ pub struct DatabaseStorageTrieCursor<C, A: TrieKeyAdapter> {
     pub cursor: C,
     /// Hashed address used for cursor positioning.
     hashed_address: B256,
+    /// Buffered overshoot from a missed `seek_exact`, which already called `seek_by_key_subkey`.
+    lookahead: Option<(Nibbles, Option<(Nibbles, BranchNodeCompact)>)>,
     _adapter: PhantomData<A>,
 }
 
 impl<C, A: TrieKeyAdapter> DatabaseStorageTrieCursor<C, A> {
     /// Create a new storage trie cursor.
     pub const fn new(cursor: C, hashed_address: B256) -> Self {
-        Self { cursor, hashed_address, _adapter: PhantomData }
+        Self { cursor, hashed_address, lookahead: None, _adapter: PhantomData }
     }
 }
 
@@ -279,6 +298,7 @@ where
         &mut self,
         updates: &StorageTrieUpdatesSorted,
     ) -> Result<usize, DatabaseError> {
+        self.lookahead = None;
         let mut num_entries = 0;
         for (nibbles, maybe_updated) in updates.storage_nodes.iter().filter(|(n, _)| !n.is_empty())
         {
@@ -314,21 +334,56 @@ where
         &mut self,
         key: Nibbles,
     ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        if let Some((lb, ref entry)) = self.lookahead &&
+            key >= lb
+        {
+            match entry {
+                None => return Ok(None),
+                Some((ek, _)) if key < *ek => return Ok(None),
+                Some((ek, _)) if key == *ek => {
+                    return Ok(self.lookahead.take().and_then(|(_, e)| e))
+                }
+                _ => {}
+            }
+        }
+        self.lookahead = None;
+
         let subkey = A::StorageSubKey::from(key);
-        Ok(self
-            .cursor
-            .seek_by_key_subkey(self.hashed_address, subkey.clone())?
-            .filter(|e| *e.nibbles() == subkey)
-            .map(|value| {
-                let (subkey, node) = value.into_parts();
-                (A::subkey_to_nibbles(&subkey), node)
-            }))
+        match self.cursor.seek_by_key_subkey(self.hashed_address, subkey)? {
+            Some(value) => {
+                let (found_subkey, node) = value.into_parts();
+                let found_nibbles = A::subkey_to_nibbles(&found_subkey);
+                if found_nibbles == key {
+                    Ok(Some((found_nibbles, node)))
+                } else {
+                    self.lookahead = Some((key, Some((found_nibbles, node))));
+                    Ok(None)
+                }
+            }
+            None => {
+                self.lookahead = Some((key, None));
+                Ok(None)
+            }
+        }
     }
 
     fn seek(
         &mut self,
         key: Nibbles,
     ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        if let Some((lb, entry)) = self.lookahead.take() &&
+            key >= lb
+        {
+            match entry {
+                None => {
+                    self.lookahead = Some((lb, None));
+                    return Ok(None)
+                }
+                Some((ek, node)) if key <= ek => return Ok(Some((ek, node))),
+                _ => {}
+            }
+        }
+
         Ok(self.cursor.seek_by_key_subkey(self.hashed_address, A::StorageSubKey::from(key))?.map(
             |value| {
                 let (subkey, node) = value.into_parts();
@@ -337,7 +392,39 @@ where
         ))
     }
 
+    fn seek_contiguous(
+        &mut self,
+        key: Nibbles,
+    ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        if let Some((lb, entry)) = self.lookahead.take() &&
+            key >= lb
+        {
+            match entry {
+                None => {
+                    self.lookahead = Some((lb, None));
+                    return Ok(None)
+                }
+                Some((ek, node)) if key <= ek => return Ok(Some((ek, node))),
+                _ => {}
+            }
+        }
+
+        match self.cursor.next_dup()? {
+            Some((_, value)) => {
+                let (subkey, node) = value.into_parts();
+                let found_nibbles = A::subkey_to_nibbles(&subkey);
+                if found_nibbles >= key {
+                    Ok(Some((found_nibbles, node)))
+                } else {
+                    self.seek(key)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        self.lookahead = None;
         Ok(self.cursor.next_dup()?.map(|(_, value)| {
             let (subkey, node) = value.into_parts();
             (A::subkey_to_nibbles(&subkey), node)
@@ -349,7 +436,7 @@ where
     }
 
     fn reset(&mut self) {
-        // No-op for database cursors
+        self.lookahead = None;
     }
 }
 
@@ -359,6 +446,7 @@ where
     C: DbCursorRO<A::StorageTrieTable> + DbDupCursorRO<A::StorageTrieTable> + Send,
 {
     fn set_hashed_address(&mut self, hashed_address: B256) {
+        self.lookahead = None;
         self.hashed_address = hashed_address;
     }
 }
