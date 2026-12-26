@@ -1367,4 +1367,30 @@ mod tests {
         NippyJarChecker::new(jar).check_consistency().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"row");
     }
+
+    #[test]
+    fn append_rows_rejects_mismatched_column_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = NippyJar::new_without_header(2, &dir.path().join("jar"));
+        let mut writer = NippyJarWriter::new(jar).unwrap();
+
+        assert!(matches!(
+            writer.append_rows(vec![[Ok(b"a")]], 1),
+            Err(NippyJarError::ColumnLenMismatch(2, 1))
+        ));
+        assert!(matches!(
+            writer.append_rows(vec![[Ok(b"a")], [Ok(b"b")], [Ok(b"c")]], 1),
+            Err(NippyJarError::ColumnLenMismatch(2, 3))
+        ));
+
+        writer.append_rows(vec![[Ok(b"x")], [Ok(b"y")]], 1).unwrap();
+        writer.commit().unwrap();
+        let jar = writer.into_jar();
+        let mut cursor = NippyJarCursor::new(&jar).unwrap();
+        assert_eq!(
+            cursor.next_row().unwrap().unwrap().as_slice(),
+            [b"x".as_slice(), b"y".as_slice()]
+        );
+        assert!(cursor.next_row().unwrap().is_none());
+    }
 }
