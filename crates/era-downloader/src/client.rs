@@ -142,10 +142,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
             while let Ok(Some(entry)) = dir.next_entry().await {
                 if let Some(name) = entry.file_name().to_str() &&
                     self.is_matching_era_file(name) &&
-                    let Some(number) = self.file_name_to_number(name) &&
-                    (max.is_none() || matches!(max, Some(max) if number > max))
+                    let Some(number) = self.file_name_to_number(name)
                 {
-                    max.replace(number + 1);
+                    max = max.max(number.checked_add(1));
                 }
             }
         }
@@ -693,5 +692,24 @@ mod tests {
         assert_eq!(client.fetch_file_list().await.unwrap_err().to_string(), "body stream failed");
         // The buffered bytes reach the file only if the error path flushes the writer.
         assert_eq!(fs::read_to_string(folder.path().join(INDEX_HTML_FILE)).await.unwrap(), index);
+    }
+
+    #[reth_concurrency::test]
+    async fn recovers_index_after_adjacent_cached_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = EraClient::new(
+            ListingClient::default(),
+            Url::parse("https://example.com/era1/").unwrap(),
+            directory.path(),
+        )
+        .with_era_type(EraFileType::Era1);
+
+        for index in 0..16 {
+            let name = format!("mainnet-{index:05}-aaaaaaaa.era1");
+            reth_fs_util::write(directory.path().join(name), []).unwrap();
+            assert_eq!(client.recover_index().await, Some(index + 1));
+        }
+        reth_fs_util::write(directory.path().join("mainnet-00016-aaaaaaaa.tmp"), []).unwrap();
+        assert_eq!(client.recover_index().await, Some(16));
     }
 }
