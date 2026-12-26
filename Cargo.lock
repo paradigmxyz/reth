@@ -8527,6 +8527,7 @@ dependencies = [
  "reqwest",
  "reth-concurrency",
  "reth-era-downloader",
+ "reth-era-utils",
  "reth-ethereum-primitives",
  "sha2 0.10.9",
  "snap",

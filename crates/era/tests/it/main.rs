@@ -6,6 +6,8 @@
 //!
 //! Files are downloaded from [`MAINNET_URL`] and [`SEPOLIA_URL`].
 
+use alloy_consensus::Header;
+use alloy_primitives::U256;
 use reqwest::{Client, Url};
 use reth_era::{
     common::file_ops::{EraFileType, FileReader},
@@ -15,6 +17,8 @@ use reth_era::{
     ere::file::{EreFile, EreReader},
 };
 use reth_era_downloader::EraClient;
+use reth_era_utils::{EraBlockWriter, Ere, ExportBlock};
+use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -121,6 +125,27 @@ const ERE_MAINNET_FILES_NAMES: [&str; 6] = [
     "mainnet-02992-d3f7961d.erae",
 ];
 
+/// Default sepolia url for downloading sepolia `.ere` files
+const ERE_SEPOLIA_URL: &str = "https://sepolia.ere.nimbus.team/";
+
+/// Sepolia `.ere` files from <https://sepolia.ere.nimbus.team/>. The merge happens in era 177.
+const ERE_SEPOLIA_FILES_NAMES: [&str; 4] = [
+    "sepolia-00000-8e3e7dc9.ere",
+    "sepolia-00088-b60d6c25.ere",
+    "sepolia-00177-db555dec.ere",
+    "sepolia-00182-959852e5.ere",
+];
+
+/// Default hoodi url for downloading hoodi `.ere` files
+const ERE_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
+
+/// Hoodi `.ere` files from <https://hoodi.ere.nimbus.team/>.
+///
+/// Hoodi starts as proof of stake, so no file carries total difficulty or an accumulator, although
+/// the genesis block has a difficulty. Prague activates in era 7 and era 345 is Osaka.
+const ERE_HOODI_FILES_NAMES: [&str; 3] =
+    ["hoodi-00000-6fac6299.ere", "hoodi-00007-a8f55e94.ere", "hoodi-00345-4249c27b.ere"];
+
 /// Utility for downloading `.era` and `.era1` files for tests
 /// in a temporary directory and caching them in memory
 #[derive(Debug)]
@@ -159,7 +184,11 @@ impl EraTestDownloader {
         let folder = self.temp_dir.path();
 
         // set up the client
-        let client = EraClient::new(Client::new(), final_url, folder);
+        let mut client = EraClient::new(Client::new(), final_url, folder);
+        // Nimbus publishes no checksums for `.ere` files, so download them like `.era` files.
+        if url.ends_with(".ere.nimbus.team/") {
+            client = client.with_era_type(EraFileType::Era);
+        }
 
         // set up the file list, required before we can download files
         client.fetch_file_list().await.map_err(|e| {
@@ -171,7 +200,6 @@ impl EraTestDownloader {
             .map_err(|e| eyre!("Failed to parse file URL: {}", e))?;
 
         // download the file
-        let mut client = client;
         let downloaded_path = client
             .download_to_file(file_url)
             .await
@@ -216,7 +244,9 @@ impl EraTestDownloader {
             (MAINNET, EraFileType::Era) => Ok((ERA_MAINNET_URL, &ERA_MAINNET_FILES_NAMES[..])),
             (MAINNET, EraFileType::Ere) => Ok((ERE_MAINNET_URL, &ERE_MAINNET_FILES_NAMES[..])),
             (SEPOLIA, EraFileType::Era1) => Ok((ERA1_SEPOLIA_URL, &ERA1_SEPOLIA_FILES_NAMES[..])),
+            (SEPOLIA, EraFileType::Ere) => Ok((ERE_SEPOLIA_URL, &ERE_SEPOLIA_FILES_NAMES[..])),
             (HOODI, EraFileType::Era) => Ok((ERA_HOODI_URL, &ERA_HOODI_FILES_NAMES[..])),
+            (HOODI, EraFileType::Ere) => Ok((ERE_HOODI_URL, &ERE_HOODI_FILES_NAMES[..])),
             _ => Err(eyre!(
                 "Unsupported combination: network '{}' with file type '{:?}'",
                 network,
@@ -237,9 +267,69 @@ impl EraTestDownloader {
         EraReader::open(&path, network).map_err(|e| eyre!("Failed to open Era1 file: {e}"))
     }
 
-    /// Open `.erae` file, downloading it if necessary
+    /// Open `.ere` or `.erae` file, downloading it if necessary
     async fn open_ere_file(&self, filename: &str, network: &str) -> Result<EreFile> {
         let path = self.download_file(filename, network).await?;
         EreReader::open(&path, network).map_err(|e| eyre!("Failed to open ere file: {e}"))
     }
+}
+
+// Exports the blocks of a Nimbus file with `reth-era-utils`. The result must match the original,
+// apart from the proofs reth omits.
+async fn test_ere_file_export(
+    downloader: &EraTestDownloader,
+    filename: &str,
+    network: &str,
+) -> Result<()> {
+    let nimbus = downloader.open_ere_file(filename, network).await?.group;
+
+    // Start from the total difficulty before the first block. Post-merge files carry none.
+    let first = &nimbus.blocks[0];
+    let mut total_difficulty = match &first.total_difficulty {
+        Some(td) => td.value - first.header.decode_header()?.difficulty,
+        None => U256::ZERO,
+    };
+    let mut blocks = Vec::with_capacity(nimbus.blocks.len());
+    for block in &nimbus.blocks {
+        let header = block.header.decode_header()?;
+        let receipts = block.receipts.as_ref().unwrap().decode_receipts()?;
+        total_difficulty += header.difficulty;
+        blocks.push(ExportBlock {
+            block_hash: header.hash_slow(),
+            header,
+            body: block.body.decode_body::<TransactionSigned, Header>()?,
+            receipts: receipts
+                .into_iter()
+                .map(|receipt| Receipt {
+                    tx_type: receipt.tx_type,
+                    success: receipt.status.coerce_status(),
+                    cumulative_gas_used: receipt.cumulative_gas_used,
+                    logs: receipt.logs,
+                })
+                .collect(),
+            total_difficulty,
+        });
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = Ere::write_file(network, blocks.len() as u64, &blocks, dir.path())?;
+    assert_eq!(path, dir.path().join(filename.replace(".ere", "-noproofs.ere")));
+
+    let exported = EreReader::open(&path, network)?.group;
+    assert_eq!(exported.accumulator, nimbus.accumulator);
+    assert_eq!(exported.index.component_count(), nimbus.index.component_count() - 1);
+    assert_eq!(exported.blocks.len(), nimbus.blocks.len());
+    for (exported, nimbus) in exported.blocks.iter().zip(&nimbus.blocks) {
+        assert_eq!(exported.header.decompress()?, nimbus.header.decompress()?);
+        assert_eq!(exported.body.decompress()?, nimbus.body.decompress()?);
+        assert_eq!(
+            exported.receipts.as_ref().unwrap().decompress()?,
+            nimbus.receipts.as_ref().unwrap().decompress()?
+        );
+        assert_eq!(
+            exported.total_difficulty.as_ref().map(|td| td.value),
+            nimbus.total_difficulty.as_ref().map(|td| td.value)
+        );
+    }
+    Ok(())
 }
