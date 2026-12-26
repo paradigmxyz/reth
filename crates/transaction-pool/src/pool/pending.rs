@@ -303,6 +303,41 @@ impl<T: TransactionOrdering> PendingPool<T> {
         removed
     }
 
+    /// Recomputes the priority of every transaction for the given base fee, without removing any.
+    ///
+    /// A lower base fee can't price out a transaction, but it raises the effective tip of every
+    /// transaction whose tip was capped by its max fee.
+    pub(crate) fn reprioritize(&mut self, base_fee: u64) {
+        let changed = self
+            .by_id
+            .iter()
+            .filter_map(|(id, tx)| {
+                let priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
+                (priority != tx.priority).then_some((*id, priority))
+            })
+            .collect::<Vec<_>>();
+
+        if changed.is_empty() {
+            return
+        }
+
+        // The eviction order is built from the old priorities.
+        self.clear_highest_nonces_by_priority();
+
+        for (id, priority) in changed {
+            for tracked in [&mut self.independent_transactions, &mut self.highest_nonces] {
+                if let Some(tx) = tracked.get_mut(&id.sender) &&
+                    *tx.transaction.id() == id
+                {
+                    tx.priority = priority.clone();
+                }
+            }
+            if let Some(tx) = self.by_id.get_mut(&id) {
+                tx.priority = priority;
+            }
+        }
+    }
+
     /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
     /// `highest_nonces` if the loop has moved on to `next_sender`.
     ///
