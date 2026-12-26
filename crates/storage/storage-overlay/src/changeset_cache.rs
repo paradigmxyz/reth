@@ -176,8 +176,8 @@ where
 const MAX_BOUNDED_RANGES: u32 = 8;
 
 /// Most trie nodes retained across the ranges for anchors that peers choose, about 400 MB at the
-/// ~200 bytes a node took in measurements. A hashed state entry takes about half of that and counts
-/// as half a node. On mainnet this binds before the count.
+/// ~200 bytes a node took in measurements. A hashed state entry counts as half a node, and each
+/// contract with changed slots as one more. On mainnet this binds before the count.
 const MAX_BOUNDED_RANGE_NODES: usize = 2_000_000;
 
 /// Thread-safe changeset cache.
@@ -786,9 +786,12 @@ impl BoundedRanges {
         }
     }
 
-    // Size of `reverts` in trie nodes, with a hashed state entry counted as half a node.
+    // Size of `reverts` in trie nodes, with a hashed state entry counted as half a node. Each
+    // contract counts as one more, because its map entry and slot allocation outweigh few slots.
     fn nodes_in(reverts: &SortedTrieData) -> usize {
-        reverts.trie_updates.total_len() + reverts.hashed_state.total_len() / 2
+        reverts.trie_updates.total_len() +
+            reverts.hashed_state.total_len() / 2 +
+            reverts.hashed_state.storages.len()
     }
 }
 
@@ -992,7 +995,8 @@ mod tests {
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
     use reth_storage_api::{StageCheckpointWriter, TrieWriter};
     use reth_trie::{
-        hashed_cursor::HashedPostStateCursorFactory, BranchNodeCompact, Nibbles, StateRoot,
+        hashed_cursor::HashedPostStateCursorFactory, BranchNodeCompact, HashedStorageSorted,
+        Nibbles, StateRoot,
     };
 
     // Helper function to create empty TrieUpdatesSorted for testing
@@ -2259,5 +2263,16 @@ mod tests {
             state(&ranges),
             ((1..=MAX_BOUNDED_RANGES as u64).rev().collect(), MAX_BOUNDED_RANGES as usize)
         );
+
+        // Two contracts with one slot each count as one node for the slots and one per contract.
+        let storage = HashedStorageSorted { storage_slots: vec![(B256::ZERO, U256::ZERO)] };
+        let sparse = SortedTrieData {
+            hashed_state: Arc::new(HashedPostStateSorted::new(
+                vec![],
+                (0..2).map(|n| (B256::with_last_byte(n), storage.clone())).collect(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(BoundedRanges::nodes_in(&sparse), 3);
     }
 }
