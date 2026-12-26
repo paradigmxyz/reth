@@ -38,6 +38,18 @@ impl ChangedAccount {
     pub const fn empty(address: Address) -> Self {
         Self { address, nonce: 0, balance: U256::ZERO }
     }
+
+    /// Returns the accounts in `bundle` that exist after execution, with their new nonce and
+    /// balance. Destroyed accounts are skipped.
+    pub(crate) fn in_bundle(bundle: &BundleState) -> impl Iterator<Item = Self> + '_ {
+        bundle.state().iter().filter_map(|(address, account)| {
+            account.info.as_ref().map(|info| Self {
+                address: *address,
+                nonce: info.nonce,
+                balance: info.balance,
+            })
+        })
+    }
 }
 
 /// Represents the outcome of block execution, including post-execution changes and reverts.
@@ -384,9 +396,7 @@ impl<T> ExecutionOutcome<T> {
     /// and maps them into `ChangedAccount` instances, which include the address, nonce, and
     /// balance.
     pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
-        self.accounts_iter().filter_map(|(addr, acc)| acc.map(|acc| (addr, acc))).map(
-            |(address, acc)| ChangedAccount { address, nonce: acc.nonce, balance: acc.balance },
-        )
+        ChangedAccount::in_bundle(&self.bundle)
     }
 }
 
@@ -452,8 +462,7 @@ pub(super) mod serde_bincode_compat {
         bundle: Cow<'a, BundleState>,
         receipts: Vec<Vec<Bytes>>,
         first_block: BlockNumber,
-        #[expect(clippy::owned_cow)]
-        requests: Cow<'a, Vec<Requests>>,
+        requests: Cow<'a, [Requests]>,
     }
 
     impl<'a, T> From<&'a super::ExecutionOutcome<T>> for ExecutionOutcome<'a>
@@ -461,17 +470,27 @@ pub(super) mod serde_bincode_compat {
         T: Receipt,
     {
         fn from(value: &'a super::ExecutionOutcome<T>) -> Self {
-            ExecutionOutcome {
-                bundle: Cow::Borrowed(&value.bundle),
-                receipts: value
-                    .receipts
+            Self::from_parts(&value.bundle, &value.receipts, value.first_block, &value.requests)
+        }
+    }
+
+    impl<'a> ExecutionOutcome<'a> {
+        pub(crate) fn from_parts<T: Receipt>(
+            bundle: &'a BundleState,
+            receipts: &[Vec<T>],
+            first_block: BlockNumber,
+            requests: &'a [Requests],
+        ) -> Self {
+            Self {
+                bundle: Cow::Borrowed(bundle),
+                receipts: receipts
                     .iter()
                     .map(|vec| {
                         vec.iter().map(|receipt| Bytes::from(alloy_rlp::encode(receipt))).collect()
                     })
                     .collect(),
-                first_block: value.first_block,
-                requests: Cow::Borrowed(&value.requests),
+                first_block,
+                requests: Cow::Borrowed(requests),
             }
         }
     }

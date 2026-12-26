@@ -57,6 +57,11 @@ impl<N: NodePrimitives<SignedTx: SignedTransaction>> NewCanonicalChain<N> {
     fn blocks_to_chain(blocks: &[ExecutedBlock<N>]) -> Chain<N> {
         let mut chain = match blocks {
             [] => Chain::default(),
+            [first] => Chain::from_arc_block(
+                Arc::clone(&first.recovered_block),
+                Arc::clone(&first.execution_output),
+                first.trie_data_handle(),
+            ),
             [first, rest @ ..] => {
                 let mut chain = Chain::from_block(
                     Arc::clone(&first.recovered_block),
@@ -228,5 +233,19 @@ mod tests {
         assert_eq!(block.hash(), block1.recovered_block.hash());
         assert_eq!(Some(bal), block1.bal());
         assert!(blocks_and_bals.next().is_none());
+    }
+
+    #[test]
+    fn test_single_block_commit_notification_shares_execution_output() {
+        let mut test_block_builder: TestBlockBuilder = TestBlockBuilder::default();
+        let block0 = test_block_builder.get_executed_block_with_number(0, B256::random());
+
+        let chain = NewCanonicalChain::Commit { new: vec![block0.clone()] };
+        let CanonStateNotification::Commit { new } = chain.to_chain_notification() else {
+            panic!("expected a commit notification")
+        };
+
+        assert!(std::ptr::eq(new.state(), std::ptr::from_ref(&block0.execution_output.state)));
+        assert!(std::ptr::eq(new.blocks_view().tip(), block0.recovered_block.as_ref()));
     }
 }
