@@ -26,7 +26,7 @@
 
 //! Types pertaining to JSON-RPC responses.
 
-use std::{borrow::Cow as StdCow, fmt, marker::PhantomData};
+use std::{borrow::Cow as StdCow, fmt};
 
 use crate::{
     error::ErrorCode,
@@ -34,7 +34,9 @@ use crate::{
     request::Notification,
     ErrorObject, ErrorObjectOwned,
 };
-use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    de::Error as _, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer,
+};
 
 /// JSON-RPC response object as defined in the [spec](https://www.jsonrpc.org/specification#response_object).
 pub struct Response<'a, T: Clone> {
@@ -194,136 +196,42 @@ where
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
-        T: Deserialize<'de> + Clone,
     {
-        #[derive(Debug)]
-        enum Field {
-            Jsonrpc,
-            Result,
-            Error,
-            Id,
-            Ignore,
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> Result<Field, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl serde::de::Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                        formatter.write_str("`jsonrpc`, `result`, `error` and `id`")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> Result<Field, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        match value {
-                            "jsonrpc" => Ok(Field::Jsonrpc),
-                            "result" => Ok(Field::Result),
-                            "error" => Ok(Field::Error),
-                            "id" => Ok(Field::Id),
-                            _ => Ok(Field::Ignore),
-                        }
-                    }
-                }
-                deserializer.deserialize_identifier(FieldVisitor)
+        let ResponseMembers { jsonrpc, result, error, id } =
+            ResponseMembers::deserialize(deserializer)?;
+        let payload = match (result, error) {
+            (Some(result), None) => ResponsePayload::success(result),
+            (None, Some(err)) => ResponsePayload::Error(err),
+            (Some(_), Some(_)) => {
+                return Err(D::Error::duplicate_field("result and error are mutually exclusive"));
             }
-        }
+            (None, None) => return Err(D::Error::missing_field("result/error")),
+        };
 
-        struct Visitor<T>(PhantomData<T>);
-
-        impl<T> Visitor<T> {
-            fn new() -> Visitor<T> {
-                Visitor(PhantomData)
-            }
-        }
-
-        impl<'de, T> serde::de::Visitor<'de> for Visitor<T>
-        where
-            T: Deserialize<'de> + Clone + 'de,
-        {
-            type Value = Response<'de, T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("struct Response")
-            }
-
-            fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
-            where
-                V: serde::de::MapAccess<'de>,
-            {
-                let mut jsonrpc = None;
-                let mut result = None;
-                let mut error = None;
-                let mut id = None;
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        Field::Result => {
-                            if result.is_some() {
-                                return Err(serde::de::Error::duplicate_field("result"));
-                            }
-                            result = Some(map.next_value()?);
-                        }
-                        Field::Error => {
-                            if error.is_some() {
-                                return Err(serde::de::Error::duplicate_field("error"));
-                            }
-                            error = Some(map.next_value()?);
-                        }
-                        Field::Id => {
-                            if id.is_some() {
-                                return Err(serde::de::Error::duplicate_field("id"));
-                            }
-                            id = Some(map.next_value()?);
-                        }
-                        Field::Jsonrpc => {
-                            if jsonrpc.is_some() {
-                                return Err(serde::de::Error::duplicate_field("jsonrpc"));
-                            }
-                            jsonrpc = Some(map.next_value()?);
-                        }
-                        Field::Ignore => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-
-                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
-
-                let response = match (jsonrpc, result, error) {
-                    (_, Some(_), Some(_)) => {
-                        return Err(serde::de::Error::duplicate_field(
-                            "result and error are mutually exclusive",
-                        ));
-                    }
-                    (Some(jsonrpc), Some(result), None) => {
-                        Response { jsonrpc, payload: ResponsePayload::Success(result), id }
-                    }
-                    (Some(jsonrpc), None, Some(err)) => {
-                        Response { jsonrpc, payload: ResponsePayload::Error(err), id }
-                    }
-                    (None, Some(result), _) => {
-                        Response { jsonrpc: None, payload: ResponsePayload::Success(result), id }
-                    }
-                    (None, _, Some(err)) => {
-                        Response { jsonrpc: None, payload: ResponsePayload::Error(err), id }
-                    }
-                    (_, None, None) => return Err(serde::de::Error::missing_field("result/error")),
-                };
-
-                Ok(response)
-            }
-        }
-
-        const FIELDS: &[&str] = &["jsonrpc", "result", "error", "id"];
-        deserializer.deserialize_struct("Response", FIELDS, Visitor::new())
+        Ok(Response { jsonrpc, payload, id })
     }
+}
+
+// Members of a [`Response`], of which exactly one of `result` and `error` must be present.
+#[derive(Deserialize)]
+#[serde(rename = "Response", bound(deserialize = "T: Deserialize<'de>"))]
+struct ResponseMembers<'a, T> {
+    jsonrpc: Option<TwoPointZero>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    result: Option<T>,
+    #[serde(borrow, default, deserialize_with = "deserialize_present")]
+    error: Option<ErrorObject<'a>>,
+    #[serde(borrow)]
+    id: Id<'a>,
+}
+
+// Only runs for a member that is present, so `null` is a value and not a missing member.
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl<T> Serialize for Response<'_, T>
