@@ -21,6 +21,7 @@ use crate::{
         handle::{ActiveSessionMessage, SessionCommand},
         BlockRangeInfo, EthVersion, SessionId,
     },
+    transactions::constants::DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE,
 };
 use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
@@ -96,6 +97,15 @@ const SHRINK_CAPACITY_THRESHOLD: usize = 64;
 /// decode individually, so the budget is sized such that their per-poll fixed costs (draining
 /// command channels, advancing the sink, flushing the transport) amortize over a larger batch.
 const RECEIVE_MESSAGE_BUDGET: usize = 16;
+
+/// Limit for the in-memory size of the transactions that a session hashes per message.
+///
+/// Hashing takes up to six times as long as decoding, so without a limit large messages would
+/// occupy the executor thread for much longer. Broadcasts within the soft limit for their encoded
+/// size stay below it, because even the smallest transfers take only about three times as much
+/// memory.
+const MAX_HASHED_TRANSACTIONS_SIZE: usize =
+    4 * DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE;
 
 /// Soft limit for the total number of buffered outgoing broadcast items (e.g. transaction hashes).
 ///
@@ -217,6 +227,9 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     pub(crate) disconnect_deadline: Option<Pin<Box<time::Sleep>>>,
     /// The protocol breach this session is disconnecting for, reported once the disconnect ends.
     pub(crate) breach: Option<EthStreamError>,
+    /// Whether to hash the transactions of incoming broadcasts, see
+    /// [`SessionManager`](super::SessionManager).
+    pub(crate) hash_broadcasts: bool,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -345,7 +358,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 self.try_emit_broadcast(PeerMessage::NewBlock(block)).into()
             }
             EthMessage::Transactions(msg) => {
-                hash_transactions(&msg);
+                if self.hash_broadcasts {
+                    hash_transactions(&msg);
+                }
                 self.try_emit_broadcast(PeerMessage::ReceivedTransaction(msg)).into()
             }
             EthMessage::NewPooledTransactionHashes66(msg) => {
@@ -1412,9 +1427,15 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
 /// Computes the hashes of received transactions, which cache them on first use.
 ///
 /// One transactions manager task handles the transactions of all sessions, so the hashes are
-/// computed on the session tasks.
+/// computed on the session tasks. The manager computes those of the transactions beyond
+/// [`MAX_HASHED_TRANSACTIONS_SIZE`].
 fn hash_transactions<T: SignedTransaction>(transactions: &[T]) {
+    let mut size = 0;
     for tx in transactions {
+        size += tx.size();
+        if size > MAX_HASHED_TRANSACTIONS_SIZE {
+            break
+        }
         let _ = tx.tx_hash();
     }
 }
@@ -1599,6 +1620,7 @@ mod tests {
                         last_sent_latest_block: None,
                         disconnect_deadline: None,
                         breach: None,
+                        hash_broadcasts: true,
                     }
                 }
                 ev => {
