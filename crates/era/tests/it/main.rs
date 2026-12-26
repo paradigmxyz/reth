@@ -121,37 +121,26 @@ const ERE_MAINNET_FILES_NAMES: [&str; 6] = [
     "mainnet-02992-d3f7961d.erae",
 ];
 
-/// Nimbus mainnet url for downloading mainnet `.ere` files
-const ERE_NIMBUS_MAINNET_URL: &str = "https://mainnet.ere.nimbus.team/";
-
-/// Mainnet `.ere` files from <https://mainnet.ere.nimbus.team/>, which carry header proofs.
-const ERE_NIMBUS_MAINNET_FILES_NAMES: [&str; 1] = ["mainnet-00000-a6860fef.ere"];
-
-/// Nimbus sepolia url for downloading sepolia `.ere` files
-const ERE_NIMBUS_SEPOLIA_URL: &str = "https://sepolia.ere.nimbus.team/";
+/// Default sepolia url for downloading sepolia `.ere` files
+const ERE_SEPOLIA_URL: &str = "https://sepolia.ere.nimbus.team/";
 
 /// Sepolia `.ere` files from <https://sepolia.ere.nimbus.team/>. The merge happens in era 177.
-const ERE_NIMBUS_SEPOLIA_FILES_NAMES: [&str; 4] = [
+const ERE_SEPOLIA_FILES_NAMES: [&str; 4] = [
     "sepolia-00000-8e3e7dc9.ere",
     "sepolia-00088-b60d6c25.ere",
     "sepolia-00177-db555dec.ere",
     "sepolia-00182-959852e5.ere",
 ];
 
-/// Nimbus hoodi url for downloading hoodi `.ere` files
-const ERE_NIMBUS_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
+/// Default hoodi url for downloading hoodi `.ere` files
+const ERE_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
 
 /// Hoodi `.ere` files from <https://hoodi.ere.nimbus.team/>.
 ///
 /// Hoodi starts as proof of stake, so no file carries total difficulty or an accumulator, although
-/// the genesis block has a difficulty. The files are spread across forks: Prague activates in era
-/// 7, era 345 is Osaka and Amsterdam activates in era 515.
-const ERE_NIMBUS_HOODI_FILES_NAMES: [&str; 4] = [
-    "hoodi-00000-6fac6299.ere",
-    "hoodi-00007-a8f55e94.ere",
-    "hoodi-00345-4249c27b.ere",
-    "hoodi-00515-b5ff2948.ere",
-];
+/// the genesis block has a difficulty. Prague activates in era 7 and era 345 is Osaka.
+const ERE_HOODI_FILES_NAMES: [&str; 3] =
+    ["hoodi-00000-6fac6299.ere", "hoodi-00007-a8f55e94.ere", "hoodi-00345-4249c27b.ere"];
 
 /// Utility for downloading `.era` and `.era1` files for tests
 /// in a temporary directory and caching them in memory
@@ -193,7 +182,7 @@ impl EraTestDownloader {
         // set up the client
         let mut client = EraClient::new(Client::new(), final_url, folder);
         // Nimbus publishes no checksums for `.ere` files, so download them like `.era` files.
-        if [ERE_NIMBUS_MAINNET_URL, ERE_NIMBUS_SEPOLIA_URL, ERE_NIMBUS_HOODI_URL].contains(&url) {
+        if url.ends_with(".ere.nimbus.team/") {
             client = client.with_era_type(EraFileType::Era);
         }
 
@@ -249,18 +238,11 @@ impl EraTestDownloader {
         match (network, file_type) {
             (MAINNET, EraFileType::Era1) => Ok((ERA1_MAINNET_URL, &ERA1_MAINNET_FILES_NAMES[..])),
             (MAINNET, EraFileType::Era) => Ok((ERA_MAINNET_URL, &ERA_MAINNET_FILES_NAMES[..])),
-            (MAINNET, EraFileType::Ere) if filename.ends_with(".ere") => {
-                Ok((ERE_NIMBUS_MAINNET_URL, &ERE_NIMBUS_MAINNET_FILES_NAMES[..]))
-            }
             (MAINNET, EraFileType::Ere) => Ok((ERE_MAINNET_URL, &ERE_MAINNET_FILES_NAMES[..])),
             (SEPOLIA, EraFileType::Era1) => Ok((ERA1_SEPOLIA_URL, &ERA1_SEPOLIA_FILES_NAMES[..])),
-            (SEPOLIA, EraFileType::Ere) => {
-                Ok((ERE_NIMBUS_SEPOLIA_URL, &ERE_NIMBUS_SEPOLIA_FILES_NAMES[..]))
-            }
+            (SEPOLIA, EraFileType::Ere) => Ok((ERE_SEPOLIA_URL, &ERE_SEPOLIA_FILES_NAMES[..])),
             (HOODI, EraFileType::Era) => Ok((ERA_HOODI_URL, &ERA_HOODI_FILES_NAMES[..])),
-            (HOODI, EraFileType::Ere) => {
-                Ok((ERE_NIMBUS_HOODI_URL, &ERE_NIMBUS_HOODI_FILES_NAMES[..]))
-            }
+            (HOODI, EraFileType::Ere) => Ok((ERE_HOODI_URL, &ERE_HOODI_FILES_NAMES[..])),
             _ => Err(eyre!(
                 "Unsupported combination: network '{}' with file type '{:?}'",
                 network,
