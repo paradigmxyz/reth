@@ -826,22 +826,16 @@ fn extract_from_file(
     Ok(installed)
 }
 
-/// Streams a remote archive directly into the extractor without writing to disk.
-///
-/// Returns whether it installed any execution files. On failure, retries from scratch up to
-/// [`MAX_DOWNLOAD_RETRIES`] times.
-pub(crate) fn streaming_download_and_extract(
+/// Streams a local or remote archive into the caller's extractor, retrying HTTP failures.
+pub(super) fn stream_archive<T>(
     url: &str,
-    format: CompressionFormat,
-    target_dir: &Path,
-    static_files_dir: Option<&Path>,
     session: &DownloadSession,
-) -> Result<bool> {
+    mut extract: impl FnMut(&mut (dyn Read + Send), Option<u64>) -> Result<T>,
+) -> Result<T> {
     if let Some(path) = archive_file_url_path(url)? {
-        let size = path.metadata()?.len();
-        let installed = extract_from_file(&path, format, target_dir, static_files_dir)?;
-        session.record_archive_output_complete(size);
-        return Ok(installed)
+        let mut file = fs::open(&path)?;
+        let size = file.metadata()?.len();
+        return extract(&mut file, Some(size))
     }
 
     let shared = session.progress();
@@ -864,7 +858,7 @@ pub(crate) fn streaming_download_and_extract(
             .map(|limiter| limiter.acquire(session.progress(), session.cancel_token()))
             .transpose()?;
 
-        let response = match client.get(url).send().and_then(|r| r.error_for_status()) {
+        let mut response = match client.get(url).send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(error) => {
                 let err = eyre::Error::from(error);
@@ -895,30 +889,25 @@ pub(crate) fn streaming_download_and_extract(
             );
         }
 
+        let size = response.content_length();
         let result = if let Some(progress) = shared {
-            let reader = SharedProgressReader { inner: response, progress: Arc::clone(progress) };
-            extract_archive_raw(reader, format, target_dir, static_files_dir, None)
+            let mut reader =
+                SharedProgressReader { inner: response, progress: Arc::clone(progress) };
+            extract(&mut reader, size)
         } else {
-            let total_size = response.content_length().unwrap_or(0);
-            extract_archive(
-                response,
-                total_size,
-                format,
-                target_dir,
-                static_files_dir,
-                session.cancel_token().clone(),
-            )
+            extract(&mut response, size)
         };
 
         match result {
-            Ok(installed) => return Ok(installed),
+            Ok(result) => return Ok(result),
+            Err(error) if session.cancel_token().is_cancelled() => return Err(error),
             Err(error) => {
                 if attempt < MAX_DOWNLOAD_RETRIES {
                     warn!(target: "reth::cli",
                         url = %url,
                         attempt,
                         max = MAX_DOWNLOAD_RETRIES,
-                        err = %error,
+                        err = %format_args!("{error:#}"),
                         "Streaming extraction failed, retrying"
                     );
                 }
@@ -1034,25 +1023,24 @@ fn blocking_download_and_extract(
         ensure_execution_files(installed)?;
         session.record_archive_output_complete(file_path.metadata()?.len());
         Ok(())
-    } else if let Some(request_limiter) = request_limiter {
-        download_and_extract(
-            url,
-            format,
-            target_dir,
-            static_files_dir,
-            DownloadSession::new(None, Some(request_limiter), cancel_token)
-                .with_retry_backoff(retry_backoff),
-        )
     } else if resumable {
-        let session =
-            DownloadSession::new(None, Some(DownloadRequestLimiter::new(1)), cancel_token)
-                .with_retry_backoff(retry_backoff);
+        let request_limiter = request_limiter.unwrap_or_else(|| DownloadRequestLimiter::new(1));
+        let session = DownloadSession::new(None, Some(request_limiter), cancel_token)
+            .with_retry_backoff(retry_backoff);
         download_and_extract(url, format, target_dir, static_files_dir, session)
     } else {
-        let session =
-            DownloadSession::new(None, None, cancel_token).with_retry_backoff(retry_backoff);
-        let installed =
-            streaming_download_and_extract(url, format, target_dir, static_files_dir, &session)?;
+        let session = DownloadSession::new(None, request_limiter, cancel_token)
+            .with_retry_backoff(retry_backoff);
+        let installed = stream_archive(url, &session, |reader, size| {
+            extract_archive(
+                reader,
+                size.unwrap_or_default(),
+                format,
+                target_dir,
+                static_files_dir,
+                session.cancel_token().clone(),
+            )
+        })?;
         ensure_execution_files(installed)?;
         session.record_archive_output_complete(0);
         Ok(())
@@ -1618,6 +1606,40 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "Snapshot archive contains no execution files");
         assert!(!target.path().join("archive.tar.zst").exists());
+    }
+
+    /// `--resumable=false` streams the archive, also with the request limiter that the CLI passes.
+    #[test]
+    fn legacy_download_streams_when_not_resumable() {
+        let responses = ["first", "second"].map(|data| {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            archive.append_data(&mut header, "db/data", data.as_bytes()).unwrap();
+            let compressed = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                compressed.len()
+            );
+            &*[headers.as_bytes(), &compressed].concat().leak()
+        });
+        let url = spawn_response_server(responses.to_vec());
+        let target = tempfile::tempdir().unwrap();
+
+        blocking_download_and_extract(
+            &url,
+            target.path(),
+            None,
+            false,
+            Some(DownloadRequestLimiter::new(1)),
+            CancellationToken::new(),
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+        // A streamed download sends one request. A resumable download probes the server first, so
+        // it extracts a later response.
+        assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"first");
     }
 
     #[test]

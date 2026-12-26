@@ -744,7 +744,8 @@ impl<R: Read> Read for SharedProgressReader<R> {
     /// Reads bytes and records them in shared progress.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.progress.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "download cancelled"));
+            // The decoder retries interrupted reads, but cancellation is permanent.
+            return Err(io::Error::other("download cancelled"));
         }
         let n = self.inner.read(buf)?;
         self.progress.record_session_fetched_bytes(n as u64);
@@ -942,6 +943,17 @@ mod tests {
         });
 
         assert_eq!(*order.lock().unwrap(), ["waiter", "releaser"]);
+    }
+
+    #[test]
+    fn cancelled_stream_stops_decoder_retries() {
+        let token = CancellationToken::new();
+        let progress = SharedProgress::new(1, 1, 1, token.clone());
+        let mut reader = SharedProgressReader { inner: &b"x"[..], progress };
+        token.cancel();
+        let error = reader.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "download cancelled");
     }
 
     #[reth_concurrency::test]
