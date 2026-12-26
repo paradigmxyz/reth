@@ -82,9 +82,11 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
     /// Sets whether `era1` and `ere` files are verified against the host's `checksums.txt`.
     ///
-    /// Enabled by default. When disabled, `checksums.txt` is not requested at all.
-    pub const fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
+    /// Enabled by default. When disabled, `checksums.txt` is not requested at all. The returned
+    /// client no longer shares its file list with earlier clones.
+    pub fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
         self.verify_checksums = verify_checksums;
+        self.file_lists = Default::default();
         self
     }
 
@@ -665,21 +667,20 @@ mod tests {
         let http = ListingClient::default();
         let name = "hoodi-00000-6fac6299.ere";
         *http.index.lock().await = format!("<a href=\"{name}\">\n");
+        *http.checksums.lock().await = b"00\n".to_vec();
         let url = Url::parse("https://example.com/ere/").unwrap();
         let client = EraClient::new(http.clone(), url.clone(), folder.path());
+        client.fetch_file_list().await.unwrap();
         let mut unverified = client.clone().with_checksum_verification(false);
 
         unverified.fetch_file_list().await.unwrap();
-        assert_eq!(http.calls.load(Ordering::Relaxed), 1, "checksums must not be requested");
+        assert_eq!(http.calls.load(Ordering::Relaxed), 3, "checksums must not be requested");
         let path = unverified.download_to_file(url.join(name).unwrap()).await.unwrap();
         assert_eq!(path, folder.path().join(name).into_boxed_path());
         assert!(unverified.is_downloaded(name, &path).await.unwrap());
 
-        client.fetch_file_list().await.unwrap();
-        assert_eq!(
-            client.is_downloaded(name, &path).await.unwrap_err().to_string(),
-            "Missing hash for number 0"
-        );
+        // The verified client keeps its own checksums and rejects the file.
+        assert!(!client.is_downloaded(name, &path).await.unwrap());
     }
 
     #[reth_concurrency::test]
