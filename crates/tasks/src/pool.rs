@@ -3,6 +3,7 @@
 use crate::metrics::WorkerPoolMetrics;
 use reth_concurrency::sync::{
     atomic::{AtomicUsize, Ordering},
+    parking_lot::Mutex,
     rayon, thread,
     time::Instant,
     OnceLock,
@@ -26,6 +27,8 @@ use std::mem;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 use std::sync;
+
+mod blocking;
 
 /// RPC Tracing call guard semaphore.
 ///
@@ -238,10 +241,13 @@ fn with_current_worker<R>(f: impl FnOnce(&RefCell<Worker>) -> R) -> R {
 /// Independent [`WorkerStatefulPool`] owners can reuse the same threads with different state
 /// configurations; each owner clears its state when dropped.
 ///
-/// The underlying rayon pool is created lazily on first access.
+/// The underlying Rayon pool is created lazily on first access. Blocking broadcasts use
+/// independent, lazily created threads so that a long-running receive loop never occupies
+/// a Rayon worker. Using both modes starts both sets of threads.
 #[derive(Debug)]
 pub struct WorkerPool {
     pool: OnceLock<rayon::ThreadPool>,
+    blocking: OnceLock<Mutex<blocking::Workers>>,
     metrics: OnceLock<WorkerPoolMetrics>,
     num_threads: usize,
     thread_name_prefix: &'static str,
@@ -253,7 +259,13 @@ impl WorkerPool {
     /// The underlying rayon pool is not created until the first method that requires it is called.
     /// Thread names follow the pattern `"{prefix}-{index:02}"`.
     pub const fn new(num_threads: usize, thread_name_prefix: &'static str) -> Self {
-        Self { pool: OnceLock::new(), metrics: OnceLock::new(), num_threads, thread_name_prefix }
+        Self {
+            pool: OnceLock::new(),
+            blocking: OnceLock::new(),
+            metrics: OnceLock::new(),
+            num_threads,
+            thread_name_prefix,
+        }
     }
 
     /// Returns a reference to the underlying rayon pool, creating it on first access.
