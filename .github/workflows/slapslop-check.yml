@@ -1,0 +1,102 @@
+name: SlapSlop check
+
+on: workflow_call
+
+permissions: {}
+
+jobs:
+  slapslop:
+    # Enforce this here, not just in the caller: STS trusts this workflow by commit.
+    if: >-
+      github.repository == 'paradigmxyz/reth' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - name: Get short-lived artifact access
+        id: sts
+        uses: tempoxyz/gh-actions/actions/github-sts@68a1e4645c9596fee5398dd1e2ba07f0a4aa6a71 # 2026-10-20T04-40-18Z-68a1e464
+        with:
+          scope: tempoxyz/slapslop
+          policy: reth-slapslop
+          ttl: 5m
+      - name: Install the latest successful SlapSlop main build
+        id: slapslop
+        env:
+          GH_TOKEN: ${{ steps.sts.outputs.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          api=repos/tempoxyz/slapslop/actions
+          target=x86_64-unknown-linux-gnu
+          # A successful release run can be a no-op. Only take builds from this
+          # repository's main branch, never pull requests or manual runs.
+          for ((page=1; ; page++)); do
+            runs=$(gh api "$api/workflows/release.yml/runs?branch=main&status=success&per_page=100&page=$page")
+            candidates=$(jq -r '.workflow_runs[] | select(
+              .head_repository.id == 1400202349 and .head_branch == "main" and
+              .conclusion == "success" and (.event == "push" or .event == "schedule")
+            ) | [.id, .head_sha] | @tsv' <<< "$runs")
+            while read -r run sha; do
+              [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[a-f0-9]{40}$ ]] || continue
+              artifact=$(gh api "$api/runs/$run/artifacts?name=slapslop-$target" |
+                jq -r --arg name "slapslop-$target" '.artifacts[] |
+                  select(.name == $name and .expired == false) | [.id, .digest] | @tsv')
+              [[ -n "$artifact" ]] || continue
+              read -r id digest <<< "$artifact"
+              [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+              break 2
+            done <<< "$candidates"
+            if [[ $(jq '.workflow_runs | length' <<< "$runs") -lt 100 ]]; then
+              echo "::error::No successful unexpired Linux build on SlapSlop main"
+              exit 1
+            fi
+          done
+          echo "SlapSlop main: $sha (run $run, artifact $id)"
+          gh api "$api/artifacts/$id/zip" > slapslop.zip
+          echo "${digest#sha256:}  slapslop.zip" | sha256sum -c -
+          dir="slapslop-dev-${sha:0:7}-$target"
+          unzip -q slapslop.zip "$dir.tar.gz" "$dir.tar.gz.sha256"
+          sha256sum -c "$dir.tar.gz.sha256"
+          tar -xzf "$dir.tar.gz"
+          test -x "$dir/bin/cargo-slapslop"
+          test -x "$dir/bin/slapslop-driver"
+          nightly=$(awk '/^  rustup toolchain install / {print $4}' "$dir/README.txt")
+          [[ "$nightly" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          echo "$RUNNER_TEMP/$dir/bin" >> "$GITHUB_PATH"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "nightly=$nightly" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: ${{ steps.slapslop.outputs.nightly }}
+          components: llvm-tools-preview, rustc-dev, clippy
+      - run: .github/scripts/install_llvm.sh ubuntu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: slapslop-${{ steps.slapslop.outputs.sha }}
+          cache-bin: false
+          cache-targets: false
+          cache-directories: ~/.cache/slapslop/reth/target-single
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Check new Rust lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # evm2 uses DropGuard, still unstable on the driver's pinned nightly.
+          RUSTFLAGS: -Zcrate-attr=feature(drop_guard)
+          SLAPSLOP_FAST: "1"
+        run: |
+          cargo-slapslop run "$PWD" --diff "$BASE" \
+            --only native_sync_primitive,native_async_primitive

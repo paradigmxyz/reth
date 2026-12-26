@@ -1,0 +1,26 @@
+name: SlapSlop
+
+on:
+  pull_request:
+    paths:
+      - '**/*.rs'
+      - '.github/workflows/slapslop*.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.rs'
+      - '.github/workflows/slapslop*.yml'
+
+permissions: {}
+
+concurrency:
+  group: slapslop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  slapslop:
+    permissions:
+      contents: read
+      id-token: write
+    # STS checks the reusable workflow commit, not the PR-controlled caller.
+    uses: paradigmxyz/reth/.github/workflows/slapslop-check.yml@36cb390252a1dd580dfb5355a45ef71397dcd505 # zizmor: ignore[self-repository] STS requires the immutable revision.
