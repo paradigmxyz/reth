@@ -121,6 +121,27 @@ const ERE_MAINNET_FILES_NAMES: [&str; 6] = [
     "mainnet-02992-d3f7961d.erae",
 ];
 
+/// Nimbus mainnet url for downloading mainnet `.ere` files
+const ERE_NIMBUS_MAINNET_URL: &str = "https://mainnet.ere.nimbus.team/";
+
+/// Mainnet `.ere` files from <https://mainnet.ere.nimbus.team/>, which carry header proofs.
+const ERE_NIMBUS_MAINNET_FILES_NAMES: [&str; 1] = ["mainnet-00000-a6860fef.ere"];
+
+/// Nimbus hoodi url for downloading hoodi `.ere` files
+const ERE_NIMBUS_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
+
+/// Hoodi `.ere` files from <https://hoodi.ere.nimbus.team/>.
+///
+/// Hoodi starts as proof of stake, so no file carries total difficulty or an accumulator, although
+/// the genesis block has a difficulty. The files are spread across forks: Prague activates in era
+/// 7, era 345 is Osaka and Amsterdam activates in era 515.
+const ERE_NIMBUS_HOODI_FILES_NAMES: [&str; 4] = [
+    "hoodi-00000-6fac6299.ere",
+    "hoodi-00007-a8f55e94.ere",
+    "hoodi-00345-4249c27b.ere",
+    "hoodi-00515-b5ff2948.ere",
+];
+
 /// Utility for downloading `.era` and `.era1` files for tests
 /// in a temporary directory and caching them in memory
 #[derive(Debug)]
@@ -159,7 +180,11 @@ impl EraTestDownloader {
         let folder = self.temp_dir.path();
 
         // set up the client
-        let client = EraClient::new(Client::new(), final_url, folder);
+        let mut client = EraClient::new(Client::new(), final_url, folder);
+        // Nimbus publishes no checksums for `.ere` files, so download them like `.era` files.
+        if [ERE_NIMBUS_MAINNET_URL, ERE_NIMBUS_HOODI_URL].contains(&url) {
+            client = client.with_era_type(EraFileType::Era);
+        }
 
         // set up the file list, required before we can download files
         client.fetch_file_list().await.map_err(|e| {
@@ -171,7 +196,6 @@ impl EraTestDownloader {
             .map_err(|e| eyre!("Failed to parse file URL: {}", e))?;
 
         // download the file
-        let mut client = client;
         let downloaded_path = client
             .download_to_file(file_url)
             .await
@@ -214,9 +238,15 @@ impl EraTestDownloader {
         match (network, file_type) {
             (MAINNET, EraFileType::Era1) => Ok((ERA1_MAINNET_URL, &ERA1_MAINNET_FILES_NAMES[..])),
             (MAINNET, EraFileType::Era) => Ok((ERA_MAINNET_URL, &ERA_MAINNET_FILES_NAMES[..])),
+            (MAINNET, EraFileType::Ere) if filename.ends_with(".ere") => {
+                Ok((ERE_NIMBUS_MAINNET_URL, &ERE_NIMBUS_MAINNET_FILES_NAMES[..]))
+            }
             (MAINNET, EraFileType::Ere) => Ok((ERE_MAINNET_URL, &ERE_MAINNET_FILES_NAMES[..])),
             (SEPOLIA, EraFileType::Era1) => Ok((ERA1_SEPOLIA_URL, &ERA1_SEPOLIA_FILES_NAMES[..])),
             (HOODI, EraFileType::Era) => Ok((ERA_HOODI_URL, &ERA_HOODI_FILES_NAMES[..])),
+            (HOODI, EraFileType::Ere) => {
+                Ok((ERE_NIMBUS_HOODI_URL, &ERE_NIMBUS_HOODI_FILES_NAMES[..]))
+            }
             _ => Err(eyre!(
                 "Unsupported combination: network '{}' with file type '{:?}'",
                 network,
@@ -237,7 +267,7 @@ impl EraTestDownloader {
         EraReader::open(&path, network).map_err(|e| eyre!("Failed to open Era1 file: {e}"))
     }
 
-    /// Open `.erae` file, downloading it if necessary
+    /// Open `.ere` or `.erae` file, downloading it if necessary
     async fn open_ere_file(&self, filename: &str, network: &str) -> Result<EreFile> {
         let path = self.download_file(filename, network).await?;
         EreReader::open(&path, network).map_err(|e| eyre!("Failed to open ere file: {e}"))
