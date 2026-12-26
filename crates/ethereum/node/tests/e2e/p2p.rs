@@ -370,11 +370,14 @@ async fn test_stalled_backfill_moves_to_new_finalized_block() -> eyre::Result<()
 
     // Forkchoice updates with a served finalized block let the stalled run move to it.
     let served = ForkchoiceState { finalized_block_hash: finalized, ..unserved };
-    syncing_node.engine.forkchoice_updated(served).await?;
-    // The run only moves after 30 seconds without a header, so skip them.
-    time::pause();
-    time::advance(Duration::from_secs(30)).await;
-    time::resume();
+    // The run only moves after 30 seconds without a header, and updates don't restart that wait.
+    // Skip it in steps, with an update before each.
+    for _ in 0..3 {
+        syncing_node.engine.forkchoice_updated(served).await?;
+        time::pause();
+        time::advance(Duration::from_secs(10)).await;
+        time::resume();
+    }
     syncing_node.sync_to_forkchoice(served).await?;
 
     // The run stopped at the finalized block, not the head: live sync added the blocks above it,
