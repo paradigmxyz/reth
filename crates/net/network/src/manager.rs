@@ -356,7 +356,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             p2p_max_payload_size,
             rlpx_frame_size_width,
             network_mode.is_stake(),
-            !tx_gossip_disabled && transactions_manager_config.ingress_policy.allows_all(),
+            transactions_manager_config.ingress_policy.allows_all(),
         );
 
         let state = NetworkState::new(
@@ -1267,11 +1267,7 @@ struct NetworkManagerPollDurations {
 mod tests {
     use super::*;
     use crate::{
-        transactions::{
-            config::TransactionIngressPolicy,
-            constants::DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE,
-            TransactionsManagerConfig,
-        },
+        transactions::{config::TransactionIngressPolicy, TransactionsManagerConfig},
         NetworkConfigBuilder, PeersConfig, SessionsConfig,
     };
     use alloy_consensus::TxLegacy;
@@ -1542,33 +1538,19 @@ mod tests {
             .listener_addr("127.0.0.1:0".parse().unwrap())
             .peer_config(PeersConfig::test())
         };
-        let small = TransactionSigned::new_unhashed(
+        let transaction = Arc::new(TransactionSigned::new_unhashed(
             TxLegacy::default().into(),
             Signature::test_signature(),
-        );
-        let large = TransactionSigned::new_unhashed(
-            TxLegacy {
-                input: vec![0; 4 * DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE]
-                    .into(),
-                ..Default::default()
-            }
-            .into(),
-            Signature::test_signature(),
-        );
-        let broadcast = [small.clone(), large, small].map(Arc::new).to_vec();
+        ));
 
-        for (ingress_policy, disable_tx_gossip, expected) in [
-            // The large transaction exceeds the size that a session hashes per message.
-            (TransactionIngressPolicy::All, false, [true, false, false]),
-            (TransactionIngressPolicy::Trusted, false, [false; 3]),
-            (TransactionIngressPolicy::All, true, [false; 3]),
-        ] {
+        for (ingress_policy, expected) in
+            [(TransactionIngressPolicy::All, true), (TransactionIngressPolicy::Trusted, false)]
+        {
             let local_config = config()
                 .transactions_manager_config(TransactionsManagerConfig {
                     ingress_policy,
                     ..Default::default()
                 })
-                .disable_tx_gossip(disable_tx_gossip)
                 .build(NoopProvider::default());
             let (events_tx, mut events) = memory_bounded_channel(usize::MAX, "test");
             let mut local =
@@ -1585,7 +1567,7 @@ mod tests {
                     assert!(Pin::new(&mut local).poll(cx).is_pending());
                     assert!(Pin::new(&mut remote).poll(cx).is_pending());
                     if !sent && remote.swarm.state().session_requests(&local_peer).is_some() {
-                        remote.handle().send_transactions(local_peer, broadcast.clone());
+                        remote.handle().send_transactions(local_peer, vec![transaction.clone()]);
                         sent = true;
                     }
                     events.poll_recv(cx)
@@ -1597,8 +1579,7 @@ mod tests {
                 panic!("expected a broadcast")
             };
             // Only the debug output shows a missing hash, all other accessors compute it.
-            let hashed = msg.0.iter().map(|tx| !format!("{tx:?}").contains("<uninit>"));
-            assert_eq!(hashed.collect::<Vec<_>>(), expected, "{ingress_policy}");
+            assert_eq!(!format!("{msg:?}").contains("<uninit>"), expected, "{ingress_policy}");
         }
     }
 }

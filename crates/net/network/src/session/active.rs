@@ -21,7 +21,6 @@ use crate::{
         handle::{ActiveSessionMessage, SessionCommand},
         BlockRangeInfo, EthVersion, SessionId,
     },
-    transactions::constants::DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE,
 };
 use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
@@ -100,12 +99,11 @@ const RECEIVE_MESSAGE_BUDGET: usize = 16;
 
 /// Limit for the in-memory size of the transactions that a session hashes per message.
 ///
-/// Hashing takes up to six times as long as decoding, so without a limit large messages would
-/// occupy the executor thread for much longer. Broadcasts within the soft limit for their encoded
-/// size stay below it, because even the smallest transfers take only about three times as much
-/// memory.
-const MAX_HASHED_TRANSACTIONS_SIZE: usize =
-    4 * DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE;
+/// Hashing can take several times as long as decoding and is wasted if the message is dropped
+/// because the channel to the transactions manager is full. With this limit, a flood of broadcasts
+/// can't cost a session more time per received byte than decoding thousands of tiny transactions
+/// per message.
+const MAX_HASHED_TRANSACTIONS_SIZE: usize = 8 * 1024;
 
 /// Soft limit for the total number of buffered outgoing broadcast items (e.g. transaction hashes).
 ///
@@ -1450,11 +1448,12 @@ mod tests {
             SessionMessageConfig,
         },
     };
+    use alloy_consensus::{Signed, TxLegacy};
     use alloy_eips::{
         eip2124::ForkFilter,
         eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA},
     };
-    use alloy_primitives::{B128, B256};
+    use alloy_primitives::{Signature, B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
     use reth_ecies::stream::ECIESStream;
@@ -1473,6 +1472,7 @@ mod tests {
         GetCells, NewBlockHashes, NewPooledTransactionHashes72,
     };
     use reth_ethereum_forks::EthereumHardfork;
+    use reth_ethereum_primitives::TransactionSigned;
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::pk2id;
     use reth_network_types::{session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT, BackoffKind};
@@ -2838,5 +2838,22 @@ mod tests {
         assert!(calculate_new_timeout(timeout, rtt / 2) > timeout / 2);
         assert!(calculate_new_timeout(timeout, rtt * 2) > timeout);
         assert!(calculate_new_timeout(timeout, rtt * 2) < timeout * 2);
+    }
+
+    #[test]
+    fn transactions_are_hashed_up_to_the_size_limit() {
+        // `TransactionSigned::new_unhashed` computes the hash.
+        let tx = TransactionSigned::Legacy(Signed::new_unhashed(
+            TxLegacy {
+                input: vec![0; MAX_HASHED_TRANSACTIONS_SIZE / 2].into(),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+        ));
+        let transactions = [tx.clone(), tx];
+        hash_transactions(&transactions);
+        // Only the debug output shows a missing hash, all other accessors compute it.
+        let hashed = transactions.map(|tx| !format!("{tx:?}").contains("<uninit>"));
+        assert_eq!(hashed, [true, false]);
     }
 }

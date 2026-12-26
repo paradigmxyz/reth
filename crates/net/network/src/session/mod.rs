@@ -140,8 +140,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     reject_block_announcements: bool,
     /// When true, new sessions hash the transactions of incoming broadcasts.
     ///
-    /// This is false if the transactions manager doesn't accept broadcasts from every peer,
-    /// because it drops the others without needing the hashes.
+    /// This is false if the ingress policy blocks some peers, because the transactions manager
+    /// drops their broadcasts unread.
     hash_broadcasts: bool,
 }
 

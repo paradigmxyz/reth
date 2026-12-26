@@ -54,6 +54,9 @@ async fn test_large_tx_req() {
         .await
         .unwrap();
 
+    // Only the debug output shows that the session computed the hash.
+    assert!(!format!("{:?}", txs[0]).contains("<uninit>"));
+
     // check all txs have been received
     for tx in txs {
         assert!(txs_hashes.contains(tx.hash()));
