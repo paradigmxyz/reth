@@ -603,14 +603,14 @@ impl RocksDBProviderInner {
         self.db_rw().delete_cf(cf, key)
     }
 
-    /// Deletes a range of values from a column family.
+    /// Deletes a range of values from a column family, syncing the WAL.
     fn delete_range_cf<K: AsRef<[u8]>>(
         &self,
         cf: &rocksdb::ColumnFamily,
         from: K,
         to: K,
     ) -> Result<(), rocksdb::Error> {
-        self.db_rw().delete_range_cf(cf, from, to)
+        self.db_rw().delete_range_cf_opt(cf, from, to, &synced_write_options())
     }
 
     /// Returns an iterator over a column family.
@@ -1084,6 +1084,8 @@ impl RocksDBProvider {
     /// Uses `delete_range_cf` from empty key to a max key (256 bytes of 0xFF).
     /// This end key must exceed the maximum encoded key size for any table.
     /// Current max is ~60 bytes (`StorageShardedKey` = 20 + 32 + 8).
+    ///
+    /// The delete is durable once this returns, so checkpoints committed afterwards can rely on it.
     pub fn clear<T: Table>(&self) -> ProviderResult<()> {
         let cf = self.get_cf_handle::<T>()?;
 
