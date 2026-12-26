@@ -134,7 +134,8 @@ not (
     test(=client::tests::concurrent_refreshes_do_not_interleave_sidecars) or
     test(=client::tests::failed_sidecar_download_flushes_received_bytes) or
     test(=client::tests::file_list_refresh_updates_clones_and_preserves_lazy_errors) or
-    test(=client::tests::lookups_without_fetch_use_existing_sidecars)
+    test(=client::tests::lookups_without_fetch_use_existing_sidecars) or
+    test(=client::tests::test_get_rejects_http_error_status)
   )) or
   (binary_id(=reth-era-downloader::it) and (
     test(=checksums::test_invalid_checksum_returns_error::test_case_1_nimbus) or

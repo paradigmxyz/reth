@@ -37,7 +37,7 @@ impl HttpClient for Client {
         &self,
         url: U,
     ) -> eyre::Result<impl Stream<Item = eyre::Result<Bytes>> + Unpin> {
-        let response = Self::get(self, url).send().await?;
+        let response = Self::get(self, url).send().await?.error_for_status()?;
 
         Ok(response.bytes_stream().map_err(|e| eyre::Error::new(e)))
     }
@@ -448,7 +448,9 @@ async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::StatusCode;
     use std::{
+        io::{Read, Write},
         path::PathBuf,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -495,6 +497,25 @@ mod tests {
     )]
     fn test_extract_era_filename(line: &str, exts: &[&str], expected: Option<&str>) {
         assert_eq!(extract_era_filename(line, exts), expected);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_get_rejects_http_error_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nbusy")
+                .unwrap();
+        });
+
+        let err = HttpClient::get(&Client::new(), url).await.err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     #[test]
