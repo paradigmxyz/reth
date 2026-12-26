@@ -109,8 +109,10 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// For example, if the semaphore has 256 total permits and `weight=10`, then at most 10
     /// concurrent requests of this type are allowed.
     ///
-    /// `total_permits` is the size that the semaphore was built with, not the number of permits
-    /// that are free at the time of the call. A request never takes more than this number.
+    /// The total number of permits, `total_permits`, is the `max_blocking_io_requests` value of
+    /// [`eth_api_settings`](EthApiTypes::eth_api_settings), the size that the semaphore is built
+    /// with. It is not the number of permits that are free at the time of the call. A request
+    /// never takes more than this number.
     ///
     /// The permits acquired per request is calculated as `total_permits / weight`, with an
     /// adjustment: if `total_permits` is a multiple of `weight`, we add 1 to ensure that
@@ -130,7 +132,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// ```ignore
     /// // For a heavy request, use higher weight to limit concurrency
     /// let weight = 20; // Allow at most 20 concurrent requests of this type
-    /// let _permit = self.acquire_weighted_blocking_io(weight, max_blocking_io_requests).await?;
+    /// let _permit = self.acquire_weighted_blocking_io(weight).await?;
     /// ```
     ///
     /// This helps prevent resource exhaustion from concurrent expensive operations while allowing
@@ -140,9 +142,10 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     fn acquire_weighted_blocking_io(
         &self,
         weight: u32,
-        total_permits: usize,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
-        let total_permits = u32::try_from(total_permits).unwrap_or(u32::MAX).max(1);
+        let total_permits = u32::try_from(self.eth_api_settings().max_blocking_io_requests)
+            .unwrap_or(u32::MAX)
+            .max(1);
         let weight = weight.max(1);
         let mut permits_to_acquire = (total_permits / weight).max(1);
 
