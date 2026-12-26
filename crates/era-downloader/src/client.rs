@@ -144,6 +144,10 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
             } else {
                 // No checksum to validate against; surface a failed download before renaming.
                 actual_checksum?;
+                // An empty body would read as a file without blocks.
+                if fs::metadata(&tmp_path).await?.len() == 0 {
+                    return Err(eyre!("Empty ERA file {file_name} from {url}"));
+                }
             }
 
             fs::rename(&tmp_path, &path).await?;
@@ -681,6 +685,14 @@ mod tests {
 
         // The verified client keeps its own checksums and rejects the file.
         assert!(!client.is_downloaded(name, &path).await.unwrap());
+
+        http.index.lock().await.clear();
+        let name = "hoodi-00001-b6d99f37.ere";
+        assert_eq!(
+            unverified.download_to_file(url.join(name).unwrap()).await.unwrap_err().to_string(),
+            "Empty ERA file hoodi-00001-b6d99f37.ere from https://example.com/ere/hoodi-00001-b6d99f37.ere"
+        );
+        assert!(!folder.path().join(name).exists());
     }
 
     #[reth_concurrency::test]

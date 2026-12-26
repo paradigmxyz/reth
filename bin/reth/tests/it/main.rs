@@ -555,7 +555,15 @@ fn import_era_requires_checksums_unless_skipped() {
     assert!(!output.status.success());
     assert!(stderr.contains("Missing file `checksums.txt` in the `dir`"), "stderr: {stderr}");
 
-    reth_ok(&[&import[..], &["--skip-checksums"]].concat());
+    let import = [&import[..], &["--skip-checksums"]].concat();
+    reth_ok(&import);
+
+    let file = std::fs::read_dir(&files).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&file, []).unwrap();
+    let output = Command::new(RETH).env("RUST_LOG", "off").args(&import).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(&format!("Empty ERA file {}", file.display())), "stderr: {stderr}");
 }
 
 #[test]

@@ -116,7 +116,6 @@ impl EraImportSource {
             meta.and_then(|meta| {
                 // The reader is selected per file from its extension: consensus `.era` (beacon
                 // blocks with an embedded execution payload), `.ere`/`.erae`, or `.era1`.
-                let file = reth_fs_util::open(meta.path())?;
                 let iter = match meta
                     .path()
                     .file_name()
@@ -128,16 +127,16 @@ impl EraImportSource {
                         // are skipped); `buf` is scratch space reused for the RLP re-encode.
                         let mut buf = Vec::new();
                         Box::new(
-                            EraReader::new(file).iter().filter_map(move |block| {
+                            era::open::<EraReader<_>>(&meta)?.iter().filter_map(move |block| {
                                 era::Era::decode(block, &mut buf).transpose()
                             }),
                         ) as Item<Header, Body>
                     }
                     Some(EraFileType::Ere) => {
-                        Box::new(EreReader::new(file).iter().map(era::Ere::decode))
+                        Box::new(era::open::<EreReader<_>>(&meta)?.iter().map(era::Ere::decode))
                             as Item<Header, Body>
                     }
-                    _ => Box::new(Era1Reader::new(file).iter().map(era::decode))
+                    _ => Box::new(era::open::<Era1Reader<_>>(&meta)?.iter().map(era::decode))
                         as Item<Header, Body>,
                 };
 
@@ -477,6 +476,15 @@ mod tests {
                 assert_eq!(body, block.body());
             }
         }
+
+        // An empty file must not pass for one without blocks.
+        let path = dir.path().join("mainnet-00001-abcd1234.ere");
+        File::create(&path).unwrap();
+        let stream = stream::iter(vec![Ok::<_, eyre::Error>(EreTestMeta { path: path.clone() })]);
+        let mut stream =
+            EraImportSource::convert::<Header, BlockBody<TransactionSigned>>(stream).unwrap();
+        let error = stream.next().await.unwrap().err().unwrap();
+        assert_eq!(error.to_string(), format!("Empty ERA file {}", path.display()));
     }
 
     mod test_runner {

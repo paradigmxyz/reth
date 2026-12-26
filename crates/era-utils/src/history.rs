@@ -215,11 +215,15 @@ where
 }
 
 /// Opens the ERA file at `meta` with the format's [`StreamReader`].
+///
+/// Returns an error if the file is empty, since readers would treat it as a file without blocks.
 pub fn open<Reader>(meta: &(impl EraMeta + ?Sized)) -> eyre::Result<Reader>
 where
     Reader: StreamReader<std::fs::File>,
 {
-    Ok(Reader::new(fs::open(meta.path())?))
+    let file = fs::open(meta.path())?;
+    eyre::ensure!(file.metadata()?.len() > 0, "Empty ERA file {}", meta.path().display());
+    Ok(Reader::new(file))
 }
 
 /// Imports blocks from `downloader`, decoding each file with the [`EraBlockReader`] `S`.
