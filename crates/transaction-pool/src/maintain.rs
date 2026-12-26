@@ -24,7 +24,7 @@ use futures_util::{
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::_async::time;
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{Chain, ChangedAccount};
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
     transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
@@ -349,14 +349,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let (old_blocks, old_state) = old.inner();
                 let (new_blocks, new_state) = new.inner();
                 let new_tip = new_blocks.tip();
-                let new_first = new_blocks.first();
-                let old_first = old_blocks.first();
 
-                // check if the reorg is not canonical with the pool's block
-                if !(old_first.parent_hash() == pool_info.last_seen_block_hash ||
-                    new_first.parent_hash() == pool_info.last_seen_block_hash)
-                {
-                    // the new block points to a higher block than the oldest block in the old chain
+                let head = pool_info.last_seen_block_hash;
+                if reorg_requires_reload(&old, &new, head, !reload_accounts_fut.is_terminated()) {
                     maintained_state = MaintainedPoolState::Drifted;
                 }
 
@@ -440,7 +435,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     mined_transactions,
                     update_kind: PoolUpdateKind::Reorg,
                 };
-                pool.on_canonical_state_change(update);
+                pool.on_canonical_state_change_with_blocks(update, &new_blocks);
 
                 // all transactions that were mined in the old chain but not in the new chain need
                 // to be re-injected
@@ -526,13 +521,26 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     mined_transactions,
                     update_kind: PoolUpdateKind::Commit,
                 };
-                pool.on_canonical_state_change(update);
+                pool.on_canonical_state_change_with_blocks(update, &blocks);
 
                 // keep track of mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&blocks);
             }
         }
     }
+}
+
+fn reorg_requires_reload<N: NodePrimitives>(
+    old: &Chain<N>,
+    new: &Chain<N>,
+    head: BlockHash,
+    reload_pending: bool,
+) -> bool {
+    // A pending reload can still overwrite the reorg's account updates with pre-reorg state.
+    if !reload_pending && head == old.tip().hash() {
+        return false
+    }
+    head != old.first().parent_hash() && head != new.first().parent_hash()
 }
 
 struct FinalizedBlockTracker {
@@ -905,8 +913,8 @@ mod tests {
     use crate::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        pool::MAX_UNUSED_SENDER_IDS,
-        test_utils::{blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
+        pool::{FullTransactionEvent::Mined, TransactionEvent, MAX_UNUSED_SENDER_IDS},
+        test_utils::{self, blob_tx_without_blobs, blob_tx_without_blobs_at, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
         TransactionValidationTaskExecutor,
@@ -918,7 +926,6 @@ mod tests {
     use alloy_primitives::{address, hex, keccak256, B256, U256};
     use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_execution_types::Chain;
     use reth_fs_util as fs;
     use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
@@ -1219,6 +1226,73 @@ mod tests {
         let reinserted = pool.get(&hash).expect("sampled transaction should be reinserted");
         assert_eq!(reinserted.transaction.blob_cell_availability().unwrap().get(), mask);
         assert!(pool.get_blob(hash).unwrap().is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn mined_events_use_the_inclusion_block() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let genesis = provider.chain_spec().genesis_hash();
+        let block = |number, parent_hash, txs| {
+            let header = Header { number, parent_hash, ..Default::default() };
+            RecoveredBlock::from(alloy_consensus::Block::from_transactions(header, txs))
+        };
+        let [tx, extra, other] = std::array::from_fn(|_| test_utils::MockTransaction::eip1559());
+        let first =
+            block(1, genesis, vec![tx.clone_into_consensus(), extra.clone_into_consensus()]);
+        let second = block(2, first.hash(), vec![other.clone_into_consensus()]);
+        let tip = block(3, second.hash(), vec![]);
+        let blocks = [first, second, tip];
+        let [first, second, tip] = blocks.each_ref().map(|block| block.hash());
+        let new: Arc<Chain> = Arc::new(Chain::new(blocks, Default::default(), Default::default()));
+        let old_tip = block(1, genesis, vec![]);
+        let old = Arc::new(Chain::new([old_tip], Default::default(), Default::default()));
+
+        for event in [
+            CanonStateNotification::Commit { new: new.clone() },
+            CanonStateNotification::Reorg { old, new },
+        ] {
+            let pool = test_utils::testing_pool();
+            let hash = pool.add_external_transaction(tx.clone()).await.unwrap().hash;
+            let mut single = pool.transaction_event_listener(hash).unwrap();
+            let mut all = pool.all_transactions_event_listener();
+            let maintain = maintain_transaction_pool(
+                provider.clone(),
+                pool.clone(),
+                futures::stream::iter([event]),
+                Runtime::test(),
+                MaintainPoolConfig::default(),
+            );
+            time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+
+            assert_eq!(pool.block_info().last_seen_block_hash, tip);
+            assert!(pool.get(&hash).is_none());
+            assert_eq!(single.next().now_or_never(), Some(Some(TransactionEvent::Mined(first))));
+            for expected in [(hash, first), (*extra.hash(), first), (*other.hash(), second)] {
+                let Some(Some(Mined { tx_hash, block_hash })) = all.next().now_or_never() else {
+                    panic!("missing mined event")
+                };
+                assert_eq!((tx_hash, block_hash), expected);
+            }
+            assert!(all.next().now_or_never().is_none());
+        }
+    }
+
+    #[test]
+    fn tracked_reorg_skips_sender_reload() {
+        let parent_hash = B256::repeat_byte(1);
+        let branch = |timestamp| -> Chain {
+            let header = Header { number: 1, parent_hash, timestamp, ..Default::default() };
+            let block =
+                RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, vec![]);
+            Chain::new([block], Default::default(), Default::default())
+        };
+        let old = branch(1);
+        let new = branch(2);
+
+        assert!(!reorg_requires_reload(&old, &new, old.tip().hash(), false));
+        assert!(reorg_requires_reload(&old, &new, old.tip().hash(), true));
+        assert!(reorg_requires_reload(&old, &new, new.tip().hash(), false));
+        assert!(!reorg_requires_reload(&old, &new, parent_hash, false));
     }
 
     #[test]

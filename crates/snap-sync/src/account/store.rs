@@ -4,8 +4,11 @@
 //! repair are fetched again on their own and replace what the state holds for them.
 
 use crate::{
-    common::SnapRecord, repair::StoredRepairs, storage::persisted_storage_root, SnapAttemptStore,
-    SnapCatchUpStore, SnapStorageStore, SnapSyncError, SnapWrite, StateRepairs, StorageProgress,
+    common::{next_key, SnapRecord},
+    repair::StoredRepairs,
+    storage::persisted_storage_root,
+    SnapAttemptStore, SnapCatchUpStore, SnapStorageStore, SnapSyncError, SnapWrite, StateRepairs,
+    StorageProgress,
 };
 use alloy_primitives::{
     map::{B256Map, B256Set},
@@ -241,10 +244,8 @@ impl<T: MetadataProvider> SnapAccountStore for T {
         for account in kept {
             self.remove::<tables::HashedStorages>((start, Bound::Excluded(*account)))?;
             // Walks cannot start at an excluded key, so the next piece starts one key past it.
-            let Some(after) = U256::from_be_bytes(account.0).checked_add(U256::ONE) else {
-                return Ok(())
-            };
-            start = Bound::Included(after.into());
+            let Some(after) = next_key(*account) else { return Ok(()) };
+            start = Bound::Included(after);
         }
         self.remove::<tables::HashedStorages>((start, end))?;
         Ok(())

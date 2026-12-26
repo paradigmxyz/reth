@@ -896,6 +896,18 @@ where
         self.pool.on_canonical_state_change(update);
     }
 
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        // Match the order of ChainBlocks::transaction_hashes_vec without rereading transactions.
+        let inclusion_hashes = blocks
+            .iter()
+            .flat_map(|(_, block)| std::iter::repeat_n(block.hash(), block.transaction_count()));
+        self.pool.on_canonical_state_change_with_inclusion_hashes(update, inclusion_hashes);
+    }
+
     fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
         self.pool.update_accounts(accounts);
     }

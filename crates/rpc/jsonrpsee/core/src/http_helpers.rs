@@ -26,7 +26,7 @@
 
 //! Shared HTTP utilities.
 
-use crate::{classify_message, BoxError};
+use crate::{classify_message, is_json_whitespace, BoxError};
 use bytes::{Buf, Bytes};
 use http_body::Frame;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -173,6 +173,10 @@ where
         // If it's the first chunk, trim the whitespaces to determine whether it's valid JSON-RPC
         // call.
         if received_data.is_empty() {
+            // The message starts in a later chunk.
+            if data.iter().all(is_json_whitespace) {
+                continue;
+            }
             let Some((data, single)) = classify_message(data.chunk()) else {
                 return Err(HttpError::Malformed);
             };
@@ -215,15 +219,34 @@ fn read_header_content_length(headers: &http::header::HeaderMap) -> Option<u32> 
 
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
-    use super::{read_body, read_header_content_length};
+    use super::*;
+    use futures_util::stream;
+    use http_body_util::StreamBody;
+    use std::convert::Infallible;
 
-    type Body = http_body_util::Full<bytes::Bytes>;
+    type Body = http_body_util::Full<Bytes>;
 
     #[tokio::test]
     async fn body_to_bytes_size_limit_works() {
         let headers = http::header::HeaderMap::new();
         let body = Body::from(vec![0; 128]);
         assert!(read_body(&headers, body, 127).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_body_skips_leading_whitespace_chunks() {
+        let headers = http::header::HeaderMap::new();
+        let body = |chunks: &'static [&'static str]| {
+            StreamBody::new(stream::iter(chunks.iter().map(|chunk| {
+                Ok::<_, Infallible>(Frame::data(Bytes::from_static(chunk.as_bytes())))
+            })))
+        };
+
+        let read = read_body(&headers, body(&["", " \r\n\t", "{\"id\"", ":1}"]), 128).await;
+        assert_eq!(read.unwrap(), (br#"{"id":1}"#.to_vec(), true));
+
+        let blank = read_body(&headers, body(&["", " "]), 128).await;
+        assert!(matches!(blank, Err(HttpError::Malformed)));
     }
 
     #[test]
