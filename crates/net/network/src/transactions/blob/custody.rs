@@ -7,7 +7,7 @@
 //! stored proofs, and added to the stored sample, so `engine_getBlobsV4` and peers' `GetCells`
 //! serve them.
 
-use super::fetcher::REQUEST_TIMEOUT;
+use super::{fetcher::REQUEST_TIMEOUT, verify::CellVerifier};
 use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
@@ -21,9 +21,12 @@ use tracing::error;
 /// in full, so this many reach one 93% of the time.
 pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
 
-// Each split adds two proof checks. One bad column needs six splits among 64 columns,
-// so this leaves room for isolated failures while bounding extra work across the reply.
-const MAX_SPLITS_PER_REPLY: usize = 128;
+// Most extra checks a reply gets to isolate failing columns. One among 64 takes 6 to 12, and a
+// 2 MB reply holds 16 one-blob samples.
+const MAX_EXTRA_CHECKS_PER_REPLY: usize = 160;
+
+// Most of them one sample gets, so a fully wrong one leaves some to the others.
+const MAX_EXTRA_CHECKS_PER_SAMPLE: usize = 32;
 
 /// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
 /// adds them to the stored samples once they pass the check.
@@ -72,7 +75,7 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                 // A sample that left the pool needs nothing more.
                 let rest = columns
                     .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
-                served |= rest.intersection(mask).count() == 0;
+                served |= rest != *lacking && rest.intersection(mask).is_subset_of(answered);
                 let failed = failed.entry(hash).or_default();
                 *failed = failed.union(answered.intersection(rest));
                 *lacking = rest;
@@ -80,11 +83,9 @@ pub(crate) async fn fetch_missing_columns<P, N>(
                     missing.remove(&hash);
                 }
             }
-            // A reply cut at the peer's limits has it asked for the rest, but only once it served
-            // every column asked of a sample, at most twice per sample, so a stalling peer can't
-            // hold the fetch. A sample the peer answered in full is asked of it again for its
-            // other columns, even if some cells failed, so a wrong stored proof at a data column
-            // doesn't keep the parity columns out.
+            // A peer is asked for what its reply left out only once it answered a sample in full
+            // and some cells passed, so a stalling peer can't hold the fetch. Samples it answered
+            // in full still get their other columns asked, as a failing one may have a wrong proof.
             if !served {
                 pending.retain(|hash| {
                     !hashes.contains(hash) ||
@@ -137,7 +138,7 @@ impl SampleCells {
         let Cells { hashes, cells, cell_mask } = reply;
         let store = pool.blob_store();
         let settings = pool.kzg_settings();
-        let mut splits_left = MAX_SPLITS_PER_REPLY;
+        let mut checks_left = MAX_EXTRA_CHECKS_PER_REPLY;
         hashes
             .into_iter()
             .zip(cells)
@@ -145,33 +146,17 @@ impl SampleCells {
             .filter_map(|(index, (hash, cells))| {
                 let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
                 let stored = store.get_cell_sidecar(hash).ok()??;
-                let with_proofs = |cells, mask| {
-                    BlobTransactionCellSidecar::new(
-                        stored.commitments().to_vec(),
-                        stored.proofs().to_vec(),
-                        cells,
-                        mask,
-                    )
-                };
-                let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-                let received = with_proofs(cells, mask)?;
-                let received_at = |columns| with_proofs(received.matching_cells(columns)?, columns);
-                // Only the proofs at the stored columns were checked. The body's sender may have
-                // sent a wrong proof at another column, which then fails every peer's cells, so
-                // such a column must not keep the others out. Failing columns are split in halves
-                // while the reply has splits left. Always check each full sample.
-                let mut columns = BlobCellMask::default();
-                let mut parts = vec![mask];
-                while let Some(part) = parts.pop() {
-                    if received_at(part)?.validate(&versioned_hashes, settings.get()).is_ok() {
-                        columns = columns.union(part);
-                    } else if part.count() > 1 && splits_left > 0 {
-                        splits_left -= 1;
-                        let half = part.first(part.count() / 2);
-                        parts.extend([half, part.difference(half)]);
-                    }
-                }
-                let columns = match received_at(columns) {
+                let received = BlobTransactionCellSidecar::new(
+                    stored.commitments().to_vec(),
+                    stored.proofs().to_vec(),
+                    cells,
+                    mask,
+                )?;
+                let sample_checks = checks_left.min(MAX_EXTRA_CHECKS_PER_SAMPLE);
+                let mut verifier = CellVerifier::new(received, settings.get(), sample_checks);
+                let passing = verifier.passing_columns();
+                checks_left -= sample_checks - verifier.checks_left();
+                let columns = match verifier.cells_at(passing) {
                     Some(cells) => pool.add_sample_cells(hash, cells),
                     None => Some(stored.mask()),
                 };
@@ -403,6 +388,7 @@ mod tests {
         pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
         tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample));
         pool.add_external_transaction(tx).await.unwrap();
+        let (other, other_cells) = add_sample(&pool, 1, kept, true).await;
 
         // Data and parity columns are gained, and honest peers serve all of their cells.
         let parity = BlobCellMask::from_bits(0b11 << 100);
@@ -412,15 +398,20 @@ mod tests {
         let (second, mut second_rx) = peer();
         let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
-            vec![(hash, gained)],
+            vec![(hash, gained), (other, gained)],
             vec![first, second],
         ));
         let data = BlobCellMask::DATA_COLUMNS;
-        let response = next_request(&mut first_rx, &[(hash, data)]).await;
+        let response = next_request(&mut first_rx, &[(hash, data), (other, data)]).await;
         response.send(reply(&[(hash, &cells)], data, data)).unwrap();
         // The peer answered every data column, so it is asked for the parity columns too.
         let response = next_request(&mut first_rx, &[(hash, parity)]).await;
         response.send(reply(&[(hash, &cells)], parity, parity)).unwrap();
+        // Its first reply was cut before the other sample, which it is still asked for.
+        for columns in [data, parity] {
+            let response = next_request(&mut first_rx, &[(other, columns)]).await;
+            response.send(reply(&[(other, &other_cells)], columns, columns)).unwrap();
+        }
         // The column that failed is asked of the next peer, and fails again.
         let response = next_request(&mut second_rx, &[(hash, wrong)]).await;
         assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Disconnected)));
@@ -443,36 +434,39 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn split_limit_is_shared_across_samples_in_one_reply() {
+    async fn check_limit_is_shared_across_samples_in_one_reply() {
         let pool = sample_pool();
         let kept = BlobCellMask::from_bits(1 << 70);
         let gained = BlobCellMask::DATA_COLUMNS;
         let mut samples = Vec::new();
-        for nonce in 0..4 {
+        for nonce in 0..8 {
             samples.push(add_sample(&pool, nonce, kept, true).await);
         }
         let refs = samples.iter().map(|(hash, cells)| (*hash, cells)).collect::<Vec<_>>();
         let mut response = reply(&refs, gained, gained).unwrap();
-        // Two fully invalid samples use 63 splits each. Only two splits remain for the
-        // third sample, so its last quarter stays out. The fourth passes in full.
-        for cells in &mut response.cells[..2] {
-            for cell in cells {
+        // The samples take 32 checks each four times, then 20 and 6, which leaves 6 of the 12 the
+        // seventh needs. The last one passes in full.
+        let wrong = [0..64, 0..64, 0..64, 0..64, 0..8, 63..64, 0..1];
+        for (sample, wrong) in wrong.into_iter().enumerate() {
+            for cell in &mut response.cells[sample][wrong] {
                 cell[0] = 0xff;
             }
         }
-        response.cells[2].last_mut().unwrap()[0] = 0xff;
         SampleCells::store(&pool, response);
         let mask =
             |i: usize| pool.blob_store().get_cell_sidecar(samples[i].0).unwrap().unwrap().mask();
-        assert_eq!(mask(0), kept);
-        assert_eq!(mask(1), kept);
-        assert_eq!(mask(2), kept.union(gained.first(48)));
-        assert_eq!(mask(3), kept.union(gained));
+        for sample in 0..4 {
+            assert_eq!(mask(sample), kept);
+        }
+        assert_eq!(mask(4), kept.union(gained.difference(gained.first(8))));
+        assert_eq!(mask(5), kept.union(gained.first(63)));
+        assert_eq!(mask(6), kept.union(gained.difference(gained.first(8))));
+        assert_eq!(mask(7), kept.union(gained));
 
         // A new reply gets a fresh budget.
-        let mut response = reply(&refs[2..3], gained, gained).unwrap();
-        response.cells[0].last_mut().unwrap()[0] = 0xff;
+        let mut response = reply(&refs[6..7], gained, gained).unwrap();
+        response.cells[0][0][0] = 0xff;
         SampleCells::store(&pool, response);
-        assert_eq!(mask(2), kept.union(gained.first(63)));
+        assert_eq!(mask(6), kept.union(gained.difference(gained.first(1))));
     }
 }
