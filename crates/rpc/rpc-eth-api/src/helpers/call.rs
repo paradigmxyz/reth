@@ -547,27 +547,24 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // Rerun with the touched entries until a run touches nothing new, since a warmer
-                // run can reach further.
-                let mut access_list = initial.normalized();
+                // EIP-7702 authorities are warmed during authorization processing, so listing them
+                // would only add access list cost.
+                let mut inspector = AccessListInspector::new(initial)
+                    .with_excluded_from_tx(tx_env.inner(), chain_id);
+                let mut access_list = inspector.access_list();
                 let mut run = 1;
+
+                // Rerun with the touched entries until a run touches nothing new, since a warmer
+                // run can reach further. The inspector drops requested entries that are always warm
+                // in the first run and only adds entries after that.
                 let result = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
-                    // EIP-7702 authorities are warmed during authorization processing, so listing
-                    // them would only add access list cost.
-                    let inspector = AccessListInspector::new(access_list.clone())
-                        .with_excluded_from_tx(tx_env.inner(), chain_id);
-                    let (inspector, result) = evm
+                    let result;
+                    (inspector, result) = evm
                         .transact_with_inspector(&tx_env, inspector)
                         .map_err(Self::Error::from_evm_err)?;
-                    let mut touched = inspector.into_access_list();
 
-                    // The first run drops requested entries that are always warm, later runs only
-                    // add entries.
-                    if run > 1 {
-                        touched.0.extend_from_slice(&access_list);
-                        touched.normalize();
-                    }
+                    let touched = inspector.access_list();
                     if touched == access_list || run == MAX_ACCESS_LIST_RUNS {
                         break result.result
                     }
