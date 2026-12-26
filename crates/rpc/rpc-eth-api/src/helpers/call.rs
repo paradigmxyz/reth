@@ -16,7 +16,7 @@ use alloy_rpc_types_eth::{
     BlockId, Bundle, EthCallResponse, StateContext, TransactionInfo,
 };
 use evm2::evm::{CacheDB, DynDatabase};
-use evm2_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
+use evm2_inspectors::access_list::AccessListInspector;
 use futures::Future;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::{ProviderError, RethError};
@@ -35,7 +35,7 @@ use reth_rpc_eth_types::{
         attach_bal_before_tx,
     },
     error::{AsEthApiError, FromEthApiError},
-    simulate::{self, EthSimulateError, SimulatedState},
+    simulate::{self, EthSimulateError, SimulatedState, SystemCallGasLimiter},
     utils::CallManyBudget,
     EthApiError, RpcInvalidTransactionError, StateCacheDb,
 };
@@ -158,6 +158,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let call_gas_limit = this.call_gas_limit();
                 let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
+                let system_call_gas = SystemCallGasLimiter::new(call_gas_limit);
 
                 for block in block_state_calls {
                     let SimBlock { block_overrides, state_overrides, calls } = block;
@@ -257,12 +258,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // EIP-7708 already emits transfer logs: https://eips.ethereum.org/EIPS/eip-7708
                     let trace_transfers =
                         trace_transfers && !evm_env.version().feature(evm2::EvmFeatures::EIP7708);
-                    let mut evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
-                    if trace_transfers {
-                        // prepare inspector to capture transfer inside the evm so they are recorded
-                        // and included in logs
-                        evm.set_inspector(TransferInspector::new(false).with_logs(true));
-                    }
+                    let evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
                     let mut builder =
                         this.evm_config().create_block_builder(evm, evm_env, &parent, ctx);
                     if build_bal {
@@ -279,6 +275,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         &*state_provider,
                         calls,
                         &mut remaining_call_gas_limit,
+                        &system_call_gas,
+                        trace_transfers,
                         chain_id,
                         simulation_state.as_mut(),
                         this.converter(),

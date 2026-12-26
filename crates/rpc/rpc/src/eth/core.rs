@@ -547,9 +547,16 @@ mod tests {
     use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy};
     use alloy_eips::{
         eip2718::Encodable2718,
+        eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip4844::DATA_GAS_PER_BLOB,
+        eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE},
+        eip7251::{CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_CODE},
         eip7702::Authorization,
+        eip8282::{
+            BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE,
+            BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE,
+        },
         BlockId, BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
@@ -3081,5 +3088,82 @@ mod tests {
                 EthSimulateError::TooManyBlocks
             ))
         );
+    }
+
+    /// The block system calls of an `eth_simulateV1` request share one gas limit, so replacing the
+    /// code of a system contract doesn't give every simulated block its own allowance.
+    #[reth_concurrency::test]
+    async fn simulate_limits_system_call_gas_across_blocks() {
+        let system_contracts = [
+            (BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE.clone()),
+            (HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE.clone()),
+            (WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone()),
+            (CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone()),
+            (BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE.clone()),
+            (BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE.clone()),
+        ];
+        let genesis = Genesis::default().with_gas_limit(60_000_000).extend_accounts(
+            system_contracts.clone().map(|(address, code)| {
+                (address, GenesisAccount::default().with_nonce(Some(1)).with_code(Some(code)))
+            }),
+        );
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().amsterdam_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        // Simulates `blocks` blocks, with the given override in the first one.
+        let simulate = async |gas_cap: u64, blocks: u64, state_overrides: StateOverride| {
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_cap(gas_cap.into())
+            .build();
+            let payload = SimulatePayload {
+                block_state_calls: vec![
+                    SimBlock::default().with_state_overrides(state_overrides),
+                    SimBlock::default().with_block_overrides(BlockOverrides {
+                        number: Some(U256::from(blocks)),
+                        ..Default::default()
+                    }),
+                ],
+                ..Default::default()
+            };
+            EthCall::simulate_v1(&api, payload, None)
+                .await
+                .map(|blocks| blocks.len())
+                .map_err(jsonrpsee::types::ErrorObjectOwned::from)
+        };
+
+        // The real contracts fit into the limit for the most blocks a request can simulate, even if
+        // the RPC gas cap is lower than what they use and 800 builder deposits are queued. The fee
+        // for the last of those is over 100 ETH, so a real queue doesn't get much longer.
+        let queue_tail_slot = B256::with_last_byte(3);
+        let queued_deposits = StateOverride::from_iter([(
+            BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+            AccountOverride::default()
+                .with_state_diff([(queue_tail_slot, B256::from(U256::from(800)))]),
+        )]);
+        assert_eq!(simulate(100_000, 256, queued_deposits).await, Ok(256));
+
+        // PUSH3 1000000 JUMPDEST PUSH1 1 SWAP1 SUB DUP1 PUSH1 4 JUMPI STOP, which uses 26M gas.
+        let burner = alloy_primitives::bytes!("620f42405b600190038060045700");
+        let burn = |system_contract: Address| {
+            StateOverride::from_iter([(
+                system_contract,
+                AccountOverride::default().with_code(burner.clone()),
+            )])
+        };
+        assert_eq!(simulate(60_000_000, 2, burn(HISTORY_STORAGE_ADDRESS)).await, Ok(2));
+        for (address, _) in system_contracts {
+            assert_eq!(
+                simulate(50_000_000, 2, burn(address)).await,
+                Err(EthApiError::other(EthSimulateError::GasLimitReached).into()),
+                "{address}"
+            );
+        }
     }
 }
