@@ -37,12 +37,17 @@ impl EraBlockWriter for Ere {
     {
         // Total difficulty and the accumulator are pre-merge only: post-merge blocks have zero
         // difficulty and the accumulator is frozen at the merge. Difficulty drops to zero
-        // monotonically, so the first block decides whether the file carries them at all.
-        let pre_merge = !blocks[0].header.is_zero_difficulty();
+        // monotonically, so the blocks with a difficulty are a prefix of the file.
+        let difficulty_count = blocks.partition_point(|b| !b.header.is_zero_difficulty());
+        // A network that starts as proof of stake has no pre-merge blocks, even if its genesis
+        // block has a difficulty, as on Hoodi and Holesky.
+        let is_pos_genesis =
+            blocks[0].header.number() == 0 && difficulty_count == 1 && blocks.len() > 1;
         // Post-merge blocks are not part of any epoch accumulator, so a merge-spanning file builds
         // its accumulator from the pre-merge prefix only, while total difficulty is kept for every
         // block.
-        let pre_merge_count = blocks.partition_point(|b| !b.header.is_zero_difficulty());
+        let pre_merge_count = if is_pos_genesis { 0 } else { difficulty_count };
+        let pre_merge = pre_merge_count > 0;
 
         let tuples = blocks
             .iter()
@@ -244,6 +249,18 @@ mod tests {
     #[test]
     fn post_merge_file_omits_total_difficulty_and_accumulator() {
         let file = write_and_read(&export_blocks(3, U256::ZERO));
+
+        assert!(file.group.accumulator.is_none());
+        assert_eq!(file.group.index.component_count(), 3);
+        assert!(file.group.blocks.iter().all(|b| b.total_difficulty.is_none()));
+    }
+
+    #[test]
+    fn proof_of_stake_genesis_file_omits_total_difficulty_and_accumulator() {
+        // Like Hoodi, only the genesis block has a difficulty.
+        let blocks: Vec<_> =
+            (0..4).map(|n| export_block(n, if n == 0 { U256::ONE } else { U256::ZERO })).collect();
+        let file = write_and_read(&blocks);
 
         assert!(file.group.accumulator.is_none());
         assert_eq!(file.group.index.component_count(), 3);
