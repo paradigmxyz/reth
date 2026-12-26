@@ -18,6 +18,14 @@ pub struct EraArgs {
     /// Describes where to get the ERA files to import from.
     #[clap(flatten)]
     pub source: EraSourceArgs,
+
+    /// Import `.era1` and `.ere` files without verifying them against `checksums.txt`.
+    ///
+    /// Needed for hosts and directories that provide no checksums. The import does not fully
+    /// validate blocks, so only use this with a source you trust. `.era` files never have
+    /// checksums.
+    #[arg(long = "era.skip-checksums", verbatim_doc_comment)]
+    pub skip_checksums: bool,
 }
 
 /// Arguments for the block history import based on ERA1 encoded files.

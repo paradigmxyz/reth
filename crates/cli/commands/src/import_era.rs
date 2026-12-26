@@ -3,16 +3,13 @@ use crate::common::{AccessRights, CliNodeTypes, Environment, EnvironmentArgs};
 use alloy_chains::{ChainKind, NamedChain};
 use clap::{Args, Parser};
 use eyre::eyre;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_era::common::file_ops::EraFileType;
-use reth_era_downloader::{
-    read_dir_with_verification, read_era_dir, EraClient, EraStream, EraStreamConfig,
-};
+use reth_era_downloader::{read_dir_with_verification, read_era_dir, EraStream};
 use reth_era_utils as era;
 use reth_etl::Collector;
-use reth_fs_util as fs;
 use reth_node_core::version::version_metadata;
 use reth_provider::StaticFileProviderFactory;
 use reth_static_file_types::StaticFileSegment;
@@ -186,19 +183,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
             let folder =
                 self.env.datadir.resolve_datadir(self.env.chain.chain()).data_dir().join("era");
 
-            fs::create_dir_all(&folder)?;
-
-            let mut config = EraStreamConfig::default();
-            // `start_from` maps a block number to a file index as `block / BLOCKS_PER_FILE`, valid
-            // only for execution-layer files (era1/ere). Consensus `.era` files are slot-indexed,
-            // so stream from 0 and let the pipeline skip already-imported blocks.
-            if !matches!(era_type, EraFileType::Era) {
-                config = config.start_from(next_block);
-            }
-            let client = EraClient::new(Client::new(), url, folder)
-                .with_era_type(era_type)
-                .with_checksum_verification(!self.skip_checksums);
-            let stream = EraStream::new(client, config);
+            let stream = EraStream::from_url(url, folder, next_block, !self.skip_checksums)?;
 
             match era_type {
                 EraFileType::Ere => era::import::<era::Ere, _, _, _, _, _, _>(

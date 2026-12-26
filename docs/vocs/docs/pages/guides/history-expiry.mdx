@@ -63,6 +63,10 @@ There are two kinds of data sources for the ERA1 import.
 
 Both options cannot be used at the same time. If no option is specified, the remote source is used with a URL derived from the chain ID. Only Mainnet and Sepolia have ERA1 files. If the node is running on a different chain, no source is provided and nothing is imported.
 
+#### Checksums
+
+ERA1 and ERE files are verified against the `checksums.txt` of their source. For a source without one, use the option `--era.skip-checksums` with the node or `--skip-checksums` with `import-era`. Only skip verification for a source you trust.
+
 ## Export
 
 In this section we discuss how to export blocks data into ERA1 files.
