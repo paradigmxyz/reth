@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockId;
@@ -23,6 +23,14 @@ use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
+
+/// Most committed chain notifications that `reth_subscribeFinalizedChainNotifications` buffers
+/// while it waits for a finalized block.
+///
+/// A buffered notification keeps the blocks, state and trie data of its chain alive, so a chain
+/// that does not finalize must not grow the buffer without limit. This is the capacity of the ExEx
+/// manager buffer for the same notifications, and it is far above the finality lag of Ethereum.
+const MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS: usize = 1024;
 
 /// `reth` API implementation.
 ///
@@ -346,6 +354,9 @@ where
 }
 
 /// Buffers committed chain notifications and emits them when a new finalized block is received.
+///
+/// The buffer holds at most [`MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS`] notifications. If the
+/// chain does not finalize for longer, the oldest notifications are dropped and never emitted.
 async fn finalized_chain_notifications<N>(
     sink: SubscriptionSink,
     mut canon_stream: reth_chain_state::CanonStateNotificationStream<N>,
@@ -353,46 +364,15 @@ async fn finalized_chain_notifications<N>(
 ) where
     N: NodePrimitives,
 {
-    let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
+    let mut buffered = VecDeque::<CanonStateNotification<N>>::new();
 
     loop {
         reth_concurrency::_async::select! {
+            // A pending finalized block is handled before a pending commit. A commit into a full
+            // buffer then cannot drop a notification that this finalized block covers.
+            biased;
             _ = sink.closed() => {
                 break
-            }
-            maybe_canon = canon_stream.next() => {
-                let Some(notification) = maybe_canon else { break };
-                match &notification {
-                    CanonStateNotification::Commit { .. } => {
-                        buffered.push(notification);
-                    }
-                    CanonStateNotification::Reorg { old, new } => {
-                        let first_reverted = old.first().number();
-                        buffered.retain_mut(|notification| {
-                            let chain = notification.committed();
-                            if chain.first().number() >= first_reverted {
-                                return false
-                            }
-                            // Preserve the canonical prefix of a segment crossing the fork.
-                            if chain.tip().number() >= first_reverted {
-                                let (blocks, mut outcome, mut trie_data) = (*chain).clone().into_inner();
-                                outcome.revert_to(first_reverted - 1);
-                                trie_data.split_off(&first_reverted);
-                                *notification = CanonStateNotification::Commit {
-                                    new: Arc::new(Chain::new(
-                                        blocks.into_blocks().take_while(|b| b.number() < first_reverted),
-                                        outcome,
-                                        trie_data,
-                                    )),
-                                };
-                            }
-                            true
-                        });
-                        if !new.is_empty() {
-                            buffered.push(CanonStateNotification::Commit { new: new.clone() });
-                        }
-                    }
-                }
             }
             maybe_finalized = finalized_stream.next() => {
                 let Some(finalized_header) = maybe_finalized else { break };
@@ -429,6 +409,50 @@ async fn finalized_chain_notifications<N>(
                     break;
                 }
             }
+            maybe_canon = canon_stream.next() => {
+                let Some(notification) = maybe_canon else { break };
+                match &notification {
+                    CanonStateNotification::Commit { .. } => {
+                        buffered.push_back(notification);
+                    }
+                    CanonStateNotification::Reorg { old, new } => {
+                        let first_reverted = old.first().number();
+                        buffered.retain_mut(|notification| {
+                            let chain = notification.committed();
+                            if chain.first().number() >= first_reverted {
+                                return false
+                            }
+                            // Preserve the canonical prefix of a segment crossing the fork.
+                            if chain.tip().number() >= first_reverted {
+                                let (blocks, mut outcome, mut trie_data) = (*chain).clone().into_inner();
+                                outcome.revert_to(first_reverted - 1);
+                                trie_data.split_off(&first_reverted);
+                                *notification = CanonStateNotification::Commit {
+                                    new: Arc::new(Chain::new(
+                                        blocks.into_blocks().take_while(|b| b.number() < first_reverted),
+                                        outcome,
+                                        trie_data,
+                                    )),
+                                };
+                            }
+                            true
+                        });
+                        if !new.is_empty() {
+                            buffered.push_back(CanonStateNotification::Commit { new: new.clone() });
+                        }
+                    }
+                }
+                // Each notification adds at most one entry, and the oldest one is at the front.
+                if buffered.len() > MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS &&
+                    let Some(dropped) = buffered.pop_front()
+                {
+                    tracing::debug!(
+                        target: "rpc::reth",
+                        blocks = ?dropped.committed().range(),
+                        "Dropped the oldest buffered chain notification before it was finalized"
+                    );
+                }
+            }
         }
     }
 }
@@ -463,8 +487,11 @@ mod tests {
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::Address;
     use evm2::evm::AccountInfo;
+    use jsonrpsee::RpcModule;
+    use reth_chain_state::{CanonStateNotificationStream, ForkChoiceStream};
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
+    use reth_ethereum_primitives::EthPrimitives;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::Block as _;
     use reth_provider::{
@@ -473,7 +500,8 @@ mod tests {
         BlockWriter,
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
-    use std::time::Duration;
+    use std::{collections::BTreeMap, time::Duration};
+    use tokio::sync::{broadcast, watch};
 
     #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
@@ -646,5 +674,71 @@ mod tests {
             api.try_block_execution_outcome(2.into(), 1, &cancel),
             Err(EthApiError::InternalEthError)
         ));
+    }
+
+    /// A chain that does not finalize must not grow the buffer of the finalized chain subscription
+    /// without limit.
+    #[reth_concurrency::test]
+    async fn finalized_chain_notifications_buffer_is_bounded() {
+        const DROPPED: usize = 3;
+        const UNFINALIZED: usize = MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS + DROPPED;
+
+        let (canon_tx, _) = broadcast::channel(UNFINALIZED);
+        let (finalized_tx, _) = watch::channel(None);
+        let mut module = RpcModule::new((canon_tx.clone(), finalized_tx.clone()));
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, streams| async move {
+                let canon_stream =
+                    CanonStateNotificationStream::<EthPrimitives>::new(streams.0.subscribe());
+                let finalized_stream = ForkChoiceStream::new(streams.1.subscribe());
+                if let Ok(sink) = pending.accept().await {
+                    finalized_chain_notifications(sink, canon_stream, finalized_stream).await
+                }
+            })
+            .unwrap();
+        let (_, mut notifications) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 1).await.unwrap();
+
+        let headers = (1..=UNFINALIZED as u64 + 1)
+            .map(|number| Header { number, ..Default::default() })
+            .collect::<Vec<_>>();
+        let chains = headers
+            .iter()
+            .map(|header| {
+                let block = Block { header: header.clone(), body: Default::default() };
+                Arc::new(Chain::new(
+                    [block.seal_slow().try_recover().unwrap()],
+                    ExecutionOutcome { first_block: header.number, ..Default::default() },
+                    BTreeMap::new(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let (next_chain, chains) = chains.split_last().unwrap();
+        for chain in chains {
+            canon_tx.send(CanonStateNotification::Commit { new: chain.clone() }).unwrap();
+        }
+        while !canon_tx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        // The subscription holds one reference to each chain that it still buffers.
+        let buffered = chains.iter().filter(|chain| Arc::strong_count(chain) > 1).count();
+        assert_eq!(buffered, MAX_BUFFERED_FINALIZED_CHAIN_NOTIFICATIONS);
+
+        // Finality emits the newest chains in order, without the dropped oldest ones. A commit
+        // that is pending together with the finalized block does not drop one more chain.
+        let finalized = headers[UNFINALIZED - 1].clone();
+        finalized_tx.send(Some(SealedHeader::seal_slow(finalized))).unwrap();
+        canon_tx.send(CanonStateNotification::Commit { new: next_chain.clone() }).unwrap();
+        let notification =
+            serde_json::from_str::<serde_json::Value>(&notifications.recv().await.unwrap())
+                .unwrap();
+        let emitted = notification["params"]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chain| chain["Commit"]["new"]["execution_outcome"]["first_block"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(emitted, (DROPPED as u64 + 1..=UNFINALIZED as u64).collect::<Vec<_>>());
     }
 }
