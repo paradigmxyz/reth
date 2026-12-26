@@ -103,7 +103,8 @@ impl<'a, H: NippyJarHeader> NippyJarCursor<'a, H> {
         ))
     }
 
-    /// Returns a row by its number by using a `mask` to only read certain columns from the row.
+    /// Returns a row by its number using the column mask described by
+    /// [`Self::next_row_with_cols`].
     pub fn row_by_number_with_cols(
         &mut self,
         row: usize,
@@ -115,7 +116,7 @@ impl<'a, H: NippyJarHeader> NippyJarCursor<'a, H> {
 
     /// Returns the current value and advances the row.
     ///
-    /// Uses a `mask` to only read certain columns from the row.
+    /// Reads the columns selected by `mask`. Columns beyond the mask width are skipped.
     pub fn next_row_with_cols(&mut self, mask: usize) -> Result<Option<RefRow<'_>>, NippyJarError> {
         self.internal_buffer.clear();
 
@@ -124,7 +125,7 @@ impl<'a, H: NippyJarHeader> NippyJarCursor<'a, H> {
             return Ok(None)
         }
 
-        let columns = self.jar.columns;
+        let columns = self.jar.columns.min(usize::BITS as usize);
         let mut row = ValueRanges::with_capacity(columns);
 
         for column in 0..columns {
