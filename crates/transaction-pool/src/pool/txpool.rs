@@ -32,7 +32,7 @@ use alloy_eips::{
 #[cfg(test)]
 use alloy_primitives::Address;
 use alloy_primitives::{
-    map::{AddressSet, B256Map, B256Set},
+    map::{AddressSet, B256Map},
     TxHash, B256,
 };
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
@@ -812,6 +812,11 @@ impl<T: TransactionOrdering> TxPool<T> {
             return Err(PoolError::new(*tx.hash(), PoolErrorKind::AlreadyImported))
         }
 
+        // The validator read the code hash together with this nonce. An authorization spent after
+        // that may have deployed code the hash misses, so check this before the nonce is rebased
+        // below.
+        let is_delegated = self.is_delegated(tx.sender_id(), on_chain_nonce, on_chain_code_hash);
+
         // Validation reads state outside the pool lock, so its snapshot can predate the last
         // canonical update. Opt-in because it assumes nonces only move forward, which a reorg
         // breaks. Transactions exempt from the nonce check keep the validator's verdict.
@@ -838,7 +843,7 @@ impl<T: TransactionOrdering> TxPool<T> {
             on_chain_balance = info.balance;
         }
 
-        self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
+        self.validate_auth(&tx, on_chain_nonce, is_delegated)?;
 
         // Update sender info with balance and nonce
         let sender = tx.sender_id();
@@ -954,22 +959,39 @@ impl<T: TransactionOrdering> TxPool<T> {
         }
     }
 
-    /// Determines if the tx sender is delegated or has a  pending delegation, and if so, ensures
-    /// they have at most one configured amount of in-flight **executable** transactions (default at
-    /// most one), e.g. disallow stacked and nonce-gapped transactions from the account.
+    /// Returns whether the account is delegated or has a pending delegation, which is a pooled
+    /// authorization that isn't spent yet.
+    ///
+    /// An authorization with a nonce below the account's nonce is spent. It can't apply anymore,
+    /// but anyone can replay it in their own transaction.
+    ///
+    /// The validator's `on_chain_nonce` can be older than the tracked nonce, or newer if a reorg
+    /// lowered the tracked nonce since. An authorization is only spent if it is below both.
+    fn is_delegated(
+        &self,
+        account: SenderId,
+        on_chain_nonce: u64,
+        on_chain_code_hash: Option<B256>,
+    ) -> bool {
+        on_chain_code_hash.is_some_and(|hash| hash != KECCAK_EMPTY) ||
+            self.all_transactions.auths.get(&account).is_some_and(|nonces| {
+                let account_nonce = self
+                    .all_transactions
+                    .sender_info
+                    .get(&account)
+                    .map_or(on_chain_nonce, |info| info.state_nonce.min(on_chain_nonce));
+                nonces.last_key_value().is_some_and(|(nonce, _)| *nonce >= account_nonce)
+            })
+    }
+
+    /// Ensures that a delegated tx sender has at most one configured amount of in-flight
+    /// **executable** transactions (default at most one), e.g. disallow stacked and nonce-gapped
+    /// transactions from the account.
     fn check_delegation_limit(
         &self,
         transaction: &ValidPoolTransaction<T::Transaction>,
         on_chain_nonce: u64,
-        on_chain_code_hash: Option<B256>,
     ) -> Result<(), PoolError> {
-        // Short circuit if the sender has neither delegation nor pending delegation.
-        if (on_chain_code_hash.is_none() || on_chain_code_hash == Some(KECCAK_EMPTY)) &&
-            !self.all_transactions.auths.contains_key(&transaction.sender_id())
-        {
-            return Ok(())
-        }
-
         let mut txs_by_sender =
             self.pending_pool.iter_txs_by_sender(transaction.sender_id()).peekable();
 
@@ -1017,7 +1039,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// 1. Any account with a deployed delegation or an in-flight authorization to deploy a
     ///    delegation will only be allowed a certain amount of transaction slots (default 1) instead
     ///    of the standard limit. This is due to the possibility of the account being sweeped by an
-    ///    unrelated account.
+    ///    unrelated account. See [`Self::is_delegated`].
     /// 2. In case the pool is tracking a pending / queued transaction from a specific account, at
     ///    most the configured inflight delegation slot limit of in-flight transactions is allowed;
     ///    any additional delegated transactions from that account will be rejected.
@@ -1025,17 +1047,19 @@ impl<T: TransactionOrdering> TxPool<T> {
         &self,
         transaction: &ValidPoolTransaction<T::Transaction>,
         on_chain_nonce: u64,
-        on_chain_code_hash: Option<B256>,
+        is_delegated: bool,
     ) -> Result<(), PoolError> {
         // Ensure in-flight limit for delegated accounts or those with a pending authorization.
-        self.check_delegation_limit(transaction, on_chain_nonce, on_chain_code_hash)?;
+        if is_delegated {
+            self.check_delegation_limit(transaction, on_chain_nonce)?;
+        }
 
         if let Some(authority_list) = &transaction.authority_ids {
-            for sender_id in authority_list {
+            for authority in authority_list {
                 // Ensure authority does not exceed the configured inflight delegation slot limit.
                 if self
                     .all_transactions
-                    .txs_iter(*sender_id)
+                    .txs_iter(authority.account)
                     .nth(self.config.max_inflight_delegated_slot_limit)
                     .is_some()
                 {
@@ -1501,8 +1525,11 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     price_bumps: PriceBumpConfig,
     /// How to handle [`TransactionOrigin::Local`](crate::TransactionOrigin) transactions.
     local_transactions_config: Arc<LocalTransactionConfig>,
-    /// All accounts with a pooled authorization
-    auths: FxHashMap<SenderId, B256Set>,
+    /// All accounts with a pooled authorization, with the number of pooled authorizations for each
+    /// authorization nonce.
+    ///
+    /// Spent authorizations are included, because a reorg can make them applicable again.
+    auths: FxHashMap<SenderId, BTreeMap<u64, usize>>,
     /// Number of transactions in the pool by transaction type, tracked incrementally so metrics
     /// updates don't require iterating the entire pool.
     tx_type_counts: TxTypeCounts,
@@ -1976,12 +2003,16 @@ impl<T: PoolTransaction> AllTransactions<T> {
     fn remove_auths(&mut self, tx: &PoolInternalTransaction<T>) {
         let Some(auths) = &tx.transaction.authority_ids else { return };
 
-        let tx_hash = tx.transaction.hash();
         for auth in auths {
-            if let Some(list) = self.auths.get_mut(auth) {
-                list.remove(tx_hash);
-                if list.is_empty() {
-                    self.auths.remove(auth);
+            if let Some(nonces) = self.auths.get_mut(&auth.account) {
+                if let Entry::Occupied(mut count) = nonces.entry(auth.nonce) {
+                    *count.get_mut() -= 1;
+                    if *count.get() == 0 {
+                        count.remove();
+                    }
+                }
+                if nonces.is_empty() {
+                    self.auths.remove(&auth.account);
                 }
             }
         }
@@ -2244,9 +2275,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
         }
 
         if let Some(auths) = &transaction.authority_ids {
-            let tx_hash = transaction.hash();
             for auth in auths {
-                self.auths.entry(*auth).or_default().insert(*tx_hash);
+                *self.auths.entry(auth.account).or_default().entry(auth.nonce).or_default() += 1;
             }
         }
 
@@ -2539,6 +2569,7 @@ mod tests {
             testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet,
         },
         traits::TransactionOrigin,
+        validate::Authority,
         SubPoolLimit, TransactionPool,
     };
     use alloy_consensus::{Transaction, TxType};
@@ -5722,5 +5753,103 @@ mod tests {
         assert_eq!(t1.id().nonce, 1, "expected nonce 1, got {}", t1.id().nonce);
         assert_eq!(t2.id().nonce, 2, "expected nonce 2, got {}", t2.id().nonce);
         assert_eq!(t3.id().nonce, 3, "expected nonce 3, got {}", t3.id().nonce);
+    }
+
+    /// Returns a transaction from a new sender that carries authorizations with these nonces.
+    fn carrier(
+        f: &mut MockTransactionFactory,
+        authority: SenderId,
+        nonces: &[u64],
+    ) -> ValidPoolTransaction<MockTransaction> {
+        let mut carrier = f.validated(MockTransaction::eip7702());
+        carrier.authority_ids =
+            Some(nonces.iter().map(|&nonce| Authority { account: authority, nonce }).collect());
+        carrier
+    }
+
+    fn assert_inflight_limit_reached(err: PoolError) {
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(
+                Eip7702PoolTransactionError::InflightTxLimitReached
+            ))
+        ));
+    }
+
+    #[reth_concurrency::test]
+    fn pending_delegation_requires_unspent_authorization() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let authority = f.ids.sender_id_or_create(Address::random());
+
+        let spent = carrier(&mut f, authority, &[1]);
+        let current = carrier(&mut f, authority, &[2, 1, 2]);
+        let future = carrier(&mut f, authority, &[3]);
+        let [spent_hash, current_hash, future_hash] =
+            [&spent, &current, &future].map(|tx| *tx.hash());
+        for tx in [spent, current, future] {
+            pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+        }
+
+        assert!(pool.is_delegated(authority, 3, None));
+        assert!(!pool.is_delegated(authority, 4, None));
+        assert!(pool.is_delegated(authority, 4, Some(B256::repeat_byte(1))));
+
+        // Only the authorizations of pooled transactions count.
+        pool.remove_transaction_by_hash(&future_hash).unwrap();
+        assert!(pool.is_delegated(authority, 2, None));
+        assert!(!pool.is_delegated(authority, 3, None));
+        pool.remove_transaction_by_hash(&current_hash).unwrap();
+        assert!(pool.is_delegated(authority, 1, None));
+        assert!(!pool.is_delegated(authority, 2, None));
+        pool.remove_transaction_by_hash(&spent_hash).unwrap();
+        assert!(pool.all_transactions.auths.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    fn reorg_restores_delegation_limit_for_new_transactions() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let sender = Address::random();
+        let authority = f.ids.sender_id_or_create(sender);
+        let tx = |nonce| MockTransaction::eip1559().with_sender(sender).with_nonce(nonce);
+
+        pool.add_transaction(carrier(&mut f, authority, &[1]), U256::MAX, 0, None).unwrap();
+        for nonce in [2, 3] {
+            pool.add_transaction(f.validated(tx(nonce)), U256::MAX, 2, None).unwrap();
+        }
+
+        // The authorization can apply again. Pooled transactions stay, new ones are limited.
+        pool.update_accounts(FxHashMap::from_iter([(
+            authority,
+            SenderInfo { state_nonce: 1, balance: U256::MAX },
+        )]));
+        assert_eq!(pool.pending_pool.iter_txs_by_sender(authority).count(), 2);
+        // The second transaction was validated before the reorg.
+        for on_chain_nonce in [1, 2] {
+            let tx = f.validated(tx(4));
+            let err = pool.add_transaction(tx, U256::MAX, on_chain_nonce, None).unwrap_err();
+            assert_inflight_limit_reached(err);
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn stale_validation_keeps_delegation_limit() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = stale_validation_pool();
+        let sender = Address::random();
+        let authority = f.ids.sender_id_or_create(sender);
+        let tx = |nonce| MockTransaction::eip1559().with_sender(sender).with_nonce(nonce);
+
+        // A block the validator doesn't know about yet spends the authorization.
+        pool.add_transaction(carrier(&mut f, authority, &[2]), U256::MAX, 0, None).unwrap();
+        pool.update_accounts(FxHashMap::from_iter([(
+            authority,
+            SenderInfo { state_nonce: 3, balance: U256::MAX },
+        )]));
+
+        pool.add_transaction(f.validated(tx(3)), U256::MAX, 2, None).unwrap();
+        let err = pool.add_transaction(f.validated(tx(4)), U256::MAX, 2, None).unwrap_err();
+        assert_inflight_limit_reached(err);
     }
 }

@@ -1,8 +1,9 @@
 use std::marker::PhantomData;
 
 use crate::{
-    validate::ValidTransaction, EthPooledTransaction, PoolTransaction, TransactionOrigin,
-    TransactionValidationOutcome, TransactionValidator,
+    validate::{Authority, ValidTransaction},
+    EthPooledTransaction, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
+    TransactionValidator,
 };
 use alloy_eips::eip4844::env_settings::EnvKzgSettings;
 use reth_ethereum_primitives::Block;
@@ -52,7 +53,13 @@ where
     ) -> TransactionValidationOutcome<Self::Transaction> {
         // Always return valid
         let authorities = transaction.authorization_list().map(|auths| {
-            auths.iter().flat_map(|auth| auth.recover_authority()).collect::<Vec<_>>()
+            auths
+                .iter()
+                .flat_map(|auth| {
+                    auth.recover_authority()
+                        .map(|account| Authority { account, nonce: auth.nonce() })
+                })
+                .collect()
         });
         TransactionValidationOutcome::Valid {
             balance: *transaction.cost(),
