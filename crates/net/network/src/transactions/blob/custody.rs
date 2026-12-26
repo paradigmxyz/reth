@@ -386,6 +386,8 @@ mod tests {
     async fn unchecked_proof_keeps_other_delta_columns() {
         let pool = sample_pool();
         let settings = pool.kzg_settings();
+        // Loading the settings takes seconds, which shouldn't count toward the timeouts below.
+        settings.get();
         let kept = BlobCellMask::from_bits(0b1111 << 70);
         let (mut tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
         let hash = *tx.hash();

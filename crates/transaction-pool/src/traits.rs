@@ -2274,15 +2274,13 @@ impl<Tx: PoolTransaction> Stream for NewSubpoolTransactionStream<Tx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::{BlobCellAvailability, BlobTransactionCellSidecar};
+    use crate::{blobstore::BlobCellAvailability, test_utils::blob_sidecar};
     use alloy_consensus::{
         EthereumTxEnvelope, SignableTransaction, TxEip1559, TxEip2930, TxEip4844,
         TxEip4844WithSidecar, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{
-        eip4844::{
-            env_settings::EnvKzgSettings, Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB,
-        },
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::Signature;
@@ -2526,10 +2524,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
-        let cells =
-            BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get())
-                .unwrap();
+        let (full, cells) = blob_sidecar(&[U256::from(1), U256::from(2)]);
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
                 TxEip4844WithSidecar {

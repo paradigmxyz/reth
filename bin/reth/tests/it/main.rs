@@ -52,6 +52,8 @@ fn spawn_dev() -> (alloy_node_bindings::RethInstance, tempfile::TempDir) {
         .disable_discovery()
         .data_dir(datadir.path())
         .args(["--max-outbound-peers", "0", "--max-inbound-peers", "0"])
+        // Stopping a node waits for its KZG setup to load, which takes seconds.
+        .args(["--debug.lazy-kzg-settings"])
         .spawn();
 
     // Return the TempDir alongside the instance so it lives as long as the node.
