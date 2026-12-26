@@ -212,6 +212,9 @@ fn override_bytecode(code: Bytes) -> Result<Bytecode, BytecodeDecodeError> {
 ///
 /// Note: changes must not be committed to the database afterwards, because the attached BAL takes
 /// precedence over committed state when serving reads.
+///
+/// Note: the BAL of a block before Cancun must not be attached. Such a block can destroy an
+/// existing contract and create it again, but the BAL doesn't record that this clears the storage.
 #[inline]
 pub fn attach_bal_before_tx<DB: DynDatabase>(
     db: &mut CacheDB<DB>,

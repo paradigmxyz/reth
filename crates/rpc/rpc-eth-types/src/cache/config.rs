@@ -46,7 +46,8 @@ pub struct EthStateCacheConfig {
     /// Periodic cleanup starts at least once per minute and removes expired entries in bounded
     /// batches.
     pub idle_timeout: Duration,
-    /// Cache BALs computed by RPC requests for transaction tracing. Disabled by default.
+    /// Cache BALs computed by RPC requests for transaction tracing. Traces of blocks before Cancun
+    /// do not use them. Disabled by default.
     #[serde(default)]
     pub cache_computed_bals: bool,
     /// Prewarm BALs until native BAL support, optionally replaying this many recent blocks on

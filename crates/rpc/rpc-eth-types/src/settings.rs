@@ -26,7 +26,8 @@ pub struct EthApiSettings {
     pub tx_admission_limits: BatchTxLimits,
     /// Maximum number of concurrent blocking IO requests.
     pub max_blocking_io_requests: usize,
-    /// Cache computed block access lists for transaction tracing.
+    /// Cache computed block access lists for transaction tracing. Traces of blocks before Cancun
+    /// do not use them.
     pub cache_computed_bals: bool,
     /// Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.
     pub gas_cap: u64,

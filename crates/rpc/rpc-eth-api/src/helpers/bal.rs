@@ -3,6 +3,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eip7928::{bal::DecodedBal, BlockAccessList};
 use alloy_primitives::Bytes;
 use alloy_rpc_types_eth::BlockId;
+use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{database::StateProviderDatabase, BlockExecutor, ConfigureEvm};
 use reth_rpc_eth_types::{error::FromEthApiError, EthApiError};
@@ -103,4 +104,16 @@ pub trait GetBlockAccessList: Trace + LoadBlock {
             Ok(self.get_block_access_list(block_id).await?.map(|bal| alloy_rlp::encode(bal).into()))
         }
     }
+}
+
+/// Returns whether a trace can start from the BAL of a block with this timestamp, instead of
+/// replaying the transactions before the traced one.
+///
+/// Before EIP-6780 (Cancun), a block can destroy an existing contract and create it again. A BAL
+/// doesn't record that this clears the contract's storage, so later reads would return old values.
+pub(crate) fn can_trace_with_bal(
+    provider: &impl ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    timestamp: u64,
+) -> bool {
+    provider.chain_spec().is_cancun_active_at_timestamp(timestamp)
 }
