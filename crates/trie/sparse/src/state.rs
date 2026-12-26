@@ -13,9 +13,17 @@ use reth_trie_common::{
 use tracing::instrument;
 
 #[cfg(feature = "std")]
+use crate::traits::merge_epoch_counts;
+#[cfg(feature = "std")]
+use alloy_primitives::map::HashMap;
+#[cfg(feature = "std")]
+use core::cmp::Reverse;
+#[cfg(feature = "std")]
 use reth_concurrency::sync::rayon::{
     self,
-    iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
+    iter::{
+        IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
+    },
 };
 #[cfg(feature = "std")]
 use tracing::debug;
@@ -455,6 +463,17 @@ where
         self.storage.tries.len() + self.storage.cleared_tries.len()
     }
 
+    /// Returns the number of revealed account and storage trie nodes held in memory.
+    pub fn retained_nodes(&self) -> usize {
+        self.state.as_revealed_ref().map_or(0, SparseTrieTrait::retained_nodes) +
+            self.storage
+                .tries
+                .values()
+                .filter_map(RevealableSparseTrie::as_revealed_ref)
+                .map(SparseTrieTrait::retained_nodes)
+                .sum::<usize>()
+    }
+
     /// Prunes account and storage trie nodes last modified before `prune_before`.
     ///
     /// Storage tries whose root epochs predate the cutoff are fully evicted.
@@ -503,6 +522,73 @@ where
             "SparseStateTrie::prune completed"
         );
     }
+
+    /// Prunes the least recently modified nodes until at most `max_nodes` remain, using a cutoff
+    /// no later than `prune_before`, and returns the cutoff used.
+    ///
+    /// Picks the earliest cutoff at or before `prune_before` that keeps at most `max_nodes`
+    /// account and storage trie nodes, then prunes like [`Self::prune`]. If the nodes modified at
+    /// or after `prune_before` alone exceed `max_nodes`, prunes at `prune_before`.
+    ///
+    /// # Preconditions
+    ///
+    /// Same as [`Self::prune`].
+    #[cfg(feature = "std")]
+    pub fn prune_to_fit(&mut self, prune_before: TrieNodeEpoch, max_nodes: usize) -> TrieNodeEpoch {
+        let (account_counts, storage_counts) = rayon::join(
+            || {
+                let mut counts = HashMap::default();
+                if let Some(trie) = self.state.as_revealed_ref() {
+                    trie.count_nodes_by_epoch(&mut counts);
+                }
+                counts
+            },
+            || {
+                self.storage
+                    .tries
+                    .par_iter()
+                    .filter_map(|(_, trie)| trie.as_revealed_ref())
+                    .fold(HashMap::default, |mut counts, trie| {
+                        trie.count_nodes_by_epoch(&mut counts);
+                        counts
+                    })
+                    .reduce(HashMap::default, merge_epoch_counts)
+            },
+        );
+
+        let counts = merge_epoch_counts(account_counts, storage_counts);
+        let cutoff = cutoff_to_fit(counts, prune_before, max_nodes);
+        self.prune(cutoff);
+        cutoff
+    }
+}
+
+/// Returns the earliest epoch at or before `prune_before` whose cutoff keeps at most `max_nodes`
+/// of the counted nodes, or `prune_before` if no earlier cutoff does.
+///
+/// Never returns [`TrieNodeEpoch::UNMODIFIED`], which would disable pruning.
+#[cfg(feature = "std")]
+fn cutoff_to_fit(
+    counts: HashMap<TrieNodeEpoch, usize>,
+    prune_before: TrieNodeEpoch,
+    max_nodes: usize,
+) -> TrieNodeEpoch {
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_unstable_by_key(|(epoch, _)| Reverse(*epoch));
+
+    let mut cutoff = prune_before;
+    let mut retained = 0usize;
+    for (epoch, count) in counts {
+        retained += count;
+        if epoch >= prune_before {
+            continue
+        }
+        if retained > max_nodes || epoch == TrieNodeEpoch::UNMODIFIED {
+            break
+        }
+        cutoff = epoch;
+    }
+    cutoff
 }
 
 /// The fields of [`SparseStateTrie`] related to storage tries. This is kept separate from the rest
@@ -840,6 +926,65 @@ mod tests {
         sparse.prune(epoch(11));
         assert!(sparse.storage_trie_ref(&account).is_none());
         assert_eq!(sparse.root(epoch(11)).unwrap(), root_before);
+    }
+
+    #[test]
+    fn cutoff_to_fit_keeps_most_recently_modified_nodes() {
+        let counts = HashMap::from_iter([
+            (epoch(0), 5),
+            (epoch(3), 10),
+            (epoch(5), 10),
+            (epoch(7), 10),
+            (epoch(9), 10),
+        ]);
+
+        // Nodes modified at or after the requested cutoff are always kept.
+        assert_eq!(cutoff_to_fit(counts.clone(), epoch(9), 5), epoch(9));
+        assert_eq!(cutoff_to_fit(counts.clone(), epoch(9), 19), epoch(9));
+        assert_eq!(cutoff_to_fit(counts.clone(), epoch(6), 25), epoch(6));
+        assert_eq!(cutoff_to_fit(counts.clone(), epoch(9), 20), epoch(7));
+        assert_eq!(cutoff_to_fit(counts.clone(), epoch(9), 35), epoch(5));
+        // Unmodified nodes are always pruned.
+        assert_eq!(cutoff_to_fit(counts, epoch(9), 100), epoch(3));
+    }
+
+    #[reth_concurrency::test]
+    fn prune_to_fit_keeps_most_recently_modified_nodes() {
+        let mut sparse = SparseStateTrie::<ArenaParallelSparseTrie>::default()
+            .with_accounts_trie(RevealableSparseTrie::revealed_empty());
+        let mut rng = StdRng::seed_from_u64(1);
+        for block in 1..=4 {
+            let mut updates: B256Map<_> = (0..64)
+                .map(|_| {
+                    let value = alloy_rlp::encode(TrieAccount::default());
+                    (B256::from(rng.random::<[u8; 32]>()), LeafUpdate::Changed(value))
+                })
+                .collect();
+            sparse
+                .trie_mut()
+                .update_leaves(&mut updates, |_, _| {
+                    panic!("fully revealed trie must not request proofs")
+                })
+                .unwrap();
+            assert!(updates.is_empty());
+            sparse.root(epoch(block)).unwrap();
+        }
+        let root = sparse.root(epoch(4)).unwrap();
+        let retained = sparse.retained_nodes();
+
+        // Every node fits, so nothing is pruned.
+        assert_eq!(sparse.prune_to_fit(epoch(5), retained), epoch(1));
+        assert_eq!(sparse.retained_nodes(), retained);
+
+        // One node over the limit drops the oldest epoch.
+        assert_eq!(sparse.prune_to_fit(epoch(5), retained - 1), epoch(2));
+        let without_oldest = sparse.retained_nodes();
+        assert!(without_oldest < retained);
+
+        // Nodes modified at or after the requested cutoff are kept even over the limit.
+        assert_eq!(sparse.prune_to_fit(epoch(4), 1), epoch(4));
+        assert!(sparse.retained_nodes() < without_oldest);
+        assert_eq!(sparse.root(epoch(4)).unwrap(), root);
     }
 
     #[reth_concurrency::test]
