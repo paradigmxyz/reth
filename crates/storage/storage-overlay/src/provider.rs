@@ -479,8 +479,9 @@ where
         Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
     }
 
-    /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
-    /// that read would rewind the trie, which takes up to seconds for an old parent.
+    /// Pins trie and hashed state reverts for the first read, or returns `false` if the trie ones
+    /// aren't cached and that read would rewind the trie, which takes up to seconds for an old
+    /// parent.
     pub fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool>
     where
         Provider::Target: StageCheckpointReader

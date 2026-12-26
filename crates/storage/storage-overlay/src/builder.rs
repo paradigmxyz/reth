@@ -22,7 +22,9 @@ use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInputSorted};
+use reth_trie::{
+    updates::TrieUpdatesSorted, HashedPostStateSorted, SortedTrieData, TrieInputSorted,
+};
 use reth_trie_common::bundle_state::BundleState;
 use reth_trie_db::DatabaseHashedPostState;
 use std::{io::Error, ops::RangeInclusive, sync::Arc, time::Duration};
@@ -264,8 +266,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         self
     }
 
-    /// Retains accumulated trie reverts in a small set of recently used ranges instead of the
-    /// shared changeset cache, for anchors peers choose such as snap range roots.
+    /// Retains accumulated trie reverts, and the hashed state reverts of the same blocks, in a
+    /// small set of recently used ranges instead of the shared changeset cache, for anchors peers
+    /// choose such as snap range roots.
     pub fn with_bounded_trie_revert_caching(mut self) -> Self {
         self.trie_revert_caching = TrieRevertCaching::Bounded;
         self
@@ -563,6 +566,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Collecting trie reverts for overlay state provider"
                 );
 
+                let mut cached_state_reverts = None;
                 // Trie updates applied directly over the on-disk trie. With trie changesets these
                 // are exact reverts down to the anchor's trie; without them they are the in-memory
                 // nodes up to Finish (or nothing when the trie is already at Finish), and the
@@ -577,14 +581,21 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                             .overlay_builder_from(self.blocks.clone(), finish_tip_block.hash)
                     };
                     let accumulated_reverts = match &self.trie_revert_caching {
-                        TrieRevertCaching::Pinned(reverts) => Arc::clone(reverts),
-                        TrieRevertCaching::Bounded => cache.get_or_compute_bounded_range(
-                            provider,
-                            revert_blocks.clone(),
-                            state_trie_tip_block,
-                            finish_tip_block,
-                            finish_builder,
-                        )?,
+                        TrieRevertCaching::Pinned(reverts) => {
+                            cached_state_reverts = Some(Arc::clone(&reverts.hashed_state));
+                            Arc::clone(&reverts.trie_updates)
+                        }
+                        TrieRevertCaching::Bounded => {
+                            let reverts = cache.get_or_compute_bounded_range(
+                                provider,
+                                revert_blocks.clone(),
+                                state_trie_tip_block,
+                                finish_tip_block,
+                                finish_builder,
+                            )?;
+                            cached_state_reverts = Some(reverts.hashed_state);
+                            reverts.trie_updates
+                        }
                         caching => cache.get_or_compute_range(
                             provider,
                             revert_blocks.clone(),
@@ -627,14 +638,17 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     nodes
                 };
 
-                let mut hashed_state_reverts = {
+                let mut hashed_state_reverts = if let Some(reverts) = cached_state_reverts {
+                    retrieve_hashed_state_reverts_duration = Duration::ZERO;
+                    reverts
+                } else {
                     let _guard =
                         debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
                             .entered();
                     let start = Instant::now();
                     let res = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
                     retrieve_hashed_state_reverts_duration = start.elapsed();
-                    res
+                    Arc::new(res)
                 };
 
                 // Resolve overlays and extend reverts with them. If reverts are empty, use overlays
@@ -660,11 +674,12 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
 
                 let hashed_state_updates = if hashed_state_reverts.is_empty() {
                     overlay_state
-                } else if !overlay_state.is_empty() {
-                    hashed_state_reverts.extend_ref_and_sort(&overlay_state);
-                    Arc::new(hashed_state_reverts)
                 } else {
-                    Arc::new(hashed_state_reverts)
+                    if !overlay_state.is_empty() {
+                        Arc::make_mut(&mut hashed_state_reverts)
+                            .extend_ref_and_sort(&overlay_state);
+                    }
+                    hashed_state_reverts
                 };
 
                 // Without trie changesets the trie nodes still describe Finish, so every key whose
@@ -909,9 +924,11 @@ where
 #[derive(Metrics)]
 #[metrics(scope = "storage.overlay.builder")]
 pub(crate) struct OverlayBuilderMetrics {
-    /// Duration of retrieving trie updates from the database.
+    /// Duration of retrieving trie updates from the database, including the hashed state where
+    /// both are cached together.
     retrieve_trie_reverts_duration: Histogram,
-    /// Duration of retrieving hashed state from the database.
+    /// Duration of retrieving hashed state from the database, zero if it came with the trie
+    /// updates.
     retrieve_hashed_state_reverts_duration: Histogram,
     /// Size of trie updates (number of entries).
     trie_updates_size: Histogram,
@@ -969,10 +986,10 @@ enum TrieRevertCaching {
     Shared,
     /// Nowhere.
     Disabled,
-    /// In the cache's bounded set of recently used ranges.
+    /// In the cache's bounded set of recently used ranges, with the hashed state reverts.
     Bounded,
     /// Already taken from the bounded set, so none are computed.
-    Pinned(Arc<TrieUpdatesSorted>),
+    Pinned(SortedTrieData),
 }
 
 /// The in-memory blocks an [`OverlayBuilder`] resolves block hashes against.
@@ -1021,7 +1038,7 @@ mod tests {
     };
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint};
     use reth_storage_api::StageCheckpointWriter;
-    use reth_trie::{BranchNodeCompact, HashedPostState, HashedStorage, Nibbles, SortedTrieData};
+    use reth_trie::{BranchNodeCompact, HashedPostState, HashedStorage, Nibbles};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
 
     fn with_unique_trie_data(
