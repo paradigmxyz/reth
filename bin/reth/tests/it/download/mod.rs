@@ -393,6 +393,8 @@ async fn future_transaction_cutoff_restores_a_bootable_node() {
                 .data_dir(target.path())
                 .disable_discovery()
                 .args(["--with-unused-ports", "--max-outbound-peers=0", "--max-inbound-peers=0"])
+                // Stopping a node waits for its KZG setup to load, which takes seconds.
+                .args(["--debug.lazy-kzg-settings"])
                 .spawn();
             let rpc = ProviderBuilder::new().connect_http(node.endpoint_url());
             (node, rpc)

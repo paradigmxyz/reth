@@ -3008,6 +3008,8 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn custody_expansion_fetches_the_delta_columns_of_pooled_samples() {
         let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        // Loading the settings takes seconds, which shouldn't count toward the timeouts below.
+        manager.pool.kzg_settings().get();
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         NetworkInfo::cell_custody(&manager.network).set(custody);
         let mut cx = Context::from_waker(noop_waker_ref());
@@ -3172,6 +3174,8 @@ mod tests {
     #[reth_concurrency::test]
     async fn failed_cell_check_disconnects_the_cell_sender() {
         let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        // Loading the settings takes seconds, which shouldn't count toward the timeouts below.
+        manager.pool.kzg_settings().get();
         let ids = [1, 2, 3].map(PeerId::repeat_byte);
         let mut rxs = ids.map(|id| {
             let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
@@ -4835,7 +4839,7 @@ mod tests {
         let id = PeerId::repeat_byte(1);
         let (peer, mut rx) = new_mock_session(id, EthVersion::Eth72);
         manager.peers.insert(id, peer);
-        // Its proofs only pass the pool's setup, as the second blob isn't zero.
+        // Its proofs only pass the pool's setup.
         let (tx, cells) = blob_tx_without_blobs_with_settings(2, 0, &settings);
         let hash = *tx.hash();
         let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {

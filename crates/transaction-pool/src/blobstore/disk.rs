@@ -1793,20 +1793,11 @@ mod tests {
         let (store, _dir) = tmp_store();
 
         let tx_hash = TxHash::random();
-        let (sidecar, versioned_hash, _) = eip7594_single_blob_sidecar();
-        store.insert(tx_hash, sidecar.into()).unwrap();
+        let (full, all) = fixture();
+        store.insert(tx_hash, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
 
         let cell_mask = BlobCellMask::from_bits((1u128 << 0) | (1u128 << 7));
-        let expected = store
-            .get_by_versioned_hashes_v4(&[versioned_hash], cell_mask)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .unwrap()
-            .blob_cells
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .unwrap();
+        let expected = all.matching_cells(cell_mask).unwrap();
 
         store.clear_cache();
 
@@ -2044,7 +2035,7 @@ mod tests {
         assert_eq!(encoded[..6], hex!("f9617d0bf862"));
         assert_eq!(
             keccak256(encoded),
-            b256!("0x742b1fe64f3373584a06565e19373be52a44f3790489650a35ba3b6b2f96a992")
+            b256!("0x2948138e5fbdb4c428508553a0d9aa6715b2112f87ea7efa9999c9c5abb5428a")
         );
 
         // Encodes the fields of `kept` with `cells` in place of its cells, followed by `trailing`.

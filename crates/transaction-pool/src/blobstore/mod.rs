@@ -785,7 +785,7 @@ pub struct BlobStoreCleanupStat {
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};
-    use alloy_eips::{eip4844::Blob, eip7594::CELLS_PER_EXT_BLOB};
+    use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
 
     // Checks that `store` serves parity columns from the cells validation kept, and without them
     // as alloy computes them, caching nothing.
@@ -901,7 +901,6 @@ mod tests {
         assert_eq!(sidecar.as_eip7594(), Some(full));
 
         // The proofs of columns not kept were never checked, so a bad one is recovered instead.
-        // The first blob is zero and all its proofs are equal, so a proof of the second is copied.
         let mut proofs = data.proofs().to_vec();
         proofs[2 * CELLS_PER_EXT_BLOB - 1] = proofs[CELLS_PER_EXT_BLOB];
         let bad_proof = BlobTransactionCellSidecar::new(
@@ -917,21 +916,12 @@ mod tests {
 
     #[reth_concurrency::test]
     fn data_cells_are_copied_from_the_blobs() {
-        // Distinct bytes in every field element, whose first byte keeps it below the modulus.
-        let mut blob = Blob::default();
-        for (index, byte) in blob.iter_mut().enumerate() {
-            if index % 32 != 0 {
-                *byte = index as u8 ^ (index >> 8) as u8;
-            }
-        }
-        let full =
-            BlobTransactionSidecarEip7594::try_from_blobs(vec![blob, Blob::default()]).unwrap();
-        let all = full.compute_cells().unwrap();
+        let (full, all) = fixture();
         let computed = ComputedCells::default();
 
         for mask in [BlobCellMask::DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
-            let expected = mask.matching_cells_from_computed_cells(&all);
-            assert_eq!(computed.matching_cells(B256::ZERO, &full, mask).unwrap(), expected);
+            let expected = all.matching_cells(mask).unwrap();
+            assert_eq!(computed.matching_cells(B256::ZERO, full, mask).unwrap(), Some(expected));
         }
         // No parity cell was asked for, so nothing was computed.
         assert!(computed.cache.lock().cells.is_empty());
