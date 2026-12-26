@@ -210,6 +210,9 @@ fn override_bytecode(code: Bytes) -> Result<Bytecode, BytecodeDecodeError> {
 /// block's pre-execution system calls. Reads not covered by the BAL fall back to the underlying
 /// database, which holds the correct values for all state the block does not touch.
 ///
+/// Lookups of code by its hash never use the attached BAL, so the code in the BAL is also added to
+/// the database's cache.
+///
 /// Note: changes must not be committed to the database afterwards, because the attached BAL takes
 /// precedence over committed state when serving reads.
 #[inline]
@@ -218,6 +221,14 @@ pub fn attach_bal_before_tx<DB: DynDatabase>(
     bal: &DecodedBal<Arc<EvmBal>>,
     tx_index: usize,
 ) {
+    // This also adds code set at or after `tx_index`, which is only found by its own hash.
+    db.cache.contracts.extend(
+        bal.as_bal()
+            .accounts
+            .values()
+            .flat_map(|account| &account.account_info.code.changes)
+            .map(|change| change.code.clone()),
+    );
     db.bal_context.set_bal(bal.as_bal().clone());
     db.bal_context.set_allow_db_fallback(true);
     db.bal_context.set_bal_index(BlockAccessIndex::from_tx_index(tx_index as u64));
@@ -228,9 +239,9 @@ mod tests {
 
     use super::*;
     use alloy_eip7928::{BalanceChange, StorageChange};
-    use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+    use alloy_primitives::{bytes, keccak256, Address, Bytes, B256, U256};
     use alloy_rpc_types_eth::state::AccountOverride;
-    use evm2::evm::{AccountBal, AccountInfo, Bal, BalChanges, InMemoryDB};
+    use evm2::evm::{AccountBal, AccountInfo, Bal, BalChanges, BalCodeChange, InMemoryDB};
 
     #[test]
     fn state_overrides_remove_accounts_left_empty() {
@@ -348,5 +359,24 @@ mod tests {
         // reads not covered by the BAL fall back to the underlying database
         assert_eq!(state.get_storage(&covered, &read_slot).unwrap(), U256::from(99));
         assert_eq!(state.get_account(&uncovered).unwrap().unwrap().balance, U256::from(3));
+    }
+
+    #[test]
+    fn attach_bal_before_tx_serves_code_by_hash() {
+        let contract = Address::with_last_byte(1);
+        let code = Bytecode::new_raw(bytes!("00"));
+        let code_hash = code.hash_slow();
+        let mut account = AccountBal::default();
+        account.account_info.code = BalChanges::new(vec![BalCodeChange::new(
+            BlockAccessIndex::from_tx_index(0),
+            (code_hash, code.clone()),
+        )]);
+        let bal = Arc::new(Bal::from_iter([(contract, account)]));
+        let bal = DecodedBal::new(bal, Bytes::new());
+
+        let mut state = CacheDB::new(InMemoryDB::default());
+        attach_bal_before_tx(&mut state, &bal, 1);
+        assert_eq!(state.get_account(&contract).unwrap().unwrap().code_hash, code_hash);
+        assert_eq!(state.get_code_by_hash(&code_hash).unwrap(), code);
     }
 }
