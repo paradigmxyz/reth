@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(extract_era_filename(line, exts), expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_get_rejects_http_error_status() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
