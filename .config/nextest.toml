@@ -17,7 +17,7 @@ filter = "binary(e2e_testsuite)"
 slow-timeout = { period = "2m", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter = "package(reth-era) and binary(it)"
+filter = "(package(reth-era) or package(reth-era-utils)) and binary(it)"
 slow-timeout = { period = "2m", terminate-after = 10 }
 
 # Allow slower ethereum node e2e tests (p2p + blobs) to run up to 5 minutes.
