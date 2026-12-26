@@ -4326,4 +4326,80 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn tx_hash_lookups_skip_blocks_replaced_in_memory() -> eyre::Result<()> {
+        // (fork parent, fork tip): 3' replaces 3 and 4, and 2'..4' replace 2..4 at the same height.
+        for (fork_parent, fork_tip) in [(2, 3), (1, 4)] {
+            let mut rng = generators::rng();
+            let (factory, in_memory_state_writer) =
+                create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+            let db_blocks = random_block_range(
+                &mut rng,
+                0..=4,
+                BlockRangeParams { parent: Some(B256::ZERO), tx_count: 1..2, ..Default::default() },
+            );
+            let provider_rw = factory.provider_rw()?;
+            for block in &db_blocks {
+                provider_rw.insert_block(&block.clone().try_recover()?)?;
+            }
+            provider_rw.commit()?;
+
+            // Commit a fork without transactions in memory, but keep the replaced blocks in storage
+            // as if their removal had not been persisted yet.
+            let fork = random_block_range(
+                &mut rng,
+                fork_parent + 1..=fork_tip,
+                BlockRangeParams {
+                    parent: Some(db_blocks[fork_parent as usize].hash()),
+                    tx_count: 0..1,
+                    ..Default::default()
+                },
+            );
+            let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+                factory.chain_info_headers()?,
+                in_memory_state_writer,
+            );
+            let provider = BlockchainProvider::with_canonical_in_memory_state(
+                factory.clone(),
+                canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+            );
+            canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
+                new: fork
+                    .into_iter()
+                    .map(|block| -> eyre::Result<_> {
+                        Ok(ExecutedBlock {
+                            recovered_block: Arc::new(block.try_recover()?),
+                            ..Default::default()
+                        })
+                    })
+                    .collect::<eyre::Result<_>>()?,
+            });
+
+            for block in &db_blocks[fork_parent as usize + 1..] {
+                let hash = *block.body().transactions[0].tx_hash();
+                assert!(factory.provider()?.transaction_by_hash_with_meta(hash)?.is_some());
+                assert_eq!(provider.transaction_by_hash(hash)?, None);
+                assert_eq!(provider.transaction_by_hash_with_meta(hash)?, None);
+                assert_eq!(provider.transaction_by_hash_with_meta_and_sender(hash)?, None);
+            }
+
+            // The fork point is still canonical, so its transaction resolves from storage.
+            let block = &db_blocks[fork_parent as usize];
+            let tx = &block.body().transactions[0];
+            assert_eq!(provider.transaction_by_hash(*tx.tx_hash())?.as_ref(), Some(tx));
+            let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
+            assert_eq!(
+                (&found, meta.block_hash, meta.block_number),
+                (tx, block.hash(), fork_parent)
+            );
+            let (found, meta, _) =
+                provider.transaction_by_hash_with_meta_and_sender(*tx.tx_hash())?.unwrap();
+            assert_eq!(
+                (&found, meta.block_hash, meta.block_number),
+                (tx, block.hash(), fork_parent)
+            );
+        }
+        Ok(())
+    }
 }
