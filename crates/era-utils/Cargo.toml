@@ -54,9 +54,6 @@ reqwest.workspace = true
 # file system
 tempfile.workspace = true
 
-# misc
-test-case.workspace = true
-
 [lints]
 workspace = true
 
