@@ -907,7 +907,7 @@ pub(super) fn stream_archive<T>(
                         url = %url,
                         attempt,
                         max = MAX_DOWNLOAD_RETRIES,
-                        err = %error,
+                        err = %format_args!("{error:#}"),
                         "Streaming extraction failed, retrying"
                     );
                 }
