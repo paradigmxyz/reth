@@ -100,6 +100,8 @@ use std::{
 };
 use tokio::sync::mpsc::Receiver;
 
+pub use reth_execution_types::ChainBlocks;
+
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
 
@@ -846,6 +848,16 @@ pub trait TransactionPoolExt: TransactionPool {
     /// finalized, its sidecar is removed from the blob store. This ensures that in case of a reorg,
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
+
+    /// Applies a commit or reorg with blocks matching `update.mined_transactions` in order.
+    /// Defaults to [`Self::on_canonical_state_change`]. Forward this hook for inclusion hashes.
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        _blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        self.on_canonical_state_change(update);
+    }
 
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);

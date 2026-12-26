@@ -606,6 +606,14 @@ where
 
     /// Updates the entire pool after a new block was executed.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
+        self.on_canonical_state_change_with_inclusion_hashes(update, std::iter::empty());
+    }
+
+    pub(crate) fn on_canonical_state_change_with_inclusion_hashes(
+        &self,
+        update: CanonicalStateUpdate<'_, V::Block>,
+        inclusion_hashes: impl Iterator<Item = B256>,
+    ) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
@@ -628,7 +636,7 @@ where
         self.delete_discarded_blobs(outcome.discarded.iter());
 
         // notify listeners about updates
-        self.notify_on_new_state(outcome);
+        self.notify_on_new_state(outcome, inclusion_hashes);
     }
 
     /// Performs account updates on the pool.
@@ -974,7 +982,11 @@ where
     }
 
     /// Notifies transaction listeners about changes once a block was processed.
-    fn notify_on_new_state(&self, outcome: OnNewCanonicalStateOutcome<T::Transaction>) {
+    fn notify_on_new_state(
+        &self,
+        outcome: OnNewCanonicalStateOutcome<T::Transaction>,
+        mut inclusion_hashes: impl Iterator<Item = B256>,
+    ) {
         trace!(target: "txpool", promoted=outcome.promoted.len(), discarded= outcome.discarded.len() ,"notifying listeners on state change");
 
         // notify about promoted pending transactions - emit hashes
@@ -1010,7 +1022,7 @@ where
         // broadcast specific transaction events
         self.with_event_listener(|listener| {
             for tx in &mined {
-                listener.mined(tx, block_hash);
+                listener.mined(tx, inclusion_hashes.next().unwrap_or(block_hash));
             }
             for tx in &promoted {
                 listener.pending(tx.hash(), None);

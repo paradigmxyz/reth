@@ -1,12 +1,11 @@
-use jsonrpsee_server::{HttpBody, HttpRequest, HttpResponse};
-use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tower::{Layer, Service};
-use tower_http::compression::{
-    predicate::SizeAbove, Compression, CompressionLayer as TowerCompressionLayer, CompressionLevel,
+use jsonrpsee_server::HttpBody;
+use tower::Layer;
+use tower_http::{
+    compression::{
+        predicate::SizeAbove, Compression, CompressionBody,
+        CompressionLayer as TowerCompressionLayer, CompressionLevel,
+    },
+    map_response_body::MapResponseBody,
 };
 
 /// Responses smaller than this many bytes are sent uncompressed.
@@ -73,45 +72,11 @@ impl Default for CompressionLayer {
 }
 
 impl<S> Layer<S> for CompressionLayer {
-    type Service = CompressionService<S>;
+    type Service =
+        MapResponseBody<Compression<S, SizeAbove>, fn(CompressionBody<HttpBody>) -> HttpBody>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        CompressionService { compression: self.inner_layer.layer(inner) }
-    }
-}
-
-/// Service that performs response compression.
-///
-/// Created by [`CompressionLayer`].
-#[expect(missing_debug_implementations)]
-#[derive(Clone)]
-pub struct CompressionService<S> {
-    compression: Compression<S, SizeAbove>,
-}
-
-impl<S> Service<HttpRequest> for CompressionService<S>
-where
-    S: Service<HttpRequest, Response = HttpResponse>,
-    S::Future: Send + 'static,
-{
-    type Response = HttpResponse;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.compression.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: HttpRequest) -> Self::Future {
-        let fut = self.compression.call(req);
-
-        Box::pin(async move {
-            let resp = fut.await?;
-            let (parts, compressed_body) = resp.into_parts();
-            let http_body = HttpBody::new(compressed_body);
-
-            Ok(Self::Response::from_parts(parts, http_body))
-        })
+        MapResponseBody::new(self.inner_layer.layer(inner), HttpBody::new)
     }
 }
 
@@ -122,6 +87,7 @@ mod tests {
     use http_body_util::BodyExt;
     use jsonrpsee_server::{HttpRequest, HttpResponse};
     use std::{convert::Infallible, future::ready};
+    use tower::Service;
 
     const TEST_DATA: &str = "compress test data ";
     const REPEAT_COUNT: usize = 1000;
