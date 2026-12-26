@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use ef_tests::{
     cases::{
         blockchain_test::{remove_shared_rocksdb, BlockTestOptions, BlockchainTests},
-        engine_test,
+        engine_test, reorg_test,
     },
     result::FixtureResult,
     suite::find_all_files_with_extension,
@@ -49,13 +49,18 @@ enum Command {
     /// Run blockchain tests by importing their blocks. Exits 1 if any fixture fails, and 2 if no
     /// fixture ran, a path cannot be read, or a fixture file cannot be loaded.
     #[command(name = "blocktest", display_name = "ef-test-runner")]
-    BlockTest(BlockTestArgs),
+    Block(BlockTestArgs),
     /// Run blockchain tests in the engine format through reth's Engine API handler, each on a
     /// datadir in the system temporary directory (`TMPDIR`; a tmpfs avoids disk syncs). Exits 1
     /// if any fixture fails, and 2 if no fixture ran, a path cannot be read, or a fixture file
     /// cannot be loaded.
     #[command(name = "enginetest", display_name = "ef-test-runner")]
-    EngineTest(EngineTestArgs),
+    Engine(EngineTestArgs),
+    /// Run reorg fixture scripts on fresh local Ethereum nodes, including payload building and
+    /// transaction pool observations. Exits 1 for fixture failures and 2 for input or shutdown
+    /// failures. Datadirs are created in the system temporary directory (`TMPDIR`).
+    #[command(name = "reorgtest", display_name = "ef-test-runner")]
+    Reorg(EngineTestArgs),
 }
 
 #[derive(Debug, Args)]
@@ -130,8 +135,9 @@ fn main() {
     };
 
     let args = match &command {
-        Command::BlockTest(BlockTestArgs { run, .. }) |
-        Command::EngineTest(EngineTestArgs { run, .. }) => run,
+        Command::Block(BlockTestArgs { run, .. }) |
+        Command::Engine(EngineTestArgs { run, .. }) |
+        Command::Reorg(EngineTestArgs { run, .. }) => run,
     };
     report::init(args.bal_report);
     let progress = args.progress;
@@ -157,7 +163,7 @@ fn main() {
         results.lock().unwrap().push(result);
     };
     let run_result = match command {
-        Command::BlockTest(BlockTestArgs { run: args, bal_withhold }) => {
+        Command::Block(BlockTestArgs { run: args, bal_withhold }) => {
             let options = BlockTestOptions { bal_sequential: args.bal_sequential, bal_withhold };
             let files = checked_fixture_files(&args.paths, "blockchain_tests");
             BlockchainTests::run_fixtures(files, options, args.workers, &on_result);
@@ -165,12 +171,22 @@ fn main() {
             remove_shared_rocksdb();
             Ok(())
         }
-        Command::EngineTest(EngineTestArgs { run: args, storage }) => {
+        Command::Engine(EngineTestArgs { run: args, storage }) => {
             let files = checked_fixture_files(&args.paths, "blockchain_tests_engine");
             engine_test::run_fixtures(
                 files,
                 args.bal_sequential,
                 storage_settings(storage),
+                args.workers,
+                &on_result,
+            )
+        }
+        Command::Reorg(EngineTestArgs { run: args, storage }) => {
+            let files = checked_fixture_files(&args.paths, "blockchain_tests_engine_reorg");
+            reorg_test::run_fixtures(
+                files,
+                args.bal_sequential,
+                storage.v2,
                 args.workers,
                 &on_result,
             )
@@ -238,11 +254,32 @@ mod tests {
             let cmd = TestRunnerCommand::parse_from(
                 ["ef-test-runner", "enginetest", "fixtures"].iter().chain(args),
             );
-            let Some(Command::EngineTest(args)) = cmd.command else { panic!("{cmd:?}") };
+            let Some(Command::Engine(args)) = cmd.command else { panic!("{cmd:?}") };
             storage_settings(args.storage)
         };
         assert_eq!(settings(&[]), StorageSettings::v2());
         assert_eq!(settings(&["--storage.v2"]), StorageSettings::v2());
         assert_eq!(settings(&["--storage.v2=false"]), StorageSettings::v1());
+    }
+
+    #[test]
+    fn reorgtest_resolves_its_format_and_accepts_storage_and_executor_options() {
+        let cmd = TestRunnerCommand::parse_from([
+            "ef-test-runner",
+            "reorgtest",
+            "fixtures",
+            "--workers",
+            "4",
+            "--storage.v2=false",
+            "--bal-sequential",
+        ]);
+        let Some(Command::Reorg(args)) = cmd.command else { panic!("{cmd:?}") };
+        assert_eq!(args.run.workers, 4);
+        assert!(args.run.bal_sequential);
+        assert!(!args.storage.v2);
+        let root = tempfile::tempdir().unwrap();
+        let format = root.path().join("blockchain_tests_engine_reorg");
+        fs::create_dir_all(&format).unwrap();
+        assert_eq!(fixtures_path(root.path(), "blockchain_tests_engine_reorg"), format);
     }
 }
