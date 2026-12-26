@@ -284,23 +284,66 @@ impl PrefixSet {
         }
 
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > prefix {
-            self.index -= 1;
+        let len = keys.len();
+        if len <= 1 {
+            return keys.first().is_some_and(|k| k.starts_with(prefix));
         }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
+        let cur = self.index;
+        if cur < len {
+            let key = &keys[cur];
+            if key < prefix {
+                // Check immediate successor (`cur + 1`) with `starts_with` directly, then scan
+                // up to `LINEAR_LOOKAHEAD` using a single `<` comparison per skipped key (half
+                // the per-key comparisons of upstream's `starts_with` + `>`) before falling back
+                // to out-of-line exponential galloping.
+                let mut idx = cur + 1;
+                if idx < len {
+                    let candidate = &keys[idx];
+                    if candidate.starts_with(prefix) {
+                        self.index = idx;
+                        return true;
+                    }
+                    if candidate > prefix {
+                        self.index = idx;
+                        return false;
+                    }
+                    idx += 1;
+                }
+                let linear_hi = (cur + Self::LINEAR_LOOKAHEAD).min(len);
+                while idx < linear_hi && &keys[idx] < prefix {
+                    idx += 1;
+                }
+                if idx < linear_hi {
+                    self.index = idx;
+                    return keys[idx].starts_with(prefix);
+                }
+                if idx == len {
+                    self.index = len;
+                    return false;
+                }
+                let idx = Self::gallop_forward(keys, idx, prefix);
+                self.index = idx;
+                return idx < len && keys[idx].starts_with(prefix);
+            }
             if key.starts_with(prefix) {
-                self.index += idx;
-                return true
+                return true;
             }
-
-            if key > prefix {
-                self.index += idx;
-                return false
+            if cur == 0 || &keys[cur - 1] < prefix {
+                return false;
             }
+            let idx = Self::gallop_backward(keys, cur - 1, prefix);
+            self.index = idx;
+            return keys[idx].starts_with(prefix);
         }
 
-        false
+        // Cursor is past the end (`cur >= len`): O(1) check against the final key.
+        if &keys[len - 1] < prefix {
+            return false;
+        }
+        let idx = Self::gallop_backward(keys, len - 1, prefix);
+        self.index = idx;
+        keys[idx].starts_with(prefix)
     }
 
     /// Returns `true` if any key in the set falls within the given half-open range
@@ -314,24 +357,54 @@ impl PrefixSet {
             return true
         }
 
+        if range.start >= range.end {
+            return false
+        }
+
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] >= range.end {
-            self.index -= 1;
+        let len = keys.len();
+        if len <= 1 {
+            return keys.first().is_some_and(|k| k >= range.start && k < range.end);
         }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= range.start && key < range.end {
-                self.index += idx;
-                return true
+        let cur = self.index;
+        if cur < len {
+            let key = &keys[cur];
+            if key < range.start {
+                let linear_hi = (cur + Self::LINEAR_LOOKAHEAD).min(len);
+                let mut idx = cur + 1;
+                while idx < linear_hi {
+                    if &keys[idx] >= range.start {
+                        self.index = idx;
+                        return &keys[idx] < range.end;
+                    }
+                    idx += 1;
+                }
+                if idx == len {
+                    self.index = len;
+                    return false;
+                }
+                let idx = Self::gallop_forward(keys, idx, range.start);
+                self.index = idx;
+                return idx < len && &keys[idx] < range.end;
             }
-
-            if key >= range.end {
-                self.index += idx;
-                return false
+            if key < range.end {
+                return true;
             }
+            if cur == 0 || &keys[cur - 1] < range.start {
+                return false;
+            }
+            let idx = Self::gallop_backward(keys, cur - 1, range.start);
+            self.index = idx;
+            return &keys[idx] < range.end;
         }
 
-        false
+        if &keys[len - 1] < range.start {
+            return false;
+        }
+        let idx = Self::gallop_backward(keys, len - 1, range.start);
+        self.index = idx;
+        &keys[idx] < range.end
     }
 
     /// Returns `true` if any key in the set is at or after `start`.
@@ -342,18 +415,61 @@ impl PrefixSet {
         }
 
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > start {
-            self.index -= 1;
-        }
+        keys.last().is_some_and(|last| last >= start)
+    }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= start {
-                self.index += idx;
-                return true
-            }
-        }
+    const LINEAR_LOOKAHEAD: usize = 32;
+    const LINEAR_BACKWARD: usize = 8;
 
-        false
+    /// Exponential forward galloping search for the first index `i >= start` with
+    /// `keys[i] >= target`, returning `keys.len()` if none exists.
+    ///
+    /// Kept out-of-line so hot sequential trie traversals in [`Self::contains`] and
+    /// [`Self::contains_range`] remain compact in instruction cache. Doubling starts at
+    /// `step = 2` immediately past `start` to avoid any slowdown cliff at `LINEAR_LOOKAHEAD + 1`.
+    #[inline(never)]
+    fn gallop_forward(keys: &[Nibbles], start: usize, target: &Nibbles) -> usize {
+        let len = keys.len();
+        if start >= len {
+            return len;
+        }
+        if &keys[start] >= target {
+            return start;
+        }
+        let mut step = 2usize;
+        let mut lo = start + 1;
+        let mut hi = (lo + step).min(len);
+        while hi < len && &keys[hi] < target {
+            lo = hi + 1;
+            step <<= 1;
+            hi = (lo + step).min(len);
+        }
+        lo + keys[lo..hi].partition_point(|k| k < target)
+    }
+
+    /// Bounded backward linear lookback followed by exponential backward galloping search
+    /// for the first index `i <= hi_inclusive` with `keys[i] >= target`.
+    ///
+    /// Caller guarantees `hi_inclusive < keys.len()` and `&keys[hi_inclusive] >= target`.
+    #[inline(never)]
+    fn gallop_backward(keys: &[Nibbles], hi_inclusive: usize, target: &Nibbles) -> usize {
+        let linear_lo = hi_inclusive.saturating_sub(Self::LINEAR_BACKWARD);
+        let mut idx = hi_inclusive;
+        while idx > linear_lo && &keys[idx - 1] >= target {
+            idx -= 1;
+        }
+        if idx == 0 || &keys[idx - 1] < target {
+            return idx;
+        }
+        let mut step = 2usize;
+        let mut hi = idx;
+        let mut lo = hi.saturating_sub(step);
+        while lo > 0 && &keys[lo] >= target {
+            hi = lo;
+            step <<= 1;
+            lo = hi.saturating_sub(step);
+        }
+        lo + keys[lo..hi].partition_point(|k| k < target)
     }
 
     /// Returns an iterator over reference to _all_ nibbles regardless of cursor position.
@@ -516,5 +632,106 @@ mod tests {
         assert_eq!(frozen.storage_prefix_sets[&storage_account].slice(), &[storage_path]);
         assert!(frozen.destroyed_accounts.contains(&destroyed_account));
         assert_eq!(other.account_prefix_set.len(), 1);
+    }
+
+    #[test]
+    fn test_prefix_set_past_end_strides_and_oscillating_equivalence() {
+        let keys: Vec<Nibbles> = (0u64..128)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = ((i * 2) & 0xef) as u8;
+                bytes[1] = (i.wrapping_mul(37) & 0xff) as u8;
+                bytes[31] = i as u8;
+                Nibbles::unpack(B256::from(bytes))
+            })
+            .collect();
+        let mut ps = PrefixSetMut::from(keys).freeze();
+        let sorted = ps.slice().to_vec();
+
+        // Forward and backward strides crossing LINEAR_BACKWARD (8) and LINEAR_LOOKAHEAD (32)
+        for step in [1usize, 2, 3, 4, 6, 8, 12, 13, 31, 32, 33, 34, 64] {
+            let mut walk = ps.clone();
+            for i in (0..sorted.len()).step_by(step) {
+                let p = sorted[i].slice(..6);
+                assert!(walk.contains(&p));
+                let next_p = if i + 1 < sorted.len() {
+                    sorted[i + 1]
+                } else {
+                    Nibbles::from_nibbles([0xf, 0xf])
+                };
+                assert_eq!(
+                    walk.contains_range(&p..&next_p),
+                    sorted.iter().any(|k| k >= &p && k < &next_p)
+                );
+            }
+            for i in (0..sorted.len()).step_by(step).rev() {
+                let p = sorted[i].slice(..6);
+                assert!(walk.contains(&p));
+            }
+        }
+
+        // Repeated past-end queries advance cursor to len and stay O(1) without breaking later
+        // rewinds
+        let past_a = Nibbles::from_nibbles([0xf, 0x0]);
+        let past_b = Nibbles::from_nibbles([0xf, 0xf]);
+        assert!(!ps.contains(&past_a));
+        assert_eq!(ps.index, sorted.len());
+        assert!(!ps.contains(&past_b));
+        assert!(!ps.contains_from(&past_a));
+        assert!(!ps.contains_range(&past_a..&past_b));
+
+        // Oscillate between beginning, middle, end, past-end, empty prefix, and degenerate ranges
+        let probes = [
+            Nibbles::default(),
+            sorted[0].slice(..2),
+            sorted[sorted.len() - 1].slice(..3),
+            past_a,
+            sorted[17].slice(..4),
+            sorted[16].slice(..4),
+            sorted[99].slice(..6),
+            Nibbles::from_nibbles([0x0, 0x0, 0x0]),
+            past_b,
+            sorted[1].slice(..1),
+        ];
+        for p in &probes {
+            let expected = sorted.iter().any(|k| k.starts_with(p));
+            assert_eq!(ps.contains(p), expected, "contains mismatch for {p:?}");
+            let expected_from = sorted.iter().any(|k| k >= p);
+            assert_eq!(ps.contains_from(p), expected_from, "contains_from mismatch for {p:?}");
+        }
+        for s in &probes {
+            for e in &probes {
+                let expected_range = sorted.iter().any(|k| k >= s && k < e);
+                assert_eq!(
+                    ps.contains_range(s..e),
+                    expected_range,
+                    "contains_range mismatch for {s:?}..{e:?}"
+                );
+            }
+        }
+
+        // Singleton (P=1) fast path equivalence
+        let single_key = sorted[17];
+        let mut single = PrefixSetMut::from([single_key]).freeze();
+        for p in &probes {
+            assert_eq!(single.contains(p), single_key.starts_with(p));
+            assert_eq!(single.contains_from(p), single_key >= *p);
+        }
+        for s in &probes {
+            for e in &probes {
+                assert_eq!(single.contains_range(s..e), single_key >= *s && single_key < *e);
+            }
+        }
+
+        // Empty set and all_paths edge cases (including start >= end)
+        let mut empty = PrefixSet::default();
+        assert!(!empty.contains(&Nibbles::default()));
+        assert!(!empty.contains_from(&Nibbles::default()));
+        assert!(!empty.contains_range(&past_a..&past_b));
+
+        let mut all = PrefixSet::all_paths();
+        assert!(all.contains(&past_b));
+        assert!(all.contains_from(&past_b));
+        assert!(all.contains_range(&past_b..&past_a));
     }
 }
