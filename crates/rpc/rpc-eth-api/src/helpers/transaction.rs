@@ -12,13 +12,13 @@ use crate::{
 };
 use alloy_consensus::{
     transaction::{TransactionMeta, TxHashRef},
-    BlockHeader, Transaction,
+    BlockHeader, Transaction, TxType,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip2718::Encodable2718, BlockId};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, BlockNumber, Bytes, TxHash, B256, U256};
+use alloy_primitives::{Address, BlockNumber, Bytes, TxHash, TxKind, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
@@ -515,7 +515,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     /// Signs transaction with a matching signer, if any and submits the transaction to the pool.
     /// Returns the hash of the signed transaction.
     ///
-    /// Rejects requests that mix legacy and EIP-1559 fee fields.
+    /// Rejects requests that mix legacy and EIP-1559 fee fields or create contracts with empty or
+    /// conflicting initcode.
     fn send_transaction_request(
         &self,
         mut request: RpcTxReq<Self::NetworkTypes>,
@@ -532,6 +533,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             };
 
             let signer = self.find_signer(&from)?;
+
+            prepare_contract_creation(request.as_mut())?;
 
             // Held until the pool insert below, so a concurrent request from this account reads
             // the pool only after this transaction is in it.
@@ -670,16 +673,18 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     }
 
     /// Signs a transaction, with configured signers.
+    ///
+    /// Normalizes an omitted or `null` `to` field to [`TxKind::Create`] for contract creation
+    /// requests and rejects empty or conflicting initcode.
     fn sign_request(
         &self,
         from: &Address,
-        txn: RpcTxReq<Self::NetworkTypes>,
+        mut txn: RpcTxReq<Self::NetworkTypes>,
     ) -> impl Future<Output = Result<ProviderTx<Self::Provider>, Self::Error>> + Send {
         async move {
-            self.find_signer(from)?
-                .sign_transaction(txn, from)
-                .await
-                .map_err(Self::Error::from_eth_err)
+            let signer = self.find_signer(from)?;
+            prepare_contract_creation(txn.as_mut())?;
+            signer.sign_transaction(txn, from).await.map_err(Self::Error::from_eth_err)
         }
     }
 
@@ -703,7 +708,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     /// Signs a transaction request for the node's chain using the given account.
     /// Returns the EIP-2718 encoded signed transaction.
     ///
-    /// Rejects requests that specify a different chain ID or mix legacy and EIP-1559 fee fields.
+    /// Rejects requests that specify a different chain ID, mix legacy and EIP-1559 fee fields, or
+    /// create contracts with empty or conflicting initcode.
     fn sign_transaction(
         &self,
         mut request: RpcTxReq<Self::NetworkTypes>,
@@ -1022,4 +1028,24 @@ pub(super) async fn ensure_receipts_not_pruned<Eth: RpcNodeCore + SpawnBlocking>
         Ok(())
     })
     .await
+}
+
+/// Normalizes an omitted or `null` `to` field to [`TxKind::Create`] for contract creation requests
+/// and rejects empty or conflicting initcode, matching geth's `setDefaults`.
+///
+/// Transaction types that cannot create contracts (e.g. EIP-4844 and EIP-7702) are left unchanged
+/// so downstream validation rejects their missing recipient.
+fn prepare_contract_creation(request: &mut TransactionRequest) -> EthResult<()> {
+    if !matches!(request.kind(), None | Some(TxKind::Create)) ||
+        !matches!(request.preferred_type(), TxType::Legacy | TxType::Eip2930 | TxType::Eip1559)
+    {
+        return Ok(())
+    }
+
+    if request.input.unique_input()?.is_none_or(|input| input.is_empty()) {
+        return Err(EthApiError::InvalidParams("contract creation without any data provided".into()))
+    }
+
+    request.set_kind(TxKind::Create);
+    Ok(())
 }
