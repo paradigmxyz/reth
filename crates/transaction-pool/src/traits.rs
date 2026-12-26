@@ -74,7 +74,7 @@ use alloy_eips::{
     },
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -99,6 +99,8 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::mpsc::Receiver;
+
+pub use reth_execution_types::ChainBlocks;
 
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
@@ -519,7 +521,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Note: This removes the transactions as if they got discarded (_not_ mined).
+    /// Note: This removes the transactions as if they got discarded (_not_ mined), so their blob
+    /// sidecars are deleted too.
     ///
     /// Consumer: Utility
     fn remove_transactions(
@@ -529,7 +532,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Removes all transactions corresponding to the given hashes.
     ///
-    /// Also removes all _dependent_ transactions.
+    /// Also removes all _dependent_ transactions, and deletes the blob sidecars of all of them.
     ///
     /// Consumer: Utility
     fn remove_transactions_and_descendants(
@@ -537,7 +540,7 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
-    /// Removes all transactions from the given sender
+    /// Removes all transactions from the given sender, and deletes their blob sidecars.
     ///
     /// Consumer: Utility
     fn remove_transactions_by_sender(
@@ -846,17 +849,38 @@ pub trait TransactionPoolExt: TransactionPool {
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
 
+    /// Applies a commit or reorg with blocks matching `update.mined_transactions` in order.
+    /// Defaults to [`Self::on_canonical_state_change`]. Forward this hook for inclusion hashes.
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        _blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        self.on_canonical_state_change(update);
+    }
+
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);
 
-    /// Deletes the blob sidecar for the given transaction from the blob store
+    /// Deletes the blob sidecar for the given transaction from the blob store, unless the
+    /// transaction is in the pool.
     fn delete_blob(&self, tx: B256);
 
-    /// Deletes multiple blob sidecars from the blob store
+    /// Deletes multiple blob sidecars from the blob store, except those of transactions in the
+    /// pool.
     fn delete_blobs(&self, txs: Vec<B256>);
 
     /// Maintenance function to cleanup blobs that are no longer needed.
     fn cleanup_blobs(&self);
+
+    /// Maintenance function to drop internal sender ids that are no longer needed.
+    ///
+    /// The maintenance task calls this periodically, never while it applies a state change or
+    /// account update. Does nothing by default.
+    ///
+    /// A pool that wraps [`Pool`](crate::Pool) should forward this, unless it uses sender ids of
+    /// the wrapped pool for transactions outside of it.
+    fn prune_sender_ids(&self) {}
 }
 
 /// Extension for [`TransactionPool`] that exposes the pool's underlying [`TransactionValidator`].
@@ -1673,6 +1697,19 @@ pub trait EthPoolTransaction: PoolTransaction {
         blob: &BlobTransactionSidecarVariant,
         settings: &KzgSettings,
     ) -> Result<(), BlobTransactionValidationError>;
+
+    /// Like [`Self::validate_blob`], and also returns every cell of a full EIP-7594 sidecar if
+    /// they were computed, so the blob store can serve them without computing them again.
+    ///
+    /// Defaults to [`Self::validate_blob`] with no cells. A type that overrides
+    /// [`Self::validate_blob`] must override this too to keep the cells.
+    fn validate_blob_with_cells(
+        &self,
+        blob: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        self.validate_blob(blob, settings).map(|()| None)
+    }
 }
 
 /// The default [`PoolTransaction`] for the [Pool](crate::Pool) for Ethereum.
@@ -2053,6 +2090,19 @@ impl EthPoolTransaction for EthPooledTransaction {
             _ => Err(BlobTransactionValidationError::NotBlobTransaction(self.ty())),
         }
     }
+
+    fn validate_blob_with_cells(
+        &self,
+        sidecar: &BlobTransactionSidecarVariant,
+        settings: &KzgSettings,
+    ) -> Result<Option<Vec<Cell>>, BlobTransactionValidationError> {
+        match (self.transaction.inner().as_eip4844(), sidecar.as_eip7594()) {
+            (Some(tx), Some(full)) => {
+                full.validate_and_compute_cells(&tx.tx().blob_versioned_hashes, settings).map(Some)
+            }
+            _ => self.validate_blob(sidecar, settings).map(|()| None),
+        }
+    }
 }
 
 /// Represents the blob sidecar of the [`EthPooledTransaction`].
@@ -2224,15 +2274,13 @@ impl<Tx: PoolTransaction> Stream for NewSubpoolTransactionStream<Tx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::{BlobCellAvailability, BlobTransactionCellSidecar};
+    use crate::{blobstore::BlobCellAvailability, test_utils::blob_sidecar};
     use alloy_consensus::{
         EthereumTxEnvelope, SignableTransaction, TxEip1559, TxEip2930, TxEip4844,
         TxEip4844WithSidecar, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{
-        eip4844::{
-            env_settings::EnvKzgSettings, Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB,
-        },
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::Signature;
@@ -2476,10 +2524,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
-        let cells =
-            BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get())
-                .unwrap();
+        let (full, cells) = blob_sidecar(&[U256::from(1), U256::from(2)]);
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
                 TxEip4844WithSidecar {

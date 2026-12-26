@@ -50,6 +50,8 @@ jobs:
           toolchain: nightly-2026-11-18
           components: clippy
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -78,6 +80,8 @@ jobs:
           toolchain: nightly-2026-11-18
           components: clippy
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -109,6 +113,11 @@ jobs:
         with:
           toolchain: nightly-2026-10-31
           components: clippy
+          # Installs the latest sccache, so the next step installs a pinned one instead.
+          sccache: "false"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
         with:
           cache-on-failure: true
@@ -274,6 +283,8 @@ jobs:
           checksum: true
           fallback: none
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -307,6 +318,8 @@ jobs:
           checksum: true
           fallback: none
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -345,6 +358,8 @@ jobs:
           checksum: true
           fallback: none
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - run: cargo hack check --workspace --exclude reth --partition ${{ matrix.partition }}/${{ matrix.total_partitions }}
       # The first partition builds reth-bb, which shares most of reth's dependencies.
       - if: matrix.partition == 1
@@ -369,6 +384,8 @@ jobs:
         with:
           toolchain: "1.100" # MSRV
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -395,6 +412,8 @@ jobs:
         with:
           toolchain: nightly-2026-11-18
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -423,6 +442,8 @@ jobs:
           toolchain: nightly
           components: rustfmt
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - name: Run fmt
         run: cargo fmt --all --check
 
@@ -445,6 +466,8 @@ jobs:
         with:
           toolchain: nightly-2026-11-18
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -475,6 +498,8 @@ jobs:
         with:
           toolchain: nightly-2026-11-18
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -569,6 +594,8 @@ jobs:
         with:
           toolchain: stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
       - uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
         with:

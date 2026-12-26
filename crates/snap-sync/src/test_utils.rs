@@ -476,6 +476,7 @@ pub(crate) struct ScriptedSnapClient {
     block_requests: Mutex<Vec<Vec<B256>>>,
     on_block_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_storage_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_account_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     // Simulated latency of every request, counted from when it is sent.
     delay: Duration,
 }
@@ -498,6 +499,7 @@ impl ScriptedSnapClient {
             block_requests: Mutex::new(Vec::new()),
             on_block_request: Mutex::new(None),
             on_storage_request: Mutex::new(None),
+            on_account_request: Mutex::new(None),
             delay: Duration::ZERO,
         }
     }
@@ -517,6 +519,13 @@ impl ScriptedSnapClient {
     /// Runs `hook` after the next storage request is recorded, before returning its response.
     pub(crate) fn on_storage_request(self, hook: impl FnOnce() + Send + 'static) -> Self {
         *self.on_storage_request.lock().unwrap() = Some(Box::new(hook));
+        self
+    }
+
+    /// Runs `hook` after the next account range request is recorded, before returning its
+    /// response.
+    pub(crate) fn on_account_request(self, hook: impl FnOnce() + Send + 'static) -> Self {
+        *self.on_account_request.lock().unwrap() = Some(Box::new(hook));
         self
     }
 
@@ -578,6 +587,9 @@ impl SnapClient for ScriptedSnapClient {
         _priority: Priority,
     ) -> Self::Output {
         self.origins.lock().unwrap().push(request.starting_hash);
+        if let Some(hook) = self.on_account_request.lock().unwrap().take() {
+            hook();
+        }
         self.next_response()
     }
 

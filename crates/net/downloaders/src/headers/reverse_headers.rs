@@ -97,7 +97,8 @@ pub struct ReverseHeadersDownloader<H: HeadersClient> {
     sync_target_request: Option<HeadersRequestFuture<H::Output>>,
     /// requests in progress
     in_progress_queue: FuturesUnordered<HeadersRequestFuture<H::Output>>,
-    /// Buffered, unvalidated responses
+    /// Buffered responses whose headers are valid on their own but not yet checked against their
+    /// parents
     buffered_responses: BinaryHeap<OrderedHeadersResponse<H::Header>>,
     /// Buffered, _sorted_ and validated headers ready to be returned.
     ///
@@ -459,10 +460,22 @@ where
                         .map(Err::<(), ReverseHeadersDownloaderError<H::Header>>)
                         .transpose()?;
                 } else if highest.number() > self.existing_local_block_number() {
+                    let headers = match self.validate_standalone(headers) {
+                        Ok(headers) => headers,
+                        Err(error) => {
+                            return Err(HeadersResponseError {
+                                request,
+                                peer_id: Some(peer_id),
+                                error,
+                            }
+                            .into())
+                        }
+                    };
                     self.metrics.buffered_responses.increment(1.);
-                    // can't validate yet. The missing headers are requested right away unless this
-                    // response fills the buffer, otherwise only once it is validated, so partial
-                    // responses can't keep growing the buffer past `max_buffered_responses`.
+                    // can't validate against the parent yet. The missing headers are requested
+                    // right away unless this response fills the buffer, otherwise only once it is
+                    // validated, so partial responses can't keep growing the buffer past
+                    // `max_buffered_responses`.
                     let deferred_missing_headers =
                         if self.buffered_responses.len() + 1 < self.max_buffered_responses {
                             self.requeue_missing_headers(
@@ -608,6 +621,25 @@ where
         parent: &SealedHeader<H::Header>,
     ) -> DownloadResult<()> {
         validate_header_download(&self.consensus, header, parent)
+    }
+
+    // Validates each header on its own, without hashing it. This bounds `extra_data`, so a peer
+    // can't fill the buffer with oversized headers.
+    fn validate_standalone(&self, headers: Vec<H::Header>) -> DownloadResult<Vec<H::Header>> {
+        headers
+            .into_iter()
+            .map(|header| {
+                let header = SealedHeader::new_unhashed(header);
+                match self.consensus.validate_header(&header) {
+                    Ok(()) => Ok(header.unseal()),
+                    Err(error) => Err(DownloadError::HeaderValidation {
+                        hash: header.hash(),
+                        number: header.number(),
+                        error: Box::new(error),
+                    }),
+                }
+            })
+            .collect()
     }
 
     /// Clears all requests/responses.
@@ -1121,11 +1153,13 @@ fn calc_next_request(
 mod tests {
     use super::*;
     use crate::headers::test_utils::child_header;
-    use alloy_consensus::Header;
+    use alloy_consensus::{constants::MAXIMUM_EXTRA_DATA_SIZE, Header};
     use alloy_eips::BlockHashOrNumber;
     use assert_matches::assert_matches;
+    use reth_chainspec::MAINNET;
     use reth_concurrency::_async::time::timeout;
-    use reth_consensus::test_utils::TestConsensus;
+    use reth_consensus::{test_utils::TestConsensus, ConsensusError};
+    use reth_ethereum_consensus::EthBeaconConsensus;
     use reth_network_p2p::{
         download::DownloadClient, error::PeerRequestResult, test_utils::TestHeadersClient,
     };
@@ -1792,6 +1826,43 @@ mod tests {
             peer_id: Some(PeerId::default()),
             error: DownloadError::HeadersResponseTooLong(GotExpected { got: 2, expected: 1 }),
         }));
+        assert_eq!(client.bad_message_count(), 1);
+    }
+
+    // The oversized header comes second, so every header must be checked, not only the highest.
+    #[test]
+    fn rejects_oversized_extra_data_before_buffering() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(EthBeaconConsensus::new(MAINNET.clone())));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(target_at(10));
+        downloader.next_chain_tip_block_number = 10;
+
+        let len = MAXIMUM_EXTRA_DATA_SIZE + 1;
+        let request = HeadersRequest::falling(5u64.into(), 3);
+        let response = vec![
+            Header { number: 5, ..Default::default() },
+            Header { number: 4, extra_data: vec![0; len].into(), ..Default::default() },
+        ];
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), response)),
+        });
+        let err = match outcome {
+            Err(ReverseHeadersDownloaderError::Response(err)) => err,
+            other => panic!("expected a response error, got {other:?}"),
+        };
+        assert_matches!(
+            &err.error,
+            DownloadError::HeaderValidation { number: 4, error, .. }
+                if matches!(**error, ConsensusError::ExtraDataExceedsMax { len: got } if got == len)
+        );
+        assert!(downloader.buffered_responses.is_empty());
+
+        // The peer is penalized and the whole range is requested again.
+        downloader.on_headers_error(err);
+        assert_eq!(client.numeric_requests(), vec![(5, 3)]);
         assert_eq!(client.bad_message_count(), 1);
     }
 }

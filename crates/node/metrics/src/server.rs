@@ -159,16 +159,22 @@ impl MetricServer {
         let executor = task_executor.clone();
         let requests = Arc::new(Semaphore::new(MAX_CONCURRENT_METRICS_REQUESTS));
         task_executor.spawn_with_graceful_shutdown_signal(async move |mut signal| loop {
-            let io = reth_concurrency::_async::select! {
+            let accepted = reth_concurrency::_async::select! {
                 _ = &mut signal => break,
-                io = listener.accept() => {
-                    match io {
-                        Ok((stream, _remote_addr)) => stream,
-                        Err(err) => {
-                            tracing::error!(%err, "failed to accept connection");
-                            continue;
-                        }
-                    }
+                accepted = listener.accept() => accepted,
+            };
+            let io = match accepted {
+                Ok((stream, _remote_addr)) => stream,
+                Err(err) => {
+                    tracing::error!(%err, "failed to accept connection");
+                    // A persistent error, such as running out of file descriptors, comes back on
+                    // every accept, so wait before accepting again.
+                    let Some(_) =
+                        jsonrpsee_server::accept_error_backoff(&err, &mut signal).await
+                    else {
+                        break
+                    };
+                    continue;
                 }
             };
 

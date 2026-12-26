@@ -7,6 +7,7 @@
 )]
 
 use crate::sync::{thread::ThreadCompletion, time::Instant};
+use alloy_primitives::map::HashMap;
 use shuttle::{
     scheduler::{RandomScheduler, RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
@@ -14,7 +15,6 @@ use shuttle::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,
@@ -447,6 +447,14 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
     // RawWaker callbacks and blocking notifications may access the clock or yield. Never
     // invoke either while holding the clock's RefCell borrow.
     notify_timers(ready);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn resume_time() {
+    with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        clock.time_paused = false;
+    });
 }
 
 /// Reports whether this host thread has an active reth deterministic execution.

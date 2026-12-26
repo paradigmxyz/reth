@@ -1905,7 +1905,7 @@ async fn ws_pings_before_request_are_answered() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn ws_stop_does_not_wait_for_call_past_grace_period() {
     init_logger();
 
@@ -1918,6 +1918,8 @@ async fn ws_stop_does_not_wait_for_call_past_grace_period() {
     rx.recv().with_default_timeout().await.unwrap().unwrap();
 
     // The client stays connected and the call never returns.
+    // Pause only for shutdown so Tokio can't fast-forward timeouts during socket setup.
+    tokio::time::pause();
     handle.stop().unwrap();
     handle.stopped().with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap();
 }
