@@ -142,9 +142,15 @@ const ERE_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
 /// Hoodi `.ere` files from <https://hoodi.ere.nimbus.team/>.
 ///
 /// Hoodi starts as proof of stake, so no file carries total difficulty or an accumulator, although
-/// the genesis block has a difficulty. Prague activates in era 7 and era 345 is Osaka.
-const ERE_HOODI_FILES_NAMES: [&str; 3] =
-    ["hoodi-00000-6fac6299.ere", "hoodi-00007-a8f55e94.ere", "hoodi-00345-4249c27b.ere"];
+/// the genesis block has a difficulty. Prague activates in era 7, era 345 is Osaka, Amsterdam
+/// activates in era 515 and era 518 is fully Amsterdam.
+const ERE_HOODI_FILES_NAMES: [&str; 5] = [
+    "hoodi-00000-6fac6299.ere",
+    "hoodi-00007-a8f55e94.ere",
+    "hoodi-00345-4249c27b.ere",
+    "hoodi-00515-b5ff2948.ere",
+    "hoodi-00518-5a45d4f1.ere",
+];
 
 /// Utility for downloading `.era` and `.era1` files for tests
 /// in a temporary directory and caching them in memory

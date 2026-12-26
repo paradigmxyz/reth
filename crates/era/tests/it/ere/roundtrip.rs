@@ -14,7 +14,7 @@ use reth_era::{
         types::{
             execution::{
                 BlockTuple, CompressedBody, CompressedHeader, CompressedSlimReceipts, Proof,
-                TotalDifficulty,
+                ProofType, TotalDifficulty,
             },
             group::{DynamicBlockIndex, EreGroup, EreId},
         },
@@ -242,4 +242,27 @@ async fn test_roundtrip_compression_encoding_hoodi(filename: &str) -> eyre::Resu
     let downloader = EraTestDownloader::new().await?;
     test_ere_file_roundtrip(&downloader, filename, HOODI).await?;
     test_ere_file_export(&downloader, filename, HOODI).await
+}
+
+// `first_gloas` is the index of the first block with a Gloas proof.
+#[test_case::test_case("hoodi-00515-b5ff2948.ere", 837; "ere_roundtrip_hoodi_515_amsterdam_activation")]
+#[test_case::test_case("hoodi-00518-5a45d4f1.ere", 0; "ere_roundtrip_hoodi_518_amsterdam")]
+#[reth_concurrency::test(flavor = "multi_thread")]
+#[ignore = "download intensive"]
+async fn test_roundtrip_gloas_proofs_hoodi(filename: &str, first_gloas: usize) -> eyre::Result<()> {
+    let downloader = EraTestDownloader::new().await?;
+    test_ere_file_roundtrip(&downloader, filename, HOODI).await?;
+    test_ere_file_export(&downloader, filename, HOODI).await?;
+
+    let file = downloader.open_ere_file(filename, HOODI).await?;
+    for (i, block) in file.group.blocks.iter().enumerate() {
+        let (proof_type, _) = block.proof.as_ref().unwrap().decode()?;
+        let expected = if i < first_gloas {
+            ProofType::BlockProofHistoricalSummariesDeneb
+        } else {
+            ProofType::BlockProofHistoricalSummariesGloas
+        };
+        assert_eq!(proof_type, expected, "block index {i}");
+    }
+    Ok(())
 }
