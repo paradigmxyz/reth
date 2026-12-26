@@ -547,25 +547,34 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // EIP-7702 authorities are warmed during authorization processing, so listing them
-                // would only add access list cost.
-                let mut inspector = AccessListInspector::new(initial)
-                    .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let mut access_list = inspector.access_list();
-                let mut run = 1;
-
                 // Rerun with the touched entries until a run touches nothing new, since a warmer
-                // run can reach further. The inspector drops requested entries that are always warm
-                // in the first run and only adds entries after that.
+                // run can reach further.
+                let mut access_list = initial.normalized();
+                let mut run = 1;
                 let result = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
-                    let (used_inspector, result) = evm
+                    // EIP-7702 authorities are warmed during authorization processing, so listing
+                    // them would only add access list cost.
+                    let inspector = AccessListInspector::new(access_list.clone())
+                        .with_excluded_from_tx(tx_env.inner(), chain_id);
+                    let (inspector, result) = evm
                         .transact_with_inspector(&tx_env, inspector)
                         .map_err(Self::Error::from_evm_err)?;
-                    inspector = used_inspector;
+                    let touched = inspector.into_access_list();
 
-                    let touched = inspector.access_list();
-                    if touched == access_list || run == MAX_ACCESS_LIST_RUNS {
+                    // A rerun can skip a listed slot, so it only has to touch nothing new. The
+                    // first run must match, as it drops requested entries that are always warm.
+                    let settled = if run == 1 {
+                        touched == access_list
+                    } else {
+                        touched.iter().all(|item| {
+                            access_list.contains_address(item.address) &&
+                                item.storage_keys.iter().all(|slot| {
+                                    access_list.contains_storage(item.address, *slot).1
+                                })
+                        })
+                    };
+                    if settled || run == MAX_ACCESS_LIST_RUNS {
                         break result.result
                     }
                     if is_cancelled() {

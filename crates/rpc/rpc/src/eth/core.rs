@@ -2367,6 +2367,55 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn create_access_list_drops_slots_a_rerun_skips() {
+        // if gasleft() > 6000 { SLOAD(1) } else if gasleft() > 3500 { SLOAD(2) } else { REVERT }.
+        // The second run skips slot 1 for slot 2, and listing both would reach the revert.
+        let code = &[
+            op::GAS,
+            op::PUSH2,
+            0x17,
+            0x70,
+            op::LT,
+            op::PUSH1,
+            0x15,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1a,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: Address::repeat_byte(0xaa),
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 146));
+    }
+
+    #[reth_concurrency::test]
     async fn create_access_list_preserves_gas_cap_on_revert() {
         // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
         // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
