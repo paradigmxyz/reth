@@ -1,10 +1,10 @@
 //! Roundtrip tests for `.ere` and `.erae` files.
 //!
 //! These tests download mainnet `.erae` files spread across history (and the merge) from
-//! <https://data.ethpandaops.io/erae/mainnet/>, and sepolia `.ere` files from
-//! <https://sepolia.ere.nimbus.team/>. For a sample of blocks, they verify the full lifecycle:
-//! read → write the file back and read it again (file roundtrip), then for each component
-//! decompress → decode → re-encode → re-compress and confirm nothing is lost.
+//! <https://data.ethpandaops.io/erae/mainnet/>, and sepolia and hoodi `.ere` files from Nimbus.
+//! For a sample of blocks, they verify the full lifecycle: read → write the file back and read it
+//! again (file roundtrip), then for each component decompress → decode → re-encode → re-compress
+//! and confirm nothing is lost.
 
 use alloy_consensus::{BlockBody, Header};
 use reth_era::{
@@ -23,7 +23,7 @@ use reth_era::{
 use reth_ethereum_primitives::TransactionSigned;
 use std::io::Cursor;
 
-use crate::{EraTestDownloader, MAINNET, SEPOLIA};
+use crate::{EraTestDownloader, HOODI, MAINNET, SEPOLIA};
 
 async fn test_ere_file_roundtrip(
     downloader: &EraTestDownloader,
@@ -230,4 +230,14 @@ async fn test_roundtrip_compression_encoding_mainnet(filename: &str) -> eyre::Re
 async fn test_roundtrip_compression_encoding_sepolia(filename: &str) -> eyre::Result<()> {
     let downloader = EraTestDownloader::new().await?;
     test_ere_file_roundtrip(&downloader, filename, SEPOLIA).await
+}
+
+#[test_case::test_case("hoodi-00000-6fac6299.ere"; "ere_roundtrip_hoodi_0_pos_genesis")]
+#[test_case::test_case("hoodi-00007-a8f55e94.ere"; "ere_roundtrip_hoodi_7_prague")]
+#[test_case::test_case("hoodi-00345-4249c27b.ere"; "ere_roundtrip_hoodi_345_osaka")]
+#[reth_concurrency::test(flavor = "multi_thread")]
+#[ignore = "download intensive"]
+async fn test_roundtrip_compression_encoding_hoodi(filename: &str) -> eyre::Result<()> {
+    let downloader = EraTestDownloader::new().await?;
+    test_ere_file_roundtrip(&downloader, filename, HOODI).await
 }
