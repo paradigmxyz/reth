@@ -398,10 +398,40 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         id: &TransactionId,
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
-        if let Some(lowest) = self.independent_transactions.get(&id.sender) &&
-            lowest.transaction.nonce() == id.nonce
+        let tx = self.by_id.remove(id)?;
+        self.size_of -= tx.transaction.size();
+
+        let lowest = self.independent_transactions.entry(id.sender);
+        let Entry::Occupied(mut highest) = self.highest_nonces.entry(id.sender) else {
+            debug_assert!(false, "removed transaction without a tracked highest nonce {id:?}");
+            return Some(tx.transaction)
+        };
+
+        if highest.get().transaction.nonce() == id.nonce {
+            if let Some(index) = &mut self.highest_nonces_by_priority {
+                index.remove(highest.get(), &self.local_transactions_config);
+            }
+            // If the lowest and highest nonce coincide, neither index needs a replacement.
+            if let Entry::Occupied(lowest) = lowest &&
+                lowest.get().transaction.nonce() == id.nonce
+            {
+                lowest.remove();
+                highest.remove();
+            } else if let Some((_, new_highest)) = self
+                .by_id
+                .range((id.sender.start_bound(), Included(TransactionId::new(id.sender, u64::MAX))))
+                .next_back()
+            {
+                if let Some(index) = &mut self.highest_nonces_by_priority {
+                    index.insert(new_highest.clone(), &self.local_transactions_config);
+                }
+                highest.insert(new_highest.clone());
+            } else {
+                highest.remove();
+            }
+        } else if let Entry::Occupied(mut lowest) = lowest &&
+            lowest.get().transaction.nonce() == id.nonce
         {
-            self.independent_transactions.remove(&id.sender);
             // Mark the sender's next transaction as independent. It need not be the descendant: a
             // canonical update can prune a mined nonce before it discards the stale lower one.
             if let Some((_, unlocked)) = self
@@ -409,45 +439,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
                 .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
                 .next()
             {
-                self.independent_transactions.insert(id.sender, unlocked.clone());
-            }
-        }
-
-        let tx = self.by_id.remove(id)?;
-        self.size_of -= tx.transaction.size();
-
-        match self.highest_nonces.entry(id.sender) {
-            Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() == id.nonce {
-                    if let Some(index) = &mut self.highest_nonces_by_priority {
-                        index.remove(entry.get(), &self.local_transactions_config);
-                    }
-                    // we just removed the tx with the highest nonce for this sender, find the
-                    // highest remaining tx from that sender
-                    if let Some((_, new_highest)) = self
-                        .by_id
-                        .range((
-                            id.sender.start_bound(),
-                            Included(TransactionId::new(id.sender, u64::MAX)),
-                        ))
-                        .next_back()
-                    {
-                        // insert the new highest nonce for this sender
-                        if let Some(index) = &mut self.highest_nonces_by_priority {
-                            index.insert(new_highest.clone(), &self.local_transactions_config);
-                        }
-                        entry.insert(new_highest.clone());
-                    } else {
-                        entry.remove();
-                    }
-                }
-            }
-            Entry::Vacant(_) => {
-                debug_assert!(
-                    false,
-                    "removed transaction without a tracked highest nonce {:?}",
-                    id
-                );
+                lowest.insert(unlocked.clone());
+            } else {
+                lowest.remove();
             }
         }
 
@@ -1717,7 +1711,9 @@ mod tests {
         pool.assert_invariants();
         let sender_id = f.ids.sender_id(&sender).unwrap();
         let id0 = TransactionId::new(sender_id, 0);
-        let _ = pool.remove_transaction(&id0);
+        assert!(pool.remove_transaction(&id0.descendant()).is_none());
+        pool.assert_invariants();
+        assert_eq!(pool.remove_transaction(&id0).unwrap().id(), &id0);
         assert!(!pool.highest_nonces.contains_key(&sender_id));
         pool.assert_invariants();
     }
